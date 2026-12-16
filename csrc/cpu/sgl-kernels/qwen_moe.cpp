@@ -1,5 +1,6 @@
 // Qwen-style sparse MoE block for CPU, as one op: router, softmax top-k,
-// block-FP8 routed experts, and the sigmoid-gated shared expert added on top.
+// block-FP8 or MXFP4 routed experts, and the sigmoid-gated shared expert added
+// on top.
 //
 // Replaces the per-layer graph glue around fused_experts_cpu (router top-k
 // softmax, the shared expert's SiLU-and-mul, gate and add) and runs the
@@ -42,9 +43,10 @@ using packed_linear::store_bf16x16;
 using fVec = at::vec::Vectorized<float>;
 
 constexpr int64_t kFp8W8A16 = 2;
+constexpr int64_t kMxfp4 = 4;
 constexpr int64_t kSiluAndMul = 0;
 // Up to this many tokens the routed experts skip fused_experts_cpu's token
-// sorting and padding and run as two passes of FP8 GEMVs.
+// sorting and padding and run as two passes of GEMVs.
 constexpr int64_t kMaxSmallBatchTokens = 4;
 
 inline float round_bf16(float v) {
@@ -129,14 +131,16 @@ void add_gated(const at::BFloat16* x, const at::BFloat16* gate_weight,
   });
 }
 
-// Routed experts for a few tokens, with the same FP8 micro-kernel, activation
+// Routed experts for a few tokens, with the same micro-kernels, activation
 // and BF16 rounding as fused_experts_cpu. Pass 1 computes the gate and up
 // blocks of every (token, expert) pair and applies SiLU-and-mul; pass 2
 // computes each 32-column output block of a token over its experts and sums
-// them with the routing weights.
-void routed_experts_small(const at::BFloat16* x, const at::Float8_e4m3fn* w13,
-                          const at::Float8_e4m3fn* w2, const float* w13_scale,
-                          const float* w2_scale, const float* topk_weights,
+// them with the routing weights. Each weight row has a scale per block_k
+// inputs, shared by block_n rows (block-FP8) or per row (MXFP4, block_n = 1).
+template <typename packed_t, typename scale_t>
+void routed_experts_small(const at::BFloat16* x, const packed_t* w13,
+                          const packed_t* w2, const scale_t* w13_scale,
+                          const scale_t* w2_scale, const float* topk_weights,
                           const int32_t* topk_ids, at::BFloat16* out,
                           int64_t tokens, int64_t top_k, int64_t hidden,
                           int64_t inter, int64_t block_n, int64_t block_k) {
@@ -144,7 +148,8 @@ void routed_experts_small(const at::BFloat16* x, const at::Float8_e4m3fn* w13,
   const int64_t pairs = tokens * top_k;
   const int64_t inter_blocks = inter / BLOCK_N;
   const int64_t hidden_blocks = hidden / BLOCK_N;
-  const int64_t blocks_per_scale = block_n / BLOCK_N;
+  const int64_t w13_row = get_row_size<packed_t>(hidden);
+  const int64_t w2_row = get_row_size<packed_t>(inter);
   const int64_t w13_scale_k = hidden / block_k;
   const int64_t w2_scale_k = inter / block_k;
   at::Tensor act_buffer = at::empty({pairs, inter}, at::kBFloat16);
@@ -161,11 +166,11 @@ void routed_experts_small(const at::BFloat16* x, const at::Float8_e4m3fn* w13,
       for (int64_t half = 0; half < 2; ++half) {
         const int64_t b = nb + half * inter_blocks;
         tinygemm_kernel<at::BFloat16>(
-            a, w13 + (expert * 2 * inter + b * BLOCK_N) * hidden,
+            a, w13 + (expert * 2 * inter + b * BLOCK_N) * w13_row,
             half == 0 ? gate : up, /*Btmp=*/nullptr, /*Ctmp=*/nullptr,
             /*Bbias=*/nullptr,
             w13_scale +
-                (expert * (2 * inter / block_n) + b / blocks_per_scale) *
+                (expert * (2 * inter / block_n) + b * BLOCK_N / block_n) *
                     w13_scale_k,
             /*M=*/1, BLOCK_N, hidden, hidden, BLOCK_N, BLOCK_N, /*brg=*/false,
             block_k);
@@ -192,10 +197,10 @@ void routed_experts_small(const at::BFloat16* x, const at::Float8_e4m3fn* w13,
             const int64_t expert = topk_ids[pair];
             tinygemm_kernel<at::BFloat16>(
                 act + pair * inter,
-                w2 + (expert * hidden + ob * BLOCK_N) * inter, expert_out,
+                w2 + (expert * hidden + ob * BLOCK_N) * w2_row, expert_out,
                 /*Btmp=*/nullptr, /*Ctmp=*/nullptr, /*Bbias=*/nullptr,
                 w2_scale +
-                    (expert * (hidden / block_n) + ob / blocks_per_scale) *
+                    (expert * (hidden / block_n) + ob * BLOCK_N / block_n) *
                         w2_scale_k,
                 /*M=*/1, BLOCK_N, inter, inter, BLOCK_N, BLOCK_N, /*brg=*/false,
                 block_k);
@@ -216,8 +221,9 @@ void routed_experts_small(const at::BFloat16* x, const at::Float8_e4m3fn* w13,
 
 // x: [T, H]. router_weight, shared_gate_up ([2I, H]) and shared_down ([H, I])
 // are packed by convert_weight_packed; shared_gate is the plain [1, H] gate.
-// w13, w2 and their scales are the block-FP8 experts as prepared for
-// fused_experts_cpu. Returns [T, H] (a partial sum under tensor parallelism).
+// w13, w2 and their scales are the block-FP8 or MXFP4 (uint8 w13, block_size
+// [1, 32]) experts as prepared for fused_experts_cpu. Returns [T, H] (a
+// partial sum under tensor parallelism).
 at::Tensor qwen_moe_cpu(const at::Tensor& x, const at::Tensor& router_weight,
                         at::Tensor& w13, at::Tensor& w2,
                         const at::Tensor& w13_scale, const at::Tensor& w2_scale,
@@ -247,23 +253,39 @@ at::Tensor qwen_moe_cpu(const at::Tensor& x, const at::Tensor& router_weight,
   softmax_topk(logits.data_ptr<at::BFloat16>(), tokens, num_experts, top_k,
                topk_weights.data_ptr<float>(), topk_ids.data_ptr<int32_t>());
 
+  TORCH_CHECK(block_size.size() == 2,
+              "qwen_moe_cpu: expects [block_n, block_k]");
+  const bool mxfp4 = w13.scalar_type() == at::kByte;
+  TORCH_CHECK(!mxfp4 || (block_size[0] == 1 && block_size[1] == 32),
+              "qwen_moe_cpu: MXFP4 experts expect block_size [1, 32]");
   at::Tensor out = at::empty_like(x);
-  const int64_t expert_inter = w2.size(2);
-  if (tokens <= kMaxSmallBatchTokens && block_size.size() == 2 &&
-      block_size[0] % block_size_n() == 0 &&
-      expert_inter % block_size_n() == 0 && hidden % block_size_n() == 0) {
+  const int64_t expert_inter = w13.size(1) / 2;
+  const auto run_small = [&](const auto* w13_ptr, const auto* w2_ptr,
+                             const auto* w13_scale_ptr,
+                             const auto* w2_scale_ptr) {
     routed_experts_small(
-        x.data_ptr<at::BFloat16>(), w13.data_ptr<at::Float8_e4m3fn>(),
-        w2.data_ptr<at::Float8_e4m3fn>(), w13_scale.data_ptr<float>(),
-        w2_scale.data_ptr<float>(), topk_weights.data_ptr<float>(),
+        x.data_ptr<at::BFloat16>(), w13_ptr, w2_ptr, w13_scale_ptr,
+        w2_scale_ptr, topk_weights.data_ptr<float>(),
         topk_ids.data_ptr<int32_t>(), out.data_ptr<at::BFloat16>(), tokens,
         top_k, hidden, expert_inter, block_size[0], block_size[1]);
+  };
+  if (tokens <= kMaxSmallBatchTokens &&
+      (mxfp4 || block_size[0] % block_size_n() == 0) &&
+      expert_inter % block_size_n() == 0 && hidden % block_size_n() == 0) {
+    if (mxfp4) {
+      run_small(w13.data_ptr<uint8_t>(), w2.data_ptr<uint8_t>(),
+                w13_scale.data_ptr<uint8_t>(), w2_scale.data_ptr<uint8_t>());
+    } else {
+      run_small(w13.data_ptr<at::Float8_e4m3fn>(),
+                w2.data_ptr<at::Float8_e4m3fn>(), w13_scale.data_ptr<float>(),
+                w2_scale.data_ptr<float>());
+    }
   } else {
     at::Tensor hidden_states = x;
     fused_experts_cpu(out, hidden_states, w13, w2, topk_weights, topk_ids,
-                      kFp8W8A16, w13_scale, w2_scale, std::nullopt,
-                      std::nullopt, std::nullopt, block_size, std::nullopt,
-                      std::nullopt, std::nullopt, std::nullopt,
+                      mxfp4 ? kMxfp4 : kFp8W8A16, w13_scale, w2_scale,
+                      std::nullopt, std::nullopt, std::nullopt, block_size,
+                      std::nullopt, std::nullopt, std::nullopt, std::nullopt,
                       /*is_vnni=*/true, kSiluAndMul);
   }
   if (!has_shared) {

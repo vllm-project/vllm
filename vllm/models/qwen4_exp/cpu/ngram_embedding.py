@@ -10,7 +10,11 @@ from transformers import Qwen4ExpTextConfig
 
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
 from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.utils.math_utils import round_up
 
 from ..common.ngram_embedding import (
@@ -23,6 +27,77 @@ from ..common.ple import PLEVocabParallelEmbedding
 from .ops.ple import ple_ngram_ids
 
 logger = init_logger(__name__)
+
+# MXFP8 stores E4M3 values with one E8M0 (power-of-two) scale per 32 values.
+_MXFP8_BLOCK_SIZE = 32
+
+
+class Qwen4ExpPLEMxfp8EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
+    """MXFP8 PLE embedding: rows stay quantized and a lookup decodes only the
+    selected rows to the activation dtype."""
+
+    def create_weights(
+        self,
+        layer: "Qwen4ExpPLEEmbedding",
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        del input_size, output_size, params_dtype
+        if input_size_per_partition % _MXFP8_BLOCK_SIZE:
+            raise ValueError(
+                "MXFP8 PLE embedding dimension must be divisible by "
+                f"{_MXFP8_BLOCK_SIZE}, got {input_size_per_partition}"
+            )
+        num_rows = sum(output_partition_sizes)
+        for name, width, dtype in (
+            ("weight", input_size_per_partition, torch.float8_e4m3fn),
+            (
+                "weight_scale",
+                input_size_per_partition // _MXFP8_BLOCK_SIZE,
+                torch.uint8,
+            ),
+        ):
+            data = layer.allocate_embedding_weight(num_rows, width, dtype)
+            parameter = ModelWeightParameter(
+                data=data,
+                input_dim=1,
+                output_dim=0,
+                weight_loader=extra_weight_attrs.get("weight_loader"),
+            )
+            layer.register_embedding_weight(name, parameter, data)
+
+    def embedding(self, layer: nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        rows = layer.weight[input_].float().unflatten(-1, (-1, _MXFP8_BLOCK_SIZE))
+        rows = rows * torch.exp2(layer.weight_scale[input_].float() - 127).unsqueeze(-1)
+        return rows.flatten(-2).to(layer.params_dtype)
+
+    def dequantize(
+        self,
+        layer: nn.Module,
+        embeddings: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        del layer
+        return embeddings.to(output_dtype)
+
+
+def _embedding_method(
+    quant_config: QuantizationConfig | None,
+    prefix: str,
+    embedding_dtype: str | None,
+) -> Qwen4ExpPLEEmbeddingMethod:
+    """The shared PLE format selection, plus CPU-only MXFP8 tables."""
+    if isinstance(quant_config, CompressedTensorsConfig):
+        scheme = quant_config.get_scheme_dict(None, layer_name=prefix) or {}
+        if CompressedTensorsConfig._is_mxfp8(scheme.get("weights")):
+            return Qwen4ExpPLEMxfp8EmbeddingMethod()
+    return Qwen4ExpPLEEmbeddingMethod.from_quant_config(
+        quant_config, prefix, embedding_dtype
+    )
 
 
 class Qwen4ExpPLEEmbedding(PLEVocabParallelEmbedding):
@@ -224,7 +299,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         divisor = int(config.make_ngram_vocab_size_divisible_by)
         padded_vocab_size = round_up(total_vocab_size, divisor)
         embedding_prefix = f"{prefix}.ngram_embedding"
-        embedding_method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(
+        embedding_method = _embedding_method(
             quant_config,
             embedding_prefix,
             getattr(config, "ple_embedding_dtype", None),
@@ -304,11 +379,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 buffer.copy_(loaded_weight.to(device=buffer.device, dtype=buffer.dtype))
                 loaded.add(name)
                 continue
-            if name.startswith(shard_prefix) and name.endswith(".weight"):
-                shard_text = name[len(shard_prefix) : -len(".weight")]
-                if not shard_text.isdigit():
-                    regular_weights.append((name, loaded_weight))
-                    continue
+            shard_text, _, param_name = name.removeprefix(shard_prefix).partition(".")
+            if (
+                name.startswith(shard_prefix)
+                and shard_text.isdigit()
+                and param_name in ("weight", "weight_scale")
+            ):
                 shard_index = int(shard_text)
                 if shard_index >= self.split_ngram_parts:
                     raise ValueError(
@@ -316,6 +392,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                         f"split_ngram_parts={self.split_ngram_parts}"
                     )
                 embedding = self.ngram_embedding
+                param = getattr(embedding, param_name, None)
+                if param is None:
+                    raise ValueError(
+                        f"{name} does not match the "
+                        f"{type(embedding.embedding_method).__name__} format"
+                    )
                 shard_size = (
                     embedding.org_vocab_size + self.split_ngram_parts - 1
                 ) // self.split_ngram_parts
@@ -324,19 +406,19 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                     0,
                     min(shard_size, embedding.org_vocab_size - checkpoint_start),
                 )
-                expected_shape = (expected_rows, embedding.embedding_dim)
+                expected_shape = (expected_rows, param.shape[1])
                 if tuple(loaded_weight.shape) != expected_shape:
                     raise ValueError(
-                        f"Shape mismatch for PLE embedding shard {shard_index}: "
-                        f"expected {expected_shape}, got "
+                        f"Shape mismatch for PLE embedding shard {shard_index} "
+                        f"{param_name}: expected {expected_shape}, got "
                         f"{tuple(loaded_weight.shape)}"
                     )
-                embedding.weight.weight_loader(
-                    embedding.weight,
+                param.weight_loader(
+                    param,
                     loaded_weight,
                     checkpoint_start=checkpoint_start,
                 )
-                loaded.add("ngram_embedding.weight")
+                loaded.add(f"ngram_embedding.{param_name}")
                 continue
             regular_weights.append((name, loaded_weight))
 
