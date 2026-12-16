@@ -20,7 +20,7 @@ import pytest
 import torch
 
 import vllm.envs as envs
-from tests.models.utils import check_logprobs_close
+from tests.models.utils import TokensTextLogprobs, check_logprobs_close
 from tests.utils import (
     RemoteOpenAIServer,
     create_new_process_for_each_test,
@@ -395,7 +395,7 @@ def test_cp_generation(
     not current_platform.is_cuda(), reason="Kimi multimodal PCP requires CUDA"
 )
 @pytest.mark.parametrize(
-    "architecture,enable_prefix_caching",
+    "architecture,compare_apc",
     [
         pytest.param(
             "KimiVLForConditionalGeneration",
@@ -414,13 +414,13 @@ def test_cp_generation(
 )
 @multi_gpu_test(num_gpus=2)
 def test_kimi_image_pcp_matches_unpartitioned(
-    vllm_runner, image_assets, monkeypatch, architecture, enable_prefix_caching
+    vllm_runner, image_assets, monkeypatch, architecture, compare_apc
 ):
     """Compare PCP with and without reuse of a multi-chunk image prefix."""
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     model = HF_EXAMPLE_MODELS.get_hf_info(architecture).default
     # With APC, 500 image tokens plus the shared text span the 512-token boundary.
-    size = (560, 700) if enable_prefix_caching else (560, 560)
+    size = (560, 700) if compare_apc else (560, 560)
     image = image_assets[0].pil_image.resize(size)
     mm_data: MultiModalDataDict
     model_kwargs = {}
@@ -442,7 +442,7 @@ def test_kimi_image_pcp_matches_unpartitioned(
         "<|im_user|>user<|im_middle|>"
         f"{media_start}image<|media_content|><|media_pad|><|media_end|>"
     )
-    if enable_prefix_caching:
+    if compare_apc:
         prefix += "Look closely at the sign in the image. "
 
     def make_prompt(question: str) -> TextPrompt:
@@ -454,8 +454,10 @@ def test_kimi_image_pcp_matches_unpartitioned(
     prompt = make_prompt("What text is on the sign?")
     sampling = SamplingParams(temperature=0, max_tokens=8, logprobs=5)
     max_num_batched_tokens = 128
-    results = []
-    for pcp_size in (1, 2):
+
+    def run(
+        pcp_size: int, *, enable_prefix_caching: bool
+    ) -> tuple[list[int], TokensTextLogprobs]:
         with vllm_runner(
             model,
             trust_remote_code=True,
@@ -470,13 +472,12 @@ def test_kimi_image_pcp_matches_unpartitioned(
             **model_kwargs,
         ) as runner:
             warmup_ids = None
-            if enable_prefix_caching:
+            if compare_apc:
                 warmup = runner.llm.generate(
                     make_prompt("Which colors are visible?"),
                     SamplingParams(temperature=0, max_tokens=1),
                 )[0]
                 warmup_ids = warmup.prompt_token_ids
-                assert warmup_ids is not None
             output = runner.llm.generate(prompt, sampling)[0]
             media_token_id = runner.llm.get_tokenizer().convert_tokens_to_ids(
                 "<|media_pad|>"
@@ -488,27 +489,45 @@ def test_kimi_image_pcp_matches_unpartitioned(
             )
             completion = output.outputs[0]
             assert completion.token_ids
-            results.append(
-                (list(completion.token_ids), completion.text, completion.logprobs)
+            result = (list(completion.token_ids), completion.text, completion.logprobs)
+            if not enable_prefix_caching:
+                assert output.num_cached_tokens == 0
+                return output.prompt_token_ids, result
+
+            assert warmup_ids is not None
+            cached = output.num_cached_tokens
+            assert cached is not None and 0 < cached < len(output.prompt_token_ids)
+            assert output.prompt_token_ids[:cached] == warmup_ids[:cached]
+            assert media_token_id not in output.prompt_token_ids[cached:]
+
+            assert runner.llm.reset_prefix_cache()
+            cold = runner.llm.generate(prompt, sampling)[0]
+            assert cold.num_cached_tokens == 0
+            ref = cold.outputs[0]
+            assert ref.token_ids
+            check_logprobs_close(
+                outputs_0_lst=[(list(ref.token_ids), ref.text, ref.logprobs)],
+                outputs_1_lst=[result],
+                name_0=f"PCP{pcp_size} cold",
+                name_1=f"PCP{pcp_size} warm",
             )
+            return output.prompt_token_ids, result
 
-            if warmup_ids is not None:
-                cached = output.num_cached_tokens
-                assert cached is not None and 0 < cached < len(output.prompt_token_ids)
-                assert output.prompt_token_ids[:cached] == warmup_ids[:cached]
-                assert media_token_id not in output.prompt_token_ids[cached:]
-
-                assert runner.llm.reset_prefix_cache()
-                cold = runner.llm.generate(prompt, sampling)[0]
-                assert cold.num_cached_tokens == 0
-                ref = cold.outputs[0]
-                assert ref.token_ids
-                check_logprobs_close(
-                    outputs_0_lst=[(list(ref.token_ids), ref.text, ref.logprobs)],
-                    outputs_1_lst=[results[-1]],
-                    name_0=f"PCP{pcp_size} cold",
-                    name_1=f"PCP{pcp_size} warm",
-                )
+    results = []
+    for pcp_size in (1, 2):
+        prompt_ids, baseline = run(pcp_size, enable_prefix_caching=False)
+        if compare_apc:
+            warm_ids, warm = run(pcp_size, enable_prefix_caching=True)
+            assert warm_ids == prompt_ids
+            check_logprobs_close(
+                outputs_0_lst=[baseline],
+                outputs_1_lst=[warm],
+                name_0=f"PCP{pcp_size} APC off",
+                name_1=f"PCP{pcp_size} APC warm",
+            )
+            results.append(warm)
+        else:
+            results.append(baseline)
 
     check_logprobs_close(
         outputs_0_lst=[results[0]],
