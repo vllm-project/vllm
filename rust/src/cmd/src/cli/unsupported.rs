@@ -259,13 +259,6 @@ pub struct EngineUnsupportedArgs {
     #[arg(long)]
     pub io_processor_plugin: Option<Unsupported>,
 
-    /// Number of worker threads in the renderer thread pool. The pool is
-    /// consumed by the async renderer path to parallelize tokenization, chat
-    /// template rendering, and multimodal preprocessing across concurrent
-    /// requests.
-    #[arg(long)]
-    pub renderer_num_workers: Option<Noop>,
-
     /// Path to a dynamically reasoning parser plugin that can be dynamically
     /// loaded and registered.
     #[arg(long)]
