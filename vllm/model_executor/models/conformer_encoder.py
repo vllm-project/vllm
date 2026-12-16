@@ -29,7 +29,6 @@ class Conv2dSubsampling(nn.Module):
             bias=True,
         )
 
-        self.subsampling = 4
         left_context = right_context = 3  # both exclude current frame
         self.context = left_context + 1 + right_context  # 7
 

@@ -10,10 +10,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import Any
 
-from vllm.logger import init_logger
 from vllm.tracing.utils import TRACE_HEADERS, LoadingSpanAttributes
-
-logger = init_logger(__name__)
 
 try:
     from opentelemetry import trace
@@ -45,12 +42,12 @@ try:
 except ImportError:
     _IS_OTEL_AVAILABLE = False
     otel_import_error_traceback = traceback.format_exc()
-    trace = None  # type: ignore
-    Context = Any  # type: ignore
-    Tracer = Any  # type: ignore
-    inject = None  # type: ignore
-    Resource = None  # type: ignore
-    SpanKind = Any  # type: ignore
+    trace = None
+    Context = Any
+    Tracer = Any
+    inject = None
+    Resource = None
+    SpanKind = Any
 
 
 def is_otel_available() -> bool:
