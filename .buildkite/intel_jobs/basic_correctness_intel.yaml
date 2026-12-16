@@ -20,15 +20,13 @@ steps:
   - vllm/
   - tests/basic_correctness/memory/
   - tests/basic_correctness/cpu_offload/
-  # MRV2 model state remains in the weights pool on XPU (vllm-project/vllm#63548).
-  # Re-enable Mamba deep sleep once XPU nested memory pools are supported.
+  # Allow EngineCore to finish Mamba teardown before the parent force-kills it.
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-      pytest -v -s
-      tests/basic_correctness/memory
-      --deselect="tests/basic_correctness/memory/sleep_mode/test_sleep_mode.py::test_deep_sleep[vllm/mamba2-codestral-v0.1-tiny-random]"'
+      export VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=15 &&
+      pytest -v -s tests/basic_correctness/memory'
 
 - label: ":intel: (BMG) CPU Offload"
   key: basic-correctness-cpu-offload-intel-k8s

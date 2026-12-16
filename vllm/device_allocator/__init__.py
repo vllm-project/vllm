@@ -53,6 +53,8 @@ class MemAllocator(Protocol):
 
     def use_memory_pool(self, tag: str | None = None) -> AbstractContextManager: ...
 
+    def cudagraph_pool(self) -> AbstractContextManager[tuple[int, int]]: ...
+
     def sleep(
         self,
         offload_tags: tuple[str, ...] | str | None = None,

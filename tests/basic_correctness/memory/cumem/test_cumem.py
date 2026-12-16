@@ -706,7 +706,8 @@ def test_cumem_with_cudagraph():
 @pytest.mark.parametrize("level", [1, 2], ids=["sleep-1", "sleep-2"])
 @create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
 @pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="cuMem CUDA graph pool"
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="requires a graph-capable accelerator",
 )
 def test_cudagraph_pool_sleep(level):
     """Sleep releases graph scratch, backs up live and freed runtime allocations."""
@@ -722,7 +723,8 @@ def test_cudagraph_pool_sleep(level):
 
     allocator = _get_allocator()
     on, off = (SimpleNamespace(use_cumem_cudagraph_pool=v) for v in (True, False))
-    handle = current_platform.graph_pool_handle()
+    graph_api = torch.xpu if current_platform.is_xpu() else torch.cuda
+    handle = graph_api.graph_pool_handle()
     for cfg, ctx in ((off, nullcontext()), (on, capture_outside_cumem_pool())):
         with ctx, capture_pool(handle, cfg) as used:
             assert used == handle and allocator.current_tag != "cudagraph"
@@ -736,11 +738,13 @@ def test_cudagraph_pool_sleep(level):
     x = torch.ones_like(weight)
 
     def capture() -> list:
-        graph = torch.cuda.CUDAGraph()
-        stream = torch.cuda.Stream()
+        graph = (
+            graph_api.XPUGraph() if current_platform.is_xpu() else graph_api.CUDAGraph()
+        )
+        stream = graph_api.Stream()
         with (
             capture_pool(handle, on) as pool,
-            torch.cuda.graph(graph, pool=pool, stream=stream),
+            graph_api.graph(graph, pool=pool, stream=stream),
         ):
             assert nccl_alloc._graph_pool_id == pool != handle
             const = torch.empty_like(x)  # Never written by replay: needs a backup.
