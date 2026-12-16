@@ -2207,3 +2207,122 @@ def test_aux_objects_reach_the_final_output(output_kind: RequestOutputKind):
     assert isinstance(final.outputs, list)
     assert final.outputs[0].token_ids == [10, 11]
     assert final.outputs[0].aux_objects == listing
+
+
+def _run_stop_string_request(
+    dummy_test_vectors,
+    *,
+    gen_text: str,
+    stop: list[str],
+    include_stop_str_in_output: bool,
+    reasoning_end_str: str | None,
+) -> tuple[str, str | None]:
+    """Run one request through the output processor, token by token.
+
+    Returns the accumulated streamed text and the finish reason.
+    """
+    tokenizer = dummy_test_vectors.tokenizer
+    prompt_tokens = tokenizer("Q", add_special_tokens=False).input_ids
+    gen_tokens = tokenizer(gen_text, add_special_tokens=False).input_ids
+    assert tokenizer.decode(gen_tokens, skip_special_tokens=False) == gen_text
+
+    output_processor = OutputProcessor(
+        dummy_test_vectors.tokenizer, collect_stats=False
+    )
+    request = EngineCoreRequest(
+        request_id="request-0-int",
+        external_req_id="request-0",
+        prompt_token_ids=prompt_tokens,
+        mm_features=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=SamplingParams(
+            output_kind=RequestOutputKind.DELTA,
+            stop=stop,
+            include_stop_str_in_output=include_stop_str_in_output,
+            skip_special_tokens=False,
+            spaces_between_special_tokens=False,
+        ),
+        pooling_params=None,
+        reasoning_end_str=reasoning_end_str,
+    )
+    engine_core = MockEngineCore(
+        tokens_list=[gen_tokens],
+        prompts_list=[prompt_tokens],
+        request_ids=[request.request_id],
+    )
+    output_processor.add_request(request, prompt="Q")
+
+    gen_string = ""
+    finish_reason: str | None = None
+    while outputs := engine_core.get_outputs():
+        processed = output_processor.process_outputs(outputs)
+        for request_output in processed.request_outputs:
+            assert not isinstance(request_output, PoolingRequestOutput)
+            assert isinstance(request_output.outputs, list)
+            gen_string += request_output.outputs[0].text
+            if request_output.finished:
+                finish_reason = request_output.outputs[0].finish_reason
+    return gen_string, finish_reason
+
+
+REASONING_CHANNEL = "Let me think. The stop word END appeared in the reasoning."
+REASONING_END_MARKER = "<|close|>think<|sep|>"
+ANSWER_CHANNEL = "The final answer is END"
+
+
+@pytest.mark.parametrize("include_stop_str_in_output", [False, True])
+def test_stop_string_matches_in_reasoning_without_marker(
+    dummy_test_vectors, include_stop_str_in_output: bool
+):
+    """Without a reasoning end marker, stop strings match anywhere.
+
+    This is the current (pre-fix) behavior for requests that do not set
+    `reasoning_end_str`: the stop string inside the reasoning channel
+    finishes the request before the answer.
+    """
+    gen_string, finish_reason = _run_stop_string_request(
+        dummy_test_vectors,
+        gen_text=REASONING_CHANNEL + REASONING_END_MARKER + ANSWER_CHANNEL,
+        stop=["END"],
+        include_stop_str_in_output=include_stop_str_in_output,
+        reasoning_end_str=None,
+    )
+
+    stopped_at = REASONING_CHANNEL.find("END")
+    expected = REASONING_CHANNEL[:stopped_at]
+    if include_stop_str_in_output:
+        expected += "END"
+    assert gen_string == expected, f"{gen_string=}, {expected=}"
+    assert finish_reason == "stop"
+
+
+@pytest.mark.parametrize("include_stop_str_in_output", [False, True])
+def test_stop_string_matches_only_after_reasoning_end_marker(
+    dummy_test_vectors, include_stop_str_in_output: bool
+):
+    """With `reasoning_end_str`, stop strings match only in the answer.
+
+    The stop string in the reasoning channel must not finish the request;
+    the reasoning text streams out unheld, and only the occurrence after
+    the marker ends generation.
+    """
+    gen_string, finish_reason = _run_stop_string_request(
+        dummy_test_vectors,
+        gen_text=REASONING_CHANNEL + REASONING_END_MARKER + ANSWER_CHANNEL,
+        stop=["END"],
+        include_stop_str_in_output=include_stop_str_in_output,
+        reasoning_end_str=REASONING_END_MARKER,
+    )
+
+    expected = (
+        REASONING_CHANNEL
+        + REASONING_END_MARKER
+        + ANSWER_CHANNEL[: ANSWER_CHANNEL.find("END")]
+    )
+    if include_stop_str_in_output:
+        expected += "END"
+    assert gen_string == expected, f"{gen_string=}, {expected=}"
+    assert finish_reason == "stop"

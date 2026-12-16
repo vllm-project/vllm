@@ -457,6 +457,7 @@ class AsyncLLM(EngineClient):
         prompt_text: str | None = None,
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
+        reasoning_end_str: str | None = None,
         kv_hints: KvHintsEnvelope | None = None,
     ) -> RequestOutputCollector:
         """Add new request to the AsyncLLM."""
@@ -481,7 +482,11 @@ class AsyncLLM(EngineClient):
             )
 
         if isinstance(prompt, AsyncGenerator):
-            if reasoning_ended is not None or reasoning_parser_kwargs is not None:
+            if (
+                reasoning_ended is not None
+                or reasoning_parser_kwargs is not None
+                or reasoning_end_str is not None
+            ):
                 raise NotImplementedError
 
             # Streaming input case.
@@ -562,6 +567,8 @@ class AsyncLLM(EngineClient):
             request.reasoning_ended = reasoning_ended
         if reasoning_parser_kwargs is not None:
             request.reasoning_parser_kwargs = reasoning_parser_kwargs
+        if reasoning_end_str is not None:
+            request.reasoning_end_str = reasoning_end_str
 
         await self._dp_lora_manager.ensure_loaded(request.lora_request)
         self.input_processor.assign_request_id(request)
