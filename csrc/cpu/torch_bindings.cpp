@@ -4,8 +4,9 @@
 
 #include <torch/library.h>
 
-// Note: overwrite the external definition for sharing same name between
-// libraries use different ISAs.
+// ISA-specific libs (_C_AVX512, _C_AVX2) must register under the same _C
+// namespace so torch.ops._C.* dispatch works uniformly from Python.
+#undef TORCH_EXTENSION_NAME
 #define TORCH_EXTENSION_NAME _C
 
 void release_dnnl_matmul_handler(int64_t handler);
@@ -92,6 +93,12 @@ at::Tensor fp8_scaled_mm_cpu(at::Tensor& mat1, at::Tensor& mat2,
                              std::vector<int64_t> block_size,
                              const std::optional<at::Tensor>& bias,
                              at::ScalarType out_dtype, bool is_vnni);
+
+// Adapted from sglang: MXFP4 W4A16 kernel
+at::Tensor mxfp4_scaled_mm_cpu(at::Tensor& mat1, at::Tensor& mat2,
+                               at::Tensor& scales2,
+                               const std::optional<at::Tensor>& bias,
+                               bool is_vnni);
 
 // Adapted from sglang: FP8 W8A8 kernels
 std::tuple<at::Tensor, at::Tensor> float8_linear_prepack_impl(
@@ -250,7 +257,9 @@ std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_cpu(
     const at::Tensor& g, const at::Tensor& beta,
     const at::Tensor& initial_state, bool output_final_state,
     const at::Tensor& cu_seqlens, bool head_first, bool use_qk_l2norm_in_kernel,
-    const at::Tensor& initial_state_indices, double eps = 1e-5);
+    const at::Tensor& initial_state_indices, double eps,
+    const std::optional<at::Tensor>& checkpoint_offsets,
+    const std::optional<at::Tensor>& checkpoint_slots);
 
 at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
     const at::Tensor& A_log, const at::Tensor& dt_bias, const at::Tensor& q,
@@ -271,6 +280,17 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_spec_cpu(
 std::tuple<at::Tensor, at::Tensor> fused_gdn_gating_cpu(
     const at::Tensor& A_log, const at::Tensor& a, const at::Tensor& b,
     const at::Tensor& dt_bias);
+
+void mamba_chunk_scan_fwd_ssd_cpu(
+    at::Tensor& out, const at::Tensor& x, const at::Tensor& dt,
+    const at::Tensor& A, const at::Tensor& B, const at::Tensor& C,
+    const std::optional<at::Tensor>& D,
+    const std::optional<at::Tensor>& dt_bias,
+    const std::optional<at::Tensor>& initial_states,
+    const at::Tensor& cu_seqlens, const at::Tensor& cu_chunk_seqlens,
+    int64_t chunk_size, const std::optional<at::Tensor>& chunk_states,
+    at::Tensor& final_states, const at::Tensor& final_state_indices,
+    bool dt_softplus, double dt_min, double dt_max);
 
 // Adapted from sglang: casual_conv1d kernels
 at::Tensor causal_conv1d_weight_pack(const at::Tensor& weight);
@@ -300,9 +320,9 @@ bool cpu_has_amx_fp8();
 torch::Tensor get_scheduler_metadata(
     const int64_t num_req, const int64_t num_heads_q,
     const int64_t num_heads_kv, const int64_t head_dim,
-    const torch::Tensor& seq_lens, at::ScalarType dtype,
-    const torch::Tensor& query_start_loc, const bool casual,
-    const int64_t window_size, const std::string& isa_hint,
+    const int64_t head_dim_v, const torch::Tensor& seq_lens,
+    at::ScalarType dtype, const torch::Tensor& query_start_loc,
+    const bool casual, const int64_t window_size, const std::string& isa_hint,
     const bool enable_kv_split,
     const std::optional<torch::Tensor>& dynamic_causal,
     const std::string& kv_cache_dtype);
@@ -386,13 +406,13 @@ void selective_state_update_cpu_impl(
     const c10::optional<at::Tensor>& num_accepted_tokens,
     const c10::optional<at::Tensor>& cu_seqlens);
 
-void mamba_chunk_scan_fwd_cpu_impl(at::Tensor& out, at::Tensor& final_states,
-                                   const at::Tensor& x, const at::Tensor& dt,
-                                   const at::Tensor& A, const at::Tensor& B,
-                                   const at::Tensor& C,
-                                   const c10::optional<at::Tensor>& D,
-                                   const c10::optional<at::Tensor>& z,
-                                   const at::Tensor& cu_seqlens);
+void mamba_chunk_scan_fwd_cpu_impl(
+    at::Tensor& out, at::Tensor& final_states, const at::Tensor& x,
+    const at::Tensor& dt, const at::Tensor& A, const at::Tensor& B,
+    const at::Tensor& C, const c10::optional<at::Tensor>& D,
+    const c10::optional<at::Tensor>& z, const at::Tensor& cu_seqlens,
+    const c10::optional<at::Tensor>& chunk_states,
+    const c10::optional<at::Tensor>& cu_chunk_seqlens);
 
 torch::Tensor fused_gumbel_argmax(const torch::Tensor& logits,
                                   const torch::Tensor& seeds);
@@ -424,6 +444,19 @@ void apply_logit_bias_cpu(
     const torch::Tensor& stop_token_ids, bool check_all_masked_rows);
 
 void init_cpu_memory_env(std::vector<int64_t> node_ids);
+
+#if !defined(__x86_64__) && !defined(_M_X64)
+void cpu_topp_sampling(torch::Tensor& logits, const torch::Tensor& p);
+void cpu_topk_sampling(torch::Tensor& logits, const torch::Tensor& k);
+void cpu_topk_topp_sampling(torch::Tensor& logits, const torch::Tensor& k,
+                            const torch::Tensor& p);
+#endif
+
+#if defined(__AVX512F__) || defined(__AVX2__)
+void cpu_topk_topp_exact(torch::Tensor& logits,
+                         const std::optional<torch::Tensor>& k,
+                         const std::optional<torch::Tensor>& p);
+#endif
 
 namespace cpu_utils {
 // Kernels used only by standalone CPU MRV2.
@@ -620,6 +653,19 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("causal_conv1d_update_cpu", torch::kCPU, &causal_conv1d_update_cpu);
 #endif
 
+#if defined(__AVX512BF16__) && defined(__AVX512F__) && defined(__AMX_BF16__)
+  // Chunked Mamba2 SSD prefill on AMX
+  ops.def(
+      "mamba_chunk_scan_fwd_ssd_cpu(Tensor(a0!) out, Tensor x, Tensor dt, "
+      "Tensor A, Tensor B, Tensor C, Tensor? D, Tensor? dt_bias, "
+      "Tensor? initial_states, Tensor cu_seqlens, Tensor cu_chunk_seqlens, "
+      "int chunk_size, Tensor(a1!)? chunk_states, Tensor(a2!) final_states, "
+      "Tensor final_state_indices, bool dt_softplus, float dt_min, "
+      "float dt_max) -> ()");
+  ops.impl("mamba_chunk_scan_fwd_ssd_cpu", torch::kCPU,
+           &mamba_chunk_scan_fwd_ssd_cpu);
+#endif
+
   // Layernorm
   // Apply Root Mean Square (RMS) Normalization to the input tensor.
   ops.def(
@@ -750,6 +796,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "scales2, SymInt[] block_size, Tensor? bias, ScalarType out_dtype, "
       "bool is_vnni) -> Tensor");
   ops.impl("fp8_scaled_mm_cpu", torch::kCPU, &fp8_scaled_mm_cpu);
+
+  // Adapted from sglang: MXFP4 W4A16 kernel
+  ops.def(
+      "mxfp4_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, "
+      "Tensor? bias, bool is_vnni) -> Tensor");
+  ops.impl("mxfp4_scaled_mm_cpu", torch::kCPU, &mxfp4_scaled_mm_cpu);
 
   // Adapted from sglang: FP8 W8A8 kernels
   ops.def(
@@ -926,7 +978,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor initial_state, bool output_final_state, Tensor cu_seqlens, bool "
       "head_first, "
       "bool use_qk_l2norm_in_kernel, Tensor initial_state_indices, float "
-      "eps=1e-5) -> (Tensor, Tensor)");
+      "eps=1e-5, Tensor? checkpoint_offsets=None, Tensor? "
+      "checkpoint_slots=None) "
+      "-> (Tensor, Tensor)");
   ops.impl("chunk_gated_delta_rule_cpu", torch::kCPU,
            &chunk_gated_delta_rule_cpu);
   ops.def(
@@ -959,9 +1013,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def("cpu_attn_has_isa(str isa) -> bool", &cpu_attn_has_isa);
   ops.def(
       "get_scheduler_metadata(int num_req, int num_heads_q, int num_heads_kv, "
-      "int head_dim, Tensor seq_lens, ScalarType dtype, Tensor "
-      "query_start_loc, bool casual, int window_size, str isa_hint, bool "
-      "enable_kv_split, Tensor? dynamic_causal, "
+      "int head_dim, int head_dim_v, Tensor seq_lens, ScalarType dtype, "
+      "Tensor query_start_loc, bool casual, int window_size, str isa_hint, "
+      "bool enable_kv_split, Tensor? dynamic_causal, "
       "str kv_cache_dtype=\"auto\") -> Tensor",
       &get_scheduler_metadata);
   ops.def(
@@ -1062,7 +1116,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "mamba_chunk_scan_fwd_cpu("
       "Tensor(a0!) out, Tensor(a1!) final_states, "
       "Tensor x, Tensor dt, Tensor A, Tensor B, Tensor C, "
-      "Tensor? D, Tensor? z, Tensor cu_seqlens) -> ()",
+      "Tensor? D, Tensor? z, Tensor cu_seqlens, "
+      "Tensor(a2!)? chunk_states=None, Tensor? cu_chunk_seqlens=None) -> ()",
       &mamba_chunk_scan_fwd_cpu_impl);
 
   ops.def("init_cpu_memory_env(SymInt[] node_ids) -> ()", &init_cpu_memory_env);
@@ -1145,6 +1200,22 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor restore_when_all_masked, Tensor stop_token_ids, "
       "bool check_all_masked_rows) -> ()",
       &apply_logit_bias_cpu);
+// x86 uses cpu_topk_topp_exact below.
+#if !defined(__x86_64__) && !defined(_M_X64)
+  ops.def("cpu_topp_sampling(Tensor! logits, Tensor p) -> ()");
+  ops.impl("cpu_topp_sampling", torch::kCPU, &cpu_topp_sampling);
+
+  ops.def("cpu_topk_sampling(Tensor! logits, Tensor k) -> ()");
+  ops.impl("cpu_topk_sampling", torch::kCPU, &cpu_topk_sampling);
+
+  ops.def("cpu_topk_topp_sampling(Tensor! logits, Tensor k, Tensor p) -> ()");
+  ops.impl("cpu_topk_topp_sampling", torch::kCPU, &cpu_topk_topp_sampling);
+#endif
+
+#if defined(__AVX512F__) || defined(__AVX2__)
+  ops.def("cpu_topk_topp_exact(Tensor! logits, Tensor? k, Tensor? p) -> ()");
+  ops.impl("cpu_topk_topp_exact", torch::kCPU, &cpu_topk_topp_exact);
+#endif
 
   // Speculative decoding kernels
   ops.def(
