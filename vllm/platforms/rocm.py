@@ -379,7 +379,7 @@ def get_cdna_version() -> int:
 
 
 def get_rdna_version() -> float:
-    """RDNA generation of the current GPU: 3.5 (gfx1151), 3.0 (other gfx11),
+    """RDNA generation of the current GPU: 3.5 (gfx115x), 3.0 (other gfx11),
     4.0 (gfx12) or 0.0 when the GPU is not RDNA.
 
     Compare against ranges, e.g. `3 <= get_rdna_version() < 4` for RDNA3 and
@@ -388,7 +388,7 @@ def get_rdna_version() -> float:
     """
     if on_rdna4():
         return 4.0
-    if on_gfx1151():
+    if on_gfx115x():
         return 3.5
     if on_gfx11():
         return 3.0
@@ -535,6 +535,8 @@ def _get_backend_priorities(
     if not use_kv_connector:
         backends.append(AttentionBackendEnum.ROCM_ATTN)
     if rocm_aiter_ops.is_mha_enabled():
+        if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
+            backends.insert(0, AttentionBackendEnum.ROCM_AITER_FA_GLUON)
         backends.append(AttentionBackendEnum.ROCM_AITER_FA)
     if is_aiter_found_and_supported():
         backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
