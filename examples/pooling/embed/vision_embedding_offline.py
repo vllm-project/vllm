@@ -14,6 +14,7 @@ from pathlib import Path
 from PIL.Image import Image
 
 from vllm import LLM
+from vllm.assets.video import VideoAsset
 from vllm.multimodal.utils import fetch_image
 from vllm.utils.print_utils import print_embeddings
 
@@ -43,6 +44,42 @@ def run_clip(seed: int):
         {
             "prompt": prompt,
             "multi_modal_data": multi_modal_data,
+        },
+        use_tqdm=False,
+    )
+    print_embeddings(outputs[0].outputs.embedding)
+
+
+def run_clipstral(seed: int):
+    llm = LLM(
+        model="mistralai/Mistral-Multimodal-Embed-1B",
+        runner="pooling",
+        dtype="bfloat16",
+        limit_mm_per_prompt={"image": 1, "video": 1},
+        seed=seed,
+    )
+
+    print("Text embedding output:")
+    outputs = llm.embed(text, use_tqdm=False)
+    print_embeddings(outputs[0].outputs.embedding)
+
+    print("Image embedding output:")
+    prompt = ""  # For image/video input, make sure that the prompt text is empty
+    outputs = llm.embed(
+        {
+            "prompt": prompt,
+            "multi_modal_data": multi_modal_data,
+        },
+        use_tqdm=False,
+    )
+    print_embeddings(outputs[0].outputs.embedding)
+
+    print("Video embedding output:")
+    video = VideoAsset(name="baby_reading", num_frames=16).np_ndarrays
+    outputs = llm.embed(
+        {
+            "prompt": prompt,
+            "multi_modal_data": {"video": video},
         },
         use_tqdm=False,
     )
@@ -304,6 +341,7 @@ def run_vlm2vec_qwen2vl(seed: int):
 
 model_example_map = {
     "clip": run_clip,
+    "clipstral": run_clipstral,
     "e5_v": run_e5_v,
     "qwen3_vl": run_qwen3_vl,
     "siglip": run_siglip,

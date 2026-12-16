@@ -97,8 +97,21 @@ features:
     args:
       - "--language-model-only"
 
+  hisparse:
+    label: "HiSparse"
+    description: "Keep the sparse-attention KV cache in host memory, with a host pool sized to serve the full 1,048,576-token context on each GPU."
+    args:
+      - "--max-model-len"
+      - "1048576"
+    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both }
+    hardware: { default: unsupported, h200: supported, b200: supported }
+    hardware_overrides:
+      h200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 574 } } }
+      b200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 918 } } }
+
 opt_in_features:
   - text_only
+  - hisparse
 
 # vram_minimum_gb: GPU-resident weights x 1.2. The N-gram table stays in host memory.
 variants:
