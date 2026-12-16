@@ -258,6 +258,10 @@ impl HuggingFaceTokenizer {
 }
 
 impl Tokenizer for HuggingFaceTokenizer {
+    fn decode_concatenates_tokens(&self) -> bool {
+        matches!(self.backend, Backend::FastokensByteLevel(_))
+    }
+
     fn encode_with(
         &self,
         text: &str,
