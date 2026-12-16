@@ -597,6 +597,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         long_form=len(engine_inputs) > 1,
                         lora_request=lora_request,
                         trace_headers=trace_headers,
+                        data_parallel_rank=data_parallel_rank,
                     )
                 else:
                     generator = self.engine_client.generate(
