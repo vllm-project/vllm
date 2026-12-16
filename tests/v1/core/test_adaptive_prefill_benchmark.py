@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 from benchmarks.adaptive_prefill.compare import compare
 from benchmarks.adaptive_prefill.serve import run
+from benchmarks.adaptive_prefill.simulate import probe_after_drain
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -50,6 +51,20 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(
             ("data: " + json.dumps(data) + "\n\ndata: [DONE]\n\n").encode()
         )
+
+
+class TestAfterDrainProbe(unittest.TestCase):
+    def test_context_cost_mismatch(self):
+        for divisor, expected_grant, expected_estimate, expected_cost in (
+            (4096, 628, 34.37, 19.34),
+            (8192, 1316, 39.98, 39.98),
+            (32768, 2048, 31.51, 61.94),
+        ):
+            with self.subTest(device_context_divisor=divisor):
+                result = probe_after_drain(divisor)
+                self.assertEqual(result["fresh_prefill_tokens"], expected_grant)
+                self.assertEqual(result["estimated_ms"], expected_estimate)
+                self.assertEqual(result["synthetic_ms"], expected_cost)
 
 
 class TestStreamingBenchmark(unittest.TestCase):
