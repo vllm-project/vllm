@@ -92,7 +92,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             num_spec=self.num_spec,
         )
 
-    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
+    def get_cache_checkpoint_alignment(self) -> int | None:
         # Only the fused path exports the checkpoint snapshots. AITER's
         # chunk_kda cannot, so the gluon backend hands the steps that carry a
         # checkpoint to the fused kernel when the build has it.
@@ -107,8 +107,6 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
             and self.use_safe_gate
         )
-        if can_checkpoint and vllm_config.cache_config.mamba_cache_mode == "align":
-            logger.info_once("Kimi-K3 KDA prefill checkpoint enabled.")
         return KDA_CHECKPOINT_ALIGNMENT if can_checkpoint else None
 
     def __init__(
@@ -134,7 +132,6 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         self.projection_size = self.head_dim * self.num_heads
         self.local_projection_size = divide(self.projection_size, self.tp_size)
         self.conv_size = kda_config["short_conv_kernel_size"]
-        self.use_full_rank_gate = True
 
         self._fused_qkv_conv_fn = None
         if rocm_aiter_ops.is_enabled():
@@ -285,6 +282,11 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             if isinstance(additional_config, dict)
             else True
         )
+        if (
+            vllm_config.cache_config.enable_prefix_caching
+            and self.get_cache_checkpoint_alignment() is not None
+        ):
+            logger.info_once("Kimi-K3 KDA prefill checkpoint enabled.")
         self._checkpoint_exporter = KimiK3ROCmKDAPrefillCheckpointExporter(
             state_len=self.conv_size - 1
         )

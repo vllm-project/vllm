@@ -140,6 +140,7 @@ fn utility_response(
         "get_supported_tasks" => utility_envelope(vec!["generate"]),
         "is_sleeping" => utility_envelope(false),
         "is_inference_ready" => utility_envelope(true),
+        "check_health_generate" => utility_envelope("ok"),
         "reset_prefix_cache" => utility_envelope(true),
         "wake_up" => utility_envelope(true),
         "reset_mm_cache" | "reset_encoder_cache" | "profile" | "sleep" | "execute_dummy_batch" => {
@@ -264,8 +265,10 @@ impl ActiveRequest {
         })
     }
 
-    /// Advance this request by one mock engine step.
-    fn step(&mut self, opt: &Opt) -> EngineCoreOutput {
+    /// Advance this request by one mock engine step. Like the real engine, the
+    /// sample logprobs of every request in a step have the step's widest
+    /// `num_top` candidates; frontends cut them to the requested count.
+    fn step(&mut self, opt: &Opt, step_num_top: usize) -> EngineCoreOutput {
         let prefill_stats = (self.generated == 0).then(|| PrefillStats {
             num_prompt_tokens: self.prompt_len as u32,
             num_computed_tokens: self.prompt_len as u32,
@@ -280,7 +283,7 @@ impl ActiveRequest {
         self.generated += chunk_len;
         let new_logprobs = self
             .num_top_logprobs
-            .map(|num_top| random_logprobs(&mut self.rng, &new_token_ids, num_top, opt.vocab_size));
+            .map(|_| random_logprobs(&mut self.rng, &new_token_ids, step_num_top, opt.vocab_size));
 
         let finished = self.generated >= self.max_tokens;
         EngineCoreOutput {
@@ -421,9 +424,13 @@ impl Engine {
             BTreeMap::<u32, (Vec<EngineCoreOutput>, BTreeSet<String>)>::new();
         let mut all_finished_requests = BTreeSet::new();
 
+        let step_num_top = (self.active_requests.values())
+            .filter_map(|request| request.num_top_logprobs)
+            .max()
+            .unwrap_or(0);
         for request in self.active_requests.values_mut() {
             let client_index = request.client_index;
-            let output = request.step(&self.opt);
+            let output = request.step(&self.opt, step_num_top);
             let request_id = request.request_id.clone();
             let finished = output.finished();
             if output.finished() {

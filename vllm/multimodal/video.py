@@ -14,6 +14,7 @@ from vllm.multimodal.video_decoders import (
     VideoDecoderBackend,
     VideoSourceMetadata,
     VideoTargetMetadata,
+    charge_frame_copies,
     decode_video,
     resolve_video_backend_kwargs,
 )
@@ -31,6 +32,13 @@ logger = init_logger(__name__)
 DecodedFrames: TypeAlias = npt.NDArray | torch.Tensor
 """Decoded video frames: a host `np.ndarray`, or a device `torch.Tensor`
 when a GPU decoding codec is used (e.g. torchcodec with `device="cuda"`)."""
+
+
+def _frame_nbytes(frames: DecodedFrames) -> int:
+    """Size in bytes of one frame of `frames`."""
+    if isinstance(frames, torch.Tensor):
+        return frames[0].numel() * frames.element_size()
+    return frames[0].nbytes
 
 
 class VideoLoaderRegistry(ExtensionManager):
@@ -310,11 +318,12 @@ class VideoBackend(VideoLoader):
             frame_recovery=frame_recovery,
         )
 
-        if len(valid) < len(frame_idx):
+        expected = len(set(frame_idx))
+        if len(valid) < expected:
             logger.warning(
                 "%s video loading: expected %d frames but got %d.",
                 backend,
-                len(frame_idx),
+                expected,
                 len(valid),
             )
 
@@ -361,7 +370,11 @@ class PyNvVideoCodecVideoBackend(VideoBackend):
 
 @VIDEO_LOADER_REGISTRY.register(
     "qwen3_vl",
-    video_processor=("Qwen3VLVideoProcessor", "Cosmos3EdgeVideoProcessor"),
+    video_processor=(
+        "Qwen3VLVideoProcessor",
+        "Cosmos3EdgeVideoProcessor",
+        "Lfm3VlVideoProcessor",
+    ),
 )
 class Qwen3VLVideoBackend(VideoBackend):
     _MAX_FRAMES: ClassVar[int] = 768
@@ -575,6 +588,8 @@ class EmbeddingGemma2VideoBackend(VideoBackend):
             idx_to_pos = {idx: pos for pos, idx in enumerate(valid_frame_indices)}
             if all(idx in idx_to_pos for idx in requested_indices):
                 positions = [idx_to_pos[idx] for idx in requested_indices]
+                # Charge the repeated frames before they are allocated.
+                charge_frame_copies(len(positions) - len(frames), _frame_nbytes(frames))
                 if isinstance(frames, np.ndarray):
                     frames = frames[positions]
                 else:
@@ -1070,6 +1085,7 @@ class Glm5NextVideoBackend(VideoBackend):
 class GLMGAVideoBackend(VideoBackend):
     _MAX_FRAMES: ClassVar[int] = 640
     _MAX_FPS: ClassVar[int] = 30
+    _DEFAULT_FPS: ClassVar[float] = 2.0
 
     @classmethod
     def _prepare_source(cls, source: VideoSourceMetadata) -> VideoSourceMetadata:
@@ -1096,7 +1112,9 @@ class GLMGAVideoBackend(VideoBackend):
         total_frames_num = source.total_frames_num
         duration = source.duration
         original_fps = source.original_fps
-        target_fps = min(target.fps, cls._MAX_FPS)
+        target_fps = (
+            min(target.fps, cls._MAX_FPS) if target.fps > 0 else cls._DEFAULT_FPS
+        )
         max_frame_idx = source.total_frames_num - 1
         max_frames = min(kwargs.get("max_frames", cls._MAX_FRAMES), cls._MAX_FRAMES)
 
@@ -1165,6 +1183,7 @@ class GLMGAVideoBackend(VideoBackend):
         # Ensure even frame count — matches HF's sample_frames even-padding
         # and _preprocess temporal_patch_size divisibility check.
         if frames.shape[0] & 1:
+            charge_frame_copies(1, _frame_nbytes(frames))
             frames = np.concatenate([frames, frames[-1:]], axis=0)
         return frames, metadata
 
@@ -1539,6 +1558,7 @@ class ClefOmniVideoBackend(VideoBackend):
             **kwargs,
         )
         if len(frames) % 2:
+            charge_frame_copies(1, _frame_nbytes(frames))
             last = frames[-1:]
             if isinstance(frames, torch.Tensor):
                 frames = torch.cat([frames, last])
