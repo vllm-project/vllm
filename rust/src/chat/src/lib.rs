@@ -68,9 +68,10 @@ mod request;
 mod stream;
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Instant;
 
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::warn;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
@@ -101,6 +102,9 @@ pub struct ChatRequestProcessor {
     /// `--mm-processor-cache-type shm`. Only requests submitted to that
     /// engine use it, since only its workers consume the shm handles.
     mm_processor_cache: Option<Arc<multimodal::MmProcessorCache>>,
+    /// One permit per request preparing media, which holds the fetched media
+    /// and processed tensors until its features are built.
+    media_permits: Semaphore,
 }
 
 static OUTPUT_GRAMMAR_SKIPPED_ONCE: Once = Once::new();
@@ -122,6 +126,7 @@ impl ChatRequestProcessor {
             reasoning_effort_map: HashMap::new(),
             exclude_tools_when_tool_choice_none: false,
             mm_processor_cache: None,
+            media_permits: Semaphore::new(Semaphore::MAX_PERMITS),
         }
     }
 
@@ -157,6 +162,17 @@ impl ChatRequestProcessor {
         self
     }
 
+    /// Configure how many requests may prepare media at once; unbounded by
+    /// default.
+    pub fn with_media_concurrency(mut self, media_concurrency: NonZeroUsize) -> Self {
+        self.media_permits = Semaphore::new(media_concurrency.get().min(Semaphore::MAX_PERMITS));
+        self
+    }
+
+    async fn acquire_media_permit(&self) -> SemaphorePermit<'_> {
+        (self.media_permits.acquire().await).expect("media permits are never closed")
+    }
+
     async fn finalize_rendered_prompt(
         &self,
         request: &ChatRequest,
@@ -169,6 +185,11 @@ impl ChatRequestProcessor {
         };
         match self.model_dtype {
             Some(model_dtype) => {
+                let _permit = if media_is_empty {
+                    None
+                } else {
+                    Some(self.acquire_media_permit().await)
+                };
                 multimodal::finalize_rendered_prompt(
                     request,
                     rendered,
@@ -202,6 +223,7 @@ impl ChatRequestProcessor {
         let mut features = info.prepare_preprocessed(preprocessed, token_ids.len())?;
         if !raw.is_empty() {
             let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
+            let _permit = self.acquire_media_permit().await;
             info.append_multimodal(
                 &mut features,
                 raw,
@@ -451,6 +473,12 @@ impl ChatLlm {
         mm_processor_cache: Option<Arc<multimodal::MmProcessorCache>>,
     ) -> Self {
         self.processor.mm_processor_cache = mm_processor_cache;
+        self
+    }
+
+    /// Set how many requests may prepare media at once.
+    pub fn with_media_concurrency(mut self, media_concurrency: NonZeroUsize) -> Self {
+        self.processor = self.processor.with_media_concurrency(media_concurrency);
         self
     }
 
