@@ -413,6 +413,44 @@ def test_dict_yarn_overrides_reach_the_draft_config():
 
 
 @pytest.mark.cpu_test
+def test_indexer_budget_overrides_reach_the_draft_config():
+    """Keys sizing a buffer shared with the draft must reach it (#74993).
+
+    The MTP draft is handed the target's `topk_indices_buffer`, whose width is
+    `indexer_budget // indexer_compress_ratio`. A draft left on the checkpoint
+    value sizes `block_topk` for a different width and raises on the first
+    forward with "QSA selection output has an invalid shape".
+    """
+    composed = SpeculativeConfig.compose_draft_hf_overrides(
+        {"text_config": {"indexer_budget": 8192, "indexer_compress_ratio": 8}}
+    )
+    nested = PreTrainedConfig(
+        architectures=["LlamaForCausalLM"],
+        model_type="llama",
+        num_hidden_layers=4,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+    )
+    base = PreTrainedConfig(
+        architectures=["LlamaForCausalLM"],
+        model_type="llama",
+        num_hidden_layers=4,
+        text_config=nested,
+    )
+    text_cfg = composed(base).text_config
+    assert text_cfg.indexer_budget == 8192
+    assert text_cfg.indexer_compress_ratio == 8
+
+
+@pytest.mark.cpu_test
+def test_top_level_indexer_budget_override_reaches_the_draft():
+    """Flat drafts take the same structural keys (#74993)."""
+    composed = SpeculativeConfig.compose_draft_hf_overrides({"indexer_budget": 8192})
+    hf_config = composed(_make_hf_config(model_type="llama", indexer_budget=2048))
+    assert hf_config.indexer_budget == 8192
+
+
+@pytest.mark.cpu_test
 def test_nested_overrides_skip_flat_draft_config():
     """External flat drafters must not get a bare text_config dict."""
     composed = SpeculativeConfig.compose_draft_hf_overrides(
