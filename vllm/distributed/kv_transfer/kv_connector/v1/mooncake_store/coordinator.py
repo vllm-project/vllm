@@ -165,17 +165,17 @@ class MooncakeStoreCoordinator:
         group `g` populates physical block `i` (e.g. SWA and Mamba tail-only);
         recv-side callers skip False slots.
         """
-        pool = cast(BlockPool, cached_block_pool)
-        blocks, hit_length, _ = find_longest_cache_hit(
+        blocks_per_group, hit_length, _ = find_longest_cache_hit(
             *self.lookup_groups,
             block_hashes,
             max_length,
             self.cache_hit_alignment_tokens,
             max_length,
-            [pool] * len(self.kv_cache_groups),
+            [cast(BlockPool, cached_block_pool)] * len(self.kv_cache_groups),
         )
         masks = tuple(
-            [block is not pool.null_block for block in group] for group in blocks
+            [blk is not cached_block_pool.null_block for blk in blocks]
+            for blocks in blocks_per_group
         )
         return masks, hit_length
 
@@ -247,9 +247,10 @@ class MooncakeStoreCoordinator:
         num_prompt_tokens: int | None,
         exclude_mamba: bool = False,
     ) -> tuple[list[bool] | None, ...]:
-        assert aligned_token_len % self.cache_hit_alignment_tokens == 0, (
+        mask_alignment = self.cache_hit_alignment_tokens
+        assert aligned_token_len % mask_alignment == 0, (
             f"aligned_token_len ({aligned_token_len}) must be a multiple of "
-            f"{self.cache_hit_alignment_tokens}"
+            f"{mask_alignment}"
         )
         reachable_boundaries = (
             ()

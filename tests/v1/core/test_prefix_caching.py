@@ -25,7 +25,6 @@ from vllm.distributed.kv_events import (
     BlockRemoved,
     BlockStored,
 )
-from vllm.distributed.kv_transfer.kv_connector.utils import get_offload_candidates
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
     HiSparseConnector,
@@ -7523,7 +7522,7 @@ def test_evict_old_checkpoint_reclaims_only_its_exclusive_blocks(offloaded):
     allocated = pool.get_new_blocks(count)
     assert all(pool.get_cached_block(h, [1]) is None for h in hashes[:2])
     assert pool.get_cached_block(hashes[4], [0, 1, 2]) == leaf
-    [candidate] = get_offload_candidates(pool, 1)
+    [candidate] = pool.get_offload_candidates(1)
     allocated.extend(pool.get_new_blocks(1))
     assert allocated[-1] is candidate
     assert len({b.block_id for b in allocated}) == count + 1
@@ -7655,7 +7654,7 @@ def test_lazy_offload_previews_inherited_blocks(reuse_parent, target):
         assert _run_finished_request(manager, reuse, [17]) == 16
 
     held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
-    candidates = get_offload_candidates(pool, target)
+    candidates = pool.get_offload_candidates(target)
     evicted = pool.get_new_blocks(target)
     # Lazy offload needs the released blocks, regardless of allocation order.
     assert sorted(b.block_id for b in candidates) == sorted(b.block_id for b in evicted)

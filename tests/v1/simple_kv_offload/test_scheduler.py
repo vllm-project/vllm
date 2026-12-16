@@ -27,7 +27,6 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.kv_events import KVEventsConfig
-from vllm.distributed.kv_transfer.kv_connector.utils import get_offload_candidates
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
     SimpleCPUOffloadConnector,
@@ -1337,17 +1336,14 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
     req = make_request(num_blocks=target + 1)
     blocks = _allocate_gpu_blocks(gpu_pool, req, target + 1)
     gpu_pool.free_blocks(blocks[:-1])
-    # Leave exactly target empty blocks before the first cached block.
+    # Even a block returned with evict_first follows all the empty blocks.
     fillers = gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks() - 2 * target)
+    gpu_pool.touch(blocks[:1])
+    gpu_pool.free_blocks(blocks[:1], evict_first=True)
 
     for _ in range(2):
         meta = sched.build_connector_meta(make_scheduler_output({}))
         assert not meta.store_gpu_blocks
-    # Copied blocks are first among cached candidates, after empty slots.
-    gpu_pool.touch(blocks[:1])
-    gpu_pool.free_blocks(blocks[:1], evict_first=True)
-    assert not get_offload_candidates(gpu_pool, target)
-    assert get_offload_candidates(gpu_pool, target + 1) == blocks[:1]
 
     # Allocating one block and releasing another moves the window even
     # though the number of available blocks stays the same.

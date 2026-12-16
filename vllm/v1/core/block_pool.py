@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from itertools import pairwise
+from itertools import islice, pairwise
 from typing import Any
 
 from vllm.distributed.kv_events import (
@@ -728,6 +728,18 @@ class BlockPool:
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count up to limit blocks available without eviction."""
         return min(limit, self.free_block_queue.num_free_blocks)
+
+    def get_offload_candidates(self, target: int) -> list[KVCacheBlock]:
+        """Snapshot idle blocks near eviction. Empty blocks count toward the target."""
+        target = min(target, self.get_num_free_blocks())
+        needed = target - self.free_block_queue.num_free_blocks
+        if needed <= 0:
+            return []
+        # Allow one extra checkpoint per block for live or shared prefixes.
+        candidates = self.checkpoint_cache.iter_best_effort_eviction_candidates(
+            max_checkpoints=2 * target
+        )
+        return [b for b in islice(candidates, needed) if b.block_hash is not None]
 
     def get_usage(self) -> float:
         """Get the KV cache usage.

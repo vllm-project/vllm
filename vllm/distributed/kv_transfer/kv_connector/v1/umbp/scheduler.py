@@ -15,7 +15,6 @@ from typing import Any, cast
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
-from vllm.distributed.kv_transfer.kv_connector.utils import get_offload_candidates
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -1018,7 +1017,7 @@ class UMBPStoreConnectorScheduler:
             seen_keys.add(key)
             candidates.append((block, key, group_id, block_hash))
 
-        blocks = get_offload_candidates(pool, self._lazy_target_blocks)
+        blocks = pool.get_offload_candidates(self._lazy_target_blocks)
         for block in blocks:
             assert block.block_hash is not None
             # Allocation moves this window nearly every step under load, so

@@ -134,15 +134,16 @@ class KVCacheCoordinator:
         # 0 = keep only semantic boundaries (replay / shared-prefix); None = dense.
         # Positive intervals apply only to sliding-window attention and must be a
         # multiple of `scheduler_block_size`.
-        self.retention_interval = kv_cache_config.prefix_cache_retention_interval
+        retention = kv_cache_config.prefix_cache_retention_interval
         _validate_prefix_cache_retention_interval(
-            self.retention_interval, self.scheduler_block_size, kv_cache_config
+            retention, scheduler_block_size, kv_cache_config
         )
         self.attention_groups = prefix_lookup_groups(kv_cache_config.kv_cache_groups)
         if not any(
             g.manager_cls.supports_sparse_retention for g in self.attention_groups
         ):
-            self.retention_interval = None
+            retention = None
+        self.retention_interval = retention
 
         self.checkpoint_cache = CheckpointCache(hash_block_size)
         self.block_pool = BlockPool(
@@ -166,7 +167,7 @@ class KVCacheCoordinator:
                 dcp_world_size=dcp_world_size,
                 scheduler_block_size=self.scheduler_block_size,
                 needs_kv_cache_zeroing=self.kv_cache_config.needs_kv_cache_zeroing,
-                retention_interval=self.retention_interval,
+                retention_interval=retention,
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
@@ -178,9 +179,9 @@ class KVCacheCoordinator:
                 for g in self.attention_groups
             ]
 
-        self.full_context_groups, self.limited_context_groups = split_lookup_groups(
-            self.attention_groups
-        )
+        full, limited = split_lookup_groups(self.attention_groups)
+        self.full_context_groups = full
+        self.limited_context_groups = limited
 
         if not enable_caching:
             return
@@ -190,6 +191,9 @@ class KVCacheCoordinator:
             assert hash_block_size == self.group_block_sizes[0], (
                 "UnitaryKVCacheCoordinator assumes hash_block_size == block_size"
             )
+            # A single attention group can look up its blocks directly.
+            if full or isinstance(managers[0], SlidingWindowManager):
+                return
         else:
             assert self.attention_groups
             # Only cacheable groups constrain hashing. Scratch groups such as
@@ -219,43 +223,30 @@ class KVCacheCoordinator:
         if not enable_checkpoint_cache:
             return
 
-        limited = self.limited_context_groups
-        if len(managers) == 1 and (
-            self.full_context_groups or isinstance(managers[0], SlidingWindowManager)
-        ):
-            return
-        assert all(
-            managers[i].dcp_world_size == 1 for g in limited for i in g.group_ids
-        )
+        window_reaches = []
+        for g in limited:
+            assert all(managers[i].dcp_world_size == 1 for i in g.group_ids)
+            window_reaches.append(g.manager_cls.sliding_window_reach(g.manager_config))
+
         # Checkpoints need fixed dependencies in a single pool.
-        if any(
-            isinstance(m, DFlashSlidingWindowManager) or m.retains_longer_hit
-            for m in managers
-        ):
-            return
-        # Dense overlapping windows are cheaper to look up directly.
-        if self.retention_interval is None and any(
-            g.manager_cls.sliding_window_reach(g.manager_config)
-            >= 2 * scheduler_block_size
-            for g in limited
-        ):
-            return
+        for m in managers:
+            if m.retains_longer_hit or isinstance(m, DFlashSlidingWindowManager):
+                return
 
         if not limited:
             policy = CheckpointEvictionPolicy.TAIL_FIRST
-        elif self.retention_interval == 0 and all(
-            g.manager_cls.sliding_window_reach(g.manager_config) > scheduler_block_size
-            for g in limited
-        ):
+        elif retention is None and max(window_reaches) >= 2 * scheduler_block_size:
+            # Dense overlapping windows are cheaper to look up directly.
+            return
+        elif retention == 0 and min(window_reaches) > scheduler_block_size:
             policy = CheckpointEvictionPolicy.PREFER_PROMPT
         else:
             policy = CheckpointEvictionPolicy.PREFER_LAST
+
         self.checkpoint_cache.eviction_policy = policy
-        self.checkpoint_cache.block_sizes.update(
-            (i, g.block_size)
-            for g in (*limited, *self.full_context_groups)
-            for i in g.group_ids
-        )
+        self.checkpoint_cache.block_sizes = {
+            i: g.block_size for g in (*limited, *full) for i in g.group_ids
+        }
 
     def get_num_blocks_to_allocate(
         self,

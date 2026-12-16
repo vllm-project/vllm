@@ -16,10 +16,7 @@ from vllm.distributed.kv_events import (
     BlockStored,
     KVCacheEvent,
 )
-from vllm.distributed.kv_transfer.kv_connector.utils import (
-    get_offload_candidates,
-    yield_req_data,
-)
+from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
@@ -638,8 +635,7 @@ class SimpleCPUOffloadScheduler:
             self._num_free_at_last_scan = None
             return [], [], [], None
 
-        gpu_ids: list[int] = []
-
+        num_gpu_free = gpu_pool.get_num_free_blocks()
         target = self._target_free
         # A checkpoint can release a whole attention prefix. Only look ahead
         # by another prefix while the CPU cache has space without eviction.
@@ -653,30 +649,30 @@ class SimpleCPUOffloadScheduler:
             )
             spare = cpu_pool.get_num_uncached_free_blocks(prefix_blocks)
             target = max(target, prefix_blocks + spare)
-        elif self._num_free_at_last_scan == gpu_pool.get_num_free_blocks() and not any(
+        elif self._num_free_at_last_scan == num_gpu_free and not any(
             scheduler_output.scheduled_cached_reqs.new_block_ids
         ):
             # Decode reused its blocks and released no old context.
             return [], [], [], None
 
-        for block in get_offload_candidates(gpu_pool, target):
+        gpu_ids: list[int] = []
+
+        for node in gpu_pool.get_offload_candidates(target):
             if len(gpu_ids) >= num_cpu_free:
                 break
 
-            assert block.block_hash is not None
-            cached = cpu_pool.cached_block_hash_to_block.get_one_block(block.block_hash)
+            bhash = node.block_hash
+            assert bhash is not None
+            cached = cpu_pool.cached_block_hash_to_block.get_one_block(bhash)
             if cached is None:
-                gpu_ids.append(block.block_id)
+                gpu_ids.append(node.block_id)
             else:
                 # Keep the CPU copy as its GPU block approaches eviction.
                 cpu_pool.checkpoint_cache.touch(cached.block_id)
 
         # A transfer can change the eviction order when it completes.
-        self._num_free_at_last_scan = (
-            None
-            if gpu_ids or self._store_event_to_blocks or self._reqs_to_load
-            else gpu_pool.get_num_free_blocks()
-        )
+        pending = gpu_ids or self._store_event_to_blocks or self._reqs_to_load
+        self._num_free_at_last_scan = None if pending else num_gpu_free
 
         # Batch-allocate CPU blocks.
         if gpu_ids:
