@@ -74,6 +74,21 @@ async def scale_elastic_ep(raw_request: Request):
             ),
         )
 
+    # Reject over-limit requests here, before the engine client touches
+    # any state (e.g. stat loggers) that a later failure would leave
+    # behind. elastic_ep_max_dp_size is normalized during config
+    # validation and always falls back to the initial
+    # data_parallel_size when --elastic-ep-max-dp-size is not set.
+    max_dp_size = vllm_config.parallel_config.elastic_ep_max_dp_size
+    if new_data_parallel_size > max_dp_size:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Cannot scale to data_parallel_size {new_data_parallel_size}; "
+                f"--elastic-ep-max-dp-size is {max_dp_size}."
+            ),
+        )
+
     client = engine_client(raw_request)
     try:
         await client.scale_elastic_ep(new_data_parallel_size, drain_timeout)
