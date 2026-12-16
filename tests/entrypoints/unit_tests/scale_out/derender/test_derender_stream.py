@@ -275,9 +275,7 @@ def derenderer(tokenizer, request):
     model_config.hf_config.model_type = "llama"
     model_config.model = MODEL_NAME
 
-    return OnlineDerenderer(
-        OnlineRenderer(model_config, renderer, request_logger=None)
-    )
+    return OnlineDerenderer(OnlineRenderer(model_config, renderer, request_logger=None))
 
 
 @pytest.fixture(scope="module")
