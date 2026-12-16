@@ -137,10 +137,20 @@ def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
     mock_cuda_graph.assert_called_once()
 
 
-@pytest.mark.parametrize("uniform_token_count", [1, 5, None])
-def test_full_capture_marks_uniform_batches(monkeypatch, uniform_token_count):
-    """Each FULL capture says whether its batch is uniform (decode / decode with
-    spec tokens) and clears the mark afterwards; warmup runs are unmarked."""
+@pytest.mark.parametrize(
+    "num_tokens, uniform_token_count, marked",
+    [
+        (4, 1, True),  # decode: 4 requests x 1 token
+        (20, 5, True),  # decode verifying 4 spec tokens: 4 requests x 5 tokens
+        (20, None, False),  # mixed: up to 20 tokens over up to 4 requests
+    ],
+)
+def test_full_capture_marks_uniform_batches(
+    monkeypatch, num_tokens, uniform_token_count, marked
+):
+    """A FULL capture is marked uniform exactly when its batch is (decode, with
+    or without spec tokens); the eager warmup before it is not, and the mark is
+    cleared after capture."""
     from vllm.forward_context import capturing_uniform_full_cudagraph
 
     monkeypatch.setattr(
@@ -155,12 +165,12 @@ def test_full_capture_marks_uniform_batches(monkeypatch, uniform_token_count):
         vllm_config=_create_vllm_config(),
         device=torch.device("cpu"),
         cudagraph_mode=CUDAGraphMode.FULL,
-        decode_query_lens={1: 4},
+        decode_query_lens={uniform_token_count or 1: 4},
     )
     desc = BatchExecutionDescriptor(
         cg_mode=CUDAGraphMode.FULL,
-        num_tokens=4,
-        num_reqs=4,
+        num_tokens=num_tokens,
+        num_reqs=4,  # max_num_seqs of _create_vllm_config
         uniform_token_count=uniform_token_count,
     )
     manager._capture_descs[CUDAGraphMode.FULL] = [desc]
@@ -184,10 +194,8 @@ def test_full_capture_marks_uniform_batches(monkeypatch, uniform_token_count):
     ):
         manager.capture(create_forward_fn)
 
-    assert seen == [
-        (CUDAGraphMode.NONE, False),
-        (CUDAGraphMode.FULL, uniform_token_count is not None),
-    ]
+    # The eager warmup (_warmup_for_capture), then the captured forward.
+    assert seen == [(CUDAGraphMode.NONE, False), (CUDAGraphMode.FULL, marked)]
     assert not capturing_uniform_full_cudagraph()
 
 
