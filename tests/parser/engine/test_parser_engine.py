@@ -676,6 +676,52 @@ class TestPostToolContentDeferral:
         assert flush.content == "\n"
         assert not flush.tool_calls
 
+    def test_deferred_content_flushed_before_next_delta_text(self):
+        """Text deferred from a previous batch must be emitted ahead of text
+        that arrives in the next batch together with new tool events."""
+        engine = _make_engine()
+        engine._content_has_nonws = True
+
+        batch1 = [
+            SemanticEvent(EventType.TOOL_CALL_START, tool_index=0),
+            SemanticEvent(EventType.TOOL_NAME, "get_weather", tool_index=0),
+            SemanticEvent(EventType.ARG_VALUE_CHUNK, '{"city": "Paris"}', tool_index=0),
+            SemanticEvent(EventType.TOOL_CALL_END, tool_index=0),
+            SemanticEvent(EventType.TEXT_CHUNK, " A"),
+        ]
+        delta1 = engine._events_to_delta(batch1)
+        assert delta1 is not None
+        assert delta1.content is None
+
+        batch2 = [
+            SemanticEvent(EventType.TEXT_CHUNK, " B"),
+            SemanticEvent(EventType.TOOL_CALL_START, tool_index=1),
+            SemanticEvent(EventType.TOOL_NAME, "get_weather", tool_index=1),
+            SemanticEvent(EventType.ARG_VALUE_CHUNK, '{"city": "Tokyo"}', tool_index=1),
+        ]
+        delta2 = engine._events_to_delta(batch2)
+        assert delta2 is not None
+        assert delta2.content == " A B"
+        assert delta2.tool_calls
+        assert engine._deferred_content == ""
+
+    def test_parse_delta_keeps_post_tool_text_order_across_chunks(self, mock_request):
+        engine = _make_engine(_hermes_config())
+        engine._streaming_initialized = True
+        chunks = [
+            '<tool_call>{"name": "f", "arguments": {}}</tool_call> A',
+            ' B<tool_call>{"name": "f", "arguments": {}}</tool_call>',
+        ]
+        out = []
+        for chunk in chunks:
+            delta = engine.parse_delta(chunk, [], mock_request, finished=False)
+            if delta is not None and delta.content:
+                out.append(delta.content)
+        delta = engine.finish_streaming()
+        if delta is not None and delta.content:
+            out.append(delta.content)
+        assert "".join(out) == " A B"
+
 
 # ── TestFixArgTypes ──────────────────────────────────────────────────
 
