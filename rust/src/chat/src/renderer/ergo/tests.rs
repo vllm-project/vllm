@@ -399,7 +399,6 @@ fn text_matches_non_special_added_tokens() {
 /// and encodes like `ErgoTokenizer` (SentencePiece), including the tab-run
 /// and HTML pieces.
 #[tokio::test]
-#[serial_test::file_serial(hf_ergo)]
 async fn real_tokenizer_never_encodes_text_to_control_tokens() {
     let files = ResolvedModelFiles::new("Amazon-FMR/Ergo", None)
         .await
