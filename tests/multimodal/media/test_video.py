@@ -825,12 +825,12 @@ def test_video_jpeg_budget_charges_stacked_output(
 
 
 # ------------------ server-side video ceilings ------------------ #
-CEILINGS = {"num_frames": 128, "fps": 2, "max_num_frames": 128, "max_fps": 2}
+CEILINGS = {"num_frames": 128, "fps": 2, "max_num_frames": 128}
 
 
 @pytest.mark.parametrize(
     "request_kwargs",
-    [{"num_frames": 1024}, {"num_frames": -1}, {"fps": 30}, {"fps": 0}],
+    [{"num_frames": 1024}, {"num_frames": -1}, {"num_frames": 0}],
 )
 def test_video_ceiling_rejects_requests_above_it(request_kwargs):
     from vllm.exceptions import VLLMValidationError
@@ -846,15 +846,16 @@ def test_video_ceiling_accepts_requests_within_it_unchanged():
     assert video_io.num_frames == 64
     assert "fps" not in video_io.kwargs
     assert "max_num_frames" not in video_io.kwargs
-    merged = VideoMediaIO.merge_kwargs(CEILINGS, {"fps": 1})
-    assert VideoMediaIO(ImageMediaIO(), **merged).kwargs["fps"] == 1
+    # fps only lowers the sampled frame count, so any fps is accepted.
+    merged = VideoMediaIO.merge_kwargs(CEILINGS, {"fps": 30})
+    assert VideoMediaIO(ImageMediaIO(), **merged).kwargs["fps"] == 30
 
 
 def test_video_ceiling_cannot_be_raised_by_a_request():
     merged = VideoMediaIO.merge_kwargs(
-        CEILINGS, {"num_frames": 100, "max_num_frames": 4096, "max_fps": 60}
+        CEILINGS, {"num_frames": 100, "max_num_frames": 4096}
     )
-    assert merged["max_num_frames"] == 128 and merged["max_fps"] == 2
+    assert merged["max_num_frames"] == 128
 
 
 def test_video_server_defaults_must_respect_ceilings():
