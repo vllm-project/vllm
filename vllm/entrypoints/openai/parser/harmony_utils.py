@@ -25,9 +25,6 @@ from openai_harmony import (
 from vllm import envs
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
 from vllm.exceptions import VLLMValidationError
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
 
 
 def is_function_recipient(
