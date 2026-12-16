@@ -26,6 +26,7 @@ def vqa_ppl_test(
     vllm_extra_kwargs=None,
     tol=PPL_TOL,
     answer_as_string=False,
+    chat_template: str | None = None,
 ):
     dataset = load_dataset("lmms-lab-encoder/llava-bench-in-the-wild", split="train")
 
@@ -76,7 +77,10 @@ def vqa_ppl_test(
         ]
 
         prompt = processor.apply_chat_template(
-            conversation, add_generation_prompt=False, tokenize=False
+            conversation,
+            chat_template=chat_template,
+            add_generation_prompt=False,
+            tokenize=False,
         )
         prompts.append(prompt)
 
