@@ -430,12 +430,34 @@ class TestGenerativeScoringRequestLimits:
     def test_label_token_ids_over_limit_rejected(self):
         from pydantic import ValidationError
 
+        from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
+
         with pytest.raises(ValidationError):
             GenerativeScoringRequest(
                 query="q",
                 items=["a"],
-                label_token_ids=list(range(1025)),
+                label_token_ids=list(range(MAX_LOGPROB_TOKEN_IDS + 1)),
             )
+
+    def test_items_at_limit_accepted(self):
+        from vllm import envs
+
+        request = GenerativeScoringRequest(
+            query="q",
+            items=["a"] * envs.VLLM_MAX_COMPLETION_PROMPTS,
+            label_token_ids=[1],
+        )
+        assert len(request.items) == envs.VLLM_MAX_COMPLETION_PROMPTS
+
+    def test_label_token_ids_at_limit_accepted(self):
+        from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
+
+        request = GenerativeScoringRequest(
+            query="q",
+            items=["a"],
+            label_token_ids=list(range(MAX_LOGPROB_TOKEN_IDS)),
+        )
+        assert len(request.label_token_ids) == MAX_LOGPROB_TOKEN_IDS
 
     def test_within_limits_accepted(self):
         request = GenerativeScoringRequest(

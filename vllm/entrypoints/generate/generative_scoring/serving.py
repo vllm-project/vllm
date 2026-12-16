@@ -31,7 +31,7 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import GenerationError
 from vllm.inputs import EngineInput, tokens_input
 from vllm.logger import init_logger
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils import random_uuid
 
@@ -78,7 +78,7 @@ class GenerativeScoringRequest(OpenAIBaseModel):
     )
     label_token_ids: list[int] = Field(
         ...,
-        max_length=1024,
+        max_length=MAX_LOGPROB_TOKEN_IDS,
         description="List of token IDs to compute probabilities for.",
     )
     apply_softmax: bool = Field(
