@@ -10,6 +10,7 @@ from typing import Any, final
 
 import torch
 
+import vllm.envs as envs
 from vllm.lora.layers import LoRAMapping
 from vllm.lora.ops.torch_ops import lora_grouped_linear as lora_grouped_linear_torch
 from vllm.lora.utils import get_captured_lora_counts
@@ -23,6 +24,8 @@ if HAS_TRITON:
         LoRAKernelMeta,
         fused_moe_lora,
         lora_expand,
+        lora_fused_small,
+        lora_fused_small_supported,
         lora_grouped_linear,
         lora_shrink,
     )
@@ -252,6 +255,29 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             "To minimize overhead, the buffer should be created by "
             ".add_lora_linear() instead of being passed in."
         )
+        # Only outside torch.compile: a traced branch on the token count would
+        # be specialized to the size seen at trace time.
+        if (
+            envs.VLLM_LORA_FUSED_SMALL_BATCH
+            and not torch.compiler.is_compiling()
+            and lora_fused_small_supported(
+                y, x, lora_a_stacked, lora_b_stacked, output_slices
+            )
+        ):
+            meta = self.token_mapping_meta.meta_args(
+                x.size(0), self.lora_config.specialize_active_lora
+            )
+            lora_fused_small(
+                y,
+                x,
+                list(lora_a_stacked),
+                list(lora_b_stacked),
+                meta[0],
+                meta[5],
+                scale,
+                kwargs.get("add_inputs", True),
+            )
+            return
         r = lora_b_stacked[0].size(-1)
         # We set the buffer to be float32 by default, refer to:
         # https://github.com/triton-lang/triton/issues/1387
