@@ -805,13 +805,16 @@ class NemotronShortcutTextModel(nn.Module, EagleModelMixin):
             layers = islice(self.layers, self.start_layer, self.end_layer)
             for i, layer in enumerate(layers, start=self.start_layer):
                 streams = layer(streams)
-                if i + 1 in self.aux_hidden_state_layers:
+                if i + 1 < self.end_layer and i + 1 in self.aux_hidden_state_layers:
                     aux_hidden_states.append(self._read_hidden(streams))
 
             if not get_pp_group().is_last_rank:
                 return IntermediateTensors({"hidden_states": streams})
 
-            hidden_states = self.norm(self._read_hidden(streams))
+            final = self._read_hidden(streams)
+            if self.end_layer in self.aux_hidden_state_layers:
+                aux_hidden_states.append(final)
+            hidden_states = self.norm(final)
 
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
