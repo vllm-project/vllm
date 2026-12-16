@@ -429,10 +429,13 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
 }
 
 
+_BackendKernel = TypeVar("_BackendKernel", bound=type)
+
+
 def _filter_kernels_by_backend(
     backend: str,
-    kernels: list[type],
-) -> list[type]:
+    kernels: list[_BackendKernel],
+) -> list[_BackendKernel]:
     """Prefer matching kernels, falling back to auto by layer type."""
     backend_kernels = _LINEAR_BACKEND_KERNEL_MAP.get(backend, set())
     filtered = [kernel for kernel in kernels if kernel in backend_kernels]
@@ -447,12 +450,12 @@ def _filter_kernels_by_backend(
 
 
 def _resolve_backend_kernels(
-    kernels: list[type],
+    kernels: list[_BackendKernel],
     layer_desc: str,
     *,
     quantization: str,
     compute_capability: int | None = None,
-) -> list[type]:
+) -> list[_BackendKernel]:
     """Apply device priorities and --linear-backend filtering to a kernel list.
 
     When the requested backend has no kernel for this layer type, fall back
@@ -717,30 +720,11 @@ def _quant_scheme_check(
     return check
 
 
-def _check_prefill(kernel, config, decode_key, prefill_key, quantization):
-    """Require both kernels to run the requested formats on one weight layout."""
-    if prefill_key is None:
-        return None
-    if kernel.executed_activation_key(decode_key) != decode_key:
-        return "does not preserve the requested decode format"
-    prefill = kernel.prefill_kernel(prefill_key)
-    if prefill is None or prefill.executed_activation_key(prefill_key) != prefill_key:
-        return f"no shared-weight prefill kernel for {prefill_key}"
-    backend = _get_linear_backend(quantization=quantization)
-    if backend != "auto" and prefill not in _LINEAR_BACKEND_KERNEL_MAP[backend]:
-        return f"{prefill.__name__} does not match --linear-backend={backend}"
-    _, reasons = _first_usable_kernel([prefill], config, prefill_key)
-    return "; ".join(reasons) or None
-
-
 def _first_usable_kernel(
     kernels: list[type[_LinearKernelT]],
     config: Any,
     activation_quant_key: QuantKey | None,
     extra_check: Callable[[type[_LinearKernelT]], str | None] | None = None,
-    *,
-    prefill_key: QuantKey | None = None,
-    quantization: str = "",
 ) -> tuple[type[_LinearKernelT] | None, list[str]]:
     """The first kernel in priority order that is enabled, supported, implements
     `config` and may run `activation_quant_key`, plus why earlier ones were skipped."""
@@ -763,12 +747,6 @@ def _first_usable_kernel(
 
         can_implement, reason = kernel_cls.can_implement(config)
         if not can_implement:
-            failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
-            continue
-
-        if reason := _check_prefill(
-            kernel_cls, config, activation_quant_key, prefill_key, quantization
-        ):
             failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
             continue
 
@@ -819,7 +797,6 @@ def choose_scaled_mm_linear_kernel(
     *,
     quantization: str,
     activation_quant_key: QuantKey | None = None,
-    prefill_key: QuantKey | None = None,
 ) -> type[_KernelT]:
     """Choose a _KernelT that can implement the given config for the
     given compute capability. Attempts to choose the best kernel in terms of
@@ -838,7 +815,6 @@ def choose_scaled_mm_linear_kernel(
             possible kernels.
         quantization: Quantization scheme used to select a backend override.
         activation_quant_key: Activation quantization the layer requests.
-        prefill_key: Optional activation key sharing the decode weight layout.
 
     Raises:
         ValueError: If no kernel can implement the given config.
@@ -857,9 +833,7 @@ def choose_scaled_mm_linear_kernel(
             failure_reason = (
                 _check_activation_fallback(force_kernel, activation_quant_key) or ""
             )
-            if not failure_reason and not _check_prefill(
-                force_kernel, config, activation_quant_key, prefill_key, quantization
-            ):
+            if not failure_reason:
                 return force_kernel
 
         logger.info_once(
@@ -886,10 +860,6 @@ def choose_scaled_mm_linear_kernel(
         if is_supported_and_can_implement:
             fallback_reason = _check_activation_fallback(kernel, activation_quant_key)
             if fallback_reason is None:
-                fallback_reason = _check_prefill(
-                    kernel, config, activation_quant_key, prefill_key, quantization
-                )
-            if fallback_reason is None:
                 return kernel
             failure_reason = fallback_reason
         failure_reason_list.append(failure_reason)
@@ -909,7 +879,6 @@ def init_fp8_linear_kernel(
     force_kernel: type[Fp8LinearKernel] | None = None,
     module_name: str | None = None,
     activation_scale_ue8m0: bool = False,
-    prefill_key: QuantKey | None = None,
 ) -> Fp8LinearKernel | Fp8BlockLinearKernel:
     # TODO: migrate to oracle base method.
     if LinearKernelOracle.maybe_skip_for_requantization_source():
@@ -938,7 +907,6 @@ def init_fp8_linear_kernel(
             config=scaled_mm_linear_kernel_config,
             possible_kernels=_POSSIBLE_FP8_BLOCK_KERNELS,  # type: ignore[misc]
             quantization="fp8_block_w8a8",
-            prefill_key=prefill_key,
             force_kernel=force_kernel,
             activation_quant_key=activation_quant_key,
         )
@@ -978,7 +946,6 @@ def init_fp8_linear_kernel(
             config=scaled_mm_linear_kernel_config,
             possible_kernels=_POSSIBLE_FP8_KERNELS,  # type: ignore[arg-type]
             quantization="fp8_w8a8",
-            prefill_key=prefill_key,
             force_kernel=force_kernel,
             activation_quant_key=activation_quant_key,
         )
@@ -1060,9 +1027,7 @@ def init_int8_linear_kernel(
 
 
 def choose_mp_linear_kernel(
-    config: MPLinearLayerConfig,
-    compute_capability: int | None = None,
-    prefill_key: QuantKey | None = None,
+    config: MPLinearLayerConfig, compute_capability: int | None = None
 ) -> type[MPLinearKernel]:
     """Choose an MPLinearKernel that can implement the given config for the given
      compute capability. Attempts to choose the best kernel in terms of
@@ -1074,7 +1039,6 @@ def choose_mp_linear_kernel(
         compute_capability (Optional[int], optional): The compute capability of
             the target device, if None uses `current_platform` to get
             the compute capability. Defaults to None.
-        prefill_key: Optional activation key sharing the decode weight layout.
 
     Raises:
         ValueError: If no kernel can implement the given config.
@@ -1124,11 +1088,6 @@ def choose_mp_linear_kernel(
 
         can_implement, failure_reason = kernel.can_implement(config)
         if can_implement:
-            if reason := _check_prefill(
-                kernel, config, None, prefill_key, "mixed_precision"
-            ):
-                failure_reasons.append(f"{kernel.__name__}: {reason}")
-                continue
             logger.debug_once("Using %s for mixed-precision linear", kernel.__name__)
             return kernel
         else:
@@ -1147,7 +1106,6 @@ def init_mxfp8_linear_kernel(
     weight_shape: tuple[int, int],
     bmm_batch_size: int | None = None,
     activation_quant_key: QuantKey | None = kMxfp8Dynamic,
-    prefill_key: QuantKey | None = None,
 ) -> Mxfp8LinearKernel:
     """Select and instantiate the best MXFP8 linear kernel for the
     current platform and `(N, K)` weight shape.
@@ -1198,8 +1156,6 @@ def init_mxfp8_linear_kernel(
         config,
         activation_quant_key,
         _quant_scheme_check(kMxfp8Static, activation_quant_key),
-        prefill_key=prefill_key,
-        quantization="mxfp8",
     )
     if kernel_cls is not None:
         logger.debug_once("Using %s for MXFP8 GEMM", kernel_cls.__name__)
@@ -1350,7 +1306,6 @@ def init_wfp8_a16_linear_kernel(
     out_dtype: torch.dtype,
     force_kernel: type[Fp8LinearKernel] | None = None,
     module_name: str | None = None,
-    prefill_key: QuantKey | None = None,
 ) -> Fp8LinearKernel:
     # TODO: migrate to oracle base method.
     if LinearKernelOracle.maybe_skip_for_requantization_source():
@@ -1368,7 +1323,6 @@ def init_wfp8_a16_linear_kernel(
         config,
         _POSSIBLE_WFP8A16_KERNELS,
         quantization="w8a16_fp8",
-        prefill_key=prefill_key,
         force_kernel=force_kernel,
     )
 
@@ -1387,16 +1341,14 @@ def init_wfp8_a16_linear_kernel(
 
 
 def init_nvfp4_linear_kernel(
-    use_a16: bool = False,
-    act_dtype: torch.dtype | None = None,
-    prefill_key: QuantKey | None = None,
+    use_a16: bool = False, act_dtype: torch.dtype | None = None, *, shared: bool = False
 ) -> NvFp4LinearKernel:
     """Select and instantiate the best NVFP4 linear kernel for the
     current platform.
 
     Args:
+        shared: Require a shareable layout and exact activation precision.
         use_a16: Weight-only (W4A16) instead of W4A4.
-        prefill_key: Optional activation key sharing the decode weight layout.
         act_dtype: Activation dtype of a W4A16 layer, so that BF16-only
             kernels are skipped for FP16 models. None if unknown.
 
@@ -1445,7 +1397,7 @@ def init_nvfp4_linear_kernel(
                 linear_backend,
                 bi_backend,
             )
-    elif linear_backend == "auto" and use_a16 and prefill_key is None:
+    elif linear_backend == "auto" and use_a16 and not shared:
         _cc = current_platform.get_device_capability()
         compute_capability = _cc.to_int() if _cc is not None else None
         # Weight-only: prefer FlashInfer CuTe-DSL W4A16 on SM100/103,
@@ -1462,8 +1414,8 @@ def init_nvfp4_linear_kernel(
         elif not prefers_humming(compute_capability):
             force_kernel = MarlinNvFp4LinearKernel
 
-    if prefill_key is not None and force_kernel is not None:
-        raise ValueError("Disaggregated NVFP4 does not support batch invariance")
+    if shared and force_kernel is not None:
+        raise ValueError("Batch-invariant NVFP4 kernels cannot share prepared weights")
     if force_kernel is not None:
         if use_a16 and force_kernel not in a16_kernels:
             raise ValueError(f"{force_kernel.__name__} does not support W4A16")
@@ -1484,6 +1436,23 @@ def init_nvfp4_linear_kernel(
     if use_a16:
         possible = [kernel for kernel in possible if kernel in a16_kernels]
 
+    activation = None if use_a16 else kNvfp4Dynamic
+    if shared:
+        possible = [
+            kernel
+            for kernel in possible
+            if kernel.shared_weight_layout() is not None
+            and kernel.executed_activation_key(activation) == activation
+            and (
+                linear_backend == "auto"
+                or kernel in _LINEAR_BACKEND_KERNEL_MAP[linear_backend]
+            )
+        ]
+        if not possible:
+            raise ValueError(
+                f"No shared-weight {quantization} kernel for {linear_backend}"
+            )
+
     # Apply --linear-backend filtering when set.
     possible = _resolve_backend_kernels(
         possible,
@@ -1491,13 +1460,7 @@ def init_nvfp4_linear_kernel(
         quantization=quantization,
     )
 
-    kernel_cls, failure_reasons = _first_usable_kernel(
-        possible,
-        config,
-        None if use_a16 else kNvfp4Dynamic,
-        prefill_key=prefill_key,
-        quantization=quantization,
-    )
+    kernel_cls, failure_reasons = _first_usable_kernel(possible, config, activation)
     if kernel_cls is not None:
         if kernel_cls is EmulationNvFp4LinearKernel and failure_reasons:
             logger.warning_once(

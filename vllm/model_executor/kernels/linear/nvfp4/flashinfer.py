@@ -14,7 +14,6 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
-    kFp8DynamicTokenSym,
     kNvfp4Dynamic,
 )
 from vllm.model_executor.utils import replace_parameter
@@ -34,16 +33,10 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
     """BF16 x NVFP4 GEMM via FlashInfer's CuTe-DSL backend."""
 
     @classmethod
-    def prefill_kernel(cls, key: QuantKey):
-        # SM12x CuTe repacks the weights. SM100 only changes the scale view.
-        if not current_platform.is_device_capability_family(100):
-            return None
-        if key == kNvfp4Dynamic:
-            return FlashInferCuteDslNvFp4LinearKernel
-        if key == kFp8DynamicTokenSym:
-            from .fp8 import TritonNvFp4FP8LinearKernel
-
-            return TritonNvFp4FP8LinearKernel
+    def shared_weight_layout(cls):
+        # SM12x repacks weights. SM100 only changes the scale view.
+        if current_platform.is_device_capability_family(100):
+            return "cutedsl_nvfp4"
         return None
 
     @classmethod
@@ -132,6 +125,10 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 
 class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's cutedsl backend."""
+
+    @classmethod
+    def shared_weight_layout(cls):
+        return "cutedsl_nvfp4"
 
     def input_quant_key(self) -> QuantKey | None:
         return kNvfp4Dynamic

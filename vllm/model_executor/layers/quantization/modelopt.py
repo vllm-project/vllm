@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable, Hashable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from fnmatch import fnmatch
 from typing import Any, cast
@@ -3171,7 +3171,7 @@ def select_linear_kernel(
     rt: RuntimeDtypes,
     weight_shape: tuple[int, int] | None = None,
     ctx: CkptCtx | None = None,
-    prefill_key: QuantKey | None = None,
+    shared: bool = False,
 ):
     """Thin family dispatcher on the weight key: nvfp4 / mxfp8 / int8 / fp8."""
     w = spec.weight
@@ -3189,23 +3189,24 @@ def select_linear_kernel(
             group_size=ctx.group_size,
             zero_points=False,
         )
-        return choose_mp_linear_kernel(config, prefill_key=prefill_key)(
+        return choose_mp_linear_kernel(config)(
             config, w_q_param_name="weight", w_s_param_name="weight_scale"
         )
     if w.dtype == FP4_DTYPE:
         # W4A16 (activation is None) → use_a16=True, auto prefers FlashInfer
         # CuTe-DSL backend on SM100/103 when available and Marlin otherwise,
         # and honors --linear-backend (#50273); W4A4 → use_a16=False.
-        if prefill_key is not None and ctx is not None and ctx.group_size != 16:
+        if spec.activation not in (None, kNvfp4Dynamic):
+            raise ValueError(f"Unsupported NVFP4 activation: {spec.activation}")
+        if shared and ctx is not None and ctx.group_size != 16:
             raise ValueError("Shared NVFP4 weights require group_size=16")
         return init_nvfp4_linear_kernel(
-            act_dtype=rt.input_dtype if prefill_key is not None else None,
             use_a16=spec.activation is None,
-            prefill_key=prefill_key,
+            act_dtype=rt.input_dtype if shared else None,
+            shared=shared,
         )
     if w.scale.dtype == MXFP8_SCALE_DTYPE:
         return init_mxfp8_linear_kernel(
-            prefill_key=prefill_key,
             weight_shape=weight_shape or layer.weight.shape,
             bmm_batch_size=getattr(layer, "bmm_batch_size", None),
             activation_quant_key=spec.activation,
@@ -3215,7 +3216,6 @@ def select_linear_kernel(
         # W8A16_FP8: a weight-only FP8 kernel (Humming, FP8 Marlin), which
         # expands the FP8 weights in the GEMM and takes 16-bit activations.
         return init_wfp8_a16_linear_kernel(
-            prefill_key=prefill_key,
             # KFp8StaticTensor.process expands the scales to one per channel.
             weight_quant_key=kFp8StaticChannelSym,
             # The FP8 kernel base class needs an activation key; the W8A16
@@ -3230,7 +3230,6 @@ def select_linear_kernel(
     # and needs a real key.
     assert isinstance(act, QuantKey), f"fp8 needs an activation key, got {act!r}"
     return init_fp8_linear_kernel(
-        prefill_key=prefill_key,
         activation_quant_key=act,
         weight_quant_key=w,
         input_dtype=rt.input_dtype,
@@ -3380,13 +3379,16 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.out_dtype = dtype
         self.input_dtype = dtype
         self.kernel: Any = None
-        self.uses_disaggregated_quantization = False
-        self.prefill_key: QuantKey | None = None
+        self.prefill_spec: QuantSpec | None = None
         self.prefill_kernel: Any = None
 
     @property
+    def uses_disaggregated_quantization(self) -> bool:
+        return self.prefill_spec is not None
+
+    @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        if self.prefill_key is not None:
+        if self.prefill_spec is not None:
             return False
         w = self.spec.weight
         return isinstance(w, QuantKey) and (
@@ -3436,26 +3438,42 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.fmt.extra_weights(layer, shapes, self.ctx, weight_loader)
 
         rt = RuntimeDtypes(
-            params_dtype if self.prefill_key is not None else self.input_dtype,
+            params_dtype if self.prefill_spec is not None else self.input_dtype,
             self.out_dtype,
         )
-        self.kernel = select_linear_kernel(
-            self.spec,
-            layer,
-            rt,
-            weight_shape=self.fmt.kernel_weight_shape(layer),
-            ctx=self.ctx,
-            prefill_key=self.prefill_key,
-        )
-        if self.prefill_key is not None:
+
+        def select(spec):
+            return select_linear_kernel(
+                spec,
+                layer,
+                rt,
+                weight_shape=self.fmt.kernel_weight_shape(layer),
+                ctx=self.ctx,
+                shared=self.prefill_spec is not None,
+            )
+
+        self.kernel = select(self.spec)
+        if self.prefill_spec is not None:
             from .utils.phase_split import register_phase_linear
 
-            cls = self.kernel.prefill_kernel(self.prefill_key)
-            if cls is None:
+            layout = self.kernel.shared_weight_layout()
+            if layout is None:
                 raise ValueError(
-                    f"{layer.prefix}: no prefill kernel for {self.prefill_key}"
+                    f"{layer.prefix}: {type(self.kernel).__name__} cannot share weights"
                 )
-            self.prefill_kernel = cls(self.kernel.config)
+            self.prefill_kernel = select(self.prefill_spec)
+            if (
+                self.prefill_kernel.shared_weight_layout() != layout
+                or self.kernel.executed_activation_key(self.spec.activation)
+                != self.spec.activation
+                or self.prefill_kernel.executed_activation_key(
+                    self.prefill_spec.activation
+                )
+                != self.prefill_spec.activation
+            ):
+                raise ValueError(
+                    f"{layer.prefix}: incompatible prefill and decode kernels"
+                )
             register_phase_linear(layer)
         if self.spec.weight == kInt8Static and isinstance(
             self.kernel, MarlinLinearKernel
@@ -3464,7 +3482,7 @@ class ModelOptLinearMethod(LinearMethodBase):
             # Register it before processed tensors are attached so the daemon's
             # runtime handle has a destination in the meta model as well.
             layer.register_parameter("w_zp", marlin_make_empty(layer.weight.device))
-        if self.prefill_key is None:
+        if self.prefill_spec is None:
             expose_input_quant_key(layer, self.kernel)
         layer.fp8_weight_only = (
             self.spec.weight == kFp8StaticTensorSym and self.spec.activation is None
@@ -3495,10 +3513,10 @@ class ModelOptLinearMethod(LinearMethodBase):
                 assert isinstance(self.kernel, MarlinLinearKernel)
                 self.kernel.w_zp_name = "w_zp"
             return
-        if self.prefill_key == kNvfp4Dynamic:
+        if self.prefill_spec is not None and self.akey is SCHEME_FOR[kNvfp4Dynamic]:
             scale = layer.input_scale
             if not (torch.isfinite(scale) & (scale > 0)).all():
-                raise ValueError(f"{layer.prefix}: NVFP4 prefill requires input_scale")
+                raise ValueError(f"{layer.prefix}: NVFP4 requires input_scale")
         self.fmt.pre_process(layer)
         self.wkey.process(layer, WEIGHT)
         if self.akey:
@@ -3523,7 +3541,11 @@ class ModelOptLinearMethod(LinearMethodBase):
             ):
                 refill_derived(layer, name, src.detach().clone())
             layer._nvfp4_group_size_for_gather = self.ctx.group_size
-        self.kernel.process_weights_after_loading(layer)
+        # The weight-only kernel also prepares its execution plan.
+        owner = self.kernel
+        if self.prefill_spec is not None and self.prefill_spec.activation is None:
+            owner = self.prefill_kernel
+        owner.process_weights_after_loading(layer)
 
     def dequantize_weight(self, layer: torch.nn.Module) -> torch.Tensor:
         """Reconstruct serialized weights for online requantization."""
@@ -3649,8 +3671,10 @@ def resolve(algo: str, subcfg, prefix: str):
 LINEAR_METHOD_BUILDERS: dict[str, Callable[..., LinearMethodBase]] = {}
 
 
-def prefill_quant_key(name: str) -> QuantKey:
+def prefill_quant_key(name: str) -> QuantKey | None:
     """Map ModelOpt activation aliases and vLLM activation names."""
+    if name.upper() in ("BF16", "A16"):
+        return None
     key = {"NVFP4": kNvfp4Dynamic, "FP8": kFp8DynamicTokenSym}.get(
         name.upper(), QUANT_KEY_NAMES.get(name.lower())
     )
@@ -3678,9 +3702,9 @@ def build_linear_method(
     if prefill is not None:
         key = prefill_quant_key(prefill)
         if key != spec.activation:
-            method.uses_disaggregated_quantization = True
-            method.prefill_key = key
-            method.akey = SCHEME_FOR[key]
+            method.prefill_spec = replace(spec, activation=key)
+            if key is not None:
+                method.akey = SCHEME_FOR[key]
             if key == kNvfp4Dynamic and method.fmt is _DROP_INPUT_SCALE:
                 method.fmt = FormatScheme()
     return method

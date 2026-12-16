@@ -7,11 +7,7 @@ import torch
 
 from vllm._custom_ops import scaled_fp4_quant
 from vllm.config import get_current_vllm_config
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    QuantKey,
-    kFp8DynamicTokenSym,
-    kNvfp4Dynamic,
-)
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.utils.b12x import (
@@ -61,6 +57,10 @@ def _apply_b12x_nvfp4_linear(
 
 class B12xNvFp4LinearKernel(NvFp4LinearKernel):
     """ModelOpt NVFP4 linear through the native B12X SM120 dense GEMM."""
+
+    @classmethod
+    def shared_weight_layout(cls):
+        return "b12x_nvfp4"
 
     @classmethod
     def is_supported(
@@ -150,16 +150,6 @@ class B12xNvFp4LinearKernel(NvFp4LinearKernel):
 
 class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
     """BF16 x NVFP4 GEMM without activation quantization."""
-
-    @classmethod
-    def prefill_kernel(cls, key: QuantKey):
-        if key == kNvfp4Dynamic:
-            return B12xNvFp4LinearKernel
-        if key == kFp8DynamicTokenSym:
-            from .fp8 import TritonNvFp4FP8LinearKernel
-
-            return TritonNvFp4FP8LinearKernel
-        return None
 
     @classmethod
     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:

@@ -2444,12 +2444,12 @@ def test_modelopt_w8a16_fp8_keeps_fused_shard_scales(
         assert layer.weight_scale.item() == 2.0
 
 
-@pytest.mark.parametrize("activation", ["NVFP4", "FP8"])
+@pytest.mark.parametrize("prefill_fp4", [True, False])
 @torch.inference_mode()
-def test_modelopt_disaggregated_prefill(activation, dist_init, workspace_init):
+def test_modelopt_disaggregated_prefill(prefill_fp4, dist_init, workspace_init):
     """Interleaved prompt rows use the requested precision on the same weights."""
     from tests.kernels.quantization.nvfp4_utils import dequantize_nvfp4_to_dtype
-    from vllm._custom_ops import scaled_fp4_quant, scaled_fp8_quant
+    from vllm._custom_ops import scaled_fp4_quant
     from vllm.model_executor.layers.linear import ReplicatedLinear
 
     if not current_platform.is_cuda() or not (
@@ -2459,9 +2459,9 @@ def test_modelopt_disaggregated_prefill(activation, dist_init, workspace_init):
         pytest.skip("Requires a Blackwell NVFP4 kernel")
 
     recipe = {
-        "quant_algo": "W4A16_NVFP4",
+        "quant_algo": "W4A16_NVFP4" if prefill_fp4 else "NVFP4",
         "group_size": 16,
-        "input_quant_algo": activation,
+        "input_quant_algo": "NVFP4" if prefill_fp4 else "BF16",
     }
     quant = ModelOptMixedPrecisionConfig.from_config(
         {
@@ -2486,8 +2486,7 @@ def test_modelopt_disaggregated_prefill(activation, dist_init, workspace_init):
         layer.weight.random_(0, 256)
         layer.weight_scale.copy_(torch.rand(256, 32) + 0.5)
         layer.weight_scale_2.fill_(0.125)
-        if activation == "NVFP4":
-            layer.input_scale.fill_(1 / 448)
+        layer.input_scale.fill_(1 / 448)
         weight = dequantize_nvfp4_to_dtype(
             layer.weight,
             layer.weight_scale,
@@ -2502,16 +2501,9 @@ def test_modelopt_disaggregated_prefill(activation, dist_init, workspace_init):
         with set_forward_context(None, config, phase_order=order, num_prefill_rows=4):
             result, _ = layer(x)
         ref = x.float()
-        if activation == "NVFP4":
-            packed, scales = scaled_fp4_quant(x[1::2].contiguous(), torch.tensor(448.0))
-            ref[1::2] = dequantize_nvfp4_to_dtype(
-                packed, scales, 448, torch.float32, "cuda"
-            )
-        else:
-            packed, scales = scaled_fp8_quant(
-                x[1::2].contiguous(), use_per_token_if_dynamic=True
-            )
-            ref[1::2] = packed.float() * scales
+        fp4 = slice(int(prefill_fp4), None, 2)
+        packed, scales = scaled_fp4_quant(x[fp4].contiguous(), torch.tensor(448.0))
+        ref[fp4] = dequantize_nvfp4_to_dtype(packed, scales, 448, torch.float32, "cuda")
         expected = ref @ weight.T
         for rows in (slice(1, None, 2), slice(None, None, 2)):
             assert (result[rows].float() - expected[rows]).norm() < 0.01 * expected[

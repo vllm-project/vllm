@@ -45,10 +45,11 @@ following `quantization.quant_algo` values:
 
 With `--enable-disaggregated-quantization`, a `MIXED_PRECISION` linear layer
 can request a different prefill format. For example, use
-`{"quant_algo": "W4A16_NVFP4", "group_size": 16, "input_quant_algo": "FP8"}`
-for dynamic per-token FP8 prefill and BF16 decode. Use `"NVFP4"` for FP4
-prefill with a calibrated `input_scale`. Both kernels must accept the same
-packed weights. The default ignores `input_quant_algo`. Changing activation
+`{"quant_algo": "W4A16_NVFP4", "group_size": 16, "input_quant_algo": "NVFP4"}`
+for NVFP4 prefill with a calibrated `input_scale` and BF16 decode.
+For BF16 prefill and FP4 decode, use `"quant_algo": "NVFP4"` and
+`"input_quant_algo": "BF16"`. Initialization fails if the selected kernels cannot execute both formats
+on the same packed weights. The default ignores `input_quant_algo`. Changing activation
 precision can reduce accuracy.
 
 For per-tensor `FP8`, vLLM converts E4M3FN weights and scales to E4M3FNUZ

@@ -122,8 +122,8 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
     """Base class of every quantized linear kernel."""
 
     @classmethod
-    def prefill_kernel(cls, key: QuantKey) -> type["LinearKernel"] | None:
-        """Return a kernel that accepts this kernel's prepared weights unchanged."""
+    def shared_weight_layout(cls) -> str | None:
+        """Kernels with the same layout can read one set of prepared weights."""
         return None
 
     def __init__(self, config: _LinearConfigT) -> None:
