@@ -134,9 +134,8 @@ class KVConnector:
     def reset_capture_state(self) -> None:
         pass
 
-    def set_kv_integrity_checker(self, checker: "KVIntegrityChecker") -> None:
-        """Have `checker` record the KV that the connector loads."""
-        pass
+    def set_kv_integrity_checker(self, checker: "KVIntegrityChecker | None") -> None:
+        """Have `checker`, if any, record the KV that the connector loads."""
 
 
 class ActiveKVConnector(KVConnector):
@@ -283,7 +282,7 @@ class ActiveKVConnector(KVConnector):
     def reset_capture_state(self) -> None:
         self.kv_connector.reset_capture_state()
 
-    def set_kv_integrity_checker(self, checker: "KVIntegrityChecker") -> None:
+    def set_kv_integrity_checker(self, checker: "KVIntegrityChecker | None") -> None:
         self._kv_integrity = checker
 
     def post_forward(

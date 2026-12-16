@@ -68,7 +68,7 @@ class KVLoadTracker:
 def discard_corrupted_kv(
     kv_cache_manager: KVCacheManager,
     requests: Mapping[str, Request],
-    corrupted_kv: dict[str, int],
+    corrupted_kv: dict[str, int] | None,
 ) -> set[str]:
     """Evict KV that changed after it was written, or was computed from such
     KV, from the prefix cache, and return the requests holding any of it.
@@ -82,8 +82,9 @@ def discard_corrupted_kv(
     partial prefix cache hit copied, and Mamba states. So everything cached for
     the requests' tokens from there on is evicted.
     """
-    if not (corrupted_kv := {r: p for r, p in corrupted_kv.items() if r in requests}):
-        # Only from steps in flight when the requests were failed.
+    # Requests that are gone were failed while this step was in flight.
+    pending = [(r, pos) for r, pos in (corrupted_kv or {}).items() if r in requests]
+    if not pending:
         return set()
     # HiSparse host groups have their own block pool.
     kv_cache_groups = kv_cache_manager.kv_cache_config.kv_cache_groups
@@ -103,7 +104,6 @@ def discard_corrupted_kv(
 
     first_bad_pos: dict[str, int] = {}
     bad_block_ids: set[int] = set()
-    pending = list(corrupted_kv.items())
     while pending:
         req_id, pos = pending.pop()
         if first_bad_pos.get(req_id, pos + 1) <= pos:

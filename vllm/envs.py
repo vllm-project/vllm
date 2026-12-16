@@ -2161,9 +2161,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Debug check for KV cache contents changing after they were written (e.g.
     # stray RDMA writes): the number of 4-byte samples of each token's KV kept
     # in a device-side mirror and verified after each step. Mismatches are
-    # logged as errors, and requests that read changed KV (or KV computed from
-    # it) are failed and that KV is evicted from the prefix cache. 0 disables
-    # it.
+    # logged, the requests that read changed KV are failed, and that KV is
+    # evicted from the prefix cache. 0 disables it.
     "VLLM_KV_INTEGRITY_CHECK_SAMPLES": lambda: int(
         os.getenv("VLLM_KV_INTEGRITY_CHECK_SAMPLES", "0")
     ),

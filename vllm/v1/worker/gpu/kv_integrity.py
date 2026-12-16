@@ -71,7 +71,6 @@ _SUPPORTED_MANAGERS = (
 _MAX_RECORDS = 16
 # row, group, block, token in block, sample, expected, actual
 _RECORD_WIDTH = 7
-_NUM_RESULT_BUFFERS = 4
 _NO_MISMATCH = 2**31 - 1
 
 
@@ -84,12 +83,9 @@ class _GroupMirror:
     dcp: tuple[int, int]
     # [num_blocks, block_size * K] samples.
     mirror: torch.Tensor
-    # Per (token in block, sample), flattened: where the sample is read from.
-    # Byte address of slot s: off + (s // n) * sb + (s % n) * sn.
-    off: torch.Tensor
-    sb: torch.Tensor
-    sn: torch.Tensor
-    n: torch.Tensor
+    # [block_size * K, 4]: where each sample is read from, as (off, sb, sn, n).
+    # The byte address for slot s is off + (s // n) * sb + (s % n) * sn.
+    layout: torch.Tensor
     # Whether every sample address is 4-byte aligned (one 32-bit load).
     aligned: bool
 
@@ -100,7 +96,6 @@ class KVIntegrityChecker:
         base: torch.Tensor,
         groups: list[_GroupMirror],
         num_samples: int,
-        max_num_reqs: int,
         report_failures: bool,
         pcp_manager: "PCPManager | None",
         cp_interleave: int,
@@ -118,50 +113,34 @@ class KVIntegrityChecker:
             if group.world_size > 1
         ]
         device = base.device
-        # Per request (and per row of a PCP rank's batch, of which a request has
-        # up to two): the first token position whose KV changed.
-        self.first_bad_pos = torch.empty(max_num_reqs, dtype=torch.int32, device=device)
-        self.row_first_bad_pos = (
-            self.first_bad_pos
-            if pcp_manager is None
-            else torch.empty(2 * max_num_reqs, dtype=torch.int32, device=device)
-        )
         # The last checked step's first_bad_pos on the host, and its requests.
         self._step_results: tuple[torch.Tensor, list[str]] | None = None
         # Block IDs, per KV cache group, of async loads in progress, and of the
         # loads that the next check records.
         self._loading: dict[str, list[list[int]]] = {}
         self._loads_to_record: list[list[list[int]]] = []
-        # [mismatches in the current step, mismatches in total]. The total is
-        # never reset, so dropping a step's readback loses only its details.
-        self.counts = torch.zeros(2, dtype=torch.int64, device=device)
-        self.step_count = self.counts[:1]
+        # The number of mismatches in the current step, and the first ones.
+        self.num_bad = torch.zeros(1, dtype=torch.int64, device=device)
         self.records = torch.zeros(
             _MAX_RECORDS, _RECORD_WIDTH, dtype=torch.int64, device=device
         )
-        self._host_counts = [
-            torch.zeros_like(self.counts, device="cpu", pin_memory=True)
-            for _ in range(_NUM_RESULT_BUFFERS)
-        ]
-        self._host_records = [
-            torch.zeros_like(self.records, device="cpu", pin_memory=True)
-            for _ in range(_NUM_RESULT_BUFFERS)
-        ]
-        self._pending: deque[tuple[int, torch.cuda.Event, list[str]]] = deque()
-        self._step = 0
+        # Host copies of these for steps in flight, and the steps' requests.
+        self._pending: deque[
+            tuple[torch.cuda.Event, torch.Tensor, torch.Tensor, list[str]]
+        ] = deque()
         self.total_mismatches = 0
 
     def warmup(self) -> None:
         """Compile the kernels with empty inputs: the checker is created after
         model warmup, whose steps read context they never wrote."""
-        i32 = torch.zeros(2, dtype=torch.int32, device=self.base.device)
-        slots = torch.zeros(1, dtype=torch.int64, device=self.base.device)
+        zeros = torch.zeros(2, dtype=torch.int32, device=self.base.device)
+        first_bad_pos = self._no_mismatches(1)
         for g in self.groups:
-            self._verify(g, i32.view(1, 2), i32, i32, 1)
-            self._record(g, slots, 0)
+            self._verify(g, zeros.view(1, 2), zeros, zeros, first_bad_pos)
+            self._record(g, zeros[:1].long())
         if self.report_failures:
             # Set up the communicators outside serving.
-            self._reduce_across_ranks(self.first_bad_pos[:1])
+            self._reduce_across_ranks(first_bad_pos)
         torch.accelerator.synchronize()
 
     def bind_loads(self, loads: KVLoads) -> None:
@@ -207,52 +186,47 @@ class KVIntegrityChecker:
             for g in self.groups:
                 g.mirror.index_copy_(0, dst, g.mirror.index_select(0, src))
 
-        num_reqs = input_batch.num_reqs
-        self.step_count.zero_()
-        row_first_bad_pos = self.row_first_bad_pos[:num_reqs].fill_(_NO_MISMATCH)
+        self.num_bad.zero_()
+        # Per request, or per row of a PCP rank's batch.
+        first_bad_pos = self._no_mismatches(input_batch.num_reqs)
         for g in self.groups:
             # Record first: a request's context can include slots another
             # request wrote in this step (blocks are cached when scheduled).
-            self._record(g, slot_mappings[g.group_id], slot_mappings.shape[1])
+            self._record(g, slot_mappings[g.group_id])
             self._verify(
                 g,
                 block_tables[g.group_id],
                 input_batch.seq_lens,
                 input_batch.query_start_loc,
-                num_reqs,
+                first_bad_pos,
             )
 
         if self.report_failures:
             req_ids = input_batch.req_ids
-            first_bad_pos = row_first_bad_pos
             if self.pcp_manager is not None:
                 # From this rank's rows to the requests of the whole batch.
                 req_ids = self.pcp_manager.global_batch.req_ids
                 index = {req_id: i for i, req_id in enumerate(req_ids)}
                 rows = np.array([index[r] for r in input_batch.req_ids], np.int64)
-                first_bad_pos = self.first_bad_pos[: len(req_ids)].fill_(_NO_MISMATCH)
-                first_bad_pos.scatter_reduce_(
+                first_bad_pos = self._no_mismatches(len(req_ids)).scatter_reduce_(
                     0,
                     async_tensor_h2d(rows, device=self.base.device),
-                    row_first_bad_pos,
+                    first_bad_pos,
                     "amin",
                 )
             self._reduce_across_ranks(first_bad_pos)
-            self._step_results = (
-                first_bad_pos.to("cpu", non_blocking=True),
-                list(req_ids),
-            )
+            self._step_results = first_bad_pos.to("cpu", non_blocking=True), req_ids
 
-        if len(self._pending) == _NUM_RESULT_BUFFERS:
-            # Reuse the oldest buffer rather than wait for it.
-            self._pending.popleft()
-        buf = self._step % _NUM_RESULT_BUFFERS
-        self._step += 1
-        self._host_counts[buf].copy_(self.counts, non_blocking=True)
-        self._host_records[buf].copy_(self.records, non_blocking=True)
+        num_bad = self.num_bad.to("cpu", non_blocking=True)
+        records = self.records.to("cpu", non_blocking=True)
         event = torch.cuda.Event()
         event.record()
-        self._pending.append((buf, event, list(input_batch.req_ids)))
+        self._pending.append((event, num_bad, records, input_batch.req_ids))
+
+    def _no_mismatches(self, num_rows: int) -> torch.Tensor:
+        return torch.full(
+            (num_rows,), _NO_MISMATCH, dtype=torch.int32, device=self.base.device
+        )
 
     def _reduce_across_ranks(self, first_bad_pos: torch.Tensor) -> None:
         for group in self.replica_groups:
@@ -288,24 +262,21 @@ class KVIntegrityChecker:
         block_table: torch.Tensor,
         seq_lens: torch.Tensor,
         query_start_loc: torch.Tensor,
-        num_reqs: int,
+        first_bad_pos: torch.Tensor,
     ) -> None:
-        _verify_kernel[(num_reqs, 16)](
+        _verify_kernel[(len(first_bad_pos), 16)](
             block_table,
             block_table.stride(0),
             seq_lens,
             query_start_loc,
             self.base,
             g.mirror,
-            g.off,
-            g.sb,
-            g.sn,
-            g.n,
+            g.layout,
             g.block_size,
             g.group_id,
-            self.counts,
+            self.num_bad,
             self.records,
-            self.row_first_bad_pos,
+            first_bad_pos,
             *g.dcp,
             self.cp_interleave,
             MAX_RECORDS=_MAX_RECORDS,
@@ -322,20 +293,15 @@ class KVIntegrityChecker:
                 )
                 tokens = torch.arange(g.block_size, device=self.base.device)
                 slots = (blocks[:, None] * g.block_size + tokens).flatten()
-                self._record(g, slots, len(slots))
+                self._record(g, slots)
 
-    def _record(
-        self, g: _GroupMirror, slot_mapping: torch.Tensor, num_tokens: int
-    ) -> None:
-        _record_kernel[(max(triton.cdiv(num_tokens, 256), 1),)](
-            slot_mapping,
-            num_tokens,
+    def _record(self, g: _GroupMirror, slots: torch.Tensor) -> None:
+        _record_kernel[(triton.cdiv(len(slots), 256),)](
+            slots,
+            len(slots),
             self.base,
             g.mirror,
-            g.off,
-            g.sb,
-            g.sn,
-            g.n,
+            g.layout,
             g.block_size,
             K=self.num_samples,
             ALIGNED=g.aligned,
@@ -349,38 +315,29 @@ class KVIntegrityChecker:
 
     def _poll(self, block: bool) -> None:
         while self._pending:
-            buf, event, req_ids = self._pending[0]
+            event, num_bad, records, req_ids = self._pending[0]
             if block:
                 event.synchronize()
             elif not event.query():
                 return
             self._pending.popleft()
-            step_count, total = self._host_counts[buf].tolist()
-            if total > self.total_mismatches:
-                records = self._host_records[buf].numpy()
-                self._report(total, step_count, records, req_ids)
-
-    def _report(
-        self, total: int, step_count: int, records: np.ndarray, req_ids: list[str]
-    ) -> None:
-        count = total - self.total_mismatches
-        self.total_mismatches = total
-        details = [
-            f"req={req_ids[row]} group={group} block={block} token={token} "
-            f"sample={k} expected={expected & 0xFFFFFFFF:#010x} "
-            f"actual={actual & 0xFFFFFFFF:#010x}"
-            for row, group, block, token, k, expected, actual in records[
-                : min(step_count, _MAX_RECORDS)
-            ].tolist()
-        ]
-        logger.error(
-            "KV cache integrity check: %d sampled KV value(s) changed since "
-            "they were written (%d in total so far). First mismatches of the "
-            "latest step:\n  %s",
-            count,
-            total,
-            "\n  ".join(details),
-        )
+            if count := num_bad.item():
+                self.total_mismatches += count
+                details = [
+                    f"req={req_ids[row]} group={group} block={block} token={token} "
+                    f"sample={k} expected={expected & 0xFFFFFFFF:#010x} "
+                    f"actual={actual & 0xFFFFFFFF:#010x}"
+                    for row, group, block, token, k, expected, actual in records[
+                        :count
+                    ].tolist()
+                ]
+                logger.error(
+                    "KV cache integrity check: %d sampled KV value(s) changed since "
+                    "they were written (%d in total so far). First mismatches:\n  %s",
+                    count,
+                    self.total_mismatches,
+                    "\n  ".join(details),
+                )
 
 
 def maybe_create_kv_integrity_checker(
@@ -391,7 +348,6 @@ def maybe_create_kv_integrity_checker(
     if num_samples <= 0:
         return None
     vllm_config = model_runner.vllm_config
-    parallel_config = vllm_config.parallel_config
     kv_cache_config = model_runner.kv_cache_config
     kv_caches = model_runner.kv_caches_by_layer
     forward_context = vllm_config.compilation_config.static_forward_context
@@ -428,10 +384,7 @@ def maybe_create_kv_integrity_checker(
             storage = layers[0].untyped_storage()
         bs = group.block_size
         num_entries = bs * num_samples
-        off = np.empty(num_entries, dtype=np.int64)
-        sb = np.empty(num_entries, dtype=np.int64)
-        sn = np.empty(num_entries, dtype=np.int64)
-        n = np.empty(num_entries, dtype=np.int64)
+        layout = np.empty((num_entries, 4), dtype=np.int64)
         for i in range(num_entries):
             view = layers[i % len(layers)]
             assert view.untyped_storage().data_ptr() == storage.data_ptr()
@@ -441,14 +394,14 @@ def maybe_create_kv_integrity_checker(
             assert content_bytes >= 4
             head = int(rng.integers(num_heads))
             byte = 4 * int(rng.integers(content_bytes // 4))
-            off[i] = (
-                view.data_ptr() - storage.data_ptr() + head * view.stride(1) * es + byte
+            off = view.data_ptr() - storage.data_ptr() + head * view.stride(1) * es
+            layout[i] = (
+                off + byte,
+                view.stride(0) * es,
+                view.stride(2) * es,
+                view.shape[2],
             )
-            sb[i] = view.stride(0) * es
-            sn[i] = view.stride(2) * es
-            n[i] = view.shape[2]
         device = layers[0].device
-        aligned = not (np.any(off % 4) or np.any(sb % 4) or np.any(sn % 4))
         groups.append(
             _GroupMirror(
                 group_id=group_id,
@@ -464,11 +417,8 @@ def maybe_create_kv_integrity_checker(
                     dtype=torch.int32,
                     device=device,
                 ),
-                off=torch.from_numpy(off).to(device),
-                sb=torch.from_numpy(sb).to(device),
-                sn=torch.from_numpy(sn).to(device),
-                n=torch.from_numpy(n).to(device),
-                aligned=aligned,
+                layout=torch.from_numpy(layout).to(device),
+                aligned=not np.any(layout[:, :3] % 4),
             )
         )
     if storage is None:
@@ -477,16 +427,15 @@ def maybe_create_kv_integrity_checker(
 
     base = torch.empty(0, dtype=torch.uint8, device=groups[0].mirror.device)
     base.set_(storage)
-    mirror_bytes = sum(g.mirror.nbytes for g in groups)
     logger.info(
         "KV integrity check enabled: %d samples per token, groups %s checked, "
         "groups %s skipped, %.1f MiB of mirrors.",
         num_samples,
         [g.group_id for g in groups],
         skipped,
-        mirror_bytes / 2**20,
+        sum(g.mirror.nbytes for g in groups) / 2**20,
     )
-    report_failures = parallel_config.pipeline_parallel_size == 1
+    report_failures = vllm_config.parallel_config.pipeline_parallel_size == 1
     if not report_failures:
         logger.warning(
             "KV integrity check: mismatches are only logged with pipeline "
@@ -496,7 +445,6 @@ def maybe_create_kv_integrity_checker(
         base,
         groups,
         num_samples,
-        max_num_reqs=model_runner.max_num_reqs,
         report_failures=report_failures,
         pcp_manager=model_runner.pcp_manager,
         cp_interleave=model_runner.block_tables.cp_interleave,
@@ -507,14 +455,12 @@ def maybe_create_kv_integrity_checker(
 
 
 @triton.jit
-def _sample(
-    base_ptr, slot, idx, off_ptr, sb_ptr, sn_ptr, n_ptr, mask, ALIGNED: tl.constexpr
-):
+def _sample(base_ptr, slot, idx, layout_ptr, mask, ALIGNED: tl.constexpr):
     """Load the 4 sampled bytes at sample index `idx` of `slot` as an int32."""
-    off = tl.load(off_ptr + idx, mask=mask, other=0)
-    sb = tl.load(sb_ptr + idx, mask=mask, other=0)
-    sn = tl.load(sn_ptr + idx, mask=mask, other=0)
-    n = tl.load(n_ptr + idx, mask=mask, other=1)
+    off = tl.load(layout_ptr + idx * 4, mask=mask, other=0)
+    sb = tl.load(layout_ptr + idx * 4 + 1, mask=mask, other=0)
+    sn = tl.load(layout_ptr + idx * 4 + 2, mask=mask, other=0)
+    n = tl.load(layout_ptr + idx * 4 + 3, mask=mask, other=1)
     ptr = base_ptr + off + (slot // n) * sb + (slot % n) * sn
     if ALIGNED:
         value = tl.load(ptr.to(tl.pointer_type(tl.int32)), mask=mask, other=0)
@@ -533,10 +479,7 @@ def _record_kernel(
     num_tokens,
     base_ptr,
     mirror_ptr,  # [num_blocks, block_size * K]
-    off_ptr,
-    sb_ptr,
-    sn_ptr,
-    n_ptr,
+    layout_ptr,  # [block_size * K, 4], int64
     block_size,
     K: tl.constexpr,
     ALIGNED: tl.constexpr,
@@ -548,9 +491,7 @@ def _record_kernel(
     mask = slot >= block_size
     for k in tl.static_range(K):
         idx = (slot % block_size) * K + k
-        value = _sample(
-            base_ptr, slot, idx, off_ptr, sb_ptr, sn_ptr, n_ptr, mask, ALIGNED
-        )
+        value = _sample(base_ptr, slot, idx, layout_ptr, mask, ALIGNED)
         tl.store(mirror_ptr + slot * K + k, value, mask=mask)
 
 
@@ -562,13 +503,10 @@ def _verify_kernel(
     query_start_loc_ptr,  # [num_reqs + 1]
     base_ptr,
     mirror_ptr,  # [num_blocks, block_size * K]
-    off_ptr,
-    sb_ptr,
-    sn_ptr,
-    n_ptr,
+    layout_ptr,  # [block_size * K, 4], int64
     block_size,
     group_id,
-    counts_ptr,  # [2]: step, total
+    num_bad_ptr,  # [1]
     records_ptr,  # [MAX_RECORDS, 7]
     first_bad_pos_ptr,  # [num_reqs], int32
     dcp_size,
@@ -603,14 +541,10 @@ def _verify_kernel(
         slot = block.to(tl.int64) * block_size + token
         for k in tl.static_range(K):
             idx = token * K + k
-            actual = _sample(
-                base_ptr, slot, idx, off_ptr, sb_ptr, sn_ptr, n_ptr, mask, ALIGNED
-            )
+            actual = _sample(base_ptr, slot, idx, layout_ptr, mask, ALIGNED)
             expected = tl.load(mirror_ptr + slot * K + k, mask=mask, other=0)
             bad = mask & (actual != expected)
-            num_bad = tl.sum(bad.to(tl.int64))
-            if num_bad > 0:
-                tl.atomic_add(counts_ptr + 1, num_bad)
+            if tl.sum(bad.to(tl.int32)) > 0:
                 first_bad = tl.min(tl.where(bad, pos, 2**31 - 1))
                 first_bad = (
                     first_bad // cp_interleave * cycle
@@ -618,7 +552,7 @@ def _verify_kernel(
                     + first_bad % cp_interleave
                 )
                 tl.atomic_min(first_bad_pos_ptr + row, first_bad)
-                rec = tl.atomic_add(counts_ptr + 0 * pos, 1, mask=bad)
+                rec = tl.atomic_add(num_bad_ptr + 0 * pos, 1, mask=bad)
                 rec_mask = bad & (rec < MAX_RECORDS)
                 rec_ptr = records_ptr + rec * 7
                 tl.store(rec_ptr, row + 0 * pos, mask=rec_mask)

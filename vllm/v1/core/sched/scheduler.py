@@ -2749,13 +2749,11 @@ class Scheduler(SchedulerInterface):
             failed_kv_load_req_ids.update(
                 self._handle_invalid_blocks(kv_connector_output.invalid_block_ids)
             )
-        corrupted_kv_req_ids: set[str] = set()
-        if model_runner_output.corrupted_kv:
-            corrupted_kv_req_ids = discard_corrupted_kv(
-                self.kv_cache_manager, self.requests, model_runner_output.corrupted_kv
-            )
-            # Their outputs are dropped like failed loads', and they are failed.
-            failed_kv_load_req_ids |= corrupted_kv_req_ids
+        # Their outputs are dropped like failed loads', and they are failed.
+        corrupted_kv_req_ids = discard_corrupted_kv(
+            self.kv_cache_manager, self.requests, model_runner_output.corrupted_kv
+        )
+        failed_kv_load_req_ids |= corrupted_kv_req_ids
         if kv_connector_output and kv_connector_output.mrope_position_deltas:
             # Record before the loop below can finish (and free) a request.
             for req_id, delta in kv_connector_output.mrope_position_deltas.items():
