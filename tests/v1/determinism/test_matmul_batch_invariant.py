@@ -434,10 +434,16 @@ def test_fp32_no_tf32_truncation():
 
 
 def test_fp32_small_tile_config_selection(monkeypatch):
-    """CUDA FP32 narrow-N small-M shapes pick 16x16 with the same BLOCK_SIZE_K."""
+    """CUDA FP32 narrow-N small-M shapes pick 16x16 in _get_matmul_config."""
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(bi, "_fp32_block_size_n", 32)
-    monkeypatch.setattr(bi, "_fp32_num_stages", 2)
+    default = {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 32,
+        "GROUP_SIZE_M": 8,
+        "num_stages": 3,
+        "num_warps": 8,
+    }
 
     for m, n, expected_group_m in (
         (1, 1, 1),
@@ -446,37 +452,24 @@ def test_fp32_small_tile_config_selection(monkeypatch):
         (17, 128, 8),
         (256, 384, 8),
     ):
-        assert bi._get_fp32_matmul_config(m, n) == {
+        cfg = bi_configs._get_matmul_config(m, n, 2560, torch.float32, default)
+        assert cfg == {
             "BLOCK_SIZE_M": 16,
             "BLOCK_SIZE_N": 16,
             "BLOCK_SIZE_K": 32,
             "GROUP_SIZE_M": expected_group_m,
-            "num_stages": 4,
             "num_warps": 2,
+            "num_stages": 4,
         }
+        assert list(cfg)[-2:] == ["num_warps", "num_stages"]
 
     for m, n in ((257, 64), (512, 128), (1, 385), (64, 4096)):
-        assert bi._get_fp32_matmul_config(m, n) == {
-            "BLOCK_SIZE_M": 128,
-            "BLOCK_SIZE_N": 128,
-            "BLOCK_SIZE_K": 32,
-            "GROUP_SIZE_M": 8,
-            "num_stages": 3,
-            "num_warps": 8,
-        }
-
-    # SM89 N=1 shared-memory guard still applies on the large-M fallback.
-    assert bi._get_fp32_matmul_config(300, 1) == {
-        "BLOCK_SIZE_M": 128,
-        "BLOCK_SIZE_N": 32,
-        "BLOCK_SIZE_K": 32,
-        "GROUP_SIZE_M": 8,
-        "num_stages": 2,
-        "num_warps": 8,
-    }
+        assert (
+            bi_configs._get_matmul_config(m, n, 2560, torch.float32, default) is default
+        )
 
     monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
-    assert bi._get_fp32_matmul_config(1, 64)["BLOCK_SIZE_M"] == 128
+    assert bi_configs._get_matmul_config(1, 64, 2560, torch.float32, default) is default
 
 
 @skip_unsupported

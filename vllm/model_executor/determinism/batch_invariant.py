@@ -403,36 +403,6 @@ def _matmul_split_k_two_pass(a, b, c, bias, config, split_k):
     return c
 
 
-_FP32_SMALL_TILE_MAX_M = 256
-_FP32_SMALL_TILE_MAX_N = 384
-
-
-def _get_fp32_matmul_config(M: int, N: int) -> dict[str, int]:
-    # Keep BLOCK_SIZE_K fixed at 32 so small-tile (16x16) and large-tile
-    # (128x128) IEEE FP32 FMA paths share the exact same K-reduction order.
-    if (
-        current_platform.is_cuda()
-        and M <= _FP32_SMALL_TILE_MAX_M
-        and N <= _FP32_SMALL_TILE_MAX_N
-    ):
-        return {
-            "BLOCK_SIZE_M": 16,
-            "BLOCK_SIZE_N": 16,
-            "BLOCK_SIZE_K": 32,
-            "GROUP_SIZE_M": 1 if M <= 16 else 8,
-            "num_stages": 4,
-            "num_warps": 2,
-        }
-    return {
-        "BLOCK_SIZE_M": 128,
-        "BLOCK_SIZE_N": _fp32_block_size_n if N == 1 else 128,
-        "BLOCK_SIZE_K": 32,
-        "GROUP_SIZE_M": 8,
-        "num_stages": _fp32_num_stages if N == 1 else 3,
-        "num_warps": 8,
-    }
-
-
 def _matmul_persistent_impl(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -481,7 +451,14 @@ def _matmul_persistent_impl(
             "num_stages": 3,
             "num_warps": 8,
         },
-        torch.float32: _get_fp32_matmul_config(M, N),
+        torch.float32: {
+            "BLOCK_SIZE_M": 128,
+            "BLOCK_SIZE_N": _fp32_block_size_n if N == 1 else 128,
+            "BLOCK_SIZE_K": 32,
+            "GROUP_SIZE_M": 8,
+            "num_stages": _fp32_num_stages if N == 1 else 3,
+            "num_warps": 8,
+        },
     }
     config = _get_matmul_config(M, N, K, dtype, configs[dtype])
     split_k, two_pass = _get_matmul_split_k(M, N, K, dtype)
