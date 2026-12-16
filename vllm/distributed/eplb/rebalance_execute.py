@@ -21,7 +21,6 @@ from vllm.distributed.eplb.migration_scheduler import (
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.torch_utils import async_tensor_h2d
 
 logger = init_logger(__name__)
 
@@ -583,6 +582,10 @@ def _copy_rows_kernel(
     tl.store(dst_ptr + dst_row * row_len + offs, v, mask=mask)
 
 
+_COPY_ROWS_CACHE: dict[torch.device, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+_COPY_ROWS_SLOT: dict[torch.device, int] = {}
+
+
 def copy_rows(
     dst: Sequence[torch.Tensor],
     dst_rows: list[int],
@@ -596,7 +599,28 @@ def copy_rows(
             for i, j in zip(dst_rows, src_rows):
                 d[i].copy_(s[j], non_blocking=True)
         return
-    rows = async_tensor_h2d(dst_rows + src_rows, dst[0].device, torch.int32)
+    dev = dst[0].device
+    row_list = dst_rows + src_rows
+    n_idx = len(row_list)
+    slots = _COPY_ROWS_CACHE.get(dev)
+    if slots is None or slots[0][0].numel() < n_idx:
+        cap = max(256, n_idx)
+        slots = [
+            (
+                torch.empty(cap, dtype=torch.int32, pin_memory=True),
+                torch.empty(cap, dtype=torch.int32, device=dev),
+            )
+            for _ in range(8)
+        ]
+        _COPY_ROWS_CACHE[dev] = slots
+        _COPY_ROWS_SLOT[dev] = 0
+    s_idx = _COPY_ROWS_SLOT[dev]
+    _COPY_ROWS_SLOT[dev] = (s_idx + 1) & 7
+    cpu_buf, gpu_buf = slots[s_idx]
+    cpu_view = cpu_buf[:n_idx]
+    cpu_view.copy_(torch.tensor(row_list, dtype=torch.int32))
+    rows = gpu_buf[:n_idx]
+    rows.copy_(cpu_view, non_blocking=True)
     for d, s in zip(dst, src):
         row_len = d.numel() // d.shape[0]
         block = 16384 // d.element_size()
