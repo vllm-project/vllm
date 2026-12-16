@@ -11,95 +11,89 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-_ADAPTER = (
-    "vllm.distributed.kv_transfer.kv_connector.v1.lmcache_integration.vllm_v1_adapter"
+from vllm.distributed.kv_transfer.kv_connector import v1
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_connector import (
+    LMCacheConnectorV1,
 )
-_PKG = "vllm.distributed.kv_transfer.kv_connector.v1.lmcache_integration"
+
+from .utils import create_vllm_config, make_kv_cache_config
+
+_PKG = f"{v1.__name__}.lmcache_integration"
 
 
-def _ensure_module(name: str, created: list[str]) -> types.ModuleType:
-    module = sys.modules.get(name)
-    if module is None:
-        module = types.ModuleType(name)
-        module.__path__ = []  # type: ignore[attr-defined]
-        sys.modules[name] = module
-        created.append(name)
-        if "." in name:
-            parent_name, child = name.rsplit(".", 1)
-            setattr(_ensure_module(parent_name, created), child, module)
-    return module
+class _Config:
+    chunk_size = 4
+    enable_async_loading = enable_blending = use_layerwise = False
+    save_unfull_chunk = True
+    save_decode_cache = False
+
+    @classmethod
+    def from_env(cls):
+        return cls()
 
 
-def _stub_lmcache(created: list[str]) -> None:
-    """Satisfy the adapter's import-time LMCache dependencies."""
+@pytest.fixture
+def adapter(monkeypatch):
+    """Use the native adapter with an in-memory LMCache service."""
 
-    def identity(fn):
-        return fn
+    def module(name, **attrs):
+        mod = types.ModuleType(name)
+        vars(mod).update(attrs)
+        monkeypatch.setitem(sys.modules, name, mod)
+        return mod
 
-    utils = _ensure_module("lmcache.utils", created)
-    utils._lmcache_nvtx_annotate = identity  # type: ignore[attr-defined]
-    utils.init_logger = logging.getLogger  # type: ignore[attr-defined]
-
-    config = _ensure_module("lmcache.config", created)
-    config.LMCacheEngineMetadata = MagicMock  # type: ignore[attr-defined]
-
-    logging_mod = _ensure_module("lmcache.logging", created)
-    logging_mod.init_logger = logging.getLogger  # type: ignore[attr-defined]
-
-    observability = _ensure_module("lmcache.observability", created)
-    observability.LMCStatsMonitor = MagicMock  # type: ignore[attr-defined]
-
-    cache_engine = _ensure_module("lmcache.v1.cache_engine", created)
-    cache_engine.LMCacheEngine = MagicMock  # type: ignore[attr-defined]
-    cache_engine.LMCacheEngineBuilder = MagicMock  # type: ignore[attr-defined]
-
-    blend = _ensure_module("lmcache.v1.compute.blend", created)
-    blend.LMCBlenderBuilder = MagicMock  # type: ignore[attr-defined]
-
-    v1_config = _ensure_module("lmcache.v1.config", created)
-    v1_config.LMCacheEngineConfig = MagicMock  # type: ignore[attr-defined]
-    v1_config._validate_and_set_config_value = MagicMock()  # type: ignore[attr-defined]
-
-    gpu = _ensure_module("lmcache.v1.gpu_connector", created)
-    gpu.VLLMBufferLayerwiseGPUConnector = MagicMock  # type: ignore[attr-defined]
-    gpu.VLLMPagedMemGPUConnectorV2 = MagicMock  # type: ignore[attr-defined]
-    gpu.VLLMPagedMemLayerwiseGPUConnector = MagicMock  # type: ignore[attr-defined]
-
-    api = _ensure_module("lmcache.v1.internal_api_server.api_server", created)
-    api.InternalAPIServer = MagicMock  # type: ignore[attr-defined]
-
-    lookup = _ensure_module("lmcache.v1.lookup_client", created)
-    lookup.LookupClientFactory = MagicMock  # type: ignore[attr-defined]
-
-    async_lookup = _ensure_module(
-        "lmcache.v1.lookup_client.lmcache_async_lookup_client", created
+    utils = module(
+        "lmcache.utils",
+        _lmcache_nvtx_annotate=lambda fn: fn,
+        get_version=lambda: "test",
     )
-    async_lookup.LMCacheAsyncLookupServer = MagicMock  # type: ignore[attr-defined]
-
-    zmq_server = _ensure_module("lmcache.v1.offload_server.zmq_server", created)
-    zmq_server.ZMQOffloadServer = MagicMock  # type: ignore[attr-defined]
-
-    runtime = _ensure_module("lmcache.v1.plugin.runtime_plugin_launcher", created)
-    runtime.RuntimePluginLauncher = MagicMock  # type: ignore[attr-defined]
-
-
-@pytest.fixture(scope="module")
-def adapter():
-    if importlib.util.find_spec("lmcache") is not None:
-        yield importlib.import_module(_ADAPTER)
-        return
-
+    module("lmcache", utils=utils)
+    module("lmcache.config", LMCacheEngineMetadata=MagicMock)
+    module("lmcache.logging", init_logger=logging.getLogger)
+    module("lmcache.observability", LMCStatsMonitor=MagicMock())
+    module(
+        "lmcache.v1.cache_engine",
+        LMCacheEngine=MagicMock,
+        LMCacheEngineBuilder=MagicMock(),
+    )
+    module("lmcache.v1.compute.blend", LMCBlenderBuilder=MagicMock)
+    module(
+        "lmcache.v1.config",
+        LMCacheEngineConfig=_Config,
+        _validate_and_set_config_value=MagicMock(),
+    )
+    module(
+        "lmcache.v1.gpu_connector",
+        VLLMBufferLayerwiseGPUConnector=MagicMock,
+        VLLMPagedMemGPUConnectorV2=MagicMock,
+        VLLMPagedMemLayerwiseGPUConnector=MagicMock,
+    )
+    module("lmcache.v1.internal_api_server.api_server", InternalAPIServer=MagicMock())
+    module("lmcache.v1.lookup_client", LookupClientFactory=MagicMock())
+    module(
+        "lmcache.v1.lookup_client.lmcache_async_lookup_client",
+        LMCacheAsyncLookupServer=MagicMock,
+    )
+    module("lmcache.v1.offload_server.zmq_server", ZMQOffloadServer=MagicMock())
+    module(
+        "lmcache.v1.plugin.runtime_plugin_launcher", RuntimePluginLauncher=MagicMock()
+    )
+    monkeypatch.delenv("LMCACHE_CONFIG_FILE", raising=False)
     spec = importlib.util.find_spec(_PKG)
     assert spec is not None
-    created: list[str] = []
+    package = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, _PKG, package)
+    monkeypatch.setattr(v1, "lmcache_integration", package, raising=False)
+    for name in ("utils", "vllm_v1_adapter"):
+        monkeypatch.delitem(sys.modules, f"{_PKG}.{name}", raising=False)
     try:
-        _stub_lmcache(created)
-        # Use the package's real search path without loading its other adapters.
-        sys.modules[_PKG] = importlib.util.module_from_spec(spec)
-        yield importlib.import_module(_ADAPTER)
+        adapter = importlib.import_module(f"{_PKG}.vllm_v1_adapter")
+        monkeypatch.setattr(adapter, "get_tensor_model_parallel_rank", lambda: 0)
+        yield adapter
     finally:
-        for name in [*created, _ADAPTER, f"{_PKG}.utils", _PKG]:
-            sys.modules.pop(name, None)
+        for name in ("utils", "vllm_v1_adapter"):
+            sys.modules.pop(f"{_PKG}.{name}", None)
 
 
 @pytest.fixture
@@ -120,20 +114,20 @@ def _request(adapter, *, can_save: bool, disagg_spec, skip_leading_tokens: int):
 
 
 def _wait_for_save(adapter, request):
-    impl = adapter.LMCacheConnectorV1Impl.__new__(adapter.LMCacheConnectorV1Impl)
-    impl.kv_role = "kv_producer"
-    impl.use_layerwise = False
-    impl._lmcache_chunk_size = 4
-    impl.kv_caches = {"layer0": torch.zeros(1)}
-    impl.lmcache_engine = MagicMock()
-    impl.layerwise_storers = []
-    parent = MagicMock()
+    config = create_vllm_config(
+        kv_connector="LMCacheConnectorV1",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"use_native": True},
+    )
+    connector = LMCacheConnectorV1(
+        config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+    )
+    connector.register_kv_caches({"layer0": torch.zeros(1)})
     metadata = adapter.LMCacheConnectorMetadata()
     metadata.add_request(request)
-    parent._get_connector_metadata.return_value = metadata
-    impl._parent = parent
-    impl.wait_for_save()
-    return impl.lmcache_engine
+    connector.bind_connector_metadata(metadata)
+    connector.wait_for_save()
+    return adapter.LMCacheEngineBuilder.get.return_value
 
 
 def test_producer_without_disagg_spec_stores_locally(adapter, cpu_tensors):

@@ -31,6 +31,18 @@ When using `vllm bench serve`, you can enable profiling by passing the `--profil
 
 Traces can be visualized using <https://ui.perfetto.dev/>.
 
+Each worker writes its trace and summary table under `torch_profiler_dir`,
+named after its rank, for example `rank0.<id>.pt.trace.json.gz` and
+`rank0.profiler_out.txt`. Depending on the parallel configuration, the rank
+name can also include the parallel ranks, such as
+`dp0_pp0_tp0_pcp0_dcp0_ep0_rank0`. The AsyncLLM CPU trace uses
+`<hostname>_<pid>.async_llm` instead of the rank name. When a session sets
+`profile_prefix`, it is prepended as `<profile_prefix>_`, so summaries from
+different sessions do not overwrite each other.
+
+!!! note
+    The summary table was previously written to `profiler_out_<rank>.txt`.
+
 !!! tip
     You can directly call bench module without installing vLLM using `python -m vllm.entrypoints.cli.main bench`.
 
@@ -40,6 +52,9 @@ Traces can be visualized using <https://ui.perfetto.dev/>.
 !!! tip
     To stop the profiler - it flushes out all the profile trace files to the directory. This takes time, for example for about 100 requests worth of data for a llama 70b, it takes about 10 minutes to flush out on a H100.
     The engine client waits for this flush to complete without timing out, so simply allow the stop call to run to completion.
+
+!!! note
+    On AMD ROCm, vLLM sets `ROCPROFILER_REGISTER_FORCE_LOAD=0` unless it or `ROCP_TOOL_LIBRARIES` is already set, so that worker processes record GPU kernels. With `ROCPROFILER_REGISTER_FORCE_LOAD=1`, worker traces can contain no GPU events.
 
 ### Example commands and usage
 
@@ -88,6 +103,46 @@ curl -X POST http://localhost:8000/v1/chat/completions \
 $ curl -X POST http://localhost:8000/stop_profile
 ```
 
+`/start_profile` also accepts an optional JSON body with settings for that
+profiling session. The Python and Rust API frontends accept the same fields:
+
+```shell
+curl -X POST http://localhost:8000/start_profile \
+    -H "Content-Type: application/json" \
+    -d '{
+        "profile_prefix": "sharegpt_run_1",
+        "delay_iterations": 5000,
+        "max_iterations": 20,
+        "profiler_kwargs": {
+            "record_shapes": true,
+            "with_stack": true
+        }
+    }'
+```
+
+`profile_prefix` is prepended to the generated trace and summary file names. It
+must be 1-128 ASCII characters, start with a letter or number, and contain only
+letters, numbers, `.`, `_`, or `-`. `delay_iterations` skips worker iterations
+before collection starts, and `max_iterations` limits the number of collected
+worker iterations (`0` means no limit). An omitted field takes its value from
+`--profiler-config`. Both must be non-negative JSON integers;
+values of the wrong type, such as `"5"` or `5.0`, are rejected rather than
+converted. Unknown fields are ignored. These iteration
+bounds do not apply to the AsyncLLM frontend CPU profiler, which records from
+`/start_profile` until `/stop_profile`. Always call `/stop_profile`, including
+after the worker reaches `max_iterations`; starting another session before
+stopping the current one returns HTTP 409.
+
+The Rust frontend's gRPC `Control` service (`--grpc-port`) runs the same
+sessions with `StartProfile` and `StopProfile`. `StartProfileRequest` has the
+same fields, with `profiler_kwargs` as a JSON object in `profiler_kwargs_json`;
+an unset `delay_iterations` or `max_iterations` also takes its value from
+`--profiler-config`. Without a configured profiler, both calls return
+`FAILED_PRECONDITION`, and an invalid `profile_prefix` or `profiler_kwargs_json`
+returns `INVALID_ARGUMENT`. Call `StopProfile` after every session, including
+after the worker reaches `max_iterations`; until then, `StartProfile` returns
+`FAILED_PRECONDITION`.
+
 ## Profile with Triton Proton
 
 [Proton](https://github.com/triton-lang/triton/tree/main/third_party/proton)
@@ -112,7 +167,7 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 Then use `/start_profile` and `/stop_profile` as shown above, or pass
 `--profile` to a vLLM benchmark. Each worker uses a topology- and
 rank-qualified output name, such as
-`proton_dp0_pp0_tp0_dcp0_ep0_rank0_pid1234_0123456789abcdef0123456789abcdef_run0.hatchet`,
+`proton_dp0_pp0_tp0_pcp0_dcp0_ep0_rank0_pid1234_0123456789abcdef0123456789abcdef_run0.hatchet`,
 so distributed workers, restarted servers, and repeated profiling runs do not
 overwrite one another. A `profile_prefix` is included when supplied. Each
 profile is written by `/stop_profile` and is ready to inspect immediately.
@@ -163,7 +218,7 @@ Inspect tree profiles with:
 
 ```bash
 proton-viewer -m time/ns \
-    proton_profile/proton_dp0_pp0_tp0_dcp0_ep0_rank0_pid1234_0123456789abcdef0123456789abcdef_run0.hatchet
+    proton_profile/proton_dp0_pp0_tp0_pcp0_dcp0_ep0_rank0_pid1234_0123456789abcdef0123456789abcdef_run0.hatchet
 ```
 
 Chrome traces (`proton_data: "trace"`) can be opened in
