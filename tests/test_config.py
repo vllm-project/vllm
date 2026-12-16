@@ -1524,15 +1524,22 @@ def test_breakable_cudagraph_resolution_is_per_config(monkeypatch):
         # Explicit opt-in enables breakable graphs for any architecture.
         ("Qwen2_5_VLForConditionalGeneration", "1", True),
         ("Qwen2_5_VLForConditionalGeneration", "0", False),
+        # Batch invariance keeps torch.compile unless breakable graphs are asked for.
+        ("Qwen2_5_VLForConditionalGeneration", None, False),
     ],
 )
+@pytest.mark.parametrize("batch_invariant", ["0", "1"])
 def test_breakable_cudagraph_env_override(
-    monkeypatch, architecture, env_value, expected
+    monkeypatch, architecture, env_value, expected, batch_invariant
 ):
     from vllm.config.vllm import default_breakable_cudagraph_architectures
 
-    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", env_value)
-    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    if env_value is None:
+        monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", env_value)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", batch_invariant)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     default_breakable_cudagraph_architectures.cache_clear()
 
