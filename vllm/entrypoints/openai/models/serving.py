@@ -335,6 +335,9 @@ class OpenAIServingModels:
                             raise RuntimeError(
                                 f"Failed to load LoRA adapter '{lora_name}'."
                             )
+                        # Reset load_inplace before caching so the flag does not
+                        # leak to subsequent generate requests.
+                        lora_request.load_inplace = False
                         self.lora_requests[lora_name] = lora_request
                         logger.info(
                             "Resolved and loaded LoRA adapter '%s' using %s",
