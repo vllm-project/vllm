@@ -43,7 +43,7 @@ from .ec_events import ECEventsConfig
 from .ec_manager_config import EncoderCacheManagerConfig
 from .ec_transfer import ECTransferConfig
 from .engram import EngramConfig, model_has_engram_layers
-from .kernel import KernelConfig
+from .kernel import NATIVE_MEGA_MOE_BACKENDS, PASSTHROUGH_ALL2ALL_BACKEND, KernelConfig
 from .kv_events import KVEventsConfig
 from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
 from .load import LoadConfig
@@ -1856,6 +1856,14 @@ class VllmConfig:
             )
 
             self.model_config.verify_with_parallel_config(self.parallel_config)
+            if (
+                self.parallel_config.dcp_comm_backend == "flashinfer_a2a_fused"
+                and self.parallel_config.decode_context_parallel_size > 1
+                and not self.model_config.use_mla
+            ):
+                raise ValueError(
+                    "dcp_comm_backend='flashinfer_a2a_fused' supports MLA models only"
+                )
 
             self.parallel_config.is_moe_model = self.model_config.is_moe
 
@@ -3856,6 +3864,33 @@ class VllmConfig:
         parallel_config = self.parallel_config
 
         schedule = parallel_config.dbo_schedule
+        if schedule == "all-reduce-overlap":
+            if parallel_config.enable_expert_parallel and (
+                parallel_config.all2all_backend == PASSTHROUGH_ALL2ALL_BACKEND
+                or self.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
+            ):
+                # Backends that own dispatch/combine can bypass TP all-reduces
+                # even on one DP rank.
+                unsupported.append("all-reduce-overlap with MoE megakernels")
+            # Model-local sequence parallelism is gated on TP > 1 (with or
+            # without EP); uneven microbatches can cross its token threshold
+            # and execute different numbers of all-reduce handoffs.
+            if model_config is not None and (
+                (
+                    model_config.architecture
+                    in ("HYV4ForCausalLM", "HYV4VLForConditionalGeneration")
+                    and getattr(model_config.hf_text_config, "enable_ihc", False)
+                )
+                or (
+                    model_config.architecture
+                    in ("DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM")
+                    and current_platform.is_cuda()
+                    and envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
+                )
+            ):
+                unsupported.append(
+                    "all-reduce-overlap with residual sequence parallelism"
+                )
         if self.lora_config is not None:
             unsupported.append("dual batch overlap with LoRA")
         if parallel_config.pipeline_parallel_size > 1:
@@ -3863,7 +3898,13 @@ class VllmConfig:
         if parallel_config.prefill_context_parallel_size > 1:
             unsupported.append("dual batch overlap with prefill context parallelism")
         if model_config is not None and (
-            (model_config.is_multimodal_model and schedule != "all-reduce-overlap")
+            (
+                model_config.is_multimodal_model
+                and (
+                    schedule != "all-reduce-overlap"
+                    or parallel_config.enable_expert_parallel
+                )
+            )
             or model_config.is_encoder_decoder
         ):
             unsupported.append("dual batch overlap with multimodal models")

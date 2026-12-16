@@ -25,6 +25,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     MixtureOfExperts,
@@ -95,6 +96,10 @@ class ErgoDecoderLayer(nn.Module):
             )
         self.post_ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_ffn_residual = ErgoResidual(hidden_size)
+        self.layer_id = layer_id
+        # `--monokernel`: the launch that runs this MoE layer on the steps it
+        # serves, set after loading (`mono.runtime.ErgoMono`)
+        self.mono = None
         self.attn_boundary: AllReduceBoundary | None = None
         self.ffn_boundary: AllReduceBoundary | None = None
 
@@ -129,6 +134,10 @@ class ErgoDecoderLayer(nn.Module):
         """Takes the normed attention input, returns the new residual and the
         input of `next_norm`'s projection (the next block or the head), into
         `next_input` when given."""
+        if self.mono is not None:
+            out = self.mono(self, positions, residual, attention_input)
+            if out is not None:
+                return out
         residual, ffn_input = (self.attn_boundary or residual_norm)(
             self.attention(positions, attention_input),
             residual,
@@ -158,7 +167,7 @@ class ErgoDecoderLayer(nn.Module):
         )
 
 
-class ErgoModel(nn.Module, EagleModelMixin):
+class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         check_package()
@@ -184,6 +193,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
         self.norm = RMSNorm(
             config.hidden_size, config.rms_norm_eps, dtype=torch.float32
         )
+        # `--monokernel`: built after loading (`mono.runtime.ErgoMonoModelState`)
+        self.mono = None
         parallel_config = vllm_config.parallel_config
         self.num_ubatches = (
             parallel_config.num_ubatches if parallel_config.enable_dbo else 1
@@ -338,6 +349,19 @@ class ErgoModel(nn.Module, EagleModelMixin):
             None if final is None else final[rows],
         )
 
+    def validate_weight_reload(self) -> None:
+        """Refuses a reload before any weight is written (`reload_weights`
+        resets the layers before it calls `load_weights`)."""
+        if self.mono is not None:
+            # built after the first load (`ErgoMonoModelState`)
+            raise NotImplementedError(
+                "Ergo --monokernel keeps copies of weights it derives once "
+                "after loading (the MXFP8 shared expert, TP-sharded experts); "
+                "reloading or updating weights (e.g. for RL) is not supported. "
+                "--monokernel refuses a weight-transfer config at startup; "
+                "restart the engine (without --monokernel to update weights)."
+            )
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -400,6 +424,13 @@ def store_aux_hidden_state(residual: torch.Tensor, out: torch.Tensor) -> torch.T
     return out.copy_(residual)
 
 
+@functools.cache
+def _mono_model_state_cls(mono: type, base: type) -> type:
+    """The mono's model state on top of the routes' (the DSpark drafter routes'
+    warm-up and health check): both extend DefaultModelState."""
+    return type("ErgoMonoRocmModelState", (mono, base), {})
+
+
 class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -422,7 +453,19 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
         self.config = config
+        self.use_mono = vllm_config.kernel_config.monokernel
+        if self.use_mono:
+            from .mono.runtime import config_refusals
+
+            if reasons := config_refusals(vllm_config):
+                raise ValueError("Ergo --monokernel: " + "; ".join(reasons))
         self.model = ErgoModel(vllm_config=vllm_config, prefix=f"{prefix}model")
+        if self.use_mono:
+            from .mono.runtime import expert_refusals
+
+            # before the weights load
+            if reasons := expert_refusals(self.model):
+                raise ValueError("Ergo --monokernel: " + "; ".join(reasons))
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,
@@ -449,11 +492,6 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         self.num_shared_experts = 0
         self.num_redundant_experts = example.n_redundant_experts
 
-    @staticmethod
-    def get_model_state_cls():
-        # the DSpark drafter routes' warm-up and health check (see akr_spec)
-        return model_state_cls()
-
     def update_physical_experts_metadata(
         self,
         num_physical_experts: int,
@@ -473,6 +511,15 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         return self.model(input_ids, positions, inputs_embeds)
 
+    def get_model_state_cls(self):
+        # the DSpark drafter routes' warm-up and health check (see akr_spec)
+        base = model_state_cls()
+        if not self.use_mono:
+            return base
+        from .mono.runtime import ErgoMonoModelState
+
+        return _mono_model_state_cls(ErgoMonoModelState, base)
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
@@ -491,6 +538,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
             yield name, weight
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        self.model.validate_weight_reload()
         return AutoWeightsLoader(self).load_weights(
             self._transpose_in_out(weights), mapper=self.hf_to_vllm_mapper
         )
