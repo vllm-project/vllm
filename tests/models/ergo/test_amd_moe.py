@@ -159,10 +159,14 @@ def _fused_ep_args(tmp_path: Path, activation: str | None):
 
 @_spawned
 def test_mxfp8_requires_available_experts(vllm_runner, tmp_path, monkeypatch):
+    from vllm._aiter_ops import rocm_aiter_ops
+
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    rocm_aiter_ops.refresh_env_variables()
     args = _fused_ep_args(tmp_path, "mxfp8")
-    with pytest.raises(ValueError, match="Ergo MXFP8 requires"):
+    with pytest.raises(ValueError, match="Ergo MXFP8 requires an available"):
         vllm_runner(
             str(tmp_path), kernel_config={"amd_kernels": {"enabled": False}}, **args
         )
