@@ -15,6 +15,7 @@ import zmq
 
 from vllm.logger import init_logger
 from vllm.utils.network_utils import (
+    ZmqRouterFrameValidator,
     make_zmq_path,
     make_zmq_socket,
 )
@@ -1277,10 +1278,14 @@ class MoRIIOWrapper:
             path = make_zmq_path("tcp", host, self.notify_port)
             logger.info("Node starting to listen notify from path = %s", path)
 
+            frame_validator = ZmqRouterFrameValidator(logger)
             with zmq_ctx(zmq.ROUTER, path) as sock:
                 while True:
                     try:
-                        identity, msg = sock.recv_multipart()
+                        frames = sock.recv_multipart()
+                        if not frame_validator.is_valid(frames):
+                            continue
+                        _, msg = frames
                         self._forward_to_stages(msg)
                         self._handle_message(msg)
                     except Exception as e:
