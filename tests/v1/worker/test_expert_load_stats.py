@@ -268,6 +268,8 @@ def test_fault_tolerance_reporting_remains_eligible(legacy, monkeypatch, caplog_
         enable_expert_parallel=True,
         enable_eplb=True,
         tensor_parallel_size=1,
+        data_parallel_size=2,
+        distributed_executor_backend="mp",
         eplb_config=EPLBConfig(log_balancedness=legacy),
     )
     config = VllmConfig(
@@ -336,6 +338,8 @@ def test_compatibility_and_explicit_modes_share_stats_reporting(
         enable_expert_parallel=True,
         enable_eplb=True,
         tensor_parallel_size=1,
+        data_parallel_size=2,
+        distributed_executor_backend="mp",
         eplb_config=EPLBConfig(log_balancedness=True, log_balancedness_interval=1),
     )
     compatibility = EPLBController(parallel, torch.device("cpu"))
@@ -713,6 +717,8 @@ def test_zero_token_step_keeps_zero_trace_out_of_policy_window():
         enable_expert_parallel=True,
         enable_eplb=True,
         tensor_parallel_size=1,
+        data_parallel_size=2,
+        distributed_executor_backend="mp",
         eplb_config=EPLBConfig(window_size=2),
     )
     stats_config = ExpertLoadStatsConfig(
@@ -793,6 +799,8 @@ def test_compatibility_mode_is_resolved_from_omitted_config():
         enable_expert_parallel=True,
         enable_eplb=True,
         tensor_parallel_size=1,
+        data_parallel_size=2,
+        distributed_executor_backend="mp",
         eplb_config=EPLBConfig(log_balancedness=True),
     )
     controller = EPLBController(parallel_config, torch.device("cpu"))
@@ -808,6 +816,8 @@ def test_compatibility_mode_is_resolved_from_omitted_config():
             enable_expert_parallel=True,
             enable_eplb=True,
             tensor_parallel_size=1,
+            data_parallel_size=2,
+            distributed_executor_backend="mp",
             eplb_config=EPLBConfig(log_balancedness=True),
         ),
         torch.device("cpu"),
@@ -825,6 +835,8 @@ def test_owner_factories_use_resolved_trace_settings():
         enable_expert_parallel=True,
         enable_eplb=True,
         tensor_parallel_size=1,
+        data_parallel_size=2,
+        distributed_executor_backend="mp",
         eplb_config=EPLBConfig(rebalance=True, window_size=3),
     )
     vllm_config = VllmConfig(
@@ -850,6 +862,8 @@ def test_compatibility_reporting_does_not_commit_outside_policy_window():
         enable_expert_parallel=True,
         enable_eplb=True,
         tensor_parallel_size=1,
+        data_parallel_size=2,
+        distributed_executor_backend="mp",
         eplb_config=EPLBConfig(
             rebalance=True,
             window_size=2,
@@ -889,6 +903,8 @@ def test_compatibility_report_cadence_uses_eplb_step():
         enable_expert_parallel=True,
         enable_eplb=True,
         tensor_parallel_size=1,
+        data_parallel_size=2,
+        distributed_executor_backend="mp",
         eplb_config=EPLBConfig(
             log_balancedness=True,
             log_balancedness_interval=3,
@@ -934,6 +950,8 @@ def test_policy_lead_in_keeps_policy_and_reporting_cadence_separate():
         enable_expert_parallel=True,
         enable_eplb=True,
         tensor_parallel_size=1,
+        data_parallel_size=2,
+        distributed_executor_backend="mp",
         eplb_config=EPLBConfig(
             log_balancedness=True,
             log_balancedness_interval=3,
@@ -969,6 +987,8 @@ def test_stats_tracker_accepts_preincrement_eplb_report_step():
         enable_expert_parallel=True,
         enable_eplb=True,
         tensor_parallel_size=1,
+        data_parallel_size=2,
+        distributed_executor_backend="mp",
         eplb_config=EPLBConfig(
             log_balancedness=True,
             log_balancedness_interval=3,
@@ -1137,6 +1157,8 @@ def test_dummy_eplb_step_clears_load_pass_once(monkeypatch, skip_eplb):
         enable_expert_parallel=True,
         enable_eplb=True,
         tensor_parallel_size=1,
+        data_parallel_size=2,
+        distributed_executor_backend="mp",
         eplb_config=EPLBConfig(rebalance=False, window_size=2),
     )
     load_state = ExpertLoadState(torch.device("cpu"), 1, policy_window_size=1)
@@ -1171,6 +1193,8 @@ def test_no_forward_skips_only_compatibility_reports(explicit):
         enable_expert_parallel=True,
         enable_eplb=True,
         tensor_parallel_size=1,
+        data_parallel_size=2,
+        distributed_executor_backend="mp",
         eplb_config=EPLBConfig(log_balancedness=True, log_balancedness_interval=1),
     )
     stats_config = (
