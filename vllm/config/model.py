@@ -2295,10 +2295,6 @@ class ModelConfig:
         return self.multimodal_config is not None
 
     @property
-    def is_multimodal_raw_input_only_model(self) -> bool:
-        return self._model_info.supports_multimodal_raw_input_only
-
-    @property
     def supports_multimodal_inputs(self) -> bool:
         return self._cached_supports_multimodal_inputs()
 

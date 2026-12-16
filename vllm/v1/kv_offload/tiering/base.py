@@ -260,6 +260,15 @@ class ParentManager(ABC):
         report_demand().
         """
 
+    @abstractmethod
+    def refresh_request(self, req_id: str) -> None:
+        """Enqueue a refresh request for this request.
+
+        Called under the manager's lock. Enqueue-only: it runs no connector
+        code on the caller's thread; the manager decides when to ask the
+        connector to refresh the lookup.
+        """
+
 
 class SecondaryTierManager(ABC):
     """Abstract interface for managing a single non-primary offloading tier.
@@ -367,6 +376,9 @@ class SecondaryTierManager(ABC):
             key: Offload key to look up.
             req_context: per-request context (e.g. kv_transfer_params).
 
+        May run on the tier-poll thread under the manager's lock; it must not
+        block.
+
         Returns:
             HIT if the chunk is present and ready,
             HIT_PENDING if it is present but not yet readable,
@@ -425,6 +437,10 @@ class SecondaryTierManager(ABC):
         primary-tier slots identified by `chunk_ids`.
 
         Report completion via `get_finished_jobs()`.
+
+        If this method raises, it must not retain the job or write into the
+        materialized primary slots: the framework fails the primary write and
+        releases those slots.
 
         Args:
             job_metadata: Job metadata including job_id, keys, and chunk_ids

@@ -3738,7 +3738,7 @@ def test_tiering_spec_segments_region_and_skips_scheduler_prefault(monkeypatch):
     spec = TieringOffloadingSpec(config)
     try:
         worker_populated = len(populated)
-        manager = spec.get_manager()
+        manager = spec.get_manager(None)
         scheduler = spec._scheduler_mmap
         assert scheduler is not None
         assert worker_populated > 0 and len(populated) == worker_populated
@@ -4162,6 +4162,7 @@ class TestTieringOffloadingManagerWithFsTier:
                 data_parallel_rank_local=None,
                 is_parallelism_agnostic=True,
             ),
+            kv_cache_layout="LBNHC",
         )
         return FileSystemTierManager(
             offloading_spec=offloading_spec,
