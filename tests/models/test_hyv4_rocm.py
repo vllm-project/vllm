@@ -38,7 +38,7 @@ def _small_hyv4_config(config):
             "enable_ihc": True,
             "index_n_heads": 32,
             "index_topk": 2048,
-            "layer_types": ["deepseek_sparse_attention"] * 2,
+            "layer_types": ["indexed_attention"] * 2,
             "indexer_types": ["full", "shared"],
             "num_nextn_predict_layers": 1,
             "vocab_size": 256,
