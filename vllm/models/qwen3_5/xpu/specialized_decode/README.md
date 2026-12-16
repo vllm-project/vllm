@@ -4,6 +4,29 @@ This opt-in stage specialization uses the complete XPU eager model and its
 canonical routed/shared weights. It does not duplicate the model, weight
 loader, KV cache or recurrent state manager.
 
+## Providers
+
+`decode_backend` (or `--monokernel`, which means `latency_specialized`) picks a
+provider of the specialized decode seam
+(`vllm/model_executor/specialized_decode.py`) for the architecture:
+
+| `decode_backend` | Provider |
+| --- | --- |
+| `auto` (default) | none: the stock decode |
+| `latency_specialized` | the highest-priority provider whose stage-1 check passes: the out-of-tree mono decode (the `vllm-xpu-mono` plugin, one kernel per decoder layer, priority 100), else the fused MoE below (priority 10); none fits: one `ValueError` listing every provider's reasons |
+| a provider name | that provider (`qwen3_5_xpu_fused_moe` for the fused MoE, `qwen3_5_35b_a3b_fp8_tp2_xe2` for the plugin's) |
+
+Exactly one provider runs, so the fused MoE and the plugin never share a
+deployment: the plugin's kernels read the shared expert in the stock
+`[N, K]` layout, which the fused MoE re-packs.
+
+The backbone's layer loop is `specialized_decode_layers`: with no provider, or
+on a step the provider does not serve (prefill, mixed, wide, PIECEWISE), it is
+the plain layer loop. A plugin's kernel replaces a whole decoder layer on the
+steps it serves and is built, bound to the KV caches and watched (fail-stop) by
+the model state wrapper of the seam; this package only provides the loop and
+the model state of the fused MoE.
+
 ## Selection and qualification
 
 Qwen3.5 dense, MoE and MTP models on XPU use eager execution with breakable
@@ -14,8 +37,10 @@ MoE without constructing a specialized executor, allocating its workspaces or
 importing the optional shared-expert provider. Dense and MTP models retain their
 default implementation.
 
-Explicit `decode_backend=latency_specialized` validates the deployment before
-model construction. The initial qualified envelope is deliberately narrow:
+Selecting the fused MoE (`decode_backend=qwen3_5_xpu_fused_moe`, or
+`latency_specialized` with no plugin that can serve) validates the deployment
+before model construction (`config.deployment_reasons`, the provider's stage-1
+check; the device is checked in `config.validate_deployment`). The initial qualified envelope is deliberately narrow:
 
 | Dimension | Qualified combination |
 | --- | --- |
@@ -147,8 +172,11 @@ checkpoint, speculative mode or numerical format.
 
 ## Files and tests
 
-- `__init__.py`: opt-in selection and row limits.
-- `config.py`: deployment qualification and TP agreement.
+- `__init__.py`: provider name, `is_requested` (the fused MoE was selected) and
+  row limits.
+- `provider.py`: registers the fused MoE with the seam (priority 10).
+- `config.py`: deployment qualification (`deployment_reasons`) and the device
+  check with TP agreement (`validate_deployment`).
 - `hooks.py`: optional, idempotent post-load initialization.
 - `weights.py`: static guards and canonical parameter preparation.
 - `planning.py`: host-only batch plan and bounded diagnostics.
@@ -156,7 +184,9 @@ checkpoint, speculative mode or numerical format.
 - `moe.py`: bound provider, runtime tensor guards, native call and TP reduction.
 
 Layer smoke test: `tests/kernels/moe/test_moe.py -k xpu_qwen3_5`.
-Model tests: `tests/models/qwen3_5/xpu_specialized_decode/test_integration.py`.
+Model tests: `tests/models/qwen3_5/xpu_specialized_decode/test_integration.py`;
+provider selection and the layer loop (CPU):
+`tests/models/qwen3_5/xpu_specialized_decode/test_provider.py`.
 The Intel job requests one B70 and runs the single B1 layer smoke test without
 loading model weights. Real-model tests remain available for explicit local
 validation and are not selected by this job.

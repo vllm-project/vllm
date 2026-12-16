@@ -17,6 +17,10 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.specialized_decode import (
+    register_drafter,
+    specialized_draft_plan,
+)
 from vllm.model_executor.models.interfaces import (
     LocalArgmaxMixin,
     MultiModalEmbeddings,
@@ -110,6 +114,8 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         self.pre_fc_norm_embedding = Qwen3_5RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
+        # a specialized decode of the target may serve this predictor too
+        register_drafter(self, vllm_config)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -125,18 +131,26 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
     ) -> torch.Tensor:
         # Branch on the inputs, not the rank: the drafter is built entirely on
         # the last PP stage, where `is_first_rank` is False.
+        step = (
+            specialized_draft_plan(self, positions)
+            if intermediate_tensors is None
+            else None
+        )
         if intermediate_tensors is None:
             if inputs_embeds is None:
                 inputs_embeds = self.embed_input_ids(input_ids)
             assert hidden_states.shape[-1] == inputs_embeds.shape[-1]
-            hidden_states = torch.cat(
-                [
-                    self.pre_fc_norm_embedding(inputs_embeds),
-                    self.pre_fc_norm_hidden(hidden_states),
-                ],
-                dim=-1,
-            )
-            hidden_states = self.fc(hidden_states)
+            if step is not None:
+                hidden_states = step.prologue(inputs_embeds, hidden_states)
+            else:
+                hidden_states = torch.cat(
+                    [
+                        self.pre_fc_norm_embedding(inputs_embeds),
+                        self.pre_fc_norm_hidden(hidden_states),
+                    ],
+                    dim=-1,
+                )
+                hidden_states = self.fc(hidden_states)
             residual = None
         else:
             hidden_states = intermediate_tensors["hidden_states"]
@@ -148,7 +162,8 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
             assert hidden_states.shape[0] == positions.shape[-1]
             hidden_states = sequence_parallel_chunk(hidden_states)
             assert residual is None
-        hidden_states, residual = mtp_layer(
+        kernel = None if step is None else step.layer(current_step_idx)
+        hidden_states, residual = (kernel or mtp_layer)(
             positions=positions,
             hidden_states=hidden_states,
             residual=residual,
