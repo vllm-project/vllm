@@ -11,6 +11,7 @@ closes the race by deferring the return of blocks to the block pool until
 the newest scheduled step's output has been processed.
 """
 
+import logging
 import os
 import time
 from unittest.mock import MagicMock, PropertyMock, patch
@@ -37,9 +38,12 @@ NUM_PROMPT_TOKENS = 33  # 3 blocks with block_size=16
 
 
 def _kv_release_logs(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [
-        record.getMessage() for record in caplog.records if record.msg == KV_RELEASE_LOG
-    ]
+    messages = []
+    for record in caplog.records:
+        if record.msg == KV_RELEASE_LOG:
+            assert record.levelno == logging.DEBUG
+            messages.append(record.getMessage())
+    return messages
 
 
 def _make_model_runner_output(
@@ -325,13 +329,15 @@ def test_allocation_retry_waits_for_fence_then_succeeds(policy, failed_call):
         assert tail.request_id in resumed.num_scheduled_tokens
 
 
-def test_multiple_deferred_frees_drain_in_order():
+def test_multiple_deferred_frees_drain_in_order(caplog_vllm):
+    caplog_vllm.set_level("DEBUG", logger=SCHEDULER_LOGGER)
     scheduler = _create_deferring_scheduler()
     pool = scheduler.kv_cache_manager.block_pool
     num_free_initially = pool.get_num_free_blocks()
 
     requests = create_requests(
         num_requests=2,
+        req_ids=["req-a", "req-b"],
         num_tokens=NUM_PROMPT_TOKENS,
         max_tokens=5,
         stop_token_ids=[STOP_TOKEN_ID],
@@ -348,10 +354,14 @@ def test_multiple_deferred_frees_drain_in_order():
     )
     assert len(scheduler.deferred_frees) == 2
     assert pool.get_num_free_blocks() < num_free_initially
+    assert not _kv_release_logs(caplog_vllm)
 
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
     assert not scheduler.deferred_frees
     assert pool.get_num_free_blocks() == num_free_initially
+    assert _kv_release_logs(caplog_vllm) == [
+        KV_RELEASE_LOG % req_id for req_id in out0.num_scheduled_tokens
+    ]
 
 
 def test_fence_held_across_multiple_inflight_steps():
