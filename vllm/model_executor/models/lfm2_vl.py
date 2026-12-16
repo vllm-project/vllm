@@ -51,6 +51,7 @@ from vllm.multimodal.processing import (
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from .interfaces import (
     IsHybrid,
@@ -537,7 +538,7 @@ class Lfm2VLMultiModalProjector(nn.Module):
             offset += length
 
         if gather_idx_parts:
-            gather_idx = torch.cat(gather_idx_parts).to(device=device)
+            gather_idx = async_tensor_h2d(torch.cat(gather_idx_parts), device=device)
             return self.forward_with_gather_idx(vision_features_packed, gather_idx)
         else:
             unshuffled = vision_features_packed.new_empty(
@@ -736,8 +737,8 @@ class Lfm2VLForConditionalGeneration(
             offset += length
         packed_pixel_values = packed_pixel_values.unsqueeze(0)
 
-        lengths = torch.tensor(
-            lengths_list, dtype=torch.int32, device=pixel_values.device
+        lengths = async_tensor_h2d(
+            lengths_list, device=pixel_values.device, dtype=torch.int32
         )
         cu_seqlens = torch.zeros(
             lengths.shape[0] + 1,
