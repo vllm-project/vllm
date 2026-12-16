@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use super::*;
-use crate::{Result, Tokenizer, test_utils::TestTokenizer};
+use crate::{AddedTokens, Result, Tokenizer, test_utils::TestTokenizer};
 
 const SPECIAL_TOKEN_ID: u32 = 0x100;
 
@@ -11,11 +11,12 @@ const SPECIAL_TOKEN_ID: u32 = 0x100;
 struct PieceBackend;
 
 impl Tokenizer for PieceBackend {
-    fn encode(&self, _text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
-        unreachable!()
-    }
-
-    fn encode_ordinary(&self, _text: &str) -> Result<Vec<u32>> {
+    fn encode_with(
+        &self,
+        _text: &str,
+        _add_special_tokens: bool,
+        _added_tokens: AddedTokens,
+    ) -> Result<Vec<u32>> {
         unreachable!()
     }
 
@@ -46,11 +47,12 @@ impl Tokenizer for PieceBackend {
 struct Utf8SpecialBackend;
 
 impl Tokenizer for Utf8SpecialBackend {
-    fn encode(&self, _text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
-        unreachable!()
-    }
-
-    fn encode_ordinary(&self, _text: &str) -> Result<Vec<u32>> {
+    fn encode_with(
+        &self,
+        _text: &str,
+        _add_special_tokens: bool,
+        _added_tokens: AddedTokens,
+    ) -> Result<Vec<u32>> {
         unreachable!()
     }
 

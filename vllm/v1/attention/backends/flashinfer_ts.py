@@ -32,7 +32,6 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import torch
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
@@ -54,7 +53,6 @@ if TYPE_CHECKING:
     from vllm.config.cache import CacheDType
     from vllm.platforms.interface import DeviceCapability
 
-logger = init_logger(__name__)
 
 # flashinfer/attention/prims_ts/decode.py: _SUPPORTED_PAGE_SIZES,
 # _SUPPORTED_HEAD_DIMS, _SUPPORTED_COMPUTE_CAPABILITIES. (10, 7) is SM107a /

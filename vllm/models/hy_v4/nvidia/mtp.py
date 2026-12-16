@@ -417,9 +417,8 @@ class HYV4MultiTokenPredictor(nn.Module):
         if self.quant_config is not None:
             self.quant_config.packed_modules_mapping = HYV4MTP.packed_modules_mapping
 
-        # Sparse DSA draft blocks must share the target model's top-k buffer.
-        # The proposer injects it through HYV4MTP.set_topk_indices_buffer()
-        # before any draft forward.
+        # Sparse DSA draft blocks must share the target model's top-k buffer,
+        # injected by the proposer before any draft forward.
         self.topk_indices_buffer: torch.Tensor | None = None
         if hasattr(config, "index_topk"):
             from vllm.platforms import current_platform
@@ -535,29 +534,6 @@ class HYV4MTP(nn.Module):
         )
         self.quant_config = self.model.quant_config
 
-    def set_topk_indices_buffer(self, topk_indices_buffer: torch.Tensor) -> None:
-        """Share the target sparse-index buffer with every draft consumer.
-
-        Proposers that walk `named_modules()` instead of calling this reach
-        the same consumers via `HYV4MLAAttention.topk_indices_buffer`.
-        """
-        self.model.topk_indices_buffer = topk_indices_buffer
-        for layer in self.model.layers.values():
-            self_attn = layer.mtp_block.self_attn
-            if not self_attn.is_sparse:
-                continue
-
-            indexer = self_attn.indexer
-            assert indexer is not None, "Sparse HYV4 MTP attention requires an indexer"
-            indexer.topk_indices_buffer = topk_indices_buffer
-            indexer.indexer_op.topk_indices_buffer = topk_indices_buffer
-
-            attn_impl = self_attn.mla_attn.impl
-            assert hasattr(attn_impl, "topk_indices_buffer"), (
-                "Sparse HYV4 MTP attention backend requires a top-k indices buffer"
-            )
-            attn_impl.topk_indices_buffer = topk_indices_buffer
-
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -573,9 +549,8 @@ class HYV4MTP(nn.Module):
             and self.model.topk_indices_buffer is None
         ):
             raise RuntimeError(
-                "HYV4 sparse MTP requires the target model's top-k indices buffer. "
-                "The proposer must call HYV4MTP.set_topk_indices_buffer() before "
-                "the first draft forward."
+                "HYV4 sparse MTP requires the target model's top-k indices buffer "
+                "to be injected by the proposer before the first draft forward."
             )
         self.model.spec_step_idx = spec_step_idx
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
