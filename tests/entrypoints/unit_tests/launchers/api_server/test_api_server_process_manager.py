@@ -670,6 +670,47 @@ def test_rust_frontend_receives_decisions_read_strategy(
     assert args_json.get("decisions_read_strategy") == expected
 
 
+@pytest.mark.parametrize(
+    ("model_type", "extra_args", "expected_tool", "expected_reasoning"),
+    [
+        # Python serves GPT-OSS with native Harmony parsing, so the launcher
+        # names it for Rust as well. Both halves are sent because Rust resolves
+        # them to one unified parser and rejects a tool/reasoning pair that
+        # names two different parsers.
+        ("gpt_oss", [], "openai", "openai_gptoss"),
+        # Sent with `setdefault`, so an explicit flag still wins.
+        ("gpt_oss", ["--reasoning-parser", "deepseek_r1"], "openai", "deepseek_r1"),
+        # Every other model leaves both fields to the Rust frontend.
+        ("qwen3", [], None, None),
+    ],
+)
+def test_rust_frontend_receives_gpt_oss_harmony_parsers(
+    model_type, extra_args, expected_tool, expected_reasoning
+):
+    """The launcher names Harmony for GPT-OSS, because the Rust frontend reads
+    its parsers from the top-level fields and defaults them to `none` on the
+    JSON bootstrap path, where Python derives the reasoning parser from the
+    model instead."""
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["--model", "m", *extra_args]
+    )
+    model_config = SimpleNamespace(
+        model="m",
+        model_weights=None,
+        runner_type="generate",
+        architecture="LlamaForCausalLM",
+        logprobs_mode="raw_logprobs",
+        hf_config=SimpleNamespace(model_type=model_type),
+    )
+
+    args_dict = rust_frontend_args(args, model_config)
+    assert args_dict.get("tool_call_parser") == expected_tool
+    assert args_dict.get("reasoning_parser") == expected_reasoning
+
+
 def test_rust_frontend_inherits_grpc_listener(monkeypatch):
     """The Python-bound gRPC socket is passed to Rust like the HTTP one."""
     import subprocess as subprocess_mod
