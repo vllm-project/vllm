@@ -23,6 +23,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayout,
     KVCacheTensor,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
 )
@@ -1099,3 +1100,112 @@ def test_register_mamba_cache_block_stride_exceeds_page():
         canonical_tensor.tensor[3] = 1
     assert (cache[3] != 0).all()
     assert not cache[:3].any() and not cache[4:].any()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA copies")
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("blocks_per_chunk", [1, 3])
+def test_packed_layerwise_kv_offload_roundtrip(
+    hybrid, blocks_per_chunk, dist_init, tmp_path
+):
+    """Reload complete mixed-format rows at new block IDs, including state bytes."""
+    from transformers import LlamaConfig
+
+    from tests.v1.kv_connector.unit.utils import as_single_stage, create_vllm_config
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        OffloadingConnectorWorker,
+    )
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+    from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    specs = {
+        "fp8": AttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.uint8,
+            kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+        ),
+        "nvfp4": FlashInferBackend.customize_spec(
+            AttentionSpec(
+                block_size=64,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.uint8,
+                kv_quant_mode=KVQuantMode.NVFP4,
+            )
+        ),
+    }
+    groups = [make_kv_cache_group_from_specs(specs)]
+    if hybrid:
+        mamba_spec = MambaSpec(
+            block_size=64,
+            shapes=((20_000,),),
+            dtypes=(torch.bfloat16,),
+        )
+        groups.append(make_kv_cache_group(["mamba"], mamba_spec))
+    row_bytes = max(group.page_size_bytes for group in groups)
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"], num_key_value_heads=1
+    ).save_pretrained(tmp_path)
+    vllm_config = create_vllm_config(
+        model=str(tmp_path),
+        block_size=64,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 20,
+            "blocks_per_chunk": blocks_per_chunk,
+        },
+    )
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    config = as_single_stage(
+        get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=12)
+    )
+    caches = allocate_kv_cache(config, torch.device("cuda:0"), KVCacheLayout.BLHNC)
+    spec = CPUOffloadingSpec(build_offloading_config(vllm_config, config))
+    connector = OffloadingConnectorWorker(spec, vllm_config, config)
+    connector.register_kv_caches(caches)
+    worker = connector.worker
+    assert worker is not None
+    canonical = connector._kv_caches
+    assert len(canonical.tensors) == 1
+    rows = canonical.tensors[0].tensor
+    assert rows.shape == (config.num_blocks, row_bytes)
+    generator = torch.Generator(device=rows.device).manual_seed(0)
+    try:
+        for group_id in range(len(groups)):
+            # A manager block belongs to only one group at a time.
+            rows.random_(-128, 128, generator=generator)
+            src_ids = list(range(blocks_per_chunk))
+            dst_ids = list(range(6, 6 + blocks_per_chunk))
+            expected = torch.zeros_like(rows)
+            expected[dst_ids] = rows[src_ids]
+            sizes = tuple(
+                blocks_per_chunk if i == group_id else 0 for i in range(len(groups))
+            )
+            indices = (0,) * len(groups)
+            src = GPULoadStoreSpec(src_ids, group_sizes=sizes, block_indices=indices)
+            dst = GPULoadStoreSpec(dst_ids, group_sizes=sizes, block_indices=indices)
+            cpu = CPULoadStoreSpec([group_id])
+            assert worker.submit_store(0, resolve_device_pointers(src, canonical), cpu)
+            worker.wait({0})
+            (store,) = worker.get_finished()
+            assert store.job_id == 0 and store.success
+            assert store.transfer_size == row_bytes * blocks_per_chunk
+            rows.zero_()
+            assert worker.submit_load(1, cpu, resolve_device_pointers(dst, canonical))
+            worker.wait({1})
+            (load,) = worker.get_finished()
+            assert load.job_id == 1 and load.success
+            assert load.transfer_size == store.transfer_size
+            assert torch.equal(rows, expected)
+    finally:
+        worker.shutdown()
