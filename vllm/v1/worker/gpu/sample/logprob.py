@@ -90,6 +90,8 @@ def compute_token_logprobs(
     # [batch_size, vocab_size] logprobs tensor. The kernel computes
     # max + logsumexp per row and only emits logprobs at `token_ids`.
     batch_size, vocab_size = logits.shape
+    if logits.stride(1) != 1:
+        logits = logits.contiguous()
     if envs.VLLM_BATCH_INVARIANT and (
         logits.dtype != torch.float32 or logits.stride() != (vocab_size, 1)
     ):
@@ -99,6 +101,8 @@ def compute_token_logprobs(
             logits, dtype=torch.float32, memory_format=torch.contiguous_format
         ).copy_(logits)
     token_ids = token_ids.to(torch.int64)
+    if token_ids.stride(1) != 1:
+        token_ids = token_ids.contiguous()
     num_logprobs = token_ids.shape[1]
     logprobs = logits.new_empty((batch_size, num_logprobs), dtype=torch.float32)
     # Cap the kernel's per-iteration width so very large num_logprobs requests

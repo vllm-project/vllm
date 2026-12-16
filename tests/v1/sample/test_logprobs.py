@@ -2004,3 +2004,39 @@ def test_multimodal_oov_prompt_logprobs(vllm_runner, llava_oov_model_path: str) 
         assert entry is not None
         assert entry[image_token_id].logprob == -math.inf
         assert entry[image_token_id].rank == image_token_id + 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "column_strided_logits",
+        "transposed_token_ids",
+        "column_strided_token_ids",
+        "broadcast_token_ids",
+    ],
+)
+def test_compute_token_logprobs_non_contiguous_views(case: str):
+    if not current_platform.is_cuda_alike():
+        pytest.skip("the logprob kernel is Triton")
+    import torch.nn.functional as F
+
+    from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
+
+    torch.manual_seed(0)
+    B, V, K = 8, 256, 16
+    logits = torch.randn(B, V, device="cuda", dtype=torch.float32)
+    token_ids = torch.randint(0, V, (B, K), device="cuda", dtype=torch.int64)
+    if case == "column_strided_logits":
+        logits = torch.randn(B, V * 2, device="cuda", dtype=torch.float32)[:, ::2]
+    elif case == "transposed_token_ids":
+        token_ids = torch.randint(0, V, (K, B), device="cuda", dtype=torch.int64).t()
+    elif case == "column_strided_token_ids":
+        token_ids = torch.randint(
+            0, V, (B, K * 2), device="cuda", dtype=torch.int64
+        )[:, ::2]
+    else:
+        token_ids = token_ids[:, :1].expand(B, K)
+
+    expected = F.log_softmax(logits.float(), dim=-1).gather(1, token_ids)
+    actual = compute_token_logprobs(logits, token_ids)
+    torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-4)
