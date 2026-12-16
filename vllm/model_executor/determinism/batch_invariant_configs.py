@@ -1475,6 +1475,7 @@ _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS: dict[
                 (512, _MatmulMConfig(64, 64, 4, 3)),
                 (1024, _MatmulMConfig(64, 128, 4, 3)),
                 (2048, _MatmulMConfig(64, 64, 4, 3)),
+                (4096, _MatmulMConfig(64, 128, 4, 3)),
             ),
         ),
         (151936, 1024): _MatmulShapeConfig(  # Qwen3-0.6B lm_head
