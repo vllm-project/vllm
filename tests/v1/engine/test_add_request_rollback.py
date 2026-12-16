@@ -1,179 +1,111 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Roll back local request registration when engine add fails."""
+"""Roll back local request registration when the engine send fails."""
 
 import asyncio
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from vllm.config import VllmConfig
-from vllm.lora.dp_manager import DPLoRAManager
-from vllm.sampling_params import RequestOutputKind, SamplingParams
-from vllm.v1.engine import EngineCoreRequest
+from vllm.config import ModelConfig, VllmConfig
+from vllm.inputs import tokens_input
+from vllm.sampling_params import SamplingParams
 from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.core_client import EngineCoreClient
 from vllm.v1.engine.llm_engine import LLMEngine
-from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
+from vllm.v1.executor import Executor
 from vllm.v1.serial_utils import MsgpackEncoder
 
 pytestmark = pytest.mark.cpu_test
 
-_OVERFLOW = 2**64
 
-
-def _engine_request(
-    request_id: str = "req-0",
-    *,
-    sampling_params: SamplingParams | None = None,
-) -> EngineCoreRequest:
-    return EngineCoreRequest(
-        request_id=request_id,
-        external_req_id=request_id,
-        prompt_token_ids=[1],
-        mm_features=None,
-        sampling_params=sampling_params
-        or SamplingParams(detokenize=False, max_tokens=1),
-        pooling_params=None,
-        arrival_time=0.0,
-        lora_request=None,
-        cache_salt=None,
-        data_parallel_rank=None,
+@pytest.fixture
+def config():
+    return VllmConfig(
+        model_config=ModelConfig(model="facebook/opt-125m", skip_tokenizer_init=True)
     )
 
 
-def _make_async_llm(add_request_async) -> AsyncLLM:
-    llm = AsyncLLM.__new__(AsyncLLM)
-    llm.output_handler = None
-    llm.vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
-        parallel_config=SimpleNamespace(enable_fault_tolerance=False),
-    )
-    llm.output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
-    llm.scheduler_config = SimpleNamespace(
-        max_num_queued_reqs=None,
-        max_num_queued_tokens=None,
-    )
-    llm.input_processor = SimpleNamespace(
-        assign_request_id=lambda _req: None,
-        apply_watermarking=lambda *_: None,
-        resolve_watermarking=lambda _: False,
-    )
-    llm.log_requests = False
-    llm._run_output_handler = lambda: None
-    llm.engine_core = SimpleNamespace(
-        add_request_async=add_request_async,
-        abort_requests_async=AsyncMock(),
-        resources=SimpleNamespace(engine_dead=False),
-        shutdown=MagicMock(),
-    )
-    llm._dp_lora_manager = DPLoRAManager(llm.engine_core)
-    return llm
+@pytest.fixture
+def core(monkeypatch):
+    """Only the separate engine process is simulated."""
+    client = Mock()
+    client.resources.engine_dead = False
+    client.get_supported_tasks.return_value = ("generate",)
+    client.get_supported_tasks_async = AsyncMock(return_value=("generate",))
+    client.get_output_async = asyncio.Queue().get
+    client.add_request_async = AsyncMock()
+    client.abort_requests_async = AsyncMock()
+    for factory in ("make_client", "make_async_mp_client"):
+        monkeypatch.setattr(EngineCoreClient, factory, lambda **kwargs: client)
+    return client
 
 
-def _make_llm_engine(add_request) -> LLMEngine:
-    engine = LLMEngine.__new__(LLMEngine)
-    engine.vllm_config = VllmConfig()
-    engine.output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
-    engine.input_processor = SimpleNamespace(
-        assign_request_id=lambda _req: None,
-        apply_watermarking=lambda *_: None,
-        resolve_watermarking=lambda _: False,
-    )
-    engine.engine_core = SimpleNamespace(
-        add_request=add_request,
-        abort_requests=MagicMock(),
-    )
-    return engine
+def _fail_send(n):
+    if n == 1:
+        return MsgpackEncoder().encode
+    return [None, OverflowError("second send failed")]
 
 
-def test_async_add_request_rolls_back_on_encode_overflow():
-    encoder = MsgpackEncoder()
+def _assert_rolled_back(engine, send, abort, n):
+    assert send.call_count == n
+    sent = {call.args[0].request_id for call in send.call_args_list}
+    assert len(sent) == n
+    abort.assert_called_once()
+    assert set(abort.call_args.args[0]) == sent
+    assert engine.get_num_unfinished_requests() == 0
+    assert not engine.output_processor.parent_requests
+    assert not engine.output_processor.external_req_ids
 
-    async def add_request_async(request: EngineCoreRequest) -> None:
-        encoder.encode(request)
 
-    llm = _make_async_llm(add_request_async)
-    request = _engine_request()
-    request.priority = _OVERFLOW
-    queue = RequestOutputCollector(RequestOutputKind.CUMULATIVE, request.request_id)
-
-    async def _run() -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("n", [1, 2])
+async def test_async_send_failure_rolls_back_all_requests(config, core, n):
+    core.add_request_async.side_effect = _fail_send(n)
+    engine = AsyncLLM(config, Executor, log_stats=False)
+    params = SamplingParams(n=n, detokenize=False, max_tokens=1)
+    try:
         with pytest.raises(OverflowError):
-            await llm._add_request(request, None, None, 0, queue)
-
-    asyncio.run(_run())
-
-    assert llm.output_processor.request_states == {}
-    assert llm.output_processor.parent_requests == {}
-
-
-def test_async_add_request_keeps_state_when_engine_accepts():
-    llm = _make_async_llm(AsyncMock())
-    request = _engine_request()
-    queue = RequestOutputCollector(RequestOutputKind.CUMULATIVE, request.request_id)
-
-    asyncio.run(llm._add_request(request, None, None, 0, queue))
-
-    assert request.request_id in llm.output_processor.request_states
+            await engine.add_request(
+                "req", tokens_input([1]), params, priority=2**64 if n == 1 else 0
+            )
+        _assert_rolled_back(
+            engine, core.add_request_async, core.abort_requests_async, n
+        )
+    finally:
+        engine.shutdown()
 
 
-def test_async_parallel_add_rolls_back_siblings_on_later_send_failure():
-    calls = 0
-
-    async def add_request_async(_request: EngineCoreRequest) -> None:
-        nonlocal calls
-        calls += 1
-        if calls > 1:
-            raise OverflowError("can't serialize ints")
-
-    llm = _make_async_llm(add_request_async)
-    params = SamplingParams(n=2, detokenize=False, max_tokens=1)
-    request = _engine_request(sampling_params=params)
-
-    async def _run() -> None:
-        with pytest.raises(OverflowError):
-            await llm.add_request("req-0", request, params)
-
-    asyncio.run(_run())
-
-    assert llm.output_processor.request_states == {}
-    assert llm.output_processor.parent_requests == {}
-
-
-def test_sync_add_request_rolls_back_on_engine_send_failure():
-    encoder = MsgpackEncoder()
-
-    def add_request(request: EngineCoreRequest) -> None:
-        encoder.encode(request)
-
-    engine = _make_llm_engine(add_request)
-    request = _engine_request()
-    request.priority = _OVERFLOW
-
+@pytest.mark.parametrize("n", [1, 2])
+def test_sync_send_failure_rolls_back_all_requests(config, core, n):
+    core.add_request.side_effect = _fail_send(n)
+    engine = LLMEngine(config, Executor, log_stats=False, multiprocess_mode=True)
+    params = SamplingParams(n=n, detokenize=False, max_tokens=1)
     with pytest.raises(OverflowError):
-        engine.add_request("req-0", request, request.sampling_params)
+        engine.add_request(
+            "req", tokens_input([1]), params, priority=2**64 if n == 1 else 0
+        )
+    _assert_rolled_back(engine, core.add_request, core.abort_requests, n)
 
-    assert engine.output_processor.request_states == {}
-    assert engine.output_processor.parent_requests == {}
+
+@pytest.mark.asyncio
+async def test_async_add_request_keeps_state_when_engine_accepts(config, core):
+    engine = AsyncLLM(config, Executor, log_stats=False)
+    try:
+        params = SamplingParams(detokenize=False, max_tokens=1)
+        await engine.add_request("req", tokens_input([1]), params)
+        assert engine.get_num_unfinished_requests() == 1
+        core.abort_requests_async.assert_not_awaited()
+        await engine.abort("req")
+    finally:
+        engine.shutdown()
 
 
-def test_sync_parallel_add_rolls_back_siblings_on_later_send_failure():
-    calls = 0
-
-    def add_request(_request: EngineCoreRequest) -> None:
-        nonlocal calls
-        calls += 1
-        if calls > 1:
-            raise OverflowError("can't serialize ints")
-
-    engine = _make_llm_engine(add_request)
-    params = SamplingParams(n=2, detokenize=False, max_tokens=1)
-    request = _engine_request(sampling_params=params)
-
-    with pytest.raises(OverflowError):
-        engine.add_request("req-0", request, params)
-
-    assert engine.output_processor.request_states == {}
-    assert engine.output_processor.parent_requests == {}
+def test_sync_add_request_keeps_state_when_engine_accepts(config, core):
+    engine = LLMEngine(config, Executor, log_stats=False, multiprocess_mode=True)
+    params = SamplingParams(detokenize=False, max_tokens=1)
+    engine.add_request("req", tokens_input([1]), params)
+    assert engine.get_num_unfinished_requests() == 1
+    core.abort_requests.assert_not_called()
+    engine.abort_request(["req"])
