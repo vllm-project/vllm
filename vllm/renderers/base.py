@@ -626,8 +626,9 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> ChatParams:
         """Resolve request reasoning effort and apply startup defaults."""
         config = template_config or self.chat_template_config
-        # Drop unset values even when there are no defaults to merge with, so that
-        # the template and the parsers read the same kwargs.
+        # Entrypoints pass request kwargs through. The renderer filters out
+        # None and "auto" before merging defaults. Even without defaults,
+        # drop these keys so templates and parsers see the same kwargs.
         chat_params = replace(
             chat_params,
             chat_template_kwargs=merge_kwargs(None, chat_params.chat_template_kwargs),

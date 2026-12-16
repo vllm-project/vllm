@@ -439,11 +439,9 @@ class OfflineInferenceMixin:
         chat_template_content_format = config.resolve_content_format(
             chat_template_content_format
         )
-        chat_template_kwargs = merge_kwargs(
-            config.default_chat_template_kwargs,
-            chat_template_kwargs,
-            keep_unset_without_default=True,
-        )
+        chat_template_kwargs = self.renderer.resolve_chat_params(
+            ChatParams(chat_template_kwargs=chat_template_kwargs or {})
+        ).chat_template_kwargs
 
         # When thinking is enabled or tools are provided, and the model
         # uses special tokens for structured output (e.g. Gemma4's
