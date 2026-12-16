@@ -30,3 +30,5 @@ class DSpineSpeculatorConfig(DFlash2SpeculatorConfig):
         if spec.draft_parallel_config.tensor_parallel_size != 1:
             raise ValueError("DSpine FP8 candidate retrieval requires draft TP=1.")
         check_draft_lm_head_quantization(spec)
+    # Draft-side watermarking isn't validated for DSpine drafting yet.
+    supports_watermarking = False

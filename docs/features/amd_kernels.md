@@ -79,6 +79,7 @@ shared expert after the routed experts on one stream.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | Use the routes where `amd-kernels` is installed and the shapes fit. |
+| `serving_transient_gib` | `null` | Torch memory growth (GiB) the KV cache sizing keeps free for serving transients while routes are on, when the extensible KV cache is off (e.g. with a KV connector such as UMBP); the extensible KV cache measures this growth after warmup instead. `null` takes the largest a model with routes on declares (DeepSeek-V4.1: 20). |
 | `disabled_routes` | `[]` | Routes that keep the stock kernels. A route whose prerequisite is disabled is off too. |
 | `indexer_max_ctx` | `0` | Longest indexer row (compressed entries) the `indexer` kernel is sized for; 0 derives it from `--max-model-len` and each layer's compress ratio. A layer whose bound exceeds the kernel's limit stays on the stock indexer. |
 | `prefill_warmup` | `true` | Before CUDA graph capture, run every linear at each AITER GEMM bucket above the captured sizes and a few prefill-sized dummy steps, so FlyDSL does not trace kernel variants while serving (adds about 90 s to startup). |

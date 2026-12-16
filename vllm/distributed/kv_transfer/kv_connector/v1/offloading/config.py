@@ -29,10 +29,32 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+
+
+_CONNECTOR_EXTRA_CONFIG_KEYS = frozenset(
+    {"block_size", "blocks_per_chunk", "canonical_layout", "sync_load_budget_bytes"}
+)
+
+
+def validate_extra_config(config: OffloadingConfig) -> None:
+    """Reject unknown top-level keys before constructing the selected spec."""
+    spec_cls = OffloadingSpecFactory.get_spec_cls(config.extra_config)
+    allowed_keys = (
+        OffloadingSpecFactory.extra_config_keys
+        | _CONNECTOR_EXTRA_CONFIG_KEYS
+        | spec_cls.get_extra_config_keys(config.extra_config)
+    )
+    unexpected_keys = config.extra_config.keys() - allowed_keys
+    if unexpected_keys:
+        raise ValueError(
+            f"Unexpected kv_connector_extra_config keys for "
+            f"{spec_cls.__name__}: {', '.join(sorted(unexpected_keys))}"
+        )
 
 
 def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...]:
@@ -70,6 +92,25 @@ def get_sliding_window_size_in_chunks(
 
     assert issubclass(kv_cache_group.manager_cls, FullAttentionManager)
     return None
+
+
+def use_replicated_offload_layout(
+    vllm_config: "VllmConfig", kv_tp_replicas: int
+) -> bool:
+    """Whether the TP ranks on a host can share one CPU copy of KV that is
+    identical across `kv_tp_replicas` consecutive ranks."""
+    parallel_config = vllm_config.parallel_config
+    return (
+        vllm_config.model_config.use_mla
+        and kv_tp_replicas == parallel_config.tensor_parallel_size
+        # The offloaded KV must be replicated across the entire TP group.
+        and parallel_config.pipeline_parallel_size == 1
+        and parallel_config.prefill_context_parallel_size == 1
+        and parallel_config.decode_context_parallel_size == 1
+        and parallel_config.world_size == parallel_config.tensor_parallel_size
+        and parallel_config.distributed_executor_backend == "mp"
+        and parallel_config.local_world_size > 1
+    )
 
 
 def build_offloading_config(
@@ -162,19 +203,11 @@ def build_offloading_config(
     if (
         kv_cache_config.hisparse_host_num_blocks is None
         and kv_cache_config.num_blocks > 0
-        and kv_cache_config.kv_cache_tensors
     ):
         # Scratch filtering must preserve the scheduler/worker allocation stride.
-        # Every KVCacheTensor describes placement within the same backing allocation,
-        # so its size is the total, not a per-tensor share.
-        total_gpu_kv_bytes = kv_cache_config.kv_cache_tensors[0].size
-        worker_kv_bytes_per_block = total_gpu_kv_bytes // kv_cache_config.num_blocks
         # The scheduler and every worker size CPU chunks by the pipeline stage
         # with the largest blocks, so their chunk counts and row layouts match.
-        worker_kv_bytes_per_block = max(
-            (stage.bytes_per_block for stage in kv_cache_config.pipeline_stages),
-            default=worker_kv_bytes_per_block,
-        )
+        worker_kv_bytes_per_block = kv_cache_config.max_stage_bytes_per_block
     elif kv_cache_config.num_blocks > 0:
         worker_kv_bytes_per_block = sum(
             group.page_size_bytes for _, group in selected_groups
@@ -184,17 +217,8 @@ def build_offloading_config(
             parallel_config.tensor_parallel_size,
             parallel_config.decode_context_parallel_size,
         )
-    replicated_layout = (
-        vllm_config.model_config.use_mla
-        and kv_tp_replicas == parallel_config.tensor_parallel_size
-        and worker_kv_bytes_per_block > 0
-        # The offloaded KV must be replicated across the entire TP group.
-        and parallel_config.pipeline_parallel_size == 1
-        and parallel_config.prefill_context_parallel_size == 1
-        and parallel_config.decode_context_parallel_size == 1
-        and parallel_config.world_size == parallel_config.tensor_parallel_size
-        and parallel_config.distributed_executor_backend == "mp"
-        and parallel_config.local_world_size > 1
+    replicated_layout = worker_kv_bytes_per_block > 0 and use_replicated_offload_layout(
+        vllm_config, kv_tp_replicas
     )
 
     canonical_layout = bool(extra_config.get("canonical_layout", False))
@@ -272,11 +296,46 @@ def build_offloading_config(
         )
 
     kv_events_config = vllm_config.kv_events_config
-    cache_dtype = (
+    # MLA workers normalize cache_config.cache_dtype in place (e.g. fp8 ->
+    # fp8_ds_mla for sparse MLA) in the worker process, so with the mp executor
+    # the scheduler never sees the rewrite and the namespace identity splits on
+    # the executor choice. The KV cache specs travel from the workers and carry
+    # the normalized string in both modes; derive the identity from them when
+    # they agree, and keep the config knob otherwise.
+    resolved_cache_dtype = (
         vllm_config.model_config.dtype
         if vllm_config.cache_config.cache_dtype == "auto"
         else vllm_config.cache_config.cache_dtype
     )
+    # Normalize to the string shape the namespace identity uses, so a spec
+    # carrying the literal "auto" and a spec carrying the resolved spelling
+    # collapse into one identity instead of splitting on the keyword.
+    resolved_dtype_str = str(resolved_cache_dtype).removeprefix("torch.")
+    spec_cache_dtypes = {
+        resolved_dtype_str if cache_dtype_str == "auto" else cache_dtype_str
+        for group in kv_cache_config.kv_cache_groups
+        for spec in group.kv_cache_specs.values()
+        if (cache_dtype_str := getattr(spec, "cache_dtype_str", None))
+    }
+    cache_dtype = (
+        spec_cache_dtypes.pop() if len(spec_cache_dtypes) == 1 else resolved_dtype_str
+    )
+
+    default_num_blocks = None
+    hisparse_config = vllm_config.attention_config.hisparse_config
+    if (
+        kv_cache_config.hisparse_host_num_blocks is not None
+        and hisparse_config is not None
+        and hisparse_config.auto_total_host_mem_gib is not None
+    ):
+        # Hold as many tokens as the HiSparse host pool, whose budget it shares.
+        (source_group,) = (
+            g for g in kv_cache_config.kv_cache_groups if g.host_resident
+        )
+        default_num_blocks = cdiv(
+            kv_cache_config.hisparse_host_num_blocks * source_group.block_size,
+            max(group_tokens_per_block),
+        )
 
     return OffloadingConfig(
         groups=groups,
@@ -312,4 +371,5 @@ def build_offloading_config(
         canonical_layout=canonical_layout,
         canonical_kv_replicas=canonical_kv_replicas,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
+        default_num_blocks=default_num_blocks,
     )

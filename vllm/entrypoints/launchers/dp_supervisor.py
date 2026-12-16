@@ -49,6 +49,14 @@ def infer_multi_port_external_lb_start_rank(args: argparse.Namespace) -> int:
     return node_rank * local_size
 
 
+def _devices_per_rank(args: argparse.Namespace) -> int:
+    return (
+        args.tensor_parallel_size
+        * args.pipeline_parallel_size
+        * args.prefill_context_parallel_size
+    )
+
+
 def validate_multi_port_external_lb_args(args: argparse.Namespace) -> None:
     if getattr(args, "grpc", False):
         raise ValueError(
@@ -105,6 +113,16 @@ def validate_multi_port_external_lb_args(args: argparse.Namespace) -> None:
             "Error: multi-port supervised ranks would exceed --data-parallel-size"
         )
 
+    local_gpu_count = local_size * _devices_per_rank(args)
+    for flag, bindings in (
+        ("--numa-bind-nodes", args.numa_bind_nodes),
+        ("--numa-bind-cpus", args.numa_bind_cpus),
+    ):
+        if bindings is not None and len(bindings) < local_gpu_count:
+            raise ValueError(
+                f"{flag} has {len(bindings)} entries for {local_gpu_count} local GPUs"
+            )
+
     supervisor_port = args.data_parallel_supervisor_port
     child_port_min = args.port
     child_port_max = args.port + local_size - 1
@@ -131,6 +149,13 @@ def _build_vllm_dp_server_args(
     child_args.data_parallel_supervisor_port = None
     child_args.api_server_count = 1
     child_args.device_ids = _build_device_ids(args, local_rank)
+    devices_per_rank = len(child_args.device_ids)
+    start = local_rank * devices_per_rank
+    stop = start + devices_per_rank
+    if args.numa_bind_nodes is not None:
+        child_args.numa_bind_nodes = args.numa_bind_nodes[start:stop]
+    if args.numa_bind_cpus is not None:
+        child_args.numa_bind_cpus = args.numa_bind_cpus[start:stop]
     return child_args
 
 
@@ -141,11 +166,7 @@ def _build_device_ids(args: argparse.Namespace, local_rank: int) -> list[int | s
     var (e.g. CUDA_VISIBLE_DEVICES), so integer IDs must stay env-relative
     here rather than being translated to physical IDs.
     """
-    devices_per_rank = (
-        args.tensor_parallel_size
-        * args.pipeline_parallel_size
-        * args.prefill_context_parallel_size
-    )
+    devices_per_rank = _devices_per_rank(args)
     start = local_rank * devices_per_rank
     stop = start + devices_per_rank
     device_ids = getattr(args, "device_ids", None)

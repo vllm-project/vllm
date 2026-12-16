@@ -61,6 +61,7 @@ impl HfChatBackend {
                 tokenizer.clone(),
                 options.limit_mm_per_prompt.clone(),
                 &options.mm_processor_kwargs,
+                &options.media_access,
                 &registry.multimodal,
             )?
         };
@@ -350,6 +351,7 @@ mod tests {
                 default_chat_template_kwargs: HashMap::new(),
                 limit_mm_per_prompt: HashMap::new(),
                 mm_processor_kwargs: HashMap::new(),
+                media_access: Default::default(),
                 skip_tokenizer_init: false,
                 hf_token: None,
             },
@@ -663,6 +665,8 @@ mod tests {
         const TEMPLATE: &str = "{{ messages[0].content }}!";
 
         load_backend(Auto, HF_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)).unwrap();
+        let hy_v4 = "hy_v4".parse().unwrap();
+        load_backend(hy_v4, HF_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)).unwrap();
         let Err(error) = load_backend(Auto, NATIVE_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)) else {
             panic!("native renderers should reject --chat-template");
         };
