@@ -47,25 +47,11 @@ OWNER_PID="$$"
 OWNER_LABEL="vllm.multi_node.owner_pid"
 OWNER_NS_LABEL="vllm.multi_node.owner_pid_ns"
 NETWORK_LABEL="vllm.multi_node.network"
-SUBNET="192.168.10.0/24"
 
 cleanup_stale_network() {
     local net=$1
-    local subnet
-    subnet=$(docker network inspect --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$net") || return 1
-    if [ "$subnet" != "$SUBNET" ]; then
-        return 0
-    fi
-
     local owner_pid
     owner_pid=$(docker network inspect --format "{{with .Labels}}{{index . \"$OWNER_LABEL\"}}{{end}}" "$net") || return 1
-    local container_ids
-    container_ids=$(docker network inspect --format '{{range $id, $_ := .Containers}}{{println $id}}{{end}}' "$net") || return 1
-    # Keep the old cleanup rule only for the empty legacy network.
-    if [[ "$net" == docker-net && -z "$owner_pid" && -z "$container_ids" ]]; then
-        docker network rm "$net"
-        return $?
-    fi
     if [[ ! "$owner_pid" =~ ^[1-9][0-9]*$ ]]; then
         echo "$net has no valid owner PID; refusing to remove it." >&2
         return 1
@@ -78,6 +64,8 @@ cleanup_stale_network() {
     fi
 
     # Check every attachment before deleting any of them.
+    local container_ids
+    container_ids=$(docker network inspect --format '{{range $id, $_ := .Containers}}{{println $id}}{{end}}' "$net") || return 1
     local verified_cids=()
     local cid
     while IFS= read -r cid; do
@@ -100,15 +88,16 @@ cleanup_stale_network() {
 
 start_network() {
     local existing_networks
-    existing_networks=$(docker network ls --format '{{.Name}}') || return 1
+    existing_networks=$(docker network ls --filter "label=$OWNER_LABEL" --format '{{.Name}}') || return 1
     local net
     while IFS= read -r net; do
-        if [[ "$net" == "docker-net" || "$net" =~ ^docker-net-tmp\.[A-Za-z0-9]{10}$ ]]; then
+        if [[ "$net" =~ ^docker-net-tmp\.[A-Za-z0-9]{10}$ ]]; then
             cleanup_stale_network "$net" || return 1
         fi
     done <<< "$existing_networks"
 
-    docker network create --subnet="$SUBNET" \
+    # Let Docker pick a free subnet even when an older job left its network behind.
+    docker network create \
         --label "${OWNER_LABEL}=${OWNER_PID}" \
         --label "${OWNER_NS_LABEL}=${OWNER_PID_NS}" \
         "$NETWORK_NAME"
@@ -138,12 +127,10 @@ start_nodes() {
         # 1. --shm-size=10.24gb is required. don't use --ipc=host
         # 2. pass HF_TOKEN to the container
         # 3. map the huggingface cache directory to the container
-        # 3. assign ip addresses to the containers (head node: 192.168.10.10, worker nodes:
-        #    starting from 192.168.10.11)
         CONTAINER_ID=$(docker run -d "${GPU_DEVICES[@]}" --shm-size=10.24gb -e HF_TOKEN \
             -v ~/.cache/huggingface:/root/.cache/huggingface --name "$NETWORK_NAME-node$node" \
             --label "${OWNER_LABEL}=${OWNER_PID}" --label "${NETWORK_LABEL}=${NETWORK_NAME}" \
-            --network "$NETWORK_NAME" --ip 192.168.10.$((10 + $node)) --rm "$DOCKER_IMAGE" \
+            --network "$NETWORK_NAME" --network-alias "node$node" --rm "$DOCKER_IMAGE" \
             /bin/bash -c "tail -f /dev/null")
         STARTED_CONTAINERS+=("$CONTAINER_ID")
 
@@ -155,7 +142,7 @@ start_nodes() {
             sleep 10
         else
             # start the ray worker nodes, and connect them to the head node
-            docker exec -d "$CONTAINER_ID" /bin/bash -c "ray start --address=192.168.10.10:6379 --block"
+            docker exec -d "$CONTAINER_ID" /bin/bash -c "ray start --address=node0:6379 --block"
         fi
     done
 
