@@ -3,14 +3,22 @@
 """Host memory registration for CUDA/HIP DMA transfers, and core dump exclusion."""
 
 import ctypes
+import errno
 import functools
 import math
 import mmap
+import os
+import re
+import sys
+import time
+import weakref
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
@@ -79,6 +87,154 @@ def unpin_tensor(tensor: torch.Tensor) -> None:
     """Unregister exactly the range passed to pin_tensor."""
     if (err := unregister_host_range(tensor.data_ptr())) != 0:
         raise RuntimeError(f"cudaHostUnregister failed: {host_error_text(err)}.")
+
+
+MADV_COLLAPSE = 25  # Linux 6.1+; absent from Python's mmap module.
+
+
+def _unregister_mapping(mapping: mmap.mmap, pointer: int) -> None:
+    # The numpy owner (retained by every tensor view, including cached UVA
+    # views) keeps the mapping alive until CUDA releases the registration.
+    if (err := unregister_host_range(pointer)) != 0:
+        logger.warning_once("cudaHostUnregister failed: %s", host_error_text(err))
+
+
+def collapse_huge_pages(pointer: int, num_bytes: int) -> None:
+    """Best-effort MADV_COLLAPSE (Linux >= 6.1) of ranges that faulted small.
+
+    Only useful before the range is pinned: MADV_COLLAPSE cannot migrate
+    GUP-pinned pages.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    chunk = 1 << 30
+    for start in range(0, num_bytes, chunk):
+        length = min(chunk, num_bytes - start)
+        for attempt in range(3):
+            if libc.madvise(pointer + start, length, MADV_COLLAPSE) == 0:
+                break
+            err = ctypes.get_errno()
+            if err != errno.EAGAIN or attempt == 2:
+                if err == errno.EINVAL:  # expected below Linux 6.1
+                    logger.debug("MADV_COLLAPSE unavailable; keeping existing pages")
+                else:
+                    logger.warning_once("MADV_COLLAPSE failed: %s", os.strerror(err))
+                break
+            # EAGAIN is temporary compaction contention (MADV_COLLAPSE is
+            # synchronous, not khugepaged); pause and retry just this chunk.
+            time.sleep(1.0)
+
+
+def thp_mode() -> str:
+    """Active mode of transparent_hugepage/enabled ('' if unreadable)."""
+    try:
+        with open("/sys/kernel/mm/transparent_hugepage/enabled") as f:
+            m = re.search(r"\[(\w+)\]", f.read())
+        return m.group(1) if m else ""
+    except OSError:
+        return ""
+
+
+def huge_page_coverage(pointer: int, num_bytes: int) -> tuple[int, int]:
+    """(resident_bytes, huge_page_bytes) of [pointer, pointer + num_bytes).
+
+    Reads Rss and AnonHugePages from /proc/self/smaps: the only evidence that
+    the kernel really handed out anonymous transparent huge pages. Each VMA's
+    totals are scaled by the fraction of it the range covers, so partial
+    ranges are estimates; whole VMAs are exact.
+    """
+    mapped = huge = 0
+    end = pointer + num_bytes
+    try:
+        with open("/proc/self/smaps") as f:
+            overlap = size = 0
+            for line in f:
+                fields = line.split()
+                if ":" not in fields[0]:
+                    lo, hi = (int(v, 16) for v in fields[0].split("-"))
+                    size = hi - lo
+                    overlap = max(0, min(hi, end) - max(lo, pointer))
+                elif overlap:
+                    if fields[0] == "Rss:":
+                        mapped += int(fields[1]) * 1024 * overlap // size
+                    elif fields[0] == "AnonHugePages:":
+                        huge += int(fields[1]) * 1024 * overlap // size
+    except (OSError, IndexError, ValueError):
+        pass
+    return mapped, huge
+
+
+def finalize_huge_pages(tensor: torch.Tensor) -> None:
+    """Post-load huge-page coverage report for a pinned host table.
+
+    The range is already GUP-pinned, so MADV_COLLAPSE cannot raise coverage
+    here; the prefault before registration established it. Warn when no huge
+    pages survived so the operator knows lookups will be slower.
+    """
+    if not tensor.numel():
+        return
+    mapped, huge = huge_page_coverage(tensor.data_ptr(), tensor.nbytes)
+    pct = 100.0 * huge / mapped if mapped else 0.0
+    msg = (
+        f"Host table: {mapped / 2**20:.0f} MiB resident, "
+        f"{huge / 2**20:.0f} MiB in huge pages ({pct:.0f}%)"
+    )
+    if huge == 0:
+        logger.warning(
+            "%s. No huge pages: expect slower lookups (one TLB miss per row); "
+            "transparent_hugepage/enabled is '%s'",
+            msg,
+            thp_mode() or "unreadable",
+        )
+    else:
+        logger.info(msg)
+
+
+def allocate_registered_host_memory(
+    num_bytes: int, *, huge_pages: bool = False
+) -> torch.Tensor | None:
+    """Exact-size registered host bytes, or None to fall back to pin_memory.
+
+    Private anonymous mapping only (never shared/file-backed). With
+    ``huge_pages``, advise MADV_HUGEPAGE, prefault, and best-effort collapse
+    before pinning so the pages can be huge; every failure path returns None
+    and the caller keeps its ordinary pin_memory allocation.
+    """
+    if (
+        num_bytes <= 0
+        or sys.platform != "linux"
+        or not current_platform.is_cuda_alike()
+    ):
+        return None
+    try:
+        mapping = mmap.mmap(-1, num_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        # A fork must not copy-on-write the pinned pages into the child.
+        mapping.madvise(mmap.MADV_DONTFORK)
+        exclude_from_core_dump(mapping)
+        if huge_pages:
+            mapping.madvise(mmap.MADV_HUGEPAGE)
+        owner = np.frombuffer(mapping, dtype=np.uint8)
+        pointer = owner.ctypes.data
+        if huge_pages:
+            # Fault the pages in before CUDA pins them, so they can be huge.
+            owner[:: mmap.PAGESIZE] = 0
+            collapse_huge_pages(pointer, num_bytes)
+        if (err := register_host_range(pointer, num_bytes)) != 0:
+            logger.warning_once(
+                "cudaHostRegister failed: %s; using pin_memory.", host_error_text(err)
+            )
+            return None
+    except (AssertionError, AttributeError, OSError) as exc:
+        logger.warning_once("Host table allocation failed (%s); using pin_memory.", exc)
+        return None
+    finalizer = weakref.finalize(owner, _unregister_mapping, mapping, pointer)
+    finalizer.atexit = False  # type: ignore[misc]
+    table = torch.from_numpy(owner)
+    # The UVA view would otherwise silently use a private pinned copy.
+    if not table.is_pinned():
+        logger.warning_once("CUDA did not pin the host table; using pin_memory.")
+        return None
+    return table
 
 
 def host_registration_ranges(

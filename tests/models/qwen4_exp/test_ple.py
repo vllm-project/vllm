@@ -19,10 +19,12 @@ from torch.nn import functional as F
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 import vllm.model_executor.layers.vocab_parallel_embedding as embedding_module
+import vllm.model_executor.model_loader.weight_utils as weight_utils_module
 import vllm.model_executor.parameter as parameter_module
 import vllm.models.qwen4_exp.common.ngram_embedding as ngram_embedding_module
 import vllm.models.qwen4_exp.nvidia.ngram_embedding as nvidia_ngram_embedding_module
 import vllm.utils.gpu_sync_debug as gpu_sync_debug
+from tests.utils import huge_page_advised_bytes
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.config import (
     EngramConfig,
@@ -39,6 +41,7 @@ from vllm.distributed.parallel_state import (
     init_distributed_environment,
     initialize_model_parallel,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointExporter,
     MambaPrefillCheckpointMetadata,
@@ -56,6 +59,7 @@ from vllm.model_executor.layers.quantization.modelopt import (
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.models.qwen4_exp.amd import ple_layer as amd_ple_layer
 from vllm.models.qwen4_exp.amd.ple_layer import (
     Qwen4ExpPLELayer as Qwen4ExpPLELayerAMD,
@@ -81,6 +85,7 @@ from vllm.models.qwen4_exp.nvidia.ngram_embedding import (
 )
 from vllm.models.qwen4_exp.nvidia.ple_layer import Qwen4ExpPLELayer
 from vllm.platforms import current_platform
+from vllm.utils import host_memory
 from vllm.utils.gpu_sync_debug import with_gpu_sync_check
 from vllm.utils.torch_utils import weak_ref_tensor
 from vllm.utils.vmm_driver import imex_channel_available
@@ -449,7 +454,32 @@ def test_ngram_embedding_loads_fp8_shards_and_global_scale() -> None:
     )
 
 
-def _make_nvfp4_ngram_embedding(monkeypatch, *, rank=0, device="cpu", pinned=False):
+def _ple_host_vllm_config(tmp_path: Path, use_thp: bool) -> VllmConfig:
+    """A real Qwen4Exp model config so EngramConfig accepts host-table options."""
+    text_config = Qwen4ExpTextConfig(
+        vocab_size=64,
+        hidden_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        head_dim=64,
+        eos_token_id=0,
+        ple_layer_ids=[1],
+    )
+    Qwen4ExpConfig(
+        text_config=text_config, architectures=["Qwen4ExpForConditionalGeneration"]
+    ).save_pretrained(tmp_path)
+    return VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+        ),
+        engram_config=EngramConfig(cpu_offload=True, use_thp=use_thp),
+    )
+
+
+def _make_nvfp4_ngram_embedding(
+    monkeypatch, tmp_path, *, rank=0, device="cpu", pinned=False, use_thp=False
+):
     _mock_etp_group(monkeypatch, world_size=2, rank=rank)
     monkeypatch.setattr(
         parameter_module, "get_tensor_model_parallel_rank", lambda: rank
@@ -458,7 +488,8 @@ def _make_nvfp4_ngram_embedding(monkeypatch, *, rank=0, device="cpu", pinned=Fal
         parameter_module, "get_tensor_model_parallel_world_size", lambda: 2
     )
     cls = Qwen4ExpPLEPinnedHostEmbedding if pinned else Qwen4ExpPLEDeviceEmbedding
-    with torch.device(device):
+    config = _ple_host_vllm_config(tmp_path, use_thp)
+    with set_current_vllm_config(config), torch.device(device):
         embedding = cls(
             8,
             160,
@@ -493,8 +524,12 @@ def _reference_nvfp4_ple(codes, scales):
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-def test_nvfp4_ple_loads_streamed_shards_across_etp_boundaries(monkeypatch, rank):
-    module, tensors, codes, scales = _make_nvfp4_ngram_embedding(monkeypatch, rank=rank)
+def test_nvfp4_ple_loads_streamed_shards_across_etp_boundaries(
+    monkeypatch, tmp_path, rank
+):
+    module, tensors, codes, scales = _make_nvfp4_ngram_embedding(
+        monkeypatch, tmp_path, rank=rank
+    )
     loaded = set()
     for start in range(0, len(tensors), 3):
         loaded.update(module.load_weights(iter(tensors[start : start + 3])))
@@ -520,8 +555,8 @@ def test_nvfp4_ple_loads_streamed_shards_across_etp_boundaries(monkeypatch, rank
     torch.testing.assert_close(output, expected, atol=0, rtol=0)
 
 
-def test_nvfp4_ple_rejects_missing_global_scale(monkeypatch):
-    module, tensors, _, _ = _make_nvfp4_ngram_embedding(monkeypatch)
+def test_nvfp4_ple_rejects_missing_global_scale(monkeypatch, tmp_path):
+    module, tensors, _, _ = _make_nvfp4_ngram_embedding(monkeypatch, tmp_path)
     module.load_weights(tensors[:-1])
     layer = module.ngram_embedding
     with pytest.raises(ValueError, match="missing its global scale"):
@@ -552,12 +587,16 @@ def test_nvfp4_ple_resolves_from_mixed_precision_quantized_layers():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("pinned", [False, True])
-def test_nvfp4_ple_cuda_lookup_and_graph_replay(monkeypatch, pinned):
+@pytest.mark.parametrize(
+    "pinned,use_thp",
+    [(False, False), (True, False), (True, True)],
+    ids=["device", "pinned", "pinned-thp"],
+)
+def test_nvfp4_ple_cuda_lookup_and_graph_replay(monkeypatch, tmp_path, pinned, use_thp):
     # Rank 1 exercises both the vocab offset and out-of-shard masking.
     rank = 1
     module, tensors, codes, scales = _make_nvfp4_ngram_embedding(
-        monkeypatch, rank=rank, device="cuda", pinned=pinned
+        monkeypatch, tmp_path, rank=rank, device="cuda", pinned=pinned, use_thp=use_thp
     )
     module.load_weights(iter(tensors))
     layer = module.ngram_embedding
@@ -595,6 +634,15 @@ def test_nvfp4_ple_cuda_lookup_and_graph_replay(monkeypatch, pinned):
     assert layer.weight.device.type == ("cpu" if pinned else "cuda")
     assert layer.weight_scale.device == layer.weight.device
     assert layer.weight_scale_2.device.type == "cuda"
+    if pinned:
+        # Both host planes are pinned; use_thp advises MADV_HUGEPAGE on them.
+        assert layer.weight.is_pinned() and layer.weight_scale.is_pinned()
+        huge = use_thp or current_platform.is_rocm()
+        for plane in (layer.weight, layer.weight_scale):
+            ptr = plane.data_ptr()
+            assert huge_page_advised_bytes(ptr, ptr + plane.nbytes) == (
+                plane.nbytes if huge else 0
+            )
     assert lookup_fn(ids[:0]).shape == (0, 2, 160)
     padded_ids = torch.tensor([[8, -1]], device="cuda")
     torch.testing.assert_close(
@@ -739,7 +787,10 @@ def test_pinned_ple_post_load_validates_scale_without_staging(
     staged_modules = []
 
     def track_staging(module, target_device):
-        staged_modules.append(module)
+        # The real context only stages for a non-CPU target device; the
+        # finalize walk passes None for non-attention module hooks.
+        if target_device is not None and target_device.type != "cpu":
+            staged_modules.append(module)
         return nullcontext()
 
     monkeypatch.setattr(loader_utils, "device_loading_context", track_staging)
@@ -1044,9 +1095,12 @@ def test_ple_device_embedding_allocates_on_active_device(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("fp8_checkpoint", [False, True])
+@pytest.mark.parametrize("use_thp", [False, True])
 def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     fp8_checkpoint: bool,
+    use_thp: bool,
 ) -> None:
     _mock_etp_group(monkeypatch)
     monkeypatch.setattr(embedding_module, "get_tensor_model_parallel_rank", lambda: 0)
@@ -1061,7 +1115,8 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
     torch.cuda.init()  # host_memory_stats() is empty before CUDA init
     # Requests torch's pinned allocator has served, cache hits included.
     pinned_before = torch.cuda.host_memory_stats().get("active_requests.allocated", 0)
-    with torch.device("cuda:0"):
+    config = _ple_host_vllm_config(tmp_path, use_thp)
+    with set_current_vllm_config(config), torch.device("cuda:0"):
         embedding_method = (
             Qwen4ExpPLEFp8EmbeddingMethod()
             if fp8_checkpoint
@@ -1100,6 +1155,10 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
     assert embedding.weight.is_pinned()
     # Pinned at its exact size, not through torch's power-of-two allocator.
     assert pinned_after == pinned_before
+    ptr = embedding.weight.data_ptr()
+    assert huge_page_advised_bytes(ptr, ptr + embedding.weight.nbytes) == (
+        embedding.weight.nbytes if use_thp or current_platform.is_rocm() else 0
+    )
     assert output.dtype == storage_dtype
     expected = loaded_weight[input_ids.cpu()].to(device="cuda:0")
     torch.testing.assert_close(output.float(), expected.float(), rtol=0, atol=0)
@@ -1110,6 +1169,200 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
         rtol=0,
         atol=0,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_ple_pinned_embedding_register_failure_falls_back_to_pin_memory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A failed cudaHostRegister falls back to torch's pinned allocator."""
+    _mock_etp_group(monkeypatch)
+    monkeypatch.setattr(embedding_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        embedding_module, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(parameter_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        parameter_module, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(host_memory, "register_host_range", lambda pointer, size: 1)
+
+    torch.cuda.init()
+    pinned_before = torch.cuda.host_memory_stats().get("active_requests.allocated", 0)
+    config = _ple_host_vllm_config(tmp_path, use_thp=True)
+    with set_current_vllm_config(config), torch.device("cuda:0"):
+        embedding = Qwen4ExpPLEPinnedHostEmbedding(
+            4,
+            3,
+            params_dtype=torch.bfloat16,
+            padding_size=1,
+            prefix="test.ple_embedding",
+            embedding_method=Qwen4ExpPLEUnquantizedEmbeddingMethod(),
+        )
+    pinned_after = torch.cuda.host_memory_stats().get("active_requests.allocated", 0)
+
+    # The fallback went through torch's pinned allocator, not a registered map.
+    assert pinned_after > pinned_before
+    assert embedding.weight.device.type == "cpu"
+    assert embedding.weight.is_pinned()
+    loaded_weight = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+    embedding._copy_embedding_shard_(
+        embedding.weight, loaded_weight.to(torch.bfloat16), checkpoint_start=0
+    )
+    input_ids = torch.tensor([[3, 0], [1, 2]], device="cuda:0")
+    output = embedding._lookup(input_ids)
+    expected = loaded_weight[input_ids.cpu()].to(device="cuda:0")
+    torch.testing.assert_close(output.float(), expected.float(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_ple_pinned_embedding_meta_device_defers_host_allocation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Meta construction for IPC weight transfer allocates no host storage."""
+    _mock_etp_group(monkeypatch)
+    monkeypatch.setattr(embedding_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        embedding_module, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(parameter_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        parameter_module, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+
+    torch.cuda.init()
+    pinned_before = torch.cuda.host_memory_stats().get("active_requests.allocated", 0)
+    config = _ple_host_vllm_config(tmp_path, use_thp=True)
+    with set_current_vllm_config(config), torch.device("meta"):
+        embedding = Qwen4ExpPLEPinnedHostEmbedding(
+            4,
+            3,
+            params_dtype=torch.bfloat16,
+            padding_size=1,
+            prefix="test.ple_embedding",
+            embedding_method=Qwen4ExpPLEUnquantizedEmbeddingMethod(),
+        )
+    assert embedding.weight.is_meta
+    assert (
+        torch.cuda.host_memory_stats().get("active_requests.allocated", 0)
+        == pinned_before
+    )
+
+
+def _make_thp_ple_embedding(monkeypatch, tmp_path, *, use_thp=True):
+    """A real small pinned-host PLE table; too small to ever be huge-backed."""
+    _mock_etp_group(monkeypatch)
+    monkeypatch.setattr(embedding_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        embedding_module, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(parameter_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        parameter_module, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    torch.cuda.init()
+    config = _ple_host_vllm_config(tmp_path, use_thp)
+    with set_current_vllm_config(config), torch.device("cuda:0"):
+        embedding = Qwen4ExpPLEPinnedHostEmbedding(
+            4,
+            3,
+            params_dtype=torch.bfloat16,
+            padding_size=1,
+            prefix="test.ple_embedding",
+            embedding_method=Qwen4ExpPLEUnquantizedEmbeddingMethod(),
+        )
+    return embedding, config
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_ple_thp_post_load_warns_without_huge_pages(monkeypatch, tmp_path, caplog):
+    """A table too small for huge pages warns after loading, delivered by
+    finalize_model_weights, without evicting or re-collapsing pinned pages."""
+    save_file({"w": torch.zeros(4)}, str(tmp_path / "model.safetensors"))
+    # Silence the construction-time eviction so a post-load drop would show.
+    monkeypatch.setattr(weight_utils_module, "_thp_checkpoint_cache_dropped", True)
+    host_logger = init_logger("test.ple_thp_warn")
+    drop_logger = init_logger("test.ple_thp_warn_drop")
+    monkeypatch.setattr(host_memory, "logger", host_logger)
+    monkeypatch.setattr(weight_utils_module, "logger", drop_logger)
+    caplog.set_level(logging.INFO, logger=host_logger.name)
+    caplog.set_level(logging.INFO, logger=drop_logger.name)
+    embedding, config = _make_thp_ple_embedding(monkeypatch, tmp_path)
+    collapses: list[int] = []
+    monkeypatch.setattr(
+        host_memory, "collapse_huge_pages", lambda ptr, n: collapses.append(n)
+    )
+    with set_current_vllm_config(config):
+        embedding._copy_embedding_shard_(
+            embedding.weight,
+            torch.arange(12).reshape(4, 3).bfloat16(),
+            checkpoint_start=0,
+        )
+        parent = nn.Module()
+        parent.ple = embedding
+        finalize_model_weights(parent)
+    assert "No huge pages" in caplog.text
+    assert "slower lookups" in caplog.text
+    assert "10x" not in caplog.text
+    assert "transparent_hugepage/enabled" in caplog.text
+    assert "Released" not in caplog.text
+    assert collapses == []
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_ple_thp_post_load_healthy_skips_drop_and_warning(
+    monkeypatch, tmp_path, caplog
+):
+    """Full huge-page coverage neither evicts the cache nor warns."""
+    monkeypatch.setattr(weight_utils_module, "_thp_checkpoint_cache_dropped", True)
+    host_logger = init_logger("test.ple_thp_healthy")
+    drop_logger = init_logger("test.ple_thp_healthy_drop")
+    monkeypatch.setattr(host_memory, "logger", host_logger)
+    monkeypatch.setattr(weight_utils_module, "logger", drop_logger)
+    caplog.set_level(logging.INFO, logger=host_logger.name)
+    caplog.set_level(logging.INFO, logger=drop_logger.name)
+    embedding, config = _make_thp_ple_embedding(monkeypatch, tmp_path)
+    # Simulate the kernel having backed the whole table with huge pages.
+    monkeypatch.setattr(
+        host_memory, "huge_page_coverage", lambda ptr, nbytes: (nbytes, nbytes)
+    )
+    with set_current_vllm_config(config):
+        embedding.process_weights_after_loading()
+    assert "No huge pages" not in caplog.text
+    assert "Released" not in caplog.text
+    assert "in huge pages (100%)" in caplog.text
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_ple_thp_post_load_noop_when_disabled(monkeypatch, tmp_path, caplog):
+    """Without use_thp the post-load hook neither evicts nor warns."""
+    host_logger = init_logger("test.ple_thp_disabled")
+    drop_logger = init_logger("test.ple_thp_disabled_drop")
+    monkeypatch.setattr(host_memory, "logger", host_logger)
+    monkeypatch.setattr(weight_utils_module, "logger", drop_logger)
+    caplog.set_level(logging.INFO, logger=host_logger.name)
+    caplog.set_level(logging.INFO, logger=drop_logger.name)
+    embedding, config = _make_thp_ple_embedding(monkeypatch, tmp_path, use_thp=False)
+    with set_current_vllm_config(config):
+        embedding.process_weights_after_loading()
+    assert "No huge pages" not in caplog.text
+    assert "Released" not in caplog.text
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_ple_thp_prefault_evicts_checkpoint_cache_once(monkeypatch, tmp_path, caplog):
+    """Construction evicts the checkpoint cache once per process, not per table."""
+    save_file({"w": torch.zeros(4)}, str(tmp_path / "model.safetensors"))
+    monkeypatch.setattr(weight_utils_module, "_thp_checkpoint_cache_dropped", False)
+    drop_logger = init_logger("test.ple_thp_once")
+    monkeypatch.setattr(weight_utils_module, "logger", drop_logger)
+    caplog.set_level(logging.INFO, logger=drop_logger.name)
+    for _ in range(2):
+        _make_thp_ple_embedding(monkeypatch, tmp_path)
+    released = [r for r in caplog.records if "Released" in r.getMessage()]
+    assert len(released) == 1
+    assert str(tmp_path) in released[0].getMessage()
+    assert weight_utils_module._thp_checkpoint_cache_dropped is True
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

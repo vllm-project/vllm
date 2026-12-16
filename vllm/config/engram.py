@@ -120,6 +120,8 @@ class EngramConfig:
             raise ValueError(
                 "use_thp requires cpu_offload=True and dp_shared_memory=False"
             )
+        if self.use_thp and self.disk_offload:
+            raise ValueError("use_thp requires a host-resident table, not disk_offload")
         if self.peer_group_thp_dir is not None and not (
             self.peer_group_size
             and self.cpu_offload
