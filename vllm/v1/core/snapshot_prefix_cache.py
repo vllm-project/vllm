@@ -394,8 +394,12 @@ class SnapshotIndex:
                 else:
                     hi = mid - 1
         else:
-            # States are sparse: top-down, first hit wins.
+            # States are sparse: top-down, first hit wins. Most positions
+            # have no node, so look the key up before the full check.
+            nodes, hbs = self.nodes, self.hash_block_size
             for k in range(top, 0, -1):
+                if block_hashes[k * g // hbs - 1] not in nodes:
+                    continue
                 if (node := ok(k)) is not None:
                     return node
         return best
@@ -1520,13 +1524,16 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             # Hybrid roots can overlap (a junction root inside an older
             # root's delta): take the copies block mode would, so running
             # requests share them.
+            get_one_block = self.block_pool.cached_block_hash_to_block.get_one_block
             for gid in index.kv_group_ids:
                 bs = self.group_block_sizes[gid]
                 hashes = resolve_block_hashes(block_hashes, index.hash_block_size, bs)
                 for i in range(position // bs):
-                    cached = self.block_pool.get_cached_block(hashes[i], [gid])
+                    # `get_cached_block` for one group, without its lists.
+                    key = make_block_hash_with_group_id(hashes[i], gid)
+                    cached = get_one_block(key)
                     assert cached is not None
-                    hit_blocks[gid].append(cached[0])
+                    hit_blocks[gid].append(cached)
             for gid, window in index.windows(node).items():
                 hit_blocks[gid] = self._window_hit(
                     block_hashes, gid, position, len(window)
