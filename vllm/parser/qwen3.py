@@ -10,8 +10,8 @@ Qwen3 XML tool call format::
     </function>
     </tool_call>
 
-The argument body consists of ``<parameter=NAME>VALUE</parameter>`` tags.
-The ``_qwen3_arg_converter`` parses these into a JSON object.
+The argument body consists of `<parameter=NAME>VALUE</parameter>` tags.
+The `_qwen3_arg_converter` parses these into a JSON object.
 """
 
 from __future__ import annotations
@@ -92,7 +92,7 @@ def _has_repeated_params(raw_args: str) -> bool:
 def _greedy_qwen_args(raw_args: str) -> str:
     """Keep the first parameter through the final closer.
 
-    Used when closers outnumber openers, so a later ``<parameter=`` tag is
+    Used when closers outnumber openers, so a later `<parameter=` tag is
     text inside the value rather than another parameter.
     """
     match = _PARAM_OPEN_RE.search(raw_args)
@@ -114,7 +114,7 @@ class _ClosedParams:
     """Closed parameters of a raw argument text, reused by longer texts.
 
     Raw arguments only grow while a call streams, so a parse of a text that
-    extends ``text`` resumes after its last closed parameter.
+    extends `text` resumes after its last closed parameter.
     """
 
     __slots__ = ("text", "end", "params", "outside")
@@ -184,10 +184,10 @@ def _param_value_end_window(text: str) -> str:
 def _param_value_extender(
     raw_args: str, trim_newlines: bool, closed: _ClosedParams | None = None
 ) -> ArgValueExtender | None:
-    """Extend the open trailing ``<parameter=...>`` value of *raw_args*.
+    """Extend the open trailing `<parameter=...>` value of *raw_args*.
 
     The extender streams exactly what the converter would for the same text.
-    With *trim_newlines* it follows ``_trim_wrapping_newlines``: it drops a
+    With *trim_newlines* it follows `_trim_wrapping_newlines`: it drops a
     leading newline of the value and holds back a trailing one.
     """
     closed_params, match = _qwen3_parse_params(raw_args, True, closed)
@@ -373,11 +373,11 @@ def qwen3_config(
 
 
 class Qwen3Parser(ParserEngine):
-    """Qwen3 parser: ``<think>``/``</think>`` reasoning +
-    ``<tool_call>`` XML tool calls in a single engine.
+    """Qwen3 parser: `<think>`/`</think>` reasoning +
+    `<tool_call>` XML tool calls in a single engine.
 
-    - ``<tool_call>`` as implicit reasoning end (a grammar transition, so it
-      also feeds ``is_reasoning_end`` and the structured-output gate)
+    - `<tool_call>` as implicit reasoning end (a grammar transition, so it
+      also feeds `is_reasoning_end` and the structured-output gate)
 
     Subclasses that share the grammar but differ only in the four wrapper
     token strings (reasoning + tool-call) override the class attributes
@@ -401,19 +401,18 @@ class Qwen3Parser(ParserEngine):
         self._held_later_calls: list[DeltaToolCall] = []
         self._first_call_emitted = False
         chat_kwargs = kwargs.get("chat_template_kwargs", {}) or {}
-        self.thinking_enabled = chat_kwargs.get("enable_thinking", True)
-        kwargs.setdefault(
-            "parser_engine_config",
-            qwen3_config(
-                thinking=self.thinking_enabled,
+        thinking = chat_kwargs.get("enable_thinking", True)
+        if "parser_engine_config" not in kwargs:
+            kwargs["parser_engine_config"] = qwen3_config(
+                thinking=thinking,
                 name=self.CONFIG_NAME,
                 think_start=self.THINK_START,
                 think_end=self.THINK_END,
                 tool_start=self.TOOL_START,
                 tool_end=self.TOOL_END,
                 turn_boundary_tokens=self.TURN_BOUNDARIES,
-            ),
-        )
+            )
+        self.thinking_enabled = thinking
         super().__init__(
             tokenizer,
             tools,

@@ -26,9 +26,10 @@ __all__ = [
     "check_plannable",
     "load_planned",
     "plan_loads",
+    "maybe_rewrap_lora",
+    "maybe_unwrap_lora",
     "start_reload",
-    "set_torchao_reload_attrs",
-    "support_quantized_model_reload_from_hp_weights",
+    "weight_update_active",
 ]
 
 from .layerwise import (
@@ -37,9 +38,11 @@ from .layerwise import (
     initialize_layerwise_reload,
     record_metadata_for_reloading,
 )
-from .lifecycle import finish_reload, start_reload
-from .plan import LoadPlan, check_plannable, load_planned, plan_loads
-from .torchao_decorator import (
-    set_torchao_reload_attrs,
-    support_quantized_model_reload_from_hp_weights,
+from .lifecycle import (
+    finish_reload,
+    maybe_rewrap_lora,
+    maybe_unwrap_lora,
+    start_reload,
+    weight_update_active,
 )
+from .plan import LoadPlan, check_plannable, load_planned, plan_loads

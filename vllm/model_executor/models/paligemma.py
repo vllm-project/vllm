@@ -10,7 +10,6 @@ from transformers import BatchFeature, PaliGemmaConfig
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict, MultiModalInput
-from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -52,8 +51,6 @@ from .utils import (
     maybe_prefix,
 )
 from .vision import get_vision_encoder_info
-
-logger = init_logger(__name__)
 
 
 class PaliGemmaImagePixelInputs(TensorSchema):
@@ -373,7 +370,7 @@ class PaliGemmaForConditionalGeneration(
         if intermediate_tensors is not None:
             inputs_embeds = None
 
-        hidden_states = self.language_model.model(
+        hidden_states = self.language_model(
             input_ids, positions, intermediate_tensors, inputs_embeds=inputs_embeds
         )
 

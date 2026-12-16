@@ -1,19 +1,24 @@
 #pragma once
 
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/Exception.h>
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <string>
 #include <type_traits>
 #include <utility>  // std::in_range
 
 #include "core/cuda_compat.h"
+#include "../dispatch_utils.h"
 #include "skinny_gemms_int4.h"
+#include "torch_utils.h"
 
 // Combined RDNA macro (gfx11 + gfx12) - both use 32-wide wavefronts
 #if defined(__GFX11__) || defined(__GFX12__)
@@ -28,19 +33,25 @@
   #define __HIP__GFX115X__
 #endif
 
+#if defined(__gfx1151__)
+  #define __HIP__GFX1151__
+#endif
+
 #define LDS_SIZE 64 * 1024
 
 static constexpr int get_lds_size_int4() { return 64 * 1024; }
 
 // K must be a multiple of this; checked host-side in wvSplitK_int4_g_impl.
 static constexpr int kInt4KAlign = 16;
+// Wider N_in (6..8) take WVSPLIT_INT4G_WIDE and are gfx1151-only.
+static constexpr int kInt4NarrowMaxN = 5;
 
 // Host-side twin of __HIP__GFX115X__, for the tuple choices the dispatch makes.
-// inline, not static: the five N_in units then share one cached answer, as they
+// inline, not static: the per-N_in units then share one cached answer, as they
 // did when this was a single translation unit.
 inline bool on_gfx115x_int4() {
   static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const auto* dprops = get_device_prop();
     return std::string(dprops->gcnArchName).find("gfx115") != std::string::npos;
   }();
   return result;
@@ -49,7 +60,7 @@ inline bool on_gfx115x_int4() {
 // Callers check it before on_gfx115x_int4(), which matches gfx1151 too.
 inline bool on_gfx1151_int4() {
   static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const auto* dprops = get_device_prop();
     return std::string(dprops->gcnArchName).find("gfx1151") !=
            std::string::npos;
   }();
@@ -63,6 +74,17 @@ inline bool on_gfx1151_int4() {
   #define NDEBUG
 #else
   #define UNREACHABLE_CODE assert(false);
+#endif
+
+// The host rejects wide N_in off gfx1151, so skip compiling those bodies.
+#if defined(__HIP__GFX1151__)
+  #define INT4_SKIP_WIDE_N_OFF_GFX1151
+#else
+  #define INT4_SKIP_WIDE_N_OFF_GFX1151   \
+    if constexpr (N > kInt4NarrowMaxN) { \
+      UNREACHABLE_CODE                   \
+      return;                            \
+    }
 #endif
 
 template <typename T>
@@ -119,7 +141,7 @@ struct scalar<c10::BFloat16> {
                                          *((bf16x2_t*)(&(V3))), V0, false); \
   }
 
-// DPP-based wave32 reduction for GFX1X (matches skinny_gemms.cu).
+// DPP-based wave32 reduction for GFX1X (matches skinny_gemms.cuh).
 // row_shr within 16-lane rows, then cross-row __shfl_xor.
 // Result accumulates in lane (THRDS - 1).
 #if defined(__HIP__GFX1X__)
@@ -221,15 +243,13 @@ __device__ __forceinline__ void load_act_chunk_into_lds(
 template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
           int UNRL, int N, int GROUP_SIZE = 0, bool HAS_ZERO_POINTS = false,
           bool CHUNKED = false, uint32_t LDS_LEN = LDS_SIZE / 2>
-__global__ void __launch_bounds__(WvPrGrp* THRDS)
-    wvSplitK_int4_hf_sml_(const int K, const int M, const int Bx, const int By,
-                          const uint8_t* B_packed,
-                          const scalar_t* __restrict__ A, const scalar_t* scale,
-                          const uint32_t* zero_points,
-                          const scalar_t* __restrict__ BIAS, scalar_t* C,
-                          const int _WvPrGrp, const int CuCount,
-                          const int group_stride,
-                          const int B_row_stride_bytes) {
+__device__ __forceinline__ void wvSplitK_int4_compute_sml_(
+    const int K, const int M, const int Bx, const int By,
+    const uint8_t* B_packed, const scalar_t* __restrict__ A,
+    const scalar_t* scale, const uint32_t* zero_points,
+    const scalar_t* __restrict__ BIAS, scalar_t* C, const int _WvPrGrp,
+    const int CuCount, const int group_stride, const int B_row_stride_bytes) {
+  INT4_SKIP_WIDE_N_OFF_GFX1151
   constexpr int max_lds_len = LDS_LEN;
 
   union bigTypeA {
@@ -590,6 +610,24 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
     m += CuCount * _WvPrGrp * YTILE;
   }
 }
+
+template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
+          int UNRL, int N, int GROUP_SIZE = 0, bool HAS_ZERO_POINTS = false,
+          bool CHUNKED = false, uint32_t LDS_LEN = LDS_SIZE / 2>
+__global__ void __launch_bounds__(WvPrGrp* THRDS)
+    wvSplitK_int4_hf_sml_(const int K, const int M, const int Bx, const int By,
+                          const uint8_t* B_packed,
+                          const scalar_t* __restrict__ A, const scalar_t* scale,
+                          const uint32_t* zero_points,
+                          const scalar_t* __restrict__ BIAS, scalar_t* C,
+                          const int _WvPrGrp, const int CuCount,
+                          const int group_stride,
+                          const int B_row_stride_bytes) {
+  wvSplitK_int4_compute_sml_<scalar_t, THRDS, YTILE, WvPrGrp, A_CHUNK, UNRL, N,
+                             GROUP_SIZE, HAS_ZERO_POINTS, CHUNKED, LDS_LEN>(
+      K, M, Bx, By, B_packed, A, scale, zero_points, BIAS, C, _WvPrGrp, CuCount,
+      group_stride, B_row_stride_bytes);
+}
 #else   // !defined(__HIP__GFX1X__)
 template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
           int UNRL, int N, int GROUP_SIZE = 0, bool HAS_ZERO_POINTS = false,
@@ -610,13 +648,13 @@ __global__ void wvSplitK_int4_hf_sml_(
 #if defined(__HIP__GFX1X__)
 template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
           int UNRL, int N, int GROUP_SIZE = 0, bool HAS_ZERO_POINTS = false>
-__global__ void __launch_bounds__(WvPrGrp* THRDS)
-    wvSplitK_int4_hf_(const int K, const int M, const int Bx, const int By,
-                      const uint8_t* B_packed, const scalar_t* __restrict__ A,
-                      const scalar_t* scale, const uint32_t* zero_points,
-                      const scalar_t* __restrict__ BIAS, scalar_t* C,
-                      const int _WvPrGrp, const int CuCount,
-                      const int group_stride, const int B_row_stride_bytes) {
+__device__ __forceinline__ void wvSplitK_int4_compute_(
+    const int K, const int M, const int Bx, const int By,
+    const uint8_t* B_packed, const scalar_t* __restrict__ A,
+    const scalar_t* scale, const uint32_t* zero_points,
+    const scalar_t* __restrict__ BIAS, scalar_t* C, const int _WvPrGrp,
+    const int CuCount, const int group_stride, const int B_row_stride_bytes) {
+  INT4_SKIP_WIDE_N_OFF_GFX1151
   constexpr int max_lds_len = LDS_SIZE / 2;
 
   union bigTypeA {
@@ -872,6 +910,21 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
     }
   }
 }
+
+template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
+          int UNRL, int N, int GROUP_SIZE = 0, bool HAS_ZERO_POINTS = false>
+__global__ void __launch_bounds__(WvPrGrp* THRDS)
+    wvSplitK_int4_hf_(const int K, const int M, const int Bx, const int By,
+                      const uint8_t* B_packed, const scalar_t* __restrict__ A,
+                      const scalar_t* scale, const uint32_t* zero_points,
+                      const scalar_t* __restrict__ BIAS, scalar_t* C,
+                      const int _WvPrGrp, const int CuCount,
+                      const int group_stride, const int B_row_stride_bytes) {
+  wvSplitK_int4_compute_<scalar_t, THRDS, YTILE, WvPrGrp, A_CHUNK, UNRL, N,
+                         GROUP_SIZE, HAS_ZERO_POINTS>(
+      K, M, Bx, By, B_packed, A, scale, zero_points, BIAS, C, _WvPrGrp, CuCount,
+      group_stride, B_row_stride_bytes);
+}
 #else   // !defined(__HIP__GFX1X__)
 template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
           int UNRL, int N, int GROUP_SIZE = 0, bool HAS_ZERO_POINTS = false>
@@ -909,12 +962,14 @@ static int mindiv_int4(int N, int div1, int div2) {
 // group_size: 32, 64, or 128
 
 template <int N>
-torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
+torch::stable::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
   auto M_in = in_a.size(0);
   auto K_in = in_b.size(1);
   auto N_in = in_b.size(0);
   // Internal tripwire: the API unit derives N from the same in_b.size(0).
-  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(N_in == N);
+#ifndef NDEBUG
+  STD_TORCH_CHECK(N_in == N, "N_in=", N_in, " dispatched to N=", N);
+#endif
   auto Bx_in =
       (in_bias.has_value() && in_bias->numel() > 0)
           ? (in_bias->sizes().size() == 2) ? in_bias->size(1) : in_bias->size(0)
@@ -924,86 +979,95 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
                    ? in_bias->size(0)
                    : 1;
 
+  const int64_t weight_elem_bytes = static_cast<int64_t>(in_a.element_size());
   const int64_t expected_weight_bytes = M_in * K_in / 2;
-  const int64_t actual_weight_bytes = in_a.numel() * in_a.element_size();
-  TORCH_CHECK(actual_weight_bytes == expected_weight_bytes,
-              "Weight tensor must contain M*K/2 bytes for int4 packing");
-  const int64_t b_row_stride_bytes = in_a.stride(0) * in_a.element_size();
-  TORCH_CHECK(b_row_stride_bytes >= K_in / 2, "Weight row stride (",
-              b_row_stride_bytes, " bytes) must hold at least K/2=", K_in / 2,
-              " bytes per row");
-  TORCH_CHECK(std::in_range<int>(b_row_stride_bytes), "Weight row stride (",
-              b_row_stride_bytes, " bytes) exceeds int range");
+  const int64_t actual_weight_bytes = in_a.numel() * weight_elem_bytes;
+  STD_TORCH_CHECK(actual_weight_bytes == expected_weight_bytes,
+                  "Weight tensor must contain M*K/2 bytes for int4 packing");
+  const int64_t b_row_stride_bytes = in_a.stride(0) * weight_elem_bytes;
+  STD_TORCH_CHECK(
+      b_row_stride_bytes >= K_in / 2, "Weight row stride (", b_row_stride_bytes,
+      " bytes) must hold at least K/2=", K_in / 2, " bytes per row");
+  STD_TORCH_CHECK(std::in_range<int>(b_row_stride_bytes), "Weight row stride (",
+                  b_row_stride_bytes, " bytes) exceeds int range");
   const int b_row_stride_bytes_i32 = static_cast<int>(b_row_stride_bytes);
-  TORCH_CHECK(
-      in_b.dtype() == torch::kFloat16 || in_b.dtype() == torch::kBFloat16,
+  STD_TORCH_CHECK(
+      in_b.scalar_type() == torch::headeronly::ScalarType::Half ||
+          in_b.scalar_type() == torch::headeronly::ScalarType::BFloat16,
       "Activation must be float16 or bfloat16");
-  TORCH_CHECK(in_scale.dtype() == in_b.dtype(),
-              "Scale dtype must match activation dtype");
-  TORCH_CHECK(group_size == 32 || group_size == 64 || group_size == 128,
-              "group_size must be 32, 64, or 128, got ", group_size);
-  TORCH_CHECK(K_in % group_size == 0,
-              "K must be divisible by group_size=", group_size);
+  STD_TORCH_CHECK(in_scale.scalar_type() == in_b.scalar_type(),
+                  "Scale dtype must match activation dtype");
+  STD_TORCH_CHECK(group_size == 32 || group_size == 64 || group_size == 128,
+                  "group_size must be 32, 64, or 128, got ", group_size);
+  STD_TORCH_CHECK(K_in % group_size == 0,
+                  "K must be divisible by group_size=", group_size);
   int64_t num_groups = K_in / group_size;
-  TORCH_CHECK(in_scale.dim() == 2,
-              "Scale must be 2D [M, K/group_size], got shape ",
-              in_scale.sizes());
-  TORCH_CHECK(in_scale.size(0) == M_in && in_scale.size(1) == num_groups,
-              "Scale must be [M, K/group_size] = [", M_in, ", ", num_groups,
-              "] but got [", in_scale.size(0), ", ", in_scale.size(1), "]");
+  STD_TORCH_CHECK(in_scale.dim() == 2,
+                  "Scale must be 2D [M, K/group_size], got a ", in_scale.dim(),
+                  "D tensor");
+  STD_TORCH_CHECK(in_scale.size(0) == M_in && in_scale.size(1) == num_groups,
+                  "Scale must be [M, K/group_size] = [", M_in, ", ", num_groups,
+                  "] but got [", in_scale.size(0), ", ", in_scale.size(1), "]");
   // Scale and zero-point rows are indexed by their own stride, so the caller
   // may pad them past K / group_size. Only dim 0 may be padded; dim 1 must
   // stay contiguous because the kernel reads consecutive groups.
   const int64_t group_stride = in_scale.stride(0);
-  TORCH_CHECK(in_scale.stride(1) == 1, "Scale must be contiguous in dim 1");
-  TORCH_CHECK(group_stride >= num_groups,
-              "Scale row stride must be at least K/group_size=", num_groups,
-              ", got ", group_stride);
-  TORCH_CHECK(std::in_range<int>(group_stride),
-              "Scale row stride overflows int");
+  STD_TORCH_CHECK(in_scale.stride(1) == 1, "Scale must be contiguous in dim 1");
+  STD_TORCH_CHECK(group_stride >= num_groups,
+                  "Scale row stride must be at least K/group_size=", num_groups,
+                  ", got ", group_stride);
+  STD_TORCH_CHECK(std::in_range<int>(group_stride),
+                  "Scale row stride overflows int");
   const int group_stride_i32 = static_cast<int>(group_stride);
   if (in_zero_points.has_value()) {
     // The kernel reads the words as uint32, so either signedness is accepted.
-    TORCH_CHECK(in_zero_points->dtype() == at::kInt ||
-                    in_zero_points->dtype() == at::kUInt32,
-                "Zero points must be int32 or uint32 (packed 8x uint4 along "
-                "dim 0), got ",
-                in_zero_points->dtype());
-    TORCH_CHECK(in_zero_points->dim() == 2,
-                "Zero points must be 2D [M/8, K/group_size], got shape ",
-                in_zero_points->sizes());
-    TORCH_CHECK(M_in % 8 == 0,
-                "M must be divisible by 8 for packed zero points, got ", M_in);
-    TORCH_CHECK(in_zero_points->stride(1) == 1,
-                "Zero points must be contiguous in dim 1");
-    TORCH_CHECK(in_zero_points->stride(0) == group_stride,
-                "Zero points must share the scale row stride ", group_stride,
-                ", got ", in_zero_points->stride(0));
-    TORCH_CHECK(in_zero_points->size(0) == M_in / 8 &&
-                    in_zero_points->size(1) == num_groups,
-                "Zero points must be [M/8, K/group_size] = [", M_in / 8, ", ",
-                num_groups, "] but got [", in_zero_points->size(0), ", ",
-                in_zero_points->size(1), "]");
+    STD_TORCH_CHECK(
+        in_zero_points->scalar_type() == torch::headeronly::ScalarType::Int ||
+            in_zero_points->scalar_type() ==
+                torch::headeronly::ScalarType::UInt32,
+        "Zero points must be int32 or uint32 (packed 8x uint4 along "
+        "dim 0), got ",
+        in_zero_points->scalar_type());
+    STD_TORCH_CHECK(in_zero_points->dim() == 2,
+                    "Zero points must be 2D [M/8, K/group_size], got a ",
+                    in_zero_points->dim(), "D tensor");
+    STD_TORCH_CHECK(M_in % 8 == 0,
+                    "M must be divisible by 8 for packed zero points, got ",
+                    M_in);
+    STD_TORCH_CHECK(in_zero_points->stride(1) == 1,
+                    "Zero points must be contiguous in dim 1");
+    STD_TORCH_CHECK(in_zero_points->stride(0) == group_stride,
+                    "Zero points must share the scale row stride ",
+                    group_stride, ", got ", in_zero_points->stride(0));
+    STD_TORCH_CHECK(in_zero_points->size(0) == M_in / 8 &&
+                        in_zero_points->size(1) == num_groups,
+                    "Zero points must be [M/8, K/group_size] = [", M_in / 8,
+                    ", ", num_groups, "] but got [", in_zero_points->size(0),
+                    ", ", in_zero_points->size(1), "]");
   }
-  TORCH_CHECK(K_in % kInt4KAlign == 0, "K must be divisible by ", kInt4KAlign);
+  STD_TORCH_CHECK(K_in % kInt4KAlign == 0, "K must be divisible by ",
+                  kInt4KAlign);
 
   // Every kernel indexes A linearly, which a non-contiguous activation would
   // break.
-  TORCH_CHECK(in_b.is_contiguous(), "Activation must be contiguous");
+  STD_TORCH_CHECK(in_b.is_contiguous(), "Activation must be contiguous");
 
   const int max_lds_len = get_lds_size_int4() / 2;
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(in_a));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      in_a.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream(in_a.get_device_index());
 
+  STD_TORCH_CHECK(N_in <= kInt4NarrowMaxN || on_gfx1151_int4(), "N_in=", N_in,
+                  " is only supported on gfx1151");
   // gfx115x walks K in LDS-sized chunks, so K * N is unbounded there. Elsewhere
   // only the medium kernel serves shapes past LDS, and within 1.2x of it.
-  TORCH_CHECK(on_gfx115x_int4() || K_in * N_in <= (int64_t)(max_lds_len * 1.2),
-              "K*N exceeds LDS capacity (medium limit). K=", K_in, " N=", N_in);
+  STD_TORCH_CHECK(
+      on_gfx115x_int4() || K_in * N_in <= (int64_t)(max_lds_len * 1.2),
+      "K*N exceeds LDS capacity (medium limit). K=", K_in, " N=", N_in);
 
-  auto out_c = torch::empty(
-      {N_in, M_in},
-      torch::TensorOptions().dtype(in_b.dtype()).device(in_b.device()));
+  auto out_c = torch::stable::empty({N_in, M_in}, in_b.scalar_type(),
+                                    std::nullopt, in_b.device());
 
   dim3 grid(CuCount);
 
@@ -1225,36 +1289,48 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
     }                                                                          \
   }
 
+// One tile for every wide shape: within 7% of the best on 14 of 15 swept
+// gfx1151 shapes.
+#define WVSPLIT_INT4G_WIDE(__N, _HAS_ZP)         \
+  if (K_in * N_in > max_lds_len) {               \
+    WVSPLIT_INT4G_GS_CHUNKED(4, 1, __N, _HAS_ZP) \
+  } else {                                       \
+    WVSPLIT_INT4G_GS(4, 1, __N, _HAS_ZP)         \
+  }
 // Inner dispatch: shared by both symmetric and asymmetric paths. N is the
 // template parameter of this unit, so the tower instantiates one width only.
-#define WVSPLIT_INT4G_DISPATCH(_HAS_ZP)                 \
-  {                                                     \
-    int sYT = (M_in + CuCount * 4 - 1) / (CuCount * 4); \
-    WVSPLIT_INT4G_TILE(sYT, N, _HAS_ZP)                 \
+#define WVSPLIT_INT4G_DISPATCH(_HAS_ZP)                   \
+  {                                                       \
+    if constexpr (N > kInt4NarrowMaxN) {                  \
+      WVSPLIT_INT4G_WIDE(N, _HAS_ZP)                      \
+    } else {                                              \
+      int sYT = (M_in + CuCount * 4 - 1) / (CuCount * 4); \
+      WVSPLIT_INT4G_TILE(sYT, N, _HAS_ZP)                 \
+    }                                                     \
   }
 
-  AT_DISPATCH_REDUCED_FLOATING_TYPES(
-      in_b.scalar_type(), "wvSplitK_int4_g", [&] {
-        using fptype = typename scalar<scalar_t>::type;
-        const uint8_t* wptr = reinterpret_cast<const uint8_t*>(in_a.data_ptr());
-        const fptype* aptr = reinterpret_cast<const fptype*>(in_b.data_ptr());
-        const fptype* sptr =
-            reinterpret_cast<const fptype*>(in_scale.data_ptr());
-        const uint32_t* zpptr =
-            in_zero_points.has_value()
-                ? reinterpret_cast<const uint32_t*>(in_zero_points->data_ptr())
-                : nullptr;
-        const fptype* biasptr =
-            (in_bias.has_value() && in_bias->numel() > 0)
-                ? reinterpret_cast<const fptype*>(in_bias->data_ptr())
-                : nullptr;
-        fptype* cptr = reinterpret_cast<fptype*>(out_c.data_ptr());
+  VLLM_STABLE_DISPATCH_HALF_TYPES(in_b.scalar_type(), "wvSplitK_int4_g", [&] {
+    using fptype = typename scalar<scalar_t>::type;
+    const uint8_t* wptr =
+        reinterpret_cast<const uint8_t*>(in_a.const_data_ptr());
+    const fptype* aptr = reinterpret_cast<const fptype*>(in_b.const_data_ptr());
+    const fptype* sptr =
+        reinterpret_cast<const fptype*>(in_scale.const_data_ptr());
+    const uint32_t* zpptr = in_zero_points.has_value()
+                                ? reinterpret_cast<const uint32_t*>(
+                                      in_zero_points->const_data_ptr())
+                                : nullptr;
+    const fptype* biasptr =
+        (in_bias.has_value() && in_bias->numel() > 0)
+            ? reinterpret_cast<const fptype*>(in_bias->const_data_ptr())
+            : nullptr;
+    fptype* cptr = reinterpret_cast<fptype*>(out_c.mutable_data_ptr());
 
-        if (in_zero_points.has_value())
-          WVSPLIT_INT4G_DISPATCH(true)
-        else
-          WVSPLIT_INT4G_DISPATCH(false)
-      });
+    if (in_zero_points.has_value())
+      WVSPLIT_INT4G_DISPATCH(true)
+    else
+      WVSPLIT_INT4G_DISPATCH(false)
+  });
 
 #undef WVSPLITK_INT4G_LAUNCH_W_AC
 #undef WVSPLITK_INT4G_W_AC
@@ -1268,7 +1344,252 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
 #undef WVSPLIT_INT4G_GFX1151
 #undef WVSPLIT_INT4G_GFX115X
 #undef WVSPLIT_INT4G_TILE
+#undef WVSPLIT_INT4G_WIDE
 #undef WVSPLIT_INT4G_DISPATCH
 
   return out_c;
+}
+
+// Reduced LDS for the MoE sml kernel: 8192 elements (16 KB) covers N*K up to
+// e.g. N=4, K=2048 and lets more workgroups share a CU than the full 64 KB.
+constexpr int MOE_LDS_ELEMS = 8192;
+
+// MoE kernels: blockIdx.y selects a block of N rows routed to one expert.
+// With sorted_token_ids (N == 1), the row is read from the unpermuted
+// activations and written to its slot; otherwise rows are pre-permuted.
+#if defined(__HIP__GFX1X__)
+template <typename scalar_t, int N>
+__device__ __forceinline__ void moe_block_rows(
+    const scalar_t* A_base, scalar_t* C_base,
+    const int* __restrict__ sorted_token_ids, const int top_k, const int K,
+    const int M, const scalar_t*& A, scalar_t*& C) {
+  if (sorted_token_ids) {
+    const int slot_id = sorted_token_ids[blockIdx.y * N];
+    A = A_base + (long)(slot_id / top_k) * K;
+    C = C_base + (long)slot_id * M;
+  } else {
+    const long base_row = (long)blockIdx.y * N;
+    A = A_base + base_row * K;
+    C = C_base + base_row * M;
+  }
+}
+
+template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
+          int UNRL, int N, int GROUP_SIZE>
+__global__ void __launch_bounds__(WvPrGrp* THRDS)
+    moe_wvSplitK_int4_hf_sml_(const int K, const int M, const uint8_t* B_base,
+                              const int B_row_stride,
+                              const scalar_t* __restrict__ A_base,
+                              const scalar_t* scale_base, scalar_t* C_base,
+                              const int* __restrict__ expert_ids,
+                              const int* __restrict__ sorted_token_ids,
+                              const int top_k, const long expert_stride_w,
+                              const long expert_stride_s, const int _WvPrGrp,
+                              const int CuCount, const int num_experts) {
+  const int expert_id = expert_ids[blockIdx.y];
+  if (static_cast<unsigned>(expert_id) >= static_cast<unsigned>(num_experts))
+    return;
+
+  const scalar_t* A;
+  scalar_t* C;
+  moe_block_rows<scalar_t, N>(A_base, C_base, sorted_token_ids, top_k, K, M, A,
+                              C);
+  wvSplitK_int4_compute_sml_<scalar_t, THRDS, YTILE, WvPrGrp, A_CHUNK, UNRL, N,
+                             GROUP_SIZE, false, false, MOE_LDS_ELEMS>(
+      K, M, 1, 1, B_base + expert_id * expert_stride_w, A,
+      scale_base + expert_id * expert_stride_s, nullptr, nullptr, C, _WvPrGrp,
+      CuCount, K / GROUP_SIZE, B_row_stride);
+}
+
+template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
+          int UNRL, int N, int GROUP_SIZE>
+__global__ void __launch_bounds__(WvPrGrp* THRDS)
+    moe_wvSplitK_int4_hf_(const int K, const int M, const uint8_t* B_base,
+                          const int B_row_stride,
+                          const scalar_t* __restrict__ A_base,
+                          const scalar_t* scale_base, scalar_t* C_base,
+                          const int* __restrict__ expert_ids,
+                          const int* __restrict__ sorted_token_ids,
+                          const int top_k, const long expert_stride_w,
+                          const long expert_stride_s, const int _WvPrGrp,
+                          const int CuCount, const int num_experts) {
+  const int expert_id = expert_ids[blockIdx.y];
+  if (static_cast<unsigned>(expert_id) >= static_cast<unsigned>(num_experts))
+    return;
+
+  const scalar_t* A;
+  scalar_t* C;
+  moe_block_rows<scalar_t, N>(A_base, C_base, sorted_token_ids, top_k, K, M, A,
+                              C);
+  wvSplitK_int4_compute_<scalar_t, THRDS, YTILE, WvPrGrp, A_CHUNK, UNRL, N,
+                         GROUP_SIZE, false>(
+      K, M, 1, 1, B_base + expert_id * expert_stride_w, A,
+      scale_base + expert_id * expert_stride_s, nullptr, nullptr, C, _WvPrGrp,
+      CuCount, K / GROUP_SIZE, B_row_stride);
+}
+#else   // !defined(__HIP__GFX1X__)
+template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
+          int UNRL, int N, int GROUP_SIZE>
+__global__ void moe_wvSplitK_int4_hf_sml_(
+    const int K, const int M, const uint8_t* B_base, const int B_row_stride,
+    const scalar_t* __restrict__ A_base, const scalar_t* scale_base,
+    scalar_t* C_base, const int* __restrict__ expert_ids,
+    const int* __restrict__ sorted_token_ids, const int top_k,
+    const long expert_stride_w, const long expert_stride_s, const int _WvPrGrp,
+    const int CuCount, const int num_experts) {
+  UNREACHABLE_CODE
+}
+
+template <typename scalar_t, int THRDS, int YTILE, int WvPrGrp, int A_CHUNK,
+          int UNRL, int N, int GROUP_SIZE>
+__global__ void moe_wvSplitK_int4_hf_(
+    const int K, const int M, const uint8_t* B_base, const int B_row_stride,
+    const scalar_t* __restrict__ A_base, const scalar_t* scale_base,
+    scalar_t* C_base, const int* __restrict__ expert_ids,
+    const int* __restrict__ sorted_token_ids, const int top_k,
+    const long expert_stride_w, const long expert_stride_s, const int _WvPrGrp,
+    const int CuCount, const int num_experts) {
+  UNREACHABLE_CODE
+}
+#endif  // defined(__HIP__GFX1X__)
+
+// Fused MoE W4A16 GEMM for decode, symmetric (uint4b8) weights only.
+// A single launch covers all experts: grid.y indexes the expert blocks.
+// a:                [num_tokens, K] if sorted_token_ids is given, else
+//                   [num_expert_blocks * block_size_m, K] pre-permuted
+// w:                [E, N_weight, K/8] int32, ExLlama shuffle packed; the
+//                   row stride may be padded
+// scales:           [E, N_weight, K/group_size]
+// c:                [num_slots, N_weight] output
+// expert_ids:       [num_expert_blocks] int32; -1 (or any id outside [0, E))
+//                   marks a padding block
+// sorted_token_ids: optional [num_expert_blocks] int32 slot ids, only valid
+//                   with block_size_m == 1
+// N is block_size_m, the rows per expert block.
+template <int N>
+void fused_moe_wvSplitK_int4_gemm_impl(VLLM_MOE_SKINNY_INT4_SIG) {
+  using torch::headeronly::ScalarType;
+  STD_TORCH_CHECK(a.scalar_type() == ScalarType::Half ||
+                      a.scalar_type() == ScalarType::BFloat16,
+                  "Activation must be float16 or bfloat16");
+  STD_TORCH_CHECK(scales.scalar_type() == a.scalar_type() &&
+                      c.scalar_type() == a.scalar_type(),
+                  "Scale and output dtypes must match activation dtype");
+  STD_TORCH_CHECK(
+      a.is_contiguous() && c.is_contiguous() && scales.is_contiguous(),
+      "Activations, output and scales must be contiguous");
+  STD_TORCH_CHECK(a.dim() == 2, "Activations must be 2D");
+  STD_TORCH_CHECK(
+      expert_ids.scalar_type() == ScalarType::Int && expert_ids.is_contiguous(),
+      "expert_ids must be contiguous int32");
+  STD_TORCH_CHECK(!sorted_token_ids.has_value() ||
+                      (sorted_token_ids->scalar_type() == ScalarType::Int &&
+                       sorted_token_ids->is_contiguous()),
+                  "sorted_token_ids must be contiguous int32");
+  STD_TORCH_CHECK(
+      w.scalar_type() == ScalarType::Int && w.dim() == 3 && w.stride(2) == 1,
+      "Weights must be int32 [E, N, K/8] with contiguous rows");
+  STD_TORCH_CHECK(group_size == 128, "group_size must be 128, got ",
+                  group_size);
+  STD_TORCH_CHECK(!sorted_token_ids.has_value() || N == 1,
+                  "sorted_token_ids requires block_size_m == 1");
+
+  const int M_in = static_cast<int>(w.size(1));
+  const int K_in = static_cast<int>(w.size(2)) * 8;
+  STD_TORCH_CHECK(a.size(1) == K_in, "Activation K (", a.size(1),
+                  ") does not match weight K (", K_in, ")");
+  STD_TORCH_CHECK(K_in % 16 == 0, "K must be divisible by 16");
+  STD_TORCH_CHECK(scales.size(0) == w.size(0) && scales.size(1) == M_in &&
+                      scales.size(2) == K_in / group_size,
+                  "Scales must be [E, N, K/group_size]");
+
+  const int num_experts = static_cast<int>(w.size(0));
+  const int num_expert_blocks = static_cast<int>(expert_ids.size(0));
+  const int B_row_stride = static_cast<int>(w.stride(1) * sizeof(int32_t));
+  const long expert_stride_w = w.stride(0) * static_cast<long>(sizeof(int32_t));
+  const long expert_stride_s = scales.stride(0);
+  const int top_k_in =
+      sorted_token_ids.has_value() ? static_cast<int>(top_k) : 1;
+  const int max_lds_len = get_lds_size_int4() / 2;
+
+  // Every expert block is spread across all CUs.
+  dim3 grid(CuCount, num_expert_blocks);
+
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      a.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream(a.get_device_index());
+
+#define MOE_WVSPLITK_INT4G_LAUNCH(_YTILE, _W, _AC, _UNRL, _N, _GS)            \
+  {                                                                           \
+    dim3 block(32, _W);                                                       \
+    int __wvPrGrp = mindiv_int4(M_in, CuCount * _YTILE, _W);                  \
+    if (K_in * _N <= MOE_LDS_ELEMS && M_in % _YTILE == 0)                     \
+      moe_wvSplitK_int4_hf_sml_<fptype, 32, _YTILE, _W, _AC, _UNRL, _N, _GS>  \
+          <<<grid, block, 0, stream>>>(K_in, M_in, wptr, B_row_stride, aptr,  \
+                                       sptr, cptr, eidptr, stidptr, top_k_in, \
+                                       expert_stride_w, expert_stride_s,      \
+                                       __wvPrGrp, CuCount, num_experts);      \
+    else                                                                      \
+      moe_wvSplitK_int4_hf_<fptype, 32, _YTILE, _W, _AC, _UNRL, _N, _GS>      \
+          <<<grid, block, 0, stream>>>(K_in, M_in, wptr, B_row_stride, aptr,  \
+                                       sptr, cptr, eidptr, stidptr, top_k_in, \
+                                       expert_stride_w, expert_stride_s,      \
+                                       __wvPrGrp, CuCount, num_experts);      \
+  }
+
+#define MOE_WVSPLIT_INT4G_GS_W_AC(_YTILE, _W, _AC, _UNRL, _N) \
+  MOE_WVSPLITK_INT4G_LAUNCH(_YTILE, _W, _AC, _UNRL, _N, 128)
+
+#define MOE_WVSPLIT_INT4G_GS(_YTILE, _UNRL, _N) \
+  MOE_WVSPLIT_INT4G_GS_W_AC(_YTILE, 16, 16, _UNRL, _N)
+
+// Dispatch tuned on gfx1151 (Qwen3.5/3.6-A3B MoE: gate_up K=2048, down K=512).
+#define MOE_WVSPLIT_INT4G_TILE(_sYT, __N)                             \
+  {                                                                   \
+    if (K_in * __N > max_lds_len) {                                   \
+      if (_sYT < 30)                                                  \
+        MOE_WVSPLIT_INT4G_GS(4, 2, __N)                               \
+      else                                                            \
+        MOE_WVSPLIT_INT4G_GS(4, 1, __N)                               \
+    } else if (__N >= 4 && _sYT >= 480)                               \
+      MOE_WVSPLIT_INT4G_GS(4, 1, __N)                                 \
+    else if (__N >= 3 && _sYT >= 40)                                  \
+      MOE_WVSPLIT_INT4G_GS(4, 1, __N)                                 \
+    else if (__N >= 3 && _sYT < 40 && (K_in <= 2048 || K_in >= 4096)) \
+      MOE_WVSPLIT_INT4G_GS(2, 4, __N)                                 \
+    else if (__N >= 3 && _sYT < 40)                                   \
+      MOE_WVSPLIT_INT4G_GS(2, 2, __N)                                 \
+    else if (__N >= 2)                                                \
+      MOE_WVSPLIT_INT4G_GS(2, 2, __N)                                 \
+    else if (K_in == 2048)                                            \
+      MOE_WVSPLIT_INT4G_GS_W_AC(4, 32, 32, 4, __N)                    \
+    else if (K_in == 512)                                             \
+      MOE_WVSPLIT_INT4G_GS_W_AC(4, 32, 8, 1, __N)                     \
+    else                                                              \
+      MOE_WVSPLIT_INT4G_GS(2, 4, __N)                                 \
+  }
+
+  VLLM_STABLE_DISPATCH_HALF_TYPES(
+      a.scalar_type(), "fused_moe_wvSplitK_int4_gemm", [&] {
+        using fptype = typename scalar<scalar_t>::type;
+        const uint8_t* wptr =
+            reinterpret_cast<const uint8_t*>(w.const_data_ptr());
+        const fptype* aptr =
+            reinterpret_cast<const fptype*>(a.const_data_ptr());
+        const fptype* sptr =
+            reinterpret_cast<const fptype*>(scales.const_data_ptr());
+        fptype* cptr = reinterpret_cast<fptype*>(c.mutable_data_ptr());
+        const int* eidptr = expert_ids.const_data_ptr<int32_t>();
+        const int* stidptr = sorted_token_ids.has_value()
+                                 ? sorted_token_ids->const_data_ptr<int32_t>()
+                                 : nullptr;
+
+        int sYT = (M_in + CuCount * 4 - 1) / (CuCount * 4);
+        MOE_WVSPLIT_INT4G_TILE(sYT, N)
+      });
+
+#undef MOE_WVSPLITK_INT4G_LAUNCH
+#undef MOE_WVSPLIT_INT4G_GS_W_AC
+#undef MOE_WVSPLIT_INT4G_GS
+#undef MOE_WVSPLIT_INT4G_TILE
 }
