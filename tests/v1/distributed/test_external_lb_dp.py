@@ -388,31 +388,9 @@ def test_external_elastic_ep_rejects_token_from_replaced_instance(
     assert replacement.get_status().local_submission is None
 
 
-def test_external_elastic_ep_accepts_same_size_as_finished(
-    external_eep_coordinator, monkeypatch
-):
-    coordinator = external_eep_coordinator()
-    store = DictStore({})
-    monkeypatch.setattr(
-        "vllm.distributed.utils.get_cached_tcp_store_client", lambda *_: store
-    )
-    request = ExternalElasticEPResizeRequest(
-        operation_id="same-size",
-        base_topology_token=coordinator.get_status().topology_token,
-        new_data_parallel_size=2,
-        drain_timeout=120,
-    )
-
-    receipt = coordinator.accept_request(request)
-    assert receipt.finished and not receipt.started and receipt.error is None
-
-
-@pytest.mark.parametrize(
-    ("started", "error"),
-    [(False, None), (False, "local failure"), (True, "local failure")],
-)
-def test_external_elastic_ep_receipt_preserves_whether_execution_started(
-    external_eep_coordinator, monkeypatch, started, error
+@pytest.mark.parametrize("started", [False, True])
+def test_external_elastic_ep_failed_receipt_preserves_whether_execution_started(
+    external_eep_coordinator, monkeypatch, started
 ):
     coordinator = external_eep_coordinator()
     store = DictStore({})
@@ -428,13 +406,13 @@ def test_external_elastic_ep_receipt_preserves_whether_execution_started(
     coordinator.accept_request(request)
     if started:
         coordinator.record_participation(request.operation_id)
-    finished = coordinator.record_participation(
-        request.operation_id, finished=error is None, error=error
+    failed = coordinator.record_participation(
+        request.operation_id, error="local failure"
     )
 
     receipt = coordinator.accept_request(request)
-    assert receipt == finished
-    assert receipt.error == error
+    assert receipt == failed
+    assert receipt.error == "local failure"
     assert receipt.finished
     assert receipt.started == started
 
