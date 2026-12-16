@@ -117,6 +117,82 @@ def test_query_parallel_selection_matches_unsharded(num_pools):
     )
 
 
+def _decoder_layer_wiring(rank, world, port):
+    from vllm.config import CacheConfig, ModelConfig, ParallelConfig
+    from vllm.models.glm5next.amd.sparse_indexer import _QUERY_PARALLEL_MIN_SEQ_LEN
+    from vllm.models.glm5next.common.model import (
+        Glm5NextDecoderLayer,
+        get_sparse_topk_buffer_width,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    torch.accelerator.set_device_index(rank)
+    model_config = ModelConfig(
+        model="zai-org/GLM-5.3-Flash",
+        tokenizer_mode="glm5_next",
+        trust_remote_code=True,
+        dtype="bfloat16",
+        max_model_len=32768,
+        # Dense MLPs keep the layers small; attention is unchanged.
+        hf_overrides={"text_config": {"mlp_layer_types": ["dense"]}},
+    )
+    text_cfg = model_config.hf_text_config
+    cfg = VllmConfig(
+        model_config=model_config,
+        cache_config=CacheConfig(block_size=256),
+        parallel_config=ParallelConfig(tensor_parallel_size=world),
+    )
+    with set_current_vllm_config(cfg):
+        init_distributed_environment(
+            world_size=world,
+            rank=rank,
+            distributed_init_method=f"tcp://127.0.0.1:{port}",
+            local_rank=rank,
+        )
+        ensure_model_parallel_initialized(world, 1)
+        init_workspace_manager(torch.device("cuda", rank))
+        mtp_idx = text_cfg.num_hidden_layers
+        with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+            rows = cfg.scheduler_config.max_num_batched_tokens
+            width = get_sparse_topk_buffer_width(text_cfg)
+            topk = torch.empty((rows, width), dtype=torch.int32)
+            main, mtp = (
+                Glm5NextDecoderLayer(
+                    cfg,
+                    text_cfg,
+                    layer_idx=i,
+                    prefix=f"model.layers.{i}",
+                    topk_indices_buffer=topk,
+                    is_mtp_layer=i == mtp_idx,
+                )
+                for i in (3, mtp_idx)
+            )
+        main_cache = main.self_attn.indexer.k_cache
+        mtp_cache = mtp.self_attn.indexer.k_cache
+        assert getattr(main_cache, "use_shardq", False)
+        assert main_cache.query_parallel_min_seq_len == _QUERY_PARALLEL_MIN_SEQ_LEN
+        assert not getattr(mtp_cache, "use_shardq", False)
+        for cache in (main_cache, mtp_cache):
+            assert cache.gather_shardq_topk and cache.shardq_split_scores
+        # Attention reads the top-k in token order: it must stay head-sharded.
+        for layer in (main, mtp):
+            assert not layer.self_attn.mla_attn.mla_attn.use_shardq
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+@pytest.mark.distributed(num_gpus=2)
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm kpool indexer")
+def test_decoder_layers_split_only_the_indexer(monkeypatch):
+    """Main layers split the indexer, MTP only gathers, attention never splits."""
+    world = 2
+    if torch.accelerator.device_count() < world:
+        pytest.skip(f"needs {world} GPUs")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    mp.spawn(_decoder_layer_wiring, args=(world, get_open_port()), nprocs=world)
+
+
 def _cdiv(a, b):
     return -(-a // b)
 
