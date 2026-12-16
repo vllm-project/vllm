@@ -21,6 +21,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
+    RoutedScaleMode,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -54,17 +55,6 @@ from vllm.model_executor.models.utils import (
 from vllm.sequence import IntermediateTensors
 
 logger = init_logger(__name__)
-
-
-def get_mlp_layer_types(config) -> list[str]:
-    """Return which layers are MoE, rejecting configs predating Transformers support."""
-    mlp_layer_types = getattr(config, "mlp_layer_types", None)
-    if mlp_layer_types is None:
-        raise ValueError(
-            "Laguna requires the `LagunaConfig` from Transformers, which is "
-            "available from v5.17.0. Please update Transformers to run this model."
-        )
-    return mlp_layer_types
 
 
 class LagunaMLP(nn.Module):
@@ -205,10 +195,10 @@ class LagunaMoE(nn.Module):
         )
         # MoERunner with SIGMOID routing. Passing `shared_experts=` lets the
         # layer overlap the shared-expert compute with the all2all dispatch.
-        # `apply_routed_scale_to_output=True` makes MoERunner handle the
+        # `routed_scale_mode=RoutedScaleMode.OUTPUT` makes MoERunner handle the
         # FusedMoEFactory with SIGMOID routing. Passing `shared_experts=` lets the
         # layer overlap the shared-expert compute with the all2all dispatch.
-        # `apply_routed_scale_to_output=True` makes FusedMoEFactory handle the
+        # `routed_scale_mode=RoutedScaleMode.OUTPUT` makes FusedMoEFactory handle the
         # routed_scaling_factor, shared+routed combine, and TP all-reduce
         # internally, so forward() just returns the final hidden states.
         self.experts = FusedMoEFactory(
@@ -227,7 +217,7 @@ class LagunaMoE(nn.Module):
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scale_to_output=True,
+            routed_scale_mode=RoutedScaleMode.OUTPUT,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -515,8 +505,7 @@ class LagunaDecoderLayer(nn.Module):
         )
 
         self.is_moe_layer = (
-            get_mlp_layer_types(config)[layer_idx] == "sparse"
-            and config.num_experts > 0
+            config.mlp_layer_types[layer_idx] == "sparse" and config.num_experts > 0
         )
 
         if self.is_moe_layer:
