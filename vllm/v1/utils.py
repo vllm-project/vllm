@@ -371,6 +371,11 @@ def rust_frontend_args(
     if (strategy := _decisions_read_strategy(model_config)) is not None:
         args_dict["decisions_read_strategy"] = strategy
 
+    # Python always uses native Harmony parsing for GPT-OSS.
+    if model_config is not None and model_config.hf_config.model_type == "gpt_oss":
+        args_dict.setdefault("tool_call_parser", "openai")
+        args_dict.setdefault("reasoning_parser", "openai_gptoss")
+
     # Object storage models (s3://, gs://, az://) have their config and
     # tokenizer pulled into a local directory, which the Rust frontend can
     # read; it can't read the object storage URI. Keep serving the URI as
