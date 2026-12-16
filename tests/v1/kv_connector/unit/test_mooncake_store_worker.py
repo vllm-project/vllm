@@ -6967,10 +6967,10 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
                     {
                         "model_type": "llama",
                         "architectures": ["LlamaForCausalLM"],
-                        "hidden_size": 64,
+                        "hidden_size": 128,
                         "intermediate_size": 128,
                         "num_hidden_layers": 2,
-                        "num_attention_heads": 8,
+                        "num_attention_heads": 16,
                         "num_key_value_heads": 2,
                         "vocab_size": 256,
                         "max_position_embeddings": 65536,
@@ -7154,7 +7154,7 @@ def test_hybrid_mla_disagg_keys_and_put_ownership(
     for rejected in ({"window_sharded": True}, {"mixed_full": True}):
         with pytest.raises(ValueError, match="PCP > 1"):
             mla_store_worker_factory(1, dcp, dcp, 0, **rejected)
-    gqa_topologies = [(2, 4), (4, 2)] if dcp == 4 else [(4, 4), (8, 2)]
+    gqa_topologies = [(2, dcp), (2 * dcp, 1)]
     for tp, pcp in gqa_topologies:
         gqa_ranks = [
             mla_store_worker_factory(tp, pcp, dcp, rank, mla=False)
