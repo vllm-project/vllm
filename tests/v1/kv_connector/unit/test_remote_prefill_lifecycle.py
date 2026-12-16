@@ -1238,3 +1238,67 @@ def test_deferred_lookup_does_not_block_parked_load():
         scheduler_output = scheduler.schedule()
         assert req_a.status == RequestStatus.RUNNING
         assert scheduler_output.num_scheduled_tokens[req_a.request_id] > 0
+
+
+def test_async_kv_capacity_bound_guard_cases(monkeypatch):
+    """Verify prefill_capacity_bound across the three async-KV boundary cases:
+    1) full batch + async head falls back to sync -> False (slot-limited),
+    2) full batch + async KV block allocation fails -> True (KV-limited),
+    3) async load limit hit before local requests fill slots -> True (sticky)."""
+    # Case 1: full batch + async_kv_waiting head requires sync slot -> False.
+    sched_sync, block_size = _remote_scheduler(
+        max_num_seqs=1, max_num_inflight_kv_loads=2
+    )
+    local = create_request(block_size=block_size, num_tokens=block_size)
+    sched_sync.add_request(local)
+    out = sched_sync.schedule()
+    sched_sync.update_from_output(out, create_model_runner_output([local]))
+
+    remote_sync = create_request(
+        block_size=block_size, num_tokens=block_size * 3, do_remote_prefill=True
+    )
+    sched_sync.add_request(remote_sync)
+    assert list(sched_sync.async_kv_waiting) == [remote_sync]
+    monkeypatch.setattr(
+        sched_sync.connector,
+        "get_num_new_matched_tokens",
+        lambda request, num_computed: (0, False),
+    )
+    sched_sync.schedule()
+    assert sched_sync.running == [local]
+    assert remote_sync.status == RequestStatus.WAITING
+    assert not sched_sync.prefill_capacity_bound
+
+    # Case 2: full batch + real KV block shortage for async load -> True.
+    vllm_config = create_vllm_config(max_num_seqs=1)
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = 2
+    sched_kv = create_scheduler(vllm_config, num_blocks=3)  # 1 null + 1 local + 1 free
+    bs = vllm_config.cache_config.block_size
+    local2 = create_request(block_size=bs, num_tokens=bs)
+    sched_kv.add_request(local2)
+    out = sched_kv.schedule()
+    sched_kv.update_from_output(out, create_model_runner_output([local2]))
+    remote_big = create_request(
+        block_size=bs, num_tokens=bs * 4, do_remote_prefill=True
+    )
+    sched_kv.add_request(remote_big)
+    sched_kv.schedule()
+    assert sched_kv.running == [local2]
+    assert remote_big.status == RequestStatus.WAITING
+    assert sched_kv.prefill_capacity_bound
+
+    # Case 3: async load limit hit before local requests fill active slots -> True.
+    vllm_config3 = create_vllm_config(max_num_seqs=1)
+    vllm_config3.scheduler_config.max_num_inflight_kv_loads = 1
+    sched_lim = create_scheduler(vllm_config3)
+    bs3 = vllm_config3.cache_config.block_size
+    r_ok = create_request(block_size=bs3, num_tokens=bs3 * 3, do_remote_prefill=True)
+    r_cap = create_request(block_size=bs3, num_tokens=bs3 * 3, do_remote_prefill=True)
+    loc3 = create_request(block_size=bs3, num_tokens=bs3)
+    for req in (r_ok, r_cap, loc3):
+        sched_lim.add_request(req)
+    sched_lim.schedule()
+    assert r_ok.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert r_cap.status == RequestStatus.WAITING
+    assert sched_lim.running == [loc3]
+    assert sched_lim.prefill_capacity_bound
