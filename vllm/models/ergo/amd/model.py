@@ -435,7 +435,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             # built after the first load (`ErgoMonoModelState`)
             raise NotImplementedError(
                 "Ergo --monokernel keeps copies of weights it derives once "
-                "after loading (the MXFP8 shared expert, TP-sharded experts); "
+                "after loading (the MXFP8 shared expert); "
                 "reloading or updating weights (e.g. for RL) is not supported. "
                 "--monokernel refuses a weight-transfer config at startup; "
                 "restart the engine (without --monokernel to update weights)."

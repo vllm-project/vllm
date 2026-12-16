@@ -337,7 +337,6 @@ def launch(
         key,
         {
             **mono.tensors[i],
-            **(mono.tpx_tensors[i] if key.tpx else {}),
             **ft,
             "core": core,
             "residual": residual,

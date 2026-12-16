@@ -106,7 +106,6 @@ def _config(**over):
         compilation_config=SimpleNamespace(cudagraph_mode=mode),
         watchdog_config=SimpleNamespace(timeout=timeout),
         weight_transfer_config=transfer,
-        kernel_config=SimpleNamespace(monokernel_tp_experts=False),
     )
 
 
@@ -259,7 +258,7 @@ def test_the_launch_writes_kv_of_moe_layers_after_a_moe_layer():
 
 def test_weight_reload_is_refused():
     """The launch keeps weights derived once after loading (the MXFP8 shared
-    expert, TP-sharded experts), which a reload would leave stale."""
+    expert), which a reload would leave stale."""
     from vllm.model_executor.model_loader.reload.inplace import reload_weights
     from vllm.models.ergo.amd.model import ErgoForCausalLM, ErgoModel
 
