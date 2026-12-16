@@ -311,6 +311,10 @@ async fn responses_rejects_invalid_controls_before_inference() {
         ("service_tier", json!("bogus")),
         ("include", json!(["reasoning.reasoning_text.logprobs"])),
         ("include", json!(["unknown"])),
+        (
+            "include",
+            json!(["message.output_text.logprobs", "file_search_call.results"]),
+        ),
         ("top_logprobs", json!(-1)),
         ("top_logprobs", json!(21)),
         ("reasoning", json!({"summary": "unknown"})),

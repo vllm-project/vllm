@@ -477,7 +477,7 @@ impl OutputItemStreamer {
         rows: &[DecodedPositionLogprobs],
     ) -> ResponseStreamEvent {
         let rows: Vec<_> = match self.output_text_logprobs {
-            Some(options) => rows.iter().filter_map(|row| response_logprob(row, options)).collect(),
+            Some(options) => rows.iter().map(|row| response_logprob(row, options)).collect(),
             None => Vec::new(),
         };
         let Some(OpenItem::Message {
@@ -699,14 +699,12 @@ fn tool_search_arguments(arguments: &str) -> Value {
 ///
 /// The row holds the sampled token, then the engine's candidates in rank
 /// order, so the sampled token is listed as a candidate only if it ranks.
-fn response_logprob(
-    row: &DecodedPositionLogprobs,
-    options: OutputTextLogprobs,
-) -> Option<ResponseLogprob> {
-    let (sampled, candidates) = row.entries.split_first()?;
+fn response_logprob(row: &DecodedPositionLogprobs, options: OutputTextLogprobs) -> ResponseLogprob {
+    let (sampled, candidates) =
+        row.entries.split_first().expect("a logprob row holds its sampled token first");
     let token =
         |entry: &DecodedTokenLogprob| format_token(entry, options.return_tokens_as_token_ids);
-    Some(ResponseLogprob {
+    ResponseLogprob {
         token: token(sampled),
         bytes: sampled.bytes.clone(),
         logprob: clamp_logprob(sampled.logprob),
@@ -719,7 +717,7 @@ fn response_logprob(
                 logprob: clamp_logprob(candidate.logprob),
             })
             .collect(),
-    })
+    }
 }
 
 /// Extract the text of one text/reasoning block.

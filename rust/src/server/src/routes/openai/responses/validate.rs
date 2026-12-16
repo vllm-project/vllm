@@ -194,24 +194,6 @@ mod tests {
     }
 
     #[test]
-    fn include_value_this_frontend_cannot_produce_is_rejected() {
-        let request: ResponsesRequest = serde_json::from_value(json!({
-            "input": "hello",
-            "include": ["message.output_text.logprobs", "file_search_call.results"],
-        }))
-        .unwrap();
-        assert_eq!(
-            request.include,
-            Some(vec![
-                ResponseInclude::OutputTextLogprobs,
-                ResponseInclude::Unsupported("file_search_call.results".to_string()),
-            ])
-        );
-        let error = validate_request(&request).unwrap_err();
-        assert!(matches!(error, ApiError::InvalidRequest { .. }));
-    }
-
-    #[test]
     fn output_presentation_controls_are_accepted_for_compatibility() {
         let request = serde_json::from_value(json!({
             "input": "hello",

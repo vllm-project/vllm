@@ -668,7 +668,6 @@ pub enum ResponseItemStatus {
 }
 
 /// One `output_text` content part of an output message item.
-#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseOutputContentPart {
