@@ -1698,7 +1698,7 @@ def test_online_requantized_moe_reload(
     monkeypatch.setattr(
         online_fp8,
         "per_block_cast_to_fp8",
-        online_fp8.per_block_cast_to_fp8.__wrapped__,
+        inspect.unwrap(online_fp8.per_block_cast_to_fp8),
     )
 
     _write_minimal_llama_config(tmp_path)
