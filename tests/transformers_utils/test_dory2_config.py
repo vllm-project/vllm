@@ -133,10 +133,6 @@ def test_fold_loop_conditioning_roundtrip_and_packed_weights(tmp_path):
     assert Dory2Config().fold_loop_conditioning is False
     Dory2Config(fold_loop_conditioning=True).save_pretrained(tmp_path)
     assert Dory2Config.from_pretrained(tmp_path).fold_loop_conditioning is True
+    # Packed matrices are decoded before the fold, so the two options combine.
     marker = {"version": 1, "allocation": "quantization_allocation.json"}
-    with pytest.raises(
-        StrictDataclassClassValidationError, match="fold_loop_conditioning"
-    ):
-        Dory2Config(
-            fold_loop_conditioning=True, per_tensor_quantization=marker
-        ).validate()
+    Dory2Config(fold_loop_conditioning=True, per_tensor_quantization=marker).validate()

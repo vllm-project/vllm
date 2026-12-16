@@ -495,6 +495,23 @@ class Dory2StateUpdate(nn.Module):
         return state + beta * (new_state - state)
 
 
+def dense_weight(module: nn.Module) -> torch.Tensor:
+    """Dense `[out, in]` matrix of a linear module, as its kernel computes it.
+
+    A packed matrix (`per_tensor_quantization`) is decoded by sending an identity
+    matrix through its own kernel. A projection that the loader split into
+    separately packed parts is the row-wise concatenation of its parts."""
+    if isinstance(module, SplitProjection):
+        parts = [dense_weight(part) for part in module.parts.values()]
+        return torch.cat(parts, dim=0)
+    quant_method = getattr(module, "quant_method", None)
+    if isinstance(quant_method, Dory2PackedMethod):
+        _, k = quant_method.shape
+        eye = torch.eye(k, dtype=torch.bfloat16, device=module.weight.device)
+        return quant_method.apply(module, eye, None).t().contiguous()
+    return module.weight
+
+
 def fold_loop_conditioning(
     w_in: torch.Tensor,
     w_out: torch.Tensor,
@@ -532,7 +549,10 @@ def fold_loop_conditioning(
 class Dory2FoldedMatrices(nn.Module):
     """First and last matrix of one conditioned sublayer with the conditioning of one
     loop table row folded in (`fold_loop_conditioning`). The matrices are buffers
-    updated in place, so compiled stages and CUDA graphs keep valid storage."""
+    updated in place, so compiled stages and CUDA graphs keep valid storage. They
+    are stored in the model dtype also when the checkpoint packs the layer's
+    matrices (`per_tensor_quantization`): the fold starts from the decoded
+    matrices, and the packed originals stay loaded."""
 
     def __init__(self, layer: "Dory2DecoderLayer", row: int) -> None:
         super().__init__()
@@ -556,8 +576,8 @@ class Dory2FoldedMatrices(nn.Module):
             shift,
             gate,
             adapter_gate if has_adapter else None,
-            cond.up_proj.weight if has_adapter else None,
-            cond.down_proj.weight if has_adapter else None,
+            dense_weight(cond.up_proj) if has_adapter else None,
+            dense_weight(cond.down_proj) if has_adapter else None,
         )
         for buffer, value in zip((self.w_in, self.b_in, self.w_out), folded):
             buffer.copy_(value)
@@ -602,12 +622,15 @@ class Dory2DecoderLayer(nn.Module):
         )
 
     def fold_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """The mixer's first and last matrix (both without bias)."""
+        """The mixer's first and last matrix (both without bias), dense. Packed
+        matrices are decoded, so call this after the weights are processed."""
         if self.layer_type == "mlp":
-            return self.mixer.up_proj.weight, self.mixer.down_proj.weight
-        if self.layer_type == "full_attention":
-            return self.mixer.qkv_proj.weight, self.mixer.o_proj.weight
-        return self.mixer.in_proj.weight, self.mixer.out_proj.weight
+            first, last = self.mixer.up_proj, self.mixer.down_proj
+        elif self.layer_type == "full_attention":
+            first, last = self.mixer.qkv_proj, self.mixer.o_proj
+        else:
+            first, last = self.mixer.in_proj, self.mixer.out_proj
+        return dense_weight(first), dense_weight(last)
 
     def forward(self, hidden_states, loop_idx=0, cond_idx=0, active=None, folded=None):
         residual = hidden_states
