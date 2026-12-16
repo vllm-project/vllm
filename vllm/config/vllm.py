@@ -625,8 +625,6 @@ class VllmConfig:
             "ec_transfer": get_factors(self.ec_transfer_config),
             "aux_output": get_factors(self.aux_output_config),
         }
-        if layers := self.fast_prefill_aux_layers:
-            factors["fast_prefill_aux_layers"] = list(layers)
         if include_version:
             from vllm import __version__
 
@@ -646,13 +644,6 @@ class VllmConfig:
         elif self.additional_config:
             factors["additional"] = self.additional_config
         return factors
-
-    @property
-    def fast_prefill_aux_layers(self) -> tuple[int, ...]:
-        """Post-layer captures that need full prompt rows during fast prefill."""
-        if not self.cache_config.kv_sharing_fast_prefill or not self.speculative_config:
-            return ()
-        return self.speculative_config.speculator_config.fast_prefill_aux_layers
 
     @property
     def is_mm_encoder_only(self) -> bool:
@@ -2331,37 +2322,15 @@ class VllmConfig:
             self.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
 
         if self.cache_config.kv_sharing_fast_prefill:
-            spec = self.speculative_config
-            if spec and (spec.uses_target_hidden_states or spec.uses_aux_hidden_states):
-                layers = self.fast_prefill_aux_layers
-                model = self.model_config
-                cg_mode = self.compilation_config.cudagraph_mode
-                if (
-                    not layers
-                    or model is None
-                    or model.architecture
-                    not in ("Gemma4ForCausalLM", "Gemma4ForConditionalGeneration")
-                    or not getattr(model.hf_text_config, "num_kv_shared_layers", 0)
-                    or layers[-1] >= model.hf_text_config.num_hidden_layers
-                    or (
-                        model.multimodal_config is not None
-                        and not model.multimodal_config.language_model_only
-                    )
-                    or not current_platform.is_cuda()
-                    or self.parallel_config.world_size != 1
-                    or self.lora_config is not None
-                    or (
-                        breakable_cudagraph_enabled
-                        and cg_mode.has_piecewise_cudagraphs()
-                    )
-                ):
-                    raise ValueError(
-                        "With target hidden states, --kv-sharing-fast-prefill "
-                        "requires text-only Gemma 4 and fixed-length DFlash on "
-                        "one CUDA GPU without LoRA or breakable piecewise "
-                        "CUDA graphs. The draft must specify "
-                        "intermediate layers before the last target layer."
-                    )
+            if (
+                self.speculative_config is not None
+                and self.speculative_config.uses_target_hidden_states
+                and not self.speculative_config.uses_aux_hidden_states
+            ):
+                raise ValueError(
+                    "--kv-sharing-fast-prefill cannot provide final hidden "
+                    "states for every prompt token to the speculator."
+                )
 
             logger.warning_once(
                 "--kv-sharing-fast-prefill requires changes on model side for "

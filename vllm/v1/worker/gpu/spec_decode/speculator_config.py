@@ -119,11 +119,6 @@ class SpeculatorConfig:
         self.spec_config = spec_config
 
     @property
-    def fast_prefill_aux_layers(self) -> tuple[int, ...]:
-        """Full-row captures sufficient for fast prefill, or empty if unsupported."""
-        return ()
-
-    @property
     @final
     def num_speculative_tokens(self) -> int:
         return self.spec_config.num_speculative_tokens

@@ -110,6 +110,11 @@ class FastPrefillHelper:
         if (
             not has_prefill
             or batch_desc.cg_mode == CUDAGraphMode.FULL
+            # A breakable graph captures the whole model before rows are gathered.
+            or (
+                batch_desc.cg_mode == CUDAGraphMode.PIECEWISE
+                and self.cudagraph_manager.use_breakable_cg
+            )
             or batch_desc.num_ubatches > 1
             # LoRA metadata describes the full batch, not the logits-only batch.
             or num_active_loras > 0
@@ -198,9 +203,7 @@ def get_shared_kv_cache_layers(vllm_config: VllmConfig) -> dict[str, str]:
 
 
 def get_kv_sharing_fast_prefill_eligible_layers(
-    vllm_config: VllmConfig,
-    draft_layer_names: set[str] | None = None,
-    max_layers: int | None = None,
+    vllm_config: VllmConfig, draft_layer_names: set[str] | None = None
 ) -> set[str]:
     """Trailing run of KV-sharing layers, eligible for fast prefill.
 
@@ -215,17 +218,14 @@ def get_kv_sharing_fast_prefill_eligible_layers(
     """
     if not vllm_config.cache_config.kv_sharing_fast_prefill:
         return set()
-    shared_kv_cache_layers = get_shared_kv_cache_layers(vllm_config)
-    if not shared_kv_cache_layers:
-        return set()
     eligible_layers: set[str] = set()
     attn_layers = get_layers_from_vllm_config(vllm_config, Attention)
-    for layer_name in reversed(attn_layers):
-        if draft_layer_names is not None and layer_name in draft_layer_names:
+    for layer_name, layer in reversed(attn_layers.items()):
+        if layer.is_draft_layer or (
+            draft_layer_names is not None and layer_name in draft_layer_names
+        ):
             continue
-        if max_layers is not None and len(eligible_layers) >= max_layers:
-            break
-        if layer_name not in shared_kv_cache_layers:
+        if not layer.kv_sharing_target_layer_name or layer.requires_full_prefill:
             break
         eligible_layers.add(layer_name)
     return eligible_layers
@@ -249,16 +249,8 @@ def init_attn_backend(
     add_kv_sharing_layers_to_kv_cache_groups(
         shared_kv_cache_layers, kv_cache_config.kv_cache_groups
     )
-    # Shared layers through the last auxiliary capture still query every token.
-    max_layers = None
-    if vllm_config.cache_config.kv_sharing_fast_prefill and (
-        aux_layers := vllm_config.fast_prefill_aux_layers
-    ):
-        max_layers = (
-            vllm_config.model_config.hf_text_config.num_hidden_layers - aux_layers[-1]
-        )
     fast_prefill_eligible_layers = get_kv_sharing_fast_prefill_eligible_layers(
-        vllm_config, draft_layer_names, max_layers
+        vllm_config, draft_layer_names
     )
 
     # Phase 1: discover attention groups for each kv cache group.
@@ -563,7 +555,12 @@ def build_attn_metadata(
         group_is_prefilling = common_attn_metadata_extra_kwargs.pop(
             "is_prefilling", is_prefilling
         )
-        if fast_prefill is not None:
+        # Reduced metadata cannot describe sharded context or multimodal ranges.
+        if (
+            fast_prefill is not None
+            and dcp_local_seq_lens is None
+            and not mm_req_doc_ranges
+        ):
             common_attn_metadata_extra_kwargs.update(
                 logits_indices_padded=fast_prefill.logits_indices_padded,
                 num_logits_indices=fast_prefill.num_logits_indices,

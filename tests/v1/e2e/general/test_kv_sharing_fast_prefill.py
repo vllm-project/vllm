@@ -329,6 +329,7 @@ def test_bolt_dflash_kv_sharing_fast_prefill(
             enforce_eager=True,
             disable_log_stats=False,
             enable_chunked_prefill=True,
+            max_model_len=1024,
             max_num_batched_tokens=128,
             max_num_seqs=len(prompts),
             attention_backend="TRITON_ATTN",
