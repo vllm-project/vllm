@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
-import tempfile
+import io
 import threading
+import warnings
 from contextlib import contextmanager, suppress
 from functools import lru_cache
 from typing import Any, ClassVar, NamedTuple
@@ -23,6 +23,12 @@ from .base import (
 )
 
 logger = init_logger(__name__)
+
+# SimpleDecoder warns about every source buffer over 8 MiB that it copies into
+# native memory; decoding from that copy is intended here.
+warnings.filterwarnings(
+    "ignore", message="SimpleDecoder: in-memory buffer", category=UserWarning
+)
 
 
 def decode_pynvvideocodec(
@@ -224,14 +230,14 @@ class PyNvVideoCodecDecoderSlot:
     def __init__(self, stream) -> None:
         self.stream = stream
         self.decoder = None
-        self.source_path: str | None = None
+        self.source: bytes | None = None
         self.max_width = 0
         self.max_height = 0
 
     def invalidate(self) -> None:
         decoder = self.decoder
         self.decoder = None
-        self.source_path = None
+        self.source = None
         self.max_width = 0
         self.max_height = 0
         if decoder is not None:
@@ -257,14 +263,14 @@ class PyNvVideoCodecDecoderSlot:
 
     def _construct(
         self,
-        file_path: str,
+        source: bytes,
         nvc,
         device_index: int,
         max_width: int,
         max_height: int,
     ) -> None:
         decoder = nvc.SimpleDecoder(
-            file_path,
+            source,
             output_color_type=nvc.OutputColorType.RGB,
             use_device_memory=True,
             need_scanned_stream_metadata=True,
@@ -275,32 +281,32 @@ class PyNvVideoCodecDecoderSlot:
             max_height=max_height,
         )
         self.decoder = decoder
-        self.source_path = file_path
+        self.source = source
         self.max_width = max_width
         self.max_height = max_height
 
     def get_decoder(
         self,
-        file_path: str,
+        source: bytes,
         nvc,
         device_index: int,
         max_width: int,
         max_height: int,
     ):
         if self.decoder is None:
-            self._construct(file_path, nvc, device_index, max_width, max_height)
-        elif self.source_path != file_path:
+            self._construct(source, nvc, device_index, max_width, max_height)
+        elif self.source != source:
             if max_width > self.max_width or max_height > self.max_height:
                 self.reset()
-                self._construct(file_path, nvc, device_index, max_width, max_height)
+                self._construct(source, nvc, device_index, max_width, max_height)
             else:
                 try:
-                    self.decoder.reconfigure_decoder(file_path)
-                    self.source_path = file_path
+                    self.decoder.reconfigure_decoder(source)
+                    self.source = source
                 except Exception:
                     # reconfigure unsupported/unsafe for this source -> rebuild.
                     self.reset()
-                    self._construct(file_path, nvc, device_index, max_width, max_height)
+                    self._construct(source, nvc, device_index, max_width, max_height)
         return self.decoder
 
 
@@ -414,12 +420,12 @@ class PyNvVideoCodecVideoBackendMixin:
     @classmethod
     def _validate_decoder_caps(
         cls,
-        file_path: str,
+        data: bytes,
         nvc,
         max_width: int | None = None,
         max_height: int | None = None,
     ) -> tuple[int, int]:
-        demuxer = nvc.CreateDemuxer(file_path)
+        demuxer = nvc.CreateDemuxer(io.BytesIO(data).readinto)
         width = demuxer.Width()
         height = demuxer.Height()
         caps = _get_decoder_caps(
@@ -473,7 +479,7 @@ class PyNvVideoCodecVideoBackendMixin:
     @classmethod
     def _read_source_metadata(
         cls,
-        file_path: str,
+        data: bytes,
         nvc,
         max_width: int,
         max_height: int,
@@ -483,7 +489,7 @@ class PyNvVideoCodecVideoBackendMixin:
         with cls._borrow_decoder_slot() as decoder_slot:
             with cls._torch_stream_context(decoder_slot.stream):
                 decoder = decoder_slot.get_decoder(
-                    file_path,
+                    data,
                     nvc,
                     device_index=cls._DEVICE_INDEX,
                     max_width=max_width,
@@ -534,7 +540,7 @@ class PyNvVideoCodecVideoBackendMixin:
     @classmethod
     def _decode_to_pinned_host(
         cls,
-        file_path: str,
+        data: bytes,
         frame_idx: list[int],
         nvc,
         max_width: int,
@@ -549,7 +555,7 @@ class PyNvVideoCodecVideoBackendMixin:
             stream = decoder_slot.stream
             with cls._torch_stream_context(stream):
                 decoder = decoder_slot.get_decoder(
-                    file_path,
+                    data,
                     nvc,
                     device_index=cls._DEVICE_INDEX,
                     max_width=max_width,
@@ -638,75 +644,59 @@ class PyNvVideoCodecVideoBackendMixin:
 
         from vllm.multimodal.gpu_ipc_memory import get_mm_gpu_ipc_pool
 
-        temp_fd, temp_path = tempfile.mkstemp(suffix=".mp4")
+        invalid_video = False
         try:
-            with os.fdopen(temp_fd, "wb") as temp_file:
-                temp_file.write(data)
-
-            invalid_video = False
-            try:
-                decoder_max_width, decoder_max_height = cls._validate_decoder_caps(
-                    temp_path,
-                    nvc,
-                    max_width=max_width,
-                    max_height=max_height,
-                )
-            except Exception as exc:
-                if not isinstance(exc, _pynvvideocodec_exception_types(nvc)):
-                    raise
-                invalid_video = True
-            if invalid_video:
-                raise ValueError("Invalid or unsupported video file.")
-
-            try:
-                gpu_source = cls._read_source_metadata(
-                    temp_path,
-                    nvc,
-                    decoder_max_width,
-                    decoder_max_height,
-                    include_keyframes=keyframe_sampling is not None,
-                )
-            except Exception as exc:
-                if not isinstance(exc, _pynvvideocodec_exception_types(nvc)):
-                    raise
-                invalid_video = True
-            if invalid_video:
-                raise ValueError("Invalid or unsupported video file.")
-            check_frame_pixel_limit(gpu_source.width, gpu_source.height)
-            source = loader_cls._prepare_source(gpu_source.source)
-            frame_idx = loader_cls.compute_frames_index_to_sample(
-                source=source, target=target, **kwargs
+            decoder_max_width, decoder_max_height = cls._validate_decoder_caps(
+                data,
+                nvc,
+                max_width=max_width,
+                max_height=max_height,
             )
-            if keyframe_sampling is not None:
-                frame_idx = _sample_nearest_keyframes(
-                    frame_idx,
-                    gpu_source.key_frame_indices,
-                    source.total_frames_num,
-                )
-            charge_sampled_frames(len(frame_idx), gpu_source.width, gpu_source.height)
-            raw_frame_bytes = len(frame_idx) * gpu_source.height * gpu_source.width * 3
-            pool = get_mm_gpu_ipc_pool()
-            if pool is None or raw_frame_bytes == 0:
+            gpu_source = cls._read_source_metadata(
+                data,
+                nvc,
+                decoder_max_width,
+                decoder_max_height,
+                include_keyframes=keyframe_sampling is not None,
+            )
+        except Exception as exc:
+            if not isinstance(exc, _pynvvideocodec_exception_types(nvc)):
+                raise
+            invalid_video = True
+        if invalid_video:
+            raise ValueError("Invalid or unsupported video file.")
+        check_frame_pixel_limit(gpu_source.width, gpu_source.height)
+        source = loader_cls._prepare_source(gpu_source.source)
+        frame_idx = loader_cls.compute_frames_index_to_sample(
+            source=source, target=target, **kwargs
+        )
+        if keyframe_sampling is not None:
+            frame_idx = _sample_nearest_keyframes(
+                frame_idx,
+                gpu_source.key_frame_indices,
+                source.total_frames_num,
+            )
+        charge_sampled_frames(len(frame_idx), gpu_source.width, gpu_source.height)
+        raw_frame_bytes = len(frame_idx) * gpu_source.height * gpu_source.width * 3
+        pool = get_mm_gpu_ipc_pool()
+        if pool is None or raw_frame_bytes == 0:
+            frames = cls._decode_to_pinned_host(
+                data,
+                frame_idx,
+                nvc,
+                decoder_max_width,
+                decoder_max_height,
+            )
+        else:
+            lease_bytes = raw_frame_bytes * _PYNVVC_LEASE_MULTIPLIER
+            with pool.acquire(lease_bytes):
                 frames = cls._decode_to_pinned_host(
-                    temp_path,
+                    data,
                     frame_idx,
                     nvc,
                     decoder_max_width,
                     decoder_max_height,
                 )
-            else:
-                lease_bytes = raw_frame_bytes * _PYNVVC_LEASE_MULTIPLIER
-                with pool.acquire(lease_bytes):
-                    frames = cls._decode_to_pinned_host(
-                        temp_path,
-                        frame_idx,
-                        nvc,
-                        decoder_max_width,
-                        decoder_max_height,
-                    )
-        finally:
-            with suppress(FileNotFoundError):
-                os.unlink(temp_path)
 
         valid_frame_indices = frame_idx[: int(frames.shape[0])]
         return frames, source, frame_idx, valid_frame_indices

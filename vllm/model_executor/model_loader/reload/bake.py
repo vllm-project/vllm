@@ -255,11 +255,10 @@ class _TargetGuard(TorchDispatchMode):
     tensor, which are skipped. One that reads a checkpoint
     tensor (not a view, not only its metadata) makes the last name written
     into that storage (or the name being loaded) a fallback: the direct path
-    would skip it. For example `composed_weight_loader`'s
-    `param.copy_(fn(param))`, a check such as `torch.equal(param, x)`, or
-    a mirror copied from `param`. Reads that bypass the dispatcher
-    (`tolist()` or `numpy()` of a CPU tensor, a raw kernel launch) go
-    unseen."""
+    would skip it. For example `param.copy_(fn(param))`, a check such as
+    `torch.equal(param, x)`, or a mirror copied from `param`. Reads that
+    bypass the dispatcher (`tolist()` or `numpy()` of a CPU tensor, a raw
+    kernel launch) go unseen."""
 
     def __init__(self, sink: _PlanSink):
         super().__init__()
