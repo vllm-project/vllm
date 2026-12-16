@@ -1191,6 +1191,46 @@ def test_rdna3_nvfp4_schedules():
     not Rdna3FlydslNvFp4LinearKernel.is_supported()[0],
     reason="requires gfx110x or gfx115x and FlyDSL",
 )
+@pytest.mark.parametrize("quant_method", ["NVFP4", "W4A16_NVFP4"])
+def test_rdna_nvfp4_preprocessed_modelopt(quant_method, dist_init):
+    """IPC transfers packed tensors but not the logical width or device metadata."""
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.model_executor.utils import weights_already_processed
+
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="flydsl"))
+    quant = ModelOptNvFp4Config(
+        quant_method=quant_method, is_checkpoint_nvfp4_serialized=True
+    )
+
+    def make_layer():
+        return ReplicatedLinear(
+            128, 96, bias=False, params_dtype=torch.bfloat16, quant_config=quant
+        )
+
+    with set_current_vllm_config(config), torch.device("cuda"):
+        source = make_layer()
+        source.weight.fill_(0x22)
+        source.weight_scale.fill_(1)
+        source.weight_scale_2.fill_(1)
+        if quant_method == "NVFP4":
+            source.input_scale.fill_(1)
+        source.quant_method.process_weights_after_loading(source)
+
+        with torch.device("meta"):
+            engine = make_layer()
+        for name, param in source.named_parameters():
+            engine.register_parameter(name, param)
+        with weights_already_processed():
+            engine.quant_method.process_weights_after_loading(engine)
+
+        x = torch.ones(2, 128, dtype=torch.bfloat16)
+        torch.testing.assert_close(engine(x)[0], source(x)[0], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not Rdna3FlydslNvFp4LinearKernel.is_supported()[0],
+    reason="requires gfx110x or gfx115x and FlyDSL",
+)
 @pytest.mark.parametrize(
     ("k", "unroll", "left_in_registers"),
     [(64, 2, False), (160, 1, False), (256, 2, True), (272, 3, False)],

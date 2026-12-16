@@ -204,11 +204,15 @@ class Rdna3FlydslNvFp4LinearKernel(NvFp4LinearKernel):
             return False, "FlyDSL NVFP4 requires BF16 or FP16 activations"
         return True, None
 
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        layer.nvfp4_out_features = layer.weight.shape[0]
+    @staticmethod
+    def init_runtime_metadata(layer: torch.nn.Module, out_features: int) -> None:
+        layer.nvfp4_out_features = out_features
         layer.nvfp4_num_cu = current_platform.num_compute_units(
             layer.weight.device.index
         )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        self.init_runtime_metadata(layer, layer.weight.shape[0])
         weight, scales, table = prepare_nvfp4_weights(
             layer.weight, layer.weight_scale, layer.weight_global_scale
         )
