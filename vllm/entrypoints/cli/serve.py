@@ -19,6 +19,7 @@ from vllm.entrypoints.common.stale_rust_frontend import warn_if_rust_frontend_st
 from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
 from vllm.entrypoints.launchers.api_server.entry import run_server, setup_server
 from vllm.entrypoints.launchers.dp_supervisor import run_dp_supervisor
+from vllm.entrypoints.launchers.frontend_selection import select_frontend
 from vllm.entrypoints.launchers.launcher import create_server_socket
 from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
@@ -44,6 +45,19 @@ Search by using: `--help=<ConfigGroup>` to explore options by section (e.g.,
 --help=ModelConfig, --help=Frontend)
   Use `--help=all` to show all available flags at once.
 """
+
+
+def starts_headless(args: argparse.Namespace) -> bool:
+    """Whether `vllm serve` runs `run_headless`, which launches no frontend.
+
+    `ServeSubcommand.cmd` routes with it, after filling in the default
+    `--api-server-count` (at least 1), and `validate` hands it to the frontend
+    selection before that."""
+    if getattr(args, "grpc", False) or args.data_parallel_multi_port_external_lb:
+        return False
+    return args.headless or (
+        args.api_server_count is not None and args.api_server_count < 1
+    )
 
 
 class ServeSubcommand(CLISubcommand):
@@ -147,7 +161,7 @@ class ServeSubcommand(CLISubcommand):
 
         if is_multi_port:
             run_dp_supervisor(args)
-        elif args.api_server_count < 1:
+        elif starts_headless(args):
             run_headless(args)
         elif args.api_server_count > 1 or rust_frontend_path:
             run_multi_api_server(args)
@@ -157,7 +171,11 @@ class ServeSubcommand(CLISubcommand):
             uvloop.run(run_server(args))
 
     def validate(self, args: argparse.Namespace) -> None:
+        # The checks read `VLLM_USE_RUST_FRONTEND` only to refuse a forced `0`,
+        # so they can run before `auto` is resolved; everything after reads the
+        # resolved value.
         validate_parsed_serve_args(args)
+        select_frontend(args, headless=starts_headless(args))
 
     def subparser_init(
         self, subparsers: argparse._SubParsersAction
@@ -366,6 +384,7 @@ def run_multi_api_server(args: argparse.Namespace):
         )
 
         if rust_frontend_path:
+            engine_launch.assign_kv_event_addresses = grpc_sock is not None
             if parallel_config.local_engines_only:
                 expected_engine_start_index = parallel_config.data_parallel_rank
                 expected_engine_count = parallel_config.data_parallel_size_local

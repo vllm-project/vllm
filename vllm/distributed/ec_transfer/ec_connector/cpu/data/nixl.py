@@ -8,15 +8,16 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
     DataTransport,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
-    build_block_descs,
-    deserialize_mem_descriptor,
-    serialize_mem_descriptor,
+    build_block_descs_array,
+    deserialize_region_layout,
+    serialize_region_layout,
 )
 from vllm.distributed.nixl_utils import NixlWrapper, nixl_agent_config
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 _NIXL_DRAM = "DRAM"
+_NIXL_DRAM_DEVICE_ID = 0
 
 
 class NixlDataTransport(DataTransport):
@@ -72,9 +73,12 @@ class NixlDataTransport(DataTransport):
         Unwinds the registration if a later step fails: __init__ propagates the
         error, so the caller never receives an object it could deregister with.
         """
-        block_descs = build_block_descs(base_ptr, num_blocks, block_size_bytes)
+        # Peers rebuild this dlist from the layout alone (add_remote_peer), so
+        # the local dlist must come from the same layout.
+        layout = (base_ptr, num_blocks, block_size_bytes, _NIXL_DRAM_DEVICE_ID)
+        block_descs = build_block_descs_array(*layout)
         self._reg_descs = self._nixl.get_reg_descs(
-            [(base_ptr, total_size_bytes, 0, "")], _NIXL_DRAM
+            [(base_ptr, total_size_bytes, _NIXL_DRAM_DEVICE_ID, "")], _NIXL_DRAM
         )
         self._nixl.register_memory(self._reg_descs, backends=["UCX"])
         try:
@@ -83,7 +87,7 @@ class NixlDataTransport(DataTransport):
                 "NIXL_INIT_AGENT", xfer_descs
             )
             self._agent_metadata = self._nixl.get_agent_metadata()
-            self._mem_descriptor_bytes = serialize_mem_descriptor(block_descs)
+            self._mem_descriptor_bytes = serialize_region_layout(layout)
         except Exception:
             self.deregister()
             raise
@@ -100,7 +104,9 @@ class NixlDataTransport(DataTransport):
         Returns agent_name for use in post_read() and remove_remote_peer().
         """
         agent_name = self._nixl.add_remote_agent(metadata)
-        remote_blocks = deserialize_mem_descriptor(mem_descriptor)
+        remote_blocks = build_block_descs_array(
+            *deserialize_region_layout(mem_descriptor)
+        )
         remote_xfer_descs = self._nixl.get_xfer_descs(remote_blocks, _NIXL_DRAM)
         self._peer_handles[agent_name] = self._nixl.prep_xfer_dlist(
             agent_name, remote_xfer_descs

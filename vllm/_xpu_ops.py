@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -697,6 +698,17 @@ _OPS_REGISTERED = False
 
 class xpu_ops:
     @staticmethod
+    @functools.cache
+    def supports_fp8_compute() -> bool:
+        """Whether the device computes FP8 natively (Xe3p: CRI, Nova Lake-P);
+        older XPUs convert FP8 to 16-bit. False if the installed
+        vllm-xpu-kernels lacks the arch query."""
+        try:
+            return bool(torch.ops._xpu_C.is_xe3p_arch())
+        except (AttributeError, RuntimeError):
+            return False
+
+    @staticmethod
     @torch.compile
     def dynamic_per_token_int8_quant_ref(
         input: torch.Tensor, use_sym_quant: bool, bits: int
@@ -763,6 +775,7 @@ class xpu_ops:
         dynamic_causal: torch.Tensor | None = None,
         mask_mod: Callable | None = None,
         aux_tensors: list | None = None,
+        is_mix_batch: bool = True,
         **kwargs,
     ):
         assert cu_seqlens_k is not None or seqused_k is not None, (
@@ -812,6 +825,8 @@ class xpu_ops:
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
+            dynamic_causal=dynamic_causal,
+            is_mix_batch=is_mix_batch,
         )
 
     @staticmethod

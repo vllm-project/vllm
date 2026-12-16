@@ -137,11 +137,6 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
     def _is_video_model(self) -> bool:
         if not hasattr(self.get_hf_processor(), "video_processor"):
             return False
-        try:
-            Base.check_version("5.18.0", "video inputs")
-        except ImportError as e:
-            logger.info_once("%s, so video inputs are disabled.", e)
-            return False
         num_frames = self._get_min_video_frames()
         side = _MIN_DUMMY_SIDE
         # TODO: Drop the except branch once every video processor can count, see
@@ -619,12 +614,22 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         hf_inputs = super()._get_hf_mm_inputs(mm_items, hf_kwargs)
         hf_data = hf_inputs.hf_data
 
-        if "videos" not in hf_data or not self.info._video_needs_metadata:
+        if "videos" not in hf_data:
             return hf_inputs
 
         videos = hf_data["videos"]
         assert isinstance(videos, Sequence)
-        videos, metadata = zip(*videos)
+        if self.info._video_needs_metadata:
+            videos, metadata = zip(*videos)
+        else:
+            # The parser keeps the metadata on the side when the processor
+            # does not sample frames; the fps it carries is still needed.
+            metadata = getattr(mm_items.get("video"), "metadata", None)
+            if not isinstance(metadata, list) or any(item is None for item in metadata):
+                return hf_inputs
+            # Do not resample frames the loader already chose.
+            metadata = [{**item, "do_sample_frames": False} for item in metadata]
+
         hf_data["videos"] = list(videos)
         hf_data["video_metadata"] = [
             {k: v for k, v in item.items() if k != "do_sample_frames"}
@@ -863,9 +868,11 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         itself is to process it by itself.
         """
         audios = mm_data.get("audio")
-        if not isinstance(audios, Iterable) or not audios:
+        if not isinstance(audios, Iterable):
             return
         audios = list(audios)
+        if not audios:
+            return
         tensors = {
             key: value
             for key in self._get_modality_field_names("audio")
@@ -1013,6 +1020,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         self,
         hf_inputs: "BatchFeature",
         mm_data: Mapping[str, object],
+        mm_kwargs: Mapping[str, object],
         num_images: int,
     ) -> torch.Tensor:
         """How many rows of the image fields belong to each image.
@@ -1022,7 +1030,9 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         """
         if (grid := hf_inputs.get("image_grid_thw")) is not None:
             num_patches = grid.prod(-1)
-        elif (counts := self._get_num_patches_per_image(mm_data)) is not None:
+        elif (
+            counts := self._get_num_patches_per_image(mm_data, mm_kwargs)
+        ) is not None:
             num_patches = torch.tensor(counts)
         else:
             num_patches = torch.ones(num_images, dtype=torch.long)
@@ -1043,16 +1053,20 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         return num_patches
 
     def _get_num_patches_per_image(
-        self, mm_data: Mapping[str, object]
+        self, mm_data: Mapping[str, object], mm_kwargs: Mapping[str, object]
     ) -> list[int] | None:
         """Ask the HF processor how many rows of image data each image produces."""
-        images = mm_data.get("images")
-        if not isinstance(images, Iterable) or not images:
+        if not isinstance(images := mm_data.get("images"), Iterable):
             return None
+        images = list(images)
+        if not images:
+            return None
+        if mm_kwargs:
+            Base.check_version("5.23.0", "per-request image processor kwargs")
         try:
             sizes = [(image.height, image.width) for image in images]
             mm_tokens = self.info.get_hf_processor()._get_num_multimodal_tokens(
-                image_sizes=sizes, **self.info.ctx.get_merged_mm_kwargs({})
+                image_sizes=sizes, **self.info.ctx.get_merged_mm_kwargs(mm_kwargs)
             )
             return list(mm_tokens["num_image_patches"])
         except (AttributeError, KeyError, TypeError):
@@ -1063,6 +1077,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         mm_items: MultiModalDataItems,
         hf_kwargs: Mapping[str, object],
     ) -> "BatchFeature":
+        request_kwargs = hf_kwargs
         hf_data, hf_kwargs, passthrough_data = self._get_hf_mm_inputs(
             mm_items, hf_kwargs
         )
@@ -1187,7 +1202,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             )
             if modality == "image":
                 hf_inputs["num_image_patches"] = self._get_num_image_patches(
-                    hf_inputs, hf_data, len(seqs)
+                    hf_inputs, hf_data, request_kwargs, len(seqs)
                 )
                 hf_inputs["num_image_tokens"] = _count_embed_tokens(
                     seqs, self.info._get_placeholder_id("image")
@@ -1448,7 +1463,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         bases = [b for b in bases if b is not MultiModalMixin]
 
         class LanguageModel(*bases):  # type: ignore[misc]
-            # `reserve_aux_intermediate_tensor_slots` needs `config.hidden_size`
+            # `PPHandler.allocate_intermediate_tensors` needs `config.hidden_size`
             supports_aux_hidden_states_over_pp = False
 
             def __init__(self, multimodal_model):
@@ -1471,7 +1486,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
     def _split_embeddings(
         self, embeddings: torch.Tensor | list[torch.Tensor], split_sizes: list[int]
     ) -> list[torch.Tensor]:
-        # `get_*_features` return one entry per item in Transformers >= 5.25
+        # `get_*_features` return one entry per item in Transformers >= 5.26
         if not isinstance(embeddings, torch.Tensor):
             embeddings = torch.cat(list(embeddings))
         total_expected = sum(split_sizes)
@@ -1520,7 +1535,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
     def _get_modality_embeddings(self, modality: str) -> Callable[..., Any]:
         # The flat `get_*_embeddings` return all items' rows in one tensor. Models
-        # without them (Transformers < 5.25) only have the `get_*_features`
+        # without them (Transformers < 5.28) only have the `get_*_features`
         names = (f"get_{modality}_embeddings", f"get_{modality}_features")
         return getattr_iter(self.model, names)
 
