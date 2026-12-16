@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-STARTUP_POLL_PERIOD_MS = 10000
+STARTUP_POLL_PERIOD_MS = 60_000
 ROCM_ENGINE_PROCESS_SHUTDOWN_TIMEOUT_S = 15.0
 
 
@@ -83,6 +83,7 @@ class CoreEngine:
     """One per data parallel rank, used to track state during handshaking."""
 
     def __init__(self, index: int = 0, local: bool = True):
+        self.index = index
         self.local = local
         self.identity = index.to_bytes(2, "little")
 
@@ -1478,14 +1479,22 @@ def wait_for_engine_startup(
         events = poller.poll(STARTUP_POLL_PERIOD_MS)
         if not events:
             if any(conn_pending):
-                logger.debug(
-                    "Waiting for %d local, %d remote core engine proc(s) to connect.",
+                logger.info(
+                    "Waiting for %d local, %d remote core engine proc(s) to "
+                    "connect: DP ranks %s.",
                     *conn_pending,
+                    [e.index for e in core_engines if e.state == CoreEngineState.NEW],
                 )
             if any(start_pending):
-                logger.debug(
-                    "Waiting for %d local, %d remote core engine proc(s) to start.",
+                logger.info(
+                    "Waiting for %d local, %d remote core engine proc(s) to "
+                    "start: DP ranks %s.",
                     *start_pending,
+                    [
+                        e.index
+                        for e in core_engines
+                        if e.state == CoreEngineState.CONNECTED
+                    ],
                 )
             continue
         if len(events) > 1 or events[0][0] != handshake_socket:
