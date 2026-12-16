@@ -173,13 +173,12 @@ class PCLBConfig:
     """Predict-and-correct expert load balancing (PCLB) options."""
 
     predict_load: bool = False
-    """Load-time, zero-data EP expert dispersion (strictly ``kK=0``).
+    """Disperse experts at load time without redundant slots or sample inputs.
 
-    Estimates per-layer expert routing correlations from checkpoint
-    ``gate.weight`` via shared cross-layer routing covariance, minimizes
-    intra-rank variance via 2-opt, and synchronously permutes router and
-    expert FFN weights once at load time (zero extra HBM, zero runtime
-    overhead, bit-equivalent outputs)."""
+    Estimate expert correlations from the checkpoint's router weights, then
+    permute router rows and expert weights together. This preserves the
+    logical mapping. Floating-point reduction order and outputs can vary.
+    """
 
 
 @config

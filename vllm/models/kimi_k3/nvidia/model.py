@@ -4,6 +4,7 @@
 
 import math
 from collections.abc import Hashable, Iterable
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -1510,6 +1511,9 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             )
         else:
             expert_params_mapping = []
+        # MegaMoE has six distinct suffixes per expert (5,376 on K3.1 Pro).
+        if use_mega_moe:
+            by_suffix = {entry[1]: [entry] for entry in expert_params_mapping}
         params_dict = dict(self.named_parameters())
 
         # Under the MXFP4 quant interface the routed experts register unpacked
@@ -1561,12 +1565,16 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                 weight_loader(param, loaded_weight, shard_id)
                 break
             else:
+                candidates = expert_params_mapping
+                if use_mega_moe and ".experts." in name:
+                    key = "experts." + name.partition(".experts.")[2]
+                    candidates = by_suffix.get(key, expert_params_mapping)
                 for (
                     expert_param_name,
                     expert_weight_name,
                     expert_id,
                     expert_shard_id,
-                ) in expert_params_mapping:
+                ) in candidates:
                     if expert_weight_name not in name:
                         continue
                     name = name.replace(expert_weight_name, expert_param_name)
@@ -1888,6 +1896,7 @@ class KimiK3ForConditionalGeneration(
         config: KimiK3Config = model_config.hf_config
         self.config = config
         self.model_config = model_config
+        self.parallel_config = vllm_config.parallel_config
         quant_config = vllm_config.quant_config
 
         multimodal_config = model_config.multimodal_config
@@ -2269,6 +2278,44 @@ class KimiK3ForConditionalGeneration(
             vllm_config, attn_page_size_1_token, mamba_page_size, alignment
         )
 
+    @cached_property
+    def _ep_permutations(self) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+        pc = self.parallel_config
+        if not pc.eplb_config.pclb.predict_load:
+            return {}
+        from vllm.distributed.eplb.init_disperse import (
+            build_init_disperse_permutations,
+        )
+
+        cfg = self.config.text_config
+        if cfg.num_expert_group != 1 or pc.expert_placement_strategy != "linear":
+            raise ValueError("Kimi predict_load needs one group and linear placement.")
+        prefix = "language_model.model.layers.{}.block_sparse_moe"
+        layers = [
+            i
+            for i in range(cfg.first_k_dense_replace, cfg.num_hidden_layers)
+            if i % cfg.moe_layer_freq == 0
+        ]
+        perms = build_init_disperse_permutations(
+            model_dir=self.model_config.model_weights or self.model_config.model,
+            gate_key_template=prefix + ".gate.weight",
+            layer_ids=layers,
+            num_routed_experts=cfg.num_experts,
+            ep_size=get_ep_group().world_size,
+            enabled=True,
+        )
+        if perms is None:
+            return {}
+        n2o, o2n = perms
+        return {prefix.format(i): (n2o[i], o2n[i]) for i in layers}
+
+    def get_ep_weight_permutations(self) -> dict[str, torch.Tensor]:
+        return {prefix: p[0] for prefix, p in self._ep_permutations.items()}
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        if self._ep_permutations:
+            from vllm.distributed.eplb.init_disperse import permute_moe_weights
+
+            weights = permute_moe_weights(weights, self._ep_permutations)
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)

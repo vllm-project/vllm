@@ -5,6 +5,7 @@
 Correlates experts by their positive responses to all centered router rows,
 then minimizes intra-rank variance ``sum_r ||sum_{i in r} z_i||^2`` (``kK=0``).
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -12,10 +13,13 @@ import json
 import math
 import os
 import time
+from collections.abc import Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
+from numba import njit
 
 from vllm.distributed.parallel_state import get_ep_group
 from vllm.logger import init_logger
@@ -26,6 +30,27 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _DEFAULT_NUM_RESTARTS = 4
+
+
+def permute_moe_weights(
+    weights: Iterable[tuple[str, torch.Tensor]],
+    permutations: dict[str, tuple[torch.Tensor, torch.Tensor]],
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Keep gate rows, correction biases, expert weights and scales aligned."""
+    for name, weight in weights:
+        prefix, sep, tail = name.partition(".experts.")
+        if sep and prefix in permutations:
+            expert, _, suffix = tail.partition(".")
+            if not expert.isdecimal() or not suffix:
+                raise ValueError(f"Expected an individual expert tensor, got {name}")
+            new_id = int(permutations[prefix][1][int(expert)])
+            name = f"{prefix}.experts.{new_id}.{suffix}"
+        elif name.endswith((".gate.weight", ".gate.e_score_correction_bias")):
+            prefix = name.rsplit(".gate.", 1)[0]
+            if prefix in permutations:
+                indices = permutations[prefix][0].to(weight.device)
+                weight = weight.index_select(0, indices)
+        yield name, weight
 
 
 def _gram_to_correlation(gram: np.ndarray) -> np.ndarray:
@@ -47,6 +72,13 @@ def compute_dispersion_grams(
     still permits negative correlations between mutually exclusive experts.
     The single-layer case keeps the original centered cosine fallback.
     """
+    grams = _compute_probe_grams(gates, compute_device).cpu().numpy()
+    return np.stack([_gram_to_correlation(g.astype(np.float64)) for g in grams])
+
+
+def _compute_probe_grams(
+    gates: list[np.ndarray], compute_device: torch.device | str | None
+) -> torch.Tensor:
     if not gates:
         raise ValueError("gates must be non-empty.")
 
@@ -69,17 +101,16 @@ def compute_dispersion_grams(
     else:
         weights /= weights.norm(dim=2, keepdim=True).clamp_min(1e-9)
     directions = weights.flatten(0, 1)
-    out = np.empty((n_layers, num_experts, num_experts), dtype=np.float64)
+    out = weights.new_empty((n_layers, num_experts, num_experts))
     for li, u in enumerate(weights):
         if n_layers == 1:
-            gram = u @ u.T
+            torch.mm(u, u.T, out=out[li])
         else:
             # A single E x (L * E) workspace, never the full (L * E)^2.
             response = (u @ directions.T).relu_()
             response -= response.mean(dim=1, keepdim=True)
-            gram = response @ response.T
+            torch.mm(response, response.T, out=out[li])
             del response
-        out[li] = _gram_to_correlation(gram.cpu().numpy().astype(np.float64))
     return out
 
 
@@ -88,6 +119,59 @@ def _rank_capacities(num_experts: int, ep_size: int) -> np.ndarray:
     return np.array(
         [base + (1 if r < rem else 0) for r in range(ep_size)], dtype=np.int32
     )
+
+
+@njit(cache=True, nogil=True)
+def _solve_trial(
+    g: np.ndarray,
+    order: np.ndarray,
+    rank_perm: np.ndarray,
+    caps: np.ndarray,
+    max_iters: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fuse the candidate scan and argmin without allocating per-expert arrays."""
+    n = len(order)
+    home = np.empty(n, dtype=np.int32)
+    cost = np.zeros((len(caps), n), dtype=np.float64)
+    counts = np.zeros(len(caps), dtype=np.int32)
+    for i in order:
+        best = np.inf
+        rank = -1
+        for r in rank_perm:
+            if counts[r] < caps[r] and cost[r, i] < best:
+                rank, best = r, cost[r, i]
+        if rank < 0:
+            raise ValueError("No available rank with finite cost.")
+        home[i] = rank
+        counts[rank] += 1
+        for j in range(n):
+            cost[rank, j] += g[i, j]
+
+    for _ in range(max_iters):
+        improved = False
+        for i in range(n):
+            a = home[i]
+            best_delta = -1e-10
+            partner = -1
+            for j in range(n):
+                b = home[j]
+                if a == b:
+                    continue
+                old = (cost[a, i] - g[i, i]) + (cost[b, j] - g[j, j])
+                new = (cost[b, i] - g[i, j]) + (cost[a, j] - g[i, j])
+                if new - old < best_delta:
+                    best_delta, partner = new - old, j
+            if partner >= 0:
+                b = home[partner]
+                home[i], home[partner] = b, a
+                for j in range(n):
+                    diff = g[partner, j] - g[i, j]
+                    cost[a, j] += diff
+                    cost[b, j] -= diff
+                improved = True
+        if not improved:
+            break
+    return home, cost
 
 
 def disperse_from_gram(
@@ -133,36 +217,7 @@ def disperse_from_gram(
             order = np.argsort(-(row_score + noise), kind="mergesort")
             rank_perm = rng.permutation(ep_size).astype(np.int32)
 
-        home = np.empty(num_experts, dtype=np.int32)
-        r_cost = np.zeros((ep_size, num_experts), dtype=np.float64)
-        rc = np.zeros(ep_size, dtype=np.int32)
-        for e in order:
-            avail = rank_perm[rc[rank_perm] < caps[rank_perm]]
-            r = int(avail[int(np.argmin(r_cost[avail, e]))])
-            home[e] = r
-            r_cost[r] += g[e]
-            rc[r] += 1
-
-        for _ in range(max_iters):
-            improved = 0
-            for e1 in range(num_experts):
-                r1 = int(home[e1])
-                r2s = home
-                cur_c = (r_cost[r1, e1] - diag[e1]) + (r_cost[r2s, idx_all] - diag)
-                new_c = (r_cost[r2s, e1] - g[e1]) + (r_cost[r1] - g[e1])
-                delta = new_c - cur_c
-                delta[r2s == r1] = 0.0
-                e2 = int(np.argmin(delta))
-                if delta[e2] < -1e-10:
-                    r2 = int(home[e2])
-                    home[e1], home[e2] = r2, r1
-                    diff = g[e2] - g[e1]
-                    r_cost[r1] += diff
-                    r_cost[r2] -= diff
-                    improved += 1
-            if improved == 0:
-                break
-
+        home, r_cost = _solve_trial(g, order, rank_perm, caps, max_iters)
         obj = float(np.sum(r_cost[home, idx_all]))
         if obj < best_obj:
             best_obj = obj
@@ -222,18 +277,24 @@ def _load_gate_weights_from_safetensors(
             ]
         }
 
-    out: dict[int, np.ndarray] = {}
-    for fname, items in by_file.items():
+    def read_shard(fname: str) -> dict[int, np.ndarray]:
         with safe_open(
             os.path.join(model_dir, fname), framework="pt", device="cpu"
         ) as sf:
-            for lid, key in items:
-                out[lid] = sf.get_tensor(key)[:num_routed_experts].float().numpy()
+            return {
+                lid: sf.get_tensor(key)[:num_routed_experts].float().numpy()
+                for lid, key in by_file[fname]
+            }
+
+    out: dict[int, np.ndarray] = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for shard in pool.map(read_shard, by_file):
+            out.update(shard)
     return out
 
 
 _PERM_CACHE: dict[
-    tuple[str, str, tuple[int, ...], int, int, str],
+    tuple[str, str, tuple[int, ...], int, int, str, int],
     tuple[dict[int, torch.Tensor], dict[int, torch.Tensor]],
 ] = {}
 
@@ -272,6 +333,7 @@ def build_init_disperse_permutations(
         num_routed_experts,
         ep_size,
         placement,
+        n_restarts,
     )
     if cache_key in _PERM_CACHE:
         return _PERM_CACHE[cache_key]
@@ -303,30 +365,33 @@ def build_init_disperse_permutations(
     else:
         bcast_dev = torch.device("cpu")
 
-    grams_dev = torch.empty(
-        (n_layers, num_routed_experts, num_routed_experts),
-        dtype=torch.float64,
-        device=bcast_dev,
-    )
     if rank == 0:
         gates_map = _load_gate_weights_from_safetensors(
             model_dir, gate_key_template, sorted_lids, num_routed_experts
         )
-        grams_np = compute_dispersion_grams(
-            [gates_map[lid] for lid in sorted_lids], compute_device=bcast_dev
+        grams_dev = _compute_probe_grams(
+            [gates_map[lid] for lid in sorted_lids], bcast_dev
         )
-        grams_dev.copy_(torch.from_numpy(grams_np))
+        del gates_map
+    else:
+        grams_dev = torch.empty(
+            (n_layers, num_routed_experts, num_routed_experts),
+            dtype=torch.float32,
+            device=bcast_dev,
+        )
 
+    # Broadcast the original FP32 products. Normalize in FP64 only on the owner.
     ep_group.broadcast(grams_dev, src=0)
-    grams_cpu = grams_dev.cpu().numpy()
+    grams_cpu = grams_dev[rank::ep_size].cpu().numpy()
     del grams_dev
 
     rows_per_rank = math.ceil(n_layers / ep_size)
     local_table = torch.zeros((rows_per_rank, num_routed_experts), dtype=torch.int32)
     for k, row in enumerate(range(rank, n_layers, ep_size)):
         lid = sorted_lids[row]
+        corr = _gram_to_correlation(grams_cpu[k].astype(np.float64))
         home = disperse_from_gram(
-            grams_cpu[row], ep_size=ep_size, layer_seed=lid, n_restarts=n_restarts
+            corr, ep_size=ep_size, layer_seed=lid, n_restarts=n_restarts
         )
         local_table[k].copy_(
             torch.from_numpy(home_rank_to_bijection(home, ep_size, placement=placement))

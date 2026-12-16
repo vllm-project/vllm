@@ -326,6 +326,9 @@ class DeepseekV41ForCausalLM(
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.language_model.get_expert_mapping()
 
+    def get_ep_weight_permutations(self) -> dict[str, torch.Tensor]:
+        return self.language_model.get_ep_weight_permutations()
+
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         """Pre-hc_head residual stream buffer for the MTP/DSpark draft model."""
         return self.language_model.get_mtp_target_hidden_states()

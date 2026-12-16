@@ -647,8 +647,6 @@ def _load_inkling_weights(
     weights: Iterable[tuple[str, torch.Tensor]],
     config: InklingTextConfig,
 ) -> set[str]:
-    from vllm.distributed.eplb.init_disperse import build_init_disperse_permutations
-
     moe_modules = {
         name: mod for name, mod in module.named_modules() if isinstance(mod, InklingMoE)
     }
@@ -661,6 +659,10 @@ def _load_inkling_weights(
     vllm_cfg = get_current_vllm_config()
     ep_size = _inkling_moe_ep_size()
     if vllm_cfg.parallel_config.eplb_config.pclb.predict_load and ep_size > 1:
+        from vllm.distributed.eplb.init_disperse import (
+            build_init_disperse_permutations,
+        )
+
         moe_layer_ids = [
             lid for mname in moe_modules if (lid := _layer_id(f"{mname}.")) is not None
         ]

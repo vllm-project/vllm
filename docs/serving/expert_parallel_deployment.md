@@ -239,6 +239,22 @@ Enable EPLB with the `--enable-eplb` flag.
 
 When enabled, vLLM collects load statistics with every forward pass and periodically rebalances expert distribution.
 
+### Load-time dispersion for Kimi K3.1 Pro
+
+On NVIDIA GPUs, use a local Kimi K3.1 Pro safetensors checkpoint with
+`--enable-expert-parallel --moe-backend deep_gemm_mega_moe` and
+`--eplb-config '{"pclb":{"predict_load":true},"num_redundant_experts":0}'`.
+The loader assigns experts to ranks once using the checkpoint's gate weights.
+This requires linear placement and a single expert group. For EP16 each rank
+owns 56 of the 896 routed experts per layer.
+
+With `--load-format safetensors --enable-ep-weight-filter`, Kimi K3.1 Pro and
+DeepSeek-V4.1-Flash skip non-local expert weight tensors using each layer's
+assignment. The loader retains scale metadata. Set
+`--safetensors-load-strategy lazy` to prevent whole-file prefetching on
+network storage. Leave `--enable-eplb` off to evaluate the initial placement
+without periodic migration.
+
 ### Multimodel EPLB with speculative decoding
 
 When speculative decoding uses a draft model that implements `MixtureOfExperts`

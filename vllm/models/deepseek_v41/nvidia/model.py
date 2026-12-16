@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import typing
 from collections.abc import Callable, Iterable
-from functools import partial
+from functools import cached_property, partial
 from itertools import islice
 
 import regex as re
@@ -1611,6 +1611,34 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         logger.warning_once("Decoder SWA bounded replay is off: %s.", reason)
         return False
 
+    @cached_property
+    def _ep_permutations(
+        self,
+    ) -> tuple[dict[int, torch.Tensor], dict[int, torch.Tensor]] | None:
+        if not self.parallel_config.eplb_config.pclb.predict_load:
+            return None
+        from vllm.distributed.eplb.init_disperse import (
+            build_init_disperse_permutations,
+        )
+
+        layers = [
+            lid
+            for lid in range(self.start_layer, self.end_layer)
+            if hasattr(self.layers[lid].ffn, "gate")
+        ]
+        if layers and len(layers) == self.end_layer - self.start_layer:
+            layers = list(range(self.config.num_hidden_layers))
+        cfg = self.vllm_config.model_config
+        return build_init_disperse_permutations(
+            model_dir=cfg.model_weights or cfg.model,
+            gate_key_template="layers.{}.ffn.gate.weight",
+            layer_ids=layers,
+            num_routed_experts=self.config.n_routed_experts,
+            ep_size=get_ep_group().world_size,
+            enabled=True,
+            placement=self.parallel_config.expert_placement_strategy,
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
@@ -1627,35 +1655,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # Pre-compute expert mapping ONCE.
         expert_mapping = self.get_expert_mapping()
 
-        disperse_n2o: dict[int, torch.Tensor] | None = None
-        disperse_o2n: dict[int, torch.Tensor] | None = None
-        if self.parallel_config.eplb_config.pclb.predict_load:
-            from vllm.distributed.eplb.init_disperse import (
-                build_init_disperse_permutations,
-            )
-
-            ep_size = get_ep_group().world_size
-            local_moe_lids = [
-                lid
-                for lid in range(self.start_layer, self.end_layer)
-                if hasattr(self.layers[lid].ffn, "gate")
-            ]
-            if ep_size > 1 and local_moe_lids:
-                all_lids = (
-                    list(range(self.config.num_hidden_layers))
-                    if len(local_moe_lids) == (self.end_layer - self.start_layer)
-                    else local_moe_lids
-                )
-                model_cfg = self.vllm_config.model_config
-                perms = build_init_disperse_permutations(
-                    model_dir=model_cfg.model_weights or model_cfg.model,
-                    gate_key_template="layers.{}.ffn.gate.weight",
-                    layer_ids=all_lids,
-                    num_routed_experts=self.config.n_routed_experts,
-                    ep_size=ep_size,
-                )
-                if perms is not None:
-                    disperse_n2o, disperse_o2n = perms
+        disperse_n2o, disperse_o2n = self._ep_permutations or (None, None)
         _layer_idx_re = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
         # Block-FP8 shared experts: pad the intermediate up to the TP-uniform
@@ -2093,6 +2093,12 @@ class DeepseekV41LLMForCausalLM(
         hc_mult * hidden_size) for the MTP draft model. Populated by
         forward(); valid after each target step."""
         return getattr(self.model, "_mtp_hidden_buffer", None)
+
+    def get_ep_weight_permutations(self) -> dict[str, torch.Tensor]:
+        perms = self.model._ep_permutations
+        if perms is None:
+            return {}
+        return {f"layers.{i}.ffn": n2o for i, n2o in perms[0].items()}
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)

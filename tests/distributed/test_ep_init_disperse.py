@@ -21,6 +21,7 @@ from vllm.distributed.eplb.init_disperse import (
     compute_dispersion_grams,
     disperse_from_gram,
     home_rank_to_bijection,
+    permute_moe_weights,
 )
 
 
@@ -260,10 +261,7 @@ def test_build_init_disperse_permutations_distributed_sharding(monkeypatch, tmp_
     shared: dict = {}
     import vllm.distributed.eplb.init_disperse as mod
 
-    # Pre-populate all ranks' local solves into shared["gather"] matching
-    # the float64 broadcast produced by rank 0.
     grams_ref = compute_dispersion_grams(gates)
-    shared["bcast"] = torch.from_numpy(grams_ref)
     rows_per_rank = (n_layers + ep_size - 1) // ep_size
     shared["gather"] = {}
     for r in range(ep_size):
@@ -275,6 +273,7 @@ def test_build_init_disperse_permutations_distributed_sharding(monkeypatch, tmp_
             lt[k].copy_(torch.from_numpy(home_rank_to_bijection(home, ep_size=ep_size)))
         shared["gather"][r] = lt
 
+    reference = shared["gather"].copy()
     per_rank_results = []
     for r in range(ep_size):
         _PERM_CACHE.clear()
@@ -291,6 +290,9 @@ def test_build_init_disperse_permutations_distributed_sharding(monkeypatch, tmp_
             device="cpu",
         )
         assert perms is not None
+        for lid, n2o in perms[0].items():
+            expected = reference[lid % ep_size][lid // ep_size]
+            assert torch.equal(n2o, expected)
         per_rank_results.append(perms)
 
     n2o_0, o2n_0 = per_rank_results[0]
@@ -303,6 +305,44 @@ def test_build_init_disperse_permutations_distributed_sharding(monkeypatch, tmp_
             assert torch.equal(
                 o2n_0[li][n2o_0[li]], torch.arange(num_experts, dtype=torch.int64)
             )
+
+
+def test_per_layer_filter_preserves_gate_expert_and_scale_alignment(tmp_path):
+    """Two layers place different checkpoint experts in local slot zero."""
+    from vllm.model_executor.model_loader.weight_utils import (
+        safetensors_weights_iterator,
+    )
+
+    checkpoint = {}
+    perms = {}
+    local_expert_ids = {}
+    for layer, order in enumerate(([2, 0, 1], [1, 2, 0])):
+        prefix = f"language_model.model.layers.{layer}.block_sparse_moe"
+        n2o = torch.tensor(order)
+        perms[prefix] = n2o, n2o.argsort()
+        local_expert_ids[prefix] = {order[0]}
+        checkpoint[f"{prefix}.gate.weight"] = torch.arange(3).reshape(3, 1)
+        checkpoint[f"{prefix}.gate.e_score_correction_bias"] = torch.arange(3) + 10
+        for e in range(3):
+            key = f"{prefix}.experts.{e}.w1"
+            checkpoint[f"{key}.weight_packed"] = torch.tensor([e])
+            checkpoint[f"{key}.weight_scale"] = torch.tensor([20 + e])
+    path = str(tmp_path / "model.safetensors")
+    save_file(checkpoint, path)
+    weights = safetensors_weights_iterator(
+        [path], False, local_expert_ids=local_expert_ids
+    )
+    loaded = dict(permute_moe_weights(weights, perms))
+    for prefix, (n2o, _) in perms.items():
+        assert torch.equal(loaded[f"{prefix}.gate.weight"].flatten(), n2o)
+        assert torch.equal(loaded[f"{prefix}.gate.e_score_correction_bias"], n2o + 10)
+        for slot, old in enumerate(n2o.tolist()):
+            key = f"{prefix}.experts.{slot}.w1"
+            assert loaded[f"{key}.weight_scale"].item() == 20 + old
+            if slot == 0:
+                assert loaded[f"{key}.weight_packed"].item() == old
+            else:
+                assert f"{key}.weight_packed" not in loaded
 
 
 def test_pclb_predict_load_config_validation_and_autotune_hash(monkeypatch):

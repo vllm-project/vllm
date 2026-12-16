@@ -21,6 +21,7 @@ from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.ep_weight_filter import (
+    LocalExpertIds,
     compute_eplb_local_expert_ids,
     compute_local_expert_ids,
 )
@@ -92,7 +93,7 @@ class DefaultModelLoader(BaseModelLoader):
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
-        self.local_expert_ids: set[int] | None = None
+        self.local_expert_ids: LocalExpertIds | None = None
         self.ep_filter_enabled = False
         # Set in load_weights when --mm-encoder-only; used to drop LM-only shards.
         self._encoder_only_lm_prefixes: tuple[str, ...] | None = None
@@ -484,10 +485,32 @@ class DefaultModelLoader(BaseModelLoader):
             return
 
         if parallel_config.eplb_config.pclb.predict_load:
-            logger.info_once(
-                "EP weight filter disabled: eplb_config.pclb.predict_load=True "
-                "assigns per-layer expert permutations across EP ranks."
+            # A uniform shard would discard experts needed after dispersion.
+            get_perms = getattr(model, "get_ep_weight_permutations", None)
+            if get_perms is None or parallel_config.enable_elastic_ep:
+                logger.info_once(
+                    "EP weight filter disabled: no per-layer checkpoint mapping."
+                )
+                return
+            permutations = get_perms()
+            if not permutations:
+                return
+            from vllm.distributed import get_ep_group
+
+            group = get_ep_group()
+            local = compute_local_expert_ids(
+                len(next(iter(permutations.values()))),
+                group.world_size,
+                group.rank_in_group,
+                parallel_config.expert_placement_strategy,
             )
+            if local is not None:
+                slots = list(local)
+                self.local_expert_ids = {
+                    prefix: set(n2o[slots].tolist())
+                    for prefix, n2o in permutations.items()
+                }
+                self.ep_filter_enabled = True
             return
 
         num_experts = model_config.get_num_experts()
