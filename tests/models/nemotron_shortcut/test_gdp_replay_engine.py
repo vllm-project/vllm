@@ -20,6 +20,7 @@ from tests.models.nemotron_shortcut.utils import (
     make_config,
     realistic_weights,
     save_checkpoint_config,
+    triton_compiles,
 )
 from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
@@ -57,9 +58,21 @@ def _mamba_block_size(worker) -> int:
     return sizes.pop()
 
 
-def _launches(worker) -> tuple[list[str], bool]:
-    """The GDP trackers' compiled after-sampling launches, by name, and
+# GDP replay's kernels, by the name the assertions use.
+_KERNELS = {
+    "plan": "_plan_step_kernel",
+    "commit": "_commit_sampled_kernel",
+    "publish": "_commit_publish_kernel",
+    "migrate": "_migrate_select_kernel",
+    "copy": "_migrate_copy_kernel",
+}
+
+
+def _launches(worker) -> tuple[dict[str, int], bool]:
+    """The binaries Triton built for each GDP replay kernel that ran, and
     whether capturing the publish's materialize launch failed."""
+    from vllm.models.nemotron_shortcut.nvidia import gdp_replay
+
     context = worker.model_runner.compilation_config.static_forward_context
     managers = {
         id(layer.state_manager): layer.state_manager
@@ -67,8 +80,12 @@ def _launches(worker) -> tuple[list[str], bool]:
         if getattr(layer, "state_manager", None) is not None
     }
     (trackers,) = managers.values()
-    names = sorted(key[0] for key, compiled in trackers._compiled.items() if compiled)
-    return names, trackers._materialize_graph is False
+    compiles = {
+        name: triton_compiles(getattr(gdp_replay, kernel))
+        for name, kernel in _KERNELS.items()
+    }
+    ran = {name: count for name, count in compiles.items() if count}
+    return ran, trackers._materialize_graph is False
 
 
 def _turns(

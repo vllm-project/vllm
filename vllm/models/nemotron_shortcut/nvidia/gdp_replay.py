@@ -102,12 +102,11 @@ def _copy_slots(
     tl.store(out_ptr + rows, slot.to(tl.int32), mask=inside)
 
 
-def _jit_compiled_once(kernel: Callable) -> Any:
-    """`triton.jit` that specializes none of `kernel`'s runtime arguments.
-    These kernels are compiled once per `GdpReplayTrackers._launch_compiled`
-    key and launched without Triton's JIT dispatch, so the compiled code must
-    hold for every value: Triton would otherwise specialize integers on == 1
-    and integers and pointers on divisibility by 16."""
+def _jit_unspecialized(kernel: Callable) -> Any:
+    """`triton.jit` that specializes none of `kernel`'s runtime arguments, so
+    it compiles once per set of constexprs: Triton would otherwise specialize
+    integers on == 1 and integers and pointers on divisibility by 16, and a
+    step whose values fall in a class warmup missed would compile mid-serving."""
     runtime = [
         name
         for name, parameter in inspect.signature(kernel).parameters.items()
@@ -116,7 +115,7 @@ def _jit_compiled_once(kernel: Callable) -> Any:
     return triton.jit(do_not_specialize=runtime)(kernel)
 
 
-@_jit_compiled_once
+@_jit_unspecialized
 def _plan_step_kernel(
     slots,
     strides,
@@ -241,7 +240,7 @@ def _commit_rows(
     return committed, batch_row, accepted, base, hist, bank
 
 
-@_jit_compiled_once
+@_jit_unspecialized
 def _commit_sampled_kernel(
     num_sampled_ptr,
     num_rows,
@@ -269,7 +268,7 @@ def _commit_sampled_kernel(
     )
 
 
-@_jit_compiled_once
+@_jit_unspecialized
 def _commit_publish_kernel(
     num_sampled_ptr,
     idx_mapping_ptr,
@@ -383,7 +382,7 @@ def _commit_publish_kernel(
     tl.store(num_active_ptr, published)
 
 
-@_jit_compiled_once
+@_jit_unspecialized
 def _migrate_select_kernel(
     idx_mapping_ptr,
     num_rows,
@@ -453,7 +452,7 @@ def _migrate_select_kernel(
     tl.store(count_ptr, moved)
 
 
-@_jit_compiled_once
+@_jit_unspecialized
 def _migrate_copy_kernel(
     moves_ptr,
     num_layers,
@@ -577,9 +576,6 @@ class GdpReplayTrackers:
         """The last plan's batch row per row."""
         self.step_batch = torch.zeros(1, dtype=torch.int32)
         """The last plan's live rows."""
-        self._compiled: dict[tuple, Any] = {}
-        """The after-sampling kernels, compiled once per kernel and argument
-        dtypes; False if unavailable."""
         self.pools: dict[int, tuple[torch.Tensor, ...]] = {}
         """Each GDP layer's replay page (`gdp_replay_state_shape` order), for
         prefix caching's publish and migration."""
@@ -822,9 +818,8 @@ class GdpReplayTrackers:
             NULL_BLOCK_ID=NULL_BLOCK_ID,
             BLOCK=block,
         )
-        key = ("plan", len(slots), tokens, loc.dtype, slots[0].dtype)
-        grid = (triton.cdiv(padded, block), 1, 1)
-        self._launch_compiled(_plan_step_kernel, key, args, grid, constants)
+        grid = (triton.cdiv(padded, block),)
+        _plan_step_kernel[grid](*args, **constants)
 
     def commit_sampled(
         self,
@@ -844,34 +839,19 @@ class GdpReplayTrackers:
         if self.base.numel() == 0 or num_rows == 0:
             return
         if publish is None:
-            self._launch_compiled(
-                _commit_sampled_kernel,
-                ("commit", num_sampled.dtype),
-                (num_sampled, num_rows, *self._tracker_args()),
-                (triton.cdiv(num_rows, _COMMIT_BLOCK), 1, 1),
-                _COMMIT_CONSTANTS,
+            _commit_sampled_kernel[(triton.cdiv(num_rows, _COMMIT_BLOCK),)](
+                num_sampled, num_rows, *self._tracker_args(), **_COMMIT_CONSTANTS
             )
             return
         # One program lists the rows to publish in batch order.
-        self._launch_compiled(
-            _commit_publish_kernel,
-            (
-                "publish",
-                num_sampled.dtype,
-                publish.idx_mapping.dtype,
-                publish.num_computed_tokens.dtype,
-                publish.live_cols.dtype,
-            ),
-            (
-                num_sampled,
-                publish.idx_mapping,
-                publish.num_computed_tokens,
-                publish.live_cols,
-                num_rows,
-                *self._publish_args(publish),
-            ),
-            (1, 1, 1),
-            _PUBLISH_CONSTANTS,
+        _commit_publish_kernel[(1,)](
+            num_sampled,
+            publish.idx_mapping,
+            publish.num_computed_tokens,
+            publish.live_cols,
+            num_rows,
+            *self._publish_args(publish),
+            **_PUBLISH_CONSTANTS,
         )
         self._materialize()
 
@@ -907,46 +887,21 @@ class GdpReplayTrackers:
             )
             moves[-1] = 0
         fixed = (len(self.layers), self.base.numel())
-        self._launch_compiled(
-            _migrate_select_kernel,
-            ("migrate", idx_mapping.dtype, src_cols.dtype, dst_cols.dtype),
-            (
-                idx_mapping,
-                num_rows,
-                src_cols,
-                dst_cols,
-                *self._table_args(tables),
-                self.trackers,
-                moves,
-                *fixed,
-            ),
-            (1, 1, 1),
-            _MIGRATE_CONSTANTS,
+        _migrate_select_kernel[(1,)](
+            idx_mapping,
+            num_rows,
+            src_cols,
+            dst_cols,
+            *self._table_args(tables),
+            self.trackers,
+            moves,
+            *fixed,
+            **_MIGRATE_CONSTANTS,
         )
         pages = self._page_metadata()
-        self._launch_compiled(
-            _migrate_copy_kernel,
-            ("copy",),
-            (moves, *fixed, pages, pages.size(1)),
-            (pages.size(1), _MIGRATE_TILES, 1),
-            _COPY_CONSTANTS,
+        _migrate_copy_kernel[(pages.size(1), _MIGRATE_TILES)](
+            moves, *fixed, pages, pages.size(1), **_COPY_CONSTANTS
         )
-
-    def _launch_compiled(self, kernel, key: tuple, args, grid, constants) -> None:
-        """Launch `kernel` compiled once per `key` (kernel and argument
-        dtypes), without Triton's JIT dispatch: about 6 us of host time per
-        step instead of about 10. Through the JIT if this Triton cannot hand
-        out its compiled kernel."""
-        if key not in self._compiled:
-            try:
-                self._compiled[key] = kernel.warmup(*args, grid=grid, **constants)
-            except Exception:  # noqa: BLE001 (any Triton without warmup)
-                self._compiled[key] = False
-        compiled = self._compiled[key]
-        if compiled:
-            compiled[grid](*args)
-        else:
-            kernel[grid](*args, **constants)
 
     def _group_tables(self, block_tables: Sequence[torch.Tensor]) -> list[torch.Tensor]:
         """The block tables of the GDP layers' groups, the first layer's

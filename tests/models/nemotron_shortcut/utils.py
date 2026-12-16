@@ -21,6 +21,12 @@ def run_replay(mixer, rows: torch.Tensor, out: torch.Tensor) -> None:
     mixer._forward_replay(rows, out)
 
 
+def triton_compiles(kernel) -> int:
+    """How many binaries Triton has built for the JIT `kernel`, on every
+    device."""
+    return sum(len(cache[0]) for cache in kernel.device_caches.values())
+
+
 def make_config(**overrides) -> Nemotron4TextConfig:
     kwargs = dict(
         vocab_size=128,

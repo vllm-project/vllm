@@ -25,6 +25,8 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
     GdpReplayTrackers,
+    _commit_sampled_kernel,
+    _plan_step_kernel,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -32,7 +34,7 @@ from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 from vllm.v1.worker.mamba_utils import PrefixCachePublish
 
 from .gdp_replay_reference import ReferenceTrackers
-from .utils import make_config, make_kv_cache_config, run_replay
+from .utils import make_config, make_kv_cache_config, run_replay, triton_compiles
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda()
@@ -346,16 +348,19 @@ def test_plan_and_commit_kernels_match_the_reference(num_groups, tokens, padded)
     ]
 
     # The spec block tables' first columns, as the layers pass them: strided.
-    # The last group's table starts one element in: the kernel is compiled
-    # once and must not assume aligned slot columns.
+    # Every other step the last group's table starts one element in, which
+    # must not compile the plan again.
     def column(group_slots: torch.Tensor, offset: int) -> torch.Tensor:
         table = torch.zeros(offset + batch * (tokens + 1), dtype=torch.int32)
         table[offset:] = group_slots.unsqueeze(1).repeat(1, tokens + 1).flatten()
         return table.cuda()[offset:].view(batch, tokens + 1)[:, 0]
 
-    columns = [column(s, int(g == num_groups - 1)) for g, s in enumerate(slots)]
     seen_seeds: set[int] = set()
     for step_index in range(64):
+        columns = [
+            column(s, int(g == num_groups - 1) * (step_index % 2))
+            for g, s in enumerate(slots)
+        ]
         valid = torch.randint(1, tokens + 1, (batch,), generator=generator)
         kept = torch.minimum(
             torch.randint(1, tokens + 1, (batch,), generator=generator), valid
@@ -394,16 +399,18 @@ def test_plan_and_commit_kernels_match_the_reference(num_groups, tokens, padded)
         sampled[torch.arange(batch) if batch_rows is None else batch_rows.long()] = (
             kept.to(torch.int32)
         )
-        # Every other step from a view one element in: the kernel is compiled
-        # once and must not assume an aligned `num_sampled`.
+        # Every other step from a view one element in, which must not compile
+        # the commit again.
         offset = step_index % 2
         buffer = torch.zeros(batch + 2 + offset, dtype=torch.int32, device="cuda")
         buffer[offset:] = sampled
         kernel.commit_sampled(buffer[offset:], batch + 2)
         reference.commit_sampled(sampled, batch + 2)
         torch.testing.assert_close(kernel.trackers.cpu(), reference.trackers)
-        compiled = kernel._compiled
-        assert compiled and all(compiled.values()), "the commit took the JIT launch"
+        now = [triton_compiles(k) for k in (_plan_step_kernel, _commit_sampled_kernel)]
+        if step_index == 0:
+            compiles = now
+        assert now == compiles, "an unaligned view compiled a kernel again"
         drawn = kernel.seeds[:, 0].cpu().tolist()
         assert all(0 <= s < 2**32 for s in drawn)
         assert len(set(drawn)) == num_layers and not set(drawn) & seen_seeds
@@ -605,7 +612,7 @@ def _publish_case(seed: int, device: str, shuffled: bool = False):
     live_cols[idx_mapping.long()] = live_col.to(torch.int32)
     idx_mapping = batch_idx_mapping
     if device == "cuda" and seed % 2:
-        # A view one element in: the compiled kernel must not assume alignment.
+        # A view one element in: an unaligned pointer.
         buffer = torch.zeros(batch + 1, dtype=torch.int32)
         buffer[1:] = idx_mapping
         idx_mapping = buffer.to(device)[1:]
@@ -653,8 +660,6 @@ def test_the_publish_kernel_matches_the_reference(seed, shuffled, monkeypatch):
     assert count > 40 and 0 < in_place < count
     prefix = theirs["prefix"][rows]
     assert bool((prefix >= 1).all()) and bool((prefix <= 16).all())
-    compiled = [v for k, v in kernel._compiled.items() if k[0] == "publish"]
-    assert compiled and all(compiled), "the publish took Triton's JIT launch"
 
 
 # ---------------------------------------------------------------------------
@@ -746,7 +751,7 @@ def _migrate_case(seed: int, device: str):
         trackers.bind_pools(layer, states)
         pages.append(raw)
     if device == "cuda" and seed % 2:
-        # A view one element in: the compiled kernel must not assume alignment.
+        # A view one element in: an unaligned pointer.
         buffer = torch.zeros(batch + 1, dtype=torch.int32)
         buffer[1:] = idx_mapping
         idx_mapping = buffer.to(device)[1:]
@@ -780,8 +785,6 @@ def test_the_migration_kernels_match_the_reference(seed):
     torch.testing.assert_close(kernel.trackers.cpu(), reference.trackers)
     for layer, (ours, theirs) in enumerate(zip(pages, reference_pages)):
         assert torch.equal(ours.cpu(), theirs), f"layer {layer}"
-    for key in [("migrate", *[torch.int32] * 3), ("copy",)]:
-        assert kernel._compiled[key], f"{key[0]} took Triton's JIT launch"
 
 
 # ---------------------------------------------------------------------------
