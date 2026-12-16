@@ -548,18 +548,20 @@ def _encode(image: Image.Image, fmt: str, **save_kwargs) -> bytes:
 def test_webp_charges_canvas_before_open(monkeypatch, mode, save_kwargs):
     data = _encode(Image.new(mode, (32, 32)), "WEBP", **save_kwargs)
     size_bytes = 32 * 32 * 4
-    monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", 32 * 32 - 1)
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_IMAGE_PIXELS", 32 * 32 - 1)
     with pytest.raises(ValueError, match="VLLM_MAX_IMAGE_PIXELS"):
         ImageMediaIO().load_bytes(data[:30])
-    monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", 32 * 32)
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_IMAGE_PIXELS", 32 * 32)
 
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", size_bytes - 1)
+    monkeypatch.setitem(
+        vars(envs), "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", size_bytes - 1
+    )
     # The header alone supplies the canvas size. The body is needed to decode.
     image_io = ImageMediaIO(decoded_budget=MediaDecodedBudget())
     with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
         image_io.load_bytes(data[:30])
 
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", size_bytes)
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", size_bytes)
     budget = MediaDecodedBudget()
     image_io = ImageMediaIO(decoded_budget=budget)
     assert image_io.load_bytes(data).media.size == (32, 32)
@@ -585,11 +587,11 @@ def test_tiff_charges_full_tile_before_decoding(monkeypatch):
         buffer.write(tile)
         data = buffer.getvalue()
 
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 1023)
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 1023)
     with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
         ImageMediaIO(decoded_budget=MediaDecodedBudget()).load_bytes(data)
 
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 1024)
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 1024)
     budget = MediaDecodedBudget()
     assert ImageMediaIO(decoded_budget=budget).load_bytes(data).media.size == (8, 8)
     assert budget.used == 1024
