@@ -86,17 +86,13 @@ fn parse_indent(value: Option<IndentArg>) -> Result<Option<String>, MinijinjaErr
             let indent = usize::try_from(indent).map_err(|_| {
                 MinijinjaError::new(
                     ErrorKind::InvalidOperation,
-                    format!(
-                        "tojson indent {indent} exceeds the maximum of {MAX_TOJSON_INDENT}"
-                    ),
+                    format!("tojson indent {indent} exceeds the maximum of {MAX_TOJSON_INDENT}"),
                 )
             })?;
             if indent > MAX_TOJSON_INDENT {
                 return Err(MinijinjaError::new(
                     ErrorKind::InvalidOperation,
-                    format!(
-                        "tojson indent {indent} exceeds the maximum of {MAX_TOJSON_INDENT}"
-                    ),
+                    format!("tojson indent {indent} exceeds the maximum of {MAX_TOJSON_INDENT}"),
                 ));
             }
             Ok(Some(" ".repeat(indent)))
@@ -319,8 +315,10 @@ mod tests {
     #[test]
     fn tojson_rejects_excessive_integer_indent() {
         let error = render_error("{{ payload|tojson(indent=100000000) }}", json!([]));
-        expect!["invalid operation: tojson indent 100000000 exceeds the maximum of 16 (in <string>:1)"]
-            .assert_eq(&error.to_report_string());
+        expect![
+            "invalid operation: tojson indent 100000000 exceeds the maximum of 16 (in <string>:1)"
+        ]
+        .assert_eq(&error.to_report_string());
     }
 
     #[test]
@@ -330,8 +328,10 @@ mod tests {
             &format!("{{{{ payload|tojson(indent='{indent}') }}}}"),
             json!([1, 2]),
         );
-        expect!["invalid operation: tojson indent length 17 exceeds the maximum of 16 (in <string>:1)"]
-            .assert_eq(&error.to_report_string());
+        expect![
+            "invalid operation: tojson indent length 17 exceeds the maximum of 16 (in <string>:1)"
+        ]
+        .assert_eq(&error.to_report_string());
     }
 
     #[test]
