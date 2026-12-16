@@ -717,22 +717,52 @@ def _gated_reference(batch, seqs, window_left):
 @pytest.mark.parametrize("is_local", [False, True])
 @torch.inference_mode()
 def test_inkling2_reload_refills_rel_proj(is_local):
-    """Full CUDA graphs capture the address of `rel_proj_shifted`: a weight
-    reload refills it in place."""
+    """Full CUDA graphs capture the address of `rel_proj_shifted` and of the
+    Gluon prologue's tables (gfx942): a weight reload refills them in place."""
     from vllm.models.inkling2 import shift_rel_proj
     from vllm.models.inkling2.amd.attention import Inkling2Attention
+    from vllm.models.inkling2.amd.ops import prologue_gluon
 
+    num_kv_heads, width = 8, 4
+    taps = (
+        (num_kv_heads * HEAD_DIM, width)
+        if is_local
+        else (width, num_kv_heads * HEAD_DIM)
+    )
     proj = torch.randn(16, REL_EXTENT, device="cuda").bfloat16()
+    k_w, v_w = (torch.randn(taps, device="cuda").bfloat16() for _ in range(2))
     layer = cast(
-        Inkling2Attention, SimpleNamespace(rel_logits_proj=proj, is_local=is_local)
+        Inkling2Attention,
+        SimpleNamespace(
+            rel_logits_proj=proj,
+            is_local=is_local,
+            num_heads=24,
+            num_kv_heads=num_kv_heads,
+            head_dim=HEAD_DIM,
+            d_rel=16,
+            rel_extent=REL_EXTENT,
+            k_sconv=SimpleNamespace(conv_weight=k_w, dynamic=not is_local),
+            v_sconv=SimpleNamespace(conv_weight=v_w, dynamic=not is_local),
+        ),
     )
     Inkling2Attention.process_weights_after_loading(layer)
     captured = layer.rel_proj_shifted
+    tables = getattr(layer, "prologue_tables", None)
+    assert (tables is not None) == prologue_gluon.supported()
     proj.copy_(torch.randn_like(proj))
+    k_w.copy_(torch.randn_like(k_w))
+    v_w.copy_(torch.randn_like(v_w))
     Inkling2Attention.process_weights_after_loading(layer)
     assert layer.rel_proj_shifted is captured
     expected = shift_rel_proj(proj, is_local)
     torch.testing.assert_close(captured, expected, atol=0, rtol=0)
+    if tables is not None:
+        assert layer.prologue_tables is tables
+        ref = prologue_gluon.prologue_tables(expected, k_w, v_w, not is_local)
+        for got, want in zip(tables, ref):
+            assert (got is None) == (want is None)
+            if got is not None:
+                torch.testing.assert_close(got, want, atol=0, rtol=0)
 
 
 @requires_rocm

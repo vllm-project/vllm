@@ -47,6 +47,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from ..configs import Inkling2ModelConfig
+from .ops import prologue_gluon
 from .ops.attention import (
     FAR_MIN_QUERY_LEN,
     far_band_supported,
@@ -252,6 +253,26 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             # Weight reloads refill it in place: full CUDA graphs captured
             # its address.
             self.rel_proj_shifted.copy_(shifted)
+        if prologue_gluon.supported() and prologue_gluon.applies(
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.d_rel,
+            self.rel_extent,
+        ):
+            # The Gluon prologue's constant inputs (see prologue_tables).
+            tables = prologue_gluon.prologue_tables(
+                shifted,
+                self.k_sconv.conv_weight,
+                self.v_sconv.conv_weight,
+                self.k_sconv.dynamic,
+            )
+            if getattr(self, "prologue_tables", None) is None:
+                self.prologue_tables = tables
+            else:
+                for dst, src in zip(self.prologue_tables, tables):
+                    if dst is not None:
+                        dst.copy_(src)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return Inkling2AttentionBackend
@@ -369,36 +390,72 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         conv_md = conv_metadata(self.conv_state)
         assert conv_md is not None
         key_cache, value_cache = self._split_kv_cache()
-        attention_prologue(
-            q,
-            r.view(num_tokens, self.num_heads, self.d_rel),
-            k,
-            v,
-            self.q_scale,
-            self.r_scale,
-            tau,
-            self.rel_proj_shifted,
-            self.k_sconv.conv_weight,
-            self.v_sconv.conv_weight,
-            k_dynamic,
-            v_dynamic,
-            self.conv_state.kv_cache,
-            positions,
-            conv_md.block_table,
-            conv_md.seq_idx,
-            conv_md.slot_mapping,
-            conv_md.query_start,
-            key_cache,
-            value_cache,
-            md.slot_mapping,
-            clipped_q,
-            rel_logits,
-            md.query_start_loc,
-            md.seq_lens,
-            clip_threshold=self.qk_clip,
-            rel_threshold=self.rel_clip,
-            norm_eps=self.eps,
-        )
+        # Steps of `MIN_TOKENS` or more take the Gluon prologue on gfx942,
+        # bit-identical to the Triton one.
+        tables = getattr(self, "prologue_tables", None)
+        if tables is not None and num_tokens >= prologue_gluon.MIN_TOKENS:
+            prologue_gluon.attention_prologue(
+                q,
+                r.view(num_tokens, self.num_heads, self.d_rel),
+                k,
+                v,
+                self.q_scale,
+                self.r_scale,
+                tau,
+                tables,
+                self.is_local,
+                self.k_sconv.conv_weight,
+                self.v_sconv.conv_weight,
+                k_dynamic,
+                v_dynamic,
+                self.conv_state.kv_cache,
+                positions,
+                conv_md.block_table,
+                conv_md.seq_idx,
+                conv_md.slot_mapping,
+                conv_md.query_start,
+                key_cache,
+                value_cache,
+                md.slot_mapping,
+                clipped_q,
+                rel_logits,
+                md.query_start_loc,
+                md.seq_lens,
+                clip_threshold=self.qk_clip,
+                rel_threshold=self.rel_clip,
+                norm_eps=self.eps,
+            )
+        else:
+            attention_prologue(
+                q,
+                r.view(num_tokens, self.num_heads, self.d_rel),
+                k,
+                v,
+                self.q_scale,
+                self.r_scale,
+                tau,
+                self.rel_proj_shifted,
+                self.k_sconv.conv_weight,
+                self.v_sconv.conv_weight,
+                k_dynamic,
+                v_dynamic,
+                self.conv_state.kv_cache,
+                positions,
+                conv_md.block_table,
+                conv_md.seq_idx,
+                conv_md.slot_mapping,
+                conv_md.query_start,
+                key_cache,
+                value_cache,
+                md.slot_mapping,
+                clipped_q,
+                rel_logits,
+                md.query_start_loc,
+                md.seq_lens,
+                clip_threshold=self.qk_clip,
+                rel_threshold=self.rel_clip,
+                norm_eps=self.eps,
+            )
         self._rel_attention(
             md, clipped_q, key_cache, value_cache, rel_logits, gate, sinks, output
         )
