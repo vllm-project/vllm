@@ -1165,7 +1165,7 @@ class Scheduler(SchedulerInterface):
                     if request.resumable and self.num_hash_lookahead_tokens:
                         # Resident KV can retain a discarded streaming token's
                         # hash. Recomputing KV must use the current token sequence.
-                        request.block_hashes.clear()
+                        request.clear_block_hashes()
                         request.update_block_hashes()
                     did_prefix_cache_lookup = True
                     max_cache_hit_length = (

@@ -113,12 +113,12 @@ Benchmarking the redundant-call scenario (R = 2–10 scans per step) showed
 ### Known limitation
 
 `id()` reuse: Python can reuse the `id()` of a garbage-collected list for a new
-list. A false memo hit would require the same `id()`, same length, same
-`block_hashes_version`, and same `max_length` between the two uses. The
-version counter increments on every `block_hashes` mutation, so same-length
-in-place mutations are distinguished. In practice the generation counter also
-changes on every cache mutation (clearing the memo), making this effectively
-not a concern. Existing tests that clear the cache via
-`cached_block_hash_to_block._cache.clear()` (which does not bump generation)
-always use fresh `block_hash` list objects per case, so `id()` differs and no
-cross-case memo hit occurs.
+list. The memo retains a reference to the original `block_hashes` list and
+verifies identity with `is` on lookup, so a stale entry can never be returned
+for a different list that happens to reuse an old `id()`. Combined with
+`block_hashes_version` (which increments on every `block_hashes` mutation) and
+the cache generation counter (which changes on every cache mutation and clears
+the memo), this is effectively not a concern. Existing tests that clear the
+cache via `cached_block_hash_to_block._cache.clear()` (which does not bump
+generation) always use fresh `block_hash` list objects per case, so `id()`
+differs and no cross-case memo hit occurs.

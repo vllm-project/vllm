@@ -313,6 +313,11 @@ class Request:
             self.block_hashes.extend(self._block_hasher(self))
         self._block_hashes_version += 1
 
+    def clear_block_hashes(self) -> None:
+        """Clear all block hashes, invalidating any memoized cache-hit results."""
+        self.block_hashes.clear()
+        self._block_hashes_version += 1
+
     def truncate_block_hashes(
         self, hash_block_size: int, num_hash_lookahead_tokens: int
     ) -> None:

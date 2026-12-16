@@ -995,6 +995,54 @@ def test_sliding_window_find_longest_cache_hit_memo_invalidated_on_cache_change(
     assert all(block.is_null for blocks in computed_blocks_2 for block in blocks)
 
 
+def test_sliding_window_find_longest_cache_hit_memo_same_length_mutation():
+    """Same-length in-place mutations of block_hashes produce a new memo key via
+    block_hashes_version, so a stale result is not returned."""
+    block_size = 2
+    sliding_window_spec = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
+        sliding_window=4,
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
+    )
+    manager = get_sliding_window_manager(sliding_window_spec, block_pool)
+
+    block_hash_list = [BlockHash(str(i).encode()) for i in range(10)]
+    block_pool.cached_block_hash_to_block._cache.clear()
+    for i, block_hash in enumerate(block_hash_list):
+        block_pool.cached_block_hash_to_block.insert(
+            make_block_hash_with_group_id(block_hash, 0),
+            block_pool.blocks[i + 10],
+        )
+
+    def call(version):
+        return manager.find_longest_cache_hit(
+            block_hashes=block_hash_list,
+            max_length=len(block_hash_list) * block_size,
+            kv_cache_group_ids=[0],
+            block_pool=block_pool,
+            block_size=sliding_window_spec.spec.block_size,
+            manager_config=sliding_window_spec.manager_config,
+            alignment_tokens=block_size,
+            block_hashes_version=version,
+        )
+
+    _, hit_length_1 = call(0)
+    # All blocks cached → full hit.
+    assert hit_length_1 == len(block_hash_list) * block_size
+
+    # Mutate the list in place to the same length with different (uncached)
+    # content, bumping the version as Request.clear_block_hashes + extend would.
+    block_hash_list.clear()
+    block_hash_list.extend(BlockHash(b"uncached") for _ in range(10))
+    _, hit_length_2 = call(1)
+    # Same id/len/max_length but new version → re-scan, empty hit (not stale).
+    assert hit_length_2 == 0
+
+
 def test_sliding_window_cache_hit_with_finer_hash_alignment():
     """Sliding-window lookup uses full blocks with finer hybrid-cache hashes."""
     hash_block_size = 2

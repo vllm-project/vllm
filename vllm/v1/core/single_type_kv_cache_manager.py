@@ -1196,10 +1196,19 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             block_pool._find_longest_cache_hit_generation = generation
         # block_hashes_version distinguishes same-length in-place mutations of
         # block_hashes (e.g. clear+extend) that id()+len() alone cannot detect.
-        _key = (id(block_hashes), len(block_hashes), block_hashes_version, max_length)
+        # Retain the original list reference to guard against id() reuse after a
+        # list is garbage-collected (see the Known limitation note in the design
+        # doc).
+        original_block_hashes = block_hashes
+        _key = (
+            id(original_block_hashes),
+            len(original_block_hashes),
+            block_hashes_version,
+            max_length,
+        )
         _cached = None if memo is None else memo.get(_key)
-        if _cached is not None:
-            return _cached
+        if _cached is not None and _cached[0] is original_block_hashes:
+            return _cached[1]
         # Sliding-window cache hits must stay at the group's physical block
         # granularity. resolve_block_hashes() converts finer-grained hashes to
         # that view when the hybrid-cache alignment is smaller than block_size.
@@ -1269,7 +1278,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         hit_length = len(computed_blocks[0]) * block_size
         result = (computed_blocks, hit_length)
         if memo is not None:
-            memo[_key] = result
+            memo[_key] = (original_block_hashes, result)
         return result
 
     @classmethod

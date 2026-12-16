@@ -100,7 +100,7 @@ class PrefixLMScheduler(Scheduler):
                 return
             salt = f"{own}:{salt}" if salt else own
         request.cache_salt = salt
-        request.block_hashes.clear()
+        request.clear_block_hashes()
         request.update_block_hashes()
 
     def _get_local_prefix_cache_hit(
