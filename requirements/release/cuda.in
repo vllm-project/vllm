@@ -19,6 +19,7 @@ grpcio==1.78.0
 
 # Dependabot GHSA floors for runtime transitive dependencies
 # (shared with requirements/test/cuda.in so release images get them too).
+urllib3>=2.8.0
 cryptography>=50.0.0
 pyjwt>=2.14.0
 pyasn1>=0.6.4
