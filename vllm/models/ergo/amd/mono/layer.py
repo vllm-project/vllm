@@ -246,13 +246,33 @@ def arm_peer_regions(peer) -> None:
     peer.bytes[guard.FLAG_BYTES :].fill_(255)
 
 
-def _peers(peers, own, epoch, tp: int):
+class _LazyPeers(dict):
+    """`_peers` whose region addresses are derived at each use from the rank
+    bases, so only the bases and the parity half stay live across the
+    launch."""
+
+    def __init__(self, bases, own, ph, play, offs):
+        super().__init__(par_half=ph, offs=offs)
+        self._bases, self._own, self._ph, self._play = bases, own, ph, play
+
+    def __missing__(self, key):
+        if key.endswith("_own"):
+            r = key[: -len("_own")]
+            return shift(preg(self._own, self._play[r][0], r), self._ph)
+        off = self._play[key][0]
+        return [shift(preg(b, off, key), self._ph) for b in self._bases]
+
+
+def _peers(peers, own, epoch, tp: int, lazy: bool = False):
     """This step's parity half of the peer regions: every rank's and this
-    rank's own (`<region>_own`)."""
+    rank's own (`<region>_own`). `lazy`: derived at each use."""
     play = peer_layout(tp)
     half = _half_bytes(tp)
     par = uniform(ld_i32(epoch, 0)) & 1  # signed `% 2` is -1 once it wraps
     bases = peer_bases(peers, tp)
+    if lazy:
+        offs = {region: play[region][0] for region in TPX_REGIONS}
+        return _LazyPeers(bases, own, fx.Int64(par) * half, play, offs)
     out = {}
     for region in PEER_REGIONS + TPX_REGIONS:
         off = play[region][0]
@@ -450,7 +470,8 @@ def build_layer(key: LayerBuild):
                     "kof": lds.kof.ptr,
                     "scan": lds.scan.ptr,
                 },
-                "peer": _peers(peers, own, epoch, tp),
+                # the wider builds hold the peer bases only (SGPR pressure)
+                "peer": _peers(peers, own, epoch, tp, lazy=s > 8 and not tpx),
                 "args": {
                     "core": core,
                     "residual": residual,
