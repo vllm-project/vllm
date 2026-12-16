@@ -19,7 +19,7 @@ CG_MODELS = [
         "baidu/Qianfan-OCR",
         hf_overrides={"max_dynamic_patch": 1},
         ignore_token_ids=[151669, 151670],
-        hf_ppl=13.631706237792969,
+        hf_ppl=12.730605125427246,
     ),
     GenerateModelInfo(
         "h2oai/h2ovl-mississippi-800m",
@@ -27,7 +27,7 @@ CG_MODELS = [
         image_token_id=32002,
         ignore_token_ids=[32000, 32001],
         image_placeholder="<image>",
-        hf_ppl=10.54649797493718,
+        hf_ppl=8.597787518049389,
     ),
     GenerateModelInfo(
         "nvidia/Eagle2-1B",
@@ -36,7 +36,7 @@ CG_MODELS = [
         image_token_id=151667,
         ignore_token_ids=[151665, 151666],
         image_placeholder="<image>",
-        hf_ppl=11.319575987539864,
+        hf_ppl=10.273707664891306,
     ),
     GenerateModelInfo(
         "nvidia/Llama-3.1-Nemotron-Nano-VL-8B-V1",
@@ -44,7 +44,7 @@ CG_MODELS = [
         image_token_id=128256,
         ignore_token_ids=[128257, 128258],
         image_placeholder="<image>",
-        hf_ppl=15.131391305801998,
+        hf_ppl=12.267479585461125,
     ),
 ]
 
@@ -58,7 +58,7 @@ MODELS = [
             image_token_id=151667,
             ignore_token_ids=[151665, 151666],
             image_placeholder="<image>",
-            hf_ppl=9.61501693725586,
+            hf_ppl=8.305479049682617,
         ),
         # ~72 GiB of bf16 weights must fit in the harness's 0.7 memory budget.
         marks=[large_gpu_mark(min_gb=120)],
