@@ -953,8 +953,8 @@ def make_nixl_push_scheduler(
 
 
 class HandoffCore:
-    """Core's handoff calls around a NIXL scheduler from the factories above,
-    in `Scheduler`'s order: its handoff planner, then the connector."""
+    """Core's handoff calls around a handoff connector's scheduler side, in
+    `Scheduler`'s order: its handoff planner, then the connector."""
 
     def __init__(self, sched, kv_cache_manager=None):
         from vllm.distributed.kv_transfer.kv_connector.handoff.planner import (
