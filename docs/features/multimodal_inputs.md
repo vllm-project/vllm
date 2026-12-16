@@ -298,6 +298,12 @@ print("caption:", caption_out)
 You can pass a list of NumPy arrays directly to the `'video'` field of the multi-modal dictionary
 instead of using multi-image input.
 
+When a standalone Python script calls `LLM.chat` with a `video_url` and uses
+the default OpenCV backend, put the `LLM` construction and inference calls
+inside an `if __name__ == "__main__":` guard. OpenCV decoding runs in a
+separate process that imports the script at startup. The guard prevents
+that import from running the inference code again.
+
 Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown in this example using Qwen2.5-VL:
 
 ??? code
@@ -307,58 +313,59 @@ Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown 
     from vllm import LLM, SamplingParams
     from qwen_vl_utils import process_vision_info
 
-    model_path = "Qwen/Qwen2.5-VL-3B-Instruct"
-    video_path = "https://content.pexels.com/videos/free-videos.mp4"
+    if __name__ == "__main__":
+        model_path = "Qwen/Qwen2.5-VL-3B-Instruct"
+        video_path = "https://content.pexels.com/videos/free-videos.mp4"
 
-    llm = LLM(
-        model=model_path,
-        enforce_eager=True,
-        limit_mm_per_prompt={"video": 1},
-    )
+        llm = LLM(
+            model=model_path,
+            enforce_eager=True,
+            limit_mm_per_prompt={"video": 1},
+        )
 
-    sampling_params = SamplingParams(max_tokens=1024)
+        sampling_params = SamplingParams(max_tokens=1024)
 
-    video_messages = [
-        {
-            "role": "system",
-            "content": "You are a helpful assistant.",
-        },
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "describe this video."},
-                {
-                    "type": "video",
-                    "video": video_path,
-                    "total_pixels": 20480 * 28 * 28,
-                    "min_pixels": 16 * 28 * 28,
-                },
-            ]
-        },
-    ]
+        video_messages = [
+            {
+                "role": "system",
+                "content": "You are a helpful assistant.",
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe this video."},
+                    {
+                        "type": "video",
+                        "video": video_path,
+                        "total_pixels": 20480 * 28 * 28,
+                        "min_pixels": 16 * 28 * 28,
+                    },
+                ]
+            },
+        ]
 
-    messages = video_messages
-    processor = AutoProcessor.from_pretrained(model_path)
-    prompt = processor.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=True,
-    )
+        messages = video_messages
+        processor = AutoProcessor.from_pretrained(model_path)
+        prompt = processor.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
 
-    image_inputs, video_inputs = process_vision_info(messages)
-    mm_data = {}
-    if video_inputs is not None:
-        mm_data["video"] = video_inputs
+        image_inputs, video_inputs = process_vision_info(messages)
+        mm_data = {}
+        if video_inputs is not None:
+            mm_data["video"] = video_inputs
 
-    llm_inputs = {
-        "prompt": prompt,
-        "multi_modal_data": mm_data,
-    }
+        llm_inputs = {
+            "prompt": prompt,
+            "multi_modal_data": mm_data,
+        }
 
-    outputs = llm.generate([llm_inputs], sampling_params=sampling_params)
-    for o in outputs:
-        generated_text = o.outputs[0].text
-        print(generated_text)
+        outputs = llm.generate([llm_inputs], sampling_params=sampling_params)
+        for o in outputs:
+            generated_text = o.outputs[0].text
+            print(generated_text)
     ```
 
     !!! note

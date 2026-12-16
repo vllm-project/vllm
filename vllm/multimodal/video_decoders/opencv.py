@@ -99,9 +99,9 @@ def _run_in_opencv_decode_process(fn, /, *args, **kwargs):
     except BrokenProcessPool as exc:
         _reset_decode_pool()
         raise ValueError(
-            "OpenCV video decoder terminated unexpectedly while decoding "
-            "the input. The request was rejected to keep the API server "
-            "process alive."
+            "OpenCV video decoder terminated unexpectedly. In a standalone "
+            "Python script, this can happen if video decoding starts outside "
+            'an `if __name__ == "__main__":` guard.'
         ) from exc
 
 
