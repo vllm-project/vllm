@@ -53,6 +53,10 @@ class SampledFramesCharge:
         self._charge = charge
         self.charged_bytes = 0
 
+    @staticmethod
+    def current() -> "SampledFramesCharge | None":
+        return _sampled_frames_charge.get()
+
     def __call__(self, num_bytes: int) -> None:
         self._charge(num_bytes)
         self.charged_bytes += num_bytes
@@ -79,7 +83,7 @@ def charge_sampled_frames(num_frames: int, width: int, height: int) -> None:
     Raises `ValueError` when the frames would exceed the per-request
     decoded-media budget (`VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES`).
     """
-    charge = _sampled_frames_charge.get()
+    charge = SampledFramesCharge.current()
     if charge is not None:
         charge(max(0, num_frames) * max(0, width) * max(0, height) * 3)
 
@@ -91,6 +95,6 @@ def charge_frame_copies(num_copies: int, frame_bytes: int) -> None:
     copies, so the copies count toward the per-request decoded-media budget
     before they exist.
     """
-    charge = _sampled_frames_charge.get()
+    charge = SampledFramesCharge.current()
     if charge is not None:
         charge(max(0, num_copies) * max(0, frame_bytes))

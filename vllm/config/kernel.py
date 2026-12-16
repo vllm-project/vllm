@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import asdict, fields
 from typing import TYPE_CHECKING, Any, Final, Literal, get_args
 
 from pydantic import Field, field_validator
 
-from vllm.config.utils import CompileFactors, config, get_compile_factors
+from vllm.config.utils import (
+    CompileFactors,
+    RuntimeDefault,
+    config,
+    get_compile_factors,
+)
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -153,6 +158,7 @@ InTreeMoEBackend = Literal[
     "emulation",
     "rdna3",
     "rdna3_int4_int8",
+    "rdna_hybrid",
 ]
 # Out-of-tree platforms add names via `Platform.get_moe_backends`.
 MoEBackend = InTreeMoEBackend | str
@@ -309,7 +315,6 @@ LinearBackend = Literal[
     "machete",
     "fbgemm",
     "conch",
-    "exllama",
     "emulation",
     "xpu",
     "xpu_woq",
@@ -330,6 +335,11 @@ class AmdKernelsConfig:
     """Use `amd_kernels` where the package is installed, the platform is
     gfx950 and the model has routes for the call's shapes."""
 
+    serving_transient_gib: float | None = Field(default=None, ge=0)
+    """Torch memory growth (GiB) the profile-based KV cache sizing (without the
+    extensible KV cache) keeps free for serving transients while routes are
+    on. None: the largest the models with routes on declare."""
+
     disabled_routes: list[str] = Field(default_factory=list)
     """Routes that keep the stock kernels, by name. A route whose prerequisite
     is disabled is off too. Names of routes no loaded model declares are
@@ -341,12 +351,36 @@ class AmdKernelsConfig:
     compress ratio; a layer whose bound exceeds the kernel's limit stays on the
     stock indexer."""
 
+    ergo_replicated_vocab_table: bool = False
+    """Ergo `ergo_vocab_embed` route: keep the whole fp32 vocabulary table on
+    every rank (+7.5 GiB per GPU at TP8) so that the embedding lookup and the
+    first input norm run in one launch, without the all-reduce."""
+
     prefill_warmup: bool = True
     """DeepSeek-V4.1: before CUDA graph capture, run every linear layer at each
     AITER tuned-GEMM token bucket above the captured sizes plus a few
     prefill-sized dummy steps, so that the kernel variants only prefill steps
     select are built at startup instead of stalling every DP rank while
     serving."""
+
+    ergo_attn_proj_dual_weights: bool = False
+    """Ergo `attn_qkv_fused` / `attn_wo_skinny` routes: keep the row-major
+    wqkv / wo weights next to the packed copies the `amd_kernels` kernels read
+    (+38 MiB per layer, ~2.4 GiB per GPU at TP8), so the rows those routes do
+    not serve run the stock GEMM directly. Off: the weights are packed in place
+    (no extra memory); wo rows above the skinny kernel's range run AITER's
+    preshuffled-weight GEMM on the packed weight, wqkv rows above 512 unpack
+    the layer's weight into a shared scratch before the stock GEMM; the
+    `--monokernel` decode kernel reads the packed layout."""
+
+    ergo_ffn_packed_weights: bool = False
+    """Ergo routes `shared_ffn` / `dense_ffn`: a copy of the shared-expert and
+    layer-0 dense FFN weights in the decode ReLU² MLP kernel's layout (the
+    stock weights stay for the rows the routes do not serve), in the linears'
+    own format: BF16 (+2.1 GiB per GPU at TP8), or the shared expert's online
+    MXFP8 weights with `--quantization-config` targets (W8A16 in the route and
+    the `--monokernel` decode kernel; the stock online MXFP8 linears are W8A8).
+    Off: no copy, both routes stay on the stock linears."""
 
     @field_validator("disabled_routes", mode="before")
     @classmethod
@@ -358,7 +392,9 @@ class AmdKernelsConfig:
     def compile_factors(self) -> CompileFactors:
         """The routes decide which kernels the compiled graphs call, and so does
         the installed `amd_kernels` revision."""
-        factors = get_compile_factors(self, {"disabled_routes", "prefill_warmup"})
+        factors = get_compile_factors(
+            self, {"disabled_routes", "prefill_warmup", "serving_transient_gib"}
+        )
         factors["disabled_routes"] = sorted(set(self.disabled_routes))
         factors["amd_kernels"] = _amd_kernels_version() if self.enabled else None
         return factors
@@ -389,7 +425,7 @@ class KernelConfig:
     v0.34.0. Kernels will be selected by the platform, as for other custom ops.
     """
 
-    enable_flashinfer_autotune: bool = None  # type: ignore[assignment]
+    enable_flashinfer_autotune: bool = RuntimeDefault()
     """Benchmark FlashInfer kernel implementations during warmup and use the
     fastest. Enabled by default except at `-O0`; disable for faster startup."""
 
@@ -432,6 +468,14 @@ class KernelConfig:
     to `--additional-config '{"decode_backend": "latency_specialized"}'`. Which
     models, hardware and parallel layouts support it is model-specific; an
     unsupported deployment is refused at startup."""
+
+    monokernel_tp_experts: bool = False
+    """Ergo on ROCm with `monokernel`: run the routed experts tensor-parallel
+    inside the launch (every rank works every picked expert on its slice of the
+    weights) instead of expert-parallel, at the decode widths of at most 15
+    tokens. This evens out the ranks' expert work, at the cost of a second,
+    sliced copy of the routed experts on every rank, taken from the KV cache:
+    their size divided by the TP size, about 67 GiB a GPU for Ergo at TP8."""
 
     amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
     """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see
@@ -487,6 +531,9 @@ class KernelConfig:
       on RDNA3/RDNA3.5 (ROCm gfx11) for up to 64 tokens, Triton WNA16
       otherwise; auto-selected for `quantization_config.moe.activation`
       `int8_per_group_32`
+    - "rdna_hybrid": Use the hybrid W4A16 kernels, HIP skinny GEMM for decode
+      and Triton for prefill (ROCm gfx115x only, symmetric int4 with
+      group size 128)
     - "hpc": Use HPC kernels (FP8 and Hopper only)
     - "emulation": use BF16/FP16 GEMM, dequantizing weights and
                    running QDQ on activations.
@@ -561,7 +608,6 @@ class KernelConfig:
     - "machete": Use Machete kernels (mixed-precision)
     - "fbgemm": Use FBGEMM kernels
     - "conch": Use Conch mixed-precision kernels
-    - "exllama": Use Exllama mixed-precision kernels
     - "emulation": Use slow dequant-to-BF16 emulation (for testing only)
     - "xpu": Use XPU kernels
     - "xpu_woq": Use XPU kernels for weight-only quantization (e.g. W8A16)
@@ -652,19 +698,6 @@ class KernelConfig:
         factors = get_compile_factors(self, ignored_factors | {"ir_op_priority"})
         factors["ir_op_priority"] = get_compile_factors(self.ir_op_priority, set())
         return factors
-
-    @field_validator(
-        "enable_flashinfer_autotune",
-        "enable_cutedsl_warmup",
-        "enable_jit_warmup",
-        mode="wrap",
-    )
-    @classmethod
-    def _skip_none_validation(cls, value: Any, handler: Callable) -> Any:
-        """Skip validation if the value is `None` when initialization is delayed."""
-        if value is None:
-            return value
-        return handler(value)
 
     def set_platform_defaults(self, vllm_config: "VllmConfig") -> None:
         """Set platform-specific defaults for the kernel config."""
