@@ -339,6 +339,12 @@ def sparse_attn_indexer_kpool(
             _pos = positions[num_decode_tokens:num_tokens].to(torch.int32)
             _buf = topk_indices_buffer[num_decode_tokens:num_tokens]
             _fill_causal_indices(_buf, _pos)
+        # Under ShardQ the chunks index the shardq_gather_indices tokens.
+        prefill_q, prefill_weights, prefill_positions = q_quant, weights, positions
+        if (indices := prefill_metadata.shardq_gather_indices) is not None:
+            prefill_q, prefill_weights = q_quant[indices], weights[indices]
+            if positions is not None:
+                prefill_positions = positions[indices]
 
         # Get the full shared workspace buffers once (will allocate on first use).
         # Layout switches between FP8 (head_dim bytes + 4-byte fp32 scale) and
@@ -370,7 +376,7 @@ def sparse_attn_indexer_kpool(
                     token_to_seq=chunk.token_to_seq,
                 )
 
-            q_slice = q_quant[chunk.token_start : chunk.token_end]
+            q_slice = prefill_q[chunk.token_start : chunk.token_end]
             q_scale_slice = (
                 q_scale[chunk.token_start : chunk.token_end]
                 if q_scale is not None
@@ -394,7 +400,7 @@ def sparse_attn_indexer_kpool(
             logits = rocm_fp8_mqa_logits(
                 q_slice_cast,
                 (k_quant_cast, k_scale_cast),
-                weights[chunk.token_start : chunk.token_end],
+                prefill_weights[chunk.token_start : chunk.token_end],
                 chunk.cu_seqlen_ks,
                 chunk.cu_seqlen_ke,
             )
@@ -443,12 +449,12 @@ def sparse_attn_indexer_kpool(
                 )
 
             if index_kpool > 1:
-                if positions is not None:
+                if prefill_positions is not None:
                     # Fused expand-pools + append-tail into one Triton kernel
                     # (replaces ~25 elementwise ops); seq_len = pos + 1.
                     kpool_ops.expand_pools_and_append_tail(
                         pool_topk,
-                        positions[chunk.token_start : chunk.token_end],
+                        prefill_positions[chunk.token_start : chunk.token_end],
                         index_kpool,
                         seq_len_offset=1,
                         out=topk_indices_buffer[chunk.token_start : chunk.token_end],
