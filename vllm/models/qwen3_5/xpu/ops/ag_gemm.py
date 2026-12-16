@@ -313,7 +313,12 @@ class Mxfp8AgGemm(AgGemm):
         x_q, x_scale = xpu_mxfp8_quantize(x)
         return [x_q, x_scale.view(torch.uint8)]
 
-    def _mm(self, inputs: list[torch.Tensor], out_dtype: torch.dtype) -> torch.Tensor:
+    def _mm(
+        self,
+        inputs: list[torch.Tensor],
+        out_dtype: torch.dtype,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         layer = self.linear
         weight, scale = layer.weight, layer.weight_scale
         if self._fp8_gemm_layout:
@@ -325,6 +330,7 @@ class Mxfp8AgGemm(AgGemm):
             scale_b=scale,
             bias=None if layer.skip_bias_add else layer.bias,
             out_dtype=out_dtype,
+            out=out,
         )
 
     def _unfused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
@@ -347,7 +353,7 @@ class Mxfp8AgGemm(AgGemm):
         output_shards = output.chunk(world_size)
 
         def consume(shards: list[torch.Tensor], rank: int) -> None:
-            output_shards[rank].copy_(self._mm(shards, x.dtype))
+            self._mm(shards, x.dtype, output_shards[rank])
 
         _pipelined_multi_all_gather_and_consume(
             inputs,
