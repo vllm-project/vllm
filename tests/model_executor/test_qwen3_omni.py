@@ -20,6 +20,37 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 
+def test_qwen3_omni_thinker_lm_head_quant_prefix(dist_init):
+    """Online quantization targets must match the thinker's output head."""
+    from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kInt8StaticChannelSym,
+    )
+    from vllm.model_executor.models import qwen3_omni_moe_thinker as thinker
+
+    hf_config = SimpleNamespace(vocab_size=64, hidden_size=8, tie_word_embeddings=False)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf_config), quant_config=None
+    )
+    # Keep the real output head without constructing the decoder stack.
+    with patch.object(thinker, "Qwen3MoeLLMModel"):
+        model = thinker.Qwen3MoeLLMForCausalLM(
+            vllm_config=vllm_config,  # type: ignore[arg-type]
+            prefix="language_model",
+        )
+
+    head = model.lm_head
+    assert head.prefix == "language_model.lm_head"
+    args = QuantizationConfigArgs(
+        targets={r"re:.*lm_head$": QuantSpec(weight=kInt8StaticChannelSym)}
+    )
+    config = OnlineQuantizationConfig(args)
+    assert config.resolve_quant_method_cls(type(head), head.prefix) is not None
+
+
 # Helper function to print input IDs with coalesced audio/video tokens.
 def print_input_ids(input_ids):
     """Print input IDs, compressing consecutive special tokens.
