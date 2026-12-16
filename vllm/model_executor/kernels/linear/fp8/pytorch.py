@@ -10,6 +10,7 @@ from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
+    kFp8DynamicTokenSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
 )
@@ -161,6 +162,11 @@ class RowWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
             return False, "cannot be used with per tensor activation and weight scales."
 
         return True, None
+
+    def input_quant_key(self) -> QuantKey | None:
+        if self.config.activation_quant_key == kFp8DynamicTokenSym:
+            return kFp8DynamicTokenSym
+        return None
 
     def apply_scaled_mm(
         self,
@@ -357,7 +363,7 @@ class BlockWiseTorchFp8LinearKernel(Fp8BlockLinearKernel):
             static=act_scale_descriptor.static,
             group_shape=act_scale_descriptor.group_shape,
             num_token_padding=self.get_output_padding(),
-            use_ue8m0=False,
+            use_ue8m0=config.activation_scale_ue8m0,
             column_major_scales=current_platform.is_cuda_alike(),
         )
 
