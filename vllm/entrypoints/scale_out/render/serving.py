@@ -108,11 +108,8 @@ class ServingRender(BaseServing):
         self.default_sampling_params = (
             online_renderer.model_config.get_diff_sampling_param()
         )
-        mc = online_renderer.model_config
         self.override_max_tokens = (
-            self.default_sampling_params.get("max_tokens")
-            if mc.generation_config not in ("auto", "vllm")
-            else getattr(mc, "override_generation_config", {}).get("max_new_tokens")
+            online_renderer.model_config.get_override_max_tokens()
         )
 
     async def render_chat_request(
