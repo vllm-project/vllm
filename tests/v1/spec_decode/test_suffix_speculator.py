@@ -112,7 +112,7 @@ def _propose(spec, req_states, slots, num_sampled=None, num_rejected=None):
         None,
         None,
     )
-    return drafts.cpu().numpy(), spec.num_valid[:n].cpu().numpy()
+    return drafts.cpu().numpy(), spec.num_valid_draft_tokens[:n].cpu().numpy()
 
 
 @pytest.mark.parametrize("vocab", [4, 16, 1000])

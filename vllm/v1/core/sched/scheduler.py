@@ -2792,6 +2792,9 @@ class Scheduler(SchedulerInterface):
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
 
+                # A slot the speculator filled can match the sampled token; it
+                # is not an accepted draft.
+                num_accepted = min(num_accepted, num_verified)
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
                     num_draft_tokens=num_draft_tokens,

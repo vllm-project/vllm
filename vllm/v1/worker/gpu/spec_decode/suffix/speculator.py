@@ -573,7 +573,7 @@ class SuffixSpeculator(BaseSpeculator):
             device=device,
         )
         # Number of real (non-filler) draft tokens per batch row.
-        self.num_valid = torch.zeros(
+        self.num_valid_draft_tokens = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
         )
 
@@ -757,7 +757,7 @@ class SuffixSpeculator(BaseSpeculator):
             self.corpus.shape[0],
             self.table,
             self.drafts,
-            self.num_valid,
+            self.num_valid_draft_tokens,
             self.accept_stats,
             self.last_bucket,
             self.last_valid,

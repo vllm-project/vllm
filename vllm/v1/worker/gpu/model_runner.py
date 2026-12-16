@@ -2565,6 +2565,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            num_valid = self.speculator.num_valid_draft_tokens
+            if num_valid is not None:
+                self.req_states.num_valid_draft_tokens[input_batch.idx_mapping] = (
+                    num_valid[: input_batch.num_reqs]
+                )
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch
@@ -2606,6 +2611,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         # -1 marks a draft slot without a draft token.
         num_drafted = (draft_tokens != -1).sum(dim=-1)
+        if self.speculator.num_valid_draft_tokens is not None:
+            # The speculator filled the other slots; they are not drafts.
+            num_drafted = torch.minimum(
+                num_drafted,
+                self.req_states.num_valid_draft_tokens[input_batch.idx_mapping],
+            )
         num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
         num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
         num_verified = torch.minimum(num_in_forward, num_drafted)
