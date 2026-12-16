@@ -14,6 +14,9 @@ pub struct NixlStats {
     pub transfer_duration: Vec<f64>,
     /// Time spent posting each successful transfer.
     pub post_duration: Vec<f64>,
+    /// Time in seconds that each completed prefill held KV until release.
+    #[serde(default)]
+    pub prefill_pin_duration: Vec<f64>,
     /// Bytes transferred by each successful request.
     pub bytes_transferred: Vec<u64>,
     /// Descriptor count for each successful request.
@@ -71,6 +74,10 @@ fn post_time_histogram() -> Histogram {
     Histogram::new(POST_TIME_BUCKETS.iter().copied())
 }
 
+fn prefill_pin_duration_histogram() -> Histogram {
+    Histogram::new(POST_TIME_BUCKETS.into_iter().chain([10.0, 30.0, 60.0, 120.0]))
+}
+
 pub(super) fn bytes_transferred_histogram() -> Histogram {
     Histogram::new(BYTES_TRANSFERRED_BUCKETS.iter().copied())
 }
@@ -84,6 +91,7 @@ pub(super) fn num_descriptors_histogram() -> Histogram {
 pub(super) struct NixlMetrics {
     xfer_time_seconds: HistogramFamily,
     post_time_seconds: HistogramFamily,
+    prefill_pin_duration_seconds: HistogramFamily,
     bytes_transferred: HistogramFamily,
     num_descriptors: HistogramFamily,
     num_failed_transfers: Family<EngineLabels, U64Counter>,
@@ -109,6 +117,15 @@ impl NixlMetrics {
             "vllm:nixl_post_time_seconds",
             "Histogram of transfer post time for NIXL KV Cache transfers.",
             post_time_seconds.clone(),
+        );
+
+        let prefill_pin_duration_seconds =
+            Family::new_with_constructor(prefill_pin_duration_histogram as fn() -> Histogram);
+        registry.register(
+            "vllm:nixl_prefill_pin_duration_seconds",
+            "Time from prefill completion to KV block release after transfer completion or lease \
+             expiry, once per request.",
+            prefill_pin_duration_seconds.clone(),
         );
 
         let bytes_transferred =
@@ -174,6 +191,7 @@ impl NixlMetrics {
         Self {
             xfer_time_seconds,
             post_time_seconds,
+            prefill_pin_duration_seconds,
             bytes_transferred,
             num_descriptors,
             num_failed_transfers,
@@ -192,6 +210,10 @@ impl NixlMetrics {
         let post_time_seconds = self.post_time_seconds.get_or_create(labels);
         for value in &stats.post_duration {
             post_time_seconds.observe(*value);
+        }
+        let prefill_pin_duration_seconds = self.prefill_pin_duration_seconds.get_or_create(labels);
+        for value in &stats.prefill_pin_duration {
+            prefill_pin_duration_seconds.observe(*value);
         }
         let bytes_transferred = self.bytes_transferred.get_or_create(labels);
         for value in &stats.bytes_transferred {
