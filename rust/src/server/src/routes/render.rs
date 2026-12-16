@@ -4,10 +4,10 @@
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Instant;
 
-use axum::Json;
 use axum::Router;
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::from_fn;
@@ -16,7 +16,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use vllm_chat::ChatRequest;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
-use vllm_text::TextRequest;
+use vllm_metrics::RenderRequestType;
+use vllm_text::{PreparedTextRequest, TextRequest};
 
 use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
@@ -37,7 +38,7 @@ use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::openai::{
     ChatCompletionRequest, CompletionRequest, lower_chat_request, lower_completion_request,
 };
-use crate::utils::{resolve_request_context, unix_timestamp};
+use crate::utils::{Json, resolve_request_context, unix_timestamp};
 
 pub(crate) fn build_router(state: Arc<RenderState>, api_keys: &[String]) -> Router {
     let router = Router::new()
@@ -107,9 +108,20 @@ async fn list_models(State(state): State<Arc<RenderState>>) -> Json<ListModelsRe
     })
 }
 
-fn lower_render_request(
+/// Tokenize and lower one rendered request, which also checks the prompt
+/// against the context window.
+fn prepare_render_request(
     state: &impl RenderContext,
     text_request: TextRequest,
+) -> Result<PreparedTextRequest, ApiError> {
+    state
+        .text_processor()
+        .prepare(text_request)
+        .map_err(|error| text_request_error("failed to prepare render request", error))
+}
+
+fn lower_render_request(
+    prepared: PreparedTextRequest,
     model: String,
     n: Option<u32>,
     stream: bool,
@@ -117,10 +129,6 @@ fn lower_render_request(
     return_token_ids: Option<bool>,
     mm_payload: MmPayload,
 ) -> Result<GenerateRequest, ApiError> {
-    let prepared = state
-        .text_processor()
-        .prepare(text_request)
-        .map_err(|error| text_request_error("failed to prepare render request", error))?;
     let token_ids = prepared.generate_request.prompt_token_ids;
     let features = (prepared.generate_request.mm_features)
         .filter(|features| !features.is_empty())
@@ -232,9 +240,8 @@ pub(crate) async fn lower_chat_render_request<S: RenderContext>(
 pub(crate) async fn render_chat<S: RenderContext>(
     State(state): State<Arc<S>>,
     headers: HeaderMap,
-    body: Result<Json<ChatCompletionRequest>, JsonRejection>,
+    Json(body): Json<ChatCompletionRequest>,
 ) -> Result<Json<GenerateRequest>, ApiError> {
-    let Json(body) = body?;
     let n = body.n;
     let stream = body.stream;
     let stream_options = body.stream_options.clone();
@@ -244,6 +251,7 @@ pub(crate) async fn render_chat<S: RenderContext>(
         chat_request,
         model,
     } = lower_chat_render_request(state.as_ref(), body, &headers).await?;
+    let render_start = Instant::now();
     let text_request = state
         .chat_processor()
         // The parallel samples of `n` are the generate request's to fan out;
@@ -252,9 +260,10 @@ pub(crate) async fn render_chat<S: RenderContext>(
         .await
         .map_err(|error| chat_request_error("failed to prepare render chat request", error))?
         .text_request;
+    let prepared = prepare_render_request(state.as_ref(), text_request)?;
+    state.observe_render_duration(RenderRequestType::Chat, render_start);
     Ok(Json(lower_render_request(
-        state.as_ref(),
-        text_request,
+        prepared,
         model,
         n,
         stream,
@@ -277,7 +286,7 @@ fn resolve_mm_payload(mm_payload: Option<MmPayload>, return_mm_kwargs: Option<bo
 /// carries.
 #[derive(Deserialize)]
 pub(crate) struct MessagesRenderRequest {
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "crate::utils::json::flattened")]
     request: MessagesRequest,
     mm_payload: Option<MmPayload>,
     return_mm_kwargs: Option<bool>,
@@ -292,13 +301,12 @@ pub(crate) struct MessagesRenderRequest {
 pub(crate) async fn render_messages<S: RenderContext>(
     State(state): State<Arc<S>>,
     headers: HeaderMap,
-    body: Result<Json<MessagesRenderRequest>, JsonRejection>,
-) -> Result<Json<GenerateRequest>, ApiError> {
-    let Json(MessagesRenderRequest {
+    Json(MessagesRenderRequest {
         request,
         mm_payload,
         return_mm_kwargs,
-    }) = body?;
+    }): Json<MessagesRenderRequest>,
+) -> Result<Json<GenerateRequest>, ApiError> {
     let model = request.model().to_string();
     let lora_resolution = state.resolve_model(Some(&model)).await;
     let request_context = resolve_request_context(&headers, "chatcmpl-", None)?;
@@ -309,15 +317,18 @@ pub(crate) async fn render_messages<S: RenderContext>(
         state.text_processor().max_model_len(),
     )?;
     let stream = chat_request.intermediate;
+    let render_start = Instant::now();
     let text_request = state
         .chat_processor()
         .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
         .await
         .map_err(|error| chat_request_error("failed to prepare render Messages request", error))?
         .text_request;
+    let prepared = prepare_render_request(state.as_ref(), text_request)?;
+    // Python renders the chat request the Messages conversion produces.
+    state.observe_render_duration(RenderRequestType::Chat, render_start);
     Ok(Json(lower_render_request(
-        state.as_ref(),
-        text_request,
+        prepared,
         model,
         None,
         stream,
@@ -334,7 +345,7 @@ pub(crate) async fn render_messages<S: RenderContext>(
 /// carries.
 #[derive(Deserialize)]
 pub(crate) struct ResponsesRenderRequest {
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "crate::utils::json::flattened")]
     request: ResponsesRequest,
     mm_payload: Option<MmPayload>,
     return_mm_kwargs: Option<bool>,
@@ -349,13 +360,12 @@ pub(crate) struct ResponsesRenderRequest {
 pub(crate) async fn render_responses<S: RenderContext>(
     State(state): State<Arc<S>>,
     headers: HeaderMap,
-    body: Result<Json<ResponsesRenderRequest>, JsonRejection>,
-) -> Result<Json<GenerateRequest>, ApiError> {
-    let Json(ResponsesRenderRequest {
+    Json(ResponsesRenderRequest {
         request,
         mm_payload,
         return_mm_kwargs,
-    }) = body?;
+    }): Json<ResponsesRenderRequest>,
+) -> Result<Json<GenerateRequest>, ApiError> {
     if request.previous_response_id.is_some() {
         bail_invalid_request!(
             param = "previous_response_id",
@@ -375,6 +385,7 @@ pub(crate) async fn render_responses<S: RenderContext>(
         state.text_processor().max_model_len(),
     )?;
     let stream = chat_request.intermediate;
+    // Like Python's `render_responses`, this records no render duration.
     let text_request = state
         .chat_processor()
         .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
@@ -382,8 +393,7 @@ pub(crate) async fn render_responses<S: RenderContext>(
         .map_err(|error| chat_request_error("failed to prepare render Responses request", error))?
         .text_request;
     Ok(Json(lower_render_request(
-        state.as_ref(),
-        text_request,
+        prepare_render_request(state.as_ref(), text_request)?,
         model,
         None,
         stream,
@@ -398,9 +408,8 @@ pub(crate) async fn render_responses<S: RenderContext>(
 pub(crate) async fn render_completion<S: RenderContext>(
     State(state): State<Arc<S>>,
     headers: HeaderMap,
-    body: Result<Json<CompletionRequest>, JsonRejection>,
+    Json(body): Json<CompletionRequest>,
 ) -> Result<Json<Vec<GenerateRequest>>, ApiError> {
-    let Json(body) = body?;
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
     let lora_resolution = state.resolve_model(requested_model).await;
     let model = requested_model.unwrap_or(lora_resolution.model_names.primary()).to_string();
@@ -409,6 +418,7 @@ pub(crate) async fn render_completion<S: RenderContext>(
     let stream_options = body.stream_options.clone();
     let return_token_ids = body.return_token_ids;
     let request_context = resolve_request_context(&headers, "cmpl-", body.request_id.as_deref())?;
+    let render_start = Instant::now();
     let text_requests =
         lower_completion_request(body, &lora_resolution, request_context, state.as_ref())?;
     for text_request in &text_requests {
@@ -423,8 +433,7 @@ pub(crate) async fn render_completion<S: RenderContext>(
         .into_iter()
         .map(|text_request| {
             lower_render_request(
-                state.as_ref(),
-                text_request,
+                prepare_render_request(state.as_ref(), text_request)?,
                 model.clone(),
                 n,
                 stream,
@@ -434,5 +443,7 @@ pub(crate) async fn render_completion<S: RenderContext>(
             )
         })
         .collect::<Result<_, _>>()?;
+    // Like Python, one render per request, however many prompts it has.
+    state.observe_render_duration(RenderRequestType::Completion, render_start);
     Ok(Json(generate_requests))
 }

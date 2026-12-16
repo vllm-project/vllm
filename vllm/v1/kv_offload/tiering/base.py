@@ -162,6 +162,8 @@ class JobResult:
     successful_keys: Collection[OffloadKey] | None = None
     transfer_time: float | None = None
     transfer_bytes: int | None = None
+    # `time.monotonic()` when the job finished; None means when it was polled.
+    finished_at: float | None = None
     # Only applicable to failed promotion jobs. Set when the tier's I/O may
     # still write into the primary chunks of the failed keys: the manager fails
     # those keys now but defers releasing their chunks to the free pool until
@@ -198,8 +200,9 @@ class ParentManager(ABC):
 
     Steps 2-3 may be interleaved. Step 4 must be called even if no
     chunks were found, to avoid leaking async lookup state (e.g. in
-    the fs tier's AsyncLookupManager). A caller that wants a secondary
-    copy promoted claims it through `claim_hits()`.
+    the fs tier's AsyncLookupManager). `lookup()` never promotes, so a
+    caller that wants a secondary copy promoted claims it through
+    `claim_hits()`.
     """
 
     @abstractmethod
@@ -240,6 +243,13 @@ class ParentManager(ABC):
         ...
 
     @abstractmethod
+    def is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
+        """Whether `key` is on its way into the primary tier: a promotion of
+        it is queued or running, or a write into the primary is in flight. A
+        `HIT_PENDING` key that is not landing needs another claim."""
+        ...
+
+    @abstractmethod
     def on_request_finished(self, req_context: ReqContext) -> None: ...
 
     @abstractmethod
@@ -248,6 +258,15 @@ class ParentManager(ABC):
 
         Call it while the keys are pinned: when the demand arrives, or from
         report_demand().
+        """
+
+    @abstractmethod
+    def refresh_request(self, req_id: str) -> None:
+        """Enqueue a refresh request for this request.
+
+        Called under the manager's lock. Enqueue-only: it runs no connector
+        code on the caller's thread; the manager decides when to ask the
+        connector to refresh the lookup.
         """
 
 
@@ -357,6 +376,9 @@ class SecondaryTierManager(ABC):
             key: Offload key to look up.
             req_context: per-request context (e.g. kv_transfer_params).
 
+        May run on the tier-poll thread under the manager's lock; it must not
+        block.
+
         Returns:
             HIT if the chunk is present and ready,
             HIT_PENDING if it is present but not yet readable,
@@ -415,6 +437,10 @@ class SecondaryTierManager(ABC):
         primary-tier slots identified by `chunk_ids`.
 
         Report completion via `get_finished_jobs()`.
+
+        If this method raises, it must not retain the job or write into the
+        materialized primary slots: the framework fails the primary write and
+        releases those slots.
 
         Args:
             job_metadata: Job metadata including job_id, keys, and chunk_ids

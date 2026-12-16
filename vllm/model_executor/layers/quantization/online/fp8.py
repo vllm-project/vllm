@@ -61,9 +61,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8DynamicTensorSym,
     kFp8DynamicTokenSym,
+    kFp8Static128BlockE8M0Sym,
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
+    kMxfp4Static,
+    kMxfp6E2M3Static,
+    kMxfp6E3M2Static,
+    kMxfp8Static,
     weight_amax,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
@@ -115,6 +120,16 @@ def _fp8_quant_per_channel(weight: torch.Tensor, scale: torch.Tensor) -> torch.T
         rows = slice(start, start + chunk_rows)
         out[rows] = (weight[rows] / scale[rows]).clamp_(fp8_min, fp8_max).to(out.dtype)
     return out
+
+
+# Weight formats with power-of-two (E8M0) scales.
+_POW2_SCALE_KEYS = (
+    kMxfp4Static,
+    kMxfp6E2M3Static,
+    kMxfp6E3M2Static,
+    kMxfp8Static,
+    kFp8Static128BlockE8M0Sym,
+)
 
 
 def _is_tp_sharded(layer: Module, *, reduces_output_dim: bool = True) -> bool:
@@ -841,16 +856,31 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
             device=w2.device,
         )
 
+        # Weights stored with power-of-two (E8M0) scales stay exact with
+        # power-of-two block scales. Fused shared experts come last and may be
+        # stored in another format than the routed experts.
+        shared_loader = getattr(layer, "shared_expert_online_loader", None)
+        pow2_routed = (
+            getattr(self.requantization_source, "weight_quant_key", None)
+            in _POW2_SCALE_KEYS
+        )
+        pow2_shared = (
+            shared_loader is not None and shared_loader.stored_key in _POW2_SCALE_KEYS
+        )
+        # Requantized layers with fused shared experts always have the loader.
+        num_shared = shared_loader.num_fused_shared_experts if shared_loader else 0
+        num_routed = num_experts - num_shared
         for expert in range(num_experts):
+            use_ue8m0 = pow2_routed if expert < num_routed else pow2_shared
             w13[expert], w13_scale[expert] = per_block_cast_to_fp8(
                 w13_weight[expert],
                 block_size=block_size,
-                use_ue8m0=False,
+                use_ue8m0=use_ue8m0,
             )
             w2[expert], w2_scale[expert] = per_block_cast_to_fp8(
                 w2_weight[expert],
                 block_size=block_size,
-                use_ue8m0=False,
+                use_ue8m0=use_ue8m0,
             )
 
         layer.weight_block_size = block_size

@@ -3,14 +3,16 @@
 
 use std::sync::Arc;
 
+use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+
+use crate::utils::Json;
 
 type ApiKeyHash = [u8; 32];
 const GUARDED_PREFIXES: &[&str] = &["/v1", "/v2", "/inference"];

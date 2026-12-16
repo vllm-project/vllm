@@ -37,6 +37,7 @@ import torch
 from cutlass import Float32, Int32, Int64, Uint8, Uint32, Uint64
 
 from .cutedsl.host import (
+    expert_unit_capacity,
     stream,
     to_cute,
 )
@@ -173,10 +174,7 @@ def _popc(value):
 
 
 def unit_capacity(experts: int, top_k: int, tokens: int = MAX_TOKENS) -> int:
-    """Most units of a call: the shared expert's, then one per started GROUP of
-    each routed expert's tokens."""
-    routes = tokens * top_k
-    return -(-tokens // GROUP) + min(routes, experts) + routes // GROUP
+    return expert_unit_capacity(experts, top_k, tokens, GROUP)
 
 
 def counter_words(experts: int, top_k: int, pairs: int) -> int:
