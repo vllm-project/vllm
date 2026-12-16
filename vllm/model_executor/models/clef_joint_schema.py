@@ -21,7 +21,6 @@ question, or its logit with `use_activation=False`.
 
 import math
 from collections.abc import Callable, Set
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -295,16 +294,7 @@ class JointSchemaPooler(Pooler):
                 lexical_span_ids,
                 schema.span_lengths[len(parsed[0]) :],
             )
-            use_autocast = hidden.device.type in (
-                "cuda",
-                "xpu",
-            ) and hidden.dtype in (torch.bfloat16, torch.float16)
-            with (
-                torch.autocast(hidden.device.type, dtype=hidden.dtype)
-                if use_autocast
-                else nullcontext()
-            ):
-                logits = self.head(hidden, lexical, schema).float()
+            logits = self.head(hidden, lexical, schema).float()
             if params.use_activation is not False:
                 mask = schema.option_mask
                 grid = logits.new_full((mask.numel(),), float("-inf"))

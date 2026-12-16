@@ -4,7 +4,6 @@
 which loops over questions where the pooler batches them."""
 
 import math
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -80,7 +79,7 @@ def reference_logits(head, hidden, token_ids, embedding, question_spans, spans):
 
 
 @pytest.fixture
-def pooler(dtype: torch.dtype):
+def pooler():
     torch.manual_seed(0)
     head = JointSchemaHead(
         hidden_size=HIDDEN,
@@ -93,8 +92,8 @@ def pooler(dtype: torch.dtype):
     with torch.no_grad():
         for p in head.parameters():
             p.add_(torch.randn_like(p) * 0.2)
-    head.to(device=DEVICE_TYPE, dtype=dtype)
-    embedding = torch.randn(VOCAB, HIDDEN, device=DEVICE_TYPE, dtype=dtype)
+    head.to(DEVICE_TYPE)
+    embedding = torch.randn(VOCAB, HIDDEN, device=DEVICE_TYPE)
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(
             enable_chunked_prefill=False, async_scheduling=False
@@ -131,32 +130,12 @@ def schema(length: int):
     return {"joint_schema": extra}, question_spans, spans
 
 
-@pytest.mark.parametrize(
-    "dtype",
-    [
-        pytest.param(torch.float32, id="fp32"),
-        pytest.param(
-            torch.bfloat16,
-            id="bf16",
-            marks=pytest.mark.skipif(
-                not (
-                    (
-                        current_platform.is_cuda_alike()
-                        and current_platform.has_device_capability(80)
-                    )
-                    or current_platform.is_xpu()
-                ),
-                reason="BF16 autocast requires CUDA SM80+/ROCm or XPU",
-            ),
-        ),
-    ],
-)
 @torch.inference_mode()
-def test_pooler_matches_reference(pooler, dtype: torch.dtype):
+def test_pooler_matches_reference(pooler):
     pooler, embedding = pooler
     lengths = [120, 90, 100]
     token_ids = [torch.randint(0, VOCAB, (n,)) for n in lengths]
-    hidden = torch.randn(sum(lengths), HIDDEN, device=DEVICE_TYPE, dtype=dtype)
+    hidden = torch.randn(sum(lengths), HIDDEN, device=DEVICE_TYPE)
     first, first_questions, first_spans = schema(lengths[0])
     last, last_questions, last_spans = schema(lengths[2])
     params = [
@@ -182,31 +161,14 @@ def test_pooler_matches_reference(pooler, dtype: torch.dtype):
     )
     probs, empty, logits = pooler(hidden, metadata)
 
-    atol, rtol = (1e-5, 1e-4) if dtype == torch.float32 else (1e-2, 1e-3)
     first_hidden, _, last_hidden = torch.split(hidden, lengths)
-    with (
-        torch.autocast(DEVICE_TYPE, dtype=dtype)
-        if dtype != torch.float32
-        else nullcontext()
-    ):
-        expected_first = reference_logits(
-            pooler.head,
-            first_hidden,
-            token_ids[0],
-            embedding,
-            first_questions,
-            first_spans,
-        )
-        expected_probs = torch.cat([q.softmax(-1) for q in expected_first]).float()
-        expected_last = reference_logits(
-            pooler.head,
-            last_hidden,
-            token_ids[2],
-            embedding,
-            last_questions,
-            last_spans,
-        )
-        expected_logits = torch.cat(expected_last).float()
-    torch.testing.assert_close(probs, expected_probs, atol=atol, rtol=rtol)
+    expected = reference_logits(
+        pooler.head, first_hidden, token_ids[0], embedding, first_questions, first_spans
+    )
+    expected_probs = torch.cat([q.softmax(-1) for q in expected])
+    torch.testing.assert_close(probs, expected_probs, atol=1e-5, rtol=1e-4)
     assert empty.numel() == 0
-    torch.testing.assert_close(logits, expected_logits, atol=atol, rtol=rtol)
+    expected = reference_logits(
+        pooler.head, last_hidden, token_ids[2], embedding, last_questions, last_spans
+    )
+    torch.testing.assert_close(logits, torch.cat(expected), atol=1e-5, rtol=1e-4)

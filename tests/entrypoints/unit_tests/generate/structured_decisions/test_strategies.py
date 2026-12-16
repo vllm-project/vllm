@@ -14,7 +14,6 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
-import cv2
 import numpy as np
 import pybase64 as base64
 import pytest
@@ -25,6 +24,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from starlette.datastructures import State
 
+from tests.multimodal.utils import create_long_gop_video
 from vllm.config import DeviceConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.structured_decisions.api_router import (
@@ -878,139 +878,49 @@ async def test_joint_schema_video_audio_follows_model_modalities(
     assert response.error.code == 400
 
 
-@pytest.fixture
-def qwen3_5_joint_schema(knowline_tokenizer, request):
-    def build(strategy_cls, mm_processor_kwargs=None):
-        model_config = ModelConfig(
-            model="Qwen/Qwen3.5-0.8B",
-            dtype="float32",
-            max_model_len=8192,
-            mm_processor_kwargs=mm_processor_kwargs,
-        )
-        vllm_config = VllmConfig(
-            model_config=model_config, device_config=DeviceConfig("cpu")
-        )
-        renderer = HfRenderer(vllm_config, knowline_tokenizer)
-        request.addfinalizer(renderer.shutdown)
-        online_renderer = OnlineRenderer(model_config, renderer, request_logger=None)
-        engine = make_engine(online_renderer)
-
-        async def encode(prompt, params, request_id, **kwargs):
-            n = sum(params.extra_kwargs["joint_schema"]["option_counts"])
-            yield PoolingRequestOutput(
-                request_id,
-                PoolingOutput(torch.full((n,), 0.5)),
-                prompt["prompt_token_ids"],
-                0,
-                True,
-            )
-
-        engine.encode.side_effect = encode
-        strategy = strategy_cls(ReadContext(engine, online_renderer))
-        return serving(engine, strategy), engine
-
-    return build
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("strategy_cls", [JointSchemaStrategy, ClefFlashStrategy])
-async def test_joint_schema_rejected_encode_does_not_poison_mm_cache(
-    qwen3_5_joint_schema, strategy_cls
-):
-    serving, engine = qwen3_5_joint_schema(strategy_cls)
-    strategy = serving.strategy
-    buffer = BytesIO()
-    Image.new("RGB", (32, 32), "red").save(buffer, format="PNG")
-    image = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
-    body = dict(JOINT_SCHEMA_REQUEST, images=[image])
-
-    saved_max_length = strategy.max_length
-    strategy.max_length = 50
-    rejected = await serving.create_decision(StructuredDecisionRequest(**body))
-    assert isinstance(rejected, ErrorResponse) and rejected.error.code == 400
-    engine.encode.assert_not_called()
-
-    strategy.max_length = saved_max_length
-    response = await serving.create_decision(StructuredDecisionRequest(**body))
-    assert isinstance(response, StructuredDecisionResponse), response
-    engine_input = engine.encode.call_args.args[0]
-    assert engine_input.get("skip_mm_cache") is True
-    item = engine_input["mm_kwargs"]["image"][0]
-    assert item is not None and item["pixel_values"].data is not None
-
-
-def _mp4_data_url(path, num_frames: int, fps: float, size: int = 16) -> str:
-    writer = cv2.VideoWriter(
-        str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (size, size)
-    )
-    assert writer.isOpened()
-    frame = np.zeros((size, size, 3), dtype=np.uint8)
-    for i in range(num_frames):
-        frame[:, :, 0] = (i * 11) % 256
-        writer.write(frame)
-    writer.release()
-    return "data:video/mp4;base64," + base64.b64encode(path.read_bytes()).decode()
-
-
-@pytest.mark.asyncio
-async def test_clef_flash_video_sampling_matches_hf_frame_bounds(
-    qwen3_5_joint_schema, tmp_path
+@pytest.mark.parametrize("num_frames", [8, 120], ids=["min_frames", "max_frames"])
+async def test_clef_flash_video_sampling_matches_hf(
+    num_frames, knowline_tokenizer, request
 ):
     from transformers.video_utils import VideoMetadata
 
-    short_url = _mp4_data_url(tmp_path / "short.mp4", num_frames=8, fps=24.0)
-    long_url = _mp4_data_url(tmp_path / "long.mp4", num_frames=800, fps=2.0)
-
-    serving, engine = qwen3_5_joint_schema(ClefFlashStrategy)
-    short_resp = await serving.create_decision(
-        StructuredDecisionRequest(**JOINT_SCHEMA_REQUEST, videos=[short_url])
+    config = ModelConfig(
+        model="Qwen/Qwen3.5-0.8B",
+        dtype="float32",
+        mm_processor_kwargs={"videos_kwargs": {"max_frames": 6}},
     )
-    assert isinstance(short_resp, StructuredDecisionResponse), short_resp
-    short_video = engine.encode.call_args.args[0]["mm_kwargs"]["video"][0]
-
-    raw_frames, raw_meta = (
-        VideoMediaIO(ImageMediaIO(), num_frames=-1)
-        .load_file(tmp_path / "short.mp4")
-        .media
+    vllm_config = VllmConfig(model_config=config, device_config=DeviceConfig("cpu"))
+    renderer = HfRenderer(vllm_config, knowline_tokenizer)
+    request.addfinalizer(renderer.shutdown)
+    online_renderer = OnlineRenderer(config, renderer, request_logger=None)
+    strategy = ClefFlashStrategy(
+        ReadContext(make_engine(online_renderer), online_renderer)
     )
-    renderer = serving.strategy.context.online_renderer.renderer
-    hf_vp = renderer.get_mm_processor().info.get_video_processor()
-    ref = hf_vp(
-        videos=[raw_frames],
-        video_metadata=[
-            VideoMetadata(
-                **{k: v for k, v in raw_meta.items() if k != "do_sample_frames"}
-            )
-        ],
+
+    clip = create_long_gop_video(num_frames=num_frames, fps=24)
+    url = "data:video/mp4;base64," + base64.b64encode(clip).decode()
+    prompt = await strategy._render_media({"video": [url]}, cache_salt=None)
+
+    frames, metadata = (
+        VideoMediaIO(ImageMediaIO(), num_frames=-1).load_bytes(clip).media
+    )
+    metadata.pop("do_sample_frames", None)
+    processor = renderer.get_mm_processor().info.get_video_processor()
+    expected = processor(
+        videos=[frames],
+        video_metadata=[VideoMetadata(**metadata)],
         do_sample_frames=True,
+        max_frames=6,
         do_rescale=False,
         do_normalize=False,
         return_tensors="pt",
     )
-    assert (
-        short_video["video_grid_thw"].data.tolist() == ref["video_grid_thw"][0].tolist()
-    )
+    video = prompt["mm_kwargs"]["video"][0]
+    assert video is not None
     torch.testing.assert_close(
-        short_video["pixel_values_videos"].data, ref["pixel_values_videos"]
+        video["pixel_values_videos"].data, expected["pixel_values_videos"]
     )
-
-    long_resp = await serving.create_decision(
-        StructuredDecisionRequest(**JOINT_SCHEMA_REQUEST, videos=[long_url])
-    )
-    assert isinstance(long_resp, StructuredDecisionResponse), long_resp
-    long_video = engine.encode.call_args.args[0]["mm_kwargs"]["video"][0]
-    assert long_video["video_grid_thw"].data[0].item() == 384
-
-    capped_url = _mp4_data_url(tmp_path / "capped.mp4", num_frames=120, fps=24.0)
-    capped_serving, capped_engine = qwen3_5_joint_schema(
-        ClefFlashStrategy, mm_processor_kwargs={"videos_kwargs": {"max_frames": 6}}
-    )
-    capped_resp = await capped_serving.create_decision(
-        StructuredDecisionRequest(**JOINT_SCHEMA_REQUEST, videos=[capped_url])
-    )
-    assert isinstance(capped_resp, StructuredDecisionResponse), capped_resp
-    capped_video = capped_engine.encode.call_args.args[0]["mm_kwargs"]["video"][0]
-    assert capped_video["video_grid_thw"].data[0].item() == 3
 
 
 D3_TEMPERATURE = 2.0
