@@ -198,7 +198,9 @@ def get_shared_kv_cache_layers(vllm_config: VllmConfig) -> dict[str, str]:
 
 
 def get_kv_sharing_fast_prefill_eligible_layers(
-    vllm_config: VllmConfig, draft_layer_names: set[str] | None = None
+    vllm_config: VllmConfig,
+    draft_layer_names: set[str] | None = None,
+    max_layers: int | None = None,
 ) -> set[str]:
     """Trailing run of KV-sharing layers, eligible for fast prefill.
 
@@ -221,6 +223,8 @@ def get_kv_sharing_fast_prefill_eligible_layers(
     for layer_name in reversed(attn_layers):
         if draft_layer_names is not None and layer_name in draft_layer_names:
             continue
+        if max_layers is not None and len(eligible_layers) >= max_layers:
+            break
         if layer_name not in shared_kv_cache_layers:
             break
         eligible_layers.add(layer_name)
@@ -245,8 +249,16 @@ def init_attn_backend(
     add_kv_sharing_layers_to_kv_cache_groups(
         shared_kv_cache_layers, kv_cache_config.kv_cache_groups
     )
+    # Shared layers through the last auxiliary capture still query every token.
+    max_layers = None
+    if vllm_config.cache_config.kv_sharing_fast_prefill and (
+        aux_layers := vllm_config.fast_prefill_aux_layers
+    ):
+        max_layers = (
+            vllm_config.model_config.hf_text_config.num_hidden_layers - aux_layers[-1]
+        )
     fast_prefill_eligible_layers = get_kv_sharing_fast_prefill_eligible_layers(
-        vllm_config, draft_layer_names
+        vllm_config, draft_layer_names, max_layers
     )
 
     # Phase 1: discover attention groups for each kv cache group.

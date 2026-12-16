@@ -87,6 +87,17 @@ Draft sampling defaults to `greedy`; set `draft_sample_method` to
 Set `enable_adaptive_verification` to `true` in the speculative config to
 enable [adaptive verification](adaptive_verification.md).
 
+## KV-sharing fast prefill with DFlash
+
+KV-sharing fast prefill is off by default. To enable it for text-only
+Gemma 4 on one CUDA GPU, add `--kv-sharing-fast-prefill` to a fixed-length
+DFlash deployment. Use `--language-model-only` for multimodal checkpoints.
+Leave LoRA and breakable piecewise CUDA graphs disabled.
+
+The draft must specify intermediate target layers. All prompt rows run
+through the last requested layer. Only subsequent KV-sharing layers can
+skip rows that need no logits.
+
 ## Custom Speculators (Experimental)
 
 You can plug in your own speculator by registering it as a speculative method

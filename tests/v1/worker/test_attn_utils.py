@@ -606,6 +606,7 @@ def test_get_kv_sharing_fast_prefill_eligible_layers(monkeypatch: pytest.MonkeyP
         layer_names: list[str],
         shared: dict[str, str],
         draft_layer_names: set[str] | None = None,
+        max_layers: int | None = None,
     ) -> set[str]:
         monkeypatch.setattr(
             attn_utils,
@@ -617,7 +618,7 @@ def test_get_kv_sharing_fast_prefill_eligible_layers(monkeypatch: pytest.MonkeyP
             cache_config=SimpleNamespace(kv_sharing_fast_prefill=True)
         )
         return attn_utils.get_kv_sharing_fast_prefill_eligible_layers(
-            vllm_config, draft_layer_names
+            vllm_config, draft_layer_names, max_layers
         )
 
     # No KV sharing: nothing is eligible.
@@ -642,6 +643,14 @@ def test_get_kv_sharing_fast_prefill_eligible_layers(monkeypatch: pytest.MonkeyP
         {"t2": "t1", "t3": "t1", "d0": "t1", "d1": "t1"},
         draft_layer_names={"d0", "d1"},
     ) == {"t2", "t3"}
+
+    # A capture at t2 needs full queries there. Draft layers don't count.
+    assert check(
+        ["t0", "t1", "t2", "t3", "d0"],
+        {"t2": "t1", "t3": "t1", "d0": "t1"},
+        draft_layer_names={"d0"},
+        max_layers=1,
+    ) == {"t3"}
 
     # Feature flag off: nothing is eligible even with sharing layers.
     monkeypatch.setattr(
