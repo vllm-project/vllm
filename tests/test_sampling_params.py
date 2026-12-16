@@ -21,7 +21,7 @@ from vllm.v1.engine.input_processor import InputProcessor
 def test_generation_config_keeps_explicit_stop_ids_within_transport_limit(
     monkeypatch, ignore_eos, eos_token_id, configured_eos_ids
 ):
-    monkeypatch.setattr(envs, "VLLM_MAX_STOP_TOKEN_IDS", 2)
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_STOP_TOKEN_IDS", 2)
     params = SamplingParams(stop_token_ids=[10, 20], ignore_eos=ignore_eos)
 
     params.update_from_generation_config(
