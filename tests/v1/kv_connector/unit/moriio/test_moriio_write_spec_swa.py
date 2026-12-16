@@ -105,11 +105,13 @@ def _vllm_config(
     lookahead: int,
     prefill_context_kv_only: bool,
     dcp_size: int = 1,
+    read_mode: bool = False,
+    disable_hma: bool = False,
 ):
     return SimpleNamespace(
         kv_transfer_config=SimpleNamespace(
             kv_connector_extra_config={
-                "read_mode": False,
+                "read_mode": read_mode,
                 "host_ip": "127.0.0.1",
                 "handshake_port": 6001,
                 "notify_port": 6002,
@@ -122,7 +124,7 @@ def _vllm_config(
             prefill_context_kv_only=prefill_context_kv_only,
         ),
         cache_config=SimpleNamespace(block_size=FA_BLOCK),
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=disable_hma),
         num_lookahead_tokens=lookahead,
         num_speculative_tokens=5,
         parallel_config=SimpleNamespace(
@@ -342,3 +344,55 @@ def test_write_dcp_decode_clamps_sharded_groups_by_their_token_span(n):
     assert len(save[FA]) == cdiv(num_loaded, FA_BLOCK)
     assert cdiv(len(save[FA]), 2) == len(notify[FA])
     assert [_pos(b) for b in save[SWA]] == [_pos(b) for b in notify[SWA]]
+
+
+@pytest.mark.parametrize(
+    ("local", "remote"),
+    [([0, 127, 0], [0, 127, 0]), ([0, 127, 0], None), (None, [0, 129, 0])],
+)
+def test_peer_window_reaches_accepted(local, remote):
+    moriio_common.validate_peer_window_reaches(local, remote)
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+def test_peer_window_reaches_differing_extra_retained_tokens_rejected():
+    # A producer without extra retained tokens and a decoder with two would
+    # start the sliding-window span one block apart (window 128, block 32,
+    # 192 tokens: block 2 against block 1); the handshake refuses the pair.
+    producer = _scheduler("kv_producer", extra_retained_tokens=0)
+    consumer = _scheduler("kv_consumer", lookahead=6, extra_retained_tokens=2)
+    assert producer._prompt_block_span(SWA, 192) != consumer._prompt_block_span(
+        SWA, 192
+    )
+    with pytest.raises(ValueError, match="sliding-window reach"):
+        moriio_common.validate_peer_window_reaches(
+            producer._group_window_reach, consumer._group_window_reach
+        )
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+@pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("case", ["read", "no_hma", "full_attention_only"])
+def test_write_load_backoff_off(kv_role, case):
+    # Without the switch, the backoff is off only where it does not apply:
+    # READ mode, the hybrid KV cache manager disabled, or no sliding window.
+    config = _v41_kv_cache_config()
+    if case == "full_attention_only":
+        config.kv_cache_groups = config.kv_cache_groups[:1]
+        config.transfer_groups = tuple(config.kv_cache_groups)
+    elif case == "read":
+        # READ mode does not support the ring (circular buffer) group.
+        config.kv_cache_groups = config.kv_cache_groups[:2]
+        config.transfer_groups = tuple(config.kv_cache_groups)
+    scheduler = moriio_connector.MoRIIOConnectorScheduler(
+        _vllm_config(
+            kv_role=kv_role,
+            lookahead=0,
+            prefill_context_kv_only=True,
+            read_mode=case == "read",
+            disable_hma=case == "no_hma",
+        ),
+        "engine",
+        config,
+    )
+    assert scheduler._write_load_backoff == 0

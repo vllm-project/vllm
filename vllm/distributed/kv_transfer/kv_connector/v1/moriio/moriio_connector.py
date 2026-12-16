@@ -65,6 +65,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     resolve_host_ip,
     set_role,
     supports_zero_submit_abort,
+    validate_peer_window_reaches,
     zmq_ctx,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
@@ -805,8 +806,9 @@ class MoRIIOConnectorScheduler:
         # attends to N - sliding_window: without extra retained tokens, one
         # position the decoder would read from the null block. Both peers cut
         # the transfer at N - 1 (_write_prompt_tokens). There is no switch for
-        # it: it follows from the mode and the KV cache groups alone, so the
-        # two peers cannot disagree on where the transfer ends.
+        # it: it follows from the mode and the KV cache groups, so peers with
+        # the same mode and hybrid-KV-cache-manager setting agree on it (the
+        # handshake checks the groups' sliding-window reaches).
         self._write_load_backoff = int(
             self.mode == MoRIIOMode.WRITE
             and not self._has_mamba
@@ -1585,7 +1587,10 @@ class MoRIIOConnectorScheduler:
 
     def _prompt_block_span(self, group: int, num_prompt_tokens: int) -> tuple[int, int]:
         """[start, end) of a transfer group's prompt blocks, the same on both
-        WRITE peers since it depends only on the prompt length and the group.
+        WRITE peers since it depends only on the prompt length, the group's
+        block size, its sliding-window reach and whether the hybrid KV cache
+        manager is on (the handshake rejects peers whose reaches differ:
+        validate_peer_window_reaches).
 
         Block tables are indexed by absolute token position (a sliding-window
         group pads its retired leading blocks with the null block), and the
@@ -2223,6 +2228,9 @@ class MoRIIOConnectorWorker:
         }
         # we transfer by layer, but store by kv cache group
         self.layer_to_group = dict(kv_cache_config.transfer_group_index_by_layer)
+        self.sliding_window_reaches = [
+            int(g.sliding_window_reach) for g in kv_cache_config.transfer_groups
+        ]
         self._transfer_layer_names = set(self.layer_to_group)
         self._single_kv_cache_group = len(kv_cache_config.kv_cache_groups) == 1
         attn_transfer_group_ids, mamba_transfer_group_ids = _split_kv_cache_group_kinds(
@@ -2738,6 +2746,10 @@ class MoRIIOConnectorWorker:
                     tp_size=self.world_size,
                     peer_tp_size=metadata.tp_size,
                 )
+                if self.mode == MoRIIOMode.WRITE:
+                    validate_peer_window_reaches(
+                        self.sliding_window_reaches, metadata.sliding_window_reaches
+                    )
             except ValueError as e:
                 raise HandshakeRefusedError(
                     f"Cannot transfer KV with {expected_engine_id}: {e}"
@@ -3313,6 +3325,7 @@ class MoRIIOConnectorWorker:
             dcp_size=self.dcp_size,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
             tp_size=self.world_size,
+            sliding_window_reaches=self.sliding_window_reaches,
         )
         ready_event = threading.Event()
         self._moriio_handshake_listener_t = threading.Thread(
