@@ -173,16 +173,20 @@ class SparseNCCLWeightTransferEngine(
             raise ValueError("use_load_plan is supported by the dense NCCL backend")
 
     def start_weight_update(self) -> None:
-        """No-op: sparse patches are applied in place, no layerwise reload."""
-        pass
+        """Sparse patches are applied in place, no layerwise reload."""
+        from vllm.model_executor.model_loader.reload import maybe_unwrap_lora
+
+        maybe_unwrap_lora(self.model)
 
     def finish_weight_update(self) -> None:
         """No layerwise reload; rebuild model-level derived state once."""
+        from vllm.model_executor.model_loader.reload import maybe_rewrap_lora
         from vllm.model_executor.model_loader.weight_utils import (
             finalize_model_weights,
         )
 
         finalize_model_weights(self.model)
+        maybe_rewrap_lora(self.model)
 
     def receive_weights(self, update_info: SparseNCCLWeightTransferUpdateInfo) -> None:
         """Receive sparse flat-index patches from the trainer and apply them."""
