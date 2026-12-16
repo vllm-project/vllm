@@ -130,8 +130,10 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         offsets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         assert key is not None
-        query = query.view(*query.shape[:-1], -1, self.head_size)
-        key = key.view(*key.shape[:-1], -1, self.head_size)
+        query = query.view(
+            *query.shape[:-1], query.shape[-1] // self.head_size, self.head_size
+        )
+        key = key.view(*key.shape[:-1], key.shape[-1] // self.head_size, self.head_size)
 
         if self.use_long_rope:
             k = self.original_max_position_embeddings
