@@ -123,7 +123,7 @@ tensor and a region of live memory; that record serves every later update. Only
 what a loader does as copies can be recorded: a name whose loader does
 anything else stays on the loader path (a *fallback*). The
 [NCCL](../../training/weight_updates/engines/nccl.md) engine with
-`use_load_plan`, [sharded RDT](../../training/weight_updates/engines/sharded_rdt.md),
+`use_load_plan`, [sharded](../../training/weight_updates/engines/sharded.md),
 [NCCL M2N](../../training/weight_updates/engines/m2n.md) and
 [sparse disk](../../training/weight_updates/engines/sparse_disk.md) use one.
 
