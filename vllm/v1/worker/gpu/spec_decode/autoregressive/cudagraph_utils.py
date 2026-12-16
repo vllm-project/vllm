@@ -66,11 +66,23 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 vllm_max_batch_size=self.max_num_reqs,
                 vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
             )
+            widths = sorted(set(dense_schedule) - {0, 1}, reverse=True)
+            # K comes from the unpadded batch. Several widths can share a
+            # graph size, and DP can pad to a size chosen by another rank.
+            reachable = None
+            if self.dp_size == 1:
+                reachable = {
+                    (desc, dense_schedule[n])
+                    for table in self._decode_descs.values()
+                    for n, desc in enumerate(table)
+                    if n > 0
+                }
             self._capture_descs = {
                 mode: [
                     SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=k)
                     for desc in descs
-                    for k in sorted(set(dense_schedule) - {0, 1}, reverse=True)
+                    for k in widths
+                    if reachable is None or (desc, k) in reachable
                 ]
                 for mode, descs in self._capture_descs.items()
             }
