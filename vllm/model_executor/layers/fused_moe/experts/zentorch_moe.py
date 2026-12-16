@@ -95,6 +95,10 @@ class ZentorchExpertsBase(mk.FusedMoEExpertsMonolithic):
         )
         if not supported:
             return supported, reason
+        # apply() hands the kernel only the activation name, so a model's
+        # clamp would be dropped without any error.
+        if moe_config.swiglu_limit is not None:
+            return False, "kernel does not support SwiGLU clamp"
         if moe_config.in_dtype != torch.bfloat16:
             return False, "kernel requires bfloat16 activations"
         # The grouped GEMM needs tokens spread over at least two experts, which

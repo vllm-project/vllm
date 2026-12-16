@@ -276,6 +276,25 @@ def test_zentorch_without_e2m1_is_declined(monkeypatch):
     ) == (False, "no E2M1")
 
 
+def test_swiglu_clamp_is_declined(monkeypatch):
+    """The kernel takes no clamp, so a clamped layer must not select it."""
+    monkeypatch.setattr(ZentorchExpertsMxfp4, "_supports_current_device", lambda: True)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.fused_moe.experts.zentorch_moe.is_zentorch_e2m1_supported",
+        lambda: (True, None),
+    )
+    moe_config = _make_moe_config(8, 128, 128, 4, torch.bfloat16, MoEActivation.SILU)
+    args = (kMxfp4Static, None, ZentorchExpertsMxfp4.activation_format())
+    supported, reason = ZentorchExpertsMxfp4.is_supported_config(
+        ZentorchExpertsMxfp4, moe_config, *args
+    )
+    assert supported, reason
+    moe_config.swiglu_limit = 7.0
+    assert ZentorchExpertsMxfp4.is_supported_config(
+        ZentorchExpertsMxfp4, moe_config, *args
+    ) == (False, "kernel does not support SwiGLU clamp")
+
+
 def test_auto_prefers_zen_cpu_over_cpu(monkeypatch):
     """ZEN_CPU has no --moe-backend name, so auto's order is its only route."""
     monkeypatch.setattr(mxfp4_oracle.current_platform, "is_cpu", lambda: True)
