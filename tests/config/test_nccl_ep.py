@@ -289,21 +289,31 @@ def test_nccl_ep_nested_group_modes_inherit_missing_fields(decode_overrides, exp
     assert (mode.decode.algorithm, mode.decode.layout) == expected
 
 
-def test_parallel_config_accepts_distinct_nccl_ep_modes_with_the_same_expert_format():
+def test_vllm_config_accepts_distinct_nccl_ep_modes_with_the_same_expert_format():
     overrides = {
         "prefill": {"algorithm": "ht", "layout": "flat"},
         "decode": {"algorithm": "ll", "layout": "rank_major"},
     }
-    config = ParallelConfig(
+    parallel_config = ParallelConfig(
         data_parallel_size=2,
         enable_expert_parallel=True,
         all2all_backend="nccl_ep",
         nccl_ep_config=overrides,
     )
-    config.resolve_nccl_ep_groups(max_num_batched_tokens=128, max_decode_tokens=32)
-    effective = config.resolved_nccl_ep_config
+    config = VllmConfig(
+        parallel_config=parallel_config,
+        scheduler_config=SchedulerConfig(
+            max_model_len=128,
+            is_encoder_decoder=False,
+            max_num_batched_tokens=128,
+            max_num_seqs=32,
+        ),
+    )
+    effective = config.parallel_config.resolved_nccl_ep_config
     assert effective is not None
     assert effective.prefill is not None and effective.decode is not None
+    assert effective.prefill.max_tokens_per_rank == 128
+    assert effective.decode.max_tokens_per_rank == 32
     assert (effective.prefill.algorithm, effective.prefill.layout) == ("ht", "flat")
     assert (effective.decode.algorithm, effective.decode.layout) == ("ll", "rank_major")
 

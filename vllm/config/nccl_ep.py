@@ -169,3 +169,29 @@ def resolve_nccl_ep_config(
     return replace(
         config, algorithm=algorithm, layout=layout, prefill=prefill, decode=decode
     )
+
+
+def resolve_nccl_ep_groups(
+    overrides: dict[str, object] | None,
+    *,
+    tp_size: int,
+    dp_size: int,
+    pcp_size: int,
+    use_ubatching: bool,
+    max_num_batched_tokens: int,
+    max_decode_tokens: int,
+) -> NcclEPAlgorithmLayout:
+    """Select prefill and decode Groups once the scheduler budget is known."""
+    # Resolve "auto" from the original options when a copy has a new budget.
+    mode = resolve_nccl_ep_config(overrides)
+    if (
+        "decode" not in (overrides or {})
+        and (mode.algorithm, mode.layout) == ("ll", "rank_major")
+        and tp_size == 1
+        and dp_size > 1
+        and pcp_size == 1
+        and not use_ubatching
+    ):
+        decode = NcclEPGroupConfig(algorithm=mode.algorithm, layout=mode.layout)
+        mode = replace(mode, decode=decode)
+    return mode.resolve_group_capacities(max_num_batched_tokens, max_decode_tokens)

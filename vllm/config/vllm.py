@@ -56,6 +56,7 @@ from .mamba import (
     prefill_backend_ssm_dtypes,
 )
 from .model import ModelConfig
+from .nccl_ep import resolve_nccl_ep_groups
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
 from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
@@ -2158,8 +2159,14 @@ class VllmConfig:
 
         self._set_max_num_scheduled_tokens()
 
-        if self.parallel_config.resolved_nccl_ep_config is not None:
-            self.parallel_config.resolve_nccl_ep_groups(
+        parallel_config = self.parallel_config
+        if parallel_config.resolved_nccl_ep_config is not None:
+            parallel_config.resolved_nccl_ep_config = resolve_nccl_ep_groups(
+                parallel_config.nccl_ep_config,
+                tp_size=parallel_config.tensor_parallel_size,
+                dp_size=parallel_config.data_parallel_size,
+                pcp_size=parallel_config.prefill_context_parallel_size,
+                use_ubatching=parallel_config.use_ubatching,
                 max_num_batched_tokens=self.scheduler_config.max_num_batched_tokens,
                 max_decode_tokens=(
                     self.scheduler_config.max_num_seqs * self.uniform_decode_query_len

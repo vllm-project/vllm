@@ -15,12 +15,8 @@ from torch.distributed import ProcessGroup, ReduceOp, Store
 
 import vllm.envs as envs
 from vllm.config.fault_tolerance import FaultToleranceConfig
-from vllm.config.nccl_ep import (
-    NcclEPAlgorithmLayout,
-    NcclEPGroupConfig,
-    resolve_nccl_ep_config,
-)
-from vllm.config.utils import CompileFactors, config, get_compile_factors, replace
+from vllm.config.nccl_ep import NcclEPAlgorithmLayout, resolve_nccl_ep_config
+from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.distributed.utils import cpu_all_reduce_
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
@@ -751,44 +747,13 @@ class ParallelConfig:
                 "LL/EXPERT_MAJOR uses BatchedExperts. The other modes use "
                 "PaddedStandard."
             )
-        ep_size = (
-            self.data_parallel_size
-            * self.tensor_parallel_size
-            * self.prefill_context_parallel_size
-        )
-        if not self.enable_expert_parallel or ep_size == 1:
+        if not self.enable_expert_parallel or self.expert_parallel_size == 1:
             raise ValueError(
                 "NCCL-EP requires expert parallelism over at least two ranks."
             )
         if self.use_ubatching and not self.enable_dbo:
             raise ValueError("NCCL-EP microbatching requires --enable-dbo.")
         self.resolved_nccl_ep_config = config
-
-    def resolve_nccl_ep_groups(
-        self, max_num_batched_tokens: int, max_decode_tokens: int
-    ) -> None:
-        """Resolve the prefill and decode Group settings for this instance."""
-        # Copies of VllmConfig can resolve "auto" again with a new token budget.
-        options = self.nccl_ep_config
-        mode = resolve_nccl_ep_config(options)
-        if (
-            "decode" not in (options or {})
-            and (mode.algorithm, mode.layout) == ("ll", "rank_major")
-            and self.tensor_parallel_size == 1
-            and self.data_parallel_size > 1
-            and self.prefill_context_parallel_size == 1
-            and not self.use_ubatching
-        ):
-            default_group = NcclEPGroupConfig(
-                algorithm=mode.algorithm, layout=mode.layout
-            )
-            mode = replace(
-                mode, prefill=mode.prefill or default_group, decode=default_group
-            )
-
-        self.resolved_nccl_ep_config = mode.resolve_group_capacities(
-            max_num_batched_tokens, max_decode_tokens
-        )
 
     @model_validator(mode="after")
     def _validate_parallel_config(self) -> Self:
@@ -844,14 +809,7 @@ class ParallelConfig:
                 )
             if not self.enable_expert_parallel:
                 raise ValueError("enable_expert_parallel must be True to use EPLB.")
-            # The EP group spans the TP x PCP x DP ranks. EPLB therefore needs
-            # TP, PCP, or DP > 1.
-            if (
-                self.tensor_parallel_size
-                * self.prefill_context_parallel_size
-                * self.data_parallel_size
-                <= 1
-            ):
+            if self.expert_parallel_size <= 1:
                 raise ValueError(
                     "EPLB requires tensor, prefill-context, or data parallelism, "
                     f"but got TP={self.tensor_parallel_size}, "
@@ -913,12 +871,7 @@ class ParallelConfig:
             num_logical_experts: The number of logical experts from the model.
 
         """
-        # The EP group spans the TP x PCP x DP ranks.
-        ep_size = (
-            self.tensor_parallel_size
-            * self.prefill_context_parallel_size
-            * self.data_parallel_size
-        )
+        ep_size = self.expert_parallel_size
         if self.enable_eplb and self.eplb_config.initial_placement is not None:
             from vllm.distributed.eplb import initial_placement
 
@@ -974,6 +927,15 @@ class ParallelConfig:
     def world_size_across_dp(self) -> int:
         """Process world size across TP, PCP, PP, and DP."""
         return self.world_size * self.data_parallel_size
+
+    @property
+    def expert_parallel_size(self) -> int:
+        """Number of ranks spanned by an EP group across DP, TP, and PCP."""
+        return (
+            self.data_parallel_size
+            * self.tensor_parallel_size
+            * self.prefill_context_parallel_size
+        )
 
     @property
     def pcp_shard_decode_requests(self) -> bool:
