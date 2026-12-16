@@ -61,9 +61,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8DynamicTensorSym,
     kFp8DynamicTokenSym,
+    kFp8Static128BlockE8M0Sym,
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
+    kMxfp4Static,
+    kMxfp6E2M3Static,
+    kMxfp6E3M2Static,
+    kMxfp8Static,
     weight_amax,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
@@ -117,6 +122,16 @@ def _fp8_quant_per_channel(weight: torch.Tensor, scale: torch.Tensor) -> torch.T
     return out
 
 
+# Weight formats with power-of-two (E8M0) scales.
+_POW2_SCALE_KEYS = (
+    kMxfp4Static,
+    kMxfp6E2M3Static,
+    kMxfp6E3M2Static,
+    kMxfp8Static,
+    kFp8Static128BlockE8M0Sym,
+)
+
+
 def _is_tp_sharded(layer: Module, *, reduces_output_dim: bool = True) -> bool:
     """Whether the weight is sharded along a dim its `amax` reduces over.
 
@@ -137,13 +152,6 @@ class OnlineLinearBase(OnlineRequantizationMixin, LinearMethodBase):
 
     uses_meta_device: bool = True
     activation_quant_key: QuantKey | None
-    # Whether the method may quantize a target lm_head, or a draft lm_head copy
-    # (packing a borrowed weight without modifying it).
-    supports_lm_head: bool = False
-    supports_lm_head_copy: bool = False
-    # Save the target lm_head's original weight for a drafter sharing it, see
-    # `lm_head.save_draft_source`. Set on the instance quantizing the head.
-    keep_lm_head_source: bool = False
 
     def __init__(self):
         super().__init__()
@@ -158,13 +166,6 @@ class OnlineLinearBase(OnlineRequantizationMixin, LinearMethodBase):
 
     def get_weight_for_quantization(self, layer: torch.nn.Module) -> torch.Tensor:
         if self.requantization_source is None:
-            if self.keep_lm_head_source:
-                # Local import: `lm_head` imports this module.
-                from vllm.model_executor.layers.quantization.online.lm_head import (
-                    save_draft_source,
-                )
-
-                save_draft_source(layer, layer.weight)
             return layer.weight
         weight = self.requantization_source.dequantize_weight(layer)
         if not isinstance(weight, torch.Tensor):
@@ -451,7 +452,6 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
     activation_quant_key: QuantKey | None = kFp8DynamicTokenSym
     accepts_activation_override = True
     supports_lm_head = True
-    supports_lm_head_copy = True
 
     def __init__(self, activation_quant_key: QuantKey | None = kFp8DynamicTokenSym):
         super().__init__()
@@ -856,16 +856,31 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
             device=w2.device,
         )
 
+        # Weights stored with power-of-two (E8M0) scales stay exact with
+        # power-of-two block scales. Fused shared experts come last and may be
+        # stored in another format than the routed experts.
+        shared_loader = getattr(layer, "shared_expert_online_loader", None)
+        pow2_routed = (
+            getattr(self.requantization_source, "weight_quant_key", None)
+            in _POW2_SCALE_KEYS
+        )
+        pow2_shared = (
+            shared_loader is not None and shared_loader.stored_key in _POW2_SCALE_KEYS
+        )
+        # Requantized layers with fused shared experts always have the loader.
+        num_shared = shared_loader.num_fused_shared_experts if shared_loader else 0
+        num_routed = num_experts - num_shared
         for expert in range(num_experts):
+            use_ue8m0 = pow2_routed if expert < num_routed else pow2_shared
             w13[expert], w13_scale[expert] = per_block_cast_to_fp8(
                 w13_weight[expert],
                 block_size=block_size,
-                use_ue8m0=False,
+                use_ue8m0=use_ue8m0,
             )
             w2[expert], w2_scale[expert] = per_block_cast_to_fp8(
                 w2_weight[expert],
                 block_size=block_size,
-                use_ue8m0=False,
+                use_ue8m0=use_ue8m0,
             )
 
         layer.weight_block_size = block_size

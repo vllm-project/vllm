@@ -1,21 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from typing import Literal
+
 import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig, replace
-from vllm.distributed.parallel_state import in_single_pp_stage
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.quantization.online.lm_head import (
-    DRAFT_LM_HEAD_PREFIX,
-    LMHeadCopySpec,
-    mark_no_reload,
-    pop_draft_source,
     quantized_lm_head_copy,
-    resolve_draft_lm_head_copy,
 )
 from vllm.model_executor.model_loader import get_model
-from vllm.model_executor.model_loader.reload.direct import reloads_directly
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.utils.mem_utils import device_memory_info
@@ -49,7 +44,7 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
 def share_target_lm_head(
     draft_model: nn.Module,
     target_lm_head: nn.Module | None,
-    quantization: LMHeadCopySpec | str | None,
+    quantization: Literal["fp8", "nvfp4"] | None,
     can_share: bool = True,
 ) -> nn.Module | None:
     """Install the target lm_head, or its quantized copy, on a drafter that
@@ -61,29 +56,20 @@ def share_target_lm_head(
         # The drafter built its own lm_head with this quantization.
         return None
     draft_lm_head = getattr(draft_model, "lm_head", None)
-    # The original head, if only the verifier's is quantized.
-    draft_source = pop_draft_source(target_lm_head)
-    head = draft_source if draft_source is not None else target_lm_head
     if not (
         can_share
-        and head is not None
-        and _should_share(draft_model, "has_own_lm_head", draft_lm_head, head)
+        and target_lm_head is not None
+        and _should_share(draft_model, "has_own_lm_head", draft_lm_head, target_lm_head)
     ):
         if quantization is not None:
             raise ValueError(
-                "A quantized drafter lm_head (quantization_config.draft_lm_head, "
-                "draft_lm_head_quantization, or a quantization_config.targets "
-                f"pattern for {DRAFT_LM_HEAD_PREFIX!r})"
-                " needs a drafter that shares the target lm_head."
+                "draft_lm_head_quantization needs a drafter that shares the "
+                "target lm_head."
             )
         return None
+    head = target_lm_head
     if quantization is not None:
-        head = quantized_lm_head_copy(
-            head, quantization, retain_source=draft_source is None
-        )
-    if draft_source is not None:
-        # Reloading either model cannot refresh the draft from this source.
-        mark_no_reload(target_lm_head, head)
+        head = quantized_lm_head_copy(target_lm_head, quantization)
     if draft_lm_head is not None:
         del draft_model.lm_head
     draft_model.lm_head = head
@@ -112,9 +98,6 @@ def maybe_share_target_embed(
         target_embed = target_embed.base_layer
     draft_embed = getattr(draft_inner, "embed_tokens", None)
 
-    if in_single_pp_stage() and not hasattr(draft_model, "has_own_embed_tokens"):
-        return
-
     if target_embed is None:
         if hasattr(draft_inner, "embed_tokens") and not getattr(
             draft_model, "has_own_embed_tokens", False
@@ -133,21 +116,15 @@ def maybe_share_target_embed(
 
 def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
     from vllm.compilation.backends import set_model_tag
-    from vllm.model_executor.layers.quantization.online.base import (
-        suppress_verify_head_quantization,
-    )
 
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     draft_model_config = speculative_config.draft_model_config
-    # The target's config carries the online quantization targets; the draft's
-    # overrides do not.
-    target_vllm_config = vllm_config
     vllm_config = speculative_config.apply_draft_overrides(vllm_config)
     draft_load_config = get_draft_load_config(vllm_config)
     if draft_load_config is not vllm_config.load_config:
         vllm_config = replace(vllm_config, load_config=draft_load_config)
-    with set_model_tag("eagle_head"), suppress_verify_head_quantization(vllm_config):
+    with set_model_tag("eagle_head"):
         eagle_model = get_model(
             vllm_config=vllm_config, model_config=draft_model_config
         )
@@ -162,15 +139,10 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
 
     maybe_share_target_embed(eagle_model, draft_inner, target_inner)
 
-    target_lm_head = get_target_lm_head(target_model, target_language_model)
     draft_head = share_target_lm_head(
         eagle_model,
-        target_lm_head,
-        resolve_draft_lm_head_copy(
-            target_vllm_config,
-            target_lm_head,
-            target_reloads_directly=reloads_directly(target_model),
-        ),
+        get_target_lm_head(target_model, target_language_model),
+        speculative_config.draft_lm_head_quantization,
     )
     if draft_head is not None:
         # MTP layers route logits through layer.shared_head.head, not

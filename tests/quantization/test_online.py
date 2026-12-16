@@ -31,13 +31,11 @@ from vllm.config.kernel import KernelConfig
 from vllm.config.load import LoadConfig
 from vllm.config.model import ModelConfig
 from vllm.config.quantization import (
-    DRAFT_LM_HEAD_PREFIX,
     QUANT_KEY_NAMES,
     QuantizationConfigArgs,
     QuantSpec,
     resolve_quantization_config,
 )
-from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.kernels import linear as linear_kernels
@@ -107,6 +105,7 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptNvFp4Config,
     ModelOptNvFp4FusedMoE,
 )
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.online.base import (
     OnlineQuantizationConfig,
 )
@@ -127,10 +126,6 @@ from vllm.model_executor.layers.quantization.online.int4 import (
     quantize_int4_per_group_sym,
 )
 from vllm.model_executor.layers.quantization.online.int8 import Int8OnlineMoEMethod
-from vllm.model_executor.layers.quantization.online.lm_head import (
-    _DRAFT_SOURCES,
-    resolve_draft_lm_head_copy,
-)
 from vllm.model_executor.layers.quantization.online.mxfp4 import (
     Mxfp4OnlineLinearMethod,
     Mxfp4OnlineMoEMethod,
@@ -828,47 +823,6 @@ def test_unquantized_checkpoint_config_without_weights_raises(
     _write_minimal_llama_config(tmp_path)
     with pytest.raises(ValueError, match="quantizes no weights"):
         ModelConfig(model=str(tmp_path), quantization_config=quantization_config)
-
-
-@pytest.mark.parametrize(
-    "quantization_config",
-    [
-        {"lm_head": "fp8_per_channel"},
-        {"targets": {"re:.*lm_head$": "fp8_per_channel"}},
-    ],
-    ids=["role", "target"],
-)
-def test_unquantized_checkpoint_verifier_head_recipe_selects_online(
-    tmp_path, quantization_config
-) -> None:
-    """A verifier lm_head weight recipe selects online quantization."""
-    _write_minimal_llama_config(tmp_path)
-    model_config = ModelConfig(
-        model=str(tmp_path), quantization_config=quantization_config
-    )
-    assert model_config.quantization == "online"
-
-
-@pytest.mark.parametrize(
-    "quantization_config",
-    [
-        {"draft_lm_head": "nvfp4_weight_only"},
-        {"targets": {DRAFT_LM_HEAD_PREFIX: "nvfp4_weight_only"}},
-    ],
-    ids=["role", "targets"],
-)
-def test_unquantized_checkpoint_draft_only_recipe_keeps_verifier(
-    tmp_path, quantization_config
-) -> None:
-    """A draft-only recipe leaves the verifier unquantized instead of raising."""
-    _write_minimal_llama_config(tmp_path)
-    model_config = ModelConfig(
-        model=str(tmp_path), quantization_config=quantization_config
-    )
-    assert model_config.quantization is None
-    args = model_config.quantization_config
-    assert isinstance(args, QuantizationConfigArgs)
-    assert args.draft_lm_head_recipe() is not None
 
 
 @pytest.mark.parametrize(
@@ -2826,7 +2780,7 @@ def test_online_quantization(
             assert not method.requantization_source_parameters
             assert layer.weight is not source_parameters["weight"]
             assert layer.weight_scale is not source_parameters["weight_scale"]
-            assert layer.weight_scale.shape[-1] == 1
+            assert layer.weight_scale.numel() == layer.output_size_per_partition
 
         monkeypatch.setattr(
             Fp8PtpcOnlineLinearMethod,
@@ -3176,34 +3130,56 @@ def test_online_quantization_targets_ignore_collision() -> None:
         config.resolve_quant_method_cls(LinearBase, "model.layers.0.self_attn.o_proj")
 
 
-_VERIFIER_HEAD = "language_model.lm_head"
-_PTPC = "fp8_per_channel"
-_PTPC_WEIGHT_ONLY = QuantSpec(weight="fp8_per_channel_static", activation=None)
-
-
 @pytest.mark.parametrize(
-    "kwargs,expected",
+    ("args", "expected"),
     [
-        ({"targets": {_VERIFIER_HEAD: _PTPC_WEIGHT_ONLY}}, "weight_only"),
-        ({"targets": {_VERIFIER_HEAD: _PTPC}}, "w8a8"),
-        ({"targets": {_VERIFIER_HEAD: "fp8_per_tensor"}}, "unsupported"),
-        ({"targets": {_VERIFIER_HEAD: "fp8_per_block"}}, "unsupported"),
-        ({"targets": {_VERIFIER_HEAD: "nvfp4_weight_only"}}, "unsupported"),
-        ({"lm_head": _PTPC_WEIGHT_ONLY}, "weight_only"),
-        ({"lm_head": _PTPC}, "w8a8"),
-        ({"lm_head": "nvfp4_weight_only"}, "unsupported"),
-        ({"linear": _PTPC}, None),
-        ({"targets": {"re:.*": "fp8_per_tensor"}}, None),
-        ({"targets": {"re:.*": _PTPC}, "ignore": [_VERIFIER_HEAD]}, None),
+        (
+            QuantizationConfigArgs(
+                targets={
+                    "lm_head": QuantSpec(
+                        weight="fp8_per_channel_static", activation=None
+                    )
+                }
+            ),
+            "weight_only",
+        ),
+        (QuantizationConfigArgs(targets={"lm_head": "fp8_per_channel"}), "w8a8"),
+        (QuantizationConfigArgs(targets={"lm_head": "fp8_per_tensor"}), "unsupported"),
+        (
+            QuantizationConfigArgs(targets={"lm_head": "fp8_per_block"}),
+            "unsupported",
+        ),
+        (quant_config_args(linear="fp8_per_channel"), None),
+        (QuantizationConfigArgs(targets={"re:.*": "fp8_per_tensor"}), None),
+        (
+            QuantizationConfigArgs(
+                targets={"re:.*": "fp8_per_channel"}, ignore=["lm_head"]
+            ),
+            None,
+        ),
+    ],
+    ids=[
+        "targets_weight_only_spec",
+        "targets_per_channel",
+        "targets_per_tensor",
+        "targets_per_block",
+        "linear_spec",
+        "broad_target",
+        "broad_target_ignored_head",
     ],
 )
-def test_online_quantization_lm_head(kwargs, expected) -> None:
-    config = OnlineQuantizationConfig(QuantizationConfigArgs(**kwargs))
+def test_online_quantization_lm_head_needs_explicit_target(
+    args: QuantizationConfigArgs, expected: str | None
+) -> None:
+    """The lm_head is quantized online only when a target names it; the
+    scheme is the one the linear layers use for that name."""
+    config = OnlineQuantizationConfig(args)
     if expected == "unsupported":
+        # Only per-channel FP8 is validated on the padded, sharded vocab.
         with pytest.raises(NotImplementedError, match="does not support the lm_head"):
-            config.resolve_quant_method_cls(ParallelLMHead, _VERIFIER_HEAD)
+            config.resolve_quant_method_cls(ParallelLMHead, "lm_head")
         return
-    resolved = config.resolve_quant_method_cls(ParallelLMHead, _VERIFIER_HEAD)
+    resolved = config.resolve_quant_method_cls(ParallelLMHead, "lm_head")
     if expected is None:
         assert resolved is None
         return
@@ -3218,13 +3194,29 @@ class _TestLMHead(ParallelLMHead):
         torch.nn.Module.__init__(self)
 
 
-@pytest.mark.skip_global_cleanup
-def test_online_lm_head_rejects_sequence_classification(default_vllm_config) -> None:
-    default_vllm_config.model_config = SimpleNamespace(convert_type="classify")
-    quant_config = Fp8Config(ignored_layers=["lm_head"])
-    quant_config.online_quantization_config = OnlineQuantizationConfig(
-        QuantizationConfigArgs(lm_head="fp8_per_channel")
+def test_online_resolve_quant_method_lm_head(default_vllm_config) -> None:
+    """An online target on an unquantized lm_head selects weight-only PTPC."""
+    from vllm.model_executor.layers.quantization import resolve_quant_method
+
+    default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    quant_config = SimpleNamespace(
+        online_quantization_config=OnlineQuantizationConfig(
+            QuantizationConfigArgs(
+                targets={
+                    "lm_head": QuantSpec(
+                        weight="fp8_per_channel_static", activation=None
+                    )
+                }
+            )
+        ),
+        packed_modules_mapping={},
+        get_quant_method=lambda *_: UnquantizedEmbeddingMethod(),
     )
+    method = resolve_quant_method(quant_config, _TestLMHead(), "lm_head")
+    assert isinstance(method, Fp8PtpcOnlineLinearMethod)
+    assert method.activation_quant_key is None
+    # The seq-cls adapters index `lm_head.weight` by token id.
+    default_vllm_config.model_config.convert_type = "classify"
     with pytest.raises(NotImplementedError, match="sequence classification"):
         resolve_quant_method(quant_config, _TestLMHead(), "lm_head")
 
@@ -3247,187 +3239,6 @@ def test_online_ptpc_activation_override(default_vllm_config) -> None:
     )
     with pytest.raises(NotImplementedError, match="activation override"):
         OnlineQuantizationConfig(args).resolve_quant_method_cls(_TestLinear, "linear")
-
-
-@pytest.fixture
-def draft_lm_head_config(default_vllm_config, tmp_path):
-    _write_minimal_llama_config(tmp_path)
-    config = default_vllm_config
-
-    def configure(args=None, *, alias=None):
-        config.model_config = ModelConfig(
-            model=str(tmp_path), dtype="bfloat16", quantization_config=args
-        )
-        config.quant_config = VllmConfig._get_quantization_config(
-            config.model_config, LoadConfig()
-        )
-        config.speculative_config = SpeculativeConfig(
-            method="eagle",
-            model=str(tmp_path),
-            num_speculative_tokens=1,
-            target_model_config=config.model_config,
-            target_parallel_config=config.parallel_config,
-            draft_lm_head_quantization=alias,
-        )
-        return config
-
-    return configure
-
-
-@pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize("field", ["linear", "moe", "lm_head", "draft_lm_head"])
-@pytest.mark.parametrize("recipe", ["fp8_per_channel", None], ids=["recipe", "null"])
-def test_lm_head_targets_are_exclusive_with_role_fields(field, recipe) -> None:
-    with pytest.raises(ValueError, match=rf"mutually exclusive with .*\.{field}\b"):
-        QuantizationConfigArgs(targets={}, **{field: recipe})
-
-
-@pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"draft_lm_head": _PTPC},
-        {"lm_head": _PTPC, "draft_lm_head": None},
-        {"targets": {DRAFT_LM_HEAD_PREFIX: _PTPC}},
-    ],
-    ids=["role", "role-null", "targets"],
-)
-def test_draft_lm_head_rejects_conflicting_options(
-    draft_lm_head_config, kwargs
-) -> None:
-    config = draft_lm_head_config(QuantizationConfigArgs(**kwargs), alias="nvfp4")
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        config.verify_draft_lm_head_config()
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        resolve_draft_lm_head_copy(config, None)
-
-
-_NVFP4 = "nvfp4_weight_only"
-_FP8_COPY = (Fp8PtpcOnlineLinearMethod, kFp8DynamicTokenSym)
-_NVFP4_COPY = (Nvfp4WeightOnlyOnlineLinearMethod, None)
-
-
-@pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize(
-    "kwargs,alias,direct_reload,expected",
-    [
-        ({"draft_lm_head": _PTPC}, None, False, _FP8_COPY),
-        ({"targets": {DRAFT_LM_HEAD_PREFIX: _PTPC}}, None, False, _FP8_COPY),
-        ({}, "fp8", False, _FP8_COPY),
-        ({"draft_lm_head": _NVFP4}, None, False, _NVFP4_COPY),
-        ({"targets": {DRAFT_LM_HEAD_PREFIX: _NVFP4}}, None, False, _NVFP4_COPY),
-        ({}, "nvfp4", False, _NVFP4_COPY),
-        ({"targets": {"re:.*self_attn.*": _PTPC}}, None, False, None),
-        (
-            {"targets": {DRAFT_LM_HEAD_PREFIX: "fp8_per_tensor"}},
-            None,
-            False,
-            "cannot quantize a drafter lm_head",
-        ),
-        ({"draft_lm_head": _PTPC}, None, True, "VLLM_RELOAD_MODE=direct"),
-    ],
-    ids=[
-        "fp8-role",
-        "fp8-target",
-        "fp8-legacy",
-        "nvfp4-role",
-        "nvfp4-target",
-        "nvfp4-legacy",
-        "unmatched",
-        "unsupported-recipe",
-        "direct-reload",
-    ],
-)
-def test_resolve_draft_lm_head_copy(
-    draft_lm_head_config, monkeypatch, kwargs, alias, direct_reload, expected
-) -> None:
-    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct" if direct_reload else "layerwise")
-    args = QuantizationConfigArgs(**kwargs) if kwargs else None
-    config = draft_lm_head_config(args, alias=alias)
-    if isinstance(expected, str):
-        with pytest.raises(NotImplementedError, match=expected):
-            resolve_draft_lm_head_copy(config, None)
-        return
-    if expected is None:
-        assert resolve_draft_lm_head_copy(config, None) is None
-        return
-    assert config.model_config.quantization is None
-    head = ParallelLMHead(
-        32, 32, quant_config=config.quant_config, disable_tp=True, prefix="lm_head"
-    )
-    spec = resolve_draft_lm_head_copy(config, head)
-    assert isinstance(head.quant_method, UnquantizedEmbeddingMethod)
-    assert spec and (spec.method_cls, spec.activation_quant_key) == expected
-    assert spec.build() is not spec.build()
-
-
-@pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize(
-    "supports_fp8,expected_activation",
-    [(True, kFp8DynamicTokenSym), (False, None)],
-    ids=["fp8-gemms", "no-fp8-gemms"],
-)
-def test_legacy_fp8_alias_follows_platform_fp8_gemms(
-    draft_lm_head_config, monkeypatch, supports_fp8, expected_activation
-) -> None:
-    """The legacy `fp8` alias is weight-only where FP8 GEMMs are unavailable,
-    so it keeps working on GPUs such as SM80/SM86 (#69177)."""
-    from vllm.model_executor.layers.quantization.online import lm_head as online_lm_head
-
-    monkeypatch.setattr(
-        online_lm_head,
-        "current_platform",
-        SimpleNamespace(supports_fp8=lambda: supports_fp8),
-    )
-    config = draft_lm_head_config(None, alias="fp8")
-    spec = resolve_draft_lm_head_copy(config, None)
-    assert spec is not None
-    assert spec.method_cls is Fp8PtpcOnlineLinearMethod
-    assert spec.activation_quant_key is expected_activation
-    assert spec.build().activation_quant_key is expected_activation
-
-
-@pytest.mark.skipif(
-    not current_platform.supports_fp8(),
-    reason="requires native FP8 for verifier packing",
-)
-@pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize("policy", ["shared-pattern", "packed-only", "retained-bf16"])
-@override_parallel_groups(SingleRankGroup())
-def test_draft_lm_head_source_weight_policy(draft_lm_head_config, policy) -> None:
-    prefix = _VERIFIER_HEAD
-    if policy == "retained-bf16":
-        args = QuantizationConfigArgs(
-            lm_head="fp8_per_channel", draft_lm_head="nvfp4_weight_only"
-        )
-    else:
-        targets = (
-            {"re:.*lm_head$": "fp8_per_channel"}
-            if policy == "shared-pattern"
-            else {prefix: _PTPC, DRAFT_LM_HEAD_PREFIX: _PTPC}
-        )
-        args = QuantizationConfigArgs(targets=targets)
-    config = draft_lm_head_config(args)
-    with torch.device(DEVICE), set_default_torch_dtype(torch.bfloat16):
-        head = ParallelLMHead(
-            64, 512, quant_config=config.quant_config, disable_tp=True, prefix=prefix
-        )
-        record_metadata_for_reloading(head)
-        initialize_layerwise_reload(head)
-        weight = torch.ones(64, 512)
-        head.weight.weight_loader(head.weight, weight)
-        finalize_layerwise_processing(head, config.model_config)
-    assert head.weight.dtype != torch.bfloat16
-    if policy == "shared-pattern":
-        assert resolve_draft_lm_head_copy(config, head) is None
-    elif policy == "packed-only":
-        with pytest.raises(NotImplementedError, match="quantized target lm_head"):
-            resolve_draft_lm_head_copy(config, head)
-    else:
-        original = _DRAFT_SOURCES.get(head)
-        assert original is not None and torch.equal(original.weight, weight)
-        spec = resolve_draft_lm_head_copy(config, head)
-        assert spec and spec.method_cls is Nvfp4WeightOnlyOnlineLinearMethod
 
 
 def test_online_quantization_targets_reject_unsupported_layer() -> None:
@@ -4454,9 +4265,9 @@ def test_mxfp4_dequant_matches_reference(reference) -> None:
     weight = torch.randint(
         0, 256, (4, 256, 512), dtype=torch.uint8, device=device, generator=gen
     )
-    # Every finite E8M0 scale; 255 is NaN.
+    # Every E8M0 scale whose values fit bf16: 255 is NaN, 253 and 254 overflow.
     scale = torch.randint(
-        0, 255, (4, 256, 32), dtype=torch.uint8, device=device, generator=gen
+        0, 253, (4, 256, 32), dtype=torch.uint8, device=device, generator=gen
     )
 
     out = dequantize_mxfp4_e8m0(weight, scale, torch.bfloat16)
@@ -4471,6 +4282,168 @@ def test_mxfp4_dequant_matches_reference(reference) -> None:
     else:
         ref = _ocp_mxfp4_to_bf16(weight, scale)
     assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+def test_mxfp4_dequant_rejects_nan_scale_and_overflow(out_dtype) -> None:
+    # 0.5 everywhere at the largest finite E8M0 scale still fits.
+    weight = torch.full((1, 16), 0x11, dtype=torch.uint8)
+    scale = torch.full((1, 1), 254, dtype=torch.uint8)
+    out = dequantize_mxfp4_e8m0(weight, scale, out_dtype)
+    assert torch.equal(out.bfloat16(), _ocp_mxfp4_to_bf16(weight, scale))
+
+    weight[0, 0] = 0x77  # 6 * 2**127
+    with pytest.raises(ValueError, match="overflow"):
+        dequantize_mxfp4_e8m0(weight, scale, out_dtype)
+    scale[0, 0] = 255
+    with pytest.raises(ValueError, match="NaN"):
+        dequantize_mxfp4_e8m0(weight, scale, out_dtype)
+
+
+@pytest.mark.parametrize(
+    ("fp8_dtype", "fp8_max"),
+    [(torch.float8_e4m3fn, 448.0), (torch.float8_e4m3fnuz, 224.0)],
+)
+def test_block_fp8_ue8m0_cast_keeps_mxfp4_exact(
+    fp8_dtype, fp8_max, monkeypatch
+) -> None:
+    """Power-of-two block scales keep MXFP4 values exact when the E8M0 scales in
+    a 128x128 block span at most 2**14."""
+    from vllm.utils import deep_gemm
+
+    monkeypatch.setattr(deep_gemm.current_platform, "fp8_dtype", lambda: fp8_dtype)
+    monkeypatch.setattr(deep_gemm, "get_fp8_min_max", lambda: (-fp8_max, fp8_max))
+    gen = torch.Generator().manual_seed(0)
+    weight = torch.randint(0, 256, (288, 128), dtype=torch.uint8, generator=gen)
+    scale = torch.randint(113, 128, (288, 8), dtype=torch.uint8, generator=gen)
+    weight[0, 0], scale[0, 0] = 0x77, 127  # 6, the block maximum
+    weight[1, 0], scale[1, 0] = 0x01, 113  # 0.5 * 2**-14, the smallest value
+    # A TP shard of 288 channels, zero-padded to 384.
+    values = torch.zeros(384, 256, dtype=torch.bfloat16)
+    values[:288] = dequantize_mxfp4_e8m0(weight, scale, torch.bfloat16)
+
+    quantized, block_scale = deep_gemm.per_block_cast_to_fp8.__wrapped__(
+        values, [128, 128], use_ue8m0=True
+    )
+
+    assert quantized.dtype == fp8_dtype and block_scale.shape == (3, 2)
+    assert torch.all(torch.frexp(block_scale).mantissa == 0.5)
+    restored = quantized.float().view(3, 128, 2, 128) * block_scale[:, None, :, None]
+    assert torch.equal(restored.view(384, 256), values.float())
+
+
+# 192 is not a multiple of the 128 block: the shard is zero-padded to 256.
+@pytest.mark.parametrize("intermediate_size", [256, 192])
+@pytest.mark.parametrize("source_key", [kMxfp4Static, None], ids=["mxfp4", "unknown"])
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_online_block_fp8_moe_keeps_mxfp4_values(
+    source_key, intermediate_size, default_vllm_config
+) -> None:
+    """MXFP4 experts targeted by `fp8_per_block` keep every value when the E8M0
+    scales of a 128x128 block span at most 2**14 (113 to 127). A source without
+    a power-of-two weight key takes the regular block cast."""
+    # Triton keeps the natural weight layout, so values compare directly.
+    default_vllm_config.kernel_config = KernelConfig(moe_backend="triton")
+    quant_config = Mxfp4Config()
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        quant_config_args(moe="fp8_per_block")
+    )
+    num_experts, hidden_size = 3, 256
+    torch.manual_seed(0)
+    with torch.device(DEVICE):
+        layer = FusedMoEFactory(
+            num_experts=num_experts,
+            top_k=2,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            params_dtype=torch.bfloat16,
+            quant_config=quant_config,
+            prefix="model.layers.0.mlp.experts",
+        ).routed_experts
+        method = layer.quant_method
+        assert isinstance(method, Fp8PerBlockOnlineMoEMethod)
+        assert isinstance(method.requantization_source, Mxfp4MoEMethod)
+        assert method.requantization_source.weight_quant_key == kMxfp4Static
+        method.requantization_source.weight_quant_key = source_key
+        _materialize_requantization_source(layer)
+
+        source = {}
+        for name in ("w13", "w2"):
+            weight = getattr(layer, f"{name}_weight")
+            scale = getattr(layer, f"{name}_weight_scale")
+            weight.data.copy_(torch.randint(0, 256, weight.shape, dtype=torch.uint8))
+            scale.data.copy_(torch.randint(113, 128, scale.shape, dtype=torch.uint8))
+            source[name] = (weight.data.cpu(), scale.data.cpu())
+        method.process_weights_after_loading(layer)
+
+    # The source parameters are released once requantized.
+    assert not hasattr(layer, "w13_weight_scale")
+    assert not hasattr(layer, "w2_weight_scale")
+    for name in ("w13", "w2"):
+        weight = getattr(layer, f"{name}_weight")
+        assert weight.dtype == current_platform.fp8_dtype()
+        scale = getattr(layer, f"{name}_weight_scale_inv").double().cpu()
+        pow2 = torch.all(torch.frexp(scale).mantissa == 0.5)
+        if source_key is None:
+            assert not pow2
+            continue
+        assert pow2
+        scale = scale.repeat_interleave(128, dim=1).repeat_interleave(128, dim=2)
+        restored = weight.double().cpu() * scale
+        if name == "w13":
+            restored = restored.unflatten(1, (2, -1))
+        assert not restored[:, :, intermediate_size:].any()
+        reference = _ocp_mxfp4_to_bf16(*source[name]).double()
+        restored = restored[:, :, :intermediate_size].reshape(reference.shape)
+        assert torch.equal(restored, reference)
+
+
+@pytest.mark.parametrize(
+    "routed_key, shared_key",
+    [(kMxfp4Static, None), (None, kMxfp8Static), (kMxfp4Static, kMxfp8Static)],
+)
+def test_online_block_fp8_moe_pow2_cast_follows_weight_keys(
+    routed_key, shared_key, monkeypatch
+) -> None:
+    """Routed experts take the power-of-two cast by the source's weight key, the
+    fused shared expert (last) by the key it is stored with."""
+    from vllm.model_executor.layers.quantization.online import fp8 as online_fp8
+
+    monkeypatch.setattr(
+        online_fp8,
+        "per_block_cast_to_fp8",
+        online_fp8.per_block_cast_to_fp8.__wrapped__,
+    )
+    torch.manual_seed(0)
+    w13 = torch.randn(3, 256, 128, device="cpu")
+    w2 = torch.randn(3, 128, 128, device="cpu")
+    method = Fp8PerBlockOnlineMoEMethod.__new__(Fp8PerBlockOnlineMoEMethod)
+    method.moe = SimpleNamespace(w13_num_shards=2)
+    method.weight_block_size = [128, 128]
+    method.requantization_source = SimpleNamespace(weight_quant_key=routed_key)
+    monkeypatch.setattr(method, "get_weights_for_quantization", lambda _: (w13, w2))
+    monkeypatch.setattr(method, "_zero_padding", lambda *_: None)
+    monkeypatch.setattr(method, "release_requantization_source_weights", lambda _: None)
+    kernel_args = []
+    monkeypatch.setattr(
+        method, "_setup_kernel", lambda *args, **_: kernel_args.extend(args)
+    )
+    layer = SimpleNamespace(
+        local_num_experts=3,
+        shared_expert_online_loader=SimpleNamespace(
+            stored_key=shared_key, num_fused_shared_experts=1
+        ),
+    )
+
+    method.process_weights_after_loading(layer)
+
+    _, _, _, w13_scale, w2_scale = kernel_args
+
+    expected = [routed_key is not None] * 2 + [shared_key is not None]
+    for scale in (w13_scale, w2_scale):
+        pow2 = (torch.frexp(scale).mantissa == 0.5).flatten(1).all(dim=1)
+        assert pow2.tolist() == expected
 
 
 @requires_aiter_gfx942

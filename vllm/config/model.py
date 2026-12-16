@@ -22,10 +22,7 @@ from vllm.config.multimodal import (
     MultiModalConfig,
 )
 from vllm.config.pooler import POOLER_CONFIG_LOG_FIELDS, PoolerConfig
-from vllm.config.quantization import (
-    DRAFT_LM_HEAD_PREFIX,
-    QuantizationConfigArgs,
-)
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.scheduler import RunnerType
 from vllm.config.utils import (
     CompileFactors,
@@ -88,21 +85,15 @@ logger = init_logger(__name__)
 
 
 def _quantizes_weights(args: QuantizationConfigArgs | None) -> bool:
-    """Whether `args` quantizes any verifier weights (not only activations).
-
-    A draft-only recipe (`draft_lm_head` or a `draft_model.lm_head` target)
-    copies the head for the drafter and leaves the verifier unquantized, so it
-    does not count here.
-    """
+    """Whether `args` quantizes any weights (not only activations)."""
     return args is not None and (
         any(
             spec is not None and spec.weight is not None
-            for spec in (args.linear, args.moe, args.lm_head)
+            for spec in (args.linear, args.moe)
         )
         or any(
-            name != DRAFT_LM_HEAD_PREFIX
-            and (isinstance(target, str) or target.weight is not None)
-            for name, target in (args.targets or {}).items()
+            isinstance(target, str) or target.weight is not None
+            for target in (args.targets or {}).values()
         )
     )
 
@@ -1519,7 +1510,6 @@ class ModelConfig:
             # `override_quantization_method` method) must be checked in order
             # of preference (this is particularly important for GPTQ).
             overrides = [
-                "inkling2",
                 "auto_gptq",
                 "gptq",
                 "gptq_marlin",
@@ -1615,23 +1605,14 @@ class ModelConfig:
             online_args = resolve_quantization_config(
                 "online", self.quantization_config
             )
-            # A draft-only recipe still changes the drafter, but it must not
-            # select an online loader for the verifier.
-            has_online_weights = _quantizes_weights(online_args)
-            has_draft_copy = (
-                online_args is not None
-                and online_args.draft_lm_head_recipe() is not None
-            )
-            if not has_online_weights and not has_draft_copy:
+            if not _quantizes_weights(online_args):
                 raise ValueError(
                     "quantization_config quantizes no weights and the checkpoint "
                     "is not quantized, so it would have no effect. Give a weight "
-                    "spec in `linear`, `moe`, `lm_head` or `targets`, or set "
-                    "`quantization`."
+                    "spec in `linear`, `moe` or `targets`, or set `quantization`."
                 )
+            self.quantization = "online"
             self.quantization_config = online_args
-            if has_online_weights:
-                self.quantization = "online"
 
         if self.quantization is not None:
             if self.quantization not in supported_quantization:
@@ -1642,8 +1623,7 @@ class ModelConfig:
             online_args = resolve_quantization_config(
                 self.quantization, self.quantization_config
             )
-            # Activation-only overrides and draft-only recipes do not replace
-            # verifier checkpoint weights.
+            # Activation-only overrides do not replace checkpoint weights.
             has_online_weights = _quantizes_weights(online_args)
             quant_cls = me_quant.get_quantization_config(self.quantization)
             # Without checkpoint metadata, mxfp4/mxfp8 may still be online
@@ -2306,12 +2286,13 @@ class ModelConfig:
         return mrope_num_dims(self.hf_config)
 
     @property
-    def is_multimodal_model(self) -> bool:
-        return self.multimodal_config is not None
+    def hf_config_revision(self) -> str | None:
+        """Revision of the repo the HF config is loaded from."""
+        return self._hf_config_revision or self.revision
 
     @property
-    def is_multimodal_raw_input_only_model(self) -> bool:
-        return self._model_info.supports_multimodal_raw_input_only
+    def is_multimodal_model(self) -> bool:
+        return self.multimodal_config is not None
 
     @property
     def supports_multimodal_inputs(self) -> bool:
@@ -2379,12 +2360,6 @@ class ModelConfig:
         """For a speculative decoding draft model, the config class of the
         speculator it's for, if it declares one (see `SpeculativeDraftModel`)."""
         return self._model_info.speculator_config_class
-
-    @property
-    def may_use_target_embed(self) -> bool:
-        """For a speculative decoding draft model, whether it may reuse the
-        target's input embedding under pipeline parallelism."""
-        return self._model_info.may_use_target_embed
 
     @property
     def supports_replayssm(self) -> bool:
@@ -2940,9 +2915,9 @@ def _get_and_verify_max_len(
             # loading HF config
             rope_type = rp["rope_type"]
 
-            # YaRN variants leave max_position_embeddings already scaled, as
-            # Transformers' _compute_yarn_parameters assumes, so `factor` must
-            # not be applied to it again.
+            # YaRN variants and proportional RoPE leave max_position_embeddings
+            # already scaled, as Transformers assumes, so `factor` must not be
+            # applied to it again.
             if rope_type not in (
                 "su",
                 "longrope",
@@ -2950,6 +2925,7 @@ def _get_and_verify_max_len(
                 "yarn",
                 "deepseek_yarn",
                 "deepseek_llama_scaling",
+                "proportional",
             ):
                 # NOTE: rope_type == "default" does not define factor https://github.com/huggingface/transformers/blob/v4.45.2/src/transformers/modeling_rope_utils.py
                 # NOTE: This assumes all layer types have the same scaling factor.

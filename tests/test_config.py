@@ -52,7 +52,7 @@ from vllm.config.kernel import IrOpPriorityConfig
 from vllm.config.load import LoadConfig
 from vllm.config.mamba import MambaBackendEnum
 from vllm.config.profiler import ProfilerConfig
-from vllm.config.quantization import DRAFT_LM_HEAD_PREFIX, QuantizationConfigArgs
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
 from vllm.config.utils import get_field, hash_config, is_runtime_default
 from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG, OptimizationLevel
@@ -145,9 +145,6 @@ def test_dspark_adaptive_verification_separates_graph_cache():
     [
         ("MuseSparkDSparkModel", "draft_lm_head_quantization", "nvfp4"),
         ("Qwen3DSparkModel", "draft_lm_head_quantization", "fp8"),
-        ("Inkling2DSparkModel", "draft_lm_head_quantization", "fp8"),
-        ("Inkling2DSparkModel", "draft_lm_head", "fp8_per_channel"),
-        ("Inkling2DSparkModel", "targets", {DRAFT_LM_HEAD_PREFIX: "fp8_per_channel"}),
         # Per-tensor FP8 is refused for the Muse Spark draft.
         ("MuseSparkDSparkModel", "quantization", "fp8"),
         ("MuseSparkDSparkModel", "quantization", "fp8_per_tensor"),
@@ -166,16 +163,12 @@ def test_dspark_refuses_unsupported_draft_quantization(architecture, field, valu
         ),
         target_model_config=SimpleNamespace(hf_config=hf_config, architectures=[]),
         dspark_draft_topk=None,
+        use_confidence_head=None,
         quantization=None,
         draft_lm_head_quantization=None,
         num_speculative_tokens=7,
     )
-    if field in ("draft_lm_head", "targets"):
-        spec.target_model_config.quantization_config = QuantizationConfigArgs(
-            **{field: value}
-        )
-    else:
-        setattr(spec, field, value)
+    setattr(spec, field, value)
     with pytest.raises(ValueError, match=field):
         DSparkSpeculatorConfig.apply_options(spec)
 
@@ -278,7 +271,8 @@ def test_triton_replayssm_spec_decode_validates_config(
     ),
     [
         (0, MambaBackendEnum.TRITON, False, 32, 1.0, None),
-        (2, MambaBackendEnum.TRITON, False, 16, 1.0, "speculative decoding"),
+        (3, MambaBackendEnum.TRITON, False, 16, 1.0, None),
+        (8, MambaBackendEnum.TRITON, False, 16, 1.0, "at most 8 tokens"),
         (0, MambaBackendEnum.FLASHINFER, False, 16, 1.0, "--mamba-backend triton"),
         (0, MambaBackendEnum.TRITON, True, 16, 1.0, "stochastic-rounding"),
         (0, MambaBackendEnum.TRITON, False, 64, 1.0, "--replayssm-buffer-len <= 32"),
@@ -287,6 +281,7 @@ def test_triton_replayssm_spec_decode_validates_config(
     ids=[
         "stp",
         "spec",
+        "spec-window",
         "flashinfer",
         "stochastic-rounding",
         "long-buffer",
@@ -1110,7 +1105,9 @@ def test_hisparse_requires_hisparse_connector(
         "get_hisparse_backend_cls",
         lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
     )
-    with pytest.raises(ValueError, match="requires a KV transfer config"):
+    with pytest.raises(
+        ValueError, match="requires hisparse_config.auto_total_host_mem_gib"
+    ):
         VllmConfig(
             attention_config=AttentionConfig(hisparse_config=HiSparseConfig()),
             cache_config=CacheConfig(kv_offloading_size=kv_offloading_size),
@@ -1178,6 +1175,135 @@ def test_hisparse_connector_implies_attention_config(monkeypatch, kv_transfer_co
         ),
     )
     assert isinstance(config.attention_config.hisparse_config, HiSparseConfig)
+
+
+def _hisparse_vllm_config(monkeypatch, **kwargs) -> VllmConfig:
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    return VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_model_len=2048,
+            is_encoder_decoder=False,
+            disable_hybrid_kv_cache_manager=False,
+        ),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "enable_prefix_caching,connectors",
+    [
+        (True, ["HiSparseConnector", "OffloadingConnector"]),
+        (False, ["HiSparseConnector"]),
+    ],
+)
+def test_hisparse_auto_total_host_mem_gib_builds_connectors(
+    monkeypatch, enable_prefix_caching, connectors
+):
+    config = _hisparse_vllm_config(
+        monkeypatch,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(auto_total_host_mem_gib=64)
+        ),
+        cache_config=CacheConfig(enable_prefix_caching=enable_prefix_caching),
+    )
+
+    built = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    assert [c["kv_connector"] for c in built] == connectors
+    assert built[0]["kv_connector_extra_config"] == {"host_pool_gib": 64}
+
+
+@pytest.mark.parametrize(
+    "kv_transfer_config",
+    [
+        KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"backends": ["UCX"]},
+        ),
+        KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={
+                "connectors": [
+                    {
+                        "kv_connector": "NixlConnector",
+                        "kv_role": "kv_consumer",
+                        "kv_connector_extra_config": {"backends": ["UCX"]},
+                    }
+                ]
+            },
+        ),
+    ],
+    ids=["single", "multi-connector"],
+)
+def test_hisparse_auto_total_host_mem_gib_composes_with_pd_connector(
+    monkeypatch, kv_transfer_config
+):
+    config = _hisparse_vllm_config(
+        monkeypatch,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(auto_total_host_mem_gib=64)
+        ),
+        kv_transfer_config=kv_transfer_config,
+    )
+
+    kv_transfer_config = config.kv_transfer_config
+    built = kv_transfer_config.kv_connector_extra_config["connectors"]
+    assert kv_transfer_config.kv_connector == "MultiConnector"
+    assert kv_transfer_config.kv_connector_module_path is None
+    assert kv_transfer_config.kv_role == "kv_consumer"
+    assert [c["kv_connector"] for c in built] == [
+        "NixlConnector",
+        "HiSparseConnector",
+        "OffloadingConnector",
+    ]
+    assert built[0]["kv_role"] == "kv_consumer"
+    assert built[0]["kv_connector_extra_config"] == {"backends": ["UCX"]}
+
+
+@pytest.mark.parametrize(
+    "kv_connector,extra_config",
+    [
+        ("HiSparseConnector", {"host_pool_gib": 128}),
+        ("OffloadingConnector", {"cpu_bytes_to_use": 1 << 30}),
+    ],
+)
+def test_hisparse_auto_total_host_mem_gib_rejects_configured_hisparse_or_offload(
+    monkeypatch, kv_connector, extra_config
+):
+    with pytest.raises(ValueError, match="adds HiSparse's connectors itself"):
+        _hisparse_vllm_config(
+            monkeypatch,
+            attention_config=AttentionConfig(
+                hisparse_config=HiSparseConfig(auto_total_host_mem_gib=64)
+            ),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector=kv_connector,
+                kv_role="kv_both",
+                kv_connector_extra_config=extra_config,
+            ),
+        )
+
+
+def test_hisparse_explicit_config_without_indexer_offload_warns(
+    monkeypatch, caplog_vllm
+):
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="HiSparseConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"host_pool_gib": 128},
+    )
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        config = _hisparse_vllm_config(
+            monkeypatch, kv_transfer_config=kv_transfer_config
+        )
+
+    assert config.kv_transfer_config.kv_connector == "HiSparseConnector"
+    assert "nothing offloads its indexer cache" in caplog_vllm.text
 
 
 def test_hisparse_connector_preserves_explicit_attention_config(monkeypatch):
@@ -1312,6 +1438,9 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("DeepseekV32MTPModel", True, True),
         ("GlmMoeDsaForCausalLM", False, True),
         ("GlmMoeDsaForCausalLM", True, True),
+        ("Glm5NextForCausalLM", False, True),
+        ("Glm5NextForConditionalGeneration", False, True),
+        ("Glm5NextMTPModel", False, True),
         ("Qwen4ExpForCausalLM", False, True),
         ("Qwen4ExpForCausalLM", True, True),
         ("Qwen4ExpForConditionalGeneration", False, True),
@@ -1366,6 +1495,7 @@ def test_breakable_cudagraph_platform_default(
         ("qcfg-targets", 2048, (16, 8), 6144, 1, False),
         ("qcfg-moe", 2048, (16, 8), 6144, 1, True),
         ("untuned", 4096, (32, 32), 11008, 1, False),
+        ("hopper-untuned", 4096, (32, 32), 11008, 1, True),
         ("tp4-tuned", 4096, (8, 2), 12288, 4, True),
         ("list-intermediate", 2048, (16, 8), [2048, 4096], 1, False),
         ("no-table", 2048, None, 6144, 1, False),
@@ -1385,11 +1515,12 @@ def test_batch_invariant_breakable_cudagraph(
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     table = None if case == "no-table" else {(12288, 2048): None, (6144, 4096): None}
     monkeypatch.setattr(current_platform, "get_device_capability", lambda: None)
-    monkeypatch.setattr(bi_configs, "_get_tuned_matmul_arch_family", lambda cap: "test")
+    family = "hopper" if case == "hopper-untuned" else "test"
+    monkeypatch.setattr(bi_configs, "_get_tuned_matmul_arch_family", lambda cap: family)
     monkeypatch.setattr(
         bi_configs,
         "_BATCH_INVARIANT_MATMUL_TUNED_CONFIGS",
-        {"test": table} if table else {},
+        {family: table} if table else {},
     )
     default_breakable_cudagraph_architectures.cache_clear()
     config = object.__new__(VllmConfig)
@@ -3636,6 +3767,25 @@ def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
 
 
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("use_confidence_head", "expected"), [(None, "unset"), (False, False)]
+)
+def test_use_confidence_head_false_disables_draft_head(
+    tmp_path: Path, use_confidence_head: bool | None, expected
+):
+    speculative_config = SpeculativeConfig(
+        method="dspark",
+        num_speculative_tokens=1,
+        target_model_config=_write_deepseek_v41_config(tmp_path / "target"),
+        target_parallel_config=ParallelConfig(),
+        use_confidence_head=use_confidence_head,
+    )
+
+    hf_config = speculative_config.draft_model_config.hf_config
+    assert getattr(hf_config, "enable_confidence_head", "unset") == expected
+
+
+@pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("target_ep", [False, True], ids=["ep-off", "ep-on"])
 @pytest.mark.parametrize("pass_none", [False, True], ids=["omitted", "explicit-none"])
 def test_draft_parallel_config_preserves_ep_without_model(
@@ -4439,17 +4589,18 @@ def test_get_and_verify_max_len_without_length_key(max_model_len, expected_max_l
         # sarvam-105b: declares factor 40 but only serves 131072 of it
         ("deepseek_yarn", 40.0, 32768),
         ("deepseek_llama_scaling", 40.0, 32768),
-        # Non-YaRN scaling still multiplies
+        # Gemma 4 conversions with `factor` declare the extended window
+        ("proportional", 8.0, 32768),
+        # Other scaling still multiplies
         ("linear", 4.0, 131072),
     ],
 )
-def test_get_and_verify_max_len_yarn_is_already_scaled(
-    rope_type, factor, expected_max_len
-):
-    """YaRN variants must not re-apply `factor` to max_position_embeddings.
+def test_get_and_verify_max_len_already_scaled(rope_type, factor, expected_max_len):
+    """YaRN variants and proportional RoPE must not re-apply `factor` to
+    max_position_embeddings.
 
     Transformers treats max_position_embeddings as the final context length
-    for every YaRN variant, so scaling it again overstates the limit and lets
+    for these types, so scaling it again overstates the limit and lets
     requests past the end of the cos/sin cache.
     """
     from transformers import PreTrainedConfig
@@ -5811,24 +5962,60 @@ def test_dual_key_gumbel_alpha_warning_is_not_emitted(
     assert "is not used" not in caplog_vllm.text
 
 
-def test_dual_key_gumbel_requires_probabilistic_drafting():
+@pytest.mark.parametrize("algorithm", ["gumbel", "dual_key_gumbel"])
+def test_watermarking_allows_greedy_drafting(caplog_vllm, disable_log_dedup, algorithm):
     config = _watermarked_vllm_config()
-    config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
+    config.watermark_config = WatermarkConfig(algorithm=algorithm, key=42)
     config.speculative_config = fake_speculative_config(
         method="mtp",
         draft_sample_method="greedy",
         rejection_sample_method="standard",
     )
 
-    with pytest.raises(ValueError, match="draft_sample_method='probabilistic'"):
+    with caplog_vllm.at_level(logging.WARNING):
         config._check_supports_watermarking()
 
+    assert "Target-only watermarking" not in caplog_vllm.text
 
-@pytest.mark.parametrize("method", ["eagle", "eagle3", "mtp", "dspark", "dflash"])
-def test_dual_key_gumbel_supports_probabilistic_speculative_decoding(method):
+
+def test_dual_key_gumbel_alpha_applies_with_greedy_drafts(
+    caplog_vllm, disable_log_dedup
+):
+    config = _watermarked_vllm_config()
+    config.watermark_config = WatermarkConfig(
+        algorithm="dual_key_gumbel", key=42, alpha=0.25
+    )
+    config.speculative_config = fake_speculative_config(
+        method="mtp",
+        draft_sample_method="greedy",
+        rejection_sample_method="standard",
+        parallel_drafting=False,
+    )
+
+    with caplog_vllm.at_level(logging.WARNING):
+        config._check_supports_watermarking()
+
+    assert "is not used" not in caplog_vllm.text
+
+
+@pytest.mark.parametrize(
+    ("method", "speculator_config_cls"),
+    [
+        ("eagle", None),
+        ("eagle3", None),
+        ("mtp", None),
+        ("dspark", None),
+        ("dflash", None),
+        ("dflash", DFlash2SpeculatorConfig),
+    ],
+)
+def test_dual_key_gumbel_supports_probabilistic_speculative_decoding(
+    method, speculator_config_cls
+):
     config = _watermarked_vllm_config()
     config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
     config.speculative_config = fake_speculative_config(
+        speculator_config_cls,
         method=method,
         draft_sample_method="probabilistic",
         rejection_sample_method="standard",
@@ -5837,25 +6024,23 @@ def test_dual_key_gumbel_supports_probabilistic_speculative_decoding(method):
     config._check_supports_watermarking()
 
 
-_DFLASH_CANDIDATE_SPECULATOR_CONFIGS = {
-    "DFlash2DraftModel": DFlash2SpeculatorConfig,
-    "LiLiCorrDraftModel": LiLiCorrSpeculatorConfig,
-}
-
-
-@pytest.mark.parametrize("architecture", ["DFlash2DraftModel", "LiLiCorrDraftModel"])
-def test_dual_key_gumbel_rejects_dflash_candidate_drafts(architecture):
+@pytest.mark.parametrize(
+    ("speculator_config_cls", "architecture"),
+    [(DSpineSpeculatorConfig, "DSpineDraftModel")],
+)
+def test_dual_key_gumbel_rejects_unvalidated_candidate_drafts(
+    speculator_config_cls, architecture
+):
     config = _watermarked_vllm_config()
     config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
     config.speculative_config = fake_speculative_config(
-        _DFLASH_CANDIDATE_SPECULATOR_CONFIGS[architecture],
+        speculator_config_cls,
         method="dflash",
         draft_sample_method="probabilistic",
         rejection_sample_method="standard",
         draft_model_config=SimpleNamespace(architectures=[architecture]),
     )
-
-    with pytest.raises(ValueError, match="candidate-head drafters"):
+    with pytest.raises(ValueError, match="not LiLiCorr or DSpine drafters"):
         config._check_supports_watermarking()
 
 
@@ -5916,7 +6101,7 @@ def test_unwatermarked_beam_does_not_bypass_engine_incompatibilities():
         num_speculative_tokens=1,
     )
 
-    with pytest.raises(ValueError, match="Speculative decoding with watermarking"):
+    with pytest.raises(ValueError, match="Watermarking supports only"):
         config._check_supports_watermarking(
             BeamSearchParams(beam_width=2, max_tokens=1, watermarking=False)
         )
