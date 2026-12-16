@@ -171,15 +171,14 @@ pub struct RenderArgs {
     /// Public model names accepted by the API.
     #[arg(long, num_args = 0..)]
     served_model_name: Vec<String>,
-    /// Accept any requested model name. Like Python, it is set only through
-    /// `VLLM_SKIP_MODEL_NAME_VALIDATION`.
+    /// Accept any requested model name. Replaces the deprecated
+    /// `VLLM_SKIP_MODEL_NAME_VALIDATION` environment variable.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_SKIP_MODEL_NAME_VALIDATION",
-        action = ArgAction::Set,
         value_parser = parse_truthy_flag,
-        default_value = "0"
+        default_missing_value = "true",
+        num_args = 0..=1
     )]
     skip_model_name_validation: bool,
     /// Select the tool-call parser. Use `auto` to infer from the model or
@@ -323,6 +322,7 @@ impl RenderArgs {
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
             media_access: self.media.media_access(),
+            media_concurrency: self.media.media_concurrency(),
             tls,
         }
     }
@@ -848,15 +848,14 @@ pub struct SharedRuntimeArgs {
     pub http_max_request_body_size: Option<usize>,
 
     /// Accept any requested model name, served by the base model unless it
-    /// names a loaded LoRA adapter. Like Python, it is set only through
-    /// `VLLM_SKIP_MODEL_NAME_VALIDATION`.
+    /// names a loaded LoRA adapter. Replaces the deprecated
+    /// `VLLM_SKIP_MODEL_NAME_VALIDATION` environment variable.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_SKIP_MODEL_NAME_VALIDATION",
-        action = ArgAction::Set,
         value_parser = parse_truthy_flag,
-        default_value = "0"
+        default_missing_value = "true",
+        num_args = 0..=1,
     )]
     #[serde(default)]
     pub skip_model_name_validation: bool,
@@ -1214,6 +1213,7 @@ impl SharedRuntimeArgs {
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
             media_access: self.media.media_access(),
+            media_concurrency: self.media.media_concurrency(),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
             api_server_options: self.api_server_options(),
