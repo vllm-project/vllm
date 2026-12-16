@@ -3774,6 +3774,32 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn render_chat_handles_strftime_formats() {
+    let backend = hf_chat_backend("{{ strftime_now(date_format) }}").await;
+    let mut app = build_render_router(Arc::new(RenderState {
+        chat: ChatRequestProcessor::new(backend, None, None),
+        ..test_render_state(Some(128))
+    }));
+    let request = |format: &str| {
+        json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "chat_template_kwargs": {"date_format": format},
+        })
+    };
+    let uri = "/v1/chat/completions/render";
+    // Chrono accepts %#z for parsing only.
+    let (status, body) = post_json(&mut app, uri, request("%#z")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("invalid strftime format"));
+
+    let (status, body) = post_json(&mut app, uri, request("%Q %% %")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["token_ids"], json!(token_ids("%Q % %")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn render_chat_response_can_be_submitted_to_generate_unchanged() {
     let mut render_app = test_render_app();
     let render_response = render_app
@@ -11029,6 +11055,37 @@ async fn non_stream_completions_echo_decodes_token_id_prompt_text() {
     assert_eq!(json["choices"][0]["text"], "hellohi");
     assert_eq!(json["usage"]["prompt_tokens"], 5);
     assert_eq!(json["usage"]["completion_tokens"], 3);
+}
+
+/// A token-ID prompt can end inside a character, for example when a client
+/// resumes a generation that hit `max_tokens` mid-character. The output holds
+/// only the generated text, not the prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn completions_token_id_prompt_ending_mid_character_omits_prompt_text() {
+    // "你" is 0xE4 0xBD 0xA0; the prompt carries its first two bytes.
+    let mut prompt = bytes_to_token_ids(b"Say hi in Chinese: ");
+    prompt.extend([0xe4, 0xbd]);
+    let (mut app, engine_task) = test_app_with_backend_and_stream_output_specs(
+        Arc::new(FakeChatBackend::new()),
+        vec![
+            (vec![0xa0], None),
+            (vec![b'!' as u32], None),
+            // Stands in for EOS, which is not part of the text.
+            (vec![b'.' as u32], Some(EngineCoreFinishReason::Stop)),
+        ],
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/completions",
+        json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": prompt}),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["choices"][0]["text"], "你!");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
