@@ -743,7 +743,7 @@ def test_inkling2_reload_refills_rel_proj(is_local):
         ([(1, 3000), (1, 1500)], 1),
         ([(1, 3000), (1, 1500)], 9),
         # 0: the query tiles of `gated_rel_attention`.
-        ([(200, 3000), (37, 2100)], 0),
+        ([(200, 3000), (37, 2099)], 0),
     ],
 )
 @torch.inference_mode()
@@ -752,6 +752,7 @@ def test_inkling2_window_skips_expired_pages(seqs, num_splits):
     may have been freed (to the null block, or reused): their NaNs must not
     reach the output."""
     from vllm.models.inkling2.amd.ops.attention import (
+        _BLOCK_N,
         gated_rel_attention,
         rel_decode_attention,
     )
@@ -767,7 +768,7 @@ def test_inkling2_window_skips_expired_pages(seqs, num_splits):
         cache[0] = float("nan")
     for i, (q_len, kv_len) in enumerate(seqs):
         lo = max(kv_len - q_len - window, 0)
-        assert lo % 64, "the window must start mid key block"
+        assert lo % _BLOCK_N, "the window must start mid key block"
         block_table[i, : lo // block_size] = 0
         for cache in (batch.key_cache, batch.value_cache):
             page = batch.block_table[i, lo // block_size]
