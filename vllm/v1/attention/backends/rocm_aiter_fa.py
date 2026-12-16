@@ -613,7 +613,7 @@ class AiterFlashAttentionMetadataBuilder(
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
-        block_table_width: int | None = None,
+        block_table_width: int,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
 
@@ -655,8 +655,7 @@ class AiterFlashAttentionMetadataBuilder(
             if vllm_config.kernel_config.enable_jit_warmup:
                 # Decodes that forward() sends to unified_attention.
                 if (
-                    block_table_width is not None
-                    and not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+                    not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
                     and (
                         layer.impl.sliding_window[0] != -1
                         or layer.impl.sinks is not None

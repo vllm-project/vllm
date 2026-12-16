@@ -469,6 +469,7 @@ def test_extend_warmup_registers_when_enabled(monkeypatch, enable_jit_warmup):
                 ["layer"],
                 config,
                 torch.device(current_platform.device_type),
+                block_table_width=1,
             )
 
     ops = MagicMock()
@@ -852,6 +853,7 @@ def test_aiter_fa_shared_kv_matches_reference(
             ["target", "shared"],
             config,
             torch.device("cuda"),
+            block_table_width=1,
         )
         common = create_common_attn_metadata(
             batch_spec, BLOCK_SIZE, torch.device("cuda"), max_block_idx=32
@@ -991,6 +993,7 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
             ["layer"],
             config,
             torch.device("cuda"),
+            block_table_width=1,
         )
         common = create_common_attn_metadata(
             batch_spec, BLOCK_SIZE, torch.device("cuda"), max_block_idx=num_blocks
@@ -1139,6 +1142,7 @@ def test_aiter_fa_fp8_query_extend_matches_reference(
             ["layer"],
             config,
             torch.device("cuda"),
+            block_table_width=1,
         )
         common = create_common_attn_metadata(
             batch_spec, BLOCK_SIZE, torch.device("cuda"), arange_block_indices=True
@@ -1303,6 +1307,7 @@ def test_aiter_fa_sliding_window_builder_skips_chunked_context(
             [f"layer{i}" for i in range(len(layer_windows))],
             config,
             torch.device("cuda"),
+            block_table_width=1,
         )
         common = create_common_attn_metadata(
             batch_spec, BLOCK_SIZE, torch.device("cuda"), max_block_idx=num_blocks
@@ -1755,6 +1760,7 @@ def test_aiter_fa_metadata_build_does_not_sync(sliding_window, num_speculative_t
             ["layer"],
             config,
             torch.device("cuda"),
+            block_table_width=1,
         )
     assert builder.reorder_batch_threshold == decode_len
     # One decode (a verification row when speculative decoding is on), one

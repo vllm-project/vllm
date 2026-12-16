@@ -68,10 +68,10 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
-        block_table_width: int | None = None,
+        block_table_width: int,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        if block_table_width is None or not vllm_config.kernel_config.enable_jit_warmup:
+        if not vllm_config.kernel_config.enable_jit_warmup:
             return
         layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
         for layer in layers.values():

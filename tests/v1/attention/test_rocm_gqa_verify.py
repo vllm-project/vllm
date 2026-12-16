@@ -407,6 +407,7 @@ def test_backend_runs_uniform_decode_batches_on_the_kernels(monkeypatch, ql, win
             ["layer"],
             config,
             torch.device("cuda"),
+            block_table_width=1,
         )
     impl = layer.impl
     assert isinstance(impl, AiterFlashAttentionImpl) and impl._fast_verify
