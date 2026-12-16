@@ -271,6 +271,13 @@ class CudaGraphManager:
         if remainder or desc.uniform_token_count not in (None, uniform_token_count):
             return None
         parallel_config = self.vllm_config.parallel_config
+        if (
+            parallel_config.dbo_schedule == "all-reduce-overlap"
+            and parallel_config.data_parallel_size == 1
+        ):
+            # On one DP rank, all-reduce-overlap runs split steps eagerly and
+            # never dispatches two-microbatch CUDA graphs.
+            return None
         num_ubatches = get_num_ubatches(parallel_config)
         if desc.num_tokens < num_ubatches:
             return None
@@ -658,6 +665,11 @@ class ModelCudaGraphManager(CudaGraphManager):
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
+        # Outputs of the FULL graphs that return their own tensors (see
+        # ModelState.full_graph_returns_outputs).
+        self.graph_outputs: dict[
+            BatchExecutionDescriptor, tuple[torch.Tensor, list[torch.Tensor]]
+        ] = {}
         self.use_aux_hidden_state_outputs = False
         self.intermediate_tensors: IntermediateTensors | None = None
         # Rows of each non-last-stage output per captured graph; a
@@ -683,6 +695,7 @@ class ModelCudaGraphManager(CudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
+        own_outputs = model_state.full_graph_returns_outputs()
         if self.use_breakable_cg:
             self.init_breakable_cg_runner(model)
 
@@ -726,6 +739,11 @@ class ModelCudaGraphManager(CudaGraphManager):
                     ), "The model returned no aux hidden states."
                     hidden_states = model_output
                     aux_hidden_states = []
+                if own_outputs and torch.cuda.is_current_stream_capturing():
+                    # Keep the graph's own output tensors: stable across
+                    # replays, and no copy into the shared buffers is recorded.
+                    self.graph_outputs[desc] = (hidden_states, list(aux_hidden_states))
+                    return
                 if self.hidden_states is None:
                     self.hidden_states = persistent_like(hidden_states)
                 self.hidden_states[:num_tokens] = hidden_states
@@ -893,6 +911,13 @@ class ModelCudaGraphManager(CudaGraphManager):
                 {k: v[: rows[k]] for k, v in self.intermediate_tensors.tensors.items()}
             )
 
+        if desc in self.graph_outputs:
+            hidden_states, aux_hidden_states = self.graph_outputs[desc]
+            hidden_states = hidden_states[: desc.num_tokens]
+            if not self.use_aux_hidden_state_outputs:
+                return hidden_states
+            return hidden_states, [x[: desc.num_tokens] for x in aux_hidden_states]
+
         assert self.hidden_states is not None
         hidden_states = self.hidden_states[: desc.num_tokens]
         if not self.use_aux_hidden_state_outputs:
@@ -943,7 +968,7 @@ def prepare_inputs_to_capture(
         num_reqs, num_tokens, input_buffers, max_query_len=max_query_len
     )
     if pcp_manager is not None:
-        input_batch = pcp_manager.prepare_inputs_for_capture_or_profile(input_batch)
+        input_batch, _ = pcp_manager.prepare_inputs_for_capture_or_profile(input_batch)
 
     block_table_provider = pcp_manager or block_tables
     input_block_tables = block_table_provider.get_dummy_block_tables(num_reqs)

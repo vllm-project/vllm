@@ -4082,6 +4082,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         lines.next().expect("missing SimpleCPUOffload stats fixture line");
     let kv_offload_stats_hex = lines.next().expect("missing kv offload stats fixture line");
     let hisparse_stats_hex = lines.next().expect("missing HiSparse stats fixture line");
+    let hf3fs_stats_hex = lines.next().expect("missing HF3FS stats fixture line");
     let inline_packed_logprobs_frames =
         lines.next().expect("missing inline packed logprobs fixture line");
     let multipart_packed_logprobs_frames =
@@ -4367,6 +4368,13 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         KvConnectorStats::HiSparse(stats) if stats.host_to_device_bytes == [8192, 4096]
     ));
 
+    let hf3fs_stats: KvConnectorStats =
+        rmp_serde::from_slice(&hex::decode(hf3fs_stats_hex).unwrap()).unwrap();
+    assert!(matches!(
+        hf3fs_stats,
+        KvConnectorStats::Hf3fs(stats) if stats.num_failed_load == 2
+    ));
+
     let multi_connector_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(multi_connector_stats_hex).unwrap()).unwrap();
     let KvConnectorStats::Multi(multi_connector_stats) = multi_connector_stats else {
@@ -4379,6 +4387,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(multi_connector_stats.simple_cpu_offload.is_some());
     assert!(multi_connector_stats.offloading.is_some());
     assert!(multi_connector_stats.hisparse.is_some());
+    assert!(multi_connector_stats.hf3fs.is_some());
     assert!(multi_connector_stats.other.contains_key("UnsupportedConnector"));
     let nixl_stats = multi_connector_stats.nixl.as_ref().expect("NIXL stats decode");
     assert_eq!(nixl_stats.num_failed_handshakes, [1]);
@@ -4451,6 +4460,13 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         "vllm:hisparse_host_block_reuse_gap_seconds_count{model_name=\"test-model\",\
          engine=\"0\"} 2"
     ));
+    assert!(rendered_metrics.contains(
+        "vllm:hf3fs_save_duration_seconds_count{model_name=\"test-model\",engine=\"0\"} 2"
+    ));
+    assert!(
+        rendered_metrics
+            .contains("vllm:hf3fs_num_failed_load_total{model_name=\"test-model\",engine=\"0\"} 2")
+    );
 
     let simple_cpu_offload_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(simple_cpu_offload_stats_hex).unwrap()).unwrap();
