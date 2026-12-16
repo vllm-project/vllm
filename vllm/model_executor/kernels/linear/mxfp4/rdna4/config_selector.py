@@ -7,8 +7,6 @@
 from functools import lru_cache
 from typing import cast
 
-__all__ = ["choose_config", "rank_configurations"]
-
 REGISTER_MAX_ACCUMULATORS = 128
 
 REGISTER_DEFAULTS = dict(
@@ -39,7 +37,7 @@ HYBRID_DEFAULTS = dict(
 )
 
 
-def _normalize_config(config, m, k):
+def normalize_config(config, m, k):
     """Resolve factory defaults and shape-dependent launch options."""
     engine = config.get("engine", "register")
     if engine not in ("register", "hybrid"):
@@ -681,11 +679,51 @@ def _hybrid(m, n, k, processors):
     return cfg
 
 
+def _prefer_register(m, n, k, processors, cache_bytes):
+    skinny_groups = _ceil_div(m, 64) * _ceil_div(n, 32)
+    static_decode = m in (1, 2, 4, 8, 16)
+    narrow_tail = (
+        n <= 32
+        and n % 16
+        and m not in (1, 2, 4, 8, 16)
+        and m % 16
+        and k >= 4096
+        and (k % 64 or k % 128 == 0)
+    )
+    short_cached = _cached_reuse(m, n, k, processors, cache_bytes)
+    odd_loop = k % 128 != 0 and (
+        m <= 32
+        or k <= 4096
+        and (m <= 64 and k % 64 != 0 or k % 64 != 0 and m * n < processors * 8192)
+    )
+    return (
+        static_decode
+        or _long_skinny_register(m, n, k, processors)
+        or _long_thin_register(m, n, k, cache_bytes)
+        or _row_register(m, n, k, processors, cache_bytes)
+        or _three_group_reuse(m, n, k, processors, cache_bytes)
+        or short_cached
+        or odd_loop
+        or _narrow(n, k, processors)
+        and skinny_groups
+        < (4 if n > 128 and k % 64 else 2 if n > 128 else 1.25) * processors
+        + bool(k % 128)
+        and not (
+            n > 128
+            and m > 64
+            and (m % 16 or m >= 256)
+            and (k <= 8192 or 128 < m <= 256)
+            and k % 256 == 0
+            and skinny_groups >= processors // 2
+        )
+    ) and not narrow_tail
+
+
 @lru_cache(maxsize=4096)
 def _selected(m, n, k, mode, processors, cache_bytes, lds_bytes):
     if min(m, n, k, processors, lds_bytes) <= 0 or k % 32:
         raise ValueError(
-            "M/N and hardware capacities must be positive; K must be a multiple of32"
+            "M/N and hardware capacities must be positive; K must be a multiple of 32"
         )
     if mode not in ("e5m2", "grouped"):
         raise ValueError("unsupported preparation mode")
@@ -699,48 +737,11 @@ def _selected(m, n, k, mode, processors, cache_bytes, lds_bytes):
             repeat_n=2 if m >= 256 else 1,
             k_unroll=1,
         )
+    elif _prefer_register(m, n, k, processors, cache_bytes):
+        cfg = _register(m, n, k, processors, cache_bytes)
     else:
-        skinny_groups = _ceil_div(m, 64) * _ceil_div(n, 32)
-        static_decode = m in (1, 2, 4, 8, 16)
-        narrow_tail = (
-            n <= 32
-            and n % 16
-            and m not in (1, 2, 4, 8, 16)
-            and m % 16
-            and k >= 4096
-            and (k % 64 or k % 128 == 0)
-        )
-        short_cached = _cached_reuse(m, n, k, processors, cache_bytes)
-        odd_loop = k % 128 != 0 and (
-            m <= 32
-            or k <= 4096
-            and (m <= 64 and k % 64 != 0 or k % 64 != 0 and m * n < processors * 8192)
-        )
-        if (
-            static_decode
-            or _long_skinny_register(m, n, k, processors)
-            or _long_thin_register(m, n, k, cache_bytes)
-            or _row_register(m, n, k, processors, cache_bytes)
-            or _three_group_reuse(m, n, k, processors, cache_bytes)
-            or short_cached
-            or odd_loop
-            or _narrow(n, k, processors)
-            and skinny_groups
-            < (4 if n > 128 and k % 64 else 2 if n > 128 else 1.25) * processors
-            + bool(k % 128)
-            and not (
-                n > 128
-                and m > 64
-                and (m % 16 or m >= 256)
-                and (k <= 8192 or 128 < m <= 256)
-                and k % 256 == 0
-                and skinny_groups >= processors // 2
-            )
-        ) and not narrow_tail:
-            cfg = _register(m, n, k, processors, cache_bytes)
-        else:
-            cfg = _hybrid(m, n, k, processors)
-    cfg = _normalize_config(cfg, m, k)
+        cfg = _hybrid(m, n, k, processors)
+    cfg = normalize_config(cfg, m, k)
     while (
         cfg["engine"] == "hybrid"
         and _geometry(cfg)[-1] > lds_bytes
@@ -783,12 +784,14 @@ def choose_config(
     )
 
 
-def rank_configurations(m, n, k, *, limit=None, **hardware):
-    """Explain the single analytical choice without device work or timing."""
-    rows = [
-        dict(
-            config=choose_config(m, n, k, **hardware),
-            priority=0,
-        )
-    ]
-    return rows if limit is None else rows[:limit]
+def build_kernel(engine, m, n, k, **options):
+    """Load the chosen FlyDSL implementation only when compilation is needed."""
+    if engine == "register":
+        from .register import build_register
+
+        return build_register(m, n, k, **options)
+    if engine == "hybrid":
+        from .hybrid import build_hybrid
+
+        return build_hybrid(m, n, k, **options)
+    raise ValueError(f"Unknown RDNA4 MXFP4 kernel: {engine}")

@@ -165,9 +165,6 @@ from vllm.model_executor.kernels.linear.mxfp4.emulation import (
 from vllm.model_executor.kernels.linear.mxfp4.flashinfer import (
     FlashInferMxFp4LinearKernel,
 )
-from vllm.model_executor.kernels.linear.mxfp4.flydsl import (
-    Rdna4Mxfp4LinearKernel,
-)
 from vllm.model_executor.kernels.linear.mxfp4.humming import (
     HummingMxFp4LinearKernel,
 )
@@ -182,6 +179,7 @@ from vllm.model_executor.kernels.linear.mxfp4.rdna3_hip import (
 )
 from vllm.model_executor.kernels.linear.mxfp4.rdna4_flydsl import (
     Rdna4Mxfp4EmulationLinearKernel,
+    Rdna4Mxfp4LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp4.xpu import (
     XPUMxFp4LinearKernel,

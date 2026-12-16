@@ -20,14 +20,13 @@ from vllm.model_executor.kernels.linear import (
     MxFp4LinearKernel,
     MxFp4LinearLayerConfig,
     Rdna3W4A8MxFp4LinearKernel,
+    Rdna4Mxfp4EmulationLinearKernel,
     Rdna4Mxfp4LinearKernel,
     XPUMxFp4LinearKernel,
     init_mxfp4_linear_kernel,
     register_linear_kernel,
 )
-from vllm.model_executor.kernels.linear.mxfp4.rdna4_flydsl import (
-    Rdna4Mxfp4EmulationLinearKernel,
-)
+from vllm.model_executor.kernels.linear.mxfp4.rdna4.config_selector import choose_config
 from vllm.model_executor.layers.quantization.utils import quant_utils
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
     quant_dequant_mxfp4,
@@ -75,6 +74,23 @@ def test_can_implement_is_abstract():
     """Test that can_implement()/is_supported() are properly defined."""
     assert hasattr(MxFp4LinearKernel, "can_implement")
     assert hasattr(MxFp4LinearKernel, "is_supported")
+
+
+@pytest.mark.parametrize(
+    ("m", "mode", "lds_bytes", "engine", "stages"),
+    [
+        (1, "e5m2", 65536, "register", None),
+        (256, "grouped", 65536, "register", None),
+        (256, "e5m2", 65536, "hybrid", 2),
+        (256, "e5m2", 16384, "hybrid", 1),
+        (256, "e5m2", 1024, "register", None),
+    ],
+)
+def test_rdna4_flydsl_selection(m, mode, lds_bytes, engine, stages):
+    config = choose_config(m, 4096, 4096, mode, lds_size_bytes=lds_bytes)
+    assert config["engine"] == engine
+    assert config.get("stages") == stages
+    assert ("k_unroll" in config) == (engine == "register")
 
 
 @pytest.mark.parametrize("has_static_input_scale", [False, True])

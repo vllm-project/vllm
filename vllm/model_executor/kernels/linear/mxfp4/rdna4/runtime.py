@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 FlyDSL Project Contributors
 
-"""Public MXFP4 preparation, GEMM launch and compile-only startup warmup."""
+"""MXFP4 preparation, GEMM launch and compile-only startup warmup."""
 
 from __future__ import annotations
 
@@ -14,9 +14,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
-from .config_selector import _normalize_config, choose_config
-from .hybrid import build_hybrid
-from .register import build_register
+from .config_selector import build_kernel, choose_config, normalize_config
 
 
 @cache
@@ -211,29 +209,10 @@ def specialization_key(
     nibble_layout="split",
     dtype=torch.bfloat16,
     device_id=0,
-    config=None,
-    num_processors=32,
-    cache_size_bytes=64 * 1024**2,
-    lds_size_bytes=65536,
+    config,
 ):
     """Return the exact executable identity used by runtime and startup warmup."""
-    options = _normalize_config(
-        (
-            config
-            if config
-            else choose_config(
-                m,
-                n,
-                k,
-                mode,
-                num_processors=num_processors,
-                cache_size_bytes=cache_size_bytes,
-                lds_size_bytes=lds_size_bytes,
-            )
-        ),
-        m,
-        k,
-    )
+    options = normalize_config(config, m, k)
     options.update(
         fold_mode=mode,
         normal_only=normal_only,
@@ -303,7 +282,7 @@ def gemm(
     *,
     out: torch.Tensor | None = None,
     dtype: torch.dtype | None = None,
-    config: Mapping[str, str | int | bool] | None = None,
+    config: Mapping[str, str | int | bool],
 ) -> torch.Tensor:
     """Multiply FP8 activations by prepared MXFP4 weights on the current stream.
 
@@ -315,8 +294,7 @@ def gemm(
         x_scale: Contiguous FP32 tensor [M] or [M, 1].
         out: Optional contiguous output tensor [M, N].
         dtype: BF16 (default) or FP16, matching `out` when supplied.
-        config: Optional register/hybrid factory parameters. Otherwise use
-            analytical host rules with cached device capacities.
+        config: Register or hybrid launch parameters from the selector.
 
     Returns:
         The `[M, N]` matrix product with per-row activation scales, FP32
@@ -360,12 +338,6 @@ def gemm(
         raise ValueError(
             "output must be contiguous BF16/FP16 [M,N] on the activation device"
         )
-    if config:
-        options = dict(config)
-    else:
-        options = choose_config(
-            m, n, k, weights.mode, **get_device_capabilities(device_index)
-        )
     key = specialization_key(
         m,
         n,
@@ -375,11 +347,10 @@ def gemm(
         nibble_layout=weights.nibble_layout,
         dtype=dtype,
         device_id=device_index,
-        config=options,
+        config=config,
     )
     engine, kernel_m, _, _, parameters = key
     options = dict(parameters)
-    factory = build_hybrid if engine == "hybrid" else build_register
     args = _arguments(
         x,
         weights.packed,
@@ -394,7 +365,7 @@ def gemm(
     stream = fx.Stream(torch.cuda.current_stream(x.device).cuda_stream)
     compiled = _executables.get(key)
     if compiled is None:
-        launcher = factory(kernel_m, n, k, **options)
+        launcher = build_kernel(engine, kernel_m, n, k, **options)
         with torch.accelerator.device_index(device_index):
             compiled = flyc.compile(launcher, *args, stream)
         _executables[key] = compiled
@@ -437,9 +408,15 @@ def get_warmup_keys(
             nibble_layout=nibble_layout,
             dtype=dtype,
             device_id=device_id,
-            num_processors=num_processors,
-            cache_size_bytes=cache_size_bytes,
-            lds_size_bytes=lds_size_bytes,
+            config=choose_config(
+                m,
+                n,
+                k,
+                mode,
+                num_processors=num_processors,
+                cache_size_bytes=cache_size_bytes,
+                lds_size_bytes=lds_size_bytes,
+            ),
         )
         for m in range(1, max_m + 1)
     )
@@ -454,8 +431,7 @@ def compile_gemm(key):
     the already compiled artifact on its first use.
     """
     engine, kernel_m, n, k, parameters = key
-    options = _normalize_config(dict(parameters, engine=engine), kernel_m, k)
-    options.pop("engine")
+    options = dict(parameters)
     alignment = _m_alignment(engine, options)
     if kernel_m:
         m = kernel_m
@@ -479,7 +455,6 @@ def compile_gemm(key):
         refs = None if mode == "grouped" else torch.empty(npad, dtype=torch.int32)
         table = None if mode == "grouped" else torch.empty(29, 2, dtype=torch.int32)
     args = _arguments(x, packed, scales, x_scale, out, refs, table, kernel_m, alignment)
-    factory = build_hybrid if engine == "hybrid" else build_register
-    launcher = factory(kernel_m, n, k, **options)
+    launcher = build_kernel(engine, kernel_m, n, k, **options)
     # The released compiler recognizes meta-only arguments and skips execution.
     flyc.compile(launcher, *args, fx.Stream(None))

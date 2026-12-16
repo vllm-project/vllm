@@ -880,7 +880,7 @@ def test_rdna4_flydsl_fp8_matches_quark_emulation(shape, dtype, dynamic, dist_in
 )
 def test_rdna4_flydsl_mxfp4_decoded_weights(engine, exponent_gap):
     """Identity activations expose each weight, including tiny K32 groups."""
-    from vllm.model_executor.kernels.linear.mxfp4.rdna4_mxfp4 import (
+    from vllm.model_executor.kernels.linear.mxfp4.rdna4.runtime import (
         gemm,
         prepare_weights,
     )
