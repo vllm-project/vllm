@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import math
-from dataclasses import replace
-
 import torch
 from transformers import PreTrainedConfig
 
@@ -17,45 +14,12 @@ from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
-    create_conv_component_spec,
     create_conv_temporal_state_spec,
-    create_head_sharded_state_spec,
     is_conv_state_dim_first,
 )
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import ComponentSpec, MambaSpec
-
-
-def gdn_state_spec(spec: MambaSpec) -> MambaSpec:
-    """Declare the TP layout of a plain or ReplaySSM GDN page."""
-    if spec.tp_replicated or len(spec.shapes) not in (2, 6):
-        return spec
-    # Conv packs Q | K | V. The temporal state is [v_heads, v_dim, k_dim].
-    conv, temporal = spec.shapes[:2]
-    value = temporal[0] * temporal[1]
-    key = (conv[0 if is_conv_state_dim_first() else 1] - value) // 2
-    parts = {"q": key, "k": key, "v": value}
-    if len(spec.shapes) == 2:
-        return create_conv_temporal_state_spec(spec, parts)
-
-    # Each rank holds both tracker fields for its slot.
-    tracker = ComponentSpec(
-        block_size=spec.block_size,
-        state_content_bytes=math.prod(spec.shapes[-1]) * spec.dtypes[-1].itemsize,
-        max_tp_shards=1,
-    )
-    return replace(
-        spec,
-        component_specs=(
-            ("conv", create_conv_component_spec(spec, parts)),
-            ("checkpoint", create_head_sharded_state_spec(spec, 1)),
-            ("d_ring", create_head_sharded_state_spec(spec, 2)),
-            ("k_ring", create_head_sharded_state_spec(spec, 3)),
-            ("g_ring", create_head_sharded_state_spec(spec, 4)),
-            ("tracker", tracker),
-        ),
-    )
+from vllm.v1.kv_cache_interface import MambaSpec
 
 
 class GatedDeltaNetAttention(PluggableLayer, MambaBase):
@@ -86,7 +50,18 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         )
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
-        return gdn_state_spec(super().get_kv_cache_spec(vllm_config))
+        spec = super().get_kv_cache_spec(vllm_config)
+        if spec.tp_replicated or len(spec.shapes) not in (2, 6):
+            return spec
+        # The conv state is `Q | K | V`, `dim(Q) == dim(K)`, with `V` as long
+        # as the `[v_heads, v_dim, k_dim]` temporal state's heads.
+        conv, temporal = spec.shapes[:2]
+        value = temporal[0] * temporal[1]
+        key = (conv[0 if is_conv_state_dim_first() else 1] - value) // 2
+        rings = ("d_ring", "k_ring", "g_ring") if len(spec.shapes) == 6 else ()
+        return create_conv_temporal_state_spec(
+            spec, {"q": key, "k": key, "v": value}, replay_rings=rings
+        )
 
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:

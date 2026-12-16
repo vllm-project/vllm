@@ -402,46 +402,16 @@ class ConvComponentSpec(MultiComponentSpec):
         }
 
 
-def create_conv_component_spec(
-    spec: MambaSpec,
-    conv_parts: dict[str, int],
-    dim_first: bool | None = None,
-    conv_part_max_tp_shards: dict[str, int] | None = None,
-) -> ConvComponentSpec:
-    if dim_first is None:
-        dim_first = is_conv_state_dim_first()
-    conv = spec.shapes[0]
-    dim, state_len = conv if dim_first else conv[::-1]
-    assert sum(conv_parts.values()) == dim, f"{conv_parts} do not fill {conv}"
-    return ConvComponentSpec(
-        block_size=spec.block_size,
-        parts=tuple(conv_parts.items()),
-        state_len=state_len,
-        element_bytes=spec.dtypes[0].itemsize,
-        dim_first=dim_first,
-        part_max_tp_shards=tuple((conv_part_max_tp_shards or {}).items()),
-    )
-
-
-def create_head_sharded_state_spec(spec: MambaSpec, index: int) -> ComponentSpec:
-    shape = spec.shapes[index]
-    return ComponentSpec(
-        block_size=spec.block_size,
-        num_heads=shape[0],
-        state_content_bytes=math.prod(shape[1:]) * spec.dtypes[index].itemsize,
-    )
-
-
 def create_conv_temporal_state_spec(
     spec: MambaSpec,
     conv_parts: dict[str, int],
     dim_first: bool | None = None,
     conv_part_max_tp_shards: dict[str, int] | None = None,
+    *,
+    replay_rings: tuple[str, ...] = (),
 ) -> MambaSpec:
-    """`spec`, the spec of a (conv, temporal) page, with its states named as
-    components that are each sharded across TP: the conv state by the
-    channels of each of `conv_parts` (e.g. Q, K and V), the temporal state by
-    its first dim. A page every TP rank holds whole is left as it is.
+    """Shard conv by the channels of each part and temporal by its first dim.
+    ReplaySSM appends rings sharded by their own heads and a replicated tracker.
 
     The page, for conv parts Q, K and V and two conv states (n0, n1):
 
@@ -457,13 +427,53 @@ def create_conv_temporal_state_spec(
     """
     if spec.tp_replicated:
         return spec
-    assert len(spec.shapes) == 2
-    conv_spec = create_conv_component_spec(
-        spec, conv_parts, dim_first, conv_part_max_tp_shards
+    if dim_first is None:
+        dim_first = is_conv_state_dim_first()
+    conv, temporal = spec.shapes[:2]
+    dim, state_len = conv if dim_first else conv[::-1]
+    assert sum(conv_parts.values()) == dim, f"{conv_parts} do not fill {conv}"
+    conv_spec = ConvComponentSpec(
+        block_size=spec.block_size,
+        parts=tuple(conv_parts.items()),
+        state_len=state_len,
+        element_bytes=spec.dtypes[0].itemsize,
+        dim_first=dim_first,
+        part_max_tp_shards=tuple((conv_part_max_tp_shards or {}).items()),
     )
-    temporal_spec = create_head_sharded_state_spec(spec, 1)
+    temporal_spec = ComponentSpec(
+        block_size=spec.block_size,
+        num_heads=temporal[0],
+        state_content_bytes=math.prod(temporal[1:]) * spec.dtypes[1].itemsize,
+    )
+    if not replay_rings:
+        assert len(spec.shapes) == 2
+        return replace(
+            spec, component_specs=(("conv", conv_spec), ("temporal", temporal_spec))
+        )
+
+    rings = []
+    for name, shape, dtype in zip(
+        replay_rings, spec.shapes[2:-1], spec.dtypes[2:-1], strict=True
+    ):
+        ring = ComponentSpec(
+            block_size=spec.block_size,
+            num_heads=shape[0],
+            state_content_bytes=math.prod(shape[1:]) * dtype.itemsize,
+        )
+        rings.append((name, ring))
+    tracker = ComponentSpec(
+        block_size=spec.block_size,
+        state_content_bytes=math.prod(spec.shapes[-1]) * spec.dtypes[-1].itemsize,
+        max_tp_shards=1,
+    )
     return replace(
-        spec, component_specs=(("conv", conv_spec), ("temporal", temporal_spec))
+        spec,
+        component_specs=(
+            ("conv", conv_spec),
+            ("checkpoint", temporal_spec),
+            *rings,
+            ("tracker", tracker),
+        ),
     )
 
 

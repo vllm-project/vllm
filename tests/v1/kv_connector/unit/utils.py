@@ -45,10 +45,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (  # 
 )
 from vllm.model_executor.layers.mamba import mamba_utils
 from vllm.model_executor.layers.mamba.abstract import MambaBase
-from vllm.model_executor.layers.mamba.gdn.base import (
-    GatedDeltaNetAttention,
-    gdn_state_spec,
-)
+from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.linear.base import LinearAttention
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.model_executor.layers.mamba.short_conv import ShortConv
@@ -1191,7 +1188,8 @@ def gdn_replayssm_spec(
     num_v_heads: int = 16,
 ) -> MambaSpec:
     """Qwen GDN page with 16 key heads and a 16-token replay window."""
-    spec = MambaSpec(
+    return gdn_spec(
+        conv_dim=0 if mamba_utils.is_conv_state_dim_first() else 1,
         block_size=block_size,
         shapes=mamba_utils.MambaStateShapeCalculator.gated_delta_net_state_shape(
             tp, 16, num_v_heads, 128, 128, 4, num_spec, replayssm_buffer_len=16
@@ -1202,7 +1200,6 @@ def gdn_replayssm_spec(
         page_size_padded=page_size_padded,
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
     )
-    return gdn_state_spec(spec)
 
 
 # Small Mamba layers by name: their conv state's `(global channels, replicated

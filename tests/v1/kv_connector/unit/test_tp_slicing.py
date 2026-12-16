@@ -22,7 +22,6 @@ from tests.v1.kv_connector.unit.utils import (
     transfer_kv,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import byte_view, pair_shards
-from vllm.model_executor.layers.mamba.gdn.base import gdn_state_spec
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
@@ -257,13 +256,12 @@ def test_gdn_replayssm_components_preserve_layout(num_spec):
 @pytest.mark.parametrize("replay_on_decode", [True, False])
 def test_plain_and_replayssm_gdn_pages_do_not_pair(replay_on_decode):
     replay = gdn_replayssm_spec(BLOCK_SIZE, tp=1, num_spec=0)
-    plain = gdn_state_spec(
-        replace(
-            replay,
-            shapes=replay.shapes[:2],
-            dtypes=replay.dtypes[:2],
-            component_specs=(),
-        )
+    plain = gdn_spec(
+        conv_dim=0 if is_conv_state_dim_first() else 1,
+        block_size=BLOCK_SIZE,
+        shapes=replay.shapes[:2],
+        dtypes=replay.dtypes[:2],
+        mamba_type=replay.mamba_type,
     )
     src, dst = (plain, replay) if replay_on_decode else (replay, plain)
     with pytest.raises(NotImplementedError, match="checkpoint|temporal"):
