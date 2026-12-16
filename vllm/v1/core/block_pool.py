@@ -157,6 +157,17 @@ class BlockPool:
             self.blocks
         )
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
+        # Generation counter incremented on every cache-state change (insert,
+        # remove, evict, reset). Used by KV cache managers to invalidate memoized
+        # find_longest_cache_hit results when the cached-block set may have
+        # changed.
+        self._cache_generation: int = 0
+        # Memo of find_longest_cache_hit results, keyed by (id(block_hashes),
+        # len(block_hashes), max_length). Invalidated when _cache_generation
+        # changes. Lives on the pool (an instance shared across calls) because
+        # find_longest_cache_hit is a classmethod with no instance state.
+        self._find_longest_cache_hit_memo: dict = {}
+        self._find_longest_cache_hit_generation: int = -1
 
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
@@ -199,6 +210,16 @@ class BlockPool:
                 return None
             cached_blocks.append(block)
         return cached_blocks
+
+    @property
+    def cache_generation(self) -> int:
+        """Generation counter incremented on every cache-state change.
+
+        KV cache managers use this to invalidate memoized
+        `find_longest_cache_hit` results when the cached-block set may have
+        changed.
+        """
+        return self._cache_generation
 
     def cache_full_blocks(
         self,
@@ -621,6 +642,8 @@ class BlockPool:
             ):
                 removed_hashes.append(block_hash)
         block.reset_hash()
+        if removed_hashes:
+            self._cache_generation += 1
         return removed_hashes
 
     def _emit_block_removed_events(
@@ -659,6 +682,7 @@ class BlockPool:
                 block_hash_with_group_id
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
+        self._cache_generation += 1
 
     def move_block_hashes(
         self,
@@ -895,6 +919,7 @@ class BlockPool:
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
         self.cached_block_hashes_by_block.clear()
+        self._cache_generation += 1
         if self._reuse_watchers:
             self._notify_reuse(
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]

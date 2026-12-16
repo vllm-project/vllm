@@ -907,6 +907,94 @@ def test_sliding_window_possible_cached_prefix():
     )
 
 
+def test_sliding_window_find_longest_cache_hit_memo_hit():
+    """Repeated calls with the same block_hashes list and unchanged cache state
+    return the memoized result without re-scanning."""
+    block_size = 2
+    sliding_window_spec = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
+        sliding_window=4,
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
+    )
+    manager = get_sliding_window_manager(sliding_window_spec, block_pool)
+
+    block_hash_list = [BlockHash(str(i).encode()) for i in range(10)]
+    block_pool.cached_block_hash_to_block._cache.clear()
+    for i, block_hash in enumerate(block_hash_list):
+        block_pool.cached_block_hash_to_block.insert(
+            make_block_hash_with_group_id(block_hash, 0),
+            block_pool.blocks[i + 10],
+        )
+
+    def call():
+        return manager.find_longest_cache_hit(
+            block_hashes=block_hash_list,
+            max_length=len(block_hash_list) * block_size,
+            kv_cache_group_ids=[0],
+            block_pool=block_pool,
+            block_size=sliding_window_spec.spec.block_size,
+            manager_config=sliding_window_spec.manager_config,
+            alignment_tokens=block_size,
+        )
+
+    computed_blocks_1, hit_length_1 = call()
+    # All blocks cached → full hit.
+    assert hit_length_1 == len(block_hash_list) * block_size
+    # Same list object, unchanged cache → memo hit, identical result.
+    computed_blocks_2, hit_length_2 = call()
+    assert computed_blocks_2 == computed_blocks_1
+    assert hit_length_2 == hit_length_1
+
+
+def test_sliding_window_find_longest_cache_hit_memo_invalidated_on_cache_change():
+    """A cache-state change invalidates the memo so the next call re-scans and
+    returns a fresh (not stale) result."""
+    block_size = 2
+    sliding_window_spec = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
+        sliding_window=4,
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
+    )
+    manager = get_sliding_window_manager(sliding_window_spec, block_pool)
+
+    block_hash_list = [BlockHash(str(i).encode()) for i in range(10)]
+    block_pool.cached_block_hash_to_block._cache.clear()
+    for i, block_hash in enumerate(block_hash_list):
+        block_pool.cached_block_hash_to_block.insert(
+            make_block_hash_with_group_id(block_hash, 0),
+            block_pool.blocks[i + 10],
+        )
+
+    def call():
+        return manager.find_longest_cache_hit(
+            block_hashes=block_hash_list,
+            max_length=len(block_hash_list) * block_size,
+            kv_cache_group_ids=[0],
+            block_pool=block_pool,
+            block_size=sliding_window_spec.spec.block_size,
+            manager_config=sliding_window_spec.manager_config,
+            alignment_tokens=block_size,
+        )
+
+    computed_blocks_1, hit_length_1 = call()
+    assert hit_length_1 == len(block_hash_list) * block_size
+
+    # Evict everything: reset_prefix_cache bumps the cache generation, so the
+    # memo is invalidated and the next call re-scans (empty hit), not stale.
+    block_pool.reset_prefix_cache()
+    computed_blocks_2, hit_length_2 = call()
+    assert hit_length_2 == 0
+    assert all(block.is_null for blocks in computed_blocks_2 for block in blocks)
+
+
 def test_sliding_window_cache_hit_with_finer_hash_alignment():
     """Sliding-window lookup uses full blocks with finer hybrid-cache hashes."""
     hash_block_size = 2

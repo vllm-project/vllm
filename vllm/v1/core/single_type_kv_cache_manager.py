@@ -1172,6 +1172,20 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             "SlidingWindowManager can only be used for sliding window groups"
         )
         assert dcp_world_size == 1, "DCP not support sliding window attn now."
+        # Memoize find_longest_cache_hit results to avoid redundant O(N)
+        # right-to-left scans when the same request is re-scanned with
+        # unchanged cache state (e.g. the double get_computed_blocks call in
+        # the scheduler reconcile path, or per-waiting-request
+        # get_num_cached_tokens re-scans across steps).  The memo lives on the
+        # block pool because this is a classmethod with no instance state.
+        generation = block_pool.cache_generation
+        if block_pool._find_longest_cache_hit_generation != generation:
+            block_pool._find_longest_cache_hit_memo.clear()
+            block_pool._find_longest_cache_hit_generation = generation
+        _key = (id(block_hashes), len(block_hashes), max_length)
+        _cached = block_pool._find_longest_cache_hit_memo.get(_key)
+        if _cached is not None:
+            return _cached
         # Sliding-window cache hits must stay at the group's physical block
         # granularity. resolve_block_hashes() converts finer-grained hashes to
         # that view when the hybrid-cache alignment is smaller than block_size.
@@ -1239,7 +1253,9 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
                 for computed in computed_blocks:
                     computed.pop()
         hit_length = len(computed_blocks[0]) * block_size
-        return computed_blocks, hit_length
+        result = (computed_blocks, hit_length)
+        block_pool._find_longest_cache_hit_memo[_key] = result
+        return result
 
     @classmethod
     def reachable_block_mask(
