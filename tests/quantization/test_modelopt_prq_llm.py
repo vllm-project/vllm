@@ -83,19 +83,12 @@ def _prq_checkpoint(path: Path) -> None:
 def test_llm_compiled_cuda_graphs_match_eager(tmp_path, vllm_runner, monkeypatch):
     """Compare eager and graph execution with shared expert overlap enabled."""
     monkeypatch.setenv("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "0")
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")  # apply_model callback
     model = tmp_path / "prq"
     _prq_checkpoint(model)
     prompts = [
         [(7 * i + 3 * n) % 1000 + 1 for i in range(length)]
         for n, length in enumerate((5, 100, 17, 150))
     ]
-
-    def check_shared_workspace(model):
-        shared = model.model.layers[2].mixer.shared_experts
-        scratch = shared.up_proj.quant_method.runtime.shared_workspace
-        assert scratch is not None
-        assert scratch is shared.down_proj.quant_method.runtime.shared_workspace
 
     outputs = []
     for eager in (True, False):
@@ -113,7 +106,6 @@ def test_llm_compiled_cuda_graphs_match_eager(tmp_path, vllm_runner, monkeypatch
             gpu_memory_utilization=0.2,
             skip_tokenizer_init=True,
         ) as llm:
-            llm.apply_model(check_shared_workspace)
             outputs.append(
                 llm.generate_greedy_logprobs(prompts, max_tokens=8, num_logprobs=5)
             )

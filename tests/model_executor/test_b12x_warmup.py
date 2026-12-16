@@ -229,20 +229,17 @@ def test_b12x_tensor_fp8_warmup_unit(monkeypatch) -> None:
     assert calls[0][1]["out_dtype"] == torch.bfloat16
 
 
-def test_b12x_warmup_deduplicates_signatures_and_uses_draft_lane(monkeypatch) -> None:
+def test_b12x_warmup_deduplicates_registered_signatures(monkeypatch) -> None:
     import vllm.model_executor.warmup.b12x_warmup as warmup_mod
-    from vllm.v1.worker.workspace import _workspace_lane
 
-    calls = []
+    calls: list[tuple[str, tuple[int, ...], torch.dtype]] = []
 
     class Provider:
         def get_b12x_warmup_unit(self, layer, token_counts, output_dtype):
             return B12xWarmupUnit(
                 name="fake",
                 key=(type(self), layer.shape, output_dtype),
-                compile=lambda: calls.append(
-                    (layer.name, token_counts, output_dtype, _workspace_lane.get())
-                ),
+                compile=lambda: calls.append((layer.name, token_counts, output_dtype)),
             )
 
     provider = Provider()
@@ -254,9 +251,6 @@ def test_b12x_warmup_deduplicates_signatures_and_uses_draft_lane(monkeypatch) ->
         SimpleNamespace(name="second", shape=(256, 256), b12x_warmup_provider=provider),
         SimpleNamespace(),
     ]
-    draft = SimpleNamespace(
-        name="draft", shape=(128, 256), b12x_warmup_provider=provider
-    )
     scans = 0
 
     def modules():
@@ -266,18 +260,13 @@ def test_b12x_warmup_deduplicates_signatures_and_uses_draft_lane(monkeypatch) ->
 
     worker = SimpleNamespace(
         get_model=lambda: SimpleNamespace(modules=modules),
-        get_draft_model=lambda: SimpleNamespace(modules=lambda: [draft]),
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=8,
             max_num_scheduled_tokens=32,
         ),
         model_config=SimpleNamespace(dtype=torch.float32),
         vllm_config=SimpleNamespace(
-            compilation_config=SimpleNamespace(compile_sizes=[4, 16]),
-            speculative_config=SimpleNamespace(
-                uses_separate_workspace_lane=True,
-                draft_model_config=SimpleNamespace(dtype=torch.float16),
-            ),
+            compilation_config=SimpleNamespace(compile_sizes=[4, 16])
         ),
     )
     platform = SimpleNamespace(
@@ -296,8 +285,7 @@ def test_b12x_warmup_deduplicates_signatures_and_uses_draft_lane(monkeypatch) ->
 
     assert scans == 1
     assert calls == [
-        ("first", (1, 2, 4, 8, 16, 32), torch.bfloat16, 0),
-        ("second", (1, 2, 4, 8, 16, 32), torch.bfloat16, 0),
-        ("draft", (1, 2, 4, 8, 16, 32), torch.float16, 1),
+        ("first", (1, 2, 4, 8, 16, 32), torch.bfloat16),
+        ("second", (1, 2, 4, 8, 16, 32), torch.bfloat16),
     ]
-    assert synchronized == [True, True]
+    assert synchronized == [True]

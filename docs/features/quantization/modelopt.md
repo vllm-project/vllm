@@ -47,10 +47,9 @@ following `quantization.quant_algo` values:
   Each input width per rank must divide evenly into groups of 16, 32, 64, 128,
   or 256 weights. G64, G256, and routed PRQ1/PRQ3 require
   [FlashInfer B12X native support](https://github.com/flashinfer-ai/flashinfer/pull/10844).
-  PRQ quantizes weights only. Dense layers, shared experts, and routed ReLU2
-  experts use BF16 activations for both prefill and decode.
-  Use tensor parallelism only.
-  Weight reload, sleep mode, weight transfer, and offloading are unsupported.
+  PRQ quantizes weights only: dense layers and routed ReLU2 experts run with
+  BF16 activations. Routed experts use the b12x MoE backend, which supports
+  tensor parallelism without expert parallelism.
 
 For per-tensor `FP8`, vLLM converts E4M3FN weights and scales to E4M3FNUZ
 when required by the GPU, for example on AMD MI300.
