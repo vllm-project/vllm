@@ -8,7 +8,8 @@ from vllm.sampling_params import SamplingParams
 def test_chat_uses_constructor_template_config(vllm_runner, tmp_path):
     template = tmp_path / "chat.jinja"
     template.write_text(
-        "{{ messages[-1].content[0].text }} {{ suffix | join(' ') }}",
+        "{{ messages[-1].content[0].text }} {{ suffix | join(' ') }}"
+        "{% if custom is defined %} unexpected{% endif %}",
         encoding="utf-8",
     )
     config = ChatTemplateConfig(
@@ -23,6 +24,13 @@ def test_chat_uses_constructor_template_config(vllm_runner, tmp_path):
         params = SamplingParams(temperature=0, max_tokens=1)
         assert runner.llm.chat_template == template.read_text(encoding="utf-8")
         (default_output,) = runner.llm.chat(messages, params)
+        for unset in (None, "auto"):
+            (output,) = runner.llm.chat(
+                messages,
+                params,
+                chat_template_kwargs={"suffix": unset, "custom": unset},
+            )
+            assert output.prompt_token_ids == default_output.prompt_token_ids
         runner.llm.chat_template = (
             "{{ suffix | join(' ') }} {{ messages[-1].content[0].text }}"
         )
