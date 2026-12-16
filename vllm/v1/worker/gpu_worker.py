@@ -68,6 +68,7 @@ from vllm.distributed.weight_transfer import (
 )
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.quantization.online.lm_head import (
     restore_quantized_lm_heads,
     share_source_lm_heads,
@@ -121,6 +122,7 @@ from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
+from vllm.v1.metrics.stats import ep_layer_types
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     DraftTokenIds,
@@ -493,14 +495,16 @@ class Worker(WorkerBase):
             return
         ep_group = get_ep_group()
         if ep_group.world_size > 1:
+            layer_types = ep_layer_types(self.model_config.hf_text_config)
             timer = EPCollectiveTimer(
-                self.device, max(1, self.parallel_config.num_ubatches)
+                self.device, max(1, self.parallel_config.num_ubatches), layer_types
             )
             ep_group.collective_timer = timer
             self.iteration_timer.ep_collective_timer = timer
             if self.parallel_config.data_parallel_size > 1:
                 self.iteration_timer.ep_waits = EPWaitExchange(
-                    records_max_wait=self.parallel_config.data_parallel_rank == 0
+                    layer_types,
+                    records_max_wait=self.parallel_config.data_parallel_rank == 0,
                 )
 
     @instrument(span_name="Init device")
@@ -683,6 +687,18 @@ class Worker(WorkerBase):
                 runtime_allocation_context=self._maybe_get_memory_pool_context(
                     tag="runtime"
                 ),
+            )
+        timer = self.iteration_timer and self.iteration_timer.ep_collective_timer
+        if timer is not None:
+            # Before CUDA graph capture, which repeats the timed layers.
+            timer.set_layers(
+                [
+                    module.layer_name
+                    for module in self.model_runner.get_model().modules()
+                    if isinstance(module, MoERunner)
+                ],
+                getattr(self.model_config.hf_text_config, "layer_types", None),
+                self.vllm_config.observability_config.ep_timing_layers,
             )
 
         if (

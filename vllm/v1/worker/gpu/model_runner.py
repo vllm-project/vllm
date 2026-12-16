@@ -95,6 +95,7 @@ from vllm.utils.torch_utils import (
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.metrics.stats import ep_layer_types
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     DraftTokenIds,
@@ -286,8 +287,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.ubatch_runner: UBatchRunner | None = None
 
         # Set by the worker where it times iterations with expert and data
-        # parallelism; shares EP times in the DP sync.
+        # parallelism; shares EP times in the DP sync. The sync carries its
+        # rows with expert parallelism whether or not this rank times.
         self.ep_waits: EPWaitExchange | None = None
+        self.ep_wait_rows = 0
+        if self.parallel_config.enable_expert_parallel:
+            self.ep_wait_rows = EPWaitExchange.num_rows(
+                len(ep_layer_types(self.model_config.hf_text_config))
+            )
 
         # Detect EP all2all peer faults to prevent emitting corrupted output.
         # Only meaningful for MoE + DP with an FT-capable all2all backend.
@@ -2032,6 +2039,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            ep_wait_rows=self.ep_wait_rows,
             ep_waits=self.ep_waits,
         )
 

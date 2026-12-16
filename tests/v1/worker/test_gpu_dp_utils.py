@@ -10,6 +10,7 @@ import pytest
 
 from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.metrics.stats import ALL_LAYERS
 from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.iteration_timing import EPWaitExchange
@@ -81,7 +82,8 @@ def test_ep_wait_rows_do_not_depend_on_this_rank_timing(times_iterations):
         shapes.append(tuple(tensor.shape))
         rank_0_column.append(tensor[7:, 0].tolist())
 
-    ep_waits = EPWaitExchange() if times_iterations else None
+    ep_waits = EPWaitExchange((ALL_LAYERS,)) if times_iterations else None
+    num_rows = EPWaitExchange.num_rows(1)
     with mock.patch.object(dp_utils, "get_dp_group") as mock_group:
         mock_group.return_value.cpu_all_reduce_ = fake_all_reduce
         dp_utils.sync_cudagraph_and_dp_padding(
@@ -95,9 +97,10 @@ def test_ep_wait_rows_do_not_depend_on_this_rank_timing(times_iterations):
             dp_size=2,
             dp_rank=0,
             parallel_config=ParallelConfig(enable_expert_parallel=True),
+            ep_wait_rows=num_rows,
             ep_waits=ep_waits,
         )
-    assert shapes == [(7 + EPWaitExchange.NUM_ROWS, 2)]
+    assert shapes == [(7 + num_rows, 2)]
     # The first row is the sync number, the others hold no iteration.
     sync_number = 1 if times_iterations else -1
     assert rank_0_column[0][:3] == [sync_number, -1, -1]

@@ -64,25 +64,21 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    ep_wait_rows: int = 0,
     ep_waits: EPWaitExchange | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
-    With expert parallelism the all-reduce always carries the EP wait rows, so
-    its shape never depends on whether this rank times iterations. `ep_waits`
-    shares finished iterations' EP times in them.
+    The all-reduce carries `ep_wait_rows` EP wait rows, which the caller sets
+    from the model alone, so its shape never depends on whether this rank
+    times iterations. `ep_waits` shares finished iterations' EP times in them.
 
     Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
     """
     assert dp_size > 1, "DP size must be greater than 1"
-    ep_wait_rows = (
-        parallel_config is not None
-        and parallel_config.enable_expert_parallel
-        and not should_skip_dp_coordination()
-    )
-    num_rows = _NUM_SYNC_ROWS
-    if ep_wait_rows:
-        num_rows += EPWaitExchange.NUM_ROWS
+    if should_skip_dp_coordination():
+        ep_wait_rows = 0
+    num_rows = _NUM_SYNC_ROWS + ep_wait_rows
     tensor = torch.zeros(num_rows, dp_size, dtype=torch.int32, device="cpu")
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
@@ -269,6 +265,7 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    ep_wait_rows: int = 0,
     ep_waits: EPWaitExchange | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
@@ -310,7 +307,9 @@ def dispatch_cg_and_sync_dp(
             same `uniform_token_count`; `num_reqs` may differ, as neither
             depends on it. Passing a sync from a different batch is a caller
             error and trips an assert.
-        ep_waits: Shares finished iterations' EP times in the collective.
+        ep_wait_rows: EP wait rows in the collective, see
+            `EPWaitExchange.num_rows`.
+        ep_waits: Shares finished iterations' EP times in them.
 
     Returns:
         (batch_desc, sync), where `sync` is this batch's agreement for a later
@@ -393,5 +392,6 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        ep_wait_rows=ep_wait_rows,
         ep_waits=ep_waits,
     )

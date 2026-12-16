@@ -318,9 +318,15 @@ balancing. The values arrive one or two steps after the iteration ran.
 
 ![EP wait computed from the existing DP all-reduce](../assets/design/metrics/ep-wait.png)
 
-Only every 8th MoE layer is timed, and the sum is scaled by the layer count.
-The waits are a lower bound: the per-layer times are summed before the
-subtraction, so waits in different layers can cancel. The exchange covers
+Every histogram has a `layer_type` label taken from the model's
+`layer_types`, such as `linear_attention` and `full_attention` in hybrid
+models, or `all` for models without one. The attention before an MoE layer
+decides how unevenly the ranks reach its dispatch, so one mean over all layers
+would hide the slow type. Every 8th MoE layer of each type is timed and the
+sum is scaled by that type's layer count. `--ep-timing-layers` picks the
+model layer indices to time instead. The waits are a lower bound: the
+per-layer times of a type are summed before the subtraction, so waits in
+different layers can cancel. The exchange covers
 model runner v2. With dual batch overlap each microbatch is timed without the
 other one's work, and the iteration reports their sum.
 
