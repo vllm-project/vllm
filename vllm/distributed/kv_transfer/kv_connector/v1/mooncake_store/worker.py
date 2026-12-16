@@ -66,6 +66,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.host_staging import (  # noqa: E501
     MooncakeHostStaging,
+    resolve_host_staging_bytes,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
     ATTENTION_STORE_LAYOUTS,
@@ -1723,8 +1724,12 @@ class MooncakeStoreWorker:
         self.load_async = extra_config.get("load_async", True)
         # Pinned host staging per transfer thread (bytes, 0 = off): Mooncake
         # then copies host-to-host and never calls cudaMemcpy on the KV cache.
-        self.host_staging_bytes = int(extra_config.get("host_staging_bytes", 0))
-        if self.host_staging_bytes < 0:
+        # Unset (None), it is chosen per GPU in register_kv_caches.
+        staging_bytes = extra_config.get("host_staging_bytes")
+        self.host_staging_bytes: int | None = (
+            None if staging_bytes is None else int(staging_bytes)
+        )
+        if self.host_staging_bytes is not None and self.host_staging_bytes < 0:
             raise ValueError("host_staging_bytes must be >= 0")
         # Mirrors MooncakeStoreConnector._capacity_only.
         self._capacity_only = (
@@ -2390,9 +2395,22 @@ class MooncakeStoreWorker:
             len(regions),
             sum(regions.values()),
         )
-        if self.host_staging_bytes and any(regions.values()):
-            logger.warning("host_staging_bytes ignored: host-resident KV cache groups")
+        if any(regions.values()):
+            if self.host_staging_bytes:
+                logger.warning(
+                    "host_staging_bytes ignored: host-resident KV cache groups"
+                )
             self.host_staging_bytes = 0
+        elif self.host_staging_bytes is None:
+            self.host_staging_bytes = resolve_host_staging_bytes(
+                None, torch.accelerator.current_device_index()
+            )
+            logger.info(
+                "Mooncake host staging %s by default on this GPU (%d bytes per "
+                "transfer thread); set host_staging_bytes to override",
+                "enabled" if self.host_staging_bytes else "disabled",
+                self.host_staging_bytes,
+            )
         if self.host_staging_bytes:
             self._load_ready_event = torch.cuda.Event()
 

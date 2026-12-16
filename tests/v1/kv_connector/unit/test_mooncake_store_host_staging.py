@@ -76,6 +76,46 @@ def test_plan_moves_oversized_keys_directly(sizes, expected):
     assert plan_staging_batches(sizes, 4 * A) == expected
 
 
+@pytest.mark.parametrize(
+    "configured, is_cuda, coherent, expected",
+    [
+        # Unset: on by default over PCIe, off over NVLink-C2C and off CUDA.
+        (None, True, False, host_staging.DEFAULT_HOST_STAGING_BYTES),
+        (None, True, True, 0),
+        (None, False, False, 0),
+        # An explicit value wins everywhere.
+        (0, True, False, 0),
+        (4096, True, True, 4096),
+    ],
+)
+def test_resolve_host_staging_bytes(monkeypatch, configured, is_cuda, coherent, expected):
+    monkeypatch.setattr(host_staging.current_platform, "is_cuda", lambda: is_cuda)
+    monkeypatch.setattr(host_staging, "uses_host_page_tables", lambda _: coherent)
+    assert host_staging.resolve_host_staging_bytes(configured, 0) == expected
+
+
+def test_resolve_host_staging_bytes_stays_off_when_detection_fails(monkeypatch):
+    def fail(_):
+        raise RuntimeError("no driver")
+
+    monkeypatch.setattr(host_staging.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(host_staging, "uses_host_page_tables", fail)
+    assert host_staging.resolve_host_staging_bytes(None, 0) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_uses_host_page_tables_reads_the_device_attribute():
+    from cuda.bindings import driver as drv
+
+    attribute = (
+        drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES
+    )
+    torch.cuda.init()
+    _, device = drv.cuDeviceGet(0)
+    _, value = drv.cuDeviceGetAttribute(attribute, device)
+    assert host_staging.uses_host_page_tables(0) is bool(value)
+
+
 def test_piece_copy_ranges_packs_each_keys_pieces_from_its_offset():
     device, staging, nbytes = piece_copy_ranges(
         1000, [0, A], [[50, 70], [90]], [[10, 20], [30]]
