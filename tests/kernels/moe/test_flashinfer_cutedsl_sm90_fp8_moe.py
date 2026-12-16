@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for the FlashInfer CuTe-DSL FP8 MoE on SM90 (per-token activation and
-per-channel weight scales, GeGLU-tanh)."""
+per-channel weight scales, SiLU or GeGLU-tanh)."""
 
 import pytest
 import torch
@@ -46,6 +46,8 @@ if not has_flashinfer_cutedsl_moe_fp8_sm90() or not (
 pytestmark = pytest.mark.usefixtures("vllm_config", "workspace_init")
 
 BACKEND = Fp8MoeBackend.FLASHINFER_CUTEDSL
+GELU_TANH = MoEActivation.GELU_TANH
+SILU = MoEActivation.SILU
 FP8 = torch.float8_e4m3fn
 FP8_MAX = 448.0
 # The kernel's lower bound on the per-row scale of the activated intermediate.
@@ -81,13 +83,14 @@ def _make_moe_config(
     topk: int,
     k: int,
     n: int,
-    activation: MoEActivation = MoEActivation.GELU_TANH,
+    activation: MoEActivation = GELU_TANH,
     dtype: torch.dtype = torch.bfloat16,
     moe_backend: str = "flashinfer_cutedsl",
     use_ep: bool = False,
     sequence_parallel: bool = False,
     num_local_experts: int | None = None,
     n_unpadded: int | None = None,
+    swiglu_limit: float | None = None,
 ) -> FusedMoEConfig:
     parallel = FusedMoEParallelConfig.make_no_parallel()
     if use_ep:
@@ -110,6 +113,7 @@ def _make_moe_config(
         max_num_tokens=64,
         moe_backend=moe_backend,
         intermediate_size_per_partition_unpadded=n_unpadded,
+        swiglu_limit=swiglu_limit,
     )
 
 
@@ -151,10 +155,12 @@ def _random_fp8_weights(n: int, k: int, e: int):
     return w13, w2, w13_scale, w2_scale
 
 
-def _reference(a, w13, w2, w13_scale, w2_scale, topk_weights, topk_ids):
+def _reference(
+    a, w13, w2, w13_scale, w2_scale, topk_weights, topk_ids, activation=GELU_TANH
+):
     """FP32 MoE on the FP8 weight codes with the kernels' quantization steps:
-    vLLM's per-token FP8 input, GeGLU-tanh on `[gate; up]`, and a per-row FP8
-    requantization of the BF16-rounded intermediate."""
+    vLLM's per-token FP8 input, the activation on `[gate; up]`, and a per-row
+    FP8 requantization of the BF16-rounded intermediate."""
     m, k = a.shape
     n = w2.shape[2]
     a8, a_scale = ops.scaled_fp8_quant(a, use_per_token_if_dynamic=True)
@@ -163,7 +169,11 @@ def _reference(a, w13, w2, w13_scale, w2_scale, topk_weights, topk_ids):
     for expert in torch.unique(topk_ids).tolist():
         token, slot = (topk_ids == expert).nonzero(as_tuple=True)
         gate_up = x[token] @ (w13[expert].float() * w13_scale[expert]).T
-        h = F.gelu(gate_up[:, :n], approximate="tanh") * gate_up[:, n:]
+        gate, up = gate_up[:, :n], gate_up[:, n:]
+        if activation == SILU:
+            h = F.silu(gate) * up
+        else:
+            h = F.gelu(gate, approximate="tanh") * up
         h = h.to(torch.bfloat16).float()
         h_scale = (h.abs().amax(dim=1, keepdim=True) / FP8_MAX).clamp_min(SCALE_FLOOR)
         h = (h / h_scale).clamp(-FP8_MAX, FP8_MAX).to(FP8).float() * h_scale
@@ -230,28 +240,37 @@ def _make_kernel(moe_config, w13, w2, w13_scale, w2_scale):
 
 
 @pytest.mark.parametrize(
-    "m,n,k,e,topk,skew",
+    "m,n,k,e,topk,skew,activation",
     [
-        (1, 352, 2816, 128, 8, False),  # Gemma 4 26B-A4B TP2 shard, decode
-        (37, 352, 2816, 128, 8, False),
-        (1500, 352, 2816, 128, 8, False),
-        (300, 352, 2816, 128, 8, True),  # 3 tiles for 4 experts, 1 expert empty
-        (130, 704, 2816, 128, 8, False),  # TP1 shard: GEMM2 streams the weights
-        (64, 96, 2048, 16, 4, False),
+        # Gemma 4 26B-A4B TP2 shard, decode
+        (1, 352, 2816, 128, 8, False, GELU_TANH),
+        (37, 352, 2816, 128, 8, False, GELU_TANH),
+        (1500, 352, 2816, 128, 8, False, GELU_TANH),
+        # 3 tiles for 4 experts, 1 expert empty
+        (300, 352, 2816, 128, 8, True, GELU_TANH),
+        # TP1 shard: GEMM2 streams the weights
+        (130, 704, 2816, 128, 8, False, GELU_TANH),
+        (64, 96, 2048, 16, 4, False, GELU_TANH),
+        # Qwen3-30B-A3B TP4 shard, decode
+        (1, 192, 2048, 128, 8, False, SILU),
+        (1500, 192, 2048, 128, 8, False, SILU),
+        (300, 192, 2048, 128, 8, True, SILU),
+        # TP1 shard: GEMM2 streams the weights
+        (130, 768, 2048, 128, 8, False, SILU),
     ],
 )
 @torch.inference_mode()
-def test_flashinfer_cutedsl_sm90_fp8_moe(m, n, k, e, topk, skew):
+def test_flashinfer_cutedsl_sm90_fp8_moe(m, n, k, e, topk, skew, activation):
     set_random_seed(7)
     weights = _random_fp8_weights(n, k, e)
     a, topk_weights, topk_ids = _random_tokens(m, k, e, topk, skew=skew)
     if skew:
         rows_per_expert = torch.bincount(topk_ids.flatten(), minlength=e)
         assert (rows_per_expert[:4] == m).all() and rows_per_expert[-1] == 0
-    run = _make_kernel(_make_moe_config(e, topk, k, n), *weights)
+    run = _make_kernel(_make_moe_config(e, topk, k, n, activation), *weights)
     _assert_matches_reference(
         run(a, topk_weights, topk_ids).float(),
-        _reference(a, *weights, topk_weights, topk_ids),
+        _reference(a, *weights, topk_weights, topk_ids, activation),
     )
 
 
@@ -275,14 +294,15 @@ def test_flashinfer_cutedsl_sm90_fp8_moe_router_weight_on_input():
     )
 
 
+@pytest.mark.parametrize("activation", [GELU_TANH, SILU])
 @torch.inference_mode()
-def test_flashinfer_cutedsl_sm90_fp8_moe_cuda_graph_replay():
+def test_flashinfer_cutedsl_sm90_fp8_moe_cuda_graph_replay(activation):
     """A captured call reads the captured input buffers on every replay: new
     hidden states, router weights and expert ids give the new result."""
     set_random_seed(13)
     m, n, k, e, topk = 8, 352, 2816, 128, 8
     weights = _random_fp8_weights(n, k, e)
-    run = _make_kernel(_make_moe_config(e, topk, k, n), *weights)
+    run = _make_kernel(_make_moe_config(e, topk, k, n, activation), *weights)
     static_inputs = _random_tokens(m, k, e, topk)
     run(*static_inputs)  # compile and warm up outside the capture
     torch.accelerator.synchronize()
@@ -297,7 +317,7 @@ def test_flashinfer_cutedsl_sm90_fp8_moe_cuda_graph_replay():
         graph.replay()
         _assert_matches_reference(
             static_output.float(),
-            _reference(new_inputs[0], *weights, *new_inputs[1:]),
+            _reference(new_inputs[0], *weights, *new_inputs[1:], activation),
         )
 
 
@@ -347,7 +367,10 @@ def test_selected_by_name_only():
     "config_kwargs,keys",
     [
         pytest.param(
-            {"activation": MoEActivation.SILU}, None, id="activation-not-gelu-tanh"
+            {"activation": MoEActivation.SWIGLUOAI}, None, id="unsupported-activation"
+        ),
+        pytest.param(
+            {"activation": SILU, "swiglu_limit": 7.0}, None, id="silu-with-clamp-limit"
         ),
         pytest.param({"dtype": torch.float16}, None, id="fp16-activations"),
         pytest.param({"n": 48}, None, id="intermediate-not-multiple-of-32"),
@@ -372,8 +395,8 @@ def test_explicit_backend_rejects_unsupported_configs(config_kwargs, keys):
 
 
 def test_rejects_gemm1_activation_modifiers():
-    """The kernels compute plain GeGLU-tanh, so SwiGLU-style alpha, beta or a
-    clamp limit in the quant config is refused."""
+    """The kernels compute plain SiLU or GeGLU-tanh, so alpha, beta or a clamp
+    limit in the quant config is refused."""
     e, n, k = 8, 96, 256
     quant_config = make_fp8_moe_quant_config(
         BACKEND,

@@ -4,10 +4,10 @@
 
 FP8 (E4M3) with per-token dynamic activation scales and per-output-channel
 weight scales, e.g. `--quantization online --quantization-config
-'{"moe": "fp8_per_channel"}'`, and the GeGLU-tanh activation. A call runs
-FlashInfer's `moe_sort` (routing index maps), then
+'{"moe": "fp8_per_channel"}'`, and the SiLU or GeGLU-tanh activation. A call
+runs FlashInfer's `moe_sort` (routing index maps), then
 `sm90_fp8_contiguous_gather_grouped_gemm_act_fusion` (token gather, FP8 grouped
-GEMM, GeGLU-tanh, then a per-row FP8 quantization of the activated
+GEMM, the activation, then a per-row FP8 quantization of the activated
 intermediate) and `sm90_fp8_contiguous_grouped_gemm_finalize_fusion` (FP8
 grouped GEMM that applies the router weights and adds every route into the
 output). The routes are added with atomics, so for top-k > 1 the output is not
@@ -43,6 +43,11 @@ from vllm.utils.flashinfer import (
     has_flashinfer_cutedsl_moe_fp8_sm90,
 )
 
+# FlashInfer `ActivationType` member per vLLM activation.
+_KERNEL_ACTIVATION: dict[MoEActivation, str] = {
+    MoEActivation.SILU: "Swiglu",
+    MoEActivation.GELU_TANH: "GegluTanh",
+}
 # Rows per tile of moe_sort's routing maps, which both FP8 kernels consume.
 _MOE_SORT_TILE = 128
 # GEMM1 holds one row of the activated intermediate in registers.
@@ -85,8 +90,9 @@ class FlashInferCuteDSLSm90Fp8Experts(mk.FusedMoEExpertsModular):
     FlashInfer's SM90 CuTe-DSL kernels.
 
     Tensor parallelism only (no expert parallelism, data parallelism or
-    all2all), GeGLU-tanh only, no expert biases. The kernels apply the top-k
-    weights and reduce into the output.
+    all2all), SiLU or GeGLU-tanh without alpha, beta or a clamp limit, no
+    expert biases. The kernels apply the top-k weights and reduce into the
+    output.
     """
 
     def __init__(
@@ -105,11 +111,16 @@ class FlashInferCuteDSLSm90Fp8Experts(mk.FusedMoEExpertsModular):
             or quant_config.gemm1_clamp_limit is not None
         ):
             raise ValueError(
-                "FlashInferCuteDSLSm90Fp8Experts computes plain GeGLU-tanh and "
-                "does not support gemm1 alpha, beta or clamp limit"
+                "FlashInferCuteDSLSm90Fp8Experts computes plain SiLU or "
+                "GeGLU-tanh and does not support gemm1 alpha, beta or clamp limit"
             )
+        from flashinfer.fused_moe.core import ActivationType
+
         self.topk = moe_config.experts_per_token
         self.local_num_experts = moe_config.num_local_experts
+        self.kernel_activation_type = int(
+            getattr(ActivationType, _KERNEL_ACTIVATION[moe_config.activation])
+        )
 
     @staticmethod
     def is_supported_config(
@@ -128,6 +139,11 @@ class FlashInferCuteDSLSm90Fp8Experts(mk.FusedMoEExpertsModular):
             return False, f"kernel does not support {moe_config.in_dtype} activations"
         if moe_config.has_bias:
             return False, "kernel does not support expert biases"
+        if (
+            moe_config.activation == MoEActivation.SILU
+            and moe_config.swiglu_limit is not None
+        ):
+            return False, "kernel does not support SiLU with a clamp limit"
         if moe_config.num_local_experts != moe_config.num_experts:
             return False, "kernel needs every expert on each rank"
         if reason := _unsupported_shape(moe_config):
@@ -187,7 +203,7 @@ class FlashInferCuteDSLSm90Fp8Experts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        return activation == MoEActivation.GELU_TANH
+        return activation in _KERNEL_ACTIVATION
 
     @staticmethod
     def _supports_parallel_config(
@@ -242,7 +258,7 @@ class FlashInferCuteDSLSm90Fp8Experts(mk.FusedMoEExpertsModular):
         apply_router_weight_on_input: bool | None,
     ):
         assert hidden_states.dtype == torch.float8_e4m3fn and a1q_scale is not None
-        assert expert_map is None and activation == MoEActivation.GELU_TANH
+        assert expert_map is None and activation == self.moe_config.activation
         w1_scale, w2_scale = self.w1_scale, self.w2_scale
         assert w1_scale is not None and w2_scale is not None
         if apply_router_weight_on_input:
@@ -293,6 +309,7 @@ class FlashInferCuteDSLSm90Fp8Experts(mk.FusedMoEExpertsModular):
             a2,
             a2_row_scale,
             topk=self.topk,
+            activation_type=self.kernel_activation_type,
         )
         flashinfer_sm90_fp8_grouped_gemm_finalize_fusion(
             a2,
