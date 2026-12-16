@@ -1068,7 +1068,7 @@ void fused_experts_cpu(
   //   3. A_tmp : [T, BLOCK_M * K]
   //   4. C_tmp : [T, 2 * BLOCK_M * BLOCK_N]
   //
-  // for int8 w8a8:
+  // for int8 w8a8 and int4 w4a8:
   //   5. Aq_tmp : [M, K] or [M * topk, N]
   //   6. As_tmp : [M * topk]
   //
@@ -1079,35 +1079,39 @@ void fused_experts_cpu(
   // for fp8 w8a8 additionally:
   //   9. Ukernel_tmp : [T, 2 * BLOCK_M * BLOCK_N]  (float32 for FP8×FP8 brgemm)
   //
+  const __int128 routed_tokens = static_cast<__int128>(M) * topk;
+  const __int128 threads = num_threads;
+  const __int128 c_tmp_bytes = threads * 2 * BLOCK_M * BLOCK_N * sizeof(float);
+  const int a_tmp_element_size =
+      is_int_quant || moe_comp_method == CPUQuantMethod::FP8_W8A8 ? 1 : 2;
   __int128 buffer_size_wide =
-      static_cast<__int128>(M) * topk * N * 2 + static_cast<__int128>(M) * topk * K * 2 +
-      static_cast<__int128>(num_threads) * BLOCK_M * K *
-          (moe_comp_method == CPUQuantMethod::INT8_W8A8 | moe_comp_method == CPUQuantMethod::INT4_W4A8
-                   | moe_comp_method == CPUQuantMethod::FP8_W8A8 ? 1 : 2) +
-      static_cast<__int128>(num_threads) * 2 * BLOCK_M * BLOCK_N * sizeof(float);
-  TORCH_CHECK(buffer_size_wide <= static_cast<__int128>(std::numeric_limits<int64_t>::max()),
-              "Integer overflow in buffer size calculation for fused MoE.");
-  int64_t buffer_size_nbytes = static_cast<int64_t>(buffer_size_wide);
+      routed_tokens * N * 2 + routed_tokens * K * 2 + c_tmp_bytes +
+      threads * BLOCK_M * K * a_tmp_element_size;
 
-  if (moe_comp_method == CPUQuantMethod::INT8_W8A8) {
-    buffer_size_nbytes += std::max(M * K, M * topk * N) + M * topk * sizeof(float);
+  if (is_int_quant) {
+    buffer_size_wide += std::max(static_cast<__int128>(M) * K, routed_tokens * N) +
+                        routed_tokens * sizeof(float);
   }
   if (moe_comp_method == CPUQuantMethod::FP8_W8A16 || moe_comp_method == CPUQuantMethod::MXFP4
       || moe_comp_method == CPUQuantMethod::FP8_W8A8) {
-    buffer_size_nbytes += M * topk * 2 * N * 2 + num_threads * MAX_CACHE_BLOCK_SIZE * BLOCK_N * std::max(K, N) * 2;
+    buffer_size_wide += routed_tokens * 2 * N * 2 +
+                        threads * MAX_CACHE_BLOCK_SIZE * BLOCK_N * std::max(K, N) * 2;
   }
   if (moe_comp_method == CPUQuantMethod::FP8_W8A8) {
     // Ukernel buffer: float32 workspace per thread for FP8×FP8 brgemm
-    buffer_size_nbytes += num_threads * 2 * BLOCK_M * BLOCK_N * sizeof(float);
+    buffer_size_wide += c_tmp_bytes;
 #ifndef CPUBLAS_BRGEMM_F8F8F32
     // BF16 fallback: also need dqA [T, BLOCK_M, BLOCK_K] + dqB [T, BLOCK_K, BLOCK_N]
-    buffer_size_nbytes += num_threads * (BLOCK_M * BLOCK_K + BLOCK_K * BLOCK_N) * 2;
+    buffer_size_wide += threads * BLOCK_K * (BLOCK_M + BLOCK_N) * 2;
 #endif
   }
   if (moe_comp_method == CPUQuantMethod::INT4_W4A8) {
-    buffer_size_nbytes += M * topk * 2 * N * 2 + std::max(M * K, M * topk * N) + M * topk * sizeof(float) +
-                          num_threads * 2 * get_4bit_block_k_size(K / w1_scale.value().size(2)) * BLOCK_N;
+    const int64_t block_k = get_4bit_block_k_size(K / w1_scale.value().size(2));
+    buffer_size_wide += routed_tokens * 2 * N * 2 + threads * 2 * block_k * BLOCK_N;
   }
+  TORCH_CHECK(buffer_size_wide <= std::numeric_limits<int64_t>::max(),
+              "Integer overflow in buffer size calculation for fused MoE.");
+  const int64_t buffer_size_nbytes = static_cast<int64_t>(buffer_size_wide);
   auto buffer2 = at::empty({buffer_size_nbytes}, hidden_states.options().dtype(at::kChar));
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "fused_experts_kernel_impl", [&] {
@@ -1244,10 +1248,6 @@ void fused_experts_cpu(
       // weight + compensation shape = [Nc, Kc, block_n * block_k / 2 + block_n*sizeof(int32_t)]
       // scales/qzeros shape = [E, Nc, G, block_n]
       int64_t num_groups = w1_scale.value().size(2);
-      TORCH_CHECK(num_groups > 0,
-                  "w1_scale num_groups must be positive for INT4 W4A8.");
-      TORCH_CHECK(K % num_groups == 0,
-                  "K must be divisible by num_groups for INT4 W4A8.");
       const int group_size = K / num_groups;
 
       int64_t NB_int4 = div_up(N, BLOCK_N);
