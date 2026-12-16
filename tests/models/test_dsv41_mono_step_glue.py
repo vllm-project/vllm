@@ -8,8 +8,7 @@ replace, bit for bit over every tensor they write:
   `swa_decode_meta.launch` per group.
 - `draft_prepare`: `prepare_dflash_inputs` of all draft KV cache groups in one
   launch, against one stock launch per group, in the two configurations the
-  DSpark draft runs (anchor, and non-anchor with one more query than samples),
-  and with prefix-only query keys, with and without rejection memory.
+  DSpark draft runs (anchor, and non-anchor with one more query than samples).
 
 The buffers start from a sentinel, so a launch that wrote nothing differs from
 the stock one. `StopIds` with no stop ids hands every call one cached zero
@@ -247,21 +246,12 @@ def _flat(outputs: dict) -> dict[str, torch.Tensor]:
 
 @pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
 @pytest.mark.parametrize(
-    "num_query,num_samples,anchor,query_kv,rejection_memory",
-    [
-        (5, 5, True, None, False),
-        (6, 5, False, None, False),
-        (6, 5, False, 1, False),
-        (6, 5, False, 1, True),
-    ],
-    ids=["anchor", "non_anchor", "prefix_only", "prefix_only_rejection_memory"],
+    "num_query,num_samples,anchor",
+    [(5, 5, True), (6, 5, False)],
+    ids=["anchor", "non_anchor"],
 )
 def test_draft_prepare_groups_match_per_group_launches(
-    num_query: int,
-    num_samples: int,
-    anchor: bool,
-    query_kv: int | None,
-    rejection_memory: bool,
+    num_query: int, num_samples: int, anchor: bool
 ):
     """(6, 5, anchor) is not a configuration: the sample slots of the stock
     launches overlap and race with each other."""
@@ -306,8 +296,6 @@ def test_draft_prepare_groups_match_per_group_launches(
             max_model_len=100000,
             sample_from_anchor=anchor,
             num_reqs_override=num_reqs,
-            num_query_kv_per_req=query_kv,
-            rejection_memory=rejection_memory,
         )
         # per group: block table, block size, block stride
         tables = [

@@ -805,21 +805,6 @@ def _concat_columns(parts: list[torch.Tensor]) -> torch.Tensor:
 _NUM_PAD_PROGRAMS = 32
 
 
-def resolve_query_kv_layout(
-    num_query_per_req: int,
-    num_query_kv_per_req: int | None,
-    rejection_memory: bool,
-) -> int:
-    """Default `num_query_kv_per_req` (the query tokens the draft attention reads
-    as keys) to all queries; check its range and that rejection memory reads
-    exactly one."""
-    if num_query_kv_per_req is None:
-        num_query_kv_per_req = num_query_per_req
-    assert 1 <= num_query_kv_per_req <= num_query_per_req
-    assert not rejection_memory or num_query_kv_per_req == 1
-    return num_query_kv_per_req
-
-
 @triton.jit
 def _pad_dflash_inputs(
     out_input_ids_ptr,
@@ -912,7 +897,6 @@ def _prepare_dflash_inputs_kernel(
     block_size,
     block_stride,
     num_query_per_req,
-    num_query_kv_per_req,
     num_speculative_steps,
     max_num_reqs,
     max_num_tokens,
@@ -920,12 +904,15 @@ def _prepare_dflash_inputs_kernel(
     cp_rank,
     num_reqs,
     SAMPLE_FROM_ANCHOR: tl.constexpr,
-    REJECTION_MEMORY: tl.constexpr,
     PAD_SLOT_ID: tl.constexpr,
     CP_SIZE: tl.constexpr,
     CP_INTERLEAVE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     NUM_PAD_PROGRAMS: tl.constexpr,
+    # Query tokens the draft attention reads as keys; 0 (the default) reads
+    # all of them, so callers that predate it keep their behavior.
+    num_query_kv_per_req=0,
+    REJECTION_MEMORY: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0)
     block_idx = tl.program_id(1)
@@ -1103,7 +1090,10 @@ def _prepare_dflash_inputs_kernel(
         # seq_lens is the absolute sequence length the draft attention
         # reads up to (context + the query keys it reads), not just the count
         # of accepted tokens this step.
-        seq_len = last_valid_pos + 1 + num_query_kv_per_req
+        num_query_keys = tl.where(
+            num_query_kv_per_req > 0, num_query_kv_per_req, num_query_per_req
+        )
+        seq_len = last_valid_pos + 1 + num_query_keys
         if REJECTION_MEMORY:
             seq_len += num_rejected
         tl.store(out_seq_lens_ptr + req_idx, tl.minimum(seq_len, max_model_len))
@@ -1157,9 +1147,10 @@ def prepare_dflash_inputs(
     num_query_kv_per_req: int | None = None,
     rejection_memory: bool = False,
 ) -> None:
-    num_query_kv_per_req = resolve_query_kv_layout(
-        num_query_per_req, num_query_kv_per_req, rejection_memory
-    )
+    if num_query_kv_per_req is None:
+        num_query_kv_per_req = num_query_per_req
+    assert 1 <= num_query_kv_per_req <= num_query_per_req
+    assert not rejection_memory or num_query_kv_per_req == 1
     num_reqs = input_batch.num_reqs if num_reqs_override is None else num_reqs_override
     assert num_reqs <= input_batch.num_reqs
     assert num_reqs > 0
@@ -1198,7 +1189,6 @@ def prepare_dflash_inputs(
         block_size,
         block_stride,
         num_query_per_req,
-        num_query_kv_per_req,
         num_speculative_steps,
         max_num_reqs,
         max_num_tokens,
@@ -1206,10 +1196,11 @@ def prepare_dflash_inputs(
         cp_rank,
         num_reqs,
         SAMPLE_FROM_ANCHOR=sample_from_anchor,
-        REJECTION_MEMORY=rejection_memory,
         PAD_SLOT_ID=PAD_SLOT_ID,
         CP_SIZE=cp_size,
         CP_INTERLEAVE=cp_interleave,
         BLOCK_SIZE=BLOCK_SIZE,
         NUM_PAD_PROGRAMS=_NUM_PAD_PROGRAMS,
+        num_query_kv_per_req=num_query_kv_per_req,
+        REJECTION_MEMORY=rejection_memory,
     )

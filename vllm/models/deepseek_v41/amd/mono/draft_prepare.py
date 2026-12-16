@@ -21,7 +21,6 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
     _NUM_PAD_PROGRAMS,
     _prepare_dflash_inputs_kernel,
-    resolve_query_kv_layout,
 )
 
 _tables: dict[tuple, torch.Tensor] = {}
@@ -57,7 +56,6 @@ def _prepare_dflash_inputs_groups_kernel(
     seeds_ptr,
     parallel_drafting_token_id,
     num_query_per_req,
-    num_query_kv_per_req,
     num_speculative_steps,
     max_num_reqs,
     max_num_tokens,
@@ -65,7 +63,6 @@ def _prepare_dflash_inputs_groups_kernel(
     cp_rank,
     num_reqs,
     SAMPLE_FROM_ANCHOR: tl.constexpr,
-    REJECTION_MEMORY: tl.constexpr,
     PAD_SLOT_ID: tl.constexpr,
     CP_SIZE: tl.constexpr,
     CP_INTERLEAVE: tl.constexpr,
@@ -105,7 +102,6 @@ def _prepare_dflash_inputs_groups_kernel(
         tl.load(row + 4),
         tl.load(row + 5),
         num_query_per_req,
-        num_query_kv_per_req,
         num_speculative_steps,
         max_num_reqs,
         max_num_tokens,
@@ -113,7 +109,6 @@ def _prepare_dflash_inputs_groups_kernel(
         cp_rank,
         num_reqs,
         SAMPLE_FROM_ANCHOR=SAMPLE_FROM_ANCHOR,
-        REJECTION_MEMORY=REJECTION_MEMORY,
         PAD_SLOT_ID=PAD_SLOT_ID,
         CP_SIZE=CP_SIZE,
         CP_INTERLEAVE=CP_INTERLEAVE,
@@ -145,12 +140,6 @@ def prepare_groups(shared: dict[str, Any], groups: list[dict[str, Any]]) -> bool
     if num_reqs is None:
         num_reqs = batch.num_reqs
     assert 0 < num_reqs <= batch.num_reqs
-    rejection_memory = bool(shared.get("rejection_memory", False))
-    num_query_kv_per_req = resolve_query_kv_layout(
-        shared["num_query_per_req"],
-        shared.get("num_query_kv_per_req"),
-        rejection_memory,
-    )
     # Cover the longest possible per-request span (context + query).
     max_target_query_len = int(batch.num_scheduled_tokens[:num_reqs].max())
     num_blocks = triton.cdiv(
@@ -197,7 +186,6 @@ def prepare_groups(shared: dict[str, Any], groups: list[dict[str, Any]]) -> bool
         shared["input_seeds"],
         shared["parallel_drafting_token_id"],
         shared["num_query_per_req"],
-        num_query_kv_per_req,
         shared["num_speculative_steps"],
         shared["max_num_reqs"],
         shared["max_num_tokens"],
@@ -205,7 +193,6 @@ def prepare_groups(shared: dict[str, Any], groups: list[dict[str, Any]]) -> bool
         shared["cp_rank"],
         num_reqs,
         SAMPLE_FROM_ANCHOR=shared["sample_from_anchor"],
-        REJECTION_MEMORY=rejection_memory,
         PAD_SLOT_ID=PAD_SLOT_ID,
         CP_SIZE=shared["cp_size"],
         CP_INTERLEAVE=shared["cp_interleave"],
