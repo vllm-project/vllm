@@ -68,9 +68,10 @@ class KVCacheMetricsCollector:
         if metrics:
             metrics.record_access()
 
-    def on_block_evicted(self, block: "KVCacheBlock") -> None:
+    def on_block_evicted(self, block: "KVCacheBlock", cached: bool = True) -> None:
+        """Drop tracking state; record a sample only for cached blocks."""
         metrics = self.block_metrics.pop(block.block_id, None)
-        if not metrics:
+        if not metrics or not cached:
             return
 
         lifetime = metrics.get_lifetime_seconds()

@@ -803,7 +803,9 @@ class BlockPool:
         """
         # Clean up metrics tracking first to prevent leaks
         if self.metrics_collector:
-            self.metrics_collector.on_block_evicted(block)
+            self.metrics_collector.on_block_evicted(
+                block, cached=block.block_hash is not None
+            )
 
         evicted_hashes = self._remove_cached_block_hashes(block)
         if not evicted_hashes:

@@ -140,6 +140,17 @@ class TestKVCacheMetricsCollector:
         assert abs(events[0].lifetime_seconds - 5.0) < 0.001
         assert abs(events[0].idle_seconds - 5.0) < 0.001
 
+    def test_evict_uncached_block_records_no_sample(self):
+        # A block that was never cached drops its state without a sample.
+        c = KVCacheMetricsCollector(sample_rate=1.0)
+
+        block = KVCacheBlock(block_id=0)
+        c.on_block_allocated(block)
+        c.on_block_evicted(block, cached=False)
+
+        assert 0 not in c.block_metrics
+        assert c.drain_events() == []
+
     def test_evict(self):
         c = KVCacheMetricsCollector(sample_rate=1.0)
 
