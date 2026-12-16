@@ -14,8 +14,20 @@ MoE without constructing a specialized executor, allocating its workspaces or
 importing the optional shared-expert provider. Dense and MTP models retain their
 default implementation.
 
-Explicit `decode_backend=latency_specialized` validates the deployment before
-model construction. The initial qualified envelope is deliberately narrow:
+For `Qwen3_5MoeForCausalLM` and `Qwen3_5MoeForConditionalGeneration` (also
+used by Qwen3.6-35B-A3B), the XPU model registers `xpu_fused_moe` as an in-tree
+provider. `--monokernel` selects the highest-priority eligible automatic provider.
+Use `--additional-config '{"decode_backend":"xpu_fused_moe"}'` to request only
+this implementation. A named provider that fails admission does not fall back.
+
+The in-tree provider returns deployment reasons gathered across TP ranks. It
+leaves `build` unset: existing post-load hooks bind MoE weights, and the hybrid
+ModelState still plans the MoE stage. Both consult the selected provider on the
+outer model, not the switch. A layer provider instead attaches its executor to
+`model.model` or `model.language_model.model`; it does not activate MoE hooks.
+
+The built-in provider validates the deployment before model construction.
+Its qualified envelope is deliberately narrow:
 
 | Dimension | Qualified combination |
 | --- | --- |

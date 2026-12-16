@@ -4,18 +4,14 @@
 
 import torch
 
-from vllm.config import get_current_vllm_config
-
-from . import is_requested
+from . import uses_fused_moe
 
 
 @torch.no_grad()
 def initialize_specialized_decode(model: torch.nn.Module) -> None:
-    config = getattr(model, "vllm_config", None)
-    if config is None:
-        config = get_current_vllm_config()
-    if not is_requested(config):
+    if not uses_fused_moe(model):
         return
+    model = getattr(model, "language_model", model)
 
     from ..model import Qwen3_5SparseMoeBlock
     from .config import agree
