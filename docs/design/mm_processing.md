@@ -86,6 +86,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `deepseek-ocr`             | `DeepseekOCRForCausalLM`                      | `deepseek-ai/DeepSeek-OCR`                            |
 | `deepseek-v4`              | `DeepseekV4ForConditionalGeneration`          | `deepseek-ai/DeepSeek-V4-Flash-Vision-Exp`            |
 | `deepseek-v4.1`            | `DeepseekV41ForCausalLM`                      | `deepseek-ai/DeepSeek-V4.1-Flash`                     |
+| `deepseek-vl2`             | `DeepseekVLV2ForCausalLM`                     | `deepseek-ai/deepseek-vl2-tiny`, etc.                 |
 | `diffusiongemma`           | `DiffusionGemmaForConditionalGeneration`      | `google/diffusiongemma-26B-A4B-it`                    |
 | `dots-ocr`                 | `DotsOCRForCausalLM`                          | `rednote-hilab/dots.ocr`                              |
 | `eagle2.5-vl`              | `Eagle2_5_VLForConditionalGeneration`         | `nvidia/Eagle2.5-8B`                                  |
@@ -129,6 +130,9 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `siglip`                   | `SiglipModel`                                 | `google/siglip-base-patch16-224`, etc.                |
 | `skyworkr1v`               | `SkyworkR1VChatModel`                         | `Skywork/Skywork-R1V-38B`                             |
 | `smolvlm`                  | `SmolVLMForConditionalGeneration`             | `HuggingFaceTB/SmolVLM2-2.2B-Instruct`, etc.          |
+| `step-vl`                  | `StepVLForConditionalGeneration`              | `stepfun-ai/Step3-VL-10B`                             |
+| `step3-vl`                 | `Step3VLForConditionalGeneration`             | `stepfun-ai/step3`                                    |
+| `step3p7`                  | `Step3p7ForConditionalGeneration`             | `stepfun-ai/Step-3.7-Flash`                           |
 | `unlimited-ocr`            | `UnlimitedOCRForCausalLM`                     | `baidu/Unlimited-OCR`, etc.                           |
 
 #### Key Properties and Gains

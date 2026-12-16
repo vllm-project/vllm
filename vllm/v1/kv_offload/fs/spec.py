@@ -10,6 +10,7 @@ from typing_extensions import override
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     OffloadingManager,
+    OffloadingParent,
     OffloadingSpec,
     OffloadingWorker,
 )
@@ -59,7 +60,9 @@ class FSOffloadingSpec(OffloadingSpec):
         self._worker: OffloadingWorker | None = None
 
     @override
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(
+        self, offloading_parent: OffloadingParent | None
+    ) -> OffloadingManager:
         if self._manager is None:
             self._manager = FSOffloadingManager(
                 file_mapper=self.file_mapper,
