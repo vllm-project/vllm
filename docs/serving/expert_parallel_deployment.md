@@ -275,7 +275,7 @@ counts.
 For DSpark drafts, divisibility is checked against the target EP group. If EPLB
 is enabled and `draft_tensor_parallel_size` is `1`, prefill context parallelism
 or data parallelism must also be greater than `1`.
-Draft EPLB for DSpark is not supported with Elastic EP; set
+Draft EPLB is not supported with Elastic EP; set
 `speculative_config.draft_enable_eplb=false` to disable EPLB for the draft.
 On ROCm, DeepSeek-V4.1 DSpark draft EPLB runs on the AITER MegaMoE experts
 (`--moe-backend aiter_mega_moe`); a draft moved to another MoE backend with

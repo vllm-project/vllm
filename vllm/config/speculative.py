@@ -1844,6 +1844,18 @@ class SpeculativeConfig:
                     "set speculative_config.draft_enable_eplb=false."
                 )
             return
+        if target_parallel_config.enable_elastic_ep:
+            remediation = (
+                "Remove eplb_config.draft_num_redundant_experts and set "
+                "speculative_config.draft_enable_eplb=false to disable draft EPLB."
+                if requested_redundant_experts is not None
+                else "Set speculative_config.draft_enable_eplb=false to disable "
+                "draft EPLB."
+            )
+            raise ValueError(
+                f"EPLB for a {self.method!r} draft is not supported with Elastic EP. "
+                f"{remediation}"
+            )
         draft_num_experts = config_cls.verify_draft_eplb(self)
         draft_parallel_config = target_parallel_config
 
