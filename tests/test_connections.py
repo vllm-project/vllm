@@ -351,8 +351,8 @@ async def test_get_bytes_retries_incomplete_response(
 
 def test_default_connection_disables_trust_env() -> None:
     connection = HTTPConnection()
-    sync_client = connection.get_sync_client()
-    assert sync_client.trust_env is False
+    with connection.get_sync_client() as sync_client:
+        assert sync_client.trust_env is False
 
 
 @pytest.mark.asyncio
@@ -368,8 +368,8 @@ async def test_default_connection_disables_trust_env_async() -> None:
 
 def test_trust_env_opt_in_sync() -> None:
     connection = HTTPConnection(trust_env=True)
-    sync_client = connection.get_sync_client()
-    assert sync_client.trust_env is True
+    with connection.get_sync_client() as sync_client:
+        assert sync_client.trust_env is True
 
 
 @pytest.mark.asyncio
