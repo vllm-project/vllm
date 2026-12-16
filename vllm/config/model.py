@@ -425,6 +425,12 @@ class ModelConfig:
     """Prepare each engine for a process checkpoint once it starts, as
     `/checkpoint/prepare` does. It serves only after `/checkpoint/restore`.
     Requires sleep mode and an engine core in its own process."""
+    checkpoint_release_weights: bool = False
+    """Also release the model weights when preparing for a process checkpoint,
+    as level 2 sleep does, so that the checkpoint does not contain them.
+    `/checkpoint/restore` reloads them through the model loader, as at startup.
+    By default they stay in GPU memory. Requires sleep mode, and does not
+    support `enable_nccl_comm_suspend`."""
     enable_cumem_allocator: bool = False
     """Enable the custom cumem allocator to leverage advanced GPU memory
     allocation features such as multi-node NVLink support.
@@ -548,6 +554,7 @@ class ModelConfig:
             "skip_mm_profiling",
             "mm_ipc_gpu_memory_gb",
             "checkpoint_prepare_on_startup",
+            "checkpoint_release_weights",
             "masked_token_ids",
         }
 
@@ -715,6 +722,17 @@ class ModelConfig:
 
         if self.checkpoint_prepare_on_startup and not self.enable_sleep_mode:
             raise ValueError("checkpoint_prepare_on_startup requires enable_sleep_mode")
+        if self.checkpoint_release_weights:
+            if not self.enable_sleep_mode:
+                raise ValueError(
+                    "checkpoint_release_weights requires enable_sleep_mode"
+                )
+            # Sleep would suspend the communicators that preparing releases.
+            if self.enable_nccl_comm_suspend:
+                raise ValueError(
+                    "checkpoint_release_weights does not support "
+                    "enable_nccl_comm_suspend"
+                )
         if self.enable_sleep_mode:
             if not current_platform.is_sleep_mode_available():
                 raise ValueError("Sleep mode is not supported on current platform.")

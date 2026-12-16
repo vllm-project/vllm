@@ -227,12 +227,12 @@ class EngineClient(ABC):
 
     @abstractmethod
     async def checkpoint_prepare(
-        self, mode: "PauseMode" = "wait", release_weights: bool = False
+        self, mode: "PauseMode" = "wait", release_weights: bool | None = None
     ) -> str | None:
         """Drain with `mode`, then release what a checkpoint must not contain.
         With `release_weights`, also release model weights (reloaded on
-        restore). Returns why the engine cannot prepare, with nothing changed,
-        or None."""
+        restore); it defaults to `--checkpoint-release-weights`. Returns why
+        the engine cannot prepare, with nothing changed, or None."""
         ...
 
     @abstractmethod

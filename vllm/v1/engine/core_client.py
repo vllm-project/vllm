@@ -354,7 +354,7 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     async def checkpoint_prepare_async(
-        self, mode: PauseMode, release_weights: bool = False
+        self, mode: PauseMode, release_weights: bool | None = None
     ) -> str | None:
         raise NotImplementedError
 
@@ -1467,7 +1467,7 @@ class AsyncMPClient(MPClient):
         return await self.call_utility_consensus_async("is_sleeping")
 
     async def checkpoint_prepare_async(
-        self, mode: PauseMode, release_weights: bool = False
+        self, mode: PauseMode, release_weights: bool | None = None
     ) -> str | None:
         return await self.call_utility_async(
             "checkpoint_prepare", mode, release_weights

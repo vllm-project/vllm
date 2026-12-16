@@ -62,6 +62,8 @@ class Executor(ABC):
 
     uses_ray: bool = False  # whether the executor uses Ray for orchestration.
     supports_pp: bool = False  # whether the executor supports PP
+    # whether preparing for a process checkpoint can release the weights
+    supports_checkpoint_release_weights: bool = True
 
     @staticmethod
     def get_class(vllm_config: VllmConfig) -> type["Executor"]:
