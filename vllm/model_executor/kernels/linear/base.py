@@ -121,6 +121,11 @@ _LinearConfigT = TypeVar("_LinearConfigT")
 class LinearKernel(ABC, Generic[_LinearConfigT]):
     """Base class of every quantized linear kernel."""
 
+    @classmethod
+    def prefill_kernel(cls, key: QuantKey) -> type["LinearKernel"] | None:
+        """Return a kernel that accepts this kernel's prepared weights unchanged."""
+        return None
+
     def __init__(self, config: _LinearConfigT) -> None:
         assert self.can_implement(config)[0]
         assert self.is_supported()[0]

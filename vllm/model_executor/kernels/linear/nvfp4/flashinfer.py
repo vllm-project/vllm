@@ -14,6 +14,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    kFp8DynamicTokenSym,
     kNvfp4Dynamic,
 )
 from vllm.model_executor.utils import replace_parameter
@@ -31,6 +32,19 @@ from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 
 class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
     """BF16 x NVFP4 GEMM via FlashInfer's CuTe-DSL backend."""
+
+    @classmethod
+    def prefill_kernel(cls, key: QuantKey):
+        # SM12x CuTe repacks the weights. SM100 only changes the scale view.
+        if not current_platform.is_device_capability_family(100):
+            return None
+        if key == kNvfp4Dynamic:
+            return FlashInferCuteDslNvFp4LinearKernel
+        if key == kFp8DynamicTokenSym:
+            from .fp8 import TritonNvFp4FP8LinearKernel
+
+            return TritonNvFp4FP8LinearKernel
+        return None
 
     @classmethod
     def is_supported(
@@ -155,11 +169,16 @@ class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
         output_size = layer.output_size_per_partition
         qa = self.prepare_input(layer, x)
 
+        scale = layer.weight_scale
+        if scale.ndim == 6:
+            # Undo the SM100 decode descriptor view without copying its storage.
+            cols = layer.weight.shape[1] // 8
+            scale = scale.as_strided((scale.numel() // cols, cols), (cols, 1))
         out = flashinfer_scaled_fp4_mm(
             qa.data,
             layer.weight,
             qa.scale,
-            layer.weight_scale,
+            scale,
             layer.alpha,
             qa.orig_dtype,
             backend="cute-dsl",

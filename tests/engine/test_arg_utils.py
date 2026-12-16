@@ -416,16 +416,6 @@ def test_disaggregated_quantization_requires_opt_in(tmp_path, caplog_vllm):
     assert config.enable_disaggregated_quantization
     assert "can reduce accuracy" in caplog_vllm.text
 
-    from vllm.config import LoadConfig, VllmConfig
-    from vllm.model_executor.layers.linear import LinearBase
-
-    quant = VllmConfig.get_quantization_config(config, LoadConfig())
-    assert quant is not None
-    with pytest.raises(ValueError, match="does not support disaggregated"):
-        quant.get_quant_method(
-            LinearBase(16, 16, disable_tp=True), "model.layers.0.mlp.down_proj"
-        )
-
 
 def test_sleep_mode_backend_arg():
     """A plugin-registered sleep-mode backend can be selected from the CLI."""

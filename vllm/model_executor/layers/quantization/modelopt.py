@@ -11,7 +11,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
-from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+from vllm.config.quantization import QUANT_KEY_NAMES, QuantizationConfigArgs, QuantSpec
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MPLinearLayerConfig,
@@ -2481,10 +2481,13 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         if isinstance(layer, RoutedExperts):
             _reject_w8a16_fp8_moe(quant_algo, prefix)
 
-        if (
-            self.enable_disaggregated_quantization
-            and isinstance(layer, (LinearBase, RoutedExperts))
-            and self._resolve_layer_field(prefix, "input_quant_algo") is not None
+        prefill = None
+        if self.enable_disaggregated_quantization and isinstance(
+            layer, (LinearBase, ParallelLMHead, RoutedExperts)
+        ):
+            prefill = self._resolve_layer_field(prefix, "input_quant_algo")
+        if prefill is not None and (
+            not isinstance(layer, LinearBase) or quant_algo not in LINEAR_ALGOS
         ):
             raise ValueError(
                 f"{prefix}: {quant_algo} does not support disaggregated quantization"
@@ -2530,7 +2533,9 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 # Layer not in quantized_layers — leave unquantized
                 return UnquantizedLinearMethod()
             _, subcfg_attr = LINEAR_ALGOS[quant_algo]
-            return build_linear_method(getattr(self, subcfg_attr), quant_algo, prefix)
+            return build_linear_method(
+                getattr(self, subcfg_attr), quant_algo, prefix, prefill
+            )
 
         if isinstance(layer, RoutedExperts):
             group_size = self._int8_pb_wo_experts_group_size(prefix, quant_algo)
@@ -2775,6 +2780,7 @@ class KNvfp4Dynamic(QuantKeyScheme):
             torch.float32,
             PerTensorScaleParameter,
             wl,
+            init=float("nan"),
         )
 
     def process(self, layer, role) -> None:
@@ -3165,6 +3171,7 @@ def select_linear_kernel(
     rt: RuntimeDtypes,
     weight_shape: tuple[int, int] | None = None,
     ctx: CkptCtx | None = None,
+    prefill_key: QuantKey | None = None,
 ):
     """Thin family dispatcher on the weight key: nvfp4 / mxfp8 / int8 / fp8."""
     w = spec.weight
@@ -3182,16 +3189,23 @@ def select_linear_kernel(
             group_size=ctx.group_size,
             zero_points=False,
         )
-        return choose_mp_linear_kernel(config)(
+        return choose_mp_linear_kernel(config, prefill_key=prefill_key)(
             config, w_q_param_name="weight", w_s_param_name="weight_scale"
         )
     if w.dtype == FP4_DTYPE:
         # W4A16 (activation is None) → use_a16=True, auto prefers FlashInfer
         # CuTe-DSL backend on SM100/103 when available and Marlin otherwise,
         # and honors --linear-backend (#50273); W4A4 → use_a16=False.
-        return init_nvfp4_linear_kernel(use_a16=spec.activation is None)
+        if prefill_key is not None and ctx is not None and ctx.group_size != 16:
+            raise ValueError("Shared NVFP4 weights require group_size=16")
+        return init_nvfp4_linear_kernel(
+            act_dtype=rt.input_dtype if prefill_key is not None else None,
+            use_a16=spec.activation is None,
+            prefill_key=prefill_key,
+        )
     if w.scale.dtype == MXFP8_SCALE_DTYPE:
         return init_mxfp8_linear_kernel(
+            prefill_key=prefill_key,
             weight_shape=weight_shape or layer.weight.shape,
             bmm_batch_size=getattr(layer, "bmm_batch_size", None),
             activation_quant_key=spec.activation,
@@ -3201,6 +3215,7 @@ def select_linear_kernel(
         # W8A16_FP8: a weight-only FP8 kernel (Humming, FP8 Marlin), which
         # expands the FP8 weights in the GEMM and takes 16-bit activations.
         return init_wfp8_a16_linear_kernel(
+            prefill_key=prefill_key,
             # KFp8StaticTensor.process expands the scales to one per channel.
             weight_quant_key=kFp8StaticChannelSym,
             # The FP8 kernel base class needs an activation key; the W8A16
@@ -3215,6 +3230,7 @@ def select_linear_kernel(
     # and needs a real key.
     assert isinstance(act, QuantKey), f"fp8 needs an activation key, got {act!r}"
     return init_fp8_linear_kernel(
+        prefill_key=prefill_key,
         activation_quant_key=act,
         weight_quant_key=w,
         input_dtype=rt.input_dtype,
@@ -3364,9 +3380,14 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.out_dtype = dtype
         self.input_dtype = dtype
         self.kernel: Any = None
+        self.uses_disaggregated_quantization = False
+        self.prefill_key: QuantKey | None = None
+        self.prefill_kernel: Any = None
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+        if self.prefill_key is not None:
+            return False
         w = self.spec.weight
         return isinstance(w, QuantKey) and (
             w.dtype == FP4_DTYPE
@@ -3414,14 +3435,28 @@ class ModelOptLinearMethod(LinearMethodBase):
             self.akey.create_weights(layer, ACT, self.ctx, shapes, weight_loader)
         self.fmt.extra_weights(layer, shapes, self.ctx, weight_loader)
 
-        rt = RuntimeDtypes(self.input_dtype, self.out_dtype)
+        rt = RuntimeDtypes(
+            params_dtype if self.prefill_key is not None else self.input_dtype,
+            self.out_dtype,
+        )
         self.kernel = select_linear_kernel(
             self.spec,
             layer,
             rt,
             weight_shape=self.fmt.kernel_weight_shape(layer),
             ctx=self.ctx,
+            prefill_key=self.prefill_key,
         )
+        if self.prefill_key is not None:
+            from .utils.phase_split import register_phase_linear
+
+            cls = self.kernel.prefill_kernel(self.prefill_key)
+            if cls is None:
+                raise ValueError(
+                    f"{layer.prefix}: no prefill kernel for {self.prefill_key}"
+                )
+            self.prefill_kernel = cls(self.kernel.config)
+            register_phase_linear(layer)
         if self.spec.weight == kInt8Static and isinstance(
             self.kernel, MarlinLinearKernel
         ):
@@ -3429,7 +3464,8 @@ class ModelOptLinearMethod(LinearMethodBase):
             # Register it before processed tensors are attached so the daemon's
             # runtime handle has a destination in the meta model as well.
             layer.register_parameter("w_zp", marlin_make_empty(layer.weight.device))
-        expose_input_quant_key(layer, self.kernel)
+        if self.prefill_key is None:
+            expose_input_quant_key(layer, self.kernel)
         layer.fp8_weight_only = (
             self.spec.weight == kFp8StaticTensorSym and self.spec.activation is None
         )
@@ -3459,6 +3495,10 @@ class ModelOptLinearMethod(LinearMethodBase):
                 assert isinstance(self.kernel, MarlinLinearKernel)
                 self.kernel.w_zp_name = "w_zp"
             return
+        if self.prefill_key == kNvfp4Dynamic:
+            scale = layer.input_scale
+            if not (torch.isfinite(scale) & (scale > 0)).all():
+                raise ValueError(f"{layer.prefix}: NVFP4 prefill requires input_scale")
         self.fmt.pre_process(layer)
         self.wkey.process(layer, WEIGHT)
         if self.akey:
@@ -3515,6 +3555,10 @@ class ModelOptLinearMethod(LinearMethodBase):
         )
 
     def apply(self, layer, x, bias=None):
+        if self.prefill_kernel is not None:
+            from .utils.phase_split import apply_phase_linear
+
+            return apply_phase_linear(layer, x, bias)
         return self.fmt.apply(
             layer,
             x,
@@ -3605,7 +3649,19 @@ def resolve(algo: str, subcfg, prefix: str):
 LINEAR_METHOD_BUILDERS: dict[str, Callable[..., LinearMethodBase]] = {}
 
 
-def build_linear_method(config, algo: str, prefix: str) -> LinearMethodBase:
+def prefill_quant_key(name: str) -> QuantKey:
+    """Map ModelOpt activation aliases and vLLM activation names."""
+    key = {"NVFP4": kNvfp4Dynamic, "FP8": kFp8DynamicTokenSym}.get(
+        name.upper(), QUANT_KEY_NAMES.get(name.lower())
+    )
+    if key is None or key not in SCHEME_FOR:
+        raise ValueError(f"Unsupported input_quant_algo {name!r}")
+    return key
+
+
+def build_linear_method(
+    config, algo: str, prefix: str, prefill: str | None = None
+) -> LinearMethodBase:
     """Construct the linear method for `algo`.
 
     Returns a bespoke method if one is registered in `LINEAR_METHOD_BUILDERS`,
@@ -3618,4 +3674,13 @@ def build_linear_method(config, algo: str, prefix: str) -> LinearMethodBase:
     if builder is not None:
         return builder(config, prefix)
     spec, ctx, format_scheme = resolve(algo, config, prefix)
-    return ModelOptLinearMethod(spec, ctx, format_scheme)
+    method = ModelOptLinearMethod(spec, ctx, format_scheme)
+    if prefill is not None:
+        key = prefill_quant_key(prefill)
+        if key != spec.activation:
+            method.uses_disaggregated_quantization = True
+            method.prefill_key = key
+            method.akey = SCHEME_FOR[key]
+            if key == kNvfp4Dynamic and method.fmt is _DROP_INPUT_SCALE:
+                method.fmt = FormatScheme()
+    return method

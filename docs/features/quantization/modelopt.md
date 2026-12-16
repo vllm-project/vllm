@@ -43,6 +43,14 @@ following `quantization.quant_algo` values:
   the checkpoint prefix, as Nemotron-H does. Such an embedding cannot be tied to
   the LM head, so checkpoints that tie it are rejected.
 
+With `--enable-disaggregated-quantization`, a `MIXED_PRECISION` linear layer
+can request a different prefill format. For example, use
+`{"quant_algo": "W4A16_NVFP4", "group_size": 16, "input_quant_algo": "FP8"}`
+for dynamic per-token FP8 prefill and BF16 decode. Use `"NVFP4"` for FP4
+prefill with a calibrated `input_scale`. Both kernels must accept the same
+packed weights. The default ignores `input_quant_algo`. Changing activation
+precision can reduce accuracy.
+
 For per-tensor `FP8`, vLLM converts E4M3FN weights and scales to E4M3FNUZ
 when required by the GPU, for example on AMD MI300.
 
