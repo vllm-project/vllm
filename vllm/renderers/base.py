@@ -67,7 +67,7 @@ from .inputs import (
     TokPrompt,
 )
 from .inputs.preprocess import extract_target_prompt
-from .params import ChatParams, TokenizeParams, merge_kwargs
+from .params import ChatParams, TokenizeParams, filter_unset_kwargs, merge_kwargs
 from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
@@ -631,7 +631,7 @@ class BaseRenderer(ABC, Generic[_T]):
         # drop these keys so templates and parsers see the same kwargs.
         chat_params = replace(
             chat_params,
-            chat_template_kwargs=merge_kwargs(None, chat_params.chat_template_kwargs),
+            chat_template_kwargs=filter_unset_kwargs(chat_params.chat_template_kwargs),
         )
         effort = chat_params.reasoning_effort
         if config is not None:

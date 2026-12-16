@@ -167,15 +167,18 @@ class OfflineInferenceMixin:
         )
         return engine_input
 
-    def _chat_template_kwargs(
+    def _resolve_chat_params(
         self,
-        chat_template_kwargs: dict[str, Any] | None = None,
         *,
+        chat_template: str | None = None,
+        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
+        chat_template_kwargs: dict[str, Any] | None = None,
         add_generation_prompt: bool = True,
         continue_final_message: bool = False,
         tools: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        return merge_kwargs(
+        mm_processor_kwargs: dict[str, Any] | None = None,
+    ) -> ChatParams:
+        kwargs = merge_kwargs(
             chat_template_kwargs,
             dict(
                 add_generation_prompt=add_generation_prompt,
@@ -188,6 +191,15 @@ class OfflineInferenceMixin:
             ),
         )
 
+        return self.renderer.resolve_chat_params(
+            ChatParams(
+                chat_template=chat_template,
+                chat_template_content_format=chat_template_content_format,
+                chat_template_kwargs=kwargs,
+                mm_processor_kwargs=mm_processor_kwargs,
+            )
+        )
+
     def _preprocess_chat(
         self,
         conversations: Sequence[list[ChatCompletionMessageParam]],
@@ -197,9 +209,7 @@ class OfflineInferenceMixin:
         """Render conversations with the resolved chat parameters."""
         renderer = self.renderer
         if chat_params is None:
-            chat_params = renderer.resolve_chat_params(
-                ChatParams(chat_template_kwargs=self._chat_template_kwargs())
-            )
+            chat_params = self._resolve_chat_params()
         mm_processor_kwargs = chat_params.mm_processor_kwargs
         # The chat template is responsible for emitting BOS/EOS, so do not let
         # the tokenizer add them again unless the caller asks for it. This
@@ -401,18 +411,14 @@ class OfflineInferenceMixin:
         seq_lora_requests = self._lora_request_to_seq(lora_request, len(seq_convs))
         seq_priority = self._priority_to_seq(priority, len(seq_convs))
 
-        chat_params = self.renderer.resolve_chat_params(
-            ChatParams(
-                chat_template=chat_template,
-                chat_template_content_format=chat_template_content_format,
-                chat_template_kwargs=self._chat_template_kwargs(
-                    chat_template_kwargs,
-                    tools=tools,
-                    add_generation_prompt=add_generation_prompt,
-                    continue_final_message=continue_final_message,
-                ),
-                mm_processor_kwargs=mm_processor_kwargs,
-            )
+        chat_params = self._resolve_chat_params(
+            chat_template=chat_template,
+            chat_template_content_format=chat_template_content_format,
+            chat_template_kwargs=chat_template_kwargs,
+            tools=tools,
+            add_generation_prompt=add_generation_prompt,
+            continue_final_message=continue_final_message,
+            mm_processor_kwargs=mm_processor_kwargs,
         )
 
         # When thinking is enabled or tools are provided, and the model

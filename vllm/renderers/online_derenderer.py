@@ -83,10 +83,6 @@ class OnlineDerenderer:
         self.model_config = online_renderer.model_config
         self.renderer = renderer = online_renderer.renderer
         self.parser = online_renderer.parser
-        self.enable_auto_tools = online_renderer.enable_auto_tools
-        self.include_reasoning_tokens_details = (
-            online_renderer.include_reasoning_tokens_details
-        )
         self.return_tokens_as_token_ids = return_tokens_as_token_ids
         self.response_role = response_role
 
@@ -447,7 +443,7 @@ class OnlineDerenderer:
     def _completion_tokens_details(
         self, reasoning_tokens: int
     ) -> CompletionTokenUsageInfo | None:
-        if not self.include_reasoning_tokens_details:
+        if not self.online_renderer.include_reasoning_tokens_details:
             return None
         return CompletionTokenUsageInfo(reasoning_tokens=reasoning_tokens)
 
@@ -468,7 +464,7 @@ class OnlineDerenderer:
             reasoning parser.
 
         """
-        if not self.include_reasoning_tokens_details:
+        if not self.online_renderer.include_reasoning_tokens_details:
             return None
         return CompletionTokenUsageInfo(
             reasoning_tokens=sum(
@@ -505,7 +501,7 @@ class OnlineDerenderer:
             return ChatStreamProcessor(
                 ParseContext().to_chat_request(),
                 None,
-                enable_auto_tools=self.enable_auto_tools,
+                enable_auto_tools=self.online_renderer.enable_auto_tools,
                 parser_cls=None,
             )
         parser = self.parser(
@@ -518,7 +514,7 @@ class OnlineDerenderer:
         return ChatStreamProcessor(
             chat_request,
             parser,
-            enable_auto_tools=self.enable_auto_tools,
+            enable_auto_tools=self.online_renderer.enable_auto_tools,
             parser_cls=self.parser,
         )
 
@@ -568,7 +564,7 @@ class OnlineDerenderer:
         reasoning, content, tool_calls = parser.parse(
             text,
             chat_request,
-            enable_auto_tools=self.enable_auto_tools,
+            enable_auto_tools=self.online_renderer.enable_auto_tools,
             model_output_token_ids=token_ids,
         )
 
@@ -577,7 +573,7 @@ class OnlineDerenderer:
             reasoning,
             content,
             tool_calls,
-            enable_auto_tools=self.enable_auto_tools,
+            enable_auto_tools=self.online_renderer.enable_auto_tools,
             parser_cls=self.parser,
         )
         message = ChatMessage(
@@ -588,7 +584,7 @@ class OnlineDerenderer:
         )
         reasoning_tokens = (
             parser.count_reasoning_tokens(token_ids)
-            if self.include_reasoning_tokens_details
+            if self.online_renderer.include_reasoning_tokens_details
             else 0
         )
         return message, reasoning_tokens
@@ -882,7 +878,7 @@ class OnlineDerenderer:
         processor = ChatStreamProcessor(
             chat_request,
             parser,
-            enable_auto_tools=self.enable_auto_tools,
+            enable_auto_tools=self.online_renderer.enable_auto_tools,
             parser_cls=parser_cls,
         )
 
@@ -1038,7 +1034,8 @@ class OnlineDerenderer:
             # count can't cover every choice the way `completion_tokens`
             # does; leave the details out then.
             count_reasoning = (
-                self.include_reasoning_tokens_details and (chat_request.n or 1) == 1
+                self.online_renderer.include_reasoning_tokens_details
+                and (chat_request.n or 1) == 1
             )
             completion_tokens_details = (
                 CompletionTokenUsageInfo(

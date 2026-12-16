@@ -90,7 +90,7 @@ from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse
 from vllm.entrypoints.serve.exception_handling.utils import sanitize_message
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.parser.abstract_parser import Parser
-from vllm.renderers import merge_kwargs
+from vllm.renderers import filter_unset_kwargs
 from vllm.renderers.cohere import (
     MESSAGES_CITATIONS_KEY,
     POSITION_TO_SOURCE_KEY,
@@ -746,8 +746,9 @@ class CohereServingChatV2(OpenAIServingChat):
 
         if kwargs:
             overrides = chat_req.chat_template_kwargs or {}
+            kwargs.update(filter_unset_kwargs(overrides))
             # Preserve unset keys without a Cohere fallback for the renderer.
-            chat_req.chat_template_kwargs = overrides | merge_kwargs(kwargs, overrides)
+            chat_req.chat_template_kwargs = overrides | kwargs
 
     @classmethod
     def _collect_message_citations(

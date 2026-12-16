@@ -31,7 +31,6 @@ from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.outputs import RequestOutput
-from vllm.parser.abstract_parser import Parser
 from vllm.renderers.chat_utils import ConversationMessage
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
@@ -222,7 +221,6 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             all_conversations,
             tokenizer,
             request_metadata,
-            self.parser_cls,
             mm_token_counts=[_get_mm_token_counts(p) for p in engine_prompts],
         )
 
@@ -235,7 +233,6 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         all_conversations: list[list[ConversationMessage]],
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
-        parser_cls: type[Parser] | None = None,
         mm_token_counts: list[dict[str, int]] | None = None,
     ) -> ErrorResponse | ChatCompletionResponse:
         """Handle batched (non-streaming) chat completions.
@@ -298,14 +295,14 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 else:
                     logprobs = None
 
-                if parser_cls is not None:
+                if self.parser_cls is not None:
                     single_request = request.to_chat_completion_request(
                         request.messages[prompt_idx]
                     )
                     kwargs = self.online_renderer.effective_chat_template_kwargs(
                         single_request
                     )
-                    parser = parser_cls(tokenizer, None, chat_template_kwargs=kwargs)
+                    parser = self._make_parser(single_request, tokenizer, kwargs)
                     parser.set_prompt_token_ids(final_res.prompt_token_ids)
                     reasoning, content, _ = parser.parse(
                         output.text,

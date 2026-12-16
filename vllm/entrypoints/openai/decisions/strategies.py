@@ -56,7 +56,7 @@ from vllm.multimodal.media import (
 )
 from vllm.outputs import RequestOutput
 from vllm.pooling_params import PoolingParams
-from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
+from vllm.renderers import ChatParams, TokenizeParams, filter_unset_kwargs
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
@@ -134,8 +134,7 @@ class QuestionRead:
 
 
 def _read_template_kwargs(kwargs: dict[str, Any] | None) -> dict[str, Any]:
-    thinking = (kwargs or {}).get("enable_thinking")
-    if thinking and thinking != "auto":
+    if filter_unset_kwargs(kwargs).get("enable_thinking"):
         raise StructuredDecisionError(
             "a read is the reply's first token, so thinking must be off"
         )
@@ -1999,7 +1998,7 @@ class NemotronDecisionStrategy(ReadStrategy):
         data_parallel_rank: int | None = None,
         read_kwargs: dict[str, Any] | None = None,
     ) -> list[QuestionRead]:
-        if instructions or merge_kwargs(None, chat_template_kwargs):
+        if instructions or filter_unset_kwargs(chat_template_kwargs):
             raise StructuredDecisionError(
                 "this model reads the checkpoint's own prompt, so it takes no "
                 "instructions or chat_template_kwargs"
@@ -2209,7 +2208,7 @@ class SlotLMStrategy(NextTokenStrategy):
         media: Mapping[str, Sequence[str]] | None = None,
         data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
-        kwargs = merge_kwargs(None, chat_template_kwargs)
+        kwargs = filter_unset_kwargs(chat_template_kwargs)
         fixed = kwargs in ({}, {"enable_thinking": False})
         if instructions or not fixed:
             raise StructuredDecisionError(
