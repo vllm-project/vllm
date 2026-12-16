@@ -255,6 +255,8 @@ class OnlineRenderer:
     def effective_chat_template_kwargs(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> dict[str, Any]:
+        if self.use_harmony:
+            return {}
         return self.renderer.resolve_chat_params(
             request.build_chat_params()
         ).chat_template_kwargs

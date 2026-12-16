@@ -291,9 +291,7 @@ class OnlineDerenderer:
 
         chat_template_kwargs = (
             self.online_renderer.effective_chat_template_kwargs(chat_request)
-            if has_parser
-            and chat_request is not None
-            and not self.online_renderer.use_harmony
+            if has_parser and chat_request is not None
             else {}
         )
         # Like the coupled chat endpoint, hide per-token metadata (logprobs,
@@ -876,10 +874,8 @@ class OnlineDerenderer:
         parser = parser_cls(
             tokenizer,
             chat_request.tools,
-            chat_template_kwargs=(
-                {}
-                if self.online_renderer.use_harmony
-                else self.online_renderer.effective_chat_template_kwargs(chat_request)
+            chat_template_kwargs=self.online_renderer.effective_chat_template_kwargs(
+                chat_request
             ),
             model_config=self.model_config,
         )
