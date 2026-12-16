@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 
 import torch
@@ -513,7 +513,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return ca_comm.custom_reduce_scatter(input_.contiguous())
 
     @contextmanager
-    def symm_mem_all_gather(self, max_bytes: int) -> Iterator[None]:
+    def symm_mem_all_gather(self, max_bytes: int) -> Generator[None]:
         """Routes all_gather through symmetric memory inside the context, so the
         all-gathers captured there launch no NCCL kernel, as a CUDA graph
         conditional body requires. The first use allocates a buffer for max_bytes

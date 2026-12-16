@@ -3,7 +3,7 @@
 import gc
 import itertools
 from collections import defaultdict
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Hashable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from itertools import groupby, product
@@ -148,7 +148,7 @@ def has_compiled_submodule(model: nn.Module) -> bool:
 
 
 @contextmanager
-def capture_while_body(pred: torch.Tensor) -> Iterator[None]:
+def capture_while_body(pred: torch.Tensor) -> Generator[None]:
     """Captures the enclosed work as the body of a CUDA graph WHILE node.
 
     The body runs while `pred` is true. `pred` is read before the first iteration
