@@ -27,11 +27,14 @@ start while its predecessor drains: every kernel waits on
 
 from __future__ import annotations
 
+import functools
+
 import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.math_utils import cdiv, next_power_of_2
 
 logger = init_logger(__name__)
 
@@ -128,9 +131,10 @@ def _index_ok(idx: torch.Tensor, n: int) -> bool:
     )
 
 
+@functools.lru_cache(maxsize=64)
 def _block(row: int) -> tuple[int, int]:
-    block = min(1024, triton.next_power_of_2(row))
-    return block, triton.cdiv(row, block)
+    block = min(1024, next_power_of_2(row))
+    return block, cdiv(row, block)
 
 
 def _words(t: torch.Tensor) -> torch.Tensor:
