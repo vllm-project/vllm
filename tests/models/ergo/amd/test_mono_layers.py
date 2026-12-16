@@ -14,10 +14,9 @@ recipe's dtypes (`_kv_target` is pointed at them) and are checked byte for
 byte against vLLM's insert of the k / v the launch computed, and, with the
 routed experts off, against the stock path's k / v.
 
-With the routed experts expert-parallel ("ep"), TP-sharded in the layers
+With the routed experts expert-parallel ("ep") and TP-sharded in the layers
 without EP ("tp": the stock layers run them on the output-sharded down
-projection, the launch on the same tensors) and expert-parallel in the layers
-with the launch's TP-sharded copy (`monokernel_tp_experts`, "tpx").
+projection, the launch on the same tensors).
 
 `test_mono_numerics.py` checks each stage of one launch against its
 reference; this checks the glue: the weights `ErgoMono` takes off the layers,
@@ -49,14 +48,10 @@ def _step(tp: int, rank: int, device, experts: str) -> None:
         for i in M.MOE_LAYERS
     ]
     saved = [t.data.clone() for t in norm_scales]
-    vc.kernel_config.monokernel_tp_experts = experts == "tpx"
     with set_current_vllm_config(vc):
         mono = M.make_mono(vc, model, ROWS)
-    assert all(k.tpx == (experts != "ep") for k in mono.keys.values())
+    assert all(k.tpx == (experts == "tp") for k in mono.keys.values())
     assert mono.widths == ROWS
-    copy = experts == "tpx"
-    tpx_norm_scales = [mono.tpx_tensors[i]["enorm"] for i in M.MOE_LAYERS if copy]
-    tpx_saved = [t.clone() for t in tpx_norm_scales]
     assert all(model.layers[i].mono is mono for i in M.MOE_LAYERS)
     serving = False
     mono.serves = lambda rows: serving and rows in mono.keys
@@ -110,10 +105,6 @@ def _step(tp: int, rank: int, device, experts: str) -> None:
         # rows without EP), and a pick near a tie may route another way.
         for t, v in zip(norm_scales, saved):
             t.data.copy_(v if routed else torch.zeros_like(v))
-        # the launch's TP-sharded copy reads every rank's scales from its own
-        # all-gathered copy (`runtime._tpx_tensors`)
-        for t, v in zip(tpx_norm_scales, tpx_saved):
-            t.copy_(v if routed else torch.zeros_like(v))
         for s in ROWS:
             tag = f"rows {s}, routed {routed}"
             inp = M.step_inputs(s, tp, rank, device, seed=s)
@@ -220,7 +211,7 @@ def _remote(experts: str):
 
 
 @pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
-@pytest.mark.parametrize("experts", ["ep", "tp", "tpx"])
+@pytest.mark.parametrize("experts", ["ep", "tp"])
 def test_mono_step_matches_the_model(monkeypatch: pytest.MonkeyPatch, experts: str):
     if torch.accelerator.device_count() < TP:
         pytest.skip(f"needs {TP} GPUs")

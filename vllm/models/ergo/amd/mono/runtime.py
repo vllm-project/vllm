@@ -152,17 +152,6 @@ def config_refusals(vllm_config) -> list[str]:
             "is not tested with a single graph routine (cudagraph_mode=FULL); "
             "use FULL_AND_PIECEWISE or FULL_DECODE_ONLY"
         )
-    if (
-        vllm_config.kernel_config.monokernel_tp_experts
-        and pc.enable_expert_parallel
-        and pc.tensor_parallel_size < 8
-    ):
-        # the copy is the routed experts' size over the TP size, as large as the
-        # expert-parallel weights themselves
-        reasons.append(
-            "monokernel_tp_experts needs TP8: at a smaller TP size the sliced "
-            "copy of the routed experts does not fit next to the weights"
-        )
     key, is_set = user_activation_override("moe", vllm_config)
     if is_set and key is None:
         reasons.append(
@@ -179,7 +168,7 @@ def config_refusals(vllm_config) -> list[str]:
         reasons.append("no returned routed experts")
     if vllm_config.weight_transfer_config is not None:
         # the launch keeps weights it derives once after loading (the MXFP8
-        # shared expert, TP-sharded experts); an update would leave them stale
+        # shared expert); an update would leave them stale
         reasons.append("no weight transfer (weights are not updatable)")
     return reasons
 
@@ -360,32 +349,6 @@ def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
     return reasons
 
 
-def _tpx_tensors(t: dict, tp: int) -> dict:
-    """This rank's TPX slices of every expert from the ranks' EP experts (one
-    all-to-all a tensor): w1 rows r I / tp .., w2 rows r H / tp .. (row slices
-    of AITER's shuffled layouts are contiguous), every expert's enorm."""
-    from . import layout as L
-
-    group = get_tp_group().device_group
-    local = L.local(tp)
-    out = {}
-    for name, rows in (("w13", L.INTER), ("w13s", L.INTER), ("w2", L.HIDDEN),
-                       ("w2s", L.HIDDEN)):  # fmt: skip
-        src = t[name].contiguous().view(torch.uint8).reshape(local, -1)
-        chunk = src.shape[1] // tp
-        assert chunk % (src.shape[1] // rows * 32) == 0, name
-        send = torch.stack([src[:, d * chunk : (d + 1) * chunk] for d in range(tp)])
-        recv = torch.empty_like(send)
-        torch.distributed.all_to_all_single(recv, send, group=group)
-        out[name] = recv.reshape(-1)
-        del send
-    en = t["enorm"].contiguous()
-    gathered = torch.empty((tp, *en.shape), dtype=en.dtype, device=en.device)
-    torch.distributed.all_gather_into_tensor(gathered, en, group=group)
-    out["enorm"] = gathered.reshape(-1, en.shape[-1])
-    return out
-
-
 def tp_agree(ok: bool) -> bool:
     t = torch.tensor([int(ok)], dtype=torch.int32)
     torch.distributed.all_reduce(
@@ -418,8 +381,8 @@ class ErgoMono:
         tp = get_tp_group()
         self.tp_size = tp.world_size
         self.kvh = L.kvh(self.tp_size)
-        # the routed experts TP-sharded in the layers themselves (no EP): every
-        # launch is a TP-sharded build on them
+        # the routed experts TP-sharded in the layers (no EP): every launch is a
+        # TP-sharded build on them, else an expert-parallel one
         self.tp_experts = not vllm_config.parallel_config.enable_expert_parallel
         mx = _shared_mxfp8(model, vllm_config)
         self.mx = next(iter(mx), (False, False))
@@ -472,16 +435,13 @@ class ErgoMono:
             )
         eps = model.layers[0].post_attention_norm.variance_epsilon
         kv_bs = vllm_config.cache_config.block_size
-        # TP-sharded routed experts: the layers' own without EP, else a copy
-        # (`KernelConfig.monokernel_tp_experts`)
-        tpx = self.tp_experts or vllm_config.kernel_config.monokernel_tp_experts
         self.keys = {
             s: LayerBuild(
                 tokens=s,
                 tp=self.tp_size,
                 kv_block_size=kv_bs,
                 eps=eps,
-                tpx=tpx,
+                tpx=self.tp_experts,
                 shared_up_mxfp8=self.mx[0],
                 shared_down_mxfp8=self.mx[1],
                 wo_packed=self.packed[0],
@@ -516,16 +476,6 @@ class ErgoMono:
                 for m, name, lin in zip(self.mx, ("w_su", "w_sd"), linears):
                     if m:
                         t[name] = pack_mxfp8(_bf16_weight(lin))
-        self.tpx_tensors = {
-            i: _tpx_tensors(t, self.tp_size) if tpx and not self.tp_experts else {}
-            for i, t in self.tensors.items()
-        }
-        if tpx:
-            logger.info(
-                "Ergo monokernel: TP-sharded experts, %.1f GiB copied",
-                sum(v.nbytes for t in self.tpx_tensors.values() for v in t.values())
-                / 2**30,
-            )
         # the next layer's q, k, v from the launch when that layer is a launch
         # too
         cos_sin = next(
@@ -642,8 +592,7 @@ class ErgoMono:
             ft = {n_: out for n_ in FRONT_ABI}  # unread
         run_layer(
             self.keys[s],
-            {**self.tensors[i], **(self.tpx_tensors[i] if self.keys[s].tpx else {}),
-             **ft, "core": core, "residual": residual, "out": out,
+            {**self.tensors[i], **ft, "core": core, "residual": residual, "out": out,
              "res_out": res_out},
             scratch=self.scratch[s], peers=self.peer.addresses, rank=self.rank,
             epoch=self.epoch, layer=i, front=front is not None, rope=rope, kv=kv,

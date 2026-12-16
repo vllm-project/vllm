@@ -6,8 +6,8 @@
 - The layer launch at the Ergo checkpoint's TP4 / TP8 shapes on random
   weights, against a float64 torch reference of the same layer: wo and its
   all-reduce, the attention and FFN boundaries, the router, the shared and
-  routed experts (EP, and TP-sharded: `LayerBuild.tpx`, on the experts as the
-  layers load them without EP or on the launch's copy of EP ones), the next layer's
+  routed experts (EP, and TP-sharded as the layers load them without EP:
+  `LayerBuild.tpx`), the next layer's
   q / k / v and their KV cache insert. The reference rounds where the launch
   stores (bf16 activations, MXFP8 expert inputs, fp8 KV), so the bounds only
   absorb fp32 accumulation order. A row whose top-8 sits at a near tie in the
@@ -53,7 +53,7 @@ def checkpoint(tmp_path_factory):
     return path
 
 
-def _config(checkpoint, tp=8, ep=True, eager=False, tpx=False) -> VllmConfig:
+def _config(checkpoint, tp=8, ep=True, eager=False) -> VllmConfig:
     return VllmConfig(
         model_config=ModelConfig(
             model=str(checkpoint),
@@ -71,7 +71,7 @@ def _config(checkpoint, tp=8, ep=True, eager=False, tpx=False) -> VllmConfig:
         compilation_config=CompilationConfig(
             cudagraph_mode="NONE" if eager else "FULL_AND_PIECEWISE"
         ),
-        kernel_config=KernelConfig(monokernel=True, monokernel_tp_experts=tpx),
+        kernel_config=KernelConfig(monokernel=True),
     )
 
 
@@ -103,13 +103,6 @@ def test_config_takes_experts_without_expert_parallelism(checkpoint, tp) -> None
     """Without EP the routed experts are TP-sharded in the layers, which the
     launch reads as they are."""
     assert _refusals(_config(checkpoint, tp=tp, ep=False)) == []
-
-
-def test_config_takes_tp_experts_at_tep8_only(checkpoint) -> None:
-    assert _refusals(_config(checkpoint, tpx=True)) == []
-    assert _refusals(_config(checkpoint, tp=4)) == []
-    got = _refusals(_config(checkpoint, tp=4, tpx=True))
-    assert len(got) == 1 and got[0].startswith("monokernel_tp_experts needs TP8"), got
 
 
 @pytest.mark.parametrize(
@@ -206,19 +199,16 @@ def test_launch_widths_are_the_captured_decode_graphs(
 BOUNDS = {"res_out": (0.9999, 6e-3), "out": (0.999, 6e-3)}
 
 # (tp, routed experts, MXFP8 shared up / down, widths). The experts: "ep"
-# whole by rank; "tp" every expert's rows as the layers load them without EP;
-# "tpx" the launch's copy of those from "ep" (`runtime._tpx_tensors`). Widths
-# 1, 2, 3, the D1 / D2 verify steps (7, 14) and the edges of `runtime.MAX_ROWS`
-# (16, one MFMA token tile).
+# whole by rank; "tp" every expert's rows as the layers load them without EP.
+# Widths 1, 2, 3, the D1 / D2 verify steps (7, 14) and the edges of
+# `runtime.MAX_ROWS` (16, one MFMA token tile).
 CASES = {
     "tp8-ep": (8, "ep", (False, False), (1, 2, 3, 8, 15, 16)),
     "tp8-tp": (8, "tp", (False, False), (1, 2, 7, 14, 16)),
-    "tp8-tpx": (8, "tpx", (False, False), (1, 7, 16)),
     "tp8-ep-mxfp8": (8, "ep", (True, True), (7,)),
     "tp8-ep-mxfp8-down": (8, "ep", (False, True), (15,)),
     "tp4-ep": (4, "ep", (False, False), (1, 16)),
     "tp4-tp": (4, "tp", (False, False), (7, 16)),
-    "tp4-tpx": (4, "tpx", (False, False), (7, 16)),
     "tp8-ep-kv-past-4gib": (8, "ep", (False, False), (7,)),
     "tp8-ep-packed-proj": (8, "ep", (False, False), (1, 16)),
 }
@@ -432,7 +422,6 @@ def _check_layer(
     from vllm.models.ergo.amd.mono.common import guard
     from vllm.models.ergo.amd.mono.common.peer import PeerBuffer
     from vllm.models.ergo.amd.mono.common.precompile import compile_only
-    from vllm.models.ergo.amd.mono.runtime import _tpx_tensors
 
     group = get_tp_group().cpu_group
     peer = PeerBuffer(K.peer_buffer_bytes(tp), group, rank, tp, device)
@@ -447,12 +436,8 @@ def _check_layer(
 
     me = _Rank(tp, rank, device)
     ep = me.weights(mxfp8)
-    # TP-sharded: this rank's slices of every expert, of the checkpoint or
-    # copied from every rank's own
-    if experts == "tp":
-        tensors = ep | me.tp_experts()
-    else:
-        tensors = ep | (_tpx_tensors(ep, tp) if experts == "tpx" else {})
+    # TP-sharded: this rank's slices of every expert
+    tensors = ep | (me.tp_experts() if experts == "tp" else {})
     if packed:
         from vllm.models.ergo.amd.mono.stages.gemv import pack_weight
 
@@ -464,7 +449,7 @@ def _check_layer(
                 tokens=s,
                 tp=tp,
                 kv_block_size=KV_BLOCK,
-                tpx=experts != "ep",
+                tpx=experts == "tp",
                 shared_up_mxfp8=mxfp8[0],
                 shared_down_mxfp8=mxfp8[1],
                 wo_packed=packed,
