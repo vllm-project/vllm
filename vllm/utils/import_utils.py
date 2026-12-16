@@ -413,6 +413,12 @@ def _has_module(module_name: str) -> bool:
         if importlib.util.find_spec(module_name) is None:
             return False
         importlib.import_module(module_name)
+    except (ImportError, OSError) as e:
+        logger.warning(
+            "Optional module %s is installed but failed to import: %s", module_name, e
+        )
+        logger.debug("Import failure for %s", module_name, exc_info=True)
+        return False
     except Exception:
         logger.warning(
             "Module %s was found but failed to import", module_name, exc_info=True
@@ -519,9 +525,24 @@ def has_deep_gemm() -> bool:
     return _has_module("deep_gemm") or _has_module("vllm.third_party.deep_gemm")
 
 
+def has_mooncake_ep() -> bool:
+    """Whether the optional Mooncake EP package is available."""
+    from vllm.platforms import current_platform
+
+    # Mooncake EP has no ROCm build; the ROCm wheel ships only the Python stub.
+    if current_platform.is_rocm():
+        return False
+    return _has_module("mooncake") and _has_module("mooncake.ep")
+
+
 def has_nixl_ep() -> bool:
     """Whether the optional `nixl_ep` package is available."""
     return _has_module("nixl_ep")
+
+
+def has_mooncake() -> bool:
+    """Whether the optional Mooncake TransferEngine is available."""
+    return _has_module("mooncake.engine")
 
 
 def has_moonep() -> bool:
@@ -678,6 +699,14 @@ def has_humming() -> bool:
 def has_quark():
     """Whether the optional `quark` package is available."""
     return _has_module("quark")
+
+
+def has_torchcodec_image_decoding() -> bool:
+    """Whether `torchcodec.decoders.decode_image` is available."""
+    if not _has_module("torchcodec.decoders"):
+        return False
+    decoders = importlib.import_module("torchcodec.decoders")
+    return hasattr(decoders, "decode_image")
 
 
 def check_torchcodec_available():
