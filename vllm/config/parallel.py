@@ -320,15 +320,11 @@ class ParallelConfig:
     --data-parallel-start-rank."""
     data_parallel_lb_mode: DataParallelLBMode = "req_count"
     """Internal DP load-balancing metric (`DPLBAsyncMPClient`): `"req_count"`
-    (default) or `"prefill_tokens"` (remaining uncomputed prompt tokens).
-    `"prefill_tokens"` is intended for prefill-only / disaggregated P-nodes
-    with heterogeneous prompt lengths; on aggregated or decode deployments it
-    ranks a zero-prefill decode-heavy rank ahead of any rank with a prompt in
-    flight. With multiple co-located API servers (`--api-server-count > 1`),
-    servers share atomic dispatch counters in local shared memory so routing
-    uses exact-conservation deterministic argmin without collisions; when
-    shared memory is unavailable, routing falls back to deterministic
-    per-client `(tok_score, req_score)` argmin."""
+    (default) or `"prefill_tokens"` (estimated remaining uncomputed prompt
+    tokens). Intended for prefill-only / disaggregated P-nodes; on mixed or
+    decode deployments it ranks a zero-prefill rank ahead of any rank with a
+    prompt in flight. Co-located API servers share dispatch counters in local
+    shared memory when available."""
     is_moe_model: bool | None = None
     """Whether the deployed model is MoE (if known)."""
     enable_hc_sp: bool = False
