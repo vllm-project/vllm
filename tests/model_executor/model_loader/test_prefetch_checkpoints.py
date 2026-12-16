@@ -59,7 +59,7 @@ def test_stop_prefetch_finishes_current_block_and_skips_pending_files(monkeypatc
     class BlockedFile(io.BytesIO):
         def read(self, size=-1):
             started.set()
-            resume.wait(timeout=10)
+            assert resume.wait(timeout=10)
             data = super().read(size)
             reads.append(data)
             return data
@@ -86,8 +86,9 @@ def test_stop_prefetch_finishes_current_block_and_skips_pending_files(monkeypatc
 
 def test_stop_prefetch_waits_for_concurrent_opens(monkeypatch):
     opening = threading.Barrier(3, timeout=10)
-    resume = threading.Event()
-    opened = []
+    resume = {path: threading.Event() for path in FILES[:2]}
+    closed = threading.Event()
+    returned = []
     reads = []
 
     class Checkpoint(io.BytesIO):
@@ -95,11 +96,15 @@ def test_stop_prefetch_waits_for_concurrent_opens(monkeypatch):
             reads.append(size)
             return b""
 
+        def close(self):
+            super().close()
+            closed.set()
+
     def open_file(path, mode):
-        if path in FILES[:2]:
+        if path in resume:
             opening.wait()
-            resume.wait(timeout=10)
-        opened.append(path)
+            assert resume[path].wait(timeout=10)
+        returned.append(path)
         return Checkpoint()
 
     monkeypatch.setattr(weight_utils, "open", open_file, raising=False)
@@ -108,17 +113,21 @@ def test_stop_prefetch_waits_for_concurrent_opens(monkeypatch):
     def stop():
         opening.wait()
         thread.stop()
+        returned.append("stop")
 
-    stopper = threading.Thread(target=stop)
+    stopper = threading.Thread(target=stop, daemon=True)
     stopper.start()
     try:
         assert thread.stop_event.wait(timeout=10)
-        assert stopper.is_alive()
+        resume[FILES[0]].set()
+        assert closed.wait(timeout=10)
+        assert returned == FILES[:1]
     finally:
-        resume.set()
+        for gate in resume.values():
+            gate.set()
         stopper.join(timeout=10)
         thread.join(timeout=10)
     assert not stopper.is_alive()
     assert not thread.is_alive()
-    assert sorted(opened) == FILES[:2]
+    assert returned == [*FILES[:2], "stop"]
     assert not reads
