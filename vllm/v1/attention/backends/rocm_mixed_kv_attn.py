@@ -10,6 +10,7 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import get_forward_context
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import (
@@ -35,6 +36,7 @@ from vllm.v1.attention.ops.rocm_mixed_kv.attention import (
 )
 from vllm.v1.attention.ops.rocm_mixed_kv.integration import (
     MixedKVWorkerState,
+    flash_restore_workspace_bytes,
     fused_workspace_bytes,
 )
 from vllm.v1.attention.ops.rocm_mixed_kv.restore import (
@@ -178,10 +180,17 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
         self.mixed_config = config.attention_config.rocm_mixed_kv
         reserved_tile = self.mixed_config.restore_tile_tokens or 1024
         self.restore_tile_budget = config.scheduler_config.max_num_seqs * reserved_tile
+        self.graph_enabled = (
+            config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        )
+        self.fused_workspace_budget = fused_workspace_bytes(
+            config.scheduler_config.max_num_batched_tokens,
+            self.num_heads,
+            self.head_size,
+            self.max_num_kv_splits,
+        )
         self.adaptive_restore = (
-            head_size == 128
-            and config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
-            and is_flash_attn_varlen_func_available()
+            head_size == 128 and is_flash_attn_varlen_func_available()
         )
 
     def _store_kv(self, key, value, kv_cache, slot_mapping, layer) -> None:
@@ -248,6 +257,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
                 md.seq_lens,
                 self._max_model_len,
                 layer,
+                padded_decode=md.max_query_len == 1 and n == md.seq_lens.numel(),
             )
             return output
 
@@ -301,6 +311,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
             and self.adaptive_restore
             and md.max_query_len >= 128
             and md.max_seq_len >= 1024
+            and (not self.graph_enabled or self._restore_fits_uncaptured(md))
         )
         if use_adaptive_restore:
             # Preserve the decode path in mixed decode/prefill steps.
@@ -346,6 +357,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
         layer,
         *,
         decode_step: bool = False,
+        padded_decode: bool = False,
     ) -> None:
         fused_attention(
             query,
@@ -363,14 +375,46 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
             block_kv=4 if max_seq_len <= 1024 else 8,
             query_tile_tokens=FUSED_QUERY_TILE,
             uniform_decode=decode_step,
+            padded_decode=padded_decode,
             grouped_k4v4=(
-                decode_step
-                and self.head_size == 128
+                self.head_size == 128
                 and self.num_kv_groups in (4, 8)
-                and (query.shape[0] >= 4 or max_seq_len >= 4096)
-                and max_seq_len >= 2048
+                and (
+                    padded_decode
+                    or (
+                        decode_step
+                        and max_seq_len >= 2048
+                        and (query.shape[0] >= 4 or max_seq_len >= 4096)
+                    )
+                )
             ),
         )
+
+    def _restore_fits_uncaptured(self, md: TurboQuantMetadata) -> bool:
+        if (
+            md.seq_lens.numel() - md.num_decodes != 1
+            or get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
+        ):
+            return False
+        tile = self.mixed_config.restore_tile_tokens or 1024
+        bytes_needed = (
+            flash_restore_workspace_bytes(
+                1,
+                tile,
+                md.num_actual_tokens - md.num_decode_tokens,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_size,
+            )
+            + fused_workspace_bytes(
+                md.num_decode_tokens,
+                self.num_heads,
+                self.head_size,
+                self.max_num_kv_splits,
+            )
+            + _RESTORE_PLAN_BYTES
+        )
+        return bytes_needed <= self.fused_workspace_budget
 
     def _restore(self, query, cache, out, md, layer, requests, tokens) -> None:
         tile = self.mixed_config.restore_tile_tokens or 1024
@@ -389,7 +433,8 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
             and is_flash_attn_varlen_func_available()
         ):
             if (
-                self.mixed_config.restore_tile_tokens is None
+                not self.graph_enabled
+                and self.mixed_config.restore_tile_tokens is None
                 and self.head_size == 128
                 and md.max_seq_len > tile
                 and 2 * seq_lens.numel() * tile <= self.restore_tile_budget

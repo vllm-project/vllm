@@ -220,6 +220,30 @@ def test_mixed_attention_matches_reconstructed_cache(
             atol=0,
             rtol=0,
         )
+        # Replay with a different active batch size and page format at the
+        # same addresses, as the uniform decode graph does.
+        decode_query = decode_args[0]
+        decode_lens = seq_lens.clone()
+        padded_args = (*decode_args[:6], decode_lens, *decode_args[7:])
+        graph_output = torch.empty_like(decode_query)
+        fused_attention(*padded_args, padded_decode=True, output=graph_output)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            fused_attention(*padded_args, padded_decode=True, output=graph_output)
+        graph.replay()
+        torch.testing.assert_close(
+            graph_output, fused_attention(*padded_args), atol=0, rtol=0
+        )
+        saved_native_map = native_map.clone()
+        native_map.fill_(-1)
+        decode_lens[1] = 0
+        offsets[2] = 1
+        graph.replay()
+        torch.testing.assert_close(
+            graph_output, fused_attention(*padded_args), atol=0, rtol=0
+        )
+        assert graph_output[1].count_nonzero().item() == 0
+        native_map.copy_(saved_native_map)
     if not selected_pages:
         packed_args = (query, packed, None, None, *args[4:])
         predicted = fused_attention(*packed_args, num_splits=4)

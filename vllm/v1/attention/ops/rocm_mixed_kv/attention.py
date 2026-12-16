@@ -96,11 +96,12 @@ def fused_attention(
     query_tile_tokens: int | None = None,
     grouped_k4v4: bool = False,
     uniform_decode: bool = False,
+    padded_decode: bool = False,
 ) -> torch.Tensor:
     """Attend in original positions to ragged suffixes of batched sequences."""
-    direct_rows = uniform_decode or grouped_k4v4
+    direct_rows = uniform_decode or padded_decode or grouped_k4v4
     if direct_rows:
-        # The eager caller has already established one query per request.
+        # Each active decode row has one query. Graph padding is trailing.
         rows, causal_lengths = None, seq_lens
     else:
         rows, causal_lengths = _query_rows(query, query_start_loc, seq_lens)
@@ -135,7 +136,7 @@ def fused_attention(
             grouped_k4v4=grouped_k4v4,
             inline_hadamard=True,
         )
-    if direct_rows:
+    if direct_rows and not padded_decode:
         return output
     # The shared reducer only expects nonempty decode rows. Mask graph padding.
     return output.masked_fill_(causal_lengths[:, None, None] == 0, 0)

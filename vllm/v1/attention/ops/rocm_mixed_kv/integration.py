@@ -58,6 +58,19 @@ def fused_workspace_bytes(tokens: int, heads: int, dim: int, splits: int) -> int
     )
 
 
+def flash_restore_workspace_bytes(
+    requests: int,
+    tile_tokens: int,
+    query_tokens: int,
+    heads: int,
+    kv_heads: int,
+    dim: int,
+) -> int:
+    return requests * tile_tokens * (
+        48 * kv_heads * dim + 32
+    ) + query_tokens * heads * (8 * dim + 16)
+
+
 def plan_mixed_kv(
     config: "VllmConfig",
     groups: list["KVCacheGroup"],
@@ -120,9 +133,14 @@ def plan_mixed_kv(
         + 6 * 4 * num_heads * RESTORE_QUERY_TILE * (tile + dim)
     )
     flash_available = is_flash_attn_varlen_func_available()
-    flash_bytes = max_reqs * tile * (
-        48 * spec.num_kv_heads * dim + 32
-    ) + config.scheduler_config.max_num_batched_tokens * num_heads * (8 * dim + 16)
+    flash_bytes = flash_restore_workspace_bytes(
+        max_reqs,
+        tile,
+        config.scheduler_config.max_num_batched_tokens,
+        num_heads,
+        spec.num_kv_heads,
+        dim,
+    )
     if mixed.execution_mode == "restore":
         workspace = flash_bytes if flash_available else restore_bytes
     elif (
