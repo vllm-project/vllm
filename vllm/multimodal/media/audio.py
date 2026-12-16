@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager, nullcontext
 from io import BytesIO
+from os import PathLike
 from pathlib import Path
 from typing import BinaryIO
 
@@ -11,13 +12,12 @@ import numpy as np
 import numpy.typing as npt
 import pybase64
 import torch
-from packaging.version import InvalidVersion, Version
 
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.multimodal.audio import resample_audio_pyav
-from vllm.multimodal.media_utils import validate_media_source
-from vllm.utils.import_utils import PlaceholderModule
+from vllm.multimodal.media_utils import MediaSource, validate_media_source
+from vllm.utils.import_utils import PlaceholderModule, check_torchcodec_available
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import MiB_bytes
 from vllm.utils.serial_utils import tensor2base64
@@ -38,12 +38,9 @@ except ImportError:
     soundfile = PlaceholderModule("soundfile")  # type: ignore[assignment]
 
 try:
-    from torchcodec import __version__ as _torchcodec_version
+    check_torchcodec_available()
     from torchcodec.decoders import AudioDecoder
-
-    if Version(_torchcodec_version) < Version("0.17.0"):
-        raise ImportError("torchcodec >= 0.17 is required for isolated audio input")
-except (ImportError, InvalidVersion, RuntimeError, OSError) as exc:
+except (ImportError, RuntimeError, OSError) as exc:
     AudioDecoder = None  # type: ignore[assignment]
     _torchcodec_import_exc: BaseException | None = exc
 else:
@@ -114,8 +111,18 @@ def _deny_audio_resource_open(
     raise ValueError("Audio must be self-contained.")
 
 
+@contextmanager
+def _open_audio(path: MediaSource) -> Generator[BinaryIO, None, None]:
+    with (
+        open(path, "rb") if isinstance(path, (str, PathLike)) else nullcontext(path)
+    ) as source:
+        source.seek(0)
+        validate_media_source(source)
+        yield source
+
+
 def load_audio_pyav(
-    path: BytesIO | Path | str,
+    path: MediaSource,
     *,
     sr: float | None = 22050,
     mono: bool = True,
@@ -129,8 +136,7 @@ def load_audio_pyav(
     model-specific rate is left to the downstream `AudioResampler`.
 
     Args:
-        path: A `BytesIO` buffer, a filesystem
-            `Path`, or a string path.
+        path: A seekable binary stream or a filesystem path.
         sr: Target sample rate, or None to keep the native rate.
         mono: Whether to average the channels down to mono.
         max_decode_bytes: If set, abort decoding once this many bytes have
@@ -145,15 +151,11 @@ def load_audio_pyav(
         NumPy array and *sample_rate* is the native sample rate in Hz.
 
     """
-    validate_media_source(path)
     max_duration_s, max_decode_bytes = _normalize_decode_limits(
         max_duration_s, max_decode_bytes
     )
 
-    with ExitStack() as stack:
-        source = (
-            path if isinstance(path, BytesIO) else stack.enter_context(open(path, "rb"))
-        )
+    with _open_audio(path) as source, ExitStack() as stack:
         try:
             # The primary input uses custom I/O. FFmpeg must not open any
             # further protocols or files on behalf of the demuxer.
@@ -259,7 +261,7 @@ def load_audio_pyav(
 
 
 def load_audio_soundfile(
-    path: BytesIO | Path | str,
+    path: MediaSource,
     *,
     sr: float | None = 22050,
     mono: bool = True,
@@ -267,6 +269,9 @@ def load_audio_soundfile(
     max_decode_bytes: int | None = None,
 ) -> tuple[np.ndarray, int]:
     """Load audio via soundfile."""
+    validate_media_source(path)
+    if not isinstance(path, (str, PathLike)):
+        path.seek(0)
     max_duration_s, max_decode_bytes = _normalize_decode_limits(
         max_duration_s, max_decode_bytes
     )
@@ -305,7 +310,7 @@ def load_audio_soundfile(
 
 
 def load_audio_torchcodec(
-    path: BytesIO | Path | str,
+    path: MediaSource,
     *,
     sr: float | None = 22050,
     mono: bool = True,
@@ -320,8 +325,7 @@ def load_audio_torchcodec(
     backend never falls back to PyAV or libsndfile.
 
     Args:
-        path: A `BytesIO` buffer, a filesystem
-            `Path`, or a string path.
+        path: A seekable binary stream or a filesystem path.
         sr: Output sample rate; `None` keeps the native rate. Must be an
             integer when set.
         mono: Average channels down to a single channel.
@@ -337,23 +341,17 @@ def load_audio_torchcodec(
         sample rate in Hz.
 
     """
-    validate_media_source(path)
     max_duration_s, max_decode_bytes = _normalize_decode_limits(
         max_duration_s, max_decode_bytes
     )
 
-    if AudioDecoder is None:
-        # Unify "torchcodec not installed" and "system ffmpeg missing" into
-        # ImportError so `load_audio(backend="auto")` falls back cleanly.
-        raise ImportError(_TORCHCODEC_UNAVAILABLE_MSG) from _torchcodec_import_exc
     if sr is not None and sr != int(sr):
         raise ValueError(f"torchcodec requires an integer sample rate, got {sr}")
     sample_rate = int(sr) if sr is not None else None
 
-    with ExitStack() as stack:
-        source = (
-            path if isinstance(path, BytesIO) else stack.enter_context(open(path, "rb"))
-        )
+    with _open_audio(path) as source:
+        if AudioDecoder is None:
+            raise ImportError(_TORCHCODEC_UNAVAILABLE_MSG) from _torchcodec_import_exc
         return _decode_audio_torchcodec(
             source, sample_rate, mono, max_duration_s, max_decode_bytes
         )
@@ -366,6 +364,7 @@ def _decode_audio_torchcodec(
     max_duration_s: float | None,
     max_decode_bytes: int | None,
 ) -> tuple[npt.NDArray, float]:
+    assert AudioDecoder is not None
     # Opening the source and reading container metadata both touch untrusted
     # input. TorchCodec 0.17+ blocks nested protocols on its file-like path.
     try:
@@ -491,7 +490,7 @@ _AUDIO_LOADERS: dict[str, Callable[..., tuple[npt.NDArray, float]]] = {
 
 
 def load_audio(
-    path: BytesIO | Path | str,
+    path: MediaSource,
     *,
     sr: float | None = 22050,
     mono: bool = True,
@@ -502,7 +501,7 @@ def load_audio(
     """Load audio using the selected decoding backend.
 
     Args:
-        path: Audio file path or in-memory buffer.
+        path: A seekable binary stream or a filesystem path.
         sr: Target sample rate, or None to keep the native rate.
         mono: Whether to downmix to a single channel.
         max_duration_s: Reject audio longer than this many seconds.
@@ -515,7 +514,6 @@ def load_audio(
             backend with no fallback.
 
     """
-    validate_media_source(path)
     backend = backend or "auto"
     if backend not in AUDIO_BACKENDS:
         raise ValueError(
@@ -536,8 +534,6 @@ def load_audio(
     # monkeypatched tests take effect. ImportError (or, for soundfile, an
     # unsupported-format error) defers to the next backend, and a torchcodec
     # decode failure defers to soundfile only; anything else raises.
-    if isinstance(path, BytesIO):
-        path.seek(0)
     torchcodec_error: _CorruptAudioError | None = None
     try:
         return load_audio_torchcodec(
@@ -556,8 +552,6 @@ def load_audio(
         # FFmpeg-based PyAV would fail the same way and is skipped below.
         torchcodec_error = exc
 
-    if isinstance(path, BytesIO):
-        path.seek(0)
     try:
         return load_audio_soundfile(
             path,
@@ -586,8 +580,6 @@ def load_audio(
     # PyAV is terminal: nothing left to fall back to. Normalize an FFmpeg
     # failure to ValueError; let a missing soundfile/PyAV surface its
     # "install vllm[audio]" ImportError.
-    if isinstance(path, BytesIO):
-        path.seek(0)
     try:
         return load_audio_pyav(
             path,

@@ -27,6 +27,7 @@ assert ASSETS_DIR.exists()
         b"s=session\nc=IN IP6 ::1\n",
         b"<?xml version='1.0'?><MPD></MPD>",
         b"<MPD></MPD>",
+        b"<CompositionPlaylist></CompositionPlaylist>",
         "<MPD></MPD>".encode("utf-16"),
     ],
 )
@@ -44,9 +45,17 @@ def test_media_reference_descriptions_rejected(tmp_path, data, source_type):
             validate_media_source(path)
 
 
-def test_binary_media_metadata_is_not_a_reference_description(tmp_path):
-    data = b"RIFF\x00\x00\x00\x00WAVE\nc=IN IP4 127.0.0.1\n"
-    path = tmp_path / "media.wav"
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"RIFF\x00\x00\x00\x00WAVE\nc=IN IP4 127.0.0.1\n",
+        # A four-byte M2TS arrival timestamp followed by a TS null packet.
+        b"\x3c\x00\x00\x00\x47\x1f\xff\x10" + b"\xff" * 184,
+    ],
+    ids=["riff", "m2ts"],
+)
+def test_binary_media_metadata_is_not_a_reference_description(tmp_path, data):
+    path = tmp_path / "media"
     path.write_bytes(data)
     validate_media_bytes(data)
     validate_media_source(path)
@@ -57,39 +66,38 @@ def test_binary_media_metadata_is_not_a_reference_description(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "data",
+    "suffix",
     [
-        b" " * 17 + b"\xef\xbb\xbf" + b" " * 19 + b"#EXTM3U\n",
-        b"session name\r" + b"c=IN IP4 ",
+        b"\xef\xbb\xbf   #EXTM3U\n",
+        b"s=a\rc=IN IP4 ",
         b"\xef\xbb\xbf  c=IN IP6 ",
+        b"<CompositionPlaylist>",
     ],
 )
-def test_media_file_recognizes_signatures_at_read_boundaries(
-    tmp_path, monkeypatch, data
-):
+def test_media_file_recognizes_signatures_at_read_boundaries(tmp_path, suffix):
     path = tmp_path / "media"
-    path.write_bytes(data)
-    monkeypatch.setattr(media_utils, "_HEADER_READ_BYTES", 8)
+    path.write_bytes(b" " * (media_utils._HEADER_READ_BYTES - 7) + suffix)
 
-    with pytest.raises(ValueError, match="playlists and stream descriptions"):
-        validate_media_source(path)
+    with path.open("rb") as stream:
+        stream.seek(8)
+        with pytest.raises(ValueError, match="playlists and stream descriptions"):
+            validate_media_source(stream)
+        assert stream.tell() == 8
 
 
-def test_media_file_stops_scanning_after_first_nul(monkeypatch):
-    read_cap = 8
-    prefix = b"padding " * 128
-    source = BytesIO(prefix + b"\x00#EXTM3U\n" + b"suffix" * 64)
-    monkeypatch.setattr(media_utils, "_HEADER_READ_BYTES", read_cap)
+def test_media_file_stops_scanning_after_first_nul():
+    read_cap = media_utils._HEADER_READ_BYTES
+    source = BytesIO(b"a" * read_cap + b"\x00" + b"b" * (2 * read_cap))
 
     media_utils._validate_media_file(source)
 
-    assert source.tell() == len(prefix) + read_cap
+    assert source.tell() == 2 * read_cap
 
 
-def test_media_file_chunk_edge_is_not_a_line_boundary(tmp_path, monkeypatch):
+def test_media_file_chunk_edge_is_not_a_line_boundary(tmp_path):
     path = tmp_path / "media"
-    path.write_bytes(b"padding c=IN IP4 more\nc=IN IP4suffix")
-    monkeypatch.setattr(media_utils, "_HEADER_READ_BYTES", 8)
+    padding = b"a" * media_utils._HEADER_READ_BYTES
+    path.write_bytes(padding + b"c=IN IP4 more\n" + padding[:-9] + b"\rc=IN IP4suffix")
 
     validate_media_source(path)
 

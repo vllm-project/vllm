@@ -722,10 +722,14 @@ def has_torchcodec_image_decoding() -> bool:
     return hasattr(decoders, "decode_image")
 
 
-def check_torchcodec_available():
-    """Whether the optional `torchcodec` package is available."""
+def check_torchcodec_available() -> None:
+    """Require TorchCodec with isolated audio and video input."""
+    from packaging.version import InvalidVersion, Version
+
     try:
-        import torchcodec  # noqa: F401
+        from torchcodec import __version__
+    except OSError as e:
+        raise ImportError("Cannot load torchcodec") from e
     except RuntimeError as e:
         # torchcodec will raise RuntimeError during import instead
         # of ImportError when system ffmpeg unavailable, with a
@@ -738,3 +742,10 @@ def check_torchcodec_available():
         if marker in message:
             raise RuntimeError(message.split(marker, 1)[0].rstrip()) from None
         raise e
+
+    try:
+        if Version(__version__) >= Version("0.17.0"):
+            return
+    except InvalidVersion:
+        pass
+    raise ImportError("Isolated audio and video decoding requires torchcodec >= 0.17")

@@ -6,9 +6,7 @@ from typing import Literal
 import numpy as np
 import numpy.typing as npt
 import torch
-from packaging.version import Version
 
-from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import PlaceholderModule, check_torchcodec_available
@@ -22,13 +20,12 @@ from .base import (
 
 try:
     from torchcodec.decoders import VideoDecoder
-except (ImportError, RuntimeError):
+except (ImportError, RuntimeError, OSError):
     VideoDecoder = PlaceholderModule("torchcodec").placeholder_attr(  # type: ignore[assignment]
         "decoders.VideoDecoder"
     )
 
 logger = init_logger(__name__)
-_MIN_ISOLATED_TORCHCODEC_VERSION = Version("0.17.0")
 
 
 def decode_torchcodec(
@@ -80,14 +77,6 @@ class TorchCodecVideoBackendMixin:
         device: str = "cpu",
     ) -> "VideoDecoder":
         check_torchcodec_available()
-        from torchcodec import __version__
-
-        if Version(__version__) < _MIN_ISOLATED_TORCHCODEC_VERSION:
-            raise VLLMValidationError(
-                "The TorchCodec video backend requires torchcodec >= 0.17 "
-                "to decode media without opening additional resources."
-            )
-
         torch_device = torch.device(device)
         if torch_device.type == "cuda" and not current_platform.is_cuda():
             raise ValueError(

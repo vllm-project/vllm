@@ -432,7 +432,7 @@ def test_load_audio_backend_matches_default(backend, dummy_audio_bytes):
     np.testing.assert_allclose(ref_audio[:n], audio[:n], atol=1e-4)
 
 
-@pytest.mark.parametrize("loader", [load_audio_pyav, load_audio_torchcodec])
+@pytest.mark.parametrize("loader", [load_audio, load_audio_pyav, load_audio_torchcodec])
 def test_ffmpeg_audio_stream_and_path_decode_identically(
     tmp_path, dummy_audio_bytes, loader
 ):
@@ -447,6 +447,12 @@ def test_ffmpeg_audio_stream_and_path_decode_identically(
     file_audio, file_rate = loader(path, sr=None)
     assert file_rate == buffer_rate
     np.testing.assert_array_equal(file_audio, buffer_audio)
+
+    with path.open("rb") as stream:
+        stream_audio, stream_rate = loader(stream, sr=None)
+        assert not stream.closed
+    assert stream_rate == buffer_rate
+    np.testing.assert_array_equal(stream_audio, buffer_audio)
 
 
 def test_pyav_audio_decoder_blocks_native_file_open(audio_reference_script):
