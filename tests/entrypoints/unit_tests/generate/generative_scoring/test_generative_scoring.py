@@ -403,41 +403,51 @@ class TestGeneration:
 
 
 class TestGenerativeScoringRequestLimits:
+    @staticmethod
+    def _assert_too_long(excinfo, field):
+        errors = excinfo.value.errors()
+        assert any(
+            e["type"] == "too_long" and field in e["loc"] for e in errors
+        ), errors
+
     def test_items_over_limit_rejected(self):
         from pydantic import ValidationError
 
         from vllm import envs
 
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as excinfo:
             GenerativeScoringRequest(
                 query="q",
                 items=["a"] * (envs.VLLM_MAX_COMPLETION_PROMPTS + 1),
                 label_token_ids=[1],
             )
+        self._assert_too_long(excinfo, "items")
 
     def test_tokenized_items_over_limit_rejected(self):
         from pydantic import ValidationError
 
         from vllm import envs
 
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as excinfo:
             GenerativeScoringRequest(
                 query=[1],
                 items=[[2]] * (envs.VLLM_MAX_COMPLETION_PROMPTS + 1),
                 label_token_ids=[1],
             )
+        self._assert_too_long(excinfo, "items")
 
     def test_label_token_ids_over_limit_rejected(self):
         from pydantic import ValidationError
 
         from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
 
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as excinfo:
             GenerativeScoringRequest(
                 query="q",
                 items=["a"],
                 label_token_ids=list(range(MAX_LOGPROB_TOKEN_IDS + 1)),
             )
+        self._assert_too_long(excinfo, "label_token_ids")
 
     def test_items_at_limit_accepted(self):
         from vllm import envs
@@ -460,12 +470,14 @@ class TestGenerativeScoringRequestLimits:
         assert len(request.label_token_ids) == MAX_LOGPROB_TOKEN_IDS
 
     def test_within_limits_accepted(self):
+        # Single item so the test stays valid under any
+        # VLLM_MAX_COMPLETION_PROMPTS >= 1.
         request = GenerativeScoringRequest(
             query="q",
-            items=["a", "b"],
+            items=["a"],
             label_token_ids=[1, 2],
         )
-        assert len(request.items) == 2
+        assert len(request.items) == 1
 
 
 if __name__ == "__main__":
