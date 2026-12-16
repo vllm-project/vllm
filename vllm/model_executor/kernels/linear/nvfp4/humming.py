@@ -129,3 +129,6 @@ class HummingHadamardNvFp4LinearKernel(HummingNvFp4LinearKernel):
         layer.weight_schema = dataclasses.replace(
             layer.weight_schema, hadamard_block_size=self.hadamard_block_size
         )
+        self.humming = dataclasses.replace(
+            self.humming, hadamard_block_size=self.hadamard_block_size
+        )
