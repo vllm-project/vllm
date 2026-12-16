@@ -72,19 +72,13 @@ def test_background_store_publishes_without_blocking_caller():
 def _kv_cache_manager(
     cached: dict, hashes_per_block: int = 1, num_blocks: int = 0
 ) -> SimpleNamespace:
-    block_pool = SimpleNamespace(
-        get_cached_block=lambda block_hash, _: cached.get(block_hash),
-        hash_block_size=_BLOCK_SIZE,
-    )
-    manager = SimpleNamespace(
-        block_size=hashes_per_block * _BLOCK_SIZE, block_pool=block_pool
-    )
+    block_size = hashes_per_block * _BLOCK_SIZE
     return SimpleNamespace(
-        coordinator=SimpleNamespace(
-            single_type_managers=[manager], scheduler_block_size=manager.block_size
-        ),
-        block_pool=block_pool,
-        kv_cache_config=SimpleNamespace(num_blocks=num_blocks),
+        group_block_sizes=(block_size,),
+        hash_block_size=_BLOCK_SIZE,
+        enable_partial_hash_hits=False,
+        has_cached_block=lambda block_hash, _: bool(cached.get(block_hash)),
+        kv_cache_config=SimpleNamespace(num_blocks=num_blocks, kv_cache_groups=()),
     )
 
 

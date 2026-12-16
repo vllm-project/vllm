@@ -348,6 +348,7 @@ def indexed_scheduler(tmp_path, request, monkeypatch):
         ec_transfer_config=ECTransferConfig(
             ec_connector="ECTieringConnector",
             ec_role="ec_both",
+            ec_connector_extra_config={"ec_cpu_bytes": 1 << 20},
         ),
     )
     ec_config = config.ec_transfer_config
