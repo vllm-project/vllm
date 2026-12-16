@@ -36,7 +36,7 @@ class MockTokenizer:
         return self._max_token_id
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
-        return self._vocab.get(text, [0])
+        return self._vocab[text.lstrip()]
 
 
 def _admit(params: SamplingParams, async_scheduling: bool = False) -> None:
@@ -334,13 +334,7 @@ def test_extra_args_preserves_custom_objects_and_shared_containers():
 
 
 class TestBadWordsVocabValidation:
-    """Regression tests for GHSA-4hhp-h66f-j5j7.
-
-    Multimodal tokenizers can have input-only tokens (e.g. <|audio|>) whose
-    IDs exceed the model's output vocabulary (logits width). Without
-    model-vocab-aware validation, such tokens cause out-of-bounds writes
-    in the BadWords Triton kernel.
-    """
+    """Input-only tokenizer IDs can exceed the model's output vocabulary."""
 
     def test_rejects_token_exceeding_model_vocab(self):
         tokenizer = MockTokenizer(
@@ -362,8 +356,7 @@ class TestBadWordsVocabValidation:
 
         params = SamplingParams(bad_words=["<|reserved|>"])
         params.update_from_tokenizer(tokenizer, model_config)
-        assert params.bad_words_token_ids is not None
-        assert [128255] in params.bad_words_token_ids
+        assert params.bad_words_token_ids == [[128255]]
 
     def test_fallback_to_tokenizer_vocab_without_model_config(self):
         tokenizer = MockTokenizer(
@@ -373,7 +366,7 @@ class TestBadWordsVocabValidation:
 
         params = SamplingParams(bad_words=["<|audio|>"])
         params.update_from_tokenizer(tokenizer)
-        assert params.bad_words_token_ids is not None
+        assert params.bad_words_token_ids == [[128256]]
 
     def test_rejects_negative_token_ids(self):
         tokenizer = MockTokenizer(
