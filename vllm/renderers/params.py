@@ -182,9 +182,12 @@ class ChatParams:
                 default_media_io_kwargs,
                 self.media_io_kwargs,
             ),
-            mm_processor_kwargs=recursively_merge_kwargs(
-                default_mm_processor_kwargs,
-                self.mm_processor_kwargs,
+            mm_processor_kwargs=(
+                recursively_merge_kwargs(
+                    default_mm_processor_kwargs, self.mm_processor_kwargs
+                )
+                if default_mm_processor_kwargs
+                else self.mm_processor_kwargs
             ),
         )
 
