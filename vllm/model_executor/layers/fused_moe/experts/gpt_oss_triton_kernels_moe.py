@@ -114,6 +114,26 @@ def _constrain_gfx942_tiles(num_rows: int) -> None:
         )
 
 
+# RDNA4 (gfx12x, 64KB LDS, no native FP4) upcasts MXFP4 inside the kernel.
+# Pin small decode tiles (16x64x256, 4 warps) for low-M decode batches and
+# batch tiles (64x256x64, 8 warps) above the 512-row switch (M * top_k rows).
+_GFX12X_DECODE_MAX_ROWS = 512
+_GFX12X_DECODE_TILES = {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4}
+_GFX12X_BATCH_TILES = {"block_m": 64, "block_n": 256, "block_k": 64, "num_warps": 8}
+
+
+def _constrain_gfx12x_tiles(num_rows: int) -> None:
+    """Pin the matmul tiles for the following calls on gfx12x (triton_kernels 3.8)."""
+    from vllm.platforms.rocm import on_gfx12x
+
+    if on_gfx12x():
+        update_opt_flags_constraints(
+            _GFX12X_DECODE_TILES
+            if num_rows <= _GFX12X_DECODE_MAX_ROWS
+            else _GFX12X_BATCH_TILES
+        )
+
+
 def _patch_make_bitmatrix_metadata() -> None:
     """Monkey-patch make_bitmatrix_metadata to support non-power-of-2 top_k.
 
@@ -776,6 +796,7 @@ def triton_kernel_fused_experts(
         assert quant_config is not None
         M, K = hidden_states.shape[-2:]
         _constrain_gfx942_tiles(M * topk)
+        _constrain_gfx12x_tiles(M * topk)
         a_ragged = routing_data.ragged
         gather_tok = routing_data.gather_tok
         gammas = routing_data.gate_scal
@@ -1420,6 +1441,7 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
             act_out_dim = self.adjust_N_for_activation(w1.shape[2], activation)
             M, K = hidden_states.shape[-2:]
             _constrain_gfx942_tiles(M * topk)
+            _constrain_gfx12x_tiles(M * topk)
             a_ragged = routing_data.ragged
             gather_tok = routing_data.gather_tok
             gammas = routing_data.gate_scal
