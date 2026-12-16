@@ -268,98 +268,71 @@ def _unpack_buffers(buf: memoryview, offset: int) -> Any:
 
 def _write_all(fd: int, buffers: list["SizedBuffer"]) -> None:
     views = [memoryview(b).cast("B") for b in buffers]
-    try:
-        idx = 0
-        while idx < len(views):
-            written = os.writev(fd, views[idx : idx + _MAX_WRITEV_IOV])
-            if written == 0:
-                raise OSError("short writev to overflow shm")
-            while idx < len(views) and written >= views[idx].nbytes:
-                written -= views[idx].nbytes
-                idx += 1
-            if idx < len(views) and written > 0:
-                old_view = views[idx]
-                views[idx] = old_view[written:]
-                old_view.release()
-    finally:
-        for view in views:
-            view.release()
+    idx = 0
+    while idx < len(views):
+        written = os.writev(fd, views[idx : idx + _MAX_WRITEV_IOV])
+        if written == 0:
+            raise OSError("short writev")
+        while idx < len(views) and written >= views[idx].nbytes:
+            written -= views[idx].nbytes
+            idx += 1
+        if idx < len(views) and written:
+            views[idx] = views[idx][written:]
 
 
-def _unlink_overflow_shm(path: str, shm_name: str) -> None:
+def _unlink_overflow_shm(shm_name: str) -> None:
     with suppress(FileNotFoundError):
-        os.unlink(path)
-    if os.path.dirname(path) == "/dev/shm":
-        with suppress(OSError):
-            resource_tracker.unregister("/" + shm_name, "shared_memory")
+        os.unlink(os.path.join(SHM_PATH, shm_name))
+    with suppress(OSError):
+        resource_tracker.unregister("/" + shm_name, "shared_memory")
 
 
-def _cleanup_overflow_shms(overflow_shms: dict[int, tuple[str, str]]) -> None:
-    for path, shm_name in list(overflow_shms.values()):
-        _unlink_overflow_shm(path, shm_name)
-    overflow_shms.clear()
+def _cleanup_overflow_shms(overflow_shms: dict[int, str]) -> None:
+    while overflow_shms:
+        _unlink_overflow_shm(overflow_shms.popitem()[1])
 
 
 def _write_overflow_shm(
     all_buffers: list["SizedBuffer"],
     payload_bytes: int,
-    max_slot_bytes: int,
-) -> tuple[str, str] | None:
-    if (
-        sys.platform != "linux"
-        or payload_bytes < _OVERFLOW_SHM_MIN_BYTES
-        or len(all_buffers) >= (1 << 16)
-        or any(len(b) >= (1 << 32) for b in all_buffers)
-        or not os.path.isdir(SHM_PATH)
-    ):
+) -> str | None:
+    if sys.platform != "linux" or payload_bytes < _OVERFLOW_SHM_MIN_BYTES:
         return None
+    shm_name = f"vllm_mq_{os.getpid()}_{secrets.token_hex(8)}"
     try:
         if shutil.disk_usage(SHM_PATH).free < payload_bytes:
             return None
-    except OSError:
-        return None
-
-    shm_name = f"vllm_mq_{os.getpid()}_{secrets.token_hex(8)}"
-    if 3 + len(shm_name) > max_slot_bytes:
-        return None
-
-    path = os.path.join(SHM_PATH, shm_name)
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-    except OSError:
-        return None
-    try:
-        if os.path.dirname(path) == "/dev/shm":
-            resource_tracker.register("/" + shm_name, "shared_memory")
         iov: list[SizedBuffer] = [to_bytes_big(len(all_buffers), 2)]
         for buf in all_buffers:
             iov.append(to_bytes_big(len(buf), 4))
             if buf:
                 iov.append(buf)
+        fd = os.open(
+            os.path.join(SHM_PATH, shm_name),
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            0o600,
+        )
+    except (OSError, OverflowError):
+        return None
+    try:
+        resource_tracker.register("/" + shm_name, "shared_memory")
         _write_all(fd, iov)
     except OSError:
-        _unlink_overflow_shm(path, shm_name)
+        _unlink_overflow_shm(shm_name)
         return None
     finally:
         os.close(fd)
-
-    return path, shm_name
+    return shm_name
 
 
 def _read_overflow_shm(shm_name: str) -> Any:
-    if "/" in shm_name or shm_name in ("", ".", ".."):
-        raise ValueError(f"Invalid overflow shm name: {shm_name!r}")
-    path = os.path.join(SHM_PATH, shm_name)
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(os.path.join(SHM_PATH, shm_name), os.O_RDONLY | os.O_NOFOLLOW)
     try:
         mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
     finally:
         os.close(fd)
-    try:
-        with memoryview(mm) as mv:
-            return _unpack_buffers(mv, offset=0)
-    finally:
-        mm.close()
+    with mm, memoryview(mm) as mv:
+        return _unpack_buffers(mv, offset=0)
 
 
 def check_shm_free_space(
@@ -707,7 +680,7 @@ class MessageQueue:
         # rank does not matter for remote readers
         self._is_remote_reader = False
         self._pending_overflow = False
-        self._overflow_shms: dict[int, tuple[str, str]] = {}
+        self._overflow_shms: dict[int, str] = {}
         weakref.finalize(self, _cleanup_overflow_shms, self._overflow_shms)
 
         self.handle = Handle(
@@ -809,7 +782,6 @@ class MessageQueue:
 
         self.shutting_down = False
         self._pending_overflow = False
-        self._overflow_shms = {}
         self._close_zmq_on_collect(context)
         return self
 
@@ -855,24 +827,17 @@ class MessageQueue:
         if self._is_writer:
             self._reclaim_overflow_shms()
 
-    def _release_slot_overflow_shm(self, slot_idx: int) -> None:
-        if old := self._overflow_shms.pop(slot_idx, None):
-            _unlink_overflow_shm(*old)
-
     def _reclaim_overflow_shms(self) -> None:
         if not self._overflow_shms or self.buffer is None:
             return
         memory_fence()
-        reclaimable = []
-        for slot_idx in self._overflow_shms:
+        for slot_idx in list(self._overflow_shms):
             with self.buffer.get_metadata(slot_idx) as metadata_buffer:
                 if (
                     metadata_buffer[0]
                     and sum(metadata_buffer[1:]) == self.buffer.n_reader
                 ):
-                    reclaimable.append(slot_idx)
-        for slot_idx in reclaimable:
-            self._release_slot_overflow_shm(slot_idx)
+                    _unlink_overflow_shm(self._overflow_shms.pop(slot_idx))
 
     @contextmanager
     def acquire_write(self, timeout: float | None = None):
@@ -919,7 +884,8 @@ class MessageQueue:
 
                 # mark the block as not written
                 metadata_buffer[0] = 0
-                self._release_slot_overflow_shm(self.current_idx)
+                if shm_name := self._overflow_shms.pop(self.current_idx, None):
+                    _unlink_overflow_shm(shm_name)
                 # let caller write to the buffer
                 with self.buffer.get_data(self.current_idx) as buf:
                     yield buf
@@ -1142,30 +1108,23 @@ class MessageQueue:
             pickler.dump(obj)
             all_buffers[0] = bio.getvalue()
         if self.n_local_reader > 0:
-            assert self.buffer is not None
-            self._reclaim_overflow_shms()
+            assert self.buffer is not None and self.local_socket is not None
+            if self._overflow_shms:
+                self._reclaim_overflow_shms()
             payload_bytes = total_bytes + len(all_buffers[0])
             if payload_bytes >= self.buffer.max_chunk_bytes:
-                overflow_shm = _write_overflow_shm(
-                    all_buffers, payload_bytes, self.buffer.max_chunk_bytes
-                )
-                if overflow_shm is not None:
-                    shm_name_bytes = overflow_shm[1].encode("ascii")
-                    published = False
-                    try:
-                        with self.acquire_write(timeout) as buf:
-                            buf[0] = _MSG_OVERFLOW_SHM
-                            buf[1:3] = to_bytes_big(len(shm_name_bytes), 2)
-                            buf[3 : 3 + len(shm_name_bytes)] = shm_name_bytes
-                            self._overflow_shms[self.current_idx] = overflow_shm
-                            published = True
-                    finally:
-                        if not published:
-                            _unlink_overflow_shm(*overflow_shm)
-                else:
-                    assert self.local_socket is not None
-                    with self.acquire_write(timeout) as buf:
+                shm_name: str | None = None
+                with self.acquire_write(timeout) as buf:
+                    shm_name = _write_overflow_shm(all_buffers, payload_bytes)
+                    if shm_name is not None:
+                        name_bytes = shm_name.encode("ascii")
+                        buf[0] = _MSG_OVERFLOW_SHM
+                        buf[1] = len(name_bytes)
+                        buf[2 : 2 + len(name_bytes)] = name_bytes
+                        self._overflow_shms[self.current_idx] = shm_name
+                    else:
                         buf[0] = _MSG_OVERFLOW_ZMQ
+                if shm_name is None:
                     self.local_socket.send_multipart(all_buffers, copy=False)
             else:
                 # Byte 0: 0
@@ -1204,8 +1163,7 @@ class MessageQueue:
                     if msg_type == _MSG_INLINE:
                         obj = _unpack_buffers(buf, offset=1)
                     elif msg_type == _MSG_OVERFLOW_SHM:
-                        name_len = from_bytes_big(buf[1:3])
-                        shm_name = bytes(buf[3 : 3 + name_len]).decode("ascii")
+                        shm_name = bytes(buf[2 : 2 + buf[1]]).decode("ascii")
                         obj = _read_overflow_shm(shm_name)
                     else:
                         self._pending_overflow = True

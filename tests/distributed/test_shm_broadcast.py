@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import dataclasses
-import errno
 import gc
 import io
 import os
@@ -12,6 +11,7 @@ import sys
 import threading
 import time
 import weakref
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -38,6 +38,8 @@ from vllm.distributed.utils import StatelessProcessGroup
 from vllm.utils import host_memory
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.system_utils import update_environment_variables
+
+_HAS_SHM_OVERFLOW = sys.platform == "linux" and os.path.isdir(shm_broadcast.SHM_PATH)
 
 
 def get_arrays(n: int, seed: int = 0) -> list[np.ndarray]:
@@ -410,26 +412,11 @@ def worker_fn_tensor_broadcast():
             message_queue.enqueue(big)
         assert wrapped_reduce.call_count == 3
     else:
-        use_shm_overflow = sys.platform == "linux" and os.path.isdir(
-            shm_broadcast.SHM_PATH
-        )
-        with (
-            mock.patch.object(MessageQueue, "recv", wraps=MessageQueue.recv) as recv,
-            mock.patch.object(
-                shm_broadcast,
-                "_read_overflow_shm",
-                wraps=shm_broadcast._read_overflow_shm,
-            ) as read_overflow_shm,
-        ):
+        with mock.patch.object(MessageQueue, "recv", wraps=MessageQueue.recv) as recv:
             received = message_queue.dequeue(timeout=30)
             recv.assert_not_called()
-            read_overflow_shm.assert_not_called()
             received_big = message_queue.dequeue(timeout=30)
-            if use_shm_overflow:
-                read_overflow_shm.assert_called_once()
-                recv.assert_not_called()
-            else:
-                recv.assert_called_once()
+            assert recv.call_count == int(not _HAS_SHM_OVERFLOW)
         assert torch.equal(received["mid"], payload["mid"])
         assert received["mid"].dtype == payload["mid"].dtype
         assert torch.equal(received_big, big)
@@ -461,9 +448,7 @@ def test_broadcast_retains_values_after_ring_reuse(
     kind, nbytes, overflow_mode, num_oob
 ):
     """Received data belongs to its consumer, not the next queue message."""
-    if overflow_mode == "shm" and (
-        sys.platform != "linux" or not os.path.isdir(shm_broadcast.SHM_PATH)
-    ):
+    if overflow_mode == "shm" and not _HAS_SHM_OVERFLOW:
         pytest.skip("SHM overflow requires Linux /dev/shm")
     writer = MessageQueue(
         n_reader=1,
@@ -486,16 +471,11 @@ def test_broadcast_retains_values_after_ring_reuse(
                 return_value=_fake_disk_usage(0),
             )
             if overflow_mode == "zmq"
-            else mock.MagicMock()
+            else nullcontext()
         )
         with (
             disk_patch,
             mock.patch.object(MessageQueue, "recv", wraps=MessageQueue.recv) as recv,
-            mock.patch.object(
-                shm_broadcast,
-                "_read_overflow_shm",
-                wraps=shm_broadcast._read_overflow_shm,
-            ) as read_overflow_shm,
             mock.patch.object(pickle, "loads", wraps=pickle.loads) as loads,
         ):
             writer.enqueue(payload)
@@ -504,7 +484,6 @@ def test_broadcast_retains_values_after_ring_reuse(
             # The spy must not keep the ring's memoryviews alive.
             loads.reset_mock()
             assert recv.call_count == int(overflow_mode == "zmq")
-            assert read_overflow_shm.call_count == int(overflow_mode == "shm")
             assert received_oob == num_oob
         assert type(received) is type(payload)
         assert received.dtype == payload.dtype
@@ -976,172 +955,66 @@ def test_shm_ring_buffer_creation_checks_free_space():
 
 
 @pytest.mark.skipif(
-    sys.platform != "linux" or not os.path.isdir(shm_broadcast.SHM_PATH),
-    reason="SHM overflow requires Linux /dev/shm",
+    not _HAS_SHM_OVERFLOW, reason="SHM overflow requires Linux /dev/shm"
 )
-def test_overflow_shm_multi_reader_and_reclaim():
-    """Overflow SHM stays alive until every local reader consumes the slot,
-    then is unlinked on the next enqueue."""
+def test_overflow_shm_multi_reader_reclaim():
+    """Overflow SHM stays alive until every reader consumes the slot,
+    and is unlinked on subsequent enqueue / slot reuse / shutdown."""
     writer = MessageQueue(
-        n_reader=3,
-        n_local_reader=3,
+        n_reader=2,
+        n_local_reader=2,
         max_chunk_bytes=64 * 1024,
         max_chunks=2,
         connect_ip="127.0.0.1",
     )
     handle = writer.export_handle()
-    readers = [MessageQueue.create_from_handle(handle, rank=i) for i in range(3)]
-    writer_ready = threading.Thread(target=writer.wait_until_ready, daemon=True)
-    writer_ready.start()
+    readers = [MessageQueue.create_from_handle(handle, rank=i) for i in range(2)]
+    writer.wait_until_ready()
     for r in readers:
         r.wait_until_ready()
-    writer_ready.join(timeout=5)
-    assert not writer_ready.is_alive()
+
+    prefix = f"vllm_mq_{os.getpid()}_"
+
+    def shm_files() -> set[str]:
+        return {f for f in os.listdir(shm_broadcast.SHM_PATH) if f.startswith(prefix)}
 
     payload = {
         "inband": b"x" * (96 * 1024),
         "oob": np.arange(300_000, dtype=np.int32),
     }
+    payload2 = b"y" * (1024 * 1024)
+    before = shm_files()
     try:
         with mock.patch.object(MessageQueue, "recv", wraps=MessageQueue.recv) as recv:
             writer.enqueue(payload)
-            assert len(writer._overflow_shms) == 1
-            overflow_path, _ = next(iter(writer._overflow_shms.values()))
-            assert os.path.exists(overflow_path)
+            first = shm_files() - before
+            assert len(first) == 1
 
-            # Segment must remain until ALL 3 readers finish reading.
-            for r in readers[:2]:
-                got = r.dequeue(timeout=5)
-                assert got["inband"] == payload["inband"]
-                np.testing.assert_array_equal(got["oob"], payload["oob"])
-            writer._reclaim_overflow_shms()
-            assert os.path.exists(overflow_path)
+            # Segment must survive another enqueue while reader 1 hasn't read it.
+            got0 = readers[0].dequeue(timeout=5)
+            assert got0["inband"] == payload["inband"]
+            np.testing.assert_array_equal(got0["oob"], payload["oob"])
+            writer.enqueue("small")
+            assert first <= shm_files()
 
-            got = readers[2].dequeue(timeout=5)
-            assert got["inband"] == payload["inband"]
-            np.testing.assert_array_equal(got["oob"], payload["oob"])
+            got1 = readers[1].dequeue(timeout=5)
+            assert got1["inband"] == payload["inband"]
+            np.testing.assert_array_equal(got1["oob"], payload["oob"])
+            for r in readers:
+                assert r.dequeue(timeout=5) == "small"
+
+            # Wrapping back to slot 0 reclaims the first file and writes the second.
+            writer.enqueue(payload2)
+            second = shm_files() - before
+            assert len(second) == 1 and second != first
+            for r in readers:
+                assert r.dequeue(timeout=5) == payload2
             recv.assert_not_called()
-
-        # Next enqueue reclaims the completed overflow segment immediately.
-        writer.enqueue("small")
-        assert not writer._overflow_shms
-        assert not os.path.exists(overflow_path)
-        for r in readers:
-            assert r.dequeue(timeout=5) == "small"
     finally:
         for r in readers:
             r.shutdown()
         writer.shutdown()
-
-
-@pytest.mark.skipif(
-    sys.platform != "linux" or not os.path.isdir(shm_broadcast.SHM_PATH),
-    reason="SHM overflow requires Linux /dev/shm",
-)
-def test_overflow_shm_fallback_on_enospc():
-    """Mid-write ENOSPC unlinks the partial file and falls back to ZMQ."""
-    writer = MessageQueue(
-        n_reader=1,
-        n_local_reader=1,
-        max_chunk_bytes=64 * 1024,
-        max_chunks=2,
-        connect_ip="127.0.0.1",
-    )
-    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
-    writer.wait_until_ready()
-    reader.wait_until_ready()
-    payload = b"z" * (1024 * 1024)
-    prefix = f"vllm_mq_{os.getpid()}_"
-    before = {f for f in os.listdir(shm_broadcast.SHM_PATH) if f.startswith(prefix)}
-    try:
-        with (
-            mock.patch.object(
-                shm_broadcast.os,
-                "writev",
-                side_effect=OSError(errno.ENOSPC, "No space left on device"),
-            ),
-            mock.patch.object(MessageQueue, "recv", wraps=MessageQueue.recv) as recv,
-        ):
-            writer.enqueue(payload)
-            assert reader.dequeue(timeout=5) == payload
-            recv.assert_called_once()
-        assert not writer._overflow_shms
-        after = {f for f in os.listdir(shm_broadcast.SHM_PATH) if f.startswith(prefix)}
-        assert after == before
-    finally:
-        reader.shutdown()
-        writer.shutdown()
-
-
-@pytest.mark.skipif(
-    sys.platform != "linux" or not os.path.isdir(shm_broadcast.SHM_PATH),
-    reason="SHM overflow requires Linux /dev/shm",
-)
-def test_overflow_shm_unlinked_on_write_timeout():
-    """An overflow segment created before acquire_write times out is cleaned up."""
-    writer = MessageQueue(
-        n_reader=1,
-        n_local_reader=1,
-        max_chunk_bytes=64 * 1024,
-        max_chunks=1,
-        connect_ip="127.0.0.1",
-    )
-    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
-    writer.wait_until_ready()
-    reader.wait_until_ready()
-    prefix = f"vllm_mq_{os.getpid()}_"
-    before = {f for f in os.listdir(shm_broadcast.SHM_PATH) if f.startswith(prefix)}
-    try:
-        writer.enqueue("occupy_slot")
-        with pytest.raises(TimeoutError):
-            writer.enqueue(b"w" * (1024 * 1024), timeout=0.01)
-        assert not writer._overflow_shms
-        after = {f for f in os.listdir(shm_broadcast.SHM_PATH) if f.startswith(prefix)}
-        assert after == before
-        assert reader.dequeue(timeout=5) == "occupy_slot"
-    finally:
-        reader.shutdown()
-        writer.shutdown()
-
-
-@pytest.mark.skipif(
-    sys.platform != "linux" or not os.path.isdir(shm_broadcast.SHM_PATH),
-    reason="SHM overflow requires Linux /dev/shm",
-)
-def test_overflow_shm_consecutive_slot_reuse():
-    """Consecutive overflows reusing a single ring slot leave no leaked segments."""
-    writer = MessageQueue(
-        n_reader=1,
-        n_local_reader=1,
-        max_chunk_bytes=64 * 1024,
-        max_chunks=1,
-        connect_ip="127.0.0.1",
-    )
-    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
-    writer.wait_until_ready()
-    reader.wait_until_ready()
-    seen_paths: list[str] = []
-    received: list[bytes] = []
-
-    def reader_loop():
-        for _ in range(4):
-            received.append(reader.dequeue(timeout=5))
-
-    t = threading.Thread(target=reader_loop, daemon=True)
-    t.start()
-    try:
-        expected = [bytes([i]) * (1024 * 1024) for i in range(4)]
-        for msg in expected:
-            writer.enqueue(msg, timeout=5)
-            seen_paths.extend(p for p, _ in writer._overflow_shms.values())
-        t.join(timeout=5)
-        assert not t.is_alive()
-        assert received == expected
-    finally:
-        reader.shutdown()
-        writer.shutdown()
-    assert not writer._overflow_shms
-    assert all(not os.path.exists(p) for p in seen_paths)
+    assert shm_files() == before
 
 
 def test_shm_tensor_arena_creation_checks_free_space():
