@@ -24,10 +24,10 @@ from vllm.entrypoints.launchers.frontend_selection import (
     rust_dry_run,
     select_frontend,
 )
+from vllm.platforms import Platform
 from vllm.plugins import (
     DEFAULT_PLUGINS_GROUP,
     ENDPOINT_PLUGINS_GROUP,
-    PLATFORM_PLUGINS_GROUP,
     STAT_LOGGER_PLUGINS_GROUP,
 )
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -267,8 +267,6 @@ def entry_point(name: str, dist: str = "my-plugins") -> SimpleNamespace:
         (STAT_LOGGER_PLUGINS_GROUP, "my-plugins", None, "stat-logger-plugin: mine"),
         (STAT_LOGGER_PLUGINS_GROUP, "my-plugins", "other", None),
         (DEFAULT_PLUGINS_GROUP, "my-plugins", None, "general-plugin: mine"),
-        (PLATFORM_PLUGINS_GROUP, "my-plugins", None, "platform-plugin: mine"),
-        (PLATFORM_PLUGINS_GROUP, "my-plugins", "other", None),
         # vLLM's own entry points are not third-party plugins.
         (STAT_LOGGER_PLUGINS_GROUP, "vllm", None, None),
         (DEFAULT_PLUGINS_GROUP, "vllm", None, None),
@@ -315,6 +313,37 @@ def test_frontend_neutral_general_plugin(stub, monkeypatch, group, dist, expecte
         assert decision == FrontendDecision("rust", "auto")
     else:
         assert decision == FrontendDecision("python", "auto", expected)
+
+
+class ValidatingPlatform(Platform):
+    @classmethod
+    def validate_request(cls, processed_inputs, params) -> None:
+        raise ValueError
+
+
+class LimitingPlatform(Platform):
+    def get_max_output_tokens(self, prompt_len: int) -> int:
+        return 1
+
+
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [
+        (Platform, FrontendDecision("rust", "auto")),
+        (
+            ValidatingPlatform,
+            FrontendDecision("python", "auto", "platform-hook: validate_request"),
+        ),
+        (
+            LimitingPlatform,
+            FrontendDecision("python", "auto", "platform-hook: get_max_output_tokens"),
+        ),
+    ],
+)
+def test_platform_hooks_choose_python(stub, monkeypatch, platform, expected):
+    stub("auto", TEXT, SUPPORTED)
+    monkeypatch.setattr("vllm.platforms.current_platform", platform())
+    assert resolve_frontend(serve_args()) == expected
 
 
 @pytest.mark.parametrize(
