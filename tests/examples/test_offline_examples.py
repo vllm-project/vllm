@@ -7,6 +7,7 @@ with the arguments the Examples CI step has always used. As one test per
 example, CI can time each one and spread them over several jobs.
 """
 
+import os
 import shlex
 import subprocess
 import sys
@@ -18,6 +19,11 @@ import pytest
 pytestmark = pytest.mark.skip_global_cleanup
 
 EXAMPLES_DIR = Path(__file__).parents[2] / "examples"
+
+# The multi-modal examples download their images from S3, and a slow download
+# can exhaust the default 5 s image fetch timeout. Raise it unless the caller
+# already set one.
+IMAGE_FETCH_TIMEOUT_SECONDS = "60"
 
 TENSORIZER_DIR = "/tmp/"
 TENSORIZER_TENSORS = "/tmp/vllm/facebook/opt-125m/v1/model.tensors"
@@ -130,5 +136,9 @@ def test_offline_example(commands: list[str]):
         subprocess.run(
             [sys.executable, *shlex.split(command)],
             cwd=EXAMPLES_DIR,
+            env={
+                "VLLM_IMAGE_FETCH_TIMEOUT": IMAGE_FETCH_TIMEOUT_SECONDS,
+                **os.environ,
+            },
             check=True,
         )
