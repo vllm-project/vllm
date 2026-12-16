@@ -81,7 +81,7 @@ impl StructuredEventState {
         &mut self,
         kind: AssistantBlockKind,
         delta: String,
-        token_count: Option<usize>,
+        token_count: usize,
     ) -> Result<Vec<ChatEvent>> {
         let mut events = Vec::new();
         self.close_open_tool_call(&mut events);
@@ -159,7 +159,7 @@ impl StructuredEventState {
         &mut self,
         kind: AssistantBlockKind,
         delta: String,
-        token_count: Option<usize>,
+        token_count: usize,
         events: &mut Vec<ChatEvent>,
     ) {
         if delta.is_empty() {
@@ -461,7 +461,7 @@ mod tests {
             Ok(AssistantEvent::TextDelta {
                 kind: AssistantBlockKind::Text,
                 delta: "before".to_string(),
-                token_count: None,
+                token_count: 0,
             }),
             Ok(AssistantEvent::ToolCallStart {
                 id: "call_1".to_string(),
@@ -526,7 +526,7 @@ mod tests {
             Ok(AssistantEvent::TextDelta {
                 kind: AssistantBlockKind::Text,
                 delta: "done".to_string(),
-                token_count: None,
+                token_count: 0,
             }),
             Ok(AssistantEvent::Done {
                 usage: ChatTokenUsage::from(vllm_llm::TokenUsage {
@@ -653,7 +653,7 @@ mod tests {
             Ok(AssistantEvent::TextDelta {
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
-                token_count: Some(3),
+                token_count: 3,
             }),
             Ok(AssistantEvent::Done {
                 usage: ChatTokenUsage {
@@ -687,7 +687,7 @@ mod tests {
             events[2],
             ChatEvent::BlockDelta {
                 kind: AssistantBlockKind::Reasoning,
-                token_count: Some(3),
+                token_count: 3,
                 ..
             }
         ));
