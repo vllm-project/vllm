@@ -198,14 +198,14 @@ def test_launch_widths_are_the_captured_decode_graphs(
 BOUNDS = {"res_out": (0.9999, 6e-3), "out": (0.999, 6e-3)}
 
 # (tp, TP-sharded experts, MXFP8 shared up / down, widths): 1, 2, 3 and the
-# edges of `runtime.MAX_ROWS` (16); TP-sharded experts up to their widest (15).
+# edges of `runtime.MAX_ROWS` (16, one MFMA token tile).
 CASES = {
     "tp8-ep": (8, False, (False, False), (1, 2, 3, 8, 15, 16)),
-    "tp8-tpx": (8, True, (False, False), (1, 7, 15)),
+    "tp8-tpx": (8, True, (False, False), (1, 7, 16)),
     "tp8-ep-mxfp8": (8, False, (True, True), (7,)),
     "tp8-ep-mxfp8-down": (8, False, (False, True), (15,)),
     "tp4-ep": (4, False, (False, False), (1, 16)),
-    "tp4-tpx": (4, True, (False, False), (7, 15)),
+    "tp4-tpx": (4, True, (False, False), (7, 16)),
     "tp8-ep-kv-past-4gib": (8, False, (False, False), (7,)),
     "tp8-ep-packed-proj": (8, False, (False, False), (1, 16)),
 }

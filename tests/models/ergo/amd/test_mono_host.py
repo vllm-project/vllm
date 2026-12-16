@@ -424,7 +424,7 @@ def test_scratch_and_peer_regions_do_not_overlap(tp):
         ({"tokens": 0}, "rows"),
         ({"tokens": L.MAX_TOKENS + 1}, "rows"),
         ({"tp": 2}, "tp 2"),
-        ({"tokens": 16, "tpx": True}, "TPX takes"),
+        ({"tokens": L.TPX_MAX_TOKENS + 1, "tpx": True}, "TPX takes"),
     ],
 )
 def test_unbuildable_launches_are_refused(over, what):
@@ -444,6 +444,7 @@ def test_unbuildable_launches_are_refused(over, what):
         dict(tokens=16),
         dict(tokens=7, tpx=True),
         dict(tokens=14, tpx=True),
+        dict(tokens=16, tpx=True),
         dict(tokens=7, shared_up_mxfp8=True, shared_down_mxfp8=True),
         dict(tokens=7, wo_packed=True, wqkv_packed=True),
         dict(tokens=7, tp=4),

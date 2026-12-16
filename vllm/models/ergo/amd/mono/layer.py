@@ -305,7 +305,7 @@ def build_layer(key: LayerBuild):
             route: fx.Array[fx.Int32, sp * 2 * L.TOPK, 16]
             flag: fx.Array[fx.Int32, nexp, 16]
             expert: fx.Array[fx.Int32, nslot, 16]
-            kof: fx.Array[fx.Int32, nslot * sp, 16]
+            kof: fx.Array[fx.Int8, nslot * sp, 16]
             scan: fx.Array[fx.Int32, WAVES, 16]
             ssq: fx.Array[fx.Float32, ylocal * sp, 16]
             rstd: fx.Array[fx.Float32, sp * L.TOPK, 16]

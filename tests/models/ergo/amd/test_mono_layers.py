@@ -15,7 +15,7 @@ byte against vLLM's insert of the k / v the launch computed, and, with the
 routed experts off, against the stock path's k / v.
 
 Both with the routed experts expert-parallel and TP-sharded
-(`monokernel_tp_experts`, the widths of at most 15 rows).
+(`monokernel_tp_experts`).
 
 `test_mono_numerics.py` checks each stage of one launch against its
 reference; this checks the glue: the weights `ErgoMono` takes off the layers,
@@ -50,7 +50,7 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
     vc.kernel_config.monokernel_tp_experts = tpx
     with set_current_vllm_config(vc):
         mono = M.make_mono(vc, model, ROWS)
-    assert [k.tpx for k in mono.keys.values()] == [tpx and s <= 15 for s in ROWS]
+    assert [k.tpx for k in mono.keys.values()] == [tpx for s in ROWS]
     tpx_norm_scales = [mono.tpx_tensors[i]["enorm"] for i in M.MOE_LAYERS if tpx]
     tpx_saved = [t.clone() for t in tpx_norm_scales]
     assert all(model.layers[i].mono is mono for i in M.MOE_LAYERS)
