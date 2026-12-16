@@ -304,7 +304,7 @@ class ModelConfig:
     (linear, moe) and ignore patterns; see `QuantizationConfigArgs`.
     Auto-populated from the matching online shorthand when `quantization` is
     one of the values in `ONLINE_QUANT_SHORTHAND_NAMES`.
-    WARNING: Setting `linear.phase` or `moe.phase` to different prefill and
+    WARNING: Setting `linear.activation` or `moe.activation` to different prefill and
     decode activation formats can reduce accuracy. Checkpoint metadata alone
     cannot enable this option."""
     allow_deprecated_quantization: bool = False
@@ -1516,12 +1516,13 @@ class ModelConfig:
 
         if quant_cfg is not None:
             if quant_cfg.get("allow_dynamic_activation_quantization") or any(
-                isinstance(spec := quant_cfg.get(kind), dict) and "phase" in spec
+                isinstance(spec := quant_cfg.get(kind), dict)
+                and isinstance(spec.get("activation"), dict)
                 for kind in ("linear", "moe")
             ):
                 logger.warning(
                     "The model provider requests dynamic activation quantization. "
-                    "Only an explicit phase in --quantization-config enables it."
+                    "Only --quantization-config can enable it."
                 )
             quant_method = quant_cfg["quant_method"]
             # Quantization methods which are overrides (i.e. they have a

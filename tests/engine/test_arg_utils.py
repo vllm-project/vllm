@@ -397,7 +397,7 @@ def test_activation_phases_require_opt_in(tmp_path, caplog_vllm):
         kNvfp4Dynamic,
     )
 
-    spec = {"linear": {"phase": {"prefill": "nvfp4", "decode": None}}}
+    spec = {"linear": {"activation": {"prefill": "nvfp4", "decode": None}}}
     LlamaConfig(
         architectures=["LlamaForCausalLM"],
         quantization_config={
@@ -419,7 +419,7 @@ def test_activation_phases_require_opt_in(tmp_path, caplog_vllm):
     config = EngineArgs.from_cli_args(parser.parse_args(args)).create_model_config()
     assert config.quantization == "modelopt_mixed"
     assert config.has_activation_phases
-    phase = config.quantization_config.linear.phase
+    phase = config.quantization_config.linear.activation_phases
     assert phase.prefill == kNvfp4Dynamic
     assert phase.decode is None
     assert "can reduce accuracy" in caplog_vllm.text

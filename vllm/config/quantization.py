@@ -137,7 +137,7 @@ class QuantSpec:
     """Weight quantization key, or a name from QUANT_KEY_NAMES."""
 
     activation: QuantKeyField = _UNSET
-    """Activation quantization key, or a name from QUANT_KEY_NAMES."""
+    """Activation key, or separate prefill and decode keys for checkpoint weights."""
 
     hadamard_size: int | None = None
     """Block size (a power of two) of an orthonormal Hadamard rotation applied
@@ -146,11 +146,18 @@ class QuantSpec:
     unchanged up to quantization error, which the rotation shrinks by spreading
     outliers across each block. Linear layers only; validated with MXFP4."""
 
-    phase: ActivationPhases | None = None
-    """Explicit per-phase activation keys. Mutually exclusive with activation."""
+    activation_phases: ActivationPhases | None = field(init=False, default=None)
+    """The per-phase override, separate from the scalar key used by kernels."""
 
     fields_set: frozenset[str] = field(init=False, repr=False, compare=False)
     """Names explicitly provided when constructing this spec."""
+
+    @field_validator("activation", mode="plain")
+    @classmethod
+    def _parse_activation(cls, v: Any) -> QuantKey | ActivationPhases | None:
+        if isinstance(v, dict):
+            return ActivationPhases(**v)
+        return _coerce_quant_key(v)
 
     @field_validator("weight", mode="before")
     @classmethod
@@ -174,10 +181,11 @@ class QuantSpec:
                 setattr(self, field_name, None)
             else:
                 fields_set.add(field_name)
-        if self.phase is not None:
-            if "activation" in fields_set:
-                raise ValueError("phase and activation are mutually exclusive")
-            fields_set.add("phase")
+        if isinstance(self.activation, ActivationPhases):
+            if self.weight is not None:
+                raise ValueError("Per-phase activations require checkpoint weights")
+            self.activation_phases = self.activation
+            self.activation = None
         # `None` means "no rotation", so a set size is always explicit.
         if self.hadamard_size is not None:
             fields_set.add("hadamard_size")
@@ -187,12 +195,14 @@ class QuantSpec:
         """The spec as configured, e.g. `mxfp4` or
         `{"weight":"mxfp4","activation":null}`."""
         weight = quant_key_name(self.weight)
-        if self.phase is not None:
+        if self.activation_phases is not None:
             phase = {
-                "prefill": quant_key_name(self.phase.prefill),
-                "decode": quant_key_name(self.phase.decode),
+                "prefill": quant_key_name(self.activation_phases.prefill),
+                "decode": quant_key_name(self.activation_phases.decode),
             }
-            name = json.dumps({"weight": weight, "phase": phase}, separators=(",", ":"))
+            name = json.dumps(
+                {"weight": weight, "activation": phase}, separators=(",", ":")
+            )
         elif "activation" in self.fields_set:
             spec = {"weight": weight, "activation": quant_key_name(self.activation)}
             name = json.dumps(spec, separators=(",", ":"))
@@ -233,7 +243,7 @@ class QuantizationConfigArgs:
     @property
     def has_activation_phases(self) -> bool:
         return any(
-            spec is not None and spec.phase is not None
+            spec is not None and spec.activation_phases is not None
             for spec in (self.linear, self.moe)
         )
 
@@ -281,8 +291,10 @@ class QuantizationConfigArgs:
                     f"targets[{pattern}] must be an online shorthand name or "
                     f"a quantization spec, got {type(target).__name__}"
                 )
-            if isinstance(target, QuantSpec) and target.phase is not None:
-                raise ValueError("phase is only supported on linear and moe specs")
+            if isinstance(target, QuantSpec) and target.activation_phases is not None:
+                raise ValueError(
+                    "Per-phase activation is only supported on linear and moe specs"
+                )
             if pattern.startswith("re:"):
                 try:
                     re.compile(pattern[3:])
@@ -431,6 +443,8 @@ def merge_quantization_config(
     ) -> QuantSpec | None:
         if base_spec is None or override_spec is None:
             return override_spec or base_spec
+        if override_spec.activation_phases is not None:
+            raise ValueError("Per-phase activations require checkpoint weights")
         if (
             base_spec.hadamard_size is not None
             and "weight" in override_spec.fields_set
@@ -483,6 +497,6 @@ def user_activation_override(kind: str, config: Any) -> tuple[QuantKey | None, b
         args = model_config.quantization_config if model_config else None
         is_args = isinstance(args, QuantizationConfigArgs)
         spec = getattr(args, kind) if is_args else None
-    if spec is None:
+    if spec is None or spec.activation_phases is not None:
         return None, False
     return spec.activation, "activation" in spec.fields_set

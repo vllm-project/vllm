@@ -10,7 +10,6 @@ from typing import Any, cast
 import torch
 
 import vllm.envs as envs
-from vllm._custom_ops import scaled_fp8_quant
 from vllm.config import get_current_vllm_config_or_none
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.logger import init_logger
@@ -30,11 +29,6 @@ from vllm.model_executor.kernels.linear.fp8.cutlass import (
 )
 from vllm.model_executor.kernels.linear.mixed_precision.marlin import (
     MarlinLinearKernel,
-)
-from vllm.model_executor.kernels.linear.nvfp4.cutlass import CutlassNvFp4LinearKernel
-from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
-    FlashInferCuteDslNvFp4LinearKernel,
-    FlashInferCutlassNvFp4LinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention, MLAAttention
 from vllm.model_executor.layers.fused_moe import (
@@ -109,18 +103,12 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     dequant_mxfp8_to_bf16,
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
-    convert_swizzled_to_linear,
     dequantize_nvfp4_linear_weight,
     dequantize_nvfp4_moe_weights,
-    dequantize_to_dtype,
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
     CSF_SCALE_ENCODINGS,
     csf_weights_transform,
-)
-from vllm.model_executor.layers.quantization.utils.phase_split import (
-    activation_phase,
-    run_by_phase,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     FP4_DTYPE,
@@ -3430,29 +3418,7 @@ class ModelOptLinearMethod(LinearMethodBase):
             # Register it before processed tensors are attached so the daemon's
             # runtime handle has a destination in the meta model as well.
             layer.register_parameter("w_zp", marlin_make_empty(layer.weight.device))
-        self.phase = activation_phase("linear")
-        if self.phase is None:
-            expose_input_quant_key(layer, self.kernel)
-        else:
-            # Both paths need the original input. Only A4 can use fused FP4 input.
-            if (
-                self.spec.activation != kNvfp4Dynamic
-                or {self.phase.prefill, self.phase.decode}
-                != {kNvfp4Dynamic, kFp8DynamicTokenSym}
-                or not isinstance(
-                    self.kernel,
-                    (
-                        CutlassNvFp4LinearKernel,
-                        FlashInferCuteDslNvFp4LinearKernel,
-                        FlashInferCutlassNvFp4LinearKernel,
-                    ),
-                )
-            ):
-                raise ValueError(
-                    "ModelOpt linear phases require a W4A4 checkpoint, "
-                    "CUTLASS weight layout and an nvfp4/fp8_per_token pair"
-                )
-            self.activation_phase_kind = "linear"
+        expose_input_quant_key(layer, self.kernel)
         layer.fp8_weight_only = (
             self.spec.weight == kFp8StaticTensorSym and self.spec.activation is None
         )
@@ -3538,34 +3504,6 @@ class ModelOptLinearMethod(LinearMethodBase):
         )
 
     def apply(self, layer, x, bias=None):
-        if self.phase is not None:
-            flat = x.reshape(-1, x.shape[-1])
-
-            def run(key, indices):
-                rows = flat if indices is None else flat.index_select(0, indices)
-                if key == kNvfp4Dynamic:
-                    return self.kernel.apply_weights(layer, rows, bias)
-
-                # W4A8 reference: round activations to per-token FP8, then
-                # multiply in the input dtype without requantizing the weights.
-                q, scale = scaled_fp8_quant(rows, use_per_token_if_dynamic=True)
-                rows = (q.float() * scale).to(rows.dtype)
-                n, packed_k = layer.weight.shape
-                k = packed_k * 2
-                scales = convert_swizzled_to_linear(layer.weight_scale, n, k, 16)
-                weight = dequantize_to_dtype(
-                    layer.weight,
-                    scales[:, : k // 16],
-                    layer.weight_global_scale,
-                    rows.dtype,
-                    swizzle=False,
-                )
-                weight = weight[: layer.output_size_per_partition, : rows.shape[1]]
-                return torch.nn.functional.linear(rows, weight, bias)
-
-            out = run_by_phase(self.phase, flat, run)
-            return out.view(*x.shape[:-1], out.shape[-1])
-
         return self.fmt.apply(
             layer,
             x,

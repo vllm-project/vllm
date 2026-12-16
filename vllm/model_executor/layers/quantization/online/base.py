@@ -236,6 +236,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 "quantization_config.targets to be set."
             )
         self.args = args
+        self.unmatched_activation_phases = {
+            kind
+            for kind, spec in (("linear", args.linear), ("moe", args.moe))
+            if spec is not None and spec.activation_phases is not None
+        }
         self.ignored_layers: list[str] = args.ignore
         self.quantized_layers: dict[str, tuple[str, str, str | None]] = {}
         # `targets` patterns that selected at least one layer. Unlike

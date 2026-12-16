@@ -2102,6 +2102,17 @@ class VllmConfig:
             )
             self.compilation_config.mode = CompilationMode.NONE
 
+        if (
+            self.model_config is not None
+            and self.model_config.has_activation_phases
+            and self.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
+        ):
+            logger.warning_once(
+                "Activation phases require piecewise graphs for mixed batches. "
+                "Using FULL_AND_PIECEWISE."
+            )
+            self.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+
         breakable_cudagraph_enabled = self._maybe_enable_breakable_cudagraph()
 
         if not breakable_cudagraph_enabled and (

@@ -159,11 +159,9 @@ class ForwardContext:
     # tokens. Consumers can use it to skip work for padded tokens. None when
     # the producer does not set it.
     is_padding: torch.Tensor | None = None
-    # One flag per token. Decode and padding rows are False.
-    is_prefill: torch.Tensor | None = None
-    # Host count for compact eager dispatch without a device synchronization.
+    # Original row indices grouped by activation phase for mixed batches.
+    phase_order: torch.Tensor | None = None
     num_prefill_rows: int = 0
-    phase_order: torch.Tensor | None = field(init=False, default=None)
 
     # If True, bypass the compiled model call, e.g. by using .forward() directly
     skip_compiled: bool = False
@@ -198,14 +196,6 @@ class ForwardContext:
     additional_kwargs: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
-        # Build the order before shared and routed experts fork onto separate streams.
-        if (
-            self.is_prefill is not None
-            and 0 < self.num_prefill_rows < self.is_prefill.numel()
-        ):
-            self.phase_order = torch.argsort(
-                self.is_prefill.int(), descending=True, stable=True
-            )
         assert self.cudagraph_runtime_mode.is_valid_runtime_mode(), (
             f"Invalid cudagraph runtime mode: {self.cudagraph_runtime_mode}"
         )
@@ -247,7 +237,7 @@ def create_forward_context(
     additional_kwargs: dict[str, Any] | None = None,
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
-    is_prefill: torch.Tensor | None = None,
+    phase_order: torch.Tensor | None = None,
     num_prefill_rows: int = 0,
 ):
     if vllm_config.compilation_config.fast_moe_cold_start:
@@ -267,7 +257,7 @@ def create_forward_context(
         skip_compiled=skip_compiled,
         additional_kwargs=additional_kwargs or {},
         is_padding=is_padding,
-        is_prefill=is_prefill,
+        phase_order=phase_order,
         num_prefill_rows=num_prefill_rows,
     )
 
@@ -299,7 +289,7 @@ def set_forward_context(
     slot_mapping: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None = None,
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
-    is_prefill: torch.Tensor | None = None,
+    phase_order: torch.Tensor | None = None,
     num_prefill_rows: int = 0,
 ):
     """A context manager that stores the current forward context,
@@ -368,7 +358,7 @@ def set_forward_context(
         additional_kwargs,
         skip_compiled,
         is_padding=is_padding,
-        is_prefill=is_prefill,
+        phase_order=phase_order,
         num_prefill_rows=num_prefill_rows,
     )
 

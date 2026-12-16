@@ -47,19 +47,25 @@ def test_args_resolve_ambiguous_strings_by_field():
 
 
 def test_activation_phases():
+    from vllm.config import VllmConfig
+    from vllm.model_executor.model_loader.base_loader import log_online_quantization
+
     args = QuantizationConfigArgs(
-        linear={"phase": {"prefill": "fp8_per_token", "decode": None}},
-        moe={"phase": {"prefill": "mxfp4", "decode": "mxfp8"}},
+        linear={"activation": {"prefill": "fp8_per_token", "decode": None}},
+        moe={"activation": {"prefill": "mxfp4", "decode": "mxfp8"}},
     )
-    assert args.linear.phase.prefill == kFp8DynamicTokenSym
-    assert args.linear.phase.decode is None
-    assert args.moe.phase.prefill == kMxfp4Dynamic
-    assert args.moe.phase.decode == kMxfp8Dynamic
+    assert args.linear.activation_phases.prefill == kFp8DynamicTokenSym
+    assert args.linear.activation_phases.decode is None
+    assert args.moe.activation_phases.prefill == kMxfp4Dynamic
+    assert args.moe.activation_phases.decode == kMxfp8Dynamic
+
+    with pytest.raises(ValueError, match="matched no quantized layers"):
+        log_online_quantization(VllmConfig(quant_config=OnlineQuantizationConfig(args)))
 
     with pytest.raises(ValueError, match="decode"):
-        QuantSpec(phase={"prefill": "mxfp4"})
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        QuantSpec(phase=args.moe.phase, activation=None)
+        QuantSpec(activation={"prefill": "mxfp4"})
+    with pytest.raises(ValueError, match="checkpoint weights"):
+        QuantSpec(weight="mxfp4", activation={"prefill": "mxfp4", "decode": None})
 
 
 def test_quant_spec_resolves_string_to_quant_key():

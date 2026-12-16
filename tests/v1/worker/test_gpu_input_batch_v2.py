@@ -26,10 +26,10 @@ from vllm.v1.worker.utils import get_uniform_decode_token_count
 DEVICE = current_platform.device_type
 
 
-def test_prefill_mask():
+def test_phase_order():
     # Decode, one-token prefill tail, speculative decode, chunked prefill, padding.
     buffers = InputBuffers(4, 8, torch.device(DEVICE))
-    mask = torch.ones(8, dtype=torch.bool, device=DEVICE)
+    order = torch.empty(8, dtype=torch.long, device=DEVICE)
     prepare_pos_seq_lens(
         idx_mapping=torch.tensor([1, 0, 3, 2], device=DEVICE),
         query_start_loc=torch.tensor([0, 1, 2, 5, 7], dtype=torch.int32, device=DEVICE),
@@ -38,10 +38,10 @@ def test_prefill_mask():
         ),
         pos=buffers.positions,
         seq_lens=buffers.seq_lens,
-        prefill_len=torch.tensor([5, 4, 5, 6], dtype=torch.int32, device=DEVICE),
-        is_prefill=mask,
+        prefill_offsets=torch.tensor([0, 0, 1, 1, 3], dtype=torch.int32, device=DEVICE),
+        phase_order=order,
     )
-    assert mask.tolist() == [False, True, False, False, False, True, True, False]
+    assert order.tolist() == [1, 5, 6, 0, 2, 3, 4, 7]
 
 
 def test_dummy_profile_context_preserves_padded_rows():

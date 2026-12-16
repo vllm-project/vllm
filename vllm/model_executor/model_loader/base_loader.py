@@ -188,14 +188,6 @@ class BaseModelLoader(ABC):
             gc.collect()
             torch.accelerator.empty_cache()
 
-        if model_config.has_activation_phases:
-            from vllm.model_executor.layers.quantization.utils.phase_split import (
-                validate_activation_phases,
-            )
-
-            validate_activation_phases(
-                model, model_config, vllm_config.parallel_config.pipeline_parallel_size
-            )
         model = model.eval()
         bind_model_loader(model, self)
         return model
@@ -262,6 +254,12 @@ def log_online_quantization(vllm_config: VllmConfig) -> None:
     # With pipeline parallelism each rank builds only its own layers, and a
     # drafter may resolve targets through a separate config, so a pattern can
     # match nowhere here yet be in use.
+    unused = quant_config.unmatched_activation_phases
+    if unused and vllm_config.parallel_config.pipeline_parallel_size == 1:
+        raise ValueError(
+            "Activation phases matched no quantized layers for "
+            + ", ".join(sorted(unused))
+        )
     unmatched = quant_config.unmatched_target_patterns
     if (
         unmatched

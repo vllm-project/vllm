@@ -14,7 +14,6 @@ from vllm.model_executor.kernels.linear import (
     init_fp8_linear_kernel,
 )
 from vllm.model_executor.kernels.linear.fp8 import (
-    CutlassFp8LinearKernel,
     MarlinFp8LinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention
@@ -57,13 +56,8 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     validate_fp8_block_shape,
     validate_fp8_block_shape_moe,
 )
-from vllm.model_executor.layers.quantization.utils.phase_split import (
-    activation_phase,
-    run_by_phase,
-)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
-    QuantKey,
     create_fp8_quant_key,
     is_layer_skipped,
     kFp8Dynamic128Sym,
@@ -385,19 +379,6 @@ class Fp8LinearMethod(LinearMethodBase):
             and self.quant_config.scale_fmt == "ue8m0",
         )
 
-        self.phase = activation_phase("linear")
-        if self.phase is not None:
-            if (
-                not isinstance(self.fp8_linear, CutlassFp8LinearKernel)
-                or self.activation_quant_key != kFp8DynamicTokenSym
-                or {self.phase.prefill, self.phase.decode}
-                != {kFp8DynamicTokenSym, None}
-            ):
-                raise ValueError(
-                    "FP8 linear phases require per-tensor weights, dynamic CUTLASS "
-                    "activations, and an fp8_per_token/null pair"
-                )
-            self.activation_phase_kind = "linear"
         self.use_marlin = isinstance(self.fp8_linear, MarlinFp8LinearKernel)
         if self.block_quant:
             # Here, not after loading, so pre-processed weights also fuse.
@@ -463,23 +444,6 @@ class Fp8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if self.phase is not None:
-            flat = x.reshape(-1, x.shape[-1])
-
-            def run(key: QuantKey | None, indices: torch.Tensor | None) -> torch.Tensor:
-                rows = flat if indices is None else flat.index_select(0, indices)
-                if key is not None:
-                    return self.fp8_linear.apply_weights(layer, rows, bias)
-                # Strip CUTLASS padding and dequantize only for the A16 call.
-                weight = layer.weight[
-                    : flat.shape[1], : layer.output_size_per_partition
-                ]
-                weight = weight.to(rows.dtype).mul_(layer.weight_scale)
-                return torch.nn.functional.linear(rows, weight.t(), bias)
-
-            out = run_by_phase(self.phase, flat, run)
-            return out.view(*x.shape[:-1], out.shape[-1])
-
         # if batch invariant mode is enabled, prefer direct FP8 path
         # we will use BF16 dequant when direct FP8 is not supported.
         if envs.VLLM_BATCH_INVARIANT:
