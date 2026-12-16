@@ -119,6 +119,8 @@ pub enum Error {
     },
     #[error("multimodal preprocessing error: {0}")]
     Multimodal(#[message] String),
+    #[error("failed to hash multimodal content")]
+    MediaHash(#[source] openssl::error::ErrorStack),
     #[error(transparent)]
     Media(#[from] llm_multimodal::MultiModalError),
     #[error(transparent)]
@@ -271,6 +273,7 @@ impl Error {
             | Self::RendererUnavailableByName { .. }
             | Self::MultimodalModelUnsupported { .. }
             | Self::Multimodal(_)
+            | Self::MediaHash(_)
             | Self::IncompatibleParserSelections { .. }
             | Self::ParserUnavailableByName { .. }
             | Self::ParserInitialization { .. }

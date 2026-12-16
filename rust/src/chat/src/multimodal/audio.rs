@@ -51,8 +51,10 @@ impl MultimodalModelInfo {
                                 self.media_connector.fetch_audio_bytes(s)
                             })
                             .await?;
-                        let clip = self.media_connector.decode_audio(raw.bytes, raw.source).await?;
-                        debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
+                        let mut clip =
+                            self.media_connector.decode_audio(raw.bytes, raw.source).await?;
+                        self.mm_hasher_algorithm
+                            .apply_content_hash(key, &mut Arc::make_mut(&mut clip).hash);
                         Ok::<_, crate::error::Error>(clip)
                     },
                 ))

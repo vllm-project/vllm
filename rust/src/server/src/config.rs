@@ -13,7 +13,7 @@ use educe::Educe;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vllm_chat::multimodal::{MediaAccess, MmLimitPerPrompt};
+use vllm_chat::multimodal::{MediaAccess, MmHasherAlgorithm, MmLimitPerPrompt};
 use vllm_chat::{
     ChatTemplateContentFormatOption, GenerationConfigMode, ModelRegistry, ParserSelection,
     RendererSelection, ToolStrictLevel,
@@ -423,6 +423,7 @@ pub struct ServerConfig {
     /// Maximum number of input items allowed per prompt for each modality.
     /// Unspecified modalities default to the model's default, else 999 items.
     pub limit_mm_per_prompt: MmLimitPerPrompt,
+    pub mm_hasher_algorithm: MmHasherAlgorithm,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
     /// Which media sources a request may name besides inline data.

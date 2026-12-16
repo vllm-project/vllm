@@ -75,14 +75,15 @@ impl MultimodalModelInfo {
                 self.media_connector.fetch_image_bytes(s)
             })
             .await?;
-        let frame = MediaConnector::decode_image(
+        let mut frame = MediaConnector::decode_image(
             raw.bytes,
             cfg.detail,
             cfg.max_long_side_pixel,
             cfg.transparency,
             raw.source,
         )?;
-        debug_assert!(key.strip_prefix("content:").is_none_or(|h| frame.hash == h));
+        self.mm_hasher_algorithm
+            .apply_content_hash(key, &mut Arc::make_mut(&mut frame).hash);
         Ok(frame)
     }
 
