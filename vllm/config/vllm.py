@@ -43,6 +43,7 @@ from .ec_events import ECEventsConfig
 from .ec_manager_config import EncoderCacheManagerConfig
 from .ec_transfer import ECTransferConfig
 from .engram import EngramConfig, model_has_engram_layers
+from .fault_tolerance import warn_ft_config_conflicts
 from .kernel import NATIVE_MEGA_MOE_BACKENDS, PASSTHROUGH_ALL2ALL_BACKEND, KernelConfig
 from .kv_events import KVEventsConfig
 from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
@@ -1625,9 +1626,9 @@ class VllmConfig:
                 )
             if not speculative_config.speculator_config.supports_watermarking:
                 raise ValueError(
-                    "Watermarking supports only dflash, dspark, eagle, eagle3 and "
-                    "mtp speculative decoding, and not DFlash2 and LiLiCorr "
-                    "candidate-head drafters yet."
+                    "Watermarking supports only dflash (including DFlash2), dspark, "
+                    "eagle, eagle3 and mtp speculative decoding, and not LiLiCorr "
+                    "or DSpine drafters yet."
                 )
             if (
                 probabilistic_drafts
@@ -2054,6 +2055,8 @@ class VllmConfig:
                 "fault tolerance is enabled.",
             )
             self.parallel_config.disable_nccl_for_dp_synchronization = True
+
+        warn_ft_config_conflicts(self.parallel_config)
 
         if (
             self.observability_config.per_request_spec_decode_metrics != "none"
