@@ -74,7 +74,7 @@ from vllm.parser.engine.parser_engine_config import (
 from vllm.renderers.intellect4_encoding import RETURN, TAGS, close_tag, open_tag
 from vllm.sampling_params import StructuredOutputsParams
 from vllm.tool_parsers.abstract_tool_parser import Tool, ToolParser
-from vllm.tool_parsers.schema_types import ParameterTypesCache
+from vllm.tool_parsers.schema_types import ParameterTypesCache, convert_value
 from vllm.tool_parsers.structural_tag_registry import (
     SimplifiedToolChoice,
     get_function_parameters,
@@ -83,7 +83,6 @@ from vllm.tool_parsers.structural_tag_registry import (
     register_vllm_structural_tag,
 )
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
-from vllm.tool_parsers.utils import coerce_to_schema_type
 
 if TYPE_CHECKING:
     from vllm.tokenizers import TokenizerLike
@@ -152,6 +151,17 @@ def _intellect4_arg_converter(raw_args: str, partial: bool) -> str:
         ]
         start = raw_args.find(_ARG_START, value_end + len(_VALUE_END))
     return json.dumps(arguments, ensure_ascii=False)
+
+
+def _decode_value(raw: str) -> Any:
+    """The JSON value `raw` spells, else `raw` itself. Python also reads
+    `NaN` and the infinities, which are not JSON."""
+    try:
+        value = json.loads(raw)
+        json.dumps(value, allow_nan=False)
+    except ValueError:
+        return raw
+    return value
 
 
 @functools.cache
@@ -305,7 +315,8 @@ def _value_format(schema: Any, root_defs: dict[str, Any]) -> Format:
     """One argument value as the parser reads it: a string raw, any other
     single type as JSON. The value of any other schema is free text: the
     parser reads a union as whichever of its types the text parses as, and
-    an untyped schema as a string. `schema` has its local `$ref` resolved."""
+    an untyped schema as the JSON value the text spells, if any. `schema`
+    has its local `$ref` resolved."""
     json_type = schema.get("type") if isinstance(schema, dict) else None
     if json_type == "string":
         choices = [schema["const"]] if "const" in schema else schema.get("enum")
@@ -532,9 +543,12 @@ class Intellect4Parser(ParserEngine):
             return StructuralTag(format=answer)
         return StructuralTag(format=OrFormat(elements=[calls.format, answer]))
 
-    def _fix_arg_types(self, args_json: str, func_name: str) -> str:
+    def _fix_arg_types(self, args_json: str, func_name: str, streamed: str = "") -> str:
         """Type each raw value by the types its schema admits, following
-        local `$ref`s and unions. A value with no type stays a string."""
+        local `$ref`s and unions. A value with no type is the JSON value it
+        spells, and stays a string only when it is not JSON. `args_json` is
+        kept when the typed JSON would rewrite `streamed`, the JSON already
+        sent for this call."""
         try:
             arguments = json.loads(args_json)
         except ValueError:
@@ -544,13 +558,13 @@ class Intellect4Parser(ParserEngine):
         properties, extra = self._parameter_types.for_tools(self._tools).get(
             func_name, ({}, None)
         )
-        changed = False
         for key, raw in arguments.items():
-            allowed = properties.get(key, extra)
-            if isinstance(raw, str) and allowed is not None:
-                arguments[key] = coerce_to_schema_type(raw, list(allowed))
-                changed |= arguments[key] is not raw
-        return json.dumps(arguments, ensure_ascii=False) if changed else args_json
+            if isinstance(raw, str):
+                arguments[key] = convert_value(
+                    raw, properties.get(key, extra), _decode_value
+                )
+        typed = json.dumps(arguments, ensure_ascii=False)
+        return typed if typed.startswith(streamed) else args_json
 
     def _events_to_delta(
         self,

@@ -158,9 +158,9 @@ class TestParse:
         reasoning, content, calls = parse(parser, ids(*COMPLETION))
         assert (reasoning, content) == ("I should check.", "On it.")
         # The tool's parameter schema types each raw value; one with no
-        # schema stays a string.
+        # schema is the JSON value it spells.
         assert calls == [
-            ("get_weather", {"city": "Paris", "days": 2, "units": None, "extra": "7"})
+            ("get_weather", {"city": "Paris", "days": 2, "units": None, "extra": 7})
         ]
         assert parser.count_reasoning_tokens([]) == len("I should check.")
 
@@ -250,8 +250,8 @@ class TestArguments:
         )
         request = make_request(tools=[tool])
         token_ids = ids(*tool_call("go", to='{"lat": 1.5}', loop="2"))
-        # An unresolved reference keeps the untyped reading: a string.
-        expected = [("go", {"to": {"lat": 1.5}, "loop": "2"})]
+        # An unresolved reference keeps the untyped reading: the JSON value.
+        expected = [("go", {"to": {"lat": 1.5}, "loop": 2})]
         assert parse(make_parser(tokenizer), token_ids, request)[2] == expected
         assert stream(make_parser(tokenizer), token_ids, request)[0][2] == expected
 
@@ -280,8 +280,31 @@ class TestArguments:
         where = {"field": "a", "limit": 3}
         assert calls == [("find", {"where": where, "level": 2, "since": None})]
 
+    @pytest.mark.parametrize(
+        ("schema", "raw", "expected"),
+        [
+            # A string is kept unless the text is another admitted type.
+            ({"anyOf": [{"type": "string"}, {"type": "array"}]}, "2024", "2024"),
+            ({"anyOf": [{"type": "string"}, {"type": "array"}]}, '["a"]', ["a"]),
+            # NaN is not JSON, so it stays text.
+            ({"type": "number"}, "NaN", "NaN"),
+            ({}, '{"a": 1}', {"a": 1}),
+            ({}, "hello", "hello"),
+        ],
+    )
+    def test_a_value_is_only_an_admitted_type(self, parser, schema, raw, expected):
+        tool = ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="go",
+                parameters={"type": "object", "properties": {"to": schema}},
+            )
+        )
+        token_ids = ids(*tool_call("go", to=raw))
+        _, _, calls = parse(parser, token_ids, make_request(tools=[tool]))
+        assert calls == [("go", {"to": expected})]
+
     def test_arguments_are_typed_by_the_tools_of_each_request(self, tokenizer):
-        # The resolved tools are kept for one tools list, not for the parser.
+        # The parameter types are kept for one tools list, not for the parser.
         parser = make_parser(tokenizer)
         token_ids = ids(*tool_call("go", to="2"))
         for json_type, value in (("integer", 2), ("string", "2")):
