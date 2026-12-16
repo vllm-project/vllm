@@ -190,6 +190,121 @@ def test_returns_none_when_no_range_covers_a_query_token():
     assert _query_ranges({0: [(1, 3)]}, query_lens=[1], seq_lens=[9]) is None
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_flash_attn_mm_prefix_async_h2d_not_overwritten():
+    """Back-to-back build() calls must not overwrite an in-flight async H2D.
+
+    Under --async-scheduling, step t+1 calls FlashAttentionMetadataBuilder.build()
+    on the CPU while step t's async H2D copy of mm_prefix_query_ranges is still
+    queued on the CUDA stream. Keeping the persistent CPU staging buffer unpinned
+    so CpuGpuBuffer.copy_to_gpu() stages each step via caching-allocator pinned
+    memory prevents step t+1 from corrupting step t's DMA source.
+    """
+    from types import SimpleNamespace
+
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadataBuilder
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    def _make_builder(is_mm_prefix_lm: bool) -> FlashAttentionMetadataBuilder:
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                get_num_attention_heads=lambda _: 8,
+                get_num_kv_heads=lambda _: 4,
+                get_head_size=lambda: 128,
+                max_model_len=1024,
+                rswa_window=None,
+                is_mm_prefix_lm=is_mm_prefix_lm,
+            ),
+            parallel_config=SimpleNamespace(
+                decode_context_parallel_size=1,
+                cp_kv_cache_interleave_size=1,
+            ),
+            cache_config=SimpleNamespace(block_size=16),
+            compilation_config=SimpleNamespace(
+                cudagraph_mode=CUDAGraphMode.NONE,
+                max_cudagraph_capture_size=None,
+                static_forward_context={},
+            ),
+            attention_config=SimpleNamespace(
+                flash_attn_max_num_splits_for_cuda_graph=0,
+            ),
+            scheduler_config=SimpleNamespace(
+                max_num_seqs=16,
+                max_num_batched_tokens=STAGING_CAPACITY,
+            ),
+            kernel_config=SimpleNamespace(enable_jit_warmup=False),
+        )
+        spec = AttentionSpec(block_size=16, num_kv_heads=4, head_size=128, dtype=DTYPE)
+        return FlashAttentionMetadataBuilder(spec, ["layer.0"], vllm_config, DEVICE)
+
+    def _make_common(mm_ranges: dict[int, list[tuple[int, int]]]):
+        q_loc_cpu = torch.tensor([0, 4, 8], dtype=torch.int32)
+        seq_lens_cpu = torch.tensor([8, 8], dtype=torch.int32)
+        return CommonAttentionMetadata(
+            query_start_loc=q_loc_cpu.to(DEVICE),
+            query_start_loc_cpu=q_loc_cpu,
+            seq_lens=seq_lens_cpu.to(DEVICE),
+            seq_lens_cpu_upper_bound=seq_lens_cpu,
+            num_reqs=2,
+            num_actual_tokens=8,
+            max_query_len=4,
+            max_seq_len=8,
+            block_table_tensor=torch.zeros((2, 1), dtype=torch.int32, device=DEVICE),
+            slot_mapping=torch.arange(8, dtype=torch.int64, device=DEVICE),
+            mm_req_doc_ranges=mm_ranges,
+        )
+
+    builder = _make_builder(is_mm_prefix_lm=True)
+    common_a = _make_common({0: [(4, 8)], 1: [(4, 8)]})
+    common_b = _make_common({0: [(5, 8)], 1: [(6, 8)]})
+    common_empty = _make_common({0: [], 1: []})
+
+    expected_a = torch.tensor([[4, 8]] * 8, dtype=torch.int32)
+    expected_b = torch.tensor(
+        [[-1, -1], [5, 8], [5, 8], [5, 8], [-1, -1], [-1, -1], [6, 8], [6, 8]],
+        dtype=torch.int32,
+    )
+
+    for _ in range(3):
+        # Stall the CUDA stream so step A's async H2D copy stays queued while
+        # step B executes build() on the CPU.
+        torch.cuda._sleep(100_000_000)
+        md_a = builder.build(0, common_a, fast_build=True)
+        assert md_a.mm_prefix_query_range_tensor is not None
+        snap_a = md_a.mm_prefix_query_range_tensor.clone()
+
+        md_b = builder.build(0, common_b, fast_build=True)
+        assert md_b.mm_prefix_query_range_tensor is not None
+        snap_b = md_b.mm_prefix_query_range_tensor.clone()
+
+        torch.accelerator.synchronize()
+        torch.testing.assert_close(snap_a.cpu(), expected_a)
+        torch.testing.assert_close(snap_b.cpu(), expected_b)
+        # Device buffer stays persistent across builds for CUDA graph safety.
+        assert (
+            md_a.mm_prefix_query_range_tensor.data_ptr()
+            == md_b.mm_prefix_query_range_tensor.data_ptr()
+        )
+
+    assert builder.mm_prefix_query_ranges is not None
+    assert not builder.mm_prefix_query_ranges.cpu.is_pinned()
+    assert (
+        builder.build(0, common_empty, fast_build=True).mm_prefix_query_range_tensor
+        is None
+    )
+
+    disabled_builder = _make_builder(is_mm_prefix_lm=False)
+    assert disabled_builder.mm_prefix_query_ranges is None
+    assert (
+        disabled_builder.build(
+            0, common_a, fast_build=True
+        ).mm_prefix_query_range_tensor
+        is None
+    )
+
+
 # --------------------------------------------------------------------------- #
 # FA4 kernel
 # --------------------------------------------------------------------------- #
