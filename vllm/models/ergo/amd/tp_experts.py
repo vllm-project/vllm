@@ -14,9 +14,13 @@ is all-reduced beside the chain. The monokernel reads the same tensors
 (`mono.stages.tpx`).
 """
 
+import itertools
+from typing import TYPE_CHECKING
+
 import torch
 
 from vllm.distributed import get_tp_group
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
@@ -30,6 +34,11 @@ from vllm.triton_utils import tl, triton
 
 from .ops.moe import _relu2_routes_block_m
 
+if TYPE_CHECKING:
+    from vllm.distributed.pp_transport.rocm_sdma import SdmaAllGather
+
+logger = init_logger(__name__)
+
 # Fewest routes whose intermediate is gathered as MXFP8: below, quantizing
 # costs more than the FP8 stage 2 saves.
 MXFP8_MIN_ROUTES = 512
@@ -41,6 +50,10 @@ GATHER_DIM0_MIN_TOKENS = 512
 # Fewest rows whose shared all-reduce runs on the aux stream beside the chain;
 # fewer are reduced at the chain's end.
 AUX_SHARED_MIN_ROWS = 512
+# Fewest tokens whose intermediate is gathered on the copy engines
+# (`SdmaAllGather`), pipelined with stage 1 and stage 2 in token chunks.
+CE_MIN_TOKENS = 2048
+CE_CHUNKS = 2
 BLOCK = 1024
 
 
@@ -166,6 +179,29 @@ class ErgoRoutedExperts(RoutedExperts):
         copy_weight_(expert_data, loaded_weight.narrow(dim, rows * tp_rank, rows))
 
 
+_CE_GATHERS: dict[int, "SdmaAllGather | None"] = {}
+
+
+def copy_engine_gather(inter_slice: int, max_routes: int) -> "SdmaAllGather | None":
+    """This device's SDMA all-gather of the MXFP8 intermediate (`[routes,
+    I / tp]` codes and their e8m0 scales), one for every layer, made at load
+    so the KV cache sizing sees its buffer; None where the copy engines are
+    unusable (the intermediate then goes over RCCL). Collective over TP."""
+    from vllm.distributed.pp_transport.copy_engine import CopyEngineUnavailable
+    from vllm.distributed.pp_transport.rocm_sdma import SdmaAllGather
+
+    device = torch.accelerator.current_device_index()
+    if device not in _CE_GATHERS:
+        try:
+            _CE_GATHERS[device] = SdmaAllGather(
+                get_tp_group(), max_routes, (inter_slice, inter_slice // 32), CE_CHUNKS
+            )
+        except CopyEngineUnavailable as err:
+            logger.warning("Ergo TP experts: intermediate over RCCL (%s)", err)
+            _CE_GATHERS[device] = None
+    return _CE_GATHERS[device]
+
+
 class HsplitExperts:
     """One layer's routed experts on the output-sharded w2: writes the
     finalized routed rows (each route normed with its expert's scale and
@@ -228,73 +264,159 @@ class HsplitExperts:
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
     ) -> None:
-        from aiter import ActivationType, dtypes
-        from aiter.fused_moe import cktile_moe_stage1, cktile_moe_stage2, moe_sorting
-        from aiter.ops.quant import mxfp4_moe_sort_hip, per_1x32_mx_quant_hip
-
-        tp = get_tp_group()
-        qc = self.experts.quant_config
-        w13, w2 = self.routed.w13_weight, self.routed.w2_weight
-        num_experts, hidden_slice, _ = w2.shape
         num_tokens, top_k = topk_ids.shape
         num_routes = num_tokens * top_k
         topk_ids = topk_ids.to(torch.int32)
         ones = torch.ones(num_tokens, top_k, dtype=torch.float32, device=x.device)
-        block_m = _relu2_routes_block_m(num_routes)
+        mxfp8 = self.mxfp8 and num_routes >= MXFP8_MIN_ROUTES
+        gather = self._copy_engine_gather(num_tokens) if mxfp8 else None
+        if gather is None:
+            routes = self._experts(x, topk_ids, ones, mxfp8)
+        else:
+            routes = self._experts_pipelined(x, topk_ids, ones, gather)
+        self._finish(routes, output, topk_weights, topk_ids)
+
+    def _copy_engine_gather(self, num_tokens: int) -> "SdmaAllGather | None":
+        """The SDMA all-gather of the intermediate for an eager step of at
+        least `CE_MIN_TOKENS` tokens without micro-batching; None for RCCL."""
+        from vllm.v1.worker.ubatching import dbo_enabled
+
+        if (
+            num_tokens < CE_MIN_TOKENS
+            or dbo_enabled()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        return self.moe.ce_gather
+
+    def _stage1(self, x, topk_ids, ones) -> torch.Tensor:
+        """`[tokens * top_k, I / tp]` ReLU² rows of this rank's slice."""
+        from aiter import ActivationType
+        from aiter.fused_moe import cktile_moe_stage1, moe_sorting
+
+        num_tokens, top_k = topk_ids.shape
+        w13 = self.routed.w13_weight
+        block_m = _relu2_routes_block_m(num_tokens * top_k)
         sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
-            topk_ids, ones, num_experts, self.hidden, x.dtype,
+            topk_ids, ones, w13.shape[0], self.hidden, x.dtype,
             block_size=block_m, expert_mask=None, accumulate=False,
         )  # fmt: skip
         act = x.new_empty(num_tokens, top_k, w13.shape[1])
         cktile_moe_stage1(
             x, w13, self._w2_like, sorted_ids, sorted_expert_ids, num_valid_ids,
-            act, top_k, block_m, None, qc.w1_scale,
+            act, top_k, block_m, None, self.experts.quant_config.w1_scale,
             activation=ActivationType.Relu2, dtype=x.dtype,
         )  # fmt: skip
-        act = act.view(num_routes, -1)
-        act_scale = None
-        self._join_shared()
-        if self.mxfp8 and num_routes >= MXFP8_MIN_ROUTES:
-            # A 32-wide block never crosses a rank's slice: the gathered
-            # slices are the codes and scales of the whole intermediate.
-            codes, scales = per_1x32_mx_quant_hip(
-                act, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0, shuffle=False
-            )
-            act_scale = tp.all_gather(scales.view(torch.uint8), dim=-1)
-            act = tp.all_gather(codes.view(torch.uint8), dim=-1).view(dtypes.fp8)
-            block_m = MXFP8_BLOCK_M
-        else:
-            act = tp.all_gather(act, dim=-1)
-        # Every route as its own top-1 row, so stage 2 writes each route's row;
-        # the sort zeroes `routes`, which stage 2 accumulates into.
-        sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, routes = (
-            moe_sorting(
-                topk_ids.view(-1, 1), ones.view(-1, 1), num_experts, hidden_slice,
-                x.dtype, block_size=block_m, expert_mask=None,
-            )
+        return act.view(num_tokens * top_k, -1)
+
+    def _sort2(self, topk_ids, ones, routes, block_m) -> tuple:
+        """Stage 2's sort of every route of `topk_ids` as its own top-1 row,
+        so stage 2 writes each route's row into `routes`, which it zeroes."""
+        from aiter.fused_moe import moe_sorting
+
+        num_experts = self.routed.w2_weight.shape[0]
+        return moe_sorting(
+            topk_ids.reshape(-1, 1), ones.reshape(-1, 1), num_experts, routes.shape[1],
+            routes.dtype, block_size=block_m, expert_mask=None, output=routes,
         )  # fmt: skip
+
+    def _stage2(self, act, act_scale, srt, routes, block_m) -> None:
+        """Stage 2 of the rows `act` (MXFP8 codes with their unsorted e8m0
+        scales `act_scale`, or bf16) at full depth on this rank's hidden
+        rows, into `routes`, sorted by `srt` (`_sort2`)."""
+        from aiter import ActivationType, dtypes
+        from aiter.fused_moe import cktile_moe_stage2
+        from aiter.ops.quant import mxfp4_moe_sort_hip
+
+        sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, _ = srt
+        rows, inter = act.shape
         if act_scale is not None:
-            inter = act.shape[-1]
             sorted_scale = torch.empty(
                 triton.cdiv(sorted_ids.shape[0], 32) * 32,
                 triton.cdiv(inter // 32, 8) * 8,
                 dtype=dtypes.fp8_e8m0,
-                device=x.device,
+                device=act.device,
             )
             mxfp4_moe_sort_hip(
                 sorted_scale, act_scale.view(dtypes.fp8_e8m0), sorted_ids,
-                num_valid_ids, num_routes, inter,
+                num_valid_ids, rows, inter,
             )  # fmt: skip
-            act_scale = sorted_scale
+            act, act_scale = act.view(dtypes.fp8), sorted_scale
         cktile_moe_stage2(
-            act.view(num_routes, 1, -1), self._w1_like, w2, sorted_ids,
-            sorted_expert_ids, num_valid_ids, routes, 1, qc.w2_scale, act_scale,
-            block_m, activation=ActivationType.Relu2, sorted_weights=sorted_weights,
+            act.view(rows, 1, -1), self._w1_like, self.routed.w2_weight, sorted_ids,
+            sorted_expert_ids, num_valid_ids, routes, 1,
+            self.experts.quant_config.w2_scale, act_scale, block_m,
+            activation=ActivationType.Relu2, sorted_weights=sorted_weights,
         )  # fmt: skip
-        ssq = torch.empty(num_routes, dtype=torch.float32, device=x.device)
+
+    def _quant(self, act) -> tuple[torch.Tensor, torch.Tensor]:
+        """MXFP8 codes and e8m0 scales of `act`'s rows, unswizzled. A 32-wide
+        block never crosses a rank's slice: every rank's slices are the codes
+        and scales of the whole intermediate."""
+        from aiter import dtypes
+        from aiter.ops.quant import per_1x32_mx_quant_hip
+
+        codes, scales = per_1x32_mx_quant_hip(
+            act, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0, shuffle=False
+        )
+        return codes.view(torch.uint8), scales.view(torch.uint8)
+
+    def _experts(self, x, topk_ids, ones, mxfp8: bool) -> torch.Tensor:
+        """`[routes, H / tp]`: stage 1, an RCCL all-gather of the intermediate
+        (MXFP8 or bf16), stage 2."""
+        tp = get_tp_group()
+        act = self._stage1(x, topk_ids, ones)
+        act_scale = None
+        self._join_shared()
+        if mxfp8:
+            codes, scales = self._quant(act)
+            act_scale = tp.all_gather(scales, dim=-1)
+            act = tp.all_gather(codes, dim=-1)
+            block_m = MXFP8_BLOCK_M
+        else:
+            act = tp.all_gather(act, dim=-1)
+            block_m = _relu2_routes_block_m(act.shape[0])
+        routes = x.new_empty(act.shape[0], self.routed.w2_weight.shape[1])
+        srt = self._sort2(topk_ids, ones, routes, block_m)
+        self._stage2(act, act_scale, srt, routes, block_m)
+        return routes
+
+    def _experts_pipelined(self, x, topk_ids, ones, gather) -> torch.Tensor:
+        """`[routes, H / tp]` with the MXFP8 intermediate gathered on the copy
+        engines: stage 1 by token chunk, each chunk pushed as it lands, so a
+        chunk's copies run under the next chunk's stage 1 and the previous
+        chunk's stage 2; then per chunk the sort (routing only, while the
+        copies are in flight), the gather and stage 2."""
+        num_tokens, top_k = topk_ids.shape
+        bounds = [num_tokens * c // CE_CHUNKS for c in range(CE_CHUNKS + 1)]
+        chunks = list(itertools.pairwise(bounds))
+        gather.begin()
+        for c, (t0, t1) in enumerate(chunks):
+            act = self._stage1(x[t0:t1], topk_ids[t0:t1], ones[t0:t1])
+            gather.push(c, t0 * top_k, self._quant(act))
+        routes = x.new_empty(num_tokens * top_k, self.routed.w2_weight.shape[1])
+        for c, (t0, t1) in enumerate(chunks):
+            r0, r1 = t0 * top_k, t1 * top_k
+            srt = self._sort2(
+                topk_ids[t0:t1], ones[t0:t1], routes[r0:r1], MXFP8_BLOCK_M
+            )
+            codes, scales = gather.gather(c, r0, r1 - r0)
+            self._stage2(codes, scales, srt, routes[r0:r1], MXFP8_BLOCK_M)
+        return routes
+
+    def _finish(self, routes, output, topk_weights, topk_ids) -> None:
+        """Each route's sum of squares over the whole hidden dim, then this
+        rank's columns finalized and every rank's columns all-gathered into
+        `output`; the shared partial reduced. The sums' all-reduce also orders
+        every rank's next copy-engine push after this layer's gathers."""
+        tp = get_tp_group()
+        num_tokens, top_k = topk_ids.shape
+        num_routes, hidden_slice = routes.shape
+        ssq = torch.empty(num_routes, dtype=torch.float32, device=routes.device)
         _route_ssq_kernel[(num_routes,)](
             routes, ssq, hidden_slice, BLOCK=BLOCK, num_warps=4
         )
+        self._join_shared()
         ssq = tp.all_reduce(ssq)
         mine = output.new_empty(num_tokens, hidden_slice)
         _finalize_slice_kernel[(num_tokens, triton.cdiv(hidden_slice, BLOCK))](

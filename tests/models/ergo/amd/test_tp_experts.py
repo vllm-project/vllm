@@ -11,7 +11,8 @@ them.
   experts that rounds where the layer stores: stage 1's bf16 ReLU² rows, the
   intermediate in MXFP8 where the layer gathers it so, each route's bf16 row,
   each pick's bf16 normed row. At row counts over each branch: a bf16 or an
-  MXFP8 intermediate, a last-dim or a dim-0 gather of the routed rows. A row
+  MXFP8 intermediate, gathered by RCCL or on the copy engines in token chunks,
+  and a last-dim or a dim-0 gather of the routed rows. A row
   whose top-8 sits at a near tie in the reference may route differently; at
   most a quarter of a step's rows (one at fewer) may be set aside for that.
 - The shared expert's output against a float64 reference of the all-reduced
@@ -31,16 +32,24 @@ from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.ops.moe import RELU2_MLP_MAX_ROWS
 from vllm.models.ergo.amd.tp_experts import (
     AUX_SHARED_MIN_ROWS,
+    CE_MIN_TOKENS,
     GATHER_DIM0_MIN_TOKENS,
     MXFP8_MIN_ROUTES,
 )
 
 F64 = torch.float64
-# a decode step, a verify step, the fewest rows of an MXFP8 intermediate, the
-# fewest of a dim-0 gather of the routed rows and of an aux-stream shared
-# all-reduce
+# a decode step, a verify step, the fewest rows of an MXFP8 intermediate, of
+# a dim-0 gather of the routed rows, of an aux-stream shared all-reduce and of
+# a copy-engine intermediate gather
 ROWS = sorted(
-    {1, 7, MXFP8_MIN_ROUTES // L.TOPK, GATHER_DIM0_MIN_TOKENS, AUX_SHARED_MIN_ROWS}
+    {
+        1,
+        7,
+        MXFP8_MIN_ROUTES // L.TOPK,
+        GATHER_DIM0_MIN_TOKENS,
+        AUX_SHARED_MIN_ROWS,
+        CE_MIN_TOKENS,
+    }
 )
 # (cosine at least, relative L2 error below): fp32 accumulation order, and a
 # bf16 / MXFP8 rounding the reference may take on the other side
@@ -152,6 +161,8 @@ def _check_layer(tp: int, rank: int, device) -> None:
     moe = model.layers[i].feed_forward
     fused = moe.experts.routed_experts.quant_method.moe_kernel.fused_experts
     assert isinstance(fused.hsplit_experts, HsplitExperts)
+    # the copy engines serve the CE_MIN_TOKENS rows (MXFP8 activations)
+    assert moe.mxfp8_activations and moe.ce_gather is not None
     failures = []
     for s in ROWS:
         g = torch.Generator(device=device).manual_seed(s)  # alike on every rank
