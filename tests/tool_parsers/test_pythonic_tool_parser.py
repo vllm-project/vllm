@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -245,12 +246,30 @@ def test_empty_entry_across_deltas_stops_recovery(
 
 
 @pytest.mark.parametrize("parser_name", ["pythonic", "llama4_pythonic"])
-@pytest.mark.parametrize("tail", ["broken(x=), f()", "broken(x=), f(x=09),"])
-def test_completed_calls_before_malformed_middle_call(
-    parser_name: str, tail: str, default_tokenizer: TokenizerLike
+@pytest.mark.parametrize("quote", ["'''", '"""'])
+@pytest.mark.parametrize("tail", ["]", ", broken(x=), later()]"])
+def test_triple_quoted_argument_across_deltas(
+    parser_name: str, quote: str, tail: str, default_tokenizer: TokenizerLike
 ):
     parser = ToolParserManager.get_tool_parser(parser_name)(default_tokenizer)
-    text = f"[{SIMPLE_FUNCTION_OUTPUT}, {MORE_TYPES_FUNCTION_OUTPUT},\n{tail}]"
+    value = """I'm looking for a 6" ruler, #1"""
+    result = run_tool_extraction_streaming(
+        parser, [*f"[lookup(q={quote}{value}{quote}", f"){tail}"]
+    )
+    assert result.other_content == ""
+    assert [call.function for call in result.tool_calls] == [
+        FunctionCall(name="lookup", arguments=json.dumps({"q": value}))
+    ]
+
+
+@pytest.mark.parametrize("parser_name", ["pythonic", "llama4_pythonic"])
+@pytest.mark.parametrize("comment", ["", "# weather, then registration\n"])
+@pytest.mark.parametrize("tail", ["broken(x=), f()", "broken(x=), f(x=09),"])
+def test_completed_calls_before_malformed_middle_call(
+    parser_name: str, comment: str, tail: str, default_tokenizer: TokenizerLike
+):
+    parser = ToolParserManager.get_tool_parser(parser_name)(default_tokenizer)
+    text = f"[{SIMPLE_FUNCTION_OUTPUT}, {comment}{MORE_TYPES_FUNCTION_OUTPUT},\n{tail}]"
     if parser_name == "llama4_pythonic":
         text = f"<|python_start|>{text}<|python_end|>"
     result = run_tool_extraction_streaming(

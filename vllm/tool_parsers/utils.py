@@ -1104,24 +1104,34 @@ def _scan_python(
     bracket_stack: list[str] = []
     separators: list[int] = []
     opening = {"]": "[", ")": "(", "}": "{"}
-    for index, char in enumerate(text):
-        # Inside a string literal only an unescaped matching quote is
-        # significant; brackets are literal text. Without this guard a bracket
-        # in a string argument (e.g. `cmd='grep -F "]"'`) corrupts the bracket
-        # stack and the whole tool call is rejected as mismatched.
-        if bracket_stack and bracket_stack[-1] in {"'", '"'}:
-            if char == bracket_stack[-1] and not _is_escaped(text, index):
-                bracket_stack.pop()
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "#":
+            while index < len(text) and text[index] not in "\r\n":
+                index += 1
+        elif char in {"'", '"'}:
+            quote = char * 3 if text.startswith(char * 3, index) else char
+            end = text.find(quote, index + len(quote))
+            while end >= 0 and _is_escaped(text, end):
+                end = text.find(quote, end + 1)
+            if end < 0:
+                if len(quote) == 3:
+                    return None, separators
+                bracket_stack.append(char)
+                break
+            # An empty string at the end of a delta may open a triple quote.
+            if delta_start is not None and index + 2 == len(text):
+                return None, separators
+            index = end + len(quote)
             continue
-        if char in {"[", "(", "{"}:
+        elif char in {"[", "(", "{"}:
             bracket_stack.append(char)
         elif char in opening:
             if not bracket_stack or bracket_stack.pop() != opening[char]:
                 if not separators:
                     raise UnexpectedAstError(f"Mismatched closing delimiter: {char}")
                 return None, separators
-        elif char in {"'", '"'}:
-            bracket_stack.append(char)
         elif (
             char == ","
             and delta_start is not None
@@ -1129,6 +1139,7 @@ def _scan_python(
             and bracket_stack == ["["]
         ):
             separators.append(index)
+        index += 1
     return bracket_stack, separators
 
 
