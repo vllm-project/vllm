@@ -176,9 +176,7 @@ pub struct RenderArgs {
     #[arg(
         long,
         env = "VLLM_SKIP_MODEL_NAME_VALIDATION",
-        action = ArgAction::Set,
         value_parser = parse_truthy_flag,
-        default_value = "0",
         default_missing_value = "true",
         num_args = 0..=1
     )]
@@ -855,11 +853,9 @@ pub struct SharedRuntimeArgs {
     #[arg(
         long,
         env = "VLLM_SKIP_MODEL_NAME_VALIDATION",
-        action = ArgAction::Set,
         value_parser = parse_truthy_flag,
-        default_value = "0",
         default_missing_value = "true",
-        num_args = 0..=1
+        num_args = 0..=1,
     )]
     #[serde(default)]
     pub skip_model_name_validation: bool,
