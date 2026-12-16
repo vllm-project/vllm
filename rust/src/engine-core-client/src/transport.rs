@@ -238,12 +238,19 @@ pub async fn connect_handshake(
             waiting_for = handshake_count,
             "waiting for engine HELLO"
         );
-        let message = within_ready_timeout(ready_timeout, handshake_socket.recv(), |timeout| {
-            Error::HandshakeTimeout {
+        let connected = engine_ranks(engines.keys());
+        let pending = handshake_ranks
+            .clone()
+            .filter(|rank| !connected.contains(rank))
+            .collect::<Vec<_>>();
+        let message = within_ready_timeout(
+            ready_timeout,
+            log_while_waiting("connect", &pending, handshake_socket.recv()),
+            |timeout| Error::HandshakeTimeout {
                 stage: "HELLO",
                 timeout,
-            }
-        })
+            },
+        )
         .await??;
         let (engine_id, handshake_message) = decode_handshake_message(message, None)?;
         match handshake_message.status.as_deref() {
@@ -308,7 +315,13 @@ pub async fn connect_handshake(
 
     // 4. Optional coordinator startup gate. Without coordinator there is nothing to do.
     if let Some(coordinator) = coordinator.as_mut() {
-        coordinator.wait_for_startup_gate(handshake_count, ready_timeout).await?;
+        let pending = engine_ranks(engines.keys());
+        log_while_waiting(
+            "start",
+            &pending,
+            coordinator.wait_for_startup_gate(handshake_count, ready_timeout),
+        )
+        .await?;
     }
 
     // 5. After the optional gate has opened, every engine may now send READY. Only coordinated
@@ -322,12 +335,17 @@ pub async fn connect_handshake(
             waiting_for = handshake_count,
             "waiting for engine READY"
         );
-        let message = within_ready_timeout(ready_timeout, handshake_socket.recv(), |timeout| {
-            Error::HandshakeTimeout {
+        let pending = engine_ranks(
+            engines.iter().filter(|(_, state)| !state.is_ready_received()).map(|(id, _)| id),
+        );
+        let message = within_ready_timeout(
+            ready_timeout,
+            log_while_waiting("start", &pending, handshake_socket.recv()),
+            |timeout| Error::HandshakeTimeout {
                 stage: "READY",
                 timeout,
-            }
-        })
+            },
+        )
         .await??;
         let (engine_id, handshake_message) = decode_handshake_message(message, None)?;
         match handshake_message.status.as_deref() {
@@ -510,6 +528,32 @@ fn adopt_listener(fd: RawFd) -> Result<zeromq::Listener> {
     Err(Error::InvalidClientConfig {
         message: format!("unsupported inherited listener domain {domain:?}"),
     })
+}
+
+/// How long a startup wait goes without progress before it logs the engines it
+/// still waits for. Python's `STARTUP_POLL_PERIOD_MS` uses the same period.
+const STARTUP_WAIT_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Await `future`, logging the DP ranks of `pending` at info level each time
+/// [`STARTUP_WAIT_LOG_INTERVAL`] passes before it completes, so a startup
+/// without a deadline does not wait silently.
+async fn log_while_waiting<T>(
+    stage: &'static str,
+    pending: &[u32],
+    future: impl Future<Output = T>,
+) -> T {
+    let mut future = std::pin::pin!(future);
+    loop {
+        match timeout(STARTUP_WAIT_LOG_INTERVAL, future.as_mut()).await {
+            Ok(output) => return output,
+            Err(_) => info!(stage, ?pending, "waiting for engines"),
+        }
+    }
+}
+
+/// DP ranks of `engine_ids`, for logging.
+fn engine_ranks<'a>(engine_ids: impl IntoIterator<Item = &'a EngineId>) -> Vec<u32> {
+    engine_ids.into_iter().filter_map(EngineId::engine_index).collect()
 }
 
 /// Await one startup stage, failing with the error `on_timeout` builds if
