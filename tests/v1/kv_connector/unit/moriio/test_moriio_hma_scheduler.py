@@ -38,6 +38,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
     MambaManager,
+    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -128,6 +129,11 @@ class _FakeBlocks:
 
     def get_block_ids(self):
         return self._all_groups
+
+    @property
+    def blocks(self):
+        # Blocks with no prefix-cache hit.
+        return tuple([KVCacheBlock(i) for i in group] for group in self._all_groups)
 
 
 def _slot_strided(num_slots, per_slot_shape, slot_stride, dtype=torch.bfloat16):
@@ -2297,3 +2303,39 @@ def test_packed_kda_rdma_uses_each_peers_region_offsets(mode):
             for plan in plans
         ]
     assert offsets == [([528], [2096]), ([1056], [4160])]
+
+
+def _hit_blocks(block_ids, num_cached):
+    """D's table: null slots for id 0, the first `num_cached` real blocks hit."""
+    table = [KVCacheBlock(i) for i in block_ids]
+    for block in table:
+        block.is_null = not block.block_id
+    for block in [b for b in table if b.block_id][:num_cached]:
+        block.set_block_hash(BlockHashWithGroupId(b"cached"))
+    return table
+
+
+def test_hybrid_write_skips_the_local_prefix_hit_of_each_group():
+    """P skips D's local prefix hit per group: full attention up to the hit, a
+    sliding window up to its hit blocks. The ring buffer is written whole."""
+    sched = _FakeScheduler(_has_mamba=False)
+    sched.kv_cache_config.kv_cache_groups = [
+        SimpleNamespace(manager_cls=cls)
+        for cls in (FullAttentionManager, SlidingWindowManager, CircularBufferManager)
+    ]
+    # A 16-token window: D's 32-token hit holds window blocks 2-3, and P owns
+    # blocks 6-7 at the prompt end.
+    window = [0, 0, 20, 21, 0, 0, 26, 27]
+    blocks = KVCacheBlocks(
+        (_hit_blocks([10, 11, 12, 13], 2), _hit_blocks(window, 2), _hit_blocks([40], 0))
+    )
+    notified = [[10, 11, 12, 13], window, [40]]
+    assert sched._local_hit_skip_blocks(blocks, notified) == [2, 6, 0]
+
+
+def test_mamba_write_skips_the_local_prefix_hit_but_not_the_state():
+    """P always sends the Mamba state, and at least the last attention block."""
+    sched = _FakeScheduler(_has_mamba=True)
+    sched.kv_cache_config.transfer_groups = (_attn_group(), _mamba_group())
+    blocks = KVCacheBlocks((_hit_blocks([10, 11, 12, 13], 4), _hit_blocks([30], 1)))
+    assert sched._local_hit_skip_blocks(blocks, [[10, 11, 12, 13], [30]]) == [3, 0]

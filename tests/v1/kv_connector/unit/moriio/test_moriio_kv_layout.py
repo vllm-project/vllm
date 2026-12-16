@@ -620,7 +620,7 @@ def test_hybrid_write_attention_uses_its_own_group_not_the_first_group():
         (
             [[10, 11], [20, 21, 22, 23, 24]],
             [[40, 41], [0, 0, 0, 53, 54]],
-            0,
+            [1, 0],
             1,
             ([23, 24], [53, 54]),
         ),
@@ -656,7 +656,10 @@ def test_write_skips_blocks_the_consumer_prefix_cache_already_holds(
                 "type": "remote_blocks",
                 "transfer_id": "xfer",
                 "block_notify_list": block_notify_list,
-                "num_skip_blocks": num_skip_blocks,
+                # Per-group skips travel in their own key.
+                "num_skip_blocks_per_group"
+                if isinstance(num_skip_blocks, list)
+                else "num_skip_blocks": num_skip_blocks,
             }
         )
     )

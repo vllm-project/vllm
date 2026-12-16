@@ -1019,7 +1019,7 @@ class MoRIIOConnectorScheduler:
         block_notify_list: list,
         host=None,
         port=None,
-        num_skip_blocks: int = 0,
+        num_skip_blocks: int | list[int] = 0,
     ):
         path = make_zmq_path("tcp", host, port)
         if path not in self.paths:
@@ -1041,7 +1041,10 @@ class MoRIIOConnectorScheduler:
             "decode_rank": self._global_dp_rank,
             "type": "remote_blocks",
         }
-        if num_skip_blocks:
+        if isinstance(num_skip_blocks, list):
+            # An older P reads only the int key and writes every block.
+            data["num_skip_blocks_per_group"] = num_skip_blocks
+        elif num_skip_blocks:
             data["num_skip_blocks"] = num_skip_blocks
         serialized_data = msgpack.dumps(data)
         self.paths[path].send(serialized_data)
@@ -1400,13 +1403,16 @@ class MoRIIOConnectorScheduler:
                             )
 
                     block_notify_list: list[int] | list[list[int]]
-                    num_skip_blocks = 0
+                    num_skip_blocks: int | list[int] = 0
                     if self._has_mamba or self._is_hma_required:
                         block_notify_list = list(
                             self._clamp_to_prompt_blocks(
                                 request, blocks.get_block_ids()
                             )
                         )
+                        skips = self._local_hit_skip_blocks(blocks, block_notify_list)
+                        if any(skips):
+                            num_skip_blocks = skips
                     else:
                         block_notify_list = blocks.get_block_ids()[0]
                         # The hashed leading blocks are the local prefix-cache
@@ -1453,6 +1459,38 @@ class MoRIIOConnectorScheduler:
             # Only trigger 1 KV transfer per request.
 
             params["do_remote_prefill"] = False
+
+    def _local_hit_skip_blocks(
+        self, blocks: "KVCacheBlocks", block_notify_list: list[list[int]]
+    ) -> list[int]:
+        """Per notified group, the leading blocks D's prefix cache holds: its
+        hashed blocks plus the null slots before a window's hit. P still writes
+        every Mamba state and ring buffer, and each group's last block."""
+        # 0: P writes the block, 1: null slot, 2: D's prefix-cache hit.
+        held = [
+            [1 if b.is_null else 0 if b.block_hash is None else 2 for b in group]
+            for group in blocks.blocks
+        ]
+        # Same group order as _clamp_to_prompt_blocks.
+        config = self.kv_cache_config
+        if self._has_mamba:
+            groups = config.transfer_groups
+            held = list(config.select_transfer_block_ids(held))
+        else:
+            groups = config.kv_cache_groups
+        skips: list[int] = []
+        for group, flags, notified in zip(groups, held, block_notify_list, strict=True):
+            num_skip = 0
+            if issubclass(
+                group.manager_cls, (FullAttentionManager, SlidingWindowManager)
+            ):
+                flags = flags[: max(len(notified) - 1, 0)]
+                num_skip = next((i for i, f in enumerate(flags) if not f), len(flags))
+                # Null slots alone are not a hit.
+                if 2 not in flags[:num_skip]:
+                    num_skip = 0
+            skips.append(num_skip)
+        return skips
 
     def _clamp_to_prompt_blocks(self, req: "Request", block_ids: BlockIds) -> BlockIds:
         """Drop trailing speculative-lookahead blocks, keeping each attention
