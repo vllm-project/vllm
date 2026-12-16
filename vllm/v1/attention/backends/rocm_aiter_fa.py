@@ -51,7 +51,22 @@ from vllm.v1.kv_cache_interface import (
 logger = init_logger(__name__)
 
 _PARTITION_SIZE_ROCM = 256
-_CP_TOKENS_PER_ITER_ROCM = 32 * 1024
+_DEFAULT_CP_TOKENS_PER_ITER_ROCM = 32 * 1024
+_CP_TOKENS_PER_ITER_ROCM = _DEFAULT_CP_TOKENS_PER_ITER_ROCM
+_CP_WORKSPACE_BUDGET_BYTES_ROCM = 128 * 1024 * 1024
+
+
+def _resolve_cp_tokens_per_iter(
+    num_heads_kv: int,
+    headdim: int,
+    dtype: torch.dtype,
+    max_model_len: int,
+) -> int:
+    if _CP_TOKENS_PER_ITER_ROCM != _DEFAULT_CP_TOKENS_PER_ITER_ROCM:
+        return _CP_TOKENS_PER_ITER_ROCM
+    bytes_per_token = 2 * num_heads_kv * headdim * dtype.itemsize
+    budget_tokens = _CP_WORKSPACE_BUDGET_BYTES_ROCM // max(bytes_per_token, 1)
+    return max(_CP_TOKENS_PER_ITER_ROCM, min(budget_tokens, max_model_len))
 
 
 def _uses_fast_verify(vllm_config: VllmConfig | None, kv_cache_dtype: str) -> bool:
@@ -723,11 +738,17 @@ class AiterFlashAttentionMetadataBuilder(
         # and workspace, and its pure prefills keep the BF16 path, while its
         # eligible layers' extends still take the FP8 call.
         self.fp8_extend_query = bool(fp8_query) and all(fp8_query)
+        self.cp_tokens_per_iter = _resolve_cp_tokens_per_iter(
+            self.num_heads_kv,
+            self.headdim,
+            self.model_config.dtype,
+            self.model_config.max_model_len,
+        )
         self.extend_workspace = (
             None
             if self.fp8_extend_query
             else torch.empty(
-                [2, _CP_TOKENS_PER_ITER_ROCM, self.num_heads_kv, self.headdim],
+                [2, self.cp_tokens_per_iter, self.num_heads_kv, self.headdim],
                 dtype=self.model_config.dtype,
                 device=device,
             )
@@ -985,7 +1006,12 @@ class AiterFlashAttentionMetadataBuilder(
 
             # Split the workspace only among extends that have context to read.
             num_extends_with_context = max(int((computed_kv_lens > 0).sum()), 1)
-            max_context_chunk = _CP_TOKENS_PER_ITER_ROCM // num_extends_with_context
+            cp_tokens = (
+                self.cp_tokens_per_iter
+                if _CP_TOKENS_PER_ITER_ROCM == _DEFAULT_CP_TOKENS_PER_ITER_ROCM
+                else min(self.cp_tokens_per_iter, _CP_TOKENS_PER_ITER_ROCM)
+            )
+            max_context_chunk = cp_tokens // num_extends_with_context
             num_chunks = (
                 0
                 if self.fp8_extend_query or self.all_layers_sliding_window

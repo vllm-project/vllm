@@ -513,7 +513,11 @@ class UBatchRunner:
         assert len(ubatch_slices) == len(ubatch_state.forward_contexts)
         assert len(ubatch_slices) == self.num_ubatches
 
-        compute_stream = self.capture_stream if for_capture else current_stream()
+        caller_stream = current_stream()
+        use_rocm_nonblk = (not for_capture) and current_platform.is_rocm()
+        compute_stream = (
+            self.capture_stream if (for_capture or use_rocm_nonblk) else caller_stream
+        )
         ubatch_contexts = make_ubatch_contexts(
             num_micro_batches=self.num_ubatches,
             comm_stream=self.comm_stream,
@@ -580,9 +584,14 @@ class UBatchRunner:
 
         def finish() -> Any:
             try:
+                if use_rocm_nonblk:
+                    compute_stream.wait_stream(caller_stream)
                 ubatch_contexts[0].cpu_wait_event.set()
                 for thread in threads:
                     thread.join()
+                if use_rocm_nonblk:
+                    caller_stream.wait_stream(compute_stream)
+                    caller_stream.wait_stream(self.comm_stream)
             finally:
                 self._pending_finish = None
                 stack.close()
