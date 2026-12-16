@@ -573,7 +573,7 @@ def _reaches_itself(obj: object) -> bool:
     return False
 
 
-@pytest.mark.parametrize("layout", ["fa", "swa+mamba"])
+@pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_nodes_form_no_reference_cycle(layout: str):
     """Nodes are hidden from the cyclic GC, so a cycle through one would
     leak: after multi-turn sessions under eviction, no node reaches itself."""
