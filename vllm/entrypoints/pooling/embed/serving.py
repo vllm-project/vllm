@@ -15,7 +15,6 @@ from ..utils import (
     BytesEncodingFormat,
     JsonEncodingFormat,
     build_pooling_bytes_streaming_response,
-    encode_pooling_output_float,
     encode_pooling_output_float_or_ndarray,
     get_pooling_output_encoder,
     get_pooling_usage,
@@ -175,10 +174,6 @@ class ServingEmbedding(PoolingServing):
         request = ctx.request
         assert isinstance(request, CohereEmbedRequest)
 
-        all_floats = [
-            cast(list[float], encode_pooling_output_float(out))
-            for out in ctx.final_res_batch
-        ]
         total_tokens = get_pooling_usage(ctx.final_res_batch).prompt_tokens
 
         has_image_input = request.images is not None or any(
@@ -189,13 +184,12 @@ class ServingEmbedding(PoolingServing):
         image_tokens = total_tokens if has_image_input else 0
         texts_echo = request.texts
 
-        embedding_types = request.embedding_types or ["float"]
-        embeddings_obj = build_typed_embeddings(all_floats, embedding_types)
-
         input_tokens = total_tokens - image_tokens
         response = CohereEmbedResponse(
             id=ctx.request_id,
-            embeddings=embeddings_obj,
+            embeddings=build_typed_embeddings(
+                ctx.final_res_batch, request.embedding_types or ["float"]
+            ),
             texts=texts_echo,
             meta=CohereMeta(
                 billed_units=CohereBilledUnits(

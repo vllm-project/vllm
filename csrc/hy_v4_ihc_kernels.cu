@@ -526,21 +526,22 @@ constexpr int kMmaN = 3 * kNumMixes;
 constexpr int kStages = 4;
 constexpr int kAcc = 8;
 constexpr int kTileBytes = kTileM * kChunkK * 2;
-constexpr int kBoxBytes = kTileM * kBoxK * 2;
+[[maybe_unused]] constexpr int kBoxBytes = kTileM * kBoxK * 2;
 constexpr int kWBoxBytes = kMmaN * kBoxK * 2;
 constexpr int kWStageBytes = 2 * kWBoxBytes;
-constexpr int kStageTx = 2 * kTileBytes + kWStageBytes;
-constexpr int kSmemX = kStages * kTileBytes;
+[[maybe_unused]] constexpr int kStageTx = 2 * kTileBytes + kWStageBytes;
+[[maybe_unused]] constexpr int kSmemX = kStages * kTileBytes;
 constexpr int kSmemW = 2 * kStages * kTileBytes;
 constexpr int kSmemBytes = kSmemW + kStages * kWStageBytes + 1024;  // + align
 constexpr int kBufCols = kAcc * 32;
-constexpr int kTmemCols = 2 * kBufCols;
+[[maybe_unused]] constexpr int kTmemCols = 2 * kBufCols;
 constexpr int kMaxKSplits = kMaxSplits / kHc;
 constexpr int kMinTokens = 1024;  // the two-kernel path is faster up to here
 // tcgen05 instruction descriptor, kind::f16: D FP32, A and B BF16, K-major.
-constexpr uint32_t kIdesc = (1u << 4) | (1u << 7) | (1u << 10) |
-                            (static_cast<uint32_t>(kMmaN >> 3) << 17) |
-                            (static_cast<uint32_t>(kTileM >> 4) << 24);
+[[maybe_unused]] constexpr uint32_t kIdesc =
+    (1u << 4) | (1u << 7) | (1u << 10) |
+    (static_cast<uint32_t>(kMmaN >> 3) << 17) |
+    (static_cast<uint32_t>(kTileM >> 4) << 24);
 }  // namespace tma
 
 // Splits the FP32 weight [8, K] into BF16 rows hi [0, 8), mid [8, 16) and lo

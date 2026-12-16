@@ -207,6 +207,74 @@ def fill_mm_prefix_query_ranges(
     return num_actual_tokens
 
 
+def build_doc_range_segments(
+    common_attn_metadata: CommonAttentionMetadata,
+) -> CommonAttentionMetadata | None:
+    """Split scheduled queries into dense block rows and causal gaps."""
+    ranges = common_attn_metadata.mm_req_doc_ranges
+    if not ranges or not any(ranges.values()):
+        return None
+
+    offsets = common_attn_metadata.query_start_loc_cpu.numpy()
+    # The CPU bound is exact for the prefill rows that carry ranges.
+    seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+    assert seq_lens_cpu is not None
+    bounds = seq_lens_cpu.numpy()
+    segments: dict[int, tuple[int, bool]] = {}
+    has_block = False
+    for req in range(common_attn_metadata.num_reqs):
+        first, stop = int(offsets[req]), int(offsets[req + 1])
+        if first == stop:
+            continue
+        segments[first] = (req, False)
+        context = int(bounds[req]) - (stop - first)
+        for start, end in ranges.get(req, ()):
+            left = first + max(0, start - context)
+            right = min(stop, first + end + 1 - context)
+            if start >= end or left >= right:
+                continue
+            has_block = True
+            segments[left] = (req, True)
+            if right < stop:
+                segments.setdefault(right, (req, False))
+    if not has_block:
+        return None
+
+    # Disjoint ranges can arrive out of order. Stable int32 sort uses radix sort.
+    starts = np.sort(np.fromiter(segments, np.int32), kind="stable")
+    owners, in_block = zip(*(segments[pos] for pos in starts))
+    seg_req = np.asarray(owners, dtype=np.int32)
+    seg_start_loc = np.append(starts, np.int32(offsets[common_attn_metadata.num_reqs]))
+    seg_end = seg_start_loc[1:]
+    query_lens = seg_end - starts
+    later_tokens = offsets[seg_req + 1].astype(np.int32) - seg_end
+    seg_seq_lens_cpu = torch.from_numpy(bounds[seg_req] - later_tokens)
+    # A single query sees the same keys either way, so it can share a dense launch.
+    causal = ~np.asarray(in_block) & (query_lens > 1)
+
+    device = common_attn_metadata.block_table_tensor.device
+    seg_req_gpu = async_tensor_h2d(seg_req, device)
+    seg_start_loc_cpu = torch.from_numpy(seg_start_loc)
+    return CommonAttentionMetadata(
+        query_start_loc=async_tensor_h2d(seg_start_loc_cpu, device),
+        query_start_loc_cpu=seg_start_loc_cpu,
+        seq_lens=common_attn_metadata.seq_lens.index_select(0, seg_req_gpu)
+        - async_tensor_h2d(later_tokens, device),
+        num_reqs=len(seg_req),
+        num_actual_tokens=common_attn_metadata.num_actual_tokens,
+        max_query_len=int(query_lens.max()),
+        max_seq_len=int(seg_seq_lens_cpu.max()),
+        block_table_tensor=common_attn_metadata.block_table_tensor.index_select(
+            0, seg_req_gpu
+        ),
+        slot_mapping=common_attn_metadata.slot_mapping,
+        causal=(
+            async_tensor_h2d(causal.astype(np.int32), device) if causal.any() else False
+        ),
+        seq_lens_cpu_upper_bound=seg_seq_lens_cpu,
+    )
+
+
 _FLASHINFER_LAYOUT_NAMES = {
     "LBNHC": "NHD",
     "LBHNC": "HND",
@@ -1083,7 +1151,7 @@ def create_fast_prefill_custom_backend(
 ) -> type[AttentionBackend]:
     underlying_builder = underlying_attn_backend.get_builder_cls()
 
-    class FastPrefillAttentionBuilder(underlying_builder):  # type: ignore
+    class FastPrefillAttentionBuilder(underlying_builder):
         def build(
             self,
             common_prefix_len: int,
@@ -1098,7 +1166,7 @@ def create_fast_prefill_custom_backend(
             )
 
             class KVSharingFastPrefillAttentionMetadata(
-                metadata.__class__,  #  type: ignore
+                metadata.__class__,
                 KVSharingFastPrefillMetadata,
             ):
                 def __init__(self, metadata, common_attn_metadata):
@@ -1144,7 +1212,7 @@ def compute_causal_conv1d_metadata(
         mlist_len = len(nums_dict[BLOCK_M]["mlist"])
         nums_dict[BLOCK_M]["mlist_len"] = mlist_len
         MAX_NUM_PROGRAMS = max(1024, mlist_len) * 2
-        offsetlist = []  # type: ignore
+        offsetlist = []
         for num in nums:
             offsetlist.extend(range(num))
         offsetlist = torch.tensor(offsetlist, dtype=torch.int32, pin_memory=PIN_MEMORY)
