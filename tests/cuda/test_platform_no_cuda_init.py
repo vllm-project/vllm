@@ -31,7 +31,27 @@ def test_platform_import_does_not_init_cuda():
     """Test that importing vllm.platforms does not initialize CUDA."""
     result = run_script("check_platform_no_cuda_init.py")
     if result.returncode != 0:
-        pytest.fail(f"Platform import initialized CUDA:\n{result.stderr}")
+        pytest.fail(f"Platform import changed CUDA state:\n{result.stderr}")
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_worker_error_restores_cudnn_sdp(enabled):
+    import torch
+
+    from vllm.platforms.cuda import CudaPlatform
+
+    previous = torch.backends.cuda.cudnn_sdp_enabled()
+    try:
+        torch.backends.cuda.enable_cudnn_sdp(enabled)
+        with (
+            pytest.raises(RuntimeError, match="worker failed"),
+            CudaPlatform.worker_call_context(),
+        ):
+            assert not torch.backends.cuda.cudnn_sdp_enabled()
+            raise RuntimeError("worker failed")
+        assert torch.backends.cuda.cudnn_sdp_enabled() is enabled
+    finally:
+        torch.backends.cuda.enable_cudnn_sdp(previous)
 
 
 def test_device_count_respects_env_after_platform_import():

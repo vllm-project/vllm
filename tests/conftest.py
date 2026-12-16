@@ -1024,9 +1024,13 @@ class HfRunner:
                     device: 0.05 + mem_used / mem_tot
                     for device, (mem_used, mem_tot) in mem_usage_stats.items()
                 }
+        # Keep HF reference runs on the same SDPA backends as vLLM workers.
+        self._worker_context = current_platform.worker_call_context()
+        self._worker_context.__enter__()
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
+        self._worker_context.__exit__(exc_type, exc_value, traceback)
         from tests.utils import wait_for_memory_to_settle
 
         del self.model

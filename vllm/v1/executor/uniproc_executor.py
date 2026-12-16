@@ -40,6 +40,7 @@ class AsyncOutputFuture(Future):
 
 
 class UniProcExecutor(Executor):
+    @current_platform.worker_call_context()
     def _init_executor(self) -> None:
         """Initialize the worker and load the model."""
         self.driver_worker = WorkerWrapperBase(rpc_rank=0)
@@ -73,6 +74,7 @@ class UniProcExecutor(Executor):
         local_rank = int(device_info[1]) if len(device_info) > 1 else 0
         return distributed_init_method, 0, local_rank
 
+    @current_platform.worker_call_context()
     def collective_rpc(  # type: ignore[override]
         self,
         method: str | Callable,

@@ -7,6 +7,8 @@ The `inproc` engine is for a trainer that runs the vLLM worker in its own proces
 - The trainer and the vLLM worker are the **same process** (`external_launcher`, or `uni` with `VLLM_ENABLE_V1_MULTIPROCESSING=0`). The engine raises at startup otherwise.
 - With the worker in another process on the same GPU, use [IPC](ipc.md); on other GPUs, use [NCCL](nccl.md).
 
+On CUDA, vLLM temporarily disables PyTorch's cuDNN SDPA backend during worker calls and restores the trainer's setting afterward. The setting is process-wide, so trainer threads running attention concurrently with the worker also see cuDNN SDPA disabled.
+
 ## How It Works
 
 Every trainer rank drives its own `LLM` through `LLMWeightSyncClient`, so every rank is a sender. `send_weights()` calls `start_weight_update`, passes the source's `iter_full()` to `update_weights`, and calls `finish_weight_update`. The worker loads the tensors with `model.load_weights` as the iterator yields them, so like any other backend an update reloads [directly](../direct_reload.md) by default and must include every weight. Each rank passes full tensors; vLLM shards them for its tensor parallel rank.
