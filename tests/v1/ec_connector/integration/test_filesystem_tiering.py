@@ -8,7 +8,7 @@ tier. The second server starts with an empty CPU tier, recovers the filesystem
 index, and must promote the same encoding through the existing CPU-to-GPU load
 path, including concurrent requests for the same image.
 
-Run on one CUDA GPU with::
+Run on one CUDA or XPU GPU with::
 
     .venv/bin/python -m pytest -q -s \
       tests/v1/ec_connector/integration/test_filesystem_tiering.py
@@ -147,8 +147,11 @@ def test_filesystem_entry_survives_restart_and_is_promoted(
     capfd: pytest.CaptureFixture[str],
     request_count: int,
 ) -> None:
-    if not current_platform.is_cuda() or current_platform.device_count() < 1:
-        pytest.skip("Requires one CUDA GPU")
+    if (
+        not (current_platform.is_cuda() or current_platform.is_xpu())
+        or current_platform.device_count() < 1
+    ):
+        pytest.skip("Requires one CUDA or XPU GPU")
 
     cache_root = tmp_path / "encoder-cache"
     common = _server_args(cache_root)
@@ -204,9 +207,8 @@ def test_filesystem_entry_survives_restart_and_is_promoted(
     assert "encoder-cache filesystem load failed" not in combined_logs.lower()
 
 
-def test_cache_reset_during_filesystem_read_keeps_request_running(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def reset_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     if not current_platform.is_cuda() or current_platform.device_count() < 1:
         pytest.skip("Requires one CUDA GPU")
 
@@ -217,6 +219,7 @@ def test_cache_reset_during_filesystem_read_keeps_request_running(
         "prompt": "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
         "Describe this image briefly.<|im_end|>\n<|im_start|>assistant\n",
         "multi_modal_data": {"image": _image()},
+        "multi_modal_uuids": {"image": [_ITEM_UUID]},
     }
     params = SamplingParams(max_tokens=16, temperature=0, seed=0)
     llm = LLM(
@@ -231,16 +234,24 @@ def test_cache_reset_during_filesystem_read_keeps_request_running(
     )
     [first] = llm.generate(prompt, params, use_tqdm=False)
     _wait_for_entries(cache_root)
-    llm.reset_encoder_cache()
+    return llm, prompt, params, first
+
+
+def test_cache_reset_during_filesystem_read_keeps_request_running(reset_case) -> None:
+    llm, prompt, params, first = reset_case
+    engine = llm.llm_engine
+    client: Any = engine.engine_core
+    core = client.engine_core
+    scheduler = core.scheduler.ec_connector.connector_scheduler
+    # Evict only the CPU copy so the request starts a filesystem read.
+    scheduler._filesystem.drain()
+    scheduler._tiering_manager.poll()
+    scheduler._cache.reset()
 
     # Adding the request submits the filesystem read; reset before its completion
     # is handled. has_pending() would poll and could consume a fast read.
-    engine = llm.llm_engine
     engine.add_request("reset-during-read", prompt, params)
-    client: Any = engine.engine_core
-    core = client.engine_core
-    manager = core.scheduler.ec_connector.connector_scheduler._tiering_manager
-    assert manager._pending_reads
+    assert scheduler._tiering_manager._pending_reads
     core.pause_scheduler(mode="keep", clear_cache=True)
     core.resume_scheduler()
 
@@ -252,3 +263,24 @@ def test_cache_reset_during_filesystem_read_keeps_request_running(
     [output] = [o for o in outputs if o.finished]
     assert isinstance(output, RequestOutput)
     assert output.outputs[0].text == first.outputs[0].text
+
+
+def test_cache_reset_recomputes_after_weight_update(reset_case) -> None:
+    llm, prompt, params, first = reset_case
+
+    def zero_projection(model):
+        import torch
+
+        with torch.no_grad():
+            for merger in [model.visual.merger, *model.visual.deepstack_merger_list]:
+                for param in merger.linear_fc2.parameters():
+                    param.zero_()
+
+    llm.apply_model(zero_projection)
+    llm.reset_encoder_cache()
+    [repeated] = llm.generate(prompt, params, use_tqdm=False)
+    # A fresh identifier forces recomputation with the updated weights.
+    fresh = {**prompt, "multi_modal_uuids": {"image": ["fresh-image"]}}
+    [reference] = llm.generate(fresh, params, use_tqdm=False)
+    assert reference.outputs[0].token_ids != first.outputs[0].token_ids
+    assert repeated.outputs[0].token_ids == reference.outputs[0].token_ids
