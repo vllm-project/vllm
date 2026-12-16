@@ -59,19 +59,21 @@ class Sampler:
         self.use_fp64_gumbel = use_fp64_gumbel
 
         self.req_states = req_states
-        self.sampling_states = SamplingStates(max_num_reqs, vocab_size)
+        self.sampling_states = SamplingStates(
+            max_num_reqs, vocab_size, vllm_config.speculative_config
+        )
 
         lp_req_state = LogitsProcRequestState.from_request_state(req_states)
         self.penalties_state = PenaltiesState(vllm_config, lp_req_state)
-        self.logit_bias_state = LogitBiasState(vllm_config, lp_req_state)
-        self.bad_words_state = BadWordsState(vllm_config, lp_req_state)
+        logit_bias_state = LogitBiasState(vllm_config, lp_req_state)
+        bad_words_state = BadWordsState(vllm_config, lp_req_state)
 
         # List order is pipeline order: bias adds, penalties scale, so the
         # two do not commute.
         self.logits_processors: list[LogitsProcessor] = [
-            self.logit_bias_state,
+            logit_bias_state,
             self.penalties_state,
-            self.bad_words_state,
+            bad_words_state,
             *custom_logits_processors,
         ]
 
@@ -108,29 +110,6 @@ class Sampler:
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
         if self.trace_replay_state is not None:
             self.trace_replay_state.add_request(req_idx, sampling_params)
-
-    def target_only_sampling_transforms(self, idx_mapping_np: np.ndarray) -> np.ndarray:
-        """Per-request mask of sampling transforms the draft sampler ignores.
-
-        Draft sampling copies temperature and seed only. The target still
-        applies allowed_token_ids, logit_bias, penalties, bad_words, min_p,
-        top_k, top_p, and thinking-budget constraints, which biases
-        accept/reject labels relative to the draft features. Those
-        observations must not update the shared acceptance estimator.
-        """
-        states = self.sampling_states
-        mask = (
-            self.logit_bias_state.use_logit_bias[idx_mapping_np]
-            | self.penalties_state.use_penalty[idx_mapping_np]
-            | (self.bad_words_state.num_bad_words.np[idx_mapping_np] > 0)
-            | (states.min_p.np[idx_mapping_np] != 0.0)
-            | (states.top_k.np[idx_mapping_np] != states.vocab_size)
-            | (states.top_p.np[idx_mapping_np] != 1.0)
-        )
-        if self.thinking_budget_state.enabled:
-            thinking = self.thinking_budget_state.use_thinking_budget[idx_mapping_np]
-            mask = mask | thinking
-        return mask
 
     def apply_staged_writes(self) -> None:
         self.sampling_states.apply_staged_writes()
@@ -211,11 +190,12 @@ class Sampler:
         # (seq_len < prefill_len) which aren't done prefilling and produce no
         # output token. num_rejected is always 0 here (one logit per request).
         num_sampled, num_rejected = get_num_sampled_and_rejected(
-            input_batch.seq_lens.new_ones(input_batch.num_reqs),
+            input_batch.seq_lens.new_empty(input_batch.num_reqs),
             input_batch.seq_lens,
             input_batch.cu_num_logits,
             input_batch.idx_mapping,
             self.req_states.prefill_len.gpu,
+            single_token=True,
         )
 
         sampling_mask_tensors = None
@@ -255,11 +235,22 @@ class Sampler:
         seq_lens_upper_bound_np: np.ndarray,
         skip_top_k_top_p: bool = False,
     ) -> torch.Tensor:
-        if not np.any(self.needs_logits_processing[idx_mapping_np]):
+        needs_processing = np.any(self.needs_logits_processing[idx_mapping_np])
+        if not needs_processing and not (
+            envs.VLLM_BATCH_INVARIANT and self.logprobs_mode in PROCESSED_LOGPROBS_MODES
+        ):
             return logits
 
-        # Copy logits to a new FP32 tensor.
-        logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+        # Copy logits to a new FP32 tensor. It must be contiguous even for one
+        # row: Triton specializes the sampling kernels on the row stride. Under
+        # batch invariance, processed logprobs take this copy even when nothing
+        # is processed, since the logprob kernel sums FP32 and BF16 inputs in a
+        # different order.
+        logits = torch.empty_like(
+            logits, dtype=torch.float32, memory_format=torch.contiguous_format
+        ).copy_(logits)
+        if not needs_processing:
+            return logits
 
         ctx = LogitsContext(
             expanded_idx_mapping=expanded_idx_mapping,
@@ -318,8 +309,8 @@ class Sampler:
             seq_lens_upper_bound_np,
             skip_top_k_top_p=True,
         )
-        top_k, top_p, has_topp_only_rows = self.sampling_states.get_top_k_top_p(
-            expanded_idx_mapping, idx_mapping_np, logits.shape[-1]
+        top_k, top_p = self.sampling_states.get_top_k_top_p(
+            expanded_idx_mapping, idx_mapping_np
         )
         # Don't use a fused sampler if no requests use top_k/top_p, if there are
         # any greedy requests or per-request seeds, or if post-processed
@@ -341,7 +332,6 @@ class Sampler:
             pos,
             top_k,
             top_p,
-            has_topp_only_rows,
             use_fused_sampler,
         )
 
@@ -353,7 +343,6 @@ class Sampler:
         pos: torch.Tensor,
         top_k: torch.Tensor | None,
         top_p: torch.Tensor | None,
-        has_topp_only_rows: bool,
         use_fused_sampler: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if use_fused_sampler:
@@ -364,9 +353,7 @@ class Sampler:
             else:  # Use XPU sampler
                 sampled, _ = xpu_sample(processed_logits, top_k, top_p)
         else:
-            processed_logits = apply_top_k_top_p(
-                processed_logits, top_k, top_p, has_topp_only_rows=has_topp_only_rows
-            )
+            processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
             sampled = gumbel_sample(
                 processed_logits,
                 expanded_idx_mapping,

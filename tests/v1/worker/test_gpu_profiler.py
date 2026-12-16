@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 import os
+import subprocess
+import sys
 import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -27,7 +29,7 @@ from vllm.profiler.wrapper import (
     create_worker_profiler,
     validate_worker_profiler_config,
 )
-from vllm.v1.core.sched.output import CachedRequestData
+from vllm.v1.core.sched.output import CachedRequestData, IterationDetails
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.worker.gpu_worker import Worker
 from vllm.v1.worker.xpu_worker import XPUWorker
@@ -654,6 +656,7 @@ class TestIsUriPath:
             ("s3://bucket/path", True),
             ("hdfs://cluster/path", True),
             ("abfs://container/path", True),
+            ("az://container/path", True),
             ("http://example.com/path", True),
             ("https://example.com/path", True),
             # Local paths - should return False
@@ -696,6 +699,7 @@ class TestAnnotateProfile:
             scheduled_new_reqs=[ctx_req],
             scheduled_cached_reqs=cached,
             num_scheduled_tokens={"ctx1": 4, "gen1": 1},
+            iteration_details=IterationDetails(1, 4, 1, 1),
         )
 
         Worker.annotate_profile(worker, sched)
@@ -716,13 +720,9 @@ class TestAnnotateProfile:
         worker = MagicMock()
         worker.profiler.should_annotate = False
 
-        with patch(
-            "vllm.v1.worker.gpu_worker.compute_iteration_details"
-        ) as compute_iteration_details:
-            context = Worker.annotate_profile(worker, scheduler_output=None)
+        context = Worker.annotate_profile(worker, scheduler_output=None)
 
         worker.profiler.step.assert_called_once_with()
-        compute_iteration_details.assert_not_called()
         worker.profiler.annotate_context_manager.assert_not_called()
         assert isinstance(context, nullcontext)
 
@@ -1406,3 +1406,36 @@ def test_proton_cuda_graph_replay_attribution_on_gpu(tmp_path, context, output_f
     finally:
         wrapper.shutdown()
     assert not list(tmp_path.glob(".proton_cuda_graph_session*"))
+
+
+_CHILD_PROFILE = """
+import vllm  # noqa: F401  # runs vllm.env_override before torch
+import torch
+from torch.profiler import ProfilerActivity, profile
+
+x = torch.randn(256, 256, device="cuda")
+with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+    x @ x
+    torch.cuda.synchronize()
+print(sum(e.device_type == torch.autograd.DeviceType.CUDA for e in prof.events()))
+"""
+
+
+@pytest.mark.skipif(
+    not current_platform.is_rocm() or bool(os.environ.get("ROCP_TOOL_LIBRARIES")),
+    reason="ROCm only, and torch.profiler has to be the only rocprofiler tool",
+)
+def test_rocm_profiler_sees_child_gpu_kernels():
+    """After this process uses the GPU, rocprofiler-sdk exports
+    ROCPROFILER_REGISTER_LIBRARY; a child process's GPU kernels must still
+    reach torch.profiler (see env_override)."""
+    torch.ones(1, device="cuda").sum().item()
+    # No env=: rocprofiler-sdk exports the variable via setenv(), not os.environ.
+    result = subprocess.run(
+        [sys.executable, "-c", _CHILD_PROFILE],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert int(result.stdout.split()[-1]) > 0

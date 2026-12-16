@@ -9,7 +9,7 @@ use futures::StreamExt as _;
 use tracing_subscriber::EnvFilter;
 use vllm_chat::{
     AssistantBlockKind, AssistantMessageExt as _, ChatEvent, ChatLlm, ChatMessage, ChatRequest,
-    ChatRole, SamplingParams, load_model_backends,
+    ChatRole, ModelRegistry, SamplingParams, load_model_backends, register_builtin_models,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, TransportMode};
 use vllm_llm::EngineCoreLlm;
@@ -49,7 +49,9 @@ fn init_tracing() {
 async fn main() -> Result<()> {
     init_tracing();
     let args = Args::parse();
-    let loaded = load_model_backends(&args.model, Default::default())
+    let mut registry = ModelRegistry::new();
+    registry.register(register_builtin_models);
+    let loaded = load_model_backends(&args.model, Default::default(), &registry)
         .await
         .with_context(|| format!("failed to load backends for {}", args.model))?;
     let text_backend = loaded.text_backend;
@@ -73,6 +75,7 @@ async fn main() -> Result<()> {
         model_name: args.model.clone(),
         client_index: CLIENT_INDEX,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     })
     .await
     .context("failed to connect to external vLLM engine")?;

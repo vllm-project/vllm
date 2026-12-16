@@ -4,7 +4,9 @@
 import numpy as np
 import torch
 
-from vllm.v1.worker.gpu.spec_decode.speculator import select_estimator_observations
+from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
+    select_estimator_observations,
+)
 
 
 def test_select_estimator_observations_keeps_unmasked_rows():
