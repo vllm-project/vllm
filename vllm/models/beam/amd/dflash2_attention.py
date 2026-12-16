@@ -36,6 +36,10 @@ from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 from .dflash2_attention_ops import dflash2_split_kv_attention, split_kv_workspace
 
@@ -43,7 +47,6 @@ from .dflash2_attention_ops import dflash2_split_kv_attention, split_kv_workspac
 # layers run back to back on one stream, so reuse is safe.
 _MIN_WORKSPACE_ROWS = 16384
 _KV_CACHE_DTYPES: list[CacheDType] = ["auto", "bfloat16", "fp8", "fp8_e4m3"]
-_workspaces: dict[tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
 
 def _get_workspace_rows(
@@ -61,10 +64,13 @@ def _get_workspace_rows(
 def _workspace(
     rows: int, num_heads: int, head_size: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    key = (device, rows, num_heads, head_size)
-    if key not in _workspaces:
-        _workspaces[key] = split_kv_workspace(rows, num_heads, head_size, device)
-    return _workspaces[key]
+    if not is_workspace_manager_initialized():
+        return split_kv_workspace(rows, num_heads, head_size, device)
+    # Reserve dedicated storage at model load, before graphs capture its addresses.
+    return current_workspace_manager().get_persistent_resource(
+        ("beam_dflash2_split_kv", device, rows, num_heads, head_size),
+        lambda: split_kv_workspace(rows, num_heads, head_size, device),
+    )
 
 
 @dataclass

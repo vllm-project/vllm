@@ -107,7 +107,6 @@ def _default_dflash_attention_backend(
             "Beam DFlash2 split-KV attention does not support this configuration "
             "(%s); falling back to automatic backend selection.",
             ", ".join(reasons),
-            scope="process",
         )
         return None
     return BeamDFlash2AttentionBackend

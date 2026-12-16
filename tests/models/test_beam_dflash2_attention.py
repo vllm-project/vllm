@@ -109,6 +109,20 @@ def test_dflash_metadata_builder_can_be_constructed():
     assert builder.vllm_config is config
 
 
+def test_dflash_workspace_is_reused_after_manager_lock():
+    from vllm.models.beam.amd.dflash2_attention import _workspace
+    from vllm.v1.worker import workspace
+
+    device = torch.device("cpu")
+    workspace.init_workspace_manager(device)
+    try:
+        buffers = _workspace(16, 5, 128, device)
+        workspace.lock_workspace()
+        assert _workspace(16, 5, 128, device) is buffers
+    finally:
+        workspace.reset_workspace_manager()
+
+
 def _reference(q, kv, query_start_loc, seq_lens, block_table, scale, window, causal):
     num_heads, head_size = q.shape[1], q.shape[2]
     page_size, num_kv_heads = kv.shape[2], kv.shape[1]
