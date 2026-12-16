@@ -11,7 +11,7 @@ import contextlib
 import fcntl
 import hashlib
 import os
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from functools import wraps
 from typing import TYPE_CHECKING, Concatenate, ParamSpec, TypeVar
 
@@ -160,7 +160,7 @@ class SharedCPUBlockPool(BlockPool):
             fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
 
     @contextlib.contextmanager
-    def locked(self) -> Iterator[None]:
+    def locked(self) -> Generator[None]:
         if self._lock_depth:
             yield
             return
@@ -247,9 +247,13 @@ class SharedCPUBlockPool(BlockPool):
         return super()._maybe_evict_cached_block(block)
 
     def _insert_block_hash(
-        self, key: BlockHashWithGroupId, block: KVCacheBlock, num_tokens: int | None
+        self,
+        block_hash_with_group_id: BlockHashWithGroupId,
+        block: KVCacheBlock,
+        num_tokens: int | None,
     ) -> None:
         with self.locked():
+            key = block_hash_with_group_id
             slot = block.block_id
             assert self._start < slot < self._end
             if self.cached_block_hash_to_block.contain(key, slot):
@@ -315,6 +319,9 @@ class SharedCPUBlockPool(BlockPool):
             self._header[0] += 1
             self._versions[owned] = self._header[0]
             self._refresh_hashes()
+            # Requeue slots released by peers before marking the queue uncached.
+            self._sync_peer_pins()
+            self.free_block_queue.reset_cached_head()
             if self.enable_kv_cache_events:
                 self.kv_event_queue.append(AllBlocksCleared())
             return True

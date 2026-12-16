@@ -224,12 +224,9 @@ def _shared_dp_dma_process(
                 )
             )
             worker.wait_for_save()
-            deadline = time.monotonic() + 20
-            while worker._pending_store_event_indices:
-                worker.get_finished(set())
-                assert time.monotonic() < deadline
-                time.sleep(0.001)
             worker.clear_connector_metadata()
+            completion = _wait_for_store(connector)
+            assert completion.completed_store_events == {iteration: 1}
             with pool.locked():
                 pool._insert_block_hash(
                     BlockHashWithGroupId(bytes([rank, iteration]) * 18),
@@ -259,11 +256,11 @@ def _shared_dp_dma_process(
                 )
             )
             worker.start_load_kv()
+            worker.clear_connector_metadata()
             deadline = time.monotonic() + 20
-            while worker._pending_load_event_indices:
-                worker.get_finished(set())
+            while (received := connector.get_finished(set())[1]) is None:
                 assert time.monotonic() < deadline
-                time.sleep(0.001)
+            assert received == {"peer-replay"}
             for layer, gpu in enumerate(gpu_caches.values()):
                 assert torch.all(
                     gpu[1] == 31 + (1 - rank) + layer * 10 + iteration
@@ -271,7 +268,6 @@ def _shared_dp_dma_process(
                 assert torch.all(gpu[0] == 31 + rank + layer * 10 + iteration).item()
                 assert torch.all(gpu[2:] == 31 + rank + layer * 10).item()
             pool.free_blocks([source, *pressure])
-            worker.clear_connector_metadata()
             group.barrier()
             assert pool.get_num_free_blocks() == 3
     finally:
