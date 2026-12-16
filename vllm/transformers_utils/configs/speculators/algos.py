@@ -128,20 +128,14 @@ def update_lilicorr(config_dict: dict, pre_trained_config: dict) -> None:
     if not isinstance(block_size, int) or block_size < 2:
         raise ValueError("LiLiCorr config must provide a block_size of at least 2.")
     dflash_config["block_size"] = block_size
+    dflash_config.update(
+        {
+            key: value
+            for key, value in config_dict.items()
+            if key.startswith("lilicorr_")
+        }
+    )
     dflash_config["lilicorr_enabled"] = True
-
-    defaults = {
-        "lilicorr_candidate_topk": 8,
-        "lilicorr_hidden_size": 1024,
-        "lilicorr_factor_dim": 1024,
-        "lilicorr_num_layers": 2,
-        "lilicorr_num_heads": 8,
-        "lilicorr_mlp_ratio": 2.0,
-        "lilicorr_logit_scale": 8.0,
-        "lilicorr_vector_eps": 1e-4,
-    }
-    for key, default in defaults.items():
-        dflash_config[key] = config_dict.get(key, default)
 
 
 @register_speculator("dspine")
