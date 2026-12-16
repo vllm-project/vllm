@@ -102,8 +102,11 @@ def create_humming_locks(device: torch.device | str) -> torch.Tensor:
     device_index = device.index
     if device_index is None:
         device_index = torch.accelerator.current_device_index()
+    # Stream-K needs up to two locks per resident warpgroup: wave merging can
+    # double the CTA groups, and each output warpgroup owns a lock per tile.
+    # An SM holds at most 16 warpgroups (2048 threads).
     return torch.zeros(
-        num_compute_units(device_index) * 8,
+        num_compute_units(device_index) * 32,
         dtype=torch.int32,
         device=device,
     )
