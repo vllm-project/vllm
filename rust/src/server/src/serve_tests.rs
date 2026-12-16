@@ -6,7 +6,7 @@
 //! engine-core connection it makes itself.
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -147,6 +147,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),
         media_access: Default::default(),
+        media_concurrency: NonZeroUsize::MIN,
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,
         max_logprobs: None,
         api_server_options: ApiServerOptions {
