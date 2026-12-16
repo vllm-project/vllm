@@ -115,6 +115,34 @@ def _jit_unspecialized(kernel: Callable) -> Any:
     return triton.jit(do_not_specialize=runtime)(kernel)
 
 
+_COMPILED: dict[tuple, Any] = {}
+
+
+def _launch(kernel: Any, grid: tuple[int, ...], *args: Any, **constants: Any) -> None:
+    """`kernel[grid](*args, **constants)` without Triton's JIT dispatch, which
+    costs 2 to 5 us of host time per launch on GB300. `kernel` is
+    `_jit_unspecialized`, so one binary per set of constexprs and argument
+    types holds for every value; it is compiled once and launched directly."""
+    key = (kernel, *constants.values(), *map(_arg_key, args))
+    compiled = _COMPILED.get(key)
+    if compiled is None:
+        compiled = kernel.warmup(*args, grid=grid, **constants)
+        _COMPILED[key] = compiled
+    compiled[grid + (1,) * (3 - len(grid))](*args)
+
+
+def _arg_key(arg: Any) -> Any:
+    """What Triton types an argument by: a tensor's dtype, an integer's width
+    (i32 or i64, by value), a tuple's elements."""
+    if isinstance(arg, torch.Tensor):
+        return arg.dtype
+    if isinstance(arg, tuple):
+        return tuple(map(_arg_key, arg))
+    if isinstance(arg, int):
+        return -(2**31) <= arg < 2**31
+    return type(arg)
+
+
 def _odd_encoded(values: Iterable[int]) -> tuple[int, ...]:
     """`values` (all positive) as tuple arguments in one specialization class.
     Triton specializes a tuple's elements whatever `do_not_specialize` says,
@@ -838,7 +866,7 @@ class GdpReplayTrackers:
             BLOCK=block,
         )
         grid = (triton.cdiv(padded, block),)
-        _plan_step_kernel[grid](*args, **constants)
+        _launch(_plan_step_kernel, grid, *args, **constants)
 
     def commit_sampled(
         self,
@@ -858,12 +886,19 @@ class GdpReplayTrackers:
         if self.base.numel() == 0 or num_rows == 0:
             return
         if publish is None:
-            _commit_sampled_kernel[(triton.cdiv(num_rows, _COMMIT_BLOCK),)](
-                num_sampled, num_rows, *self._tracker_args(), **_COMMIT_CONSTANTS
+            _launch(
+                _commit_sampled_kernel,
+                (triton.cdiv(num_rows, _COMMIT_BLOCK),),
+                num_sampled,
+                num_rows,
+                *self._tracker_args(),
+                **_COMMIT_CONSTANTS,
             )
             return
         # One program lists the rows to publish in plan order.
-        _commit_publish_kernel[(1,)](
+        _launch(
+            _commit_publish_kernel,
+            (1,),
             num_sampled,
             publish.idx_mapping,
             publish.num_computed_tokens,
@@ -906,7 +941,9 @@ class GdpReplayTrackers:
             )
             moves[-1] = 0
         fixed = (len(self.layers), self.base.numel())
-        _migrate_select_kernel[(1,)](
+        _launch(
+            _migrate_select_kernel,
+            (1,),
             idx_mapping,
             num_rows,
             src_cols,
@@ -918,8 +955,14 @@ class GdpReplayTrackers:
             **_MIGRATE_CONSTANTS,
         )
         pages = self._page_metadata()
-        _migrate_copy_kernel[(pages.size(1), _MIGRATE_TILES)](
-            moves, *fixed, pages, pages.size(1), **_COPY_CONSTANTS
+        _launch(
+            _migrate_copy_kernel,
+            (pages.size(1), _MIGRATE_TILES),
+            moves,
+            *fixed,
+            pages,
+            pages.size(1),
+            **_COPY_CONSTANTS,
         )
 
     def _group_tables(self, block_tables: Sequence[torch.Tensor]) -> list[torch.Tensor]:
