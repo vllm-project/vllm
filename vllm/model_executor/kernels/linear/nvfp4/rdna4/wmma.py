@@ -4,6 +4,8 @@
 """Fused NVFP4 decode and wave32 FP8 WMMA on RDNA 4."""
 
 from collections.abc import Callable
+from dataclasses import astuple
+from functools import lru_cache
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -11,9 +13,7 @@ import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu, llvm, scf
 
-from vllm.utils.math_utils import cdiv
-
-from .config import NVFP4_GROUP_SIZE, NvFp4GemmConfig
+from .config import NVFP4_GROUP_SIZE, NvFp4GemmConfig, interleave_local_k
 
 
 def _lookup(word):
@@ -45,12 +45,12 @@ def _decode_word(word):
     return decoded
 
 
-def _scale_value(byte):
+def _scale_value(word, byte=0):
     return fx.Float32(
         llvm.call_intrinsic(
             fx.Float32.ir_type,
             "llvm.amdgcn.cvt.f32.fp8",
-            [byte.ir_value(), fx.Int32(0).ir_value()],
+            [word.ir_value(), fx.Int32(byte).ir_value()],
             [],
             [],
         )
@@ -87,11 +87,15 @@ def _chunk_bits(width):
     return 3 if width == 64 else 4
 
 
-def _stage_layout(tile, mode, width):
+def _stage_layout(tile, mode, width, vector=8):
     if fx.const_expr(not _uses_xor(mode, width)):
         return tile
     bits = _chunk_bits(width)
-    xor = fx.static(fx.SwizzleType.get(bits, 3, 4))
+    # XOR whole copy atoms within each 128-byte span.
+    if fx.const_expr(vector == 16):
+        xor = fx.static(fx.SwizzleType.get(bits - 1, 4, 3))
+    else:
+        xor = fx.static(fx.SwizzleType.get(bits, 3, 4))
     layout = fx.make_composed_layout(xor, 0, tile.layout)
     return fx.make_view(fx.get_iter(tile), layout)
 
@@ -204,6 +208,75 @@ def _create_staging_views(
     return a_group_staging_view, b_group_staging_view
 
 
+def _short_qkv(config, n, k):
+    return (
+        config.group_tile_m == 64
+        and config.group_tile_n == 64
+        and config.stage_k == 128
+        and config.waves_per_group_n == 4
+        and config.right_cache_modifier == 5
+        and 4096 < n < 8192
+        and k == 2048
+    )
+
+
+def _packed_lds_scales(config, n, k, fence):
+    """Use aligned words for four K16 scales on selected WMMA tiles."""
+    if config.group_tile_m == 128:
+        return fence == "pair"
+    if config.group_tile_m != 64 or config.right_in_registers:
+        return False
+    if config.workgroup_split_k == 2:
+        return (
+            fence == "scale" and config.stage_k == 64 and 6144 < n <= 7168 and k >= 3072
+        )
+    if config.stage_k != 128 or config.group_tile_n != 64:
+        return False
+    if config.waves_per_group_n == 2:
+        return fence == "pair"
+    # Match the cache policies for a single row tile.
+    if _short_qkv(config, n, k):
+        return True
+    if config.right_cache_modifier != (5 if n >= 24576 else 1):
+        return False
+    if config.split_k == 2:
+        return k >= 6144
+    return 3072 <= k <= 8192 and (5120 < n <= 12288 or n >= 24576)
+
+
+def _fence_wmma(config, n, k):
+    """Choose the scheduling boundary within a K16 step at compile time."""
+    # Keep two K16 steps together on full-height, unsplit QKV and MLP tiles.
+    if (
+        config.group_tile_m == 128
+        and config.group_tile_n == 64
+        and config.stage_k == 128
+        and config.split_k == 1
+        and config.right_cache_modifier == 5
+        and (
+            (6144 <= n <= 8192 and 3840 <= k <= 4352)
+            or (n > 8192 and 3072 <= k <= 5120)
+        )
+    ):
+        return "pair"
+    if config.right_cache_modifier != 1 or config.split_k != 1:
+        return None
+    rows = config.group_tile_m
+    if rows == 64 and config.workgroup_split_k == 2:
+        return "scale"
+    if config.stage_k != 128 or config.group_tile_n != 64:
+        return None
+    if rows in (32, 48) and 5120 <= n <= 8192 and 3840 <= k <= 8192:
+        return "wmma"
+    if rows == 64:
+        if n == 8192 and config.waves_per_group_m == 2:
+            if k % 2048 or (k >= 14336 and k % 8192):
+                return "pair"
+        elif 5120 < n <= 12288 and 4096 <= k <= 8192 and k % 1024 == 0:
+            return "read"
+    return None
+
+
 def _paired_tile(rows, cols, depth, waves_m, waves_n, unroll, reg_a, buffers):
     """Choose the global-to-LDS copy width before lowering the kernel."""
     # A pair spans K32 and stays within one column. Require full copy rounds.
@@ -217,16 +290,21 @@ def _paired_tile(rows, cols, depth, waves_m, waves_n, unroll, reg_a, buffers):
         return True
     # K128 keeps both operands in LDS and needs one full round per pair.
     return (
-        (rows, cols, depth) == (128, 64, 128)
-        and (waves_m, waves_n) == (2, 2)
+        (rows, cols, depth, waves_m, waves_n)
+        in (
+            (80, 64, 128, 1, 4),
+            (96, 64, 128, 2, 2),
+            (128, 64, 128, 2, 2),
+            (256, 64, 128, 4, 2),
+        )
         and unroll == 1
         and not reg_a
         and buffers == 1
     )
 
 
-@flyc.kernel
-def _rdna4_nvfp4_wmma(
+@flyc.jit
+def _wmma_tile(
     a: fx.Tensor,
     b_packed: fx.Tensor,
     b_scales: fx.Tensor,
@@ -237,25 +315,28 @@ def _rdna4_nvfp4_wmma(
     counters,
     n: fx.Constexpr,
     k: fx.Constexpr,
-    *,
-    GROUP_TILE_M: fx.Constexpr,
-    GROUP_TILE_N: fx.Constexpr,
-    STAGE_K: fx.Constexpr,
-    WAVES_M: fx.Constexpr,
-    WAVES_N: fx.Constexpr,
-    WAVE_GROUPS_M: fx.Constexpr,
-    WAVE_GROUPS_N: fx.Constexpr,
-    K_UNROLL: fx.Constexpr,
-    RIGHT_CACHE_MODIFIER: fx.Constexpr,
-    LEFT_CACHE_MODIFIER: fx.Constexpr,
-    LEFT_IN_REGISTERS: fx.Constexpr,
-    RIGHT_IN_REGISTERS: fx.Constexpr,
-    LDS_MODE: fx.Constexpr,
-    GROUP_M: fx.Constexpr,
-    SPLIT_K: fx.Constexpr,
-    WORKGROUP_SPLIT_K: fx.Constexpr,
-    LDS_BUFFERS: fx.Constexpr,
+    params: fx.Constexpr,
+    block_index,
+    shared: fx.Constexpr,
 ):
+    config = NvFp4GemmConfig(*params)
+    GROUP_TILE_M = config.group_tile_m
+    GROUP_TILE_N = config.group_tile_n
+    STAGE_K = config.stage_k
+    WAVES_M = config.waves_per_group_m
+    WAVES_N = config.waves_per_group_n
+    WAVE_GROUPS_M = config.wave_groups_m
+    WAVE_GROUPS_N = config.wave_groups_n
+    K_UNROLL = config.k_unroll
+    RIGHT_CACHE_MODIFIER = config.right_cache_modifier
+    LEFT_CACHE_MODIFIER = config.left_cache_modifier
+    LEFT_IN_REGISTERS = config.left_in_registers
+    RIGHT_IN_REGISTERS = config.right_in_registers
+    LDS_MODE = config.lds_mode
+    GROUP_M = config.traversal_group_m
+    SPLIT_K = config.split_k
+    WORKGROUP_SPLIT_K = config.workgroup_split_k
+    LDS_BUFFERS = config.lds_buffers
     MMA_M, MMA_N, MMA_K = 16, 16, 16
     WAVE_GROUPS = WAVE_GROUPS_M * WAVE_GROUPS_N
     BLOCK_M = GROUP_TILE_M * WAVE_GROUPS_M
@@ -380,7 +461,7 @@ def _rdna4_nvfp4_wmma(
     block_layout = fx.make_ordered_layout(
         (SPLIT_K, GROUP_M * blocks_n, group_count), (0, 1, 2)
     )
-    block_coords = fx.idx2crd(fx.block_idx.x, block_layout)
+    block_coords = fx.idx2crd(block_index, block_layout)
     split_id = fx.get_scalar(block_coords[0])
     tile_in_group = fx.get_scalar(block_coords[1])
     first_row = fx.get_scalar(block_coords[2]) * GROUP_M
@@ -432,7 +513,6 @@ def _rdna4_nvfp4_wmma(
     )
 
     # Direct A uses the global shape model and skips LDS allocation for A.
-    shared = fx.SharedAllocator()
     a_group_staging_view, b_group_staging_view = _create_staging_views(
         a_group_global_view,
         GROUP_TILE_M,
@@ -451,8 +531,26 @@ def _rdna4_nvfp4_wmma(
         LDS_BUFFERS,
     )
 
+    # KV-A shares the K128 stage across four row waves during conversion.
+    wide_a = (
+        not LEFT_IN_REGISTERS
+        and LDS_MODE == "swizzle"
+        and STAGE_K == 128
+        and not HAS_K_TAIL
+        and not HAS_N_TAIL
+        and (
+            (GROUP_TILE_M, WAVES_M, WAVES_N) == (256, 4, 2)
+            or (
+                (WAVES_M, WAVES_N) == (2, 2)
+                and (GROUP_TILE_M == 64 or (n >= 4096 and n % 4096 != 0))
+            )
+        )
+    )
+    a_width = 16 if wide_a else 8
     if fx.const_expr(not LEFT_IN_REGISTERS):
-        a_group_staging_view = _stage_layout(a_group_staging_view, LDS_MODE, STAGE_K)
+        a_group_staging_view = _stage_layout(
+            a_group_staging_view, LDS_MODE, STAGE_K, a_width
+        )
     if fx.const_expr(not RIGHT_IN_REGISTERS):
         b_group_staging_view = _stage_layout(b_group_staging_view, LDS_MODE, STAGE_K)
 
@@ -462,9 +560,12 @@ def _rdna4_nvfp4_wmma(
     c_accum.fill(0)
 
     # Copy A from global memory into the staging registers.
-    staging_value_layout = fx.make_ordered_layout((1, 8), (1, 0))
+    staging_value_layout = fx.make_ordered_layout((1, a_width), (1, 0))
     a_gmem_load = fx.make_copy_atom(
-        fx.rocdl.BufferCopy64b(LEFT_CACHE_MODIFIER), element_type
+        fx.rocdl.BufferCopy128b(LEFT_CACHE_MODIFIER)
+        if wide_a
+        else fx.rocdl.BufferCopy64b(LEFT_CACHE_MODIFIER),
+        element_type,
     )
     if fx.const_expr(LEFT_IN_REGISTERS):
         # Allocate per-thread registers for two full A stages in WMMA layout.
@@ -476,15 +577,17 @@ def _rdna4_nvfp4_wmma(
         )
     else:
         # Cooperatively load contiguous K chunks for the selected A layout in LDS.
+        a_store = fx.make_copy_atom(fx.UniversalCopy(8 * a_width), element_type)
+        chunks = STAGE_K // a_width
         a_staging_thread_layout = fx.make_ordered_layout(
-            (THREADS_PER_GROUP // (STAGE_K // 8), STAGE_K // 8),
+            (THREADS_PER_GROUP // chunks, chunks),
             (1, 0),
         )
         a_staging_copy_tile, a_staging_copy_tv = fx.make_layout_tv(
             a_staging_thread_layout, staging_value_layout
         )
         a_staging_thread_copy = fx.make_tiled_copy(
-            copy_64b, a_staging_copy_tv, a_staging_copy_tile
+            a_store, a_staging_copy_tv, a_staging_copy_tile
         ).get_slice(thread_id_in_wave_group)
         a_staging_destination = a_staging_thread_copy.partition_D(a_group_staging_view)
         a_staging_fragment = fx.make_fragment_like(a_staging_destination)
@@ -666,6 +769,16 @@ def _rdna4_nvfp4_wmma(
             fx.rocdl.BufferCopy32b(RIGHT_CACHE_MODIFIER), fx.Uint8
         )
 
+    # Each K64 panel has four contiguous scale bytes for a column.
+    packed_scale = (
+        GROUP_TILE_M == 32
+        and STAGE_K == 64
+        and RIGHT_CACHE_MODIFIER == 1
+        and k == 2048
+        and 4608 <= n <= 12288
+        and not HAS_N_TAIL
+    )
+
     def load_repacked_registers(tile_k):
         half = thread_id_in_wave_group % 32 // 16
         for column_slot in fx.range_constexpr(B_COLUMNS_PER_THREAD):
@@ -674,6 +787,12 @@ def _rdna4_nvfp4_wmma(
                 + b_first_column
                 + column_slot * MMA_N * WAVES_N
             )
+            if fx.const_expr(packed_scale):
+                vec = fx.slice(scale_global_view, (column, (None, tile_k), 0))
+                four = fx.make_fragment_like(vec)
+                fx.copy(half_load, vec, four)
+                for r in fx.range_constexpr(4):
+                    b_register_scale_bytes[column_slot * 4 + r] = four[r]
             for scale_slot in fx.range_constexpr(B_REGISTER_SCALE_SLOTS):
                 group = tile_k * REPACKED_K_GROUPS + scale_slot
                 slot = column_slot * B_REGISTER_SCALE_SLOTS + scale_slot
@@ -689,9 +808,11 @@ def _rdna4_nvfp4_wmma(
                         fx.copy(scale_atom, scale_source, scale)
                 else:
                     fx.copy(half_load, source, word)
-                    fx.copy(scale_atom, scale_source, scale)
+                    if fx.const_expr(not packed_scale):
+                        fx.copy(scale_atom, scale_source, scale)
                 b_register_codes[slot] = word.load().bitcast(fx.Uint32)[0]
-                b_register_scale_bytes[slot] = scale[0]
+                if fx.const_expr(not packed_scale):
+                    b_register_scale_bytes[slot] = scale[0]
 
     b_lane = thread_id_in_wave_group
     if fx.const_expr(LDS_MODE == "lanes" and STAGE_K == 64 and groups_per_load == 2):
@@ -827,7 +948,7 @@ def _rdna4_nvfp4_wmma(
             fx.copy(copy_8b, a_staging_fragment, a_compute_fragment)
         else:
             fx.copy(
-                copy_64b,
+                a_store,
                 a_staging_fragment,
                 _slot_view(a_staging_destination, buffer, a_slot_stride),
             )
@@ -840,7 +961,44 @@ def _rdna4_nvfp4_wmma(
     # One K16 group contributes to one 16-column fragment at a time.
     slots_per_column = ACCUMULATOR_VALUES // B_COLUMNS_PER_THREAD
 
+    # These compiler fences leave wave synchronization to the LDS barriers.
+    fence = _fence_wmma(config, n, k)
+    # Reverse independent updates within each eight-register fragment.
+    reverse_fragment = _short_qkv(config, n, k) or (
+        RIGHT_CACHE_MODIFIER == 1
+        and (
+            GROUP_TILE_M,
+            STAGE_K,
+            WAVES_N,
+            K_UNROLL,
+        )
+        == (64, 64, 4, 2)
+    )
+
+    # On 128-row tiles, read each word on demand to shorten its lifetime.
+    packed_lds = _packed_lds_scales(config, n, k, fence)
+    preload = packed_lds and GROUP_TILE_M == 64 and B_COLUMNS_PER_THREAD > 1
+    words_per_column = REPACKED_K_GROUPS // 4
+
     def compute_stage(buffer):
+        if fx.const_expr(packed_lds):
+            scale_base = (
+                fx.get_iter(scale_stage)
+                + (staging_group + buffer * groups_per_slot) * scale_count
+            )
+        if fx.const_expr(preload):
+            scale_words = fx.make_rmem_tensor(
+                B_COLUMNS_PER_THREAD * words_per_column, fx.Int32
+            )
+            for col in fx.range_constexpr(B_COLUMNS_PER_THREAD):
+                column = b_first_column + col * MMA_N * WAVES_N
+                view = fx.make_view(
+                    scale_base + column * REPACKED_K_GROUPS,
+                    fx.make_layout(REPACKED_K_GROUPS, 1),
+                )
+                packed = view.load().bitcast(fx.Int32)
+                for w in fx.range_constexpr(words_per_column):
+                    scale_words[col * words_per_column + w] = packed[w]
         for inner_k in fx.range_constexpr(STAGE_K // MMA_K):
             if fx.const_expr(LEFT_IN_REGISTERS):
                 # Keep the three inner axes that match a_r_tile. The outer
@@ -863,22 +1021,39 @@ def _rdna4_nvfp4_wmma(
                 b_source = b_lds2reg_thread_copy.partition_S(b_mma_view)
             fx.copy(read_a, a_source, a_r_destination)
             fx.copy(read_b, b_source, b_r_destination)
+            if fx.const_expr(
+                (fence == "pair" and inner_k % 2 == 1)
+                or (fence == "read" and inner_k + 1 < STAGE_K // MMA_K)
+            ):
+                fx.rocdl.sched_barrier(0)
             for col in fx.range_constexpr(B_COLUMNS_PER_THREAD):
-                if fx.const_expr(RIGHT_IN_REGISTERS):
-                    byte = current_scales[col * REPACKED_K_GROUPS + inner_k]
+                column = b_first_column + col * MMA_N * WAVES_N
+                if fx.const_expr(packed_lds):
+                    if fx.const_expr(preload):
+                        word = scale_words[col * words_per_column + inner_k // 4]
+                    else:
+                        offset = column * REPACKED_K_GROUPS + (inner_k // 4) * 4
+                        view = fx.make_view(scale_base + offset, fx.make_layout(4, 1))
+                        word = view.load().bitcast(fx.Int32)[0]
+                    block_scale = _scale_value(fx.Int32(word), inner_k % 4)
                 else:
-                    column = b_first_column + col * MMA_N * WAVES_N
-                    byte = scale_stage[
-                        staging_group + buffer * groups_per_slot, column, inner_k
-                    ]
-                block_scale = _scale_value(fx.Uint8(byte).to(fx.Int32))
+                    if fx.const_expr(RIGHT_IN_REGISTERS):
+                        byte = current_scales[col * REPACKED_K_GROUPS + inner_k]
+                    else:
+                        byte = scale_stage[
+                            staging_group + buffer * groups_per_slot, column, inner_k
+                        ]
+                    block_scale = _scale_value(fx.Uint8(byte).to(fx.Int32))
                 piece = fx.make_rmem_tensor((8, slots_per_column // 8, 1), fx.Float32)
                 piece.fill(0)
                 b_piece = fx.make_rmem_tensor((8, 1, 1), fx.Float8E4M3FN)
                 for i in fx.range_constexpr(8):
                     b_piece[i] = b_r_tile[8 * col + i]
                 fx.gemm(mma_atom, piece, a_r_tile, b_piece, piece)
-                for item in fx.range_constexpr(slots_per_column):
+                if fx.const_expr(fence == "wmma"):
+                    fx.rocdl.sched_barrier(0)
+                for index in fx.range_constexpr(slots_per_column):
+                    item = index ^ 7 if reverse_fragment else index
                     slot = col * slots_per_column + item
                     c_accum[slot] = fx.Float32(
                         llvm.intr_fma(
@@ -888,15 +1063,24 @@ def _rdna4_nvfp4_wmma(
                         )
                     )
 
+            if fx.const_expr(fence == "scale"):
+                fx.rocdl.sched_barrier(0)
+
     # Prime one stage, then prefetch the next stage before consuming the current one.
     # Equal ceiling-counted slots cover K once. Surplus stages load zeros.
     tiles_per_split = fx.ceildiv(k, STAGE_K * SPLIT_K * WORKGROUP_SPLIT_K).value
-    initial_tile_k = (split_id * WORKGROUP_SPLIT_K + workgroup_split) * tiles_per_split
+    # Interleaved splits read adjacent K stages. LDS slots always advance
+    # by one local stage, independently of the distance between reads.
+    striped = SPLIT_K == 2 and GROUP_TILE_M in (48, 64) and WORKGROUP_SPLIT_K == 1
+    interleaved = striped or interleave_local_k(n, k, config)
+    stage_stride = SPLIT_K * WORKGROUP_SPLIT_K if interleaved else 1
+    partition = split_id * WORKGROUP_SPLIT_K + workgroup_split
+    initial_tile_k = partition if interleaved else partition * tiles_per_split
     load_stage(initial_tile_k)
     publish_stage(0)
 
     def advance(relative_tile, slot_tile):
-        load_stage(initial_tile_k + relative_tile)
+        load_stage(initial_tile_k + relative_tile * stage_stride)
         compute_stage(_lds_slot(slot_tile - 1, LDS_BUFFERS))
         if fx.const_expr(LDS_BUFFERS == 1):
             lds_barrier()
@@ -914,13 +1098,7 @@ def _rdna4_nvfp4_wmma(
         relative_tile = full_groups * K_UNROLL + tail + 1
         advance(relative_tile, relative_tile)
 
-    # Drain the last published stage.
-    compute_stage(_lds_slot(tiles_per_split - 1, LDS_BUFFERS))
-    lds_barrier()
-
-    def store_output():
-        factor = _load_multiplier(tensor_factor)
-
+    def output_scale_view():
         coordinates = fx.make_view(
             fx.make_int_tuple((0, 0)),
             fx.make_identity_layout((GROUP_TILE_M, GROUP_TILE_N)),
@@ -928,16 +1106,57 @@ def _rdna4_nvfp4_wmma(
         rows = thread_mma.partition_C(coordinates)
         # The bounded descriptor supplies zero for lanes past the last token.
         row_buffer = fx.rocdl.make_buffer_tensor(token_scales, max_size=False)
-        scales_by_row = fx.flat_divide(
-            fx.make_view(fx.get_iter(row_buffer), fx.make_layout(m, 1)), (1,)
-        )
-        load_scale = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Float32)
-        scale = fx.make_rmem_tensor(1, fx.Float32)
+        return rows, row_buffer
+
+    # Striped partitions can overlap the token reads with the last stage.
+    # A lane owns eight contiguous rows in each WMMA output fragment.
+    if fx.const_expr(striped):
+        early_factor = _load_multiplier(tensor_factor)
+        rows, row_buffer = output_scale_view()
+        scale_iter = fx.get_iter(row_buffer)
+        load_scale = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), fx.Float32)
+        scale = fx.make_rmem_tensor(2, fx.Float32)
+        row_values = fx.make_rmem_tensor(ACCUMULATOR_VALUES, fx.Float32)
+        for group in fx.range_constexpr(ACCUMULATOR_VALUES // 2):
+            row = output_group_row * GROUP_TILE_M + fx.get_scalar(rows[group * 2][0])
+            src = fx.make_view(scale_iter + row, fx.make_layout(2, 1))
+            fx.copy(load_scale, src, scale)
+            for j in fx.range_constexpr(2):
+                row_values[group * 2 + j] = scale[j]
+
+    # Drain the last published stage.
+    compute_stage(_lds_slot(tiles_per_split - 1, LDS_BUFFERS))
+    # No later stage writes to LDS. Skip the final scheduling barrier
+    # on the five-fragment wave and selected four-fragment grids.
+    skip_barrier = GROUP_TILE_M == 80 or (
+        (GROUP_TILE_M, STAGE_K, WAVES_M, WAVES_N, SPLIT_K) == (64, 128, 1, 4, 1)
+        and 5120 < n <= 14336
+        and (k >= 4096 or n > 12288)
+        and k % 512 == 0
+    )
+    if fx.const_expr(not skip_barrier):
+        lds_barrier()
+
+    def store_output():
+        if fx.const_expr(striped):
+            factor = early_factor
+        else:
+            factor = _load_multiplier(tensor_factor)
+            rows, row_buffer = output_scale_view()
+            scales_by_row = fx.flat_divide(
+                fx.make_view(fx.get_iter(row_buffer), fx.make_layout(m, 1)), (1,)
+            )
+            load_scale = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Float32)
+            scale = fx.make_rmem_tensor(1, fx.Float32)
         c_registers = fx.make_rmem_tensor(c_accum.layout, c.element_type)
         for slot in fx.range_constexpr(ACCUMULATOR_VALUES):
-            row = output_group_row * GROUP_TILE_M + fx.get_scalar(rows[slot][0])
-            fx.copy(load_scale, fx.slice(scales_by_row, (None, row)), scale)
-            c_registers[slot] = (c_accum[slot] * factor * scale[0]).to(c.element_type)
+            if fx.const_expr(striped):
+                value = row_values[slot]
+            else:
+                row = output_group_row * GROUP_TILE_M + fx.get_scalar(rows[slot][0])
+                fx.copy(load_scale, fx.slice(scales_by_row, (None, row)), scale)
+                value = scale[0]
+            c_registers[slot] = (c_accum[slot] * factor * value).to(c.element_type)
         # The MMA C plan stores into this group's selected output view.
         gmem_store_16b = fx.make_copy_atom(fx.rocdl.BufferCopy16b(), c.element_type)
         reg2gmem_copy_plan = fx.make_tiled_copy_C(gmem_store_16b, mma)
@@ -976,21 +1195,42 @@ def _rdna4_nvfp4_wmma(
         else:
             fx.copy(gmem_store_16b, reg2gmem_source, reg2gmem_dest)
 
+    # Stripe the partials in four-float vectors, so neighboring lanes
+    # access adjacent vectors in both LDS and device memory.
+    partial_shape = (4, ACCUMULATOR_VALUES // 4)
+    # On three-fragment row tiles, keep each wave's six vectors
+    # contiguous in the global split-K workspace.
+    wave_planes = GROUP_TILE_M == 48 and SPLIT_K > 1
+    stripe = 32 if wave_planes else THREADS_PER_GROUP
+    plane = fx.make_layout(partial_shape, (1, 4 * stripe))
+    copy_partial = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Float32)
+    tile_values = GROUP_TILE_M * GROUP_TILE_N
+    thread_offset = thread_id_in_wave_group * 4
+    if fx.const_expr(wave_planes):
+        wave = thread_id_in_wave_group // 32
+        thread_offset = (
+            wave * 32 * ACCUMULATOR_VALUES + thread_id_in_wave_group % 32 * 4
+        )
+
+    def publish_partial(ptr):
+        values = fx.make_rmem_tensor(partial_shape, fx.Float32)
+        for slot in fx.range_constexpr(ACCUMULATOR_VALUES):
+            values[slot] = c_accum[slot]
+        fx.copy(copy_partial, values, fx.make_view(ptr, plane))
+
+    def add_partial(ptr):
+        values = fx.make_rmem_tensor(partial_shape, fx.Float32)
+        fx.copy(copy_partial, fx.make_view(ptr, plane), values)
+        for slot in fx.range_constexpr(ACCUMULATOR_VALUES):
+            c_accum[slot] = c_accum[slot] + values[slot]
+
     def finalize_output():
         if fx.const_expr(SPLIT_K == 1):
             store_output()
         else:
-            # Publish each thread's FP32 slots to the group's distinct split plane.
-            tile_values = GROUP_TILE_M * GROUP_TILE_N
-            thread_offset = thread_id_in_wave_group * ACCUMULATOR_VALUES
-            partial_offset = (
-                flat_group_id * SPLIT_K + split_id
-            ) * tile_values + thread_offset
-            partial_view = fx.make_view(
-                fx.get_iter(partials) + partial_offset, c_accum.layout
-            )
-            copy_128b_f32 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Float32)
-            fx.copy(copy_128b_f32, c_accum, partial_view)
+            base = fx.get_iter(partials) + flat_group_id * SPLIT_K * tile_values
+            first = base + thread_offset
+            publish_partial(first + split_id * tile_values)
 
             # One counter per (output tile, thread), shared by its split-K peers.
             # AcqRel publishes this thread's stores and acquires all earlier arrivals.
@@ -1008,53 +1248,66 @@ def _rdna4_nvfp4_wmma(
             last_arrival = arrived == SPLIT_K - 1
             finalizer = scf.IfOp(last_arrival.ir_value(), [], has_else=False)
             with ir.InsertionPoint(finalizer.then_block):
-                # No polling: only the last thread for these output slots reduces.
-                c_accum.fill(0)
-                partial_registers = fx.make_fragment_like(c_accum)
-                for part in fx.range_constexpr(SPLIT_K):
-                    source_offset = (
-                        flat_group_id * SPLIT_K + part
-                    ) * tile_values + thread_offset
-                    partial_source = fx.make_view(
-                        fx.get_iter(partials) + source_offset, c_accum.layout
-                    )
-                    fx.copy(copy_128b_f32, partial_source, partial_registers)
-                    for slot in fx.range_constexpr(ACCUMULATOR_VALUES):
-                        c_accum[slot] = c_accum[slot] + partial_registers[slot]
+                # With two splits the last arrival already owns half of the sum.
+                if fx.const_expr(SPLIT_K != 2):
+                    c_accum.fill(0)
+                for part in fx.range_constexpr(1 if SPLIT_K == 2 else SPLIT_K):
+                    peer = 1 - split_id if SPLIT_K == 2 else part
+                    add_partial(first + peer * tile_values)
                 store_output()
                 scf.yield_([])
 
     if fx.const_expr(WORKGROUP_SPLIT_K > 1):
-        tile_values = THREADS_PER_GROUP * ACCUMULATOR_VALUES
-        partial_elements = WAVE_GROUPS * WORKGROUP_SPLIT_K * tile_values
+        # Split zero keeps its own partial in registers across the barrier.
+        peers = WORKGROUP_SPLIT_K - 1
         partial_storage = shared.allocate(
-            fx.Array[fx.Float32, partial_elements, 16]
+            fx.Array[fx.Float32, WAVE_GROUPS * peers * tile_values, 16]
         ).peek()
-        shared_partials = partial_storage.view(fx.make_layout(partial_elements, 1))
-        thread_offset = (
-            wave_group * WORKGROUP_SPLIT_K * tile_values
-            + thread_id_in_wave_group * ACCUMULATOR_VALUES
+        shared_partials = partial_storage.view(
+            fx.make_layout(WAVE_GROUPS * peers * tile_values, 1)
         )
-        first_partial = fx.get_iter(shared_partials) + thread_offset
-        destination = fx.make_view(
-            first_partial + workgroup_split * tile_values, c_accum.layout
-        )
-        copy_partial = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Float32)
-        fx.copy(copy_partial, c_accum, destination)
+        base = fx.get_iter(shared_partials) + wave_group * peers * tile_values
+        first_partial = base + thread_offset
+        if workgroup_split != 0:
+            publish_partial(first_partial + (workgroup_split - 1) * tile_values)
         fx.barrier(address_spaces=lds_address_spaces, scope=gpu.BarrierScope.Workgroup)
         if workgroup_split == 0:
-            c_accum.fill(0)
-            registers = fx.make_fragment_like(c_accum)
-            for part in fx.range_constexpr(WORKGROUP_SPLIT_K):
-                source = fx.make_view(
-                    first_partial + part * tile_values, c_accum.layout
-                )
-                fx.copy(copy_partial, source, registers)
-                for slot in fx.range_constexpr(ACCUMULATOR_VALUES):
-                    c_accum[slot] = c_accum[slot] + registers[slot]
+            for part in fx.range_constexpr(peers):
+                add_partial(first_partial + part * tile_values)
             finalize_output()
     else:
         finalize_output()
+
+
+@flyc.kernel
+def _rdna4_nvfp4_wmma(
+    a: fx.Tensor,
+    b_packed: fx.Tensor,
+    b_scales: fx.Tensor,
+    tensor_factor: fx.Tensor,
+    token_scales: fx.Tensor,
+    c: fx.Tensor,
+    partials,
+    counters,
+    n: fx.Constexpr,
+    k: fx.Constexpr,
+    params: fx.Constexpr,
+):
+    _wmma_tile(
+        a,
+        b_packed,
+        b_scales,
+        tensor_factor,
+        token_scales,
+        c,
+        partials,
+        counters,
+        n,
+        k,
+        params,
+        fx.block_idx.x,
+        fx.SharedAllocator(),
+    )
 
 
 @flyc.jit
@@ -1069,34 +1322,19 @@ def _launch_nvfp4_wmma(
     counters,
     n: fx.Constexpr,
     k: fx.Constexpr,
-    stream: fx.Stream = fx.Stream(None),  # noqa: B008 -- native stream default
-    *,
-    GROUP_TILE_M: fx.Constexpr,
-    GROUP_TILE_N: fx.Constexpr,
-    STAGE_K: fx.Constexpr,
-    WAVES_M: fx.Constexpr,
-    WAVES_N: fx.Constexpr,
-    WAVE_GROUPS_M: fx.Constexpr,
-    WAVE_GROUPS_N: fx.Constexpr,
-    K_UNROLL: fx.Constexpr,
-    RIGHT_CACHE_MODIFIER: fx.Constexpr,
-    LEFT_CACHE_MODIFIER: fx.Constexpr,
-    LEFT_IN_REGISTERS: fx.Constexpr,
-    RIGHT_IN_REGISTERS: fx.Constexpr,
-    LDS_MODE: fx.Constexpr,
-    GROUP_M: fx.Constexpr,
-    SPLIT_K: fx.Constexpr,
-    WORKGROUP_SPLIT_K: fx.Constexpr,
-    LDS_BUFFERS: fx.Constexpr,
+    params: fx.Constexpr,
+    stream: fx.Stream,
 ):
     m = fx.get_scalar(a.shape[0])
-    WAVE_GROUPS = WAVE_GROUPS_M * WAVE_GROUPS_N
-    BLOCK_M = GROUP_TILE_M * WAVE_GROUPS_M
-    BLOCK_N = GROUP_TILE_N * WAVE_GROUPS_N
-    THREADS_PER_GROUP = 32 * WAVES_M * WAVES_N
-    THREADS_PER_BLOCK = THREADS_PER_GROUP * WAVE_GROUPS * WORKGROUP_SPLIT_K
-    blocks_m = fx.ceildiv(m, BLOCK_M)
-    blocks_n = fx.ceildiv(n, BLOCK_N)
+    config = NvFp4GemmConfig(*params)
+    blocks_m = fx.ceildiv(m, config.block_m)
+    blocks_n = fx.ceildiv(n, config.block_n)
+    threads = (
+        config.group_threads
+        * config.wave_groups_m
+        * config.wave_groups_n
+        * config.workgroup_split_k
+    )
     _rdna4_nvfp4_wmma(
         a,
         b_packed,
@@ -1108,28 +1346,18 @@ def _launch_nvfp4_wmma(
         counters,
         n,
         k,
-        GROUP_TILE_M=GROUP_TILE_M,
-        GROUP_TILE_N=GROUP_TILE_N,
-        STAGE_K=STAGE_K,
-        WAVES_M=WAVES_M,
-        WAVES_N=WAVES_N,
-        WAVE_GROUPS_M=WAVE_GROUPS_M,
-        WAVE_GROUPS_N=WAVE_GROUPS_N,
-        K_UNROLL=K_UNROLL,
-        RIGHT_CACHE_MODIFIER=RIGHT_CACHE_MODIFIER,
-        LEFT_CACHE_MODIFIER=LEFT_CACHE_MODIFIER,
-        LEFT_IN_REGISTERS=LEFT_IN_REGISTERS,
-        RIGHT_IN_REGISTERS=RIGHT_IN_REGISTERS,
-        LDS_MODE=LDS_MODE,
-        GROUP_M=GROUP_M,
-        SPLIT_K=SPLIT_K,
-        WORKGROUP_SPLIT_K=WORKGROUP_SPLIT_K,
-        LDS_BUFFERS=LDS_BUFFERS,
+        params,
     ).launch(
-        grid=(blocks_m * blocks_n * SPLIT_K, 1, 1),
-        block=(THREADS_PER_BLOCK, 1, 1),
+        grid=(blocks_m * blocks_n * config.split_k, 1, 1),
+        block=(threads, 1, 1),
         stream=stream,
     )
+
+
+@lru_cache(maxsize=512)
+def _tile_params(config: NvFp4GemmConfig) -> tuple:
+    # FlyDSL 0.4.1 supports tuples of scalars as compile-time arguments.
+    return astuple(config)
 
 
 def packed_wmma(
@@ -1140,29 +1368,26 @@ def packed_wmma(
     token_scales: torch.Tensor,
     out: torch.Tensor,
     config: NvFp4GemmConfig,
+    counters: torch.Tensor | None = None,
 ) -> None:
     m, k = x.shape
     n = out.shape[1]
     current_stream = torch.cuda.current_stream(x.device)
-    partials, counters = None, None
+    partials = None
     if config.split_k > 1:
-        # Each op owns its scratch. The clear is captured along with the launch,
-        # so concurrent eager streams and separate graph pools cannot alias it.
-        groups = (
-            cdiv(m, config.block_m)
-            * config.wave_groups_m
-            * cdiv(n, config.block_n)
-            * config.wave_groups_n
-        )
+        groups = config.output_groups(m, n)
         partials = torch.empty(
             groups * config.split_k * config.group_tile_m * config.group_tile_n,
             dtype=torch.float32,
             device=x.device,
         )
-        counters = torch.zeros(
-            groups * config.group_threads, dtype=torch.int32, device=x.device
-        )
+        # Prepared FP8 inputs and fallback converters need a separate clear.
+        if counters is None:
+            counters = torch.zeros(
+                groups * config.group_threads, dtype=torch.int32, device=x.device
+            )
     stream = fx.Stream(current_stream)
+    params = _tile_params(config)
     key = (x.device, out.dtype, n, k, x.stride(0), config)
     compiled = _compiled_wmmas.get(key)
     if compiled is not None:
@@ -1177,6 +1402,7 @@ def packed_wmma(
             counters,
             n,
             k,
+            params,
             stream,
         )
         return
@@ -1204,24 +1430,8 @@ def packed_wmma(
         *split_args,
         n,
         k,
+        params,
         stream,
-        GROUP_TILE_M=config.group_tile_m,
-        GROUP_TILE_N=config.group_tile_n,
-        STAGE_K=config.stage_k,
-        WAVES_M=config.waves_per_group_m,
-        WAVES_N=config.waves_per_group_n,
-        WAVE_GROUPS_M=config.wave_groups_m,
-        WAVE_GROUPS_N=config.wave_groups_n,
-        K_UNROLL=config.k_unroll,
-        RIGHT_CACHE_MODIFIER=config.right_cache_modifier,
-        LEFT_CACHE_MODIFIER=config.left_cache_modifier,
-        LEFT_IN_REGISTERS=config.left_in_registers,
-        RIGHT_IN_REGISTERS=config.right_in_registers,
-        LDS_MODE=config.lds_mode,
-        GROUP_M=config.traversal_group_m,
-        SPLIT_K=config.split_k,
-        WORKGROUP_SPLIT_K=config.workgroup_split_k,
-        LDS_BUFFERS=config.lds_buffers,
     )
     if compiled is not None:
         _compiled_wmmas[key] = compiled
