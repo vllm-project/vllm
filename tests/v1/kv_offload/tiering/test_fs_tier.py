@@ -754,12 +754,9 @@ def test_store_load_roundtrip_without_o_direct(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("offsets", [[0], [0, 4, 8]])
 @pytest.mark.parametrize("load", [True, False])
-def test_python_batch_rejects_mismatched_lengths_before_io(
-    tmp_path, monkeypatch, offsets, load
-):
+def test_batch_rejects_mismatched_lengths_before_io(tmp_path, offsets, load):
     import vllm.v1.kv_offload.tiering.fs.io as io_mod
 
-    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
     paths = [tmp_path / "a", tmp_path / "b"]
     buf = memoryview(bytearray(12))
     if load:
