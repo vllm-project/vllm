@@ -6,7 +6,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vllm_engine_core_client::protocol::structured_outputs::{
-    StructuredOutputConstraint, StructuredOutputsParams,
+    StructuredOutputBackend, StructuredOutputConstraint, StructuredOutputsParams,
 };
 use vllm_parser::output_grammar::{BuiltOutputGrammar, GrammarCoverage};
 use vllm_text::TextRequest;
@@ -110,6 +110,14 @@ pub(crate) fn apply_output_grammar(
     let Some(built) = built else {
         return Ok(());
     };
+    // Lowering checks only the final constraint, so check the user's one before
+    // the grammar replaces it. Output grammars run only on xgrammar, and a
+    // composed schema must be rejected as it is on its own wire field.
+    if let Some(params) = &request.sampling_params.structured_outputs {
+        StructuredOutputBackend::Xgrammar
+            .check_supported(&params.constraint)
+            .map_err(vllm_text::Error::from)?;
+    }
     let structural_tag = StructuralTag::new(built.format).to_json_string().map_err(|error| {
         Error::OutputGrammar {
             error: Box::new(error),
