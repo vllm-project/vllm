@@ -46,7 +46,7 @@ from vllm.v1.worker.gpu.eplb_utils import draft_model_supports_eplb
     [
         ("dspark", "deepseek_v4", False, True, True, True),
         ("dspark", "deepseek_v41", False, True, True, True),
-        ("dspark", "deepseek_v41", True, True, True, False),
+        ("dspark", "deepseek_v41", True, True, True, True),
         ("dspark", "deepseek_v41", False, False, True, False),
         ("dspark", "deepseek_v41", False, True, False, False),
         ("eagle3", "deepseek_v41", False, True, False, False),
