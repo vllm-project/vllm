@@ -1,16 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Unit tests for MiniMax-M3 VL preprocessing (sglang-aligned size spec).
+"""Unit tests for MiniMax-M3 VL preprocessing (sglang-aligned size spec) and
+for the video data parser.
 
-These exercise the vendored processor directly (no checkpoint / GPU needed) and
-pin the `compute_aligned_size` / `resolve_max_long_side_pixel` contract
-against the sglang reference algorithm
-(`python/sglang/srt/multimodal/processors/minimax_m3_vl.py`).
+The processor tests exercise the vendored processor directly (no checkpoint /
+GPU needed) and pin the `compute_aligned_size` / `resolve_max_long_side_pixel`
+contract against the sglang reference algorithm
+(`python/sglang/srt/multimodal/processors/minimax_m3_vl.py`). The data parser
+tests build a real processing context, so they need the model's config and
+tokenizer (no weights).
 """
 
+import numpy as np
 import pytest
 import torch
 
+from vllm.models.minimax_m3.common.mm_preprocess import MiniMaxM3VLProcessingInfo
 from vllm.transformers_utils.processors.minimax_m3 import (
     MIN_SHORT_SIDE_PIXEL,
     MiniMaxM3VLImageProcessor,
@@ -18,6 +23,8 @@ from vllm.transformers_utils.processors.minimax_m3 import (
     compute_aligned_size,
     resolve_max_long_side_pixel,
 )
+
+from ...utils import build_model_context
 
 FACTOR = 28  # patch_size * merge_size
 PATCH_SIZE = 14
@@ -158,3 +165,43 @@ def test_video_volume_cap_raises_by_default():
     video = torch.randint(0, 255, (700, 3, 672, 672), dtype=torch.uint8)
     with pytest.raises(ValueError, match="max_total_pixels"):
         proc.preprocess(videos=[video], return_tensors="pt")
+
+
+# --------------------------------------------------------------------------- #
+# Data parser: per-frame timestamp metadata must survive the processor cache
+# --------------------------------------------------------------------------- #
+_LOADER_META = {
+    "total_num_frames": 120,
+    "fps": 30.0,
+    "duration": 4.0,
+    "frames_indices": [0, 30, 60, 90],
+}
+
+
+@pytest.fixture(scope="module")
+def processing_info() -> MiniMaxM3VLProcessingInfo:
+    ctx = build_model_context("MiniMaxAI/MiniMax-M3")
+    return MiniMaxM3VLProcessingInfo(ctx)
+
+
+def _reparse_first_video(info: MiniMaxM3VLProcessingInfo, mm_data):
+    # Mirrors BaseMultiModalProcessor._get_cache_missing_items: a cache miss
+    # takes the parsed item back out and parses it again.
+    items = info.parse_mm_data(mm_data)["video"]
+    return info.parse_mm_data({"video": [items[0]]}, validate=False)["video"]
+
+
+def test_data_parser_keeps_loader_metadata_through_cache_miss(processing_info):
+    frames = np.zeros((4, 28, 28, 3), dtype=np.uint8)
+    reparsed = _reparse_first_video(
+        processing_info, {"video": [(frames, _LOADER_META)]}
+    )
+    assert reparsed.metadata == [_LOADER_META]
+
+
+def test_data_parser_accepts_videos_without_metadata(processing_info):
+    # Bare frame arrays and profiling dummies carry no metadata. They must still
+    # parse (as timestamp-free videos) rather than be rejected.
+    frames = np.zeros((4, 28, 28, 3), dtype=np.uint8)
+    reparsed = _reparse_first_video(processing_info, {"video": [frames]})
+    assert reparsed.metadata == [{}]
