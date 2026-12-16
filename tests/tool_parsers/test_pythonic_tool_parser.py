@@ -192,9 +192,18 @@ def test_tool_call(
         'broken(fmt="),", x=)',
         "broken(x=),",
         "broken(x=), later()",
+        "get_time(timezone=), f(x=09),",
+        "bad, get_time(timezone=),",
+        "f(x=1) for x in y,",
+        "f(x='\x00'),",
         "broken(x=[1, 2})",
         "broken(x=UTC)",
         "broken(x={b'key': 1})",
+        "get_time(timezone=='UTC'), f(x=)",
+        "get_time('UTC'), f(x=)",
+        "get_time(**{'timezone': 'UTC'}), f(x=)",
+        "get_time(x=1, x=2), f(x=)",
+        "get_time(x=1e400), f(x=)",
     ],
 )
 def test_completed_call_before_malformed_call(
@@ -209,11 +218,12 @@ def test_completed_call_before_malformed_call(
 
 
 @pytest.mark.parametrize("parser_name", ["pythonic", "llama4_pythonic"])
+@pytest.mark.parametrize("tail", ["broken(x=), f()", "broken(x=), f(x=09),"])
 def test_completed_calls_before_malformed_middle_call(
-    parser_name: str, default_tokenizer: TokenizerLike
+    parser_name: str, tail: str, default_tokenizer: TokenizerLike
 ):
     parser = ToolParserManager.get_tool_parser(parser_name)(default_tokenizer)
-    text = f"[{SIMPLE_FUNCTION_OUTPUT}, {MORE_TYPES_FUNCTION_OUTPUT},\nbroken(x=), f()]"
+    text = f"[{SIMPLE_FUNCTION_OUTPUT}, {MORE_TYPES_FUNCTION_OUTPUT},\n{tail}]"
     if parser_name == "llama4_pythonic":
         text = f"<|python_start|>{text}<|python_end|>"
     result = run_tool_extraction_streaming(
