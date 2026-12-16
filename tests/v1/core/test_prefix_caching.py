@@ -8041,3 +8041,76 @@ def test_sparse_swa_load_backs_the_rows_before_its_hit():
     assert free_blocks - manager.block_pool.get_num_free_blocks() == (
         num_full_attention_blocks + len(backed)
     )
+
+
+def test_kv_cache_manager_encapsulation_helpers():
+    null_blk = KVCacheBlock(block_id=0, is_null=True)
+    hashed_0 = KVCacheBlock(block_id=1)
+    hashed_0.set_block_hash(make_block_hash_with_group_id(BlockHash(b"h0"), 0))
+    unhashed_1 = KVCacheBlock(block_id=2)
+    hashed_2 = KVCacheBlock(block_id=3)
+    hashed_2.set_block_hash(make_block_hash_with_group_id(BlockHash(b"h2"), 1))
+    blocks = KVCacheBlocks(blocks=([null_blk, hashed_0, unhashed_1], [hashed_2]))
+    assert blocks.get_num_hashed_blocks_per_group() == (1, 1)
+
+    block_size = 16
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=block_size * 2,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float16,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                _mamba_layer(
+                    block_size=block_size * 2,
+                    shapes=((2, 2),),
+                    dtypes=(torch.float32,),
+                    enable_prefix_caching=True,
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+
+    initial_free = manager.get_num_free_blocks()
+    assert initial_free == 31
+    assert manager.hash_block_size == block_size
+    assert manager.group_block_sizes == (32, 32)
+    assert manager.enable_partial_hash_hits is True
+
+    req = make_request("r0", list(range(64)), block_size, sha256)
+    assert manager.get_request_remaining_blocks(req) > 0
+    allocated = manager.allocate_slots(req, 32)
+    assert allocated is not None
+    req.num_computed_tokens = 32
+    assert manager.get_num_free_blocks() < initial_free
+
+    fa_bid = manager.get_block_ids(req.request_id)[0][0]
+    assert manager.has_cached_block(req.block_hashes[1], 0) is True
+    assert manager.has_cached_block(BlockHash(b"missing"), 0) is False
+    assert manager.get_num_cached_tokens_per_group(req) == (32, 32)
+
+    # Deferred block return round-trip.
+    popped = manager.pop_blocks_for_free(req)
+    assert popped
+    manager.free_blocks(reversed(popped))
+    assert manager.get_num_free_blocks() == initial_free
+
+    # Block-ID refcount pinning round-trip.
+    manager.touch_block_ids([fa_bid])
+    assert manager.get_num_free_blocks() == initial_free - 1
+    manager.free_block_ids([fa_bid])
+    assert manager.get_num_free_blocks() == initial_free
