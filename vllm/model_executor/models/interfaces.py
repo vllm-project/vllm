@@ -104,6 +104,8 @@ MambaStateShapes: TypeAlias = (
         tuple[int, int],
         tuple[int],
     ]
+    # Mamba2 with an 8-bit SSM state scale page and/or ReplaySSM rings.
+    | tuple[tuple[int, ...], ...]
 )
 
 
@@ -857,19 +859,6 @@ class SupportsPP(Protocol):
         MRO of your model class.
     """
 
-    pp_intermediate_tensors_are_sequence_sharded: bool = False
-    """Whether hidden states and residuals cross PP stages as each TP rank's
-    sequence-parallel rows.
-
-    When True, TP rank r sends rows [r * c, (r + 1) * c) of its stage's padded
-    batch, c = cdiv(padded tokens, TP), directly to TP rank r of the next stage,
-    without TP slicing or all-gather; the receiving stage reads them as its own
-    rows, so every stage must pad a batch alike. Other intermediate tensors,
-    such as aux hidden states for the speculator, carry every token. Set before
-    model loading completes; this describes the PP boundary layout, not whether
-    the model uses sequence parallelism internally.
-    """
-
     make_empty_intermediate_tensors: _MakeEmptyIntermediateTensors
     """Called when PP rank > 0 for profiling purposes."""
 
@@ -954,8 +943,7 @@ def _supports_pp_attributes(model: type[object] | object) -> bool:
     if isinstance(model, type):
         return SupportsPP in model.__mro__ or isinstance(model, _SupportsPPType)
 
-    # The optional boundary layout must not exclude existing structural models.
-    return isinstance(model, _SupportsPPType)
+    return isinstance(model, SupportsPP)
 
 
 def _supports_pp_inspect(model: type[object] | object) -> bool:
@@ -964,19 +952,6 @@ def _supports_pp_inspect(model: type[object] | object) -> bool:
         return False
 
     return supports_kw(model_forward, "intermediate_tensors")
-
-
-def pp_tensors_are_sequence_sharded(model: nn.Module) -> bool:
-    """Whether the model sets
-    `SupportsPP.pp_intermediate_tensors_are_sequence_sharded`.
-
-    The module that builds the intermediate tensors decides their layout, so
-    the flag counts on any submodule; a wrapper need not forward it.
-    """
-    return any(
-        getattr(module, "pp_intermediate_tensors_are_sequence_sharded", False)
-        for module in model.modules()
-    )
 
 
 @runtime_checkable
@@ -1382,7 +1357,15 @@ class SupportsRealtime(Protocol):
         audio_stream: AsyncGenerator[np.ndarray, None],
         input_stream: asyncio.Queue[list[int]],
         model_config: "ModelConfig",
-    ) -> AsyncGenerator["PromptType", None]: ...
+        language: str | None = None,
+        request_prompt: str = "",
+    ) -> AsyncGenerator["PromptType", None]:
+        """Turn the session's audio stream into prompts for the engine.
+
+        `language` and `request_prompt` are the `language` and `prompt` set in
+        the realtime `session.update`.
+        """
+        ...
 
 
 @overload
@@ -1431,6 +1414,13 @@ class SupportsTranscription(Protocol):
     `get_language_detection_prompt` and
     `parse_language_detection_output` and
     `get_language_token_ids`.
+    """
+
+    supports_temperature_fallback: ClassVar[bool] = False
+    """
+    Enables the HF/OpenAI Whisper temperature fallback for greedy transcription:
+    retry at increasing temperatures when the output looks degenerate (high
+    gzip compression ratio or low average logprob).
     """
 
     no_space_languages: ClassVar[set[str]] = {"ja", "zh"}
@@ -1489,6 +1479,23 @@ class SupportsTranscription(Protocol):
                 f"Unsupported language: {language!r}.  Must be one of "
                 f"{list(cls.supported_languages.keys())}."
             )
+
+    @classmethod
+    def validate_transcript_mode(
+        cls, transcript_mode: str | None, model_config: "ModelConfig"
+    ) -> str | None:
+        """Validate the transcript style of a transcription request (e.g.
+        `"verbatim"` keeps fillers and repetitions, `"clean"` removes them)
+        and return the mode to use, filling in the model's default when the
+        request leaves it out. Models that support modes override this; the
+        others reject an explicit mode.
+        """
+        if transcript_mode is not None:
+            raise ValueError(
+                f"{cls.__name__} does not support transcript_mode "
+                f"(got {transcript_mode!r})."
+            )
+        return None
 
     @classmethod
     def get_speech_to_text_config(
@@ -1622,7 +1629,7 @@ def supports_transcription(
 
 
 @runtime_checkable
-class SpeculativeDraftModel(Protocol):
+class SpeculativeDraftModel(Protocol):  # unref: ignore[unused-class]
     """The interface of a speculative decoding draft model which declares the
     speculator it's for. This is read through the model registry, so that it's
     available without importing the model.
@@ -1707,6 +1714,8 @@ class EagleModelMixin:
     start_layer: int
     end_layer: int
     aux_hidden_state_layers: tuple[int, ...] = ()
+    # Dtype of the aux hidden-state taps; None means the model dtype.
+    aux_hidden_state_dtype: ClassVar[torch.dtype | None] = None
     supports_aux_hidden_states_over_pp: ClassVar[bool] = False
     AUX_HIDDEN_STATE_KEY: ClassVar[str] = "aux_hidden_states_"
     _aux_slot_base_cached: int = 0

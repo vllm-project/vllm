@@ -152,25 +152,6 @@ def test_registry_supports_hc_sp(model_arch, supported):
     assert model_info.supports_hc_sp is supported
 
 
-@pytest.mark.parametrize(
-    "model_arch,may_use",
-    [
-        # Its checkpoint has no MTP embedding, so under PP it needs the target's.
-        ("DeepSeekV4MTPModel", True),
-        # Not an EAGLE-capable model, so it never declares the attribute.
-        ("OPTForCausalLM", False),
-    ],
-)
-def test_registry_may_use_target_embed(model_arch, may_use):
-    """A drafter opts in to sharing the target's input embedding; under PP the
-    last rank then keeps a copy of it for the drafter."""
-    if model_arch == "DeepSeekV4MTPModel" and not current_platform.is_cuda():
-        pytest.skip("Only the NVIDIA DeepSeek-V4 MTP opts in")
-    model_info = ModelRegistry._try_inspect_model_cls(model_arch)
-    assert model_info is not None
-    assert model_info.may_use_target_embed is may_use
-
-
 @create_new_process_for_each_test()
 @pytest.mark.parametrize(
     "model_arch",
@@ -391,39 +372,3 @@ def test_hf_registry_coverage():
         "Please add the following architectures to "
         f"`tests/models/registry.py`: {untested_archs}"
     )
-
-
-def test_structural_pp_model_does_not_require_boundary_layout_attribute():
-    from vllm.model_executor.models.interfaces import supports_pp
-
-    class StructuralPPModel:
-        supports_pp = True
-
-        def make_empty_intermediate_tensors(self, batch_size, dtype, device):
-            raise NotImplementedError
-
-        def forward(self, input_ids, positions, *, intermediate_tensors):
-            return intermediate_tensors
-
-    assert supports_pp(StructuralPPModel)
-    assert supports_pp(StructuralPPModel())
-    assert not hasattr(
-        StructuralPPModel(), "pp_intermediate_tensors_are_sequence_sharded"
-    )
-
-
-def test_pp_sequence_shard_layout_is_read_through_wrappers():
-    from torch import nn
-
-    from vllm.model_executor.models.interfaces import pp_tensors_are_sequence_sharded
-
-    class Decoder(nn.Module):
-        pp_intermediate_tensors_are_sequence_sharded = True
-
-    class Wrapper(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.language_model = Decoder()
-
-    assert pp_tensors_are_sequence_sharded(Wrapper())
-    assert not pp_tensors_are_sequence_sharded(nn.Linear(1, 1))

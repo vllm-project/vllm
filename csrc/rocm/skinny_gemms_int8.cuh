@@ -224,12 +224,12 @@ __global__ void wvSplitK_int8_hf_sml_(
 #endif  // defined(__HIP__GFX1X__)
 
 template <int N>
-torch::Tensor wvSplitK_int8_impl(VLLM_SKINNY_INT8_SIG) {
-  TORCH_CHECK(on_gfx1x(), "wvSplitK_int8 supports gfx11/gfx12 only");
-  TORCH_CHECK(in_a.dim() == 2 && in_b.dim() == 2,
-              "Weight and activation must be 2-D, got ", in_a.sizes(), " and ",
-              in_b.sizes());
-  TORCH_CHECK(
+torch::stable::Tensor wvSplitK_int8_impl(VLLM_SKINNY_INT8_SIG) {
+  STD_TORCH_CHECK(on_gfx1x(), "wvSplitK_int8 supports gfx11/gfx12 only");
+  STD_TORCH_CHECK(in_a.dim() == 2 && in_b.dim() == 2,
+                  "Weight and activation must be 2-D, got ", in_a.dim(),
+                  "-D and ", in_b.dim(), "-D");
+  STD_TORCH_CHECK(
       in_a.device() == in_b.device() && in_scale.device() == in_b.device(),
       "Weight, activation and scale must be on the same device");
 
@@ -237,77 +237,88 @@ torch::Tensor wvSplitK_int8_impl(VLLM_SKINNY_INT8_SIG) {
   const auto K_in = in_b.size(1);
   const auto N_in = in_b.size(0);
   // Internal tripwire: the API unit derives N from the same in_b.size(0).
-  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(N_in == N);
+#ifndef NDEBUG
+  STD_TORCH_CHECK(N_in == N, "N_in=", N_in, " dispatched to N=", N);
+#endif
 
-  TORCH_CHECK(in_a.dtype() == torch::kInt8, "Weight must be int8, got ",
-              in_a.dtype());
-  TORCH_CHECK(
-      in_b.dtype() == torch::kFloat16 || in_b.dtype() == torch::kBFloat16,
-      "Activation must be float16 or bfloat16, got ", in_b.dtype());
-  TORCH_CHECK(in_a.size(1) == K_in, "Weight K (", in_a.size(1),
-              ") must match activation K (", K_in, ")");
-  TORCH_CHECK(K_in % 16 == 0, "K must be divisible by 16, got ", K_in);
+  STD_TORCH_CHECK(in_a.scalar_type() == torch::headeronly::ScalarType::Char,
+                  "Weight must be int8, got ", in_a.scalar_type());
+  STD_TORCH_CHECK(
+      in_b.scalar_type() == torch::headeronly::ScalarType::Half ||
+          in_b.scalar_type() == torch::headeronly::ScalarType::BFloat16,
+      "Activation must be float16 or bfloat16, got ", in_b.scalar_type());
+  STD_TORCH_CHECK(in_a.size(1) == K_in, "Weight K (", in_a.size(1),
+                  ") must match activation K (", K_in, ")");
+  STD_TORCH_CHECK(K_in % 16 == 0, "K must be divisible by 16, got ", K_in);
   // The kernel stages activations into LDS as one dense [N, K] block.
-  TORCH_CHECK(in_b.is_contiguous(), "Activation must be contiguous");
+  STD_TORCH_CHECK(in_b.is_contiguous(), "Activation must be contiguous");
 
-  TORCH_CHECK(in_a.stride(1) == 1, "Weight rows must be contiguous");
+  STD_TORCH_CHECK(in_a.stride(1) == 1, "Weight rows must be contiguous");
   const int64_t b_row_stride = in_a.stride(0);  // int8: elements == bytes
-  TORCH_CHECK(b_row_stride >= K_in, "Weight row stride (", b_row_stride,
-              ") must be at least K=", K_in);
-  TORCH_CHECK(b_row_stride % 16 == 0,
-              "Weight row stride must be a multiple of 16, got ", b_row_stride);
-  TORCH_CHECK(std::in_range<int>(b_row_stride), "Weight row stride (",
-              b_row_stride, ") exceeds int range");
+  STD_TORCH_CHECK(b_row_stride >= K_in, "Weight row stride (", b_row_stride,
+                  ") must be at least K=", K_in);
+  STD_TORCH_CHECK(b_row_stride % 16 == 0,
+                  "Weight row stride must be a multiple of 16, got ",
+                  b_row_stride);
+  STD_TORCH_CHECK(std::in_range<int>(b_row_stride), "Weight row stride (",
+                  b_row_stride, ") exceeds int range");
 
-  TORCH_CHECK(in_scale.dtype() == in_b.dtype(),
-              "Scale dtype must match activation dtype");
+  STD_TORCH_CHECK(in_scale.scalar_type() == in_b.scalar_type(),
+                  "Scale dtype must match activation dtype");
   // A [M] scale is per channel, a [M, K / group_size] scale per group.
-  TORCH_CHECK(
-      (in_scale.dim() == 1 || in_scale.dim() == 2) && in_scale.size(0) == M_in,
-      "Scale must be [M] or [M, K / group_size] with M = ", M_in, ", got ",
-      in_scale.sizes());
+  STD_TORCH_CHECK(in_scale.dim() == 1 || in_scale.dim() == 2,
+                  "Scale must be [M] or [M, K / group_size], got a ",
+                  in_scale.dim(), "-D tensor");
+  STD_TORCH_CHECK(in_scale.size(0) == M_in,
+                  "Scale must be [M] or [M, K / group_size] with M = ", M_in,
+                  ", got ", in_scale.size(0), " rows");
   int64_t group_size = 0;
   if (in_scale.dim() == 2) {
-    TORCH_CHECK(in_scale.size(1) > 0 && K_in % in_scale.size(1) == 0,
-                "Scale groups (", in_scale.size(1), ") must divide K=", K_in);
+    STD_TORCH_CHECK(in_scale.size(1) > 0 && K_in % in_scale.size(1) == 0,
+                    "Scale groups (", in_scale.size(1),
+                    ") must divide K=", K_in);
     group_size = K_in / in_scale.size(1);
-    TORCH_CHECK(group_size == 32, "group_size must be 32, got ", group_size);
+    STD_TORCH_CHECK(group_size == 32, "group_size must be 32, got ",
+                    group_size);
   }
-  TORCH_CHECK(in_scale.is_contiguous(), "Scale must be contiguous");
+  STD_TORCH_CHECK(in_scale.is_contiguous(), "Scale must be contiguous");
 
   const bool has_bias = in_bias.has_value() && in_bias->numel() > 0;
   if (has_bias) {
-    TORCH_CHECK(in_bias->dtype() == in_b.dtype(),
-                "Bias dtype must match activation dtype");
-    TORCH_CHECK(in_bias->device() == in_b.device(),
-                "Bias must be on the activation's device");
-    TORCH_CHECK(in_bias->dim() == 1 && in_bias->size(0) == M_in,
-                "Bias must be [M] = [", M_in, "], got ", in_bias->sizes());
-    TORCH_CHECK(in_bias->is_contiguous(), "Bias must be contiguous");
+    STD_TORCH_CHECK(in_bias->scalar_type() == in_b.scalar_type(),
+                    "Bias dtype must match activation dtype");
+    STD_TORCH_CHECK(in_bias->device() == in_b.device(),
+                    "Bias must be on the activation's device");
+    STD_TORCH_CHECK(in_bias->dim() == 1 && in_bias->size(0) == M_in,
+                    "Bias must be [M] = [", M_in, "], got a ", in_bias->dim(),
+                    "-D tensor of ", in_bias->numel(), " elements");
+    STD_TORCH_CHECK(in_bias->is_contiguous(), "Bias must be contiguous");
   }
 
   const int max_lds_len = LDS_SIZE / 2;
-  TORCH_CHECK(K_in * N_in <= max_lds_len, "K*N exceeds LDS capacity: K=", K_in,
-              " N=", N_in, " K*N=", K_in * N_in, " max=", max_lds_len);
+  STD_TORCH_CHECK(K_in * N_in <= max_lds_len,
+                  "K*N exceeds LDS capacity: K=", K_in, " N=", N_in,
+                  " K*N=", K_in * N_in, " max=", max_lds_len);
 
-  auto out_c = torch::empty(
-      {N_in, M_in},
-      torch::TensorOptions().dtype(in_b.dtype()).device(in_b.device()));
+  auto out_c = torch::stable::empty({N_in, M_in}, in_b.scalar_type(),
+                                    std::nullopt, in_b.device());
 
   dim3 grid(CuCount);
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(in_a));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      in_a.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream(in_a.get_device_index());
 
-#define WVSPLITK_INT8_LAUNCH(_THRDS, _YTILE, _UNRL, _N, _GS)                  \
-  {                                                                           \
-    dim3 block(_THRDS, 16);                                                   \
-    int __wvPrGrp = mindiv(M_in, CuCount * _YTILE, 16);                       \
-    TORCH_CHECK(M_in % _YTILE == 0, "M must be divisible by YTILE=", _YTILE); \
-    wvSplitK_int8_hf_sml_<fptype, _THRDS, _YTILE, 16, 16, _UNRL, _N, _GS>     \
-        <<<grid, block, 0, stream>>>(K_in, M_in, wptr, aptr, sptr, biasptr,   \
-                                     cptr, __wvPrGrp, CuCount,                \
-                                     static_cast<int>(b_row_stride));         \
+#define WVSPLITK_INT8_LAUNCH(_THRDS, _YTILE, _UNRL, _N, _GS)                \
+  {                                                                         \
+    dim3 block(_THRDS, 16);                                                 \
+    int __wvPrGrp = mindiv(M_in, CuCount * _YTILE, 16);                     \
+    STD_TORCH_CHECK(M_in % _YTILE == 0,                                     \
+                    "M must be divisible by YTILE=", _YTILE);               \
+    wvSplitK_int8_hf_sml_<fptype, _THRDS, _YTILE, 16, 16, _UNRL, _N, _GS>   \
+        <<<grid, block, 0, stream>>>(K_in, M_in, wptr, aptr, sptr, biasptr, \
+                                     cptr, __wvPrGrp, CuCount,              \
+                                     static_cast<int>(b_row_stride));       \
   }
 
 #define WVSPLITK_INT8(_YTILE, _UNRL, _N)            \
@@ -325,15 +336,16 @@ torch::Tensor wvSplitK_int8_impl(VLLM_SKINNY_INT8_SIG) {
     }                                \
   }
 
-  AT_DISPATCH_REDUCED_FLOATING_TYPES(in_b.scalar_type(), "wvSplitK_int8", [&] {
+  VLLM_STABLE_DISPATCH_HALF_TYPES(in_b.scalar_type(), "wvSplitK_int8", [&] {
     using fptype = typename scalar<scalar_t>::type;
-    const int8_t* wptr = in_a.data_ptr<int8_t>();
-    const fptype* aptr = reinterpret_cast<const fptype*>(in_b.data_ptr());
-    const fptype* sptr = reinterpret_cast<const fptype*>(in_scale.data_ptr());
+    const int8_t* wptr = in_a.const_data_ptr<int8_t>();
+    const fptype* aptr = reinterpret_cast<const fptype*>(in_b.const_data_ptr());
+    const fptype* sptr =
+        reinterpret_cast<const fptype*>(in_scale.const_data_ptr());
     const fptype* biasptr =
-        has_bias ? reinterpret_cast<const fptype*>(in_bias->data_ptr())
+        has_bias ? reinterpret_cast<const fptype*>(in_bias->const_data_ptr())
                  : nullptr;
-    fptype* cptr = reinterpret_cast<fptype*>(out_c.data_ptr());
+    fptype* cptr = reinterpret_cast<fptype*>(out_c.mutable_data_ptr());
 
     int sYT = (M_in + CuCount * 4 - 1) / (CuCount * 4);
 
