@@ -59,6 +59,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     ReqMeta,
     TransferHandle,
     compute_nixl_compatibility_hash,
+    get_nixl_compatibility_factors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
@@ -616,9 +617,15 @@ class NixlBaseConnectorWorker:
         )
 
         self.kv_cache_config = kv_cache_config
+        # The whole model's groups, so a group with no layer on this stage still
+        # has a spec type.
+        global_transfer_groups = [
+            kv_cache_config.global_kv_cache_groups[group_id]
+            for group_id in kv_cache_config.transfer_group_ids
+        ]
         transfer_block_sizes = [
             group.block_size
-            for group in kv_cache_config.transfer_groups
+            for group in global_transfer_groups
             if not _is_ssm_spec(get_representative_spec_type(group))
             and not issubclass(group.manager_cls, CircularBufferManager)
         ]
@@ -973,13 +980,12 @@ class NixlBaseConnectorWorker:
         self._logical_num_blocks = getattr(self, "_logical_num_blocks", self.num_blocks)
 
         self._group_spec_types = tuple(
-            get_representative_spec_type(g)
-            for g in self.kv_cache_config.transfer_groups
+            get_representative_spec_type(g) for g in global_transfer_groups
         )
         # MLA drafts running at DCP=1 under a DCP target: a DCP peer holds
         # them in full on every rank.
         self._dcp_replicated_groups = get_dcp_replicated_group_ids(
-            self.kv_cache_config.transfer_groups
+            global_transfer_groups
         )
         # Per region, the length of its blocks.
         self.block_len_per_layer = list[int]()
@@ -1141,14 +1147,17 @@ class NixlBaseConnectorWorker:
                     self.enforce_compat_hash
                     and handshake_payload.compatibility_hash != self.compat_hash
                 ):
+                    local_factors = get_nixl_compatibility_factors(
+                        self.vllm_config,
+                        self._compat_backend_name(),
+                        transfer_mode=self._TRANSFER_MODE,
+                    )
                     raise RuntimeError(
                         f"NIXL compatibility hash mismatch. "
                         f"Local: {self.compat_hash}, "
                         f"Remote: {handshake_payload.compatibility_hash}. "
-                        f"Prefill and decode instances have incompatible "
-                        f"configurations. This may be due to: different vLLM versions,"
-                        f" models, dtypes, KV cache layouts, attention backends, etc. "
-                        f"Both instances must use identical configurations."
+                        f"Local factors: {local_factors}. "
+                        f"Compare with the remote factors logged at DEBUG. "
                         f"Disable this check using "
                         f'--kv-transfer-config \'{{"kv_connector_extra_config": '
                         f'{{"enforce_handshake_compat": false}}}}\''
