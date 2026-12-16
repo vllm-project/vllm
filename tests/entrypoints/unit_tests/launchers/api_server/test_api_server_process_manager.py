@@ -543,6 +543,7 @@ def test_rust_frontend_uses_pulled_object_storage_model(
         model=str(tmp_path),
         model_weights="s3://bucket/model",
         served_model_name=expected_served_model_name[0],
+        hf_config=SimpleNamespace(model_type="qwen3"),
     )
 
     class _FakeProc:
@@ -627,7 +628,7 @@ def test_rust_frontend_receives_decisions_read_strategy(
         runner_type=runner_type,
         architecture=architecture,
         logprobs_mode=logprobs_mode,
-        hf_config=SimpleNamespace(knowline_config=knowline_config),
+        hf_config=SimpleNamespace(model_type="qwen3", knowline_config=knowline_config),
     )
 
     class _FakeProc:
