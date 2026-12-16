@@ -42,6 +42,35 @@ EVERY = 1000
 WINDOW = 2000
 
 
+def ring_refusals(vllm_config) -> list[str]:
+    """Why `ring_expert_copies` cannot run in this deployment (every reason;
+    none when it is 0), on either path."""
+    hot = vllm_config.kernel_config.ring_expert_copies
+    if not hot:
+        return []
+    pc = vllm_config.parallel_config
+    block = EXPERTS // 8
+    reasons = []
+    if pc.tensor_parallel_size != 8 or not pc.enable_expert_parallel or hot > block:
+        reasons.append(
+            "ring_expert_copies needs TP8 with expert parallelism (at most "
+            f"{block} copies a block)"
+        )
+    if vllm_config.kernel_config.monokernel_tp_experts:
+        reasons.append(
+            "ring_expert_copies and monokernel_tp_experts exclude each other"
+        )
+    if vllm_config.model_config.hf_config.num_hidden_layers > LAYERS:
+        reasons.append(f"ring_expert_copies takes at most {LAYERS} layers")
+    if vllm_config.model_config.enable_sleep_mode:
+        # the copy region lives outside the memory pool sleep releases
+        reasons.append("ring_expert_copies: no sleep mode")
+    if vllm_config.weight_transfer_config is not None:
+        # an update rewrites the own experts, not the next rank's copies
+        reasons.append("ring_expert_copies: no weight transfer")
+    return reasons
+
+
 def pool_slots(hot: int, block: int) -> int:
     """Copy slots a rank holds for H = `hot`: H + SPARE, or the whole block
     (the full ring: every expert copied, no spare needed) once that is as

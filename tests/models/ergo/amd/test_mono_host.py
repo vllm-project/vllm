@@ -97,12 +97,13 @@ def _config(**over):
     mode = over.pop("cudagraph_mode", CUDAGraphMode.FULL_AND_PIECEWISE)
     timeout = over.pop("watchdog_timeout", 600.0)
     transfer = over.pop("weight_transfer_config", None)
+    sleep = over.pop("enable_sleep_mode", False)
     assert not over, over
     return SimpleNamespace(
         parallel_config=SimpleNamespace(**par),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(**shapes),
-            enable_sleep_mode=False,
+            enable_sleep_mode=sleep,
             quantization_config=None,
         ),
         aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
@@ -159,6 +160,24 @@ def test_the_recipe_is_served(refusals, over):
 )
 def test_unservable_deployments_are_refused(refusals, over, reason):
     got = refusals(**over)
+    assert len(got) == 1 and reason in got[0], got
+
+
+@pytest.mark.parametrize(
+    "over, reason",
+    [
+        ({"enable_expert_parallel": False}, "needs TP8 with expert parallelism"),
+        ({"weight_transfer_config": object()}, "no weight transfer"),
+        ({"enable_sleep_mode": True}, "no sleep mode"),
+    ],
+)
+def test_the_ring_is_refused_on_either_path(over, reason):
+    """The moe_experts route runs the ring without --monokernel; both paths
+    refuse through `ring_refusals`."""
+    from vllm.models.ergo.amd.ring_policy import ring_refusals
+
+    assert ring_refusals(_config(ring_expert_copies=8)) == []
+    got = ring_refusals(_config(ring_expert_copies=8, **over))
     assert len(got) == 1 and reason in got[0], got
 
 
@@ -269,20 +288,22 @@ def test_the_launch_writes_kv_of_moe_layers_after_a_moe_layer():
 
 def test_weight_reload_is_refused():
     """The launch keeps weights derived once after loading (the MXFP8 shared
-    expert, TP-sharded experts), which a reload would leave stale."""
+    expert, TP-sharded experts), and the ring keeps copies of the previous
+    rank's experts, which a reload would leave stale."""
     from vllm.model_executor.model_loader.reload.inplace import reload_weights
     from vllm.models.ergo.amd.model import ErgoForCausalLM, ErgoModel
 
     backbone = ErgoModel.__new__(ErgoModel)
     torch.nn.Module.__init__(backbone)
-    backbone.mono = None
+    backbone.mono = backbone.ring = None
     backbone.validate_weight_reload()  # before the launches are built
-    backbone.mono = object()
-    with pytest.raises(NotImplementedError, match="reloading or updating"):
-        # refused before the reload resets any layer
-        reload_weights(None, backbone, iter(()), None, True)
-    with pytest.raises(NotImplementedError, match="reloading or updating"):
-        ErgoForCausalLM.load_weights(SimpleNamespace(model=backbone), iter([]))
+    for mono, ring in ((object(), None), (None, object())):
+        backbone.mono, backbone.ring = mono, ring
+        with pytest.raises(NotImplementedError, match="reloading or updating"):
+            # refused before the reload resets any layer
+            reload_weights(None, backbone, iter(()), None, True)
+        with pytest.raises(NotImplementedError, match="reloading or updating"):
+            ErgoForCausalLM.load_weights(SimpleNamespace(model=backbone), iter([]))
 
 
 # ---------------------------------------------------------------- weights

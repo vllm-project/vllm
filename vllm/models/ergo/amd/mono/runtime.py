@@ -23,7 +23,7 @@ from vllm.config import CUDAGraphMode
 from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
-from vllm.models.ergo.amd.ring_policy import LAYERS, pool_slots
+from vllm.models.ergo.amd.ring_policy import pool_slots, ring_refusals
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 logger = init_logger(__name__)
@@ -155,17 +155,7 @@ def config_refusals(vllm_config) -> list[str]:
             "is not tested with a single graph routine (cudagraph_mode=FULL); "
             "use FULL_AND_PIECEWISE or FULL_DECODE_ONLY"
         )
-    ring = vllm_config.kernel_config.ring_expert_copies
-    if ring and (pc.tensor_parallel_size != 8 or ring > L.local(8)):
-        reasons.append(
-            f"ring_expert_copies needs TP8 (at most {L.local(8)} copies a block)"
-        )
-    if ring and vllm_config.kernel_config.monokernel_tp_experts:
-        reasons.append(
-            "ring_expert_copies and monokernel_tp_experts exclude each other"
-        )
-    if ring and hf.num_hidden_layers > LAYERS:
-        reasons.append(f"ring_expert_copies takes at most {LAYERS} layers")
+    reasons += ring_refusals(vllm_config)
     if vllm_config.kernel_config.monokernel_tp_experts and pc.tensor_parallel_size < 8:
         # the copy is the routed experts' size over the TP size, as large as the
         # expert-parallel weights themselves

@@ -534,8 +534,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         else:
             logger.warning_once(
                 "ring_expert_copies: this amd_kernels has no ring placement in "
-                "its experts kernel; the moe_experts route runs the rank's own "
-                "experts"
+                "its experts kernel (or another table layout); the moe_experts "
+                "route runs the rank's own experts"
             )
 
     def _prepare_amd_kernels(self, experts) -> None:
