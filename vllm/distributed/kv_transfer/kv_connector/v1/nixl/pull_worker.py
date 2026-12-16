@@ -211,6 +211,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # thread (this one), so we don't race on this structure.
         self._engine_last_active[engine_id] = time.perf_counter()
 
+        if (hisparse_pd := getattr(self, "hisparse_pd", None)) is not None:
+            hisparse_pd.read(req_id, meta)
+            return
+
         if any(len(group) > 0 for group in meta.local_block_ids):
             # The scheduler waits for finished_recving from *every* worker.
             # Under DCP a rank's slice can legitimately come out empty when its
@@ -557,8 +561,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         remote_block_descs_ids: np.ndarray,
         notif_agent: str,
         notif_id: bytes,
+        remote_dram_handle: int | None = None,
+        remote_desc_is_dram: np.ndarray | None = None,
+        remote_desc_pos: np.ndarray | None = None,
     ) -> None:
-        """Split a READ across the local DRAM and device descriptor lists."""
+        """Split a READ across each endpoint's DRAM and device lists."""
         desc_is_dram, desc_pos = local_descs.desc_is_dram, local_descs.desc_pos
         assert desc_is_dram is not None and desc_pos is not None
         local_dram_handle = local_descs.dram_handle
@@ -580,19 +587,42 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             (is_dram, local_dram_handle),
             (~is_dram, local_descs.handle),
         )
+        remote_reads: list[tuple[np.ndarray, int | None]] = [
+            (np.ones(len(remote_ids), dtype=bool), remote_xfer_side_handle)
+        ]
+        if remote_desc_is_dram is not None and remote_desc_pos is not None:
+            remote_is_dram = remote_desc_is_dram[remote_ids]
+            remote_reads = [
+                (remote_is_dram, remote_dram_handle),
+                (~remote_is_dram, remote_xfer_side_handle),
+            ]
+            remote_ids = remote_desc_pos[remote_ids]
         handles: list[int] = []
         try:
-            for mask, local_handle in reads:
-                if mask.any():
-                    handles.append(
-                        self.nixl_wrapper.make_prepped_xfer(
-                            "READ",
-                            local_handle,
-                            desc_pos[local_ids[mask]],
-                            remote_xfer_side_handle,
-                            remote_ids[mask],
+            for local_mask, local_handle in reads:
+                for remote_mask, remote_handle in remote_reads:
+                    mask = local_mask & remote_mask
+                    if mask.any():
+                        assert local_handle is not None and remote_handle is not None
+                        if self.hisparse_pd is not None:
+                            handles.extend(
+                                self.hisparse_pd.prepped_reads(
+                                    local_handle,
+                                    desc_pos[local_ids[mask]],
+                                    remote_handle,
+                                    remote_ids[mask],
+                                )
+                            )
+                            continue
+                        handles.append(
+                            self.nixl_wrapper.make_prepped_xfer(
+                                "READ",
+                                local_handle,
+                                desc_pos[local_ids[mask]],
+                                remote_handle,
+                                remote_ids[mask],
+                            )
                         )
-                    )
         except Exception:
             for handle in handles:
                 if not self._try_release_xfer_handle(request_id, handle):

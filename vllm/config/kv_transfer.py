@@ -13,6 +13,44 @@ KVConsumer = Literal["kv_consumer", "kv_both"]
 KVRole = Literal[KVProducer, KVConsumer]
 
 
+def hisparse_pd_enabled(kv_transfer_config: "KVTransferConfig | None") -> bool:
+    """Find the NIXL opt-in switch, including a MultiConnector child."""
+    if kv_transfer_config is None:
+        return False
+    entries: list[dict[str, Any]]
+    if kv_transfer_config.kv_connector == "MultiConnector":
+        entries = kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+    else:
+        entries = [
+            {
+                "kv_connector": kv_transfer_config.kv_connector,
+                "kv_connector_extra_config": (
+                    kv_transfer_config.kv_connector_extra_config
+                ),
+            }
+        ]
+    values = [
+        entry.get("kv_connector_extra_config", {}).get("hisparse_pd", False)
+        for entry in entries
+        if entry.get("kv_connector")
+        in ("NixlConnector", "NixlPullConnector", "NixlPushConnector")
+    ]
+    if any(type(value) is not bool for value in values):
+        raise ValueError("hisparse_pd must be a boolean")
+    if any(values) and kv_transfer_config.kv_connector == "MultiConnector":
+        names = [
+            "NixlConnector"
+            if entry.get("kv_connector") == "NixlPullConnector"
+            else entry.get("kv_connector", "")
+            for entry in entries
+        ]
+        if sorted(names) != ["HiSparseConnector", "NixlConnector"]:
+            raise ValueError(
+                "hisparse_pd requires only NixlConnector and HiSparseConnector"
+            )
+    return any(values)
+
+
 def hisparse_host_pool_gib(
     kv_transfer_config: "KVTransferConfig | None",
 ) -> float | None:
