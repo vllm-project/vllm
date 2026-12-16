@@ -33,6 +33,9 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
     UnfinalizedMoEOutput,
     route_major_moe_output,
 )
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    resolve_default_moe_activation_key,
+)
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
 )
@@ -279,8 +282,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self.n_physical_experts = num_experts + self.n_redundant_experts
         self.top_k = config.num_experts_per_tok
         self.routed_scaling_factor = config.moe_routed_scaling_factor or 1.0
-        # MXFP8 runs in the monokernel; the experts here run on BF16
-        # activations, its higher-precision fallback (`oracle.mxfp4`)
+        # The stock experts run BF16 activations, the higher-precision fallback
+        # of MXFP8 (`oracle.mxfp4`); the amd_kernels routes and the monokernel
+        # run MXFP8.
         if user_activation_override("moe", vllm_config)[0] not in (
             None,
             kMxfp8Dynamic,
@@ -321,10 +325,20 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             router_logits_dtype=torch.float32,
             enable_eplb=enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
+            # The reference runs its MXFP8 and MXFP4 experts on MXFP8
+            # activations.
+            qat_activation_key=kMxfp8Dynamic if is_prequant_experts else None,
             # Pre-quantized experts are stored `[E, out, in]`, others `[E, in, out]`.
             is_fused_checkpoint_transposed=not is_prequant_experts,
         )
         routed_experts = self.experts.routed_experts
+        # The amd_kernels MoE routes run MXFP8 activations.
+        self.mxfp8_activations = (
+            resolve_default_moe_activation_key(
+                routed_experts.moe_config.qat_activation_key
+            )
+            == kMxfp8Dynamic
+        )
         quant_method = routed_experts.quant_method
         if getattr(quant_method, "experts_cls", None) is AiterMxfp4Experts:
             quant_method.experts_cls = ErgoAiterMxfp4Experts
@@ -455,6 +469,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         moe_parallel = self.experts.routed_experts.moe_config.moe_parallel_config
         if not isinstance(experts, ErgoAiterMxfp4Experts):
             reason = f"{type(experts).__name__} experts, not AITER MXFP4"
+        elif not self.mxfp8_activations:
+            reason = "the routed activations resolve to BF16, not MXFP8"
         elif moe_parallel.use_all2all_kernels:
             # the route takes the rank's own tokens only: no dispatch / combine
             reason = "data or context parallel experts (all-to-all dispatch)"

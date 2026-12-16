@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ergo's amd_kernels routes on gfx950 with `amd_kernels`: the weights
-`shared_ffn` computes on, and the packed `wo` the projection route computes
-on."""
+`shared_ffn` computes on, the packed `wo` the projection route computes on,
+and the activations the routed experts run on."""
+
+import json
 
 import pytest
 import torch
@@ -166,3 +168,91 @@ def test_wo_reads_the_packed_weight(default_vllm_config, rows):
     ref = (x.double() @ w.double().t()).float()
     out = akr.wo_proj(layer, x).float()
     assert (out - ref).norm() <= 4e-3 * ref.norm()
+
+
+def _relu2_norm_experts_ready() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    try:
+        import aiter  # noqa: F401
+        import amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8  # noqa: F401
+    except ImportError:
+        return False
+    return on_gfx950()
+
+
+@pytest.mark.skipif(
+    not _relu2_norm_experts_ready(), reason="needs gfx950, aiter, amd_kernels"
+)
+@pytest.mark.parametrize("activation", ["unset", "null"])
+@override_parallel_groups(SingleRankGroup())
+def test_routed_experts_follow_the_moe_activation(
+    default_vllm_config, monkeypatch, tmp_path, activation
+):
+    """One rank's 32 MXFP4 routed experts at the checkpoint's shapes, against
+    float64 on the same BF16 inputs: an unset `moe.activation` runs the
+    declared MXFP8 default, an explicit `null` BF16 activations, whose error
+    against float64 is an order of magnitude smaller."""
+    from tests.models.common.specialized_decode.reference import dequant_mxfp4
+    from tests.models.ergo.amd import mono_reference as M
+    from tests.quantization.utils import quant_config_args
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.models.ergo.amd.moe import ErgoMoE
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    rocm_aiter_ops.refresh_env_variables()
+    device = torch.device("cuda")
+    init_workspace_manager(device)
+    # the experts of one rank at EP8
+    (tmp_path / "config.json").write_text(json.dumps(M.CONFIG | {"num_experts": 32}))
+    vc = default_vllm_config
+    vc.model_config = ModelConfig(
+        str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+    )
+    if activation == "null":
+        vc.model_config.quantization_config = quant_config_args(
+            moe={"activation": None}
+        )
+    vc.quant_config = Mxfp4Config()
+    vc.kernel_config.moe_backend = "aiter"
+    config = vc.model_config.hf_config
+    with set_default_torch_dtype(torch.bfloat16), device:
+        moe = ErgoMoE(vc, config, prefix="model.layers.1.feed_forward")
+    for name, p in moe.named_parameters():
+        M._fill(name, p.data, 0)
+    routed_experts = moe.experts.routed_experts
+    w13, w13s, w2, w2s = (
+        getattr(routed_experts, n).data.view(torch.uint8).clone()
+        for n in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+    )
+    process_weights_after_loading(moe, vc.model_config, device)
+    norm_scale = routed_experts.expert_output_norm_scale.double()
+    gen = torch.Generator().manual_seed(0)
+    # a decode step and a prefill-sized one
+    for rows in (16, 600):
+        x = torch.randn(rows, config.hidden_size, generator=gen).bfloat16().cuda()
+        with set_forward_context(None, vc):
+            out, _ = moe(x)
+        ids, weights, clear = M.route(x, moe)
+        ref = torch.zeros(out.shape, dtype=torch.float64, device=device)
+        for e in range(config.num_experts):
+            r, k = (ids == e).nonzero(as_tuple=True)
+            v = (x[r].double() @ dequant_mxfp4(w13[e], w13s[e]).T).relu().square()
+            y = v @ dequant_mxfp4(w2[e], w2s[e]).T
+            y = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + config.rms_norm_eps)
+            ref.index_add_(0, r, y * norm_scale[e] * weights[r, k, None])
+        # rows whose top-8 is not near a tie route alike in both
+        assert 2 * clear.sum() >= rows
+        err = M.rel(out[clear], ref[clear])
+        assert (1e-2 < err < 1e-1) if activation == "unset" else err < 1e-2, (
+            rows,
+            err,
+        )
