@@ -277,8 +277,8 @@ def test_cache_salt_and_lora_partition_lmcache_token_keys():
     assert mixer(None, None) is None
 
 
-def test_store_and_lookup_apply_the_same_lmcache_token_binding():
-    """Scheduler lookup and worker store must emit identical token-id keys."""
+def test_lmcache_token_binding_is_deterministic():
+    """Identical media, salt, and adapter inputs yield the same modified tokens."""
     import torch
 
     from vllm.multimodal.inputs import PlaceholderRange
@@ -294,6 +294,7 @@ def test_store_and_lookup_apply_the_same_lmcache_token_binding():
         cache_salt="tenant-a",
         lora_name="adapter-a",
     )
-    lookup_tokens = apply_mm_hashes_to_token_ids(prompt.clone(), **kwargs)
-    store_tokens = apply_mm_hashes_to_token_ids(prompt.clone(), **kwargs)
-    assert torch.equal(lookup_tokens, store_tokens)
+    first = apply_mm_hashes_to_token_ids(prompt.clone(), **kwargs)
+    second = apply_mm_hashes_to_token_ids(prompt.clone(), **kwargs)
+    assert not torch.equal(first, prompt)
+    assert torch.equal(first, second)
