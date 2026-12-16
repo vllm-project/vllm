@@ -56,6 +56,8 @@ def _merge_transfer_results(dst: KVConnectorOutput, src: KVConnectorOutput) -> N
         dst.finished_recving = src.finished_recving | (dst.finished_recving or set())
     dst.failed_recving |= src.failed_recving
     dst.invalid_block_ids |= src.invalid_block_ids
+    if src.kv_checksums:
+        dst.kv_checksums = (dst.kv_checksums or []) + src.kv_checksums
     if (src_meta := src.kv_connector_worker_meta) is not None:
         dst_meta = dst.kv_connector_worker_meta
         dst.kv_connector_worker_meta = (
@@ -166,20 +168,20 @@ class ActiveKVConnector(KVConnector):
         self._mrope_position_deltas: dict[str, int] = {}
 
         # With polling, transfer results are held until an output takes them
-        # after its step's GPU work. Disabled when KV checksums are active so
-        # finished loads are always checksummed on the main stream in
-        # post_forward().
+        # after its step's GPU work.
         model_config = vllm_config.model_config
         self._polls = (
             self.kv_connector.supports_transfer_polling
-            and self.kv_checksum_worker is None
             and vllm_config.parallel_config.pipeline_parallel_size == 1
             and (model_config is None or model_config.runner_type != "pooling")
         )
         self._results_lock = threading.Lock()
         # Outputs that take held results once their GPU work is done are numbered
-        # in step order. Results are held with the first one that may take them.
-        self._held_results = deque[tuple[int, KVConnectorOutput]]()
+        # in step order. Results are held with the first one that may take them,
+        # and the copy of their KV checksums, if any.
+        self._held_results: deque[
+            tuple[int, KVConnectorOutput, KVChecksumCopy | None]
+        ] = deque()
         self._last_taker = 0
         self._last_taken = 0
         self._has_sync_loads = False
@@ -223,9 +225,11 @@ class ActiveKVConnector(KVConnector):
             self.kv_checksum_worker.bind(scheduler_output.kv_checksum_scheduled)
 
         self._has_sync_loads = scheduler_output.has_sync_kv_loads
-        if self._has_sync_loads:
-            # Leave the loads' failures to this step's post_forward().
+        if self._has_sync_loads or self.kv_checksum_worker is not None:
+            # Leave the loads' failures, or checksums that must follow this
+            # step's GPU work, to this step's post_forward().
             self._polls_paused = True
+        if self._has_sync_loads:
             # Sync loads need to run before this step's forward.
             self._start_load_kv()
         # Otherwise start the async load after forward to keep submission
@@ -289,26 +293,19 @@ class ActiveKVConnector(KVConnector):
         output.kv_connector_worker_meta = (
             self.kv_connector.build_connector_worker_meta()
         )
+        kv_checksums = self._checksum(transfer_results, finished_req_ids, output)
         if self._polls:
-            self._hold_transfer_results(output)
+            self._hold_transfer_results(output, kv_checksums)
             output = KVConnectorOutput()
+        else:
+            # Every post_forward's checksums must reach an output.
+            assert self._kv_checksums is None
+            self._kv_checksums = kv_checksums
         output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
         output.kv_cache_events = self.kv_connector.get_kv_connector_kv_cache_events()
         if self._mrope_position_deltas:
             output.mrope_position_deltas = self._mrope_position_deltas
             self._mrope_position_deltas = {}
-        if self.kv_checksum_worker is not None:
-            pending = self.kv_checksum_worker.post_forward(
-                transfer_results, finished_req_ids
-            )
-            if pending:
-                # Every post_forward's checksums must reach an output.
-                assert self._kv_checksums is None
-                # Copied on their own event, so other outputs do not wait for them.
-                self._kv_checksums = KVChecksumCopy(
-                    pending, current_stream(), self._output_copy_stream
-                )
-                output.kv_checksums = [self._kv_checksums.record]
         if not defer_finalize:
             self.kv_connector.clear_connector_metadata()
         return output
@@ -322,6 +319,26 @@ class ActiveKVConnector(KVConnector):
             return
         self.kv_connector.wait_for_save()
         self.kv_connector.clear_connector_metadata()
+
+    def _checksum(
+        self,
+        results: "KVConnectorTransferResults",
+        finished_req_ids: set[str],
+        output: KVConnectorOutput,
+    ) -> KVChecksumCopy | None:
+        """Queue the KV checksums of these results and this step's sends, and
+        add their record to `output`."""
+        if self.kv_checksum_worker is None:
+            return None
+        pending = self.kv_checksum_worker.post_forward(results, finished_req_ids)
+        if not pending:
+            return None
+        # Copied on their own event, so other outputs do not wait for them.
+        kv_checksums = KVChecksumCopy(
+            pending, current_stream(), self._output_copy_stream
+        )
+        output.kv_checksums = [kv_checksums.record]
+        return kv_checksums
 
     def add_kv_checksums(
         self, output: ModelRunnerOutput | AsyncModelRunnerOutput
@@ -358,9 +375,9 @@ class ActiveKVConnector(KVConnector):
     def poll(self) -> None:
         try:
             with torch.inference_mode():
-                results = self._build_transfer_output(
-                    self.kv_connector.get_transfer_results(set())
-                )
+                transfer_results = self.kv_connector.get_transfer_results(set())
+                results = self._build_transfer_output(transfer_results)
+                kv_checksums = self._checksum(transfer_results, set(), results)
                 if not results.is_empty():
                     # Metadata may also record these completions; the scheduler
                     # needs both in the same output.
@@ -374,7 +391,7 @@ class ActiveKVConnector(KVConnector):
         finally:
             # From the end of a poll, so that slow polls don't run back to back.
             self._next_poll_time = time.monotonic() + _POLL_INTERVAL_S
-        self._hold_transfer_results(results)
+        self._hold_transfer_results(results, kv_checksums)
 
     def _build_transfer_output(
         self, results: "KVConnectorTransferResults"
@@ -386,21 +403,28 @@ class ActiveKVConnector(KVConnector):
             invalid_block_ids=self.kv_connector.get_block_ids_with_load_errors(),
         )
 
-    def _hold_transfer_results(self, results: KVConnectorOutput) -> None:
-        # Failures are held with their requests' completions, so the scheduler
-        # never sees a load finish before learning that it failed.
+    def _hold_transfer_results(
+        self, results: KVConnectorOutput, kv_checksums: KVChecksumCopy | None
+    ) -> None:
+        # Failures and KV checksums are held with their requests' completions, so
+        # the scheduler never sees a load finish before them.
         if results.is_empty():
             return
         with self._results_lock:
-            # Failed sync loads must be reported with this step's output. Later
-            # results must not overtake them.
+            # Failed sync loads must be reported with this step's output, and
+            # checksums, which follow this step's GPU work, by no earlier one.
+            # Later results must not overtake them.
             first_taker = self._held_results[-1][0] if self._held_results else 0
-            if self._has_sync_loads:
+            if self._has_sync_loads or kv_checksums is not None:
                 first_taker = self._last_taker
             if self._held_results and self._held_results[-1][0] == first_taker:
-                _merge_transfer_results(self._held_results[-1][1], results)
+                _, held, held_checksums = self._held_results[-1]
+                _merge_transfer_results(held, results)
+                # Copies are ordered on one stream: the last covers the others.
+                kv_checksums = kv_checksums or held_checksums
+                self._held_results[-1] = (first_taker, held, kv_checksums)
             else:
-                self._held_results.append((first_taker, results))
+                self._held_results.append((first_taker, results, kv_checksums))
 
     def transfer_results_taker(self) -> Callable[[ModelRunnerOutput], None] | None:
         # Warmup outputs are never collected.
@@ -426,14 +450,22 @@ class ActiveKVConnector(KVConnector):
                 self._polls_paused = True
             elif self._last_taken < self._last_taker:
                 return
-            else:
-                taker = self._last_taker
-            while self._held_results and self._held_results[0][0] <= taker:
-                _, held = self._held_results.popleft()
+            last = self._last_taker if taker is None else taker
+            kv_checksums = None
+            while self._held_results and self._held_results[0][0] <= last:
+                _, held, held_checksums = self._held_results.popleft()
+                # Copies are ordered on one stream: the last covers the others.
+                kv_checksums = held_checksums or kv_checksums
                 if output.kv_connector_output is None:
                     output.kv_connector_output = held
                 else:
                     _merge_transfer_results(output.kv_connector_output, held)
+        if taker is None:
+            # On the model thread: add_kv_checksums() leaves the wait to the
+            # output's reader.
+            self._kv_checksums = kv_checksums
+        elif kv_checksums is not None:
+            kv_checksums.copy_event.synchronize()
 
     def set_disabled(self, disabled: bool) -> None:
         # Ensure that layer-wise connector hooks aren't called when disabled.

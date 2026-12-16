@@ -335,7 +335,7 @@ def _decisions_read_strategy(model_config: "ModelConfig | None") -> str | None:
     generates = getattr(model_config, "runner_type", None) == "generate"
     tasks = (strategy.task,) if generates == (strategy.task == "generate") else ()
     try:
-        select_read_strategy(model_config, tasks)
+        strategy = select_read_strategy(model_config, tasks)
     except ValueError:
         return None
     return strategy.__name__
@@ -824,9 +824,7 @@ def report_usage_stats(
     )
 
     # CompilationMode is an IntEnum; report the name for readability in dashboards.
-    compilation_mode = (
-        compilation_config.mode.name if compilation_config.mode is not None else None
-    )
+    compilation_mode = compilation_config.mode.name
 
     # Speculative decoding fields default to None when spec decode is disabled.
     spec_decode_method = (
