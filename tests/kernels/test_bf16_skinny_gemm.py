@@ -91,6 +91,39 @@ GLM_CUTE_CASES = [
     for num_tokens, _ in spec.cute_configs
 ]
 
+
+def _warp_splitk_probe_tokens(spec: glm52_gemm.GLM52ProjectionSpec) -> set[int]:
+    """The smallest and largest M served by each planned warp split-K tactic."""
+    tokens_by_tactic: dict[glm52_gemm.WarpSplitKConfig, list[int]] = {}
+    for num_tokens, config in spec.warp_splitk_configs:
+        tokens_by_tactic.setdefault(config, []).append(num_tokens)
+    return {
+        num_tokens
+        for tokens in tokens_by_tactic.values()
+        for num_tokens in (min(tokens), max(tokens))
+    }
+
+
+# Derived from the tables, so a warp split-K row cannot be added untested.
+GLM_WARP_SPLITK_CASES = sorted(
+    (capability, spec.n, spec.k, num_tokens)
+    for capability, table in GLM_GPU_TABLES
+    for spec in table.values()
+    for num_tokens in _warp_splitk_probe_tokens(spec)
+)
+
+QWEN4_EXP_SM80_CASES = [
+    (n, k, num_tokens, config)
+    for (n, k), plans in qwen4_exp_gemm.QWEN4_EXP_SM80_GEMM_PLANS.items()
+    for num_tokens, config in plans.items()
+]
+
+QWEN4_EXP_SM89_CASES = [
+    (n, k, num_tokens, config)
+    for (n, k), plans in qwen4_exp_gemm.QWEN4_EXP_SM89_GEMM_PLANS.items()
+    for num_tokens, config in plans.items()
+]
+
 QWEN4_EXP_SM90_CASES = [
     (n, k, num_tokens, config)
     for (n, k), plans in qwen4_exp_gemm.QWEN4_EXP_SM90_GEMM_PLANS.items()
@@ -100,6 +133,12 @@ QWEN4_EXP_SM90_CASES = [
 QWEN4_EXP_SM100_CASES = [
     (n, k, num_tokens, config)
     for (n, k), plans in qwen4_exp_gemm.QWEN4_EXP_SM100_GEMM_PLANS.items()
+    for num_tokens, config in plans.items()
+]
+
+QWEN4_EXP_SM120_CASES = [
+    (n, k, num_tokens, config)
+    for (n, k), plans in qwen4_exp_gemm.QWEN4_EXP_SM120_GEMM_PLANS.items()
     for num_tokens, config in plans.items()
 ]
 
@@ -511,6 +550,7 @@ def test_glm52_low_latency_table_capability_routing(
     monkeypatch.setattr(
         glm52_gemm.shape_dynamic_skinny_gemm, "is_available", lambda: False
     )
+    monkeypatch.setattr(glm52_gemm, "_warp_splitk_module", lambda: None)
     assert glm52_gemm._low_latency_table() is expected
 
     # The MTP eh_proj is a plain nn.Linear and gets its plan from the same table.
@@ -528,6 +568,69 @@ def test_glm52_layout_rejects_nonpacked_single_row_view() -> None:
     assert single_row.stride() == multiple_rows.stride() == (144, 1)
     assert not glm52_gemm._is_supported_row_major(single_row)
     assert not glm52_gemm._is_supported_row_major(multiple_rows)
+
+
+def test_glm52_sm107_warp_splitk_rows() -> None:
+    small, large = (16, 8, 256, 16, 2), (32, 16, 256, 9, 2)
+    assert dict(glm52_gemm._warp_splitk_rows({2: small, 4: large})) == {
+        1: small,
+        2: small,
+        3: large,
+        4: large,
+    }
+    assert set(dict(glm52_gemm._warp_splitk_rows({16: small}, first_m=9))) == set(
+        range(9, 17)
+    )
+
+    covered = {}
+    for spec in glm52_gemm.GLM52_PROJECTIONS_SM107.values():
+        plan = spec.build_plan()
+        tokens_by_backend = {
+            "cute": {num_tokens for num_tokens, _ in spec.cute_configs},
+            "dsv3_fused_a": set(spec.dsv3_tokens),
+            "fi_warp_splitk": {
+                num_tokens for num_tokens, _ in spec.warp_splitk_configs
+            },
+        }
+        # Each M has one backend: a later backend must not hide another's row.
+        assert sum(map(len, tokens_by_backend.values())) == len(plan)
+        for backend, tokens in tokens_by_backend.items():
+            assert {m for m, (b, _) in plan.items() if b == backend} == tokens
+        covered[(spec.n, spec.k)] = set(plan)
+    # q_b at TP8 is the SM103 entry; the shared expert down uses cuBLAS from M=25.
+    assert covered.pop((2048, 2048)) == set(range(1, 17))
+    assert covered.pop((6144, 512)) == set(range(1, 25))
+    assert all(tokens == set(range(1, 33)) for tokens in covered.values())
+
+
+def test_glm52_warp_splitk_warmup_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+
+    kernel = glm52_gemm._WARP_SPLITK_GEMM
+    compiled: list[object] = []
+    monkeypatch.setattr(glm52_gemm, "_warp_splitk_module", lambda: object())
+    monkeypatch.setattr(kernel, "compile", compiled.append)
+    monkeypatch.setattr(
+        glm52_gemm.shape_dynamic_skinny_gemm, "is_available", lambda: False
+    )
+    o_proj = glm52_gemm.GLM52_PROJECTIONS_SM107[(6144, 4096)]
+    wk = glm52_gemm.GLM52_PROJECTIONS_SM107[(160, 6144)]
+    registry = JitWarmupRegistry(None)
+
+    with registry.activate():
+        for spec in (o_proj, wk, o_proj):
+            glm52_gemm._request_warmup(torch.bfloat16, spec)
+    registry.warmup()
+
+    # One registration per projection; M is dynamic, so one key per (N, K, tactic).
+    assert len(registry) == 2
+    planned = {
+        kernel.CompileKey(n=spec.n, k=spec.k, tactic=config)
+        for spec in (o_proj, wk)
+        for _, config in spec.warp_splitk_configs
+    }
+    assert len(compiled) == len(planned)
+    assert set(compiled) == planned
 
 
 @pytest.mark.parametrize("capability,table", GLM_GPU_TABLES, ids=GLM_GPU_TABLE_IDS)
@@ -587,6 +690,7 @@ def test_glm52_installer_maps_only_selected_unquantized_shapes(
         "is_available",
         lambda: False,
     )
+    monkeypatch.setattr(glm52_gemm, "_warp_splitk_module", lambda: None)
 
     glm52_gemm.enable_glm52_low_latency_gemm(
         root,
@@ -778,8 +882,8 @@ def test_low_latency_table_capability_routing(
 def test_qwen4_exp_hopper_plans_are_valid() -> None:
     plans = qwen4_exp_gemm.QWEN4_EXP_SM90_GEMM_PLANS
 
-    assert len(plans) == 7
-    assert sum(map(len, plans.values())) == 24
+    assert len(plans) == 18
+    assert sum(map(len, plans.values())) == 76
     assert (320, 10240) in plans
     assert (10240, 320) not in plans
     for (n, k), shape_plans in plans.items():
@@ -790,6 +894,40 @@ def test_qwen4_exp_hopper_plans_are_valid() -> None:
             assert config.static_k in (None, k)
 
 
+def test_qwen4_exp_ada_plans_are_valid() -> None:
+    plans = qwen4_exp_gemm.QWEN4_EXP_SM89_GEMM_PLANS
+
+    assert len(plans) == 7
+    assert sum(map(len, plans.values())) == 50
+    assert (64, 2048) in plans
+    assert (1024, 2048) not in plans
+    for (n, k), shape_plans in plans.items():
+        for num_tokens, config in shape_plans.items():
+            assert config.num_rows == num_tokens
+            assert config.block_size % 32 == 0
+            assert n % config.outputs_per_block == 0
+            k_tile = config.block_size * config.vector_width
+            assert k % k_tile == 0
+            assert config.static_k in (None, k)
+            if config.static_k is not None:
+                assert config.static_k >= 2 * k_tile
+
+
+def test_qwen4_exp_ampere_plans_are_valid() -> None:
+    plans = qwen4_exp_gemm.QWEN4_EXP_SM80_GEMM_PLANS
+
+    assert len(plans) == 11
+    for (n, k), shape_plans in plans.items():
+        for num_tokens, config in shape_plans.items():
+            assert config.num_rows == num_tokens
+            assert config.block_size % 32 == 0
+            assert n % config.outputs_per_block == 0
+            assert k % (config.block_size * config.vector_width) == 0
+            assert config.static_k in (None, k)
+            if config.static_k is not None:
+                assert config.static_k >= 2 * config.block_size * config.vector_width
+
+
 @pytest.mark.parametrize(
     "capability,expected_plans",
     [
@@ -797,8 +935,10 @@ def test_qwen4_exp_hopper_plans_are_valid() -> None:
         ((10, 0), qwen4_exp_gemm.QWEN4_EXP_SM100_GEMM_PLANS),
         ((9, 0), qwen4_exp_gemm.QWEN4_EXP_SM90_GEMM_PLANS),
         ((12, 1), qwen4_exp_gemm.QWEN4_EXP_SM121_GEMM_PLANS),
-        ((12, 0), {}),
-        ((8, 0), {}),
+        ((12, 0), qwen4_exp_gemm.QWEN4_EXP_SM120_GEMM_PLANS),
+        ((8, 9), qwen4_exp_gemm.QWEN4_EXP_SM89_GEMM_PLANS),
+        ((8, 0), qwen4_exp_gemm.QWEN4_EXP_SM80_GEMM_PLANS),
+        ((8, 6), {}),
     ],
 )
 def test_qwen4_exp_gemm_capability_routing(
@@ -974,6 +1114,62 @@ def test_glm_cute_selected_shapes(
     torch.testing.assert_close(output.float(), reference, rtol=2e-2, atol=2e-1)
 
 
+@pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM80_CASES)
+def test_qwen4_exp_sm80_selected_shapes(
+    n: int,
+    k: int,
+    num_tokens: int,
+    config: SkinnyGemmConfig,
+) -> None:
+    """Verify SM80 Qwen4Exp skinny GEMM configs on any SM80+ CuTe-DSL GPU."""
+    if not current_platform.is_cuda() or not current_platform.has_device_capability(80):
+        pytest.skip("SM80+ CUDA is required")
+    if not qwen4_exp_gemm.shape_dynamic_skinny_gemm.is_available():
+        pytest.skip("CuTe DSL is not available")
+    gen = torch.Generator(device="cuda").manual_seed(42 + num_tokens)
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda", generator=gen)
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda", generator=gen)
+
+    selected = qwen4_exp_gemm.QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY[(8, 0)][(n, k)][
+        num_tokens
+    ]
+    assert selected == config
+    assert qwen4_exp_gemm._runtime_ok(x, weight, config)
+    output = qwen4_exp_gemm.shape_dynamic_skinny_gemm(x, weight, config)
+
+    reference = torch.nn.functional.linear(x, weight)
+    cosine = torch.nn.functional.cosine_similarity(
+        output.float().flatten(), reference.float().flatten(), dim=0
+    ).item()
+    assert cosine > 0.999
+
+
+@pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM89_CASES)
+def test_qwen4_exp_sm89_selected_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+    n: int,
+    k: int,
+    num_tokens: int,
+    config: SkinnyGemmConfig,
+) -> None:
+    _require_capability_and_cute((8, 9))
+    torch.manual_seed(42 + num_tokens)
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+
+    assert qwen4_exp_gemm._runtime_ok(x, weight, config)
+    # Fail immediately if dispatch silently falls back to F.linear.
+    monkeypatch.setattr(
+        torch.nn.functional,
+        "linear",
+        lambda *args, **kwargs: pytest.fail("unexpected F.linear fallback"),
+    )
+    output = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
+
+    reference = x.float() @ weight.float().t()
+    torch.testing.assert_close(output.float(), reference, rtol=2e-2, atol=2e-1)
+
+
 @pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM90_CASES)
 def test_qwen4_exp_sm90_selected_shapes(
     n: int,
@@ -988,13 +1184,12 @@ def test_qwen4_exp_sm90_selected_shapes(
 
     selected = qwen4_exp_gemm.QWEN4_EXP_SM90_GEMM_PLANS[(n, k)][num_tokens]
     assert selected == config
+    # Make sure the skinny kernel runs, not the F.linear fallback.
+    assert qwen4_exp_gemm._runtime_ok(x, weight, config)
     output = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
 
     reference = torch.nn.functional.linear(x, weight)
-    cosine = torch.nn.functional.cosine_similarity(
-        output.float().flatten(), reference.float().flatten(), dim=0
-    ).item()
-    assert cosine > 0.999
+    torch.testing.assert_close(output.float(), reference.float(), rtol=2e-2, atol=2e-1)
 
 
 @pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM100_CASES)
@@ -1012,6 +1207,35 @@ def test_qwen4_exp_sm100_selected_shapes(
     selected = qwen4_exp_gemm.QWEN4_EXP_SM100_GEMM_PLANS[(n, k)][num_tokens]
     assert selected == config
     output = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
+
+    reference = torch.nn.functional.linear(x, weight)
+    cosine = torch.nn.functional.cosine_similarity(
+        output.float().flatten(), reference.float().flatten(), dim=0
+    ).item()
+    assert cosine > 0.999
+
+
+@pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM120_CASES)
+def test_qwen4_exp_sm120_selected_shapes(
+    n: int,
+    k: int,
+    num_tokens: int,
+    config: SkinnyGemmConfig,
+) -> None:
+    """Verify SM120 Qwen4Exp skinny GEMM configs on any CuTe-DSL CUDA GPU."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    if not qwen4_exp_gemm.shape_dynamic_skinny_gemm.is_available():
+        pytest.skip("CuTe DSL is not available")
+    torch.manual_seed(42 + num_tokens)
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+
+    selected = qwen4_exp_gemm.QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY[(12, 0)][(n, k)][
+        num_tokens
+    ]
+    assert selected == config
+    output = qwen4_exp_gemm.shape_dynamic_skinny_gemm(x, weight, config)
 
     reference = torch.nn.functional.linear(x, weight)
     cosine = torch.nn.functional.cosine_similarity(
@@ -1151,6 +1375,107 @@ def test_glm_cute_selected_shapes_cuda_graph_capture(
     assert output is not None
     reference = x.float() @ weight.float().t()
     torch.testing.assert_close(output.float(), reference, rtol=2e-2, atol=2e-1)
+
+
+def _require_capability_and_warp_splitk(capability: tuple[int, int]) -> None:
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() != capability
+    ):
+        pytest.skip(f"warp split-K selection requires SM{capability[0]}{capability[1]}")
+    if glm52_gemm._warp_splitk_module() is None:
+        pytest.skip("FlashInfer warp split-K BF16 GEMM is not available")
+
+
+def _check_glm52_planned_call(
+    capability: tuple[int, int],
+    n: int,
+    k: int,
+    num_tokens: int,
+    backend: str,
+    cuda_graph: bool,
+) -> None:
+    torch.manual_seed(42)
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+    if torch.cuda.get_device_capability() == capability:
+        plan = _glm52_device_plan(weight, num_tokens, backend)
+    else:
+        # Same architecture family: run that table's row directly.
+        plan = dict(GLM_GPU_TABLES)[capability][(n, k)].build_plan()
+        assert plan[num_tokens][0] == backend
+
+    output = glm52_gemm.run_glm52_plan(plan, x, weight)
+    if cuda_graph:
+        torch.accelerator.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = glm52_gemm.run_glm52_plan(plan, x, weight)
+        # New input values, so the check needs the replayed kernel to read them.
+        x.normal_()
+        graph.replay()
+    torch.accelerator.synchronize()
+
+    assert output is not None
+    assert output.dtype == x.dtype
+    reference = x.float() @ weight.float().t()
+    torch.testing.assert_close(output.float(), reference, rtol=2e-2, atol=2e-1)
+
+
+@pytest.mark.parametrize("cuda_graph", [False, True])
+@pytest.mark.parametrize("capability,n,k,num_tokens", GLM_WARP_SPLITK_CASES)
+def test_glm_warp_splitk_selected_shapes(
+    capability: tuple[int, int], n: int, k: int, num_tokens: int, cuda_graph: bool
+) -> None:
+    _require_capability_and_warp_splitk(capability)
+    _check_glm52_planned_call(
+        capability, n, k, num_tokens, "fi_warp_splitk", cuda_graph
+    )
+
+
+def test_glm_warp_splitk_warmup_matches_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Warmup compiles the FlashInfer cache entries the planned calls look up, so
+    no planned call compiles at its first use (e.g. during CUDA graph capture)."""
+    _require_capability_and_warp_splitk((10, 7))
+    module = glm52_gemm._warp_splitk_module()
+    assert module is not None
+    compile_kernel = module._compile
+    compile_args: list[tuple[Any, ...]] = []
+
+    def record_compile(*args: Any) -> Any:
+        compile_args.append(args)
+        return compile_kernel(*args)
+
+    monkeypatch.setattr(module, "_compile", record_compile)
+    specs = [
+        spec
+        for spec in glm52_gemm.GLM52_PROJECTIONS_SM107.values()
+        if spec.warp_splitk_configs
+    ]
+    kernel = glm52_gemm._WarpSplitKGemm()
+    kernel.compile_many(
+        kernel.get_warmup_keys(
+            plans=[
+                (spec.n, spec.k, config)
+                for spec in specs
+                for _, config in spec.warp_splitk_configs
+            ]
+        )
+    )
+    warmed = set(compile_args)
+    compile_args.clear()
+
+    for spec in specs:
+        plan = spec.build_plan()
+        weight = torch.zeros(spec.n, spec.k, dtype=torch.bfloat16, device="cuda")
+        for num_tokens, _ in spec.warp_splitk_configs:
+            x = torch.zeros(num_tokens, spec.k, dtype=torch.bfloat16, device="cuda")
+            assert glm52_gemm.run_glm52_plan(plan, x, weight) is not None
+    torch.accelerator.synchronize()
+
+    assert compile_args and set(compile_args) <= warmed
 
 
 @pytest.mark.parametrize("capability,n,k,num_tokens", CUTE_CASES)
