@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Producer saves must survive requests that have no disagg handoff spec."""
 
-import importlib
+import importlib.util
 import logging
 import sys
 import types
@@ -83,30 +83,23 @@ def _stub_lmcache(created: list[str]) -> None:
     runtime.RuntimePluginLauncher = MagicMock  # type: ignore[attr-defined]
 
 
-def _load_adapter() -> tuple[types.ModuleType, list[str]]:
-    try:
-        return importlib.import_module(_ADAPTER), []
-    except ImportError:
-        created: list[str] = []
-        sys.modules.pop(_ADAPTER, None)
-        sys.modules.pop(_PKG, None)
-        _stub_lmcache(created)
-        package = types.ModuleType(_PKG)
-        package.__path__ = [  # type: ignore[attr-defined]
-            "vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration"
-        ]
-        package.__package__ = _PKG
-        sys.modules[_PKG] = package
-        created.append(_PKG)
-        return importlib.import_module(_ADAPTER), created
-
-
 @pytest.fixture(scope="module")
 def adapter():
-    module, created = _load_adapter()
-    yield module
-    for name in created:
-        sys.modules.pop(name, None)
+    if importlib.util.find_spec("lmcache") is not None:
+        yield importlib.import_module(_ADAPTER)
+        return
+
+    spec = importlib.util.find_spec(_PKG)
+    assert spec is not None
+    created: list[str] = []
+    try:
+        _stub_lmcache(created)
+        # Use the package's real search path without loading its other adapters.
+        sys.modules[_PKG] = importlib.util.module_from_spec(spec)
+        yield importlib.import_module(_ADAPTER)
+    finally:
+        for name in [*created, _ADAPTER, f"{_PKG}.utils", _PKG]:
+            sys.modules.pop(name, None)
 
 
 @pytest.fixture
@@ -189,10 +182,10 @@ def test_producer_with_disagg_spec_caps_already_transferred_tokens(
     )
     engine = _wait_for_save(
         adapter,
-        _request(adapter, can_save=True, disagg_spec=spec, skip_leading_tokens=6),
+        _request(adapter, can_save=True, disagg_spec=spec, skip_leading_tokens=8),
     )
 
     engine.store.assert_called_once()
     assert engine.store.call_args.kwargs["transfer_spec"] is spec
-    # min(6, 5) aligned down to chunk size 4.
+    # min(8, 5) aligned down to chunk size 4.
     assert engine.store.call_args.kwargs["offset"] == 4
