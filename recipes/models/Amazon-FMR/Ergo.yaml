@@ -6,7 +6,7 @@ meta:
   provider: "Amazon FMR"
   description: "1.1T-parameter MoE (55B active): 256 non-gated ReLU² experts (top-8) + one shared expert with per-expert output RMSNorm, GQA attention with sliding window on 3 of every 4 layers, and a separately released DSpark draft."
   date_added: 2026-12-01
-  date_updated: 2026-12-03
+  date_updated: 2026-12-15
   tasks:
     - text
   performance_headline: "~200 output tok/s/GPU at 100 tok/s/user (1K in / 1K out) with DSpark on two 4-GPU GB300 trays (DP2 x TP4)"
@@ -65,7 +65,7 @@ features:
       mi350x: &rocm_dspark
         args:
           - "--speculative-config"
-          - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":6,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+          - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":8,"attention_backend":"ROCM_AITER_FA","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
       mi355x: *rocm_dspark
 
 opt_in_features: []
@@ -417,6 +417,109 @@ presets:
 
       Load balance: `--data-parallel-multi-port-external-lb` starts one API server per DP rank, on :8100 and :8101, and vllm-router >= 0.1.17 `--policy sticky_least_loaded` on :8000 fronts both: a session's first request (keyed by `X-Session-ID`) goes to the DP rank with the fewest active sessions and its later turns stay there, so they reuse that rank's prefix cache. Send a session key on every request, as in `gb300_dep2_tp4`.
 
+  mi355x_agentx:
+    label: "AgentX TP8, EP8, amd_kernels + mono"
+    hardware: mi355x
+    strategy: single_node_tep
+    variants: [mxfp4_rocm]
+    workload: "Agentic (InferenceX AgentX)"
+    description: "One TP8 + EP8 engine on one 8 x MI355X node with the amd_kernels Ergo routes and the mono decode kernel at every point: dual-batch overlap and six-token DSpark up to concurrency 16; no dual-batch overlap, shorter prefill intervals, eight-token DSpark and two memory-for-speed amd_kernels options at 32 and 64."
+    source: { label: "InferenceX #5655", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5655", key: "ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels", revision: bce90af49f2205f2daf72c3b7b460c3786ed21e1 }
+    image: "vllm/vllm-openai-rocm:amazon-fmr-ergo-36a9c105@sha256:2e8a615934d4f7bcdab8f24de7ca0e28c955b56fcc7db1c2ef4e411fc6018895"
+    select:
+      features: { tool_calling: true, reasoning: true, spec_decoding: true }
+    args:
+      # The variant's 65,536-token context is too short for AgentX traces; the lane runs the model's full context.
+      - "--max-model-len"
+      - "1048576"
+      - "--override-generation-config"
+      - '{"max_new_tokens": 131072}'
+      - "--monokernel"
+    env:
+      # The variant offers only the Python frontend (the dedicated ROCm image); this lane ran the Rust frontend.
+      VLLM_USE_RUST_FRONTEND: "1"
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+      HSA_DISABLE_COREDUMP_ON_EXCEPTION: "1"
+    json_args:
+      "--speculative-config": { revision: dd6ea892381880c614a3b6167efb37ebd6dc781f, num_speculative_tokens: 6, attention_backend: TRITON_ATTN }
+    points:
+      c1: &dbo_point
+        label: "1"
+        concurrency: 1
+        args: ["--max-num-seqs", "64", "--max-num-batched-tokens", "32768", "--prefill-schedule-interval", "96", "--enable-dbo", "--dbo-prefill-token-threshold", "2048", "--dbo-decode-token-threshold", "65536"]
+      c4: { <<: *dbo_point, label: "4", concurrency: 4 }
+      c8: { <<: *dbo_point, label: "8", concurrency: 8, default: true }
+      c16: { <<: *dbo_point, label: "16", concurrency: 16 }
+      c32:
+        label: "32"
+        concurrency: 32
+        args: ["--max-num-seqs", "24", "--max-num-batched-tokens", "8192", "--prefill-schedule-interval", "24"]
+        env: { VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: "262144" }
+        json_args: &large_c_json
+          "--speculative-config": { num_speculative_tokens: 8 }
+          "--kernel-config": { amd_kernels: { ergo_attn_proj_dual_weights: true, ergo_replicated_vocab_table: true } }
+      c64:
+        label: "64"
+        concurrency: 64
+        args: ["--max-num-seqs", "56", "--max-num-batched-tokens", "16384", "--prefill-schedule-interval", "22"]
+        env: { VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: "262144" }
+        json_args: *large_c_json
+    runbook: |
+      The MI355X AgentX lane `ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels` in
+      [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/)
+      ([SemiAnalysisAI/InferenceX#5655](https://github.com/SemiAnalysisAI/InferenceX/pull/5655)),
+      on the MXFP4 checkpoint and the DSpark draft at revision `dd6ea892`. Throughput runs
+      replaced block verification with synthetic rejection at the golden DSpark acceptance
+      length (3.96 for six tokens, 4.28 for eight, thinking on); the commands above keep
+      block verification.
+
+      The image `amazon-fmr-ergo-36a9c105` is the vLLM nightly `44d15cc` with the Ergo ROCm
+      model (#71245), the `amd_kernels` Ergo routes (#74450, including
+      `VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER`), the mono decode kernel (#74493,
+      `--monokernel`) and `amd_kernels` `v20261215.01+4e5d7fd` (the tag #74450 pins). With the
+      package installed the routes are on by default: attention projection (fused QKV,
+      skinny WO), FP8-KV verify and prefill attention, sliding-window verify, the MoE
+      experts and router, shared and dense FFN, shared-expert overlap, fused layer
+      boundaries and the DSpark draft and verify kernels. A vLLM nightly carries all of this once #74450 and
+      #74493 are merged. Pull the pinned digest
+      (`docker pull vllm/vllm-openai-rocm:amazon-fmr-ergo-36a9c105@sha256:2e8a615934d4f7bcdab8f24de7ca0e28c955b56fcc7db1c2ef4e411fc6018895`),
+      not the `amazon-fmr-ergo` tag of the variant's install step.
+
+      - **Every point** runs `--monokernel`: a decode or verify step of up to 16 rows runs
+        each layer as one fused kernel. The draft runs on Triton attention.
+      - **Concurrency 1-16** run dual-batch overlap on prefill steps of 2048+ tokens (decode
+        steps stay below the 65,536-token decode threshold, so the monokernel never sees a
+        micro-batched step), 32,768-token steps, prefill admitted once every 96 engine
+        steps and six draft tokens.
+      - **Concurrency 32 and 64** (tuned by Aditya Nandakumar) run without dual-batch
+        overlap, with 8,192 / 16,384-token steps, prefill every 24 / 22 steps, eight draft
+        tokens, a 262,144-token context-parallel chunk for long prefills in AITER
+        FlashAttention, and two `amd_kernels` options that trade memory for speed: a second
+        copy of the attention projection weights (`ergo_attn_proj_dual_weights`) and the
+        vocabulary table replicated on every GPU (`ergo_replicated_vocab_table`).
+
+      One-hour AgentX runs on one 8 x MI355X node (agentx-harness 1.0.14, trace set
+      `semianalysis_cc_traces_weka_062126`, a fresh server per point, single run per point,
+      not yet InferenceX CI runs). Concurrency 32 and 64 were measured with the concurrency
+      1-16 settings (dual-batch overlap, 32,768-token steps, interval 96, six draft tokens,
+      `--max-num-seqs` 64), not the settings above:
+
+      | Concurrency | Interactivity p50 / p90 (tokens/s/user) | Total tokens/s per GPU | TTFT p50 / p90 |
+      | --- | ---: | ---: | ---: |
+      | 8 | 338.5 / 282.0 | 7,431 | 0.54 / 1.37 s |
+      | 16 | 297.9 / 225.0 | 13,773 | 0.87 / 2.15 s |
+      | 32 (concurrency 1-16 settings) | 207.7 / 121.1 | 25,997 | 1.60 / 3.85 s |
+      | 64 (concurrency 1-16 settings) | 86.8 / 38.7 | 31,912 | 4.11 / 8.09 s |
+
+      With the concurrency 32 and 64 settings above, Aditya Nandakumar measured one-hour
+      runs on another MI355X node: p90 interactivity 116.8 at 28,250 total tokens/s per GPU
+      at concurrency 32, and 45.3 at 39,110 and 47.9 at 38,850 at concurrency 64 (two runs).
+      Concurrency 1 and 4 were not run for an hour.
+
+      Accuracy with block verification through the InferenceX eval path (concurrency 64,
+      the concurrency 1-16 settings with `--max-num-seqs` 128): GSM8K 5-shot strict match
+      0.9689, GPQA Diamond 0.9167.
+
 notes:
   - title: "Ergo on AMD Instinct MI350X and MI355X"
     when:
@@ -428,7 +531,8 @@ notes:
       hardware: [mi350x, mi355x]
       features: [spec_decoding]
     body: |
-      The ROCm configuration uses six draft tokens and Triton attention for the draft. The NVIDIA draft KV pool option is unavailable in this image.
+      The ROCm configuration uses eight draft tokens and AITER FlashAttention for the draft. The NVIDIA draft KV pool option is unavailable in this image.
+      The MI355X AgentX preset (`mi355x_agentx`) instead runs the draft on Triton attention with six draft tokens up to concurrency 16 and eight at 32 and 64, on its own image with the full context and the Rust frontend.
 
 guide: |
   ## Runtime

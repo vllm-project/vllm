@@ -327,12 +327,11 @@ Sparse NCCL sends only `O(nnz)` indices and values, in batches of at most 512 Mi
   large or expert-parallel models, see [sharded RDT](sharded_rdt.md) or
   [NCCL M2N](m2n.md).
 - Sparse NCCL's pipeline-parallel behavior is untested.
+- Sparse NCCL doesn't support quantized checkpoints.
 - **Sparse updates need copy-based weight loaders.** Unchanged elements are
   staged as NaN and kept by the loader's final `Tensor.copy_`; a loader that
-  writes another way stores the NaN markers. A parameter loaded through
-  `composed_weight_loader` supports sparse updates only when the loader is
-  marked `elementwise=True` (currently Mamba2 `A`); otherwise the update
-  raises `NotImplementedError`.
+  writes another way stores the NaN markers. A loader that transforms the
+  incoming weight first (`transformed_weight_loader`) must keep NaN as NaN.
 
 ## Examples
 
