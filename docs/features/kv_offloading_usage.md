@@ -144,7 +144,7 @@ An engine can pass `/health` while a P2P tier is still preparing for handoff.
 
 ## Direct Storage Setup
 
-Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`; the only backend is `gds`, which uses NVIDIA GPUDirect Storage (cuFile) and requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.
+Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`; the only backend is `gds`, which transfers through the cuFile API. It requires a GDS-capable filesystem and either an NVIDIA GPU with GPUDirect Storage (`libcufile`) or an Intel XPU with a `libcufile` that implements the cuFile API for XPU device memory. On XPU, the worker registers the KV cache with `cuFileBufRegister` so that I/O does not need the compatibility (bounce-buffer) path.
 
 ```bash
 vllm serve <model> \
