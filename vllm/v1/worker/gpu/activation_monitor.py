@@ -105,13 +105,19 @@ class ActivationMonitorRunner:
             )
 
     def profile(
-        self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
+        self, aux_hidden_states: list[torch.Tensor], max_num_logits: int
     ) -> None:
-        """Scores every logits row of the profile run.
+        """Profiles a fully scored batch, including draft verification rows.
 
-        Memory profiling then covers a batch in which every request opted in.
+        Args:
+            aux_hidden_states: The profile run's residual activations.
+            max_num_logits: Maximum logits rows across all requests.
+
         """
-        self._score_rows(aux_hidden_states, input_batch)
+        # The dummy sampler only needs one row per request.
+        tap = aux_hidden_states[0]
+        indices = torch.arange(min(max_num_logits, tap.shape[0]), device=tap.device)
+        self._score_rows(aux_hidden_states, indices)
 
     def drafter_aux_hidden_states(
         self, aux_hidden_states: list[torch.Tensor] | None
@@ -148,14 +154,14 @@ class ActivationMonitorRunner:
             req_id in self.scored_req_ids for req_id in input_batch.req_ids
         ):
             return None
-        scores = self._score_rows(aux_hidden_states, input_batch)
+        scores = self._score_rows(aux_hidden_states, input_batch.logits_indices)
         return scores, input_batch.cu_num_logits_np
 
     def _score_rows(
-        self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
+        self, aux_hidden_states: list[torch.Tensor], logits_indices: torch.Tensor
     ) -> torch.Tensor:
         return self.monitor(
-            [aux_hidden_states[i][input_batch.logits_indices] for i in self.aux_indices]
+            [aux_hidden_states[i][logits_indices] for i in self.aux_indices]
         )
 
 
