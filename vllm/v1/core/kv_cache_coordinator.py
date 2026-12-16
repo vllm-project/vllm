@@ -117,7 +117,9 @@ class KVCacheCoordinator:
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
+        *,
         enable_checkpoint_cache: bool = False,
+        allow_partial_hash_hits: bool = True,
     ):
         self.kv_cache_config = kv_cache_config
         # The scheduling granularity (LCM of all group block sizes), must be a multiple
@@ -181,6 +183,8 @@ class KVCacheCoordinator:
             self.attention_groups
         )
 
+        self._configure_cache_hits(dcp_world_size, allow_partial_hash_hits)
+
         # External stores use block hashes directly.
         if not enable_checkpoint_cache:
             return
@@ -223,6 +227,11 @@ class KVCacheCoordinator:
             for g in (*limited, *self.full_context_groups)
             for i in g.group_ids
         )
+
+    def _configure_cache_hits(
+        self, dcp_world_size: int, allow_partial_hash_hits: bool
+    ) -> None:
+        """Set the alignment for prefix hits when prefix caching is enabled."""
 
     def get_num_blocks_to_allocate(
         self,
@@ -417,7 +426,7 @@ class KVCacheCoordinator:
         """Return the prefix eligible for hashing."""
         return num_computed_tokens
 
-    def _replay_boundaries(self, request: Request) -> tuple[int, ...]:
+    def get_replay_boundaries(self, request: Request) -> tuple[int, ...]:
         boundaries = replay_boundaries(
             request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
         )
@@ -435,7 +444,7 @@ class KVCacheCoordinator:
         checkpoints must wait for the model output to confirm which tokens
         were computed and accepted.
         """
-        boundaries = self._replay_boundaries(request)
+        boundaries = self.get_replay_boundaries(request)
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
         for manager in self.single_type_managers:
             if not manager.enable_caching:
@@ -501,7 +510,9 @@ class KVCacheCoordinator:
 
         # The sparse mask retains replay positions and optional periodic windows.
         if start <= request.num_prompt_tokens or interval:
-            positions = {round_down(n, step) for n in self._replay_boundaries(request)}
+            positions = {
+                round_down(n, step) for n in self.get_replay_boundaries(request)
+            }
             if interval:
                 first = round_down(start - 1, interval) + interval
                 positions.update(range(first, end + 1, interval))
@@ -785,42 +796,13 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
     Does not implement any features related to prefix caching.
     """
 
-    def __init__(
-        self,
-        kv_cache_config: KVCacheConfig,
-        max_model_len: int,
-        max_in_flight_tokens: int,
-        enable_kv_cache_events: bool,
-        dcp_world_size: int,
-        scheduler_block_size: int,
-        hash_block_size: int,
-        metrics_collector: KVCacheMetricsCollector | None = None,
-        num_hash_lookahead_tokens: int = 0,
-    ):
-        super().__init__(
-            kv_cache_config,
-            max_model_len,
-            max_in_flight_tokens,
-            False,
-            enable_kv_cache_events,
-            dcp_world_size=dcp_world_size,
-            scheduler_block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
-            metrics_collector=metrics_collector,
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-        )
-        self.num_single_type_manager = len(self.single_type_managers)
-
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
-        blocks: tuple[list[KVCacheBlock], ...] = tuple(
-            [] for _ in range(self.num_single_type_manager)
-        )
-        return blocks, 0, 0
+        return tuple([] for _ in self.single_type_managers), 0, 0
 
 
 class UnitaryKVCacheCoordinator(KVCacheCoordinator):
@@ -829,35 +811,11 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
     full attention or all attention layers use sliding window attention.
     """
 
-    def __init__(
-        self,
-        kv_cache_config: KVCacheConfig,
-        max_model_len: int,
-        max_in_flight_tokens: int,
-        enable_caching: bool,
-        enable_kv_cache_events: bool,
-        dcp_world_size: int,
-        scheduler_block_size: int,
-        hash_block_size: int,
-        metrics_collector: KVCacheMetricsCollector | None = None,
-        num_hash_lookahead_tokens: int = 0,
-        enable_checkpoint_cache: bool = False,
-    ):
-        super().__init__(
-            kv_cache_config,
-            max_model_len,
-            max_in_flight_tokens,
-            enable_caching,
-            enable_kv_cache_events,
-            dcp_world_size=dcp_world_size,
-            scheduler_block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
-            metrics_collector=metrics_collector,
-            enable_checkpoint_cache=enable_checkpoint_cache,
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-        )
-        (self.block_size,) = self.group_block_sizes
-        assert not enable_caching or hash_block_size == self.block_size, (
+    def _configure_cache_hits(
+        self, dcp_world_size: int, allow_partial_hash_hits: bool
+    ) -> None:
+        (block_size,) = self.group_block_sizes
+        assert self.hash_block_size == block_size, (
             "UnitaryKVCacheCoordinator assumes hash_block_size == block_size"
         )
 
@@ -867,35 +825,11 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
     thus multiple kv cache groups.
     """
 
-    def __init__(
-        self,
-        kv_cache_config: KVCacheConfig,
-        max_model_len: int,
-        max_in_flight_tokens: int,
-        enable_caching: bool,
-        enable_kv_cache_events: bool,
-        dcp_world_size: int,
-        scheduler_block_size: int,
-        hash_block_size: int,
-        metrics_collector: KVCacheMetricsCollector | None = None,
-        num_hash_lookahead_tokens: int = 0,
-        allow_partial_hash_hits: bool = True,
-        enable_checkpoint_cache: bool = False,
-    ):
-        super().__init__(
-            kv_cache_config,
-            max_model_len,
-            max_in_flight_tokens,
-            enable_caching,
-            enable_kv_cache_events,
-            dcp_world_size=dcp_world_size,
-            scheduler_block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
-            metrics_collector=metrics_collector,
-            enable_checkpoint_cache=enable_checkpoint_cache,
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-        )
-        self.dcp_world_size = dcp_world_size
+    def _configure_cache_hits(
+        self, dcp_world_size: int, allow_partial_hash_hits: bool
+    ) -> None:
+        kv_cache_config = self.kv_cache_config
+        hash_block_size = self.hash_block_size
         # Only groups that participate in prefix caching must satisfy the
         # divisibility constraint; groups that opt out (e.g. circular buffers
         # such as the GLM-5.3-Flash indexer tail) are scratch and excluded.
@@ -1011,33 +945,15 @@ def get_kv_cache_coordinator(
     enable_checkpoint_cache: bool = False,
 ) -> KVCacheCoordinator:
     groups = kv_cache_config.kv_cache_groups
+    coordinator_cls: type[KVCacheCoordinator]
     if not enable_caching or not any(group.prefix_cacheable for group in groups):
-        return KVCacheCoordinatorNoPrefixCache(
-            kv_cache_config,
-            max_model_len,
-            max_in_flight_tokens,
-            enable_kv_cache_events,
-            dcp_world_size=dcp_world_size,
-            scheduler_block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
-            metrics_collector=metrics_collector,
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-        )
-    if len(groups) == 1:
-        return UnitaryKVCacheCoordinator(
-            kv_cache_config,
-            max_model_len,
-            max_in_flight_tokens,
-            enable_caching,
-            enable_kv_cache_events,
-            dcp_world_size=dcp_world_size,
-            scheduler_block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
-            metrics_collector=metrics_collector,
-            enable_checkpoint_cache=enable_checkpoint_cache,
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-        )
-    return HybridKVCacheCoordinator(
+        coordinator_cls = KVCacheCoordinatorNoPrefixCache
+        enable_caching = False
+    elif len(groups) == 1:
+        coordinator_cls = UnitaryKVCacheCoordinator
+    else:
+        coordinator_cls = HybridKVCacheCoordinator
+    return coordinator_cls(
         kv_cache_config,
         max_model_len,
         max_in_flight_tokens,
@@ -1047,7 +963,7 @@ def get_kv_cache_coordinator(
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         metrics_collector=metrics_collector,
-        enable_checkpoint_cache=enable_checkpoint_cache,
+        enable_checkpoint_cache=enable_caching and enable_checkpoint_cache,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         allow_partial_hash_hits=allow_partial_hash_hits,
     )

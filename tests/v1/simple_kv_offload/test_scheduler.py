@@ -34,7 +34,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector i
 )
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     get_request_block_hasher,
@@ -1049,14 +1049,6 @@ def test_max_hit_len_cap_drops_last_full_block() -> None:
 # ---------------------------------------------------------------------------
 # Test 1c: Lazy store-and-load roundtrip
 # ---------------------------------------------------------------------------
-def _flush_old_blocks_to_lru_head(
-    gpu_pool: BlockPool,
-    num_filler_blocks: int,
-) -> list:
-    """Consume empty blocks to bring the cached blocks closer to eviction."""
-    return gpu_pool.get_new_blocks(num_filler_blocks)
-
-
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("num_lookahead", [0, 1, 5])
 def test_lazy_store_and_load_roundtrip(num_lookahead) -> None:
@@ -1093,7 +1085,7 @@ def test_lazy_store_and_load_roundtrip(num_lookahead) -> None:
 
     # Allocate filler blocks so req_old's hashed blocks move to LRU head.
     # 7 usable - 2 (req_old freed) = 5 other free blocks to consume.
-    fillers = _flush_old_blocks_to_lru_head(gpu_pool, num_filler_blocks=5)
+    fillers = gpu_pool.get_new_blocks(5)
 
     # --- Step 2: Lazy scanner should offload req_old's blocks ---
     sched_out = make_scheduler_output({})
@@ -1300,7 +1292,7 @@ def test_lazy_walk_covers_bounded_replay_swa_groups() -> None:
     # One step takes cdiv(64, 16) blocks per group.
     num_blocks = 3 * 4
     blocks = _allocate_gpu_blocks(gpu_pool, make_request(num_blocks), num_blocks)
-    _flush_old_blocks_to_lru_head(gpu_pool, gpu_pool.get_num_free_blocks())
+    gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks())
     gpu_pool.free_blocks(blocks)
 
     meta = fix.scheduler.build_connector_meta(make_scheduler_output({}))
@@ -1320,9 +1312,7 @@ def test_lazy_store_returns_blocks_to_eviction_end() -> None:
     for _ in range(2):
         req = make_request(num_blocks=target)
         gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, target))
-    fillers = _flush_old_blocks_to_lru_head(
-        gpu_pool, num_filler_blocks=gpu_pool.get_num_free_blocks() - 2 * target
-    )
+    fillers = gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks() - 2 * target)
 
     # The scan offloads the older request's blocks.
     meta = sched.build_connector_meta(make_scheduler_output({}))
@@ -1348,9 +1338,7 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
     blocks = _allocate_gpu_blocks(gpu_pool, req, target + 1)
     gpu_pool.free_blocks(blocks[:-1])
     # Leave exactly target empty blocks before the first cached block.
-    fillers = _flush_old_blocks_to_lru_head(
-        gpu_pool, num_filler_blocks=gpu_pool.get_num_free_blocks() - 2 * target
-    )
+    fillers = gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks() - 2 * target)
 
     for _ in range(2):
         meta = sched.build_connector_meta(make_scheduler_output({}))
@@ -1372,6 +1360,37 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
     assert meta.store_gpu_blocks == [blocks[0].block_id]
     simulate_store_completion(sched, meta.store_event)
     gpu_pool.free_blocks([*fillers, new_block])
+
+
+def test_lazy_store_after_checkpoint_cache_drains() -> None:
+    """An old long prompt must not cause a scan to pin every short prompt."""
+    config = _make_kv_cache_config(96, num_groups=2)
+    config.prefix_cache_retention_interval = 0
+    fix = make_scheduler(num_cpu_blocks=96, lazy=True, kv_cache_config=config)
+    sched = fix.scheduler
+    manager = KVCacheManager(config, 1024, BLOCK_SIZE, BLOCK_SIZE)
+    pool = manager.block_pool
+    sched.bind_gpu_block_pool(pool)
+
+    def prefill(num_blocks: int) -> str:
+        request = make_request(num_blocks, extra_tokens=0)
+        assert manager.allocate_slots(request, request.num_tokens) is not None
+        request.num_computed_tokens = request.num_tokens
+        manager.free(request)
+        return request.request_id
+
+    prefill(32)
+    # Evict the long prefix, then leave only short prompts available.
+    pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
+    output = make_scheduler_output({})
+    output.finished_req_ids.update(prefill(2) for _ in range(6))
+    fillers = pool.get_new_blocks(pool.get_num_uncached_free_blocks(config.num_blocks))
+    available = pool.get_num_free_blocks()
+    meta = sched.build_connector_meta(output)
+    assert 0 < pool.get_num_free_blocks() < available
+    simulate_store_completion(sched, meta.store_event)
+    assert pool.get_num_free_blocks() == available
+    pool.free_blocks(fillers)
 
 
 # ---------------------------------------------------------------------------

@@ -12,7 +12,6 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
-    replay_boundaries,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
@@ -676,12 +675,7 @@ class KVCacheManager:
         # Matches the scheduler's own prefill boundary: `num_tokens - 1`
         # extends it to resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
-        boundaries = (
-            *replay_boundaries(
-                request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
-            ),
-            request.shared_prefix_boundary,
-        )
+        boundaries = self.coordinator.get_replay_boundaries(request)
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
         full_sequence_shortfall = 0

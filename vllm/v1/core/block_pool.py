@@ -265,7 +265,6 @@ class BlockPool:
             request.block_hashes, self.hash_block_size, block_size
         )
 
-        new_block_hashes = block_hashes[num_cached_blocks:]
         event_indices: list[int] | None = [] if self.enable_kv_cache_events else None
         # Appended per block below: much cheaper than packing the group id each time.
         group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
@@ -275,8 +274,9 @@ class BlockPool:
             # We skip null blocks here.
             if blk.is_null or (block_mask is not None and not block_mask[i]):
                 continue
-            block_hash = new_block_hashes[i]
-            num_hash_tokens = (num_cached_blocks + i + 1) * block_size
+            idx = num_cached_blocks + i
+            block_hash = block_hashes[idx]
+            num_hash_tokens = (idx + 1) * block_size
 
             # Update and added the full block to the cache.
             block_hash_with_group_id = BlockHashWithGroupId(block_hash + group_suffix)
@@ -296,7 +296,7 @@ class BlockPool:
             if not materialized:
                 self._unmaterialized_block_ids.add(blk.block_id)
             if event_indices is not None:
-                event_indices.append(num_cached_blocks + i)
+                event_indices.append(idx)
 
         if event_indices:
             self.emit_cached_block_events(

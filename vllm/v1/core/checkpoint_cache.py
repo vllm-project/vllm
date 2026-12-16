@@ -318,6 +318,8 @@ class CheckpointCache:
 
     def _evict(self, prefix_hash: BlockHash, released: list[KVCacheBlock]) -> None:
         node = self.nodes.pop(prefix_hash)
+        if not self.nodes:
+            self.max_tokens = 0
         if node.parent is not None:
             parent = self.nodes[node.parent]
             parent.children.remove(prefix_hash)
