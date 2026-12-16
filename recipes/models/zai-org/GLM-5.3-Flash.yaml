@@ -545,6 +545,13 @@ guide: |
   concurrency at 128K context; the BF16 checkpoint reports an 8.87M-token KV
   pool at the same TP and context.
 
+  On MI350X/MI355X (gfx950) at TP=8, vLLM builds that include
+  [vllm-project/vllm#70935](https://github.com/vllm-project/vllm/pull/70935) shard
+  long prefills by token across TP ranks (ShardQ), for both the sparse MLA
+  attention and its indexer. This needs `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1`
+  (set above) and fewer than 16 attention heads per GPU, so it does not apply at
+  TP=4. Disable it with `--attention-config.sparse_mla_shard_q false`.
+
   MTP speculative decoding is supported on MI355X by vLLM builds containing
   [vLLM #55239](https://github.com/vllm-project/vllm/pull/55239), validated on 4×MI355X
   with TP=4 and MTP5. Enable **Spec Decoding** and select **MTP** in the command builder
