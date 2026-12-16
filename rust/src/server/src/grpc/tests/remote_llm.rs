@@ -1509,12 +1509,12 @@ async fn remote_llm_maps_worker_status_to_http() {
 
 /// What the frontend answers when a Chat request sets a field that `GrpcLlm`
 /// does not forward. The worker fails every call, so a request that reaches it
-/// shows up as a 500.
+/// shows up as a 500 with the worker's message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_rejects_unsupported_fields() {
     let (mut app, server_task) =
-        scripted_worker_app(Err(Status::internal("the worker was called"))).await;
+        scripted_worker_app(Err(Status::unimplemented("the worker was called"))).await;
     let base = json!({"model": "test-model", "messages": chat_messages(), "max_tokens": 8});
     let with = |field: &str, value: serde_json::Value| {
         let mut body = base.clone();
@@ -1558,9 +1558,9 @@ async fn remote_llm_rejects_unsupported_fields() {
 
     expect![[r#"
         n: 400 BadRequestError param="n > 1" "`n > 1` is not supported"
-        vllm_xargs: 500 InternalServerError param=null "Internal server error"
-        kv_transfer_params: 500 InternalServerError param=null "Internal server error"
-        X-data-parallel-rank: 500 InternalServerError param=null "Internal server error""#]]
+        vllm_xargs: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Operation is not implemented or not supported', message: \"the worker was called\""
+        kv_transfer_params: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Operation is not implemented or not supported', message: \"the worker was called\""
+        X-data-parallel-rank: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Operation is not implemented or not supported', message: \"the worker was called\"""#]]
     .assert_eq(&lines.join("\n"));
 }
 

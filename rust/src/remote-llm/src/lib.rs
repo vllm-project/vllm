@@ -390,17 +390,20 @@ fn tokenizer_from_model_info(
 }
 
 fn status_to_llm_error(status: Status) -> Error {
-    let message = status.to_report_string();
     match status.code() {
         Code::InvalidArgument | Code::OutOfRange | Code::FailedPrecondition => {
-            Error::RemoteInvalidRequest { message }
+            Error::RemoteInvalidRequest {
+                message: status.to_report_string(),
+            }
         }
-        Code::Unavailable | Code::ResourceExhausted => Error::Unavailable { message },
+        Code::Unavailable | Code::ResourceExhausted => Error::Unavailable {
+            message: status.to_report_string(),
+        },
         Code::Internal => {
-            tracing::warn!(error = %status.message(), "remote worker returned an internal error");
+            tracing::warn!(error = %status.as_report(), "remote worker returned an internal error");
             Error::RemoteInternal
         }
-        _ => remote_error(message),
+        _ => remote_error(status.to_report_string()),
     }
 }
 
