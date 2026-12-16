@@ -1045,4 +1045,3 @@ def test_xpu_flash_attn_mm_prefix_matches_reference(clamp_window, sliding_window
         mm_clamp_sw=mm_clamp_sw,
     )
     torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
-
