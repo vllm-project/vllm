@@ -922,6 +922,11 @@ for reference formats. Select TorchCodec when you need the decoder itself to
 deny secondary I/O. On ROCm images that bundle TorchCodec older than 0.17,
 this requires a compatible TorchCodec source build.
 
+When you explicitly select TorchCodec for audio or video at startup, vLLM
+checks the required version before serving requests. CUDA encoder-only
+instances keep CPU video decoding when automatic selection finds an
+incompatible TorchCodec version.
+
 Select the backend by passing the `backend` parameter via `--media-io-kwargs`:
 
 ```bash

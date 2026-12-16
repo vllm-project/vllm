@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from io import BytesIO
-from pathlib import Path
-from typing import BinaryIO
+from os import PathLike
+from typing import BinaryIO, TypeAlias
 
 import regex as re
 
+MediaSource: TypeAlias = BinaryIO | PathLike[str] | str
+
 _UTF8_BOM = b"\xef\xbb\xbf"
 _REFERENCE_HEADER = re.compile(
-    rb"\s*(?:\xef\xbb\xbf\s*)?(?:ffconcat version|#EXTM3U|v=0|<|\xff\xfe|\xfe\xff"
+    rb"\s*(?:\xef\xbb\xbf\s*)?(?:ffconcat version|#EXTM3U|v=0|\xff\xfe|\xfe\xff"
+    rb"|<(?:\?xml|!--|!DOCTYPE|MPD|CompositionPlaylist)"
     rb"|(?P<sdp>c=IN IP[46])(?=[ \t]|$))"
 )
 _SDP_CONNECTION = re.compile(rb"(?:^|[\r\n])c=IN IP[46](?:[ \t]|$)")
@@ -63,9 +66,16 @@ def _validate_media_file(stream: BinaryIO) -> None:
         overlap = b"\n" if end_of_line else (overlap + data)[-_SDP_OVERLAP:]
 
 
-def validate_media_source(source: BytesIO | Path | str) -> None:
+def validate_media_source(source: MediaSource) -> None:
     if isinstance(source, BytesIO):
         validate_media_bytes(source.getvalue())
-    else:
+    elif isinstance(source, (str, PathLike)):
         with open(source, "rb") as stream:
             _validate_media_file(stream)
+    else:
+        position = source.tell()
+        try:
+            source.seek(0)
+            _validate_media_file(source)
+        finally:
+            source.seek(position)
