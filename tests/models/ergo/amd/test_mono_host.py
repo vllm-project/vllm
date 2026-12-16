@@ -81,7 +81,7 @@ def test_only_full_graph_captures_run_mono(step, mode):
 def _config(**over):
     """The recipe's configuration (TP8 + EP8, FULL decode graphs)."""
     shapes = dict(zip(L.SHAPE_NAMES, L.SHAPES), num_hidden_layers=64)
-    kernel = dict(monokernel_tp_experts=False, ring_expert_copies=0)
+    kernel = dict(monokernel=True, monokernel_tp_experts=False, ring_expert_copies=0)
     par = dict(
         tensor_parallel_size=8, enable_expert_parallel=True, pipeline_parallel_size=1,
         data_parallel_size=1, enable_eplb=False, use_sequence_parallel_moe=False,
@@ -156,6 +156,10 @@ def test_the_recipe_is_served(refusals, over):
             "exclude each other",
         ),
         ({"ring_expert_copies": 8, "num_hidden_layers": 80}, "at most 64 layers"),
+        # the ring's causes the monokernel refuses itself are named once
+        ({"ring_expert_copies": 8, "enable_expert_parallel": False}, "needs TP in"),
+        ({"ring_expert_copies": 8, "weight_transfer_config": object()}, "no weight"),
+        ({"ring_expert_copies": 8, "enable_sleep_mode": True}, "no sleep mode"),
     ],
 )
 def test_unservable_deployments_are_refused(refusals, over, reason):
@@ -171,13 +175,15 @@ def test_unservable_deployments_are_refused(refusals, over, reason):
         ({"enable_sleep_mode": True}, "no sleep mode"),
     ],
 )
-def test_the_ring_is_refused_on_either_path(over, reason):
-    """The moe_experts route runs the ring without --monokernel; both paths
-    refuse through `ring_refusals`."""
+def test_the_route_alone_refuses_the_ring(over, reason):
+    """The moe_experts route runs the ring without --monokernel, where the
+    monokernel's refusals do not apply; monokernel_tp_experts is a
+    --monokernel switch."""
     from vllm.models.ergo.amd.ring_policy import ring_refusals
 
-    assert ring_refusals(_config(ring_expert_copies=8)) == []
-    got = ring_refusals(_config(ring_expert_copies=8, **over))
+    route = dict(ring_expert_copies=8, monokernel=False)
+    assert ring_refusals(_config(**route, monokernel_tp_experts=True)) == []
+    got = ring_refusals(_config(**route, **over))
     assert len(got) == 1 and reason in got[0], got
 
 

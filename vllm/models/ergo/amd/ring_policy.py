@@ -44,29 +44,33 @@ WINDOW = 2000
 
 def ring_refusals(vllm_config) -> list[str]:
     """Why `ring_expert_copies` cannot run in this deployment (every reason;
-    none when it is 0), on either path."""
-    hot = vllm_config.kernel_config.ring_expert_copies
+    none when it is 0). With `--monokernel`, the causes the monokernel refuses
+    itself (no expert parallelism, sleep mode, weight transfer) are left to
+    its own reasons."""
+    kc = vllm_config.kernel_config
+    hot = kc.ring_expert_copies
     if not hot:
         return []
+    mono = kc.monokernel
     pc = vllm_config.parallel_config
     block = EXPERTS // 8
+    ep = pc.enable_expert_parallel or mono
     reasons = []
-    if pc.tensor_parallel_size != 8 or not pc.enable_expert_parallel or hot > block:
+    if pc.tensor_parallel_size != 8 or not ep or hot > block:
         reasons.append(
             "ring_expert_copies needs TP8 with expert parallelism (at most "
             f"{block} copies a block)"
         )
-    if vllm_config.kernel_config.monokernel_tp_experts:
+    if mono and kc.monokernel_tp_experts:
         reasons.append(
             "ring_expert_copies and monokernel_tp_experts exclude each other"
         )
     if vllm_config.model_config.hf_config.num_hidden_layers > LAYERS:
         reasons.append(f"ring_expert_copies takes at most {LAYERS} layers")
-    if vllm_config.model_config.enable_sleep_mode:
+    if not mono and vllm_config.model_config.enable_sleep_mode:
         # the copy region lives outside the memory pool sleep releases
         reasons.append("ring_expert_copies: no sleep mode")
-    if vllm_config.weight_transfer_config is not None:
-        # an update rewrites the own experts, not the next rank's copies
+    if not mono and vllm_config.weight_transfer_config is not None:
         reasons.append("ring_expert_copies: no weight transfer")
     return reasons
 
