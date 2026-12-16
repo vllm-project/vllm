@@ -40,6 +40,20 @@ DEVICE = "cuda"
 _LOOP_PACKAGE = "vllm.models.inkling2." + ("amd" if _is_rocm else "nvidia")
 
 
+@pytest.mark.skipif(not _is_rocm, reason="ROCm DSpark residual")
+def test_draft_add_rms_norm_uses_unrounded_sum():
+    from vllm.models.inkling2.amd.ops.norm import fused_add_rms_norm
+
+    torch.manual_seed(0)
+    x, residual = torch.randn(2, 17, 2304, device=DEVICE).bfloat16()
+    weight = torch.randn(2304, device=DEVICE).bfloat16()
+    total = x.float() + residual
+    expected = rms_norm(total, weight, 1e-6, x.dtype)
+    fused_add_rms_norm(x, residual, weight, 1e-6)
+    torch.testing.assert_close(residual, total.bfloat16(), rtol=0, atol=0)
+    torch.testing.assert_close(x, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("in_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("width", [4608, 128])
 def test_rms_norm_rounds_once_to_bf16(in_dtype, width):
