@@ -454,7 +454,7 @@ Supported models:
 * `openai/gpt-oss-20b`
 * `openai/gpt-oss-120b`
 
-Flags: `--tool-call-parser openai`
+Flags: `--tool-call-parser openai --reasoning-parser openai_gptoss`
 
 ### Kimi-K2 Models (`kimi_k2`)
 

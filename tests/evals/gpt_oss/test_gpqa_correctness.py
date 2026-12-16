@@ -124,8 +124,18 @@ def test_gpqa_correctness(config_filename):
     server_args_str = eval_config.get("server_args", "")
     server_args = shlex.split(server_args_str) if server_args_str else []
 
-    # Add standard server arguments
-    server_args.extend(["--enforce-eager", "--disable-uvicorn-access-log"])
+    # Add standard server arguments. The grader reads `output_text`, so the
+    # Harmony output must be parsed into reasoning and final answer.
+    server_args.extend(
+        [
+            "--enforce-eager",
+            "--disable-uvicorn-access-log",
+            "--tool-call-parser",
+            "openai",
+            "--reasoning-parser",
+            "openai_gptoss",
+        ]
+    )
 
     # Build server environment with tiktoken path and any config-specified vars
     server_env = {"TIKTOKEN_ENCODINGS_BASE": str(TIKTOKEN_DATA_DIR)}
