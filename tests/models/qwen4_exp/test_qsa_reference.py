@@ -2600,6 +2600,39 @@ def test_qsa_hisparse_decode_relabel_matches_paged_attention() -> None:
 
 
 @requires_qsa_kernels
+def test_qsa_zero_partial_tail_skips_unresolved_pages() -> None:
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import (
+        _zero_partial_tail_kernel,
+    )
+
+    # HiSparse residency publishes -1 for units neither tier holds; kernels
+    # skip them, so clearing a tail must not write through them either.
+    page_size, num_kv_heads, row = 4, 2, 32
+    storage = torch.ones(5, num_kv_heads, page_size, row, device="cuda")
+    kv_cache = storage[1:]
+    block_table = torch.tensor([[1, 0], [2, -1]], device="cuda", dtype=torch.int32)
+    seq_lens = torch.tensor([6, 6], device="cuda", dtype=torch.int32)
+    _zero_partial_tail_kernel[(2,)](
+        kv_cache,
+        block_table,
+        seq_lens,
+        kv_cache.stride(0),
+        kv_cache.stride(1),
+        kv_cache.stride(2),
+        block_table.stride(0),
+        PAGE_SIZE=page_size,
+        NUM_KV_HEADS=num_kv_heads,
+        ROW=row,
+        ROW_BLOCK=row,
+        KV_BLOCK=page_size,
+    )
+
+    expected = torch.ones_like(storage)
+    expected[1, :, 2:] = 0
+    torch.testing.assert_close(storage, expected, rtol=0, atol=0)
+
+
+@requires_qsa_kernels
 @pytest.mark.parametrize("all_context_pages_on_device", [False, True])
 def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
     tmp_path, dist_init, workspace_init, all_context_pages_on_device: bool
