@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
+
 import pybase64
 import pytest
 import requests
@@ -30,10 +32,12 @@ async def test_health_during_scoring_image_fetch(
 ):
     image = pybase64.b64decode(make_base64_image().split(",", 1)[1])
     health_status = None
+    both_fetches = asyncio.Barrier(2)
 
     async def serve_image(request: web.Request) -> web.Response:
         nonlocal health_status
-        # Return the image only after the scoring server answers another request.
+        # Both fetches must start before either can finish.
+        await asyncio.wait_for(both_fetches.wait(), timeout=3)
         async with client.get(server.url_for("health")) as health:
             health_status = health.status
         return web.Response(body=image, content_type="image/png")
@@ -41,11 +45,12 @@ async def test_health_during_scoring_image_fetch(
     app = web.Application()
     app.router.add_get("/image.png", serve_image)
     async with ClientSession() as client, TestServer(app) as media:
-        item = make_image_mm_param(str(media.make_url("/image.png")))
+        first = make_image_mm_param(str(media.make_url("/image.png?id=1")))
+        second = make_image_mm_param(str(media.make_url("/image.png?id=2")))
         inputs = (
-            {"queries": item, "documents": ["red"]}
+            {"queries": first, "documents": [second]}
             if route == "score"
-            else {"query": "red", "documents": [item]}
+            else {"query": "red", "documents": [first, second]}
         )
         async with client.post(
             server.url_for(route), json={"model": MODEL_NAME, **inputs}
@@ -53,7 +58,9 @@ async def test_health_during_scoring_image_fetch(
             response.raise_for_status()
             body = await response.json()
     assert health_status == 200
-    assert len(body["data" if route == "score" else "results"]) == 1
+    assert len(body["data" if route == "score" else "results"]) == len(
+        inputs["documents"]
+    )
 
 
 @pytest.mark.asyncio
