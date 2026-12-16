@@ -449,8 +449,8 @@ def test_rust_frontend_launch_config(
 
     hf_token = "hf_TESTTOKEN123"
     api_key = "sk-TESTKEY456"
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB", media_mb)
-    monkeypatch.setattr(envs, "VLLM_MAX_AUDIO_CLIP_FILESIZE_MB", audio_mb)
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB", media_mb)
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_AUDIO_CLIP_FILESIZE_MB", audio_mb)
     for modality in ("IMAGE", "VIDEO", "AUDIO"):
         monkeypatch.delenv(f"SMG_{modality}_MAX_INPUT_BYTES", raising=False)
     if existing_audio_mb is not None:
