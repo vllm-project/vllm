@@ -109,6 +109,9 @@ target "rust-frontend" {
   inherits = ["_common"]
   target   = "vllm-rust-frontend"
   tags     = ["local/vllm-rust-frontend:dev"]
+  args = {
+    VLLM_IMAGE_TAG = "local/vllm-rust-frontend:dev"
+  }
   output   = ["type=docker"]
 }
 

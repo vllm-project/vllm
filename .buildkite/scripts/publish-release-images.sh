@@ -239,12 +239,11 @@ if target_enabled cpu; then
 fi
 
 if target_enabled rust-frontend; then
-  staging_repo=${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
   hub=vllm/vllm-rust-frontend
   tag="v${RELEASE_VERSION}"
   docker buildx imagetools create -t "$hub:$tag" -t "$hub:latest" \
     -t "vllm/vllm:$tag-rust-frontend" -t vllm/vllm:latest-rust-frontend \
-    "$staging_repo:$COMMIT-rust-frontend"
+    "public.ecr.aws/q9t5s3a7/vllm-release-repo:$COMMIT-rust-frontend"
 fi
 
 echo ""

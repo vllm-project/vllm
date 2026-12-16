@@ -31,6 +31,9 @@
     "FINAL_BASE_IMAGE": {
       "default": "nvidia/cuda:13.2.1-base-ubuntu24.04"
     },
+    "RUST_FRONTEND_BASE_IMAGE": {
+      "default": "ubuntu:24.04"
+    },
     "GET_PIP_URL": {
       "default": "https://bootstrap.pypa.io/get-pip.py"
     },

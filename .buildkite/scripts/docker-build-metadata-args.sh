@@ -24,6 +24,13 @@ if [[ -n "${BUILDKITE:-}" || -n "${BUILDKITE_COMMIT:-}" ]]; then
 
   staging_image_ref="${staging_repo}:${tag_commit}-$(uname -m)${variant_suffix}"
 
+  # The standalone frontend publishes under its own Docker Hub repo, without
+  # the variant suffix the other families' tags carry.
+  if [[ "${variant}" == "rust-frontend" ]]; then
+    image_name="vllm/vllm-rust-frontend"
+    variant_suffix=""
+  fi
+
   if [[ "${NIGHTLY:-}" == "1" ]]; then
     if [[ -z "${variant}" ]]; then
       image_tag="${image_name}:nightly-${tag_commit}"
