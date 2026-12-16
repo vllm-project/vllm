@@ -86,6 +86,25 @@ def test_qwen4_moe_checkpoint_config_loads(tmp_path) -> None:
     assert model_cls is qwen4_exp.Qwen4ExpForConditionalGeneration
 
 
+def test_qwen4_exp_gdn_replayssm_nixl_pull(tmp_path) -> None:
+    from vllm.config import DeviceConfig, KVTransferConfig, VllmConfig
+
+    Qwen4ExpConfig(
+        architectures=["Qwen4ExpForConditionalGeneration"],
+        text_config=_text_config(),
+    ).save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(str(tmp_path), skip_tokenizer_init=True),
+        cache_config=CacheConfig(use_replayssm=True, enable_prefix_caching=True),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlPullConnector", kv_role="kv_consumer"
+        ),
+        device_config=DeviceConfig("cpu"),
+    )
+    assert config.cache_config.use_replayssm
+    assert not config.cache_config.use_kda_recoverssm
+
+
 def test_moe_sp_rejects_pipeline_parallel() -> None:
     """Automatic MoE SP must validate HC topology even without --enable-hc-sp."""
     config = SimpleNamespace(

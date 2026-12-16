@@ -13,12 +13,14 @@ import torch
 
 from tests.v1.kv_connector.unit.utils import (
     MAMBA_LAYERS,
+    gdn_replayssm_spec,
     gdn_spec,
     mamba2_spec,
     mamba_rank_pages,
     transfer_kv,
 )
-from vllm.distributed.kv_transfer.kv_connector.utils import pair_shards
+from vllm.distributed.kv_transfer.kv_connector.utils import byte_view, pair_shards
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
 pytestmark = pytest.mark.cpu_test
@@ -234,6 +236,94 @@ def test_hetero_tp_transfer_assembles_real_layer_states(p_tp, d_tp, name):
             p_pages[0][0], [c for _, c in p_pages], p_tp, d_spec, d_cache, d_tp, d_rank
         )
         assert torch.equal(d_cache[0], expected)
+
+
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_gdn_replayssm_nixl_transfer_same_tp(num_spec):
+    """Pull live history, then a materialized checkpoint into the same D slot."""
+    tp = 2
+    spec = gdn_replayssm_spec(block_size=64, tp=tp, num_spec=num_spec)
+    size = spec.unpadded_page_size_bytes
+    stride = size + 64
+    dst = torch.full((3, 1, 1, stride), -1, dtype=torch.int8)
+    states = spec.split_states(dst)
+    offset = 0
+    assert len(states) == 6
+    for state, shape, dtype in zip(states, spec.shapes, spec.dtypes, strict=True):
+        assert state.shape == (3, *shape) and state.dtype == dtype
+        assert state.storage_offset() * state.element_size() == offset
+        assert state.stride(0) * state.element_size() == stride
+        offset += state[0].nbytes
+    assert offset == size
+
+    def page(cache, slot):
+        block = cache[slot : slot + 1, ..., :size]
+        return block.flatten(), byte_view(block)
+
+    gen = torch.Generator().manual_seed(0)
+    sources = [
+        torch.randint(1, 128, dst.shape, dtype=dst.dtype, generator=gen)
+        for _ in range(tp)
+    ]
+    for slot, tracker in [(1, [5, 3 if num_spec else 0]), (2, [0, 0])]:
+        spec.split_states(sources[1])[-1][slot] = torch.tensor(tracker)
+        pages = [page(src, slot) for src in sources]
+        transfer_kv(spec, pages, tp, spec, page(dst, 1), tp, 1)
+        assert torch.equal(page(dst, 1)[0], pages[1][0])
+        assert states[-1][1].tolist() == tracker
+        assert (dst[1, ..., size:] == -1).all()
+        assert (dst[0] == -1).all() and (dst[2] == -1).all()
+
+
+@pytest.mark.parametrize(
+    "num_v_heads,p_tp,d_tp",
+    [
+        (16, 1, 2),
+        (16, 2, 1),  # Qwen3.5-0.8B
+        (32, 2, 4),
+        (32, 4, 2),  # Qwen3.6-35B-A3B
+        (48, 2, 4),
+        (48, 4, 2),  # Qwen3.6-27B, Qwen3.8-Flash-Next
+        (48, 4, 8),
+        (48, 8, 4),  # Qwen3.8-27B
+    ],
+)
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_gdn_replayssm_hetero_tp(num_v_heads, p_tp, d_tp, num_spec):
+    """Reshard Q/K/V and each ring independently, replicating the tracker."""
+
+    def spec(tp):
+        return gdn_replayssm_spec(BLOCK_SIZE, tp, num_spec, num_v_heads=num_v_heads)
+
+    full = spec(1)
+    data = torch.randint(
+        1,
+        128,
+        (1, 1, 1, full.unpadded_page_size_bytes),
+        dtype=torch.int8,
+        generator=torch.Generator().manual_seed(0),
+    )
+    conv, ssm, d, k, g, tracker = full.split_states(data)
+    tracker[0] = torch.tensor([5, 3 if num_spec else 0])
+    dim = 1 if is_conv_state_dim_first() else 2
+    qkv = conv.split([16 * 128, 16 * 128, num_v_heads * 128], dim=dim)
+
+    def page(tp, rank):
+        local_conv = torch.cat([x.chunk(tp, dim)[rank] for x in qkv], dim)
+        local_states = [x.chunk(tp, 1)[rank] for x in (ssm, d, k, g)]
+        states = [local_conv, *local_states, tracker]
+        raw = torch.cat([x.flatten().view(torch.int8) for x in states])
+        return raw, raw.view(1, 1, 1, -1)
+
+    sources = [page(p_tp, rank) for rank in range(p_tp)]
+    p_spec, d_spec = spec(p_tp), spec(d_tp)
+    for rank in range(d_tp):
+        expected, _ = page(d_tp, rank)
+        dst = torch.zeros_like(expected)
+        transfer_kv(
+            p_spec, sources, p_tp, d_spec, (dst, dst.view(1, 1, 1, -1)), d_tp, rank
+        )
+        assert torch.equal(dst, expected)
 
 
 def test_mamba_spec_without_tp_layout_transfers_only_whole_pages():

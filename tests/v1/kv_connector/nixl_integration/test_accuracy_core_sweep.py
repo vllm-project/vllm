@@ -145,6 +145,18 @@ ARCH_CONFIGS = [
     ),
     pytest.param(
         {
+            "VLLM_SSM_CONV_STATE_LAYOUT": "DS",
+            "GPU_MEMORY_UTILIZATION": "0.8",
+            "MODEL_NAMES": "Qwen/Qwen3.5-0.8B",
+            "VLLM_SERVE_EXTRA_ARGS": (
+                "--use-replayssm,--enable-prefix-caching,--spec-method,mtp,"
+                "--spec-tokens,3"
+            ),
+        },
+        id="gdn-qwen3.5-0.8b-replayssm-mtp3",
+    ),
+    pytest.param(
+        {
             "KV_CONNECTOR": "NixlConnector",
             "VLLM_SSM_CONV_STATE_LAYOUT": "DS",
             "GPU_MEMORY_UTILIZATION": "0.35",

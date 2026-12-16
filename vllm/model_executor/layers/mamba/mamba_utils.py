@@ -407,11 +407,14 @@ def create_conv_temporal_state_spec(
     conv_parts: dict[str, int],
     dim_first: bool | None = None,
     conv_part_max_tp_shards: dict[str, int] | None = None,
+    *,
+    sharded_states: tuple[str, ...] = ("temporal",),
+    replicated_states: tuple[str, ...] = (),
 ) -> MambaSpec:
-    """`spec`, the spec of a (conv, temporal) page, with its states named as
-    components that are each sharded across TP: the conv state by the
-    channels of each of `conv_parts` (e.g. Q, K and V), the temporal state by
-    its first dim. A page every TP rank holds whole is left as it is.
+    """Name the states in page order for TP transfer. The conv state shards
+    by the channels of each of `conv_parts` (e.g. Q, K and V). Each of
+    `sharded_states` shards by its first dim, followed by any states every
+    rank holds whole. A fully replicated page is left as it is.
 
     The page, for conv parts Q, K and V and two conv states (n0, n1):
 
@@ -429,7 +432,7 @@ def create_conv_temporal_state_spec(
         return spec
     if dim_first is None:
         dim_first = is_conv_state_dim_first()
-    conv, temporal = spec.shapes
+    conv = spec.shapes[0]
     dim, state_len = conv if dim_first else conv[::-1]
     assert sum(conv_parts.values()) == dim, f"{conv_parts} do not fill {conv}"
     conv_spec = ConvComponentSpec(
@@ -440,14 +443,23 @@ def create_conv_temporal_state_spec(
         dim_first=dim_first,
         part_max_tp_shards=tuple((conv_part_max_tp_shards or {}).items()),
     )
-    temporal_spec = ComponentSpec(
-        block_size=spec.block_size,
-        num_heads=temporal[0],
-        state_content_bytes=math.prod(temporal[1:]) * spec.dtypes[1].itemsize,
-    )
-    return replace(
-        spec, component_specs=(("conv", conv_spec), ("temporal", temporal_spec))
-    )
+    components: list[tuple[str, KVCacheSpec]] = [("conv", conv_spec)]
+    for name, shape, dtype in zip(
+        sharded_states + replicated_states,
+        spec.shapes[1:],
+        spec.dtypes[1:],
+        strict=True,
+    ):
+        replicated = name in replicated_states
+        content = shape if replicated else shape[1:]
+        state = ComponentSpec(
+            block_size=spec.block_size,
+            num_heads=1 if replicated else shape[0],
+            state_content_bytes=math.prod(content) * dtype.itemsize,
+            max_tp_shards=1 if replicated else None,
+        )
+        components.append((name, state))
+    return replace(spec, component_specs=tuple(components))
 
 
 @dataclass(slots=True)

@@ -4339,17 +4339,32 @@ class VllmConfig:
                         f"({query_len}); got "
                         f"{self.cache_config.replayssm_buffer_len}"
                     )
+        transfer = self.kv_transfer_config
         if (
-            self.kv_transfer_config is not None
-            and self.kv_transfer_config.is_kv_transfer_instance
+            transfer is not None
+            and transfer.is_kv_transfer_instance
             # A KDA RecoverSSM request's state is its conv and SSM state in the
             # stock Mamba page (the verify records are kept outside the KV
             # cache), so KV connectors transfer it as usual.
             and not self.cache_config.use_kda_recoverssm
         ):
+            # NIXL Pull reshards the GDN states and copies each slot's tracker.
+            if (
+                self.model_config is not None
+                and (
+                    self.model_config.architecture in _QWEN3_5_ARCHITECTURES
+                    or self.model_config.architecture
+                    in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+                )
+                and transfer.kv_connector_module_path is None
+                and transfer.kv_connector in ("NixlConnector", "NixlPullConnector")
+                and transfer.get_from_extra_config("transfer_mode", "pull") == "pull"
+                and not transfer.get_from_extra_config("bidirectional_kv_xfer", False)
+            ):
+                return self
             raise ValueError(
-                "--use-replayssm is incompatible with KV connectors "
-                "(P/D disaggregation, KV cache offload)"
+                "--use-replayssm is incompatible with KV connectors except "
+                "for KDA RecoverSSM and Qwen GDN with NIXL Pull"
             )
         return self
 
