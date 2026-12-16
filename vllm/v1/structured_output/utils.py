@@ -17,6 +17,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import regex as re
+import torch
 from cachetools import LRUCache
 
 import vllm.envs as envs
@@ -51,6 +52,21 @@ _WORKER_STARTUP_TIMEOUT_S = 120
 _xgr_tokenizer_cache: LRUCache = LRUCache(maxsize=2)
 _compile_pool: _RegexCompilePool | None = None
 _compile_pool_lock = threading.Lock()
+
+
+def allocate_token_bitmask(num_rows: int, vocab_size: int) -> torch.Tensor:
+    """Allocate a CPU token bitmask for structured output grammars.
+
+    Args:
+        num_rows: Number of grammar-mask rows to allocate.
+        vocab_size: Model/logit vocabulary width.
+
+    Returns:
+        A contiguous, int32 CPU tensor initialized to allow every token.
+
+    """
+    shape = (num_rows, (vocab_size + 31) // 32)
+    return torch.full(shape, -1, dtype=torch.int32, device="cpu")
 
 
 def strip_speculative_padding(token_ids: list[int]) -> list[int]:
@@ -544,13 +560,13 @@ def _reduced_vocabulary(tokenizer: TokenizerLike) -> dict[bytes, list[int]]:
 def get_outlines_vocabulary(tokenizer: TokenizerLike) -> oc.Vocabulary:
     """Get the `Vocabulary` object for a given tokenizer."""
     if hasattr(tokenizer, "_outlines_vocabulary"):
-        return tokenizer._outlines_vocabulary  # type: ignore
+        return tokenizer._outlines_vocabulary
 
     reduced_vocab = _reduced_vocabulary(tokenizer)
     vocabulary = OutlinesVocabulary(
         oc.Vocabulary(tokenizer.eos_token_id, reduced_vocab)
     )
-    tokenizer._outlines_vocabulary = vocabulary  # type: ignore
+    tokenizer._outlines_vocabulary = vocabulary
 
     return vocabulary
 

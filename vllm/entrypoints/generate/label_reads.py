@@ -14,7 +14,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.async_utils import merge_async_iterators
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LabelRead:
     result: RequestOutput
     logprobs: list[float]
@@ -31,6 +31,7 @@ async def next_token_label_reads(
     lora_request: LoRARequest | None = None,
     trace_headers: Mapping[str, str] | None = None,
     priority: int = 0,
+    data_parallel_rank: int | None = None,
     slots: Sequence[Sequence[tuple[int, Sequence[int]]]] | None = None,
 ) -> list[LabelRead]:
     """Runs one read per input at once, as request `{request_id}-{i}`. Each
@@ -46,6 +47,7 @@ async def next_token_label_reads(
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
+            data_parallel_rank=data_parallel_rank,
         )
         for i, (engine_input, params) in enumerate(zip(engine_inputs, sampling_params))
     ]

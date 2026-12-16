@@ -19,7 +19,7 @@
 #   MODEL_NAMES              - model to test (default: Qwen/Qwen3-0.6B)
 #   GPU_MEMORY_UTILIZATION   - GPU memory fraction (default: 0.6)
 #   MAX_MODEL_LEN            - maximum model context length
-#   KV_BUFFER_DEVICE         - NIXL KV buffer device (default: cuda; use xpu for XPU)
+#   KV_BUFFER_DEVICE         - NIXL KV buffer device (auto-detected: xpu on XPU, cuda otherwise)
 #   NUM_CONCURRENT           - lm-eval request concurrency (default: 100)
 #   ATTENTION_BACKEND        - optional attention backend for vllm serve
 #   VLLM_SERVE_EXTRA_ARGS    - comma-separated extra args for vllm serve
@@ -39,17 +39,21 @@ fi
 GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-0.6}
 BLOCK_SIZE=${BLOCK_SIZE:-128}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-8192}
-KV_BUFFER_DEVICE=${KV_BUFFER_DEVICE:-cuda}
+KV_BUFFER_DEVICE=${KV_BUFFER_DEVICE:-}
 ATTENTION_BACKEND=${ATTENTION_BACKEND:-}
 VLLM_SERVE_EXTRA_ARGS=${VLLM_SERVE_EXTRA_ARGS:-}
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 GIT_ROOT="${GIT_ROOT:-$(cd -- "${SCRIPT_DIR}/../../../.." && pwd -P)}"
-SMI_BIN=$(which nvidia-smi || which rocm-smi || echo "")
+SMI_BIN=$(command -v nvidia-smi || command -v rocm-smi || command -v amd-smi || command -v xpu-smi || echo "")
 
-if [[ "$KV_BUFFER_DEVICE" == "xpu" ]]; then
+if [[ "$SMI_BIN" == *xpu-smi || "$KV_BUFFER_DEVICE" == "xpu" ]]; then
+  KV_BUFFER_DEVICE=${KV_BUFFER_DEVICE:-xpu}
   DEVICE_VISIBILITY_ENV=ZE_AFFINITY_MASK
+  # Per-instance ZE_AFFINITY_MASK is incompatible with ze_ipc (see nixl_connector_usage.md).
+  export UCX_TLS="${UCX_TLS:-^ze_ipc}"
 else
+  KV_BUFFER_DEVICE=${KV_BUFFER_DEVICE:-cuda}
   DEVICE_VISIBILITY_ENV=CUDA_VISIBLE_DEVICES
 fi
 
@@ -113,7 +117,7 @@ wait_for_server() {
 }
 
 wait_for_gpu_memory_release() {
-  if [[ "$SMI_BIN" == *"rocm"* ]]; then
+  if [[ "$SMI_BIN" == *rocm-smi || "$SMI_BIN" == *amd-smi ]]; then
     PYTHONPATH="${GIT_ROOT}" python3 -c \
       "from tests.utils import wait_for_memory_to_settle; wait_for_memory_to_settle()"
   fi
@@ -169,13 +173,13 @@ trap cleanup_on_exit EXIT
 trap 'exit 130' SIGINT SIGTERM
 
 get_num_gpus() {
-  if [[ "$SMI_BIN" == *"nvidia"* ]]; then
-    $SMI_BIN --query-gpu=name --format=csv,noheader | wc -l
-  elif [[ "$SMI_BIN" == *"rocm"* ]]; then
-    $SMI_BIN -l | grep -c GPU
-  else
-    echo "2"
-  fi
+  case "$(basename "$SMI_BIN")" in
+    nvidia-smi) $SMI_BIN --query-gpu=name --format=csv,noheader | wc -l ;;
+    rocm-smi)   $SMI_BIN -l | grep -c GPU ;;
+    amd-smi)    $SMI_BIN list | grep -c "^GPU" ;;
+    xpu-smi)    $SMI_BIN discovery | grep -c "Device Name:" ;;
+    *)          echo 2 ;;
+  esac
 }
 
 # ── Run tests for one model with a given KV config ───────────────────────

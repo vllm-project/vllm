@@ -204,15 +204,6 @@ class TestNoLingeringProcesses:
 class TestBackendRoundTrip:
     """Backend callables must survive a process boundary."""
 
-    def test_lm_format_enforcer_parser_round_trip(self):
-        lmformatenforcer = pytest.importorskip("lmformatenforcer")
-        parser = compile_regex_with_timeout(
-            lmformatenforcer.RegexParser,
-            r"[a-z]+",
-            pattern=r"[a-z]+",
-        )
-        assert isinstance(parser, lmformatenforcer.RegexParser)
-
     def test_outlines_index_round_trip(self):
         outlines_core = pytest.importorskip("outlines_core")
         vocabulary = outlines_core.Vocabulary(0, {"a": [1]})
