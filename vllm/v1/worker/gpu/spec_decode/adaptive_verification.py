@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Adaptive verification for DSpark speculative decoding."""
 
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING
@@ -340,6 +341,8 @@ class AdaptiveVerificationManager:
         max_total_logits: int,
         copy_admitted_drafts_to_host: bool = False,
         max_concurrent_batches: int = 2,
+        *,
+        prefer_smaller_dp_graphs: bool = False,
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
@@ -357,6 +360,8 @@ class AdaptiveVerificationManager:
         self.kv_cost_ms_per_token = 0.0
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
+        self._prefer_smaller_dp_graphs = prefer_smaller_dp_graphs
+        self._dp_graph_sizes: tuple[int, ...] = ()
         self._batch_budget: tuple[np.ndarray, np.ndarray, int] | None = None
         max_num_reqs = req_states.max_num_reqs
         # Current per-slot confidences
@@ -460,6 +465,8 @@ class AdaptiveVerificationManager:
         timings to set_initial_cost_curves."""
         max_num_tokens = self.req_states.max_num_batched_tokens
         size = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
+        if self._prefer_smaller_dp_graphs:
+            self._dp_graph_sizes = tuple(capture_sizes)
         # Also profile beyond the capture limit: real steps run there
         # (piecewise/eager) and linear extrapolation badly underestimates
         # them. These runs double as JIT warmup for the piecewise shapes.
@@ -624,9 +631,10 @@ class AdaptiveVerificationManager:
         num_tokens_to_estimated_accepted_tokens = np.concatenate(
             ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
         )
+        kv_ms = self.kv_cost_ms_per_token * float(num_kv_tokens.sum())
         costs = (
             draft_cost_ms[num_reqs]
-            + self.kv_cost_ms_per_token * float(num_kv_tokens.sum())
+            + kv_ms
             + verify_cost_ms[
                 num_non_draft_tokens_total : num_non_draft_tokens_total
                 + max_draft_budget
@@ -635,6 +643,30 @@ class AdaptiveVerificationManager:
         )
         tokens_per_ms = num_tokens_to_estimated_accepted_tokens / costs
         draft_budget = int(np.argmax(tokens_per_ms))
+        graph_sizes = self._dp_graph_sizes
+        if graph_sizes:
+            graph_idx = bisect_left(
+                graph_sizes, num_non_draft_tokens_total + draft_budget
+            )
+            if 0 < graph_idx < len(graph_sizes):
+                smaller_size = graph_sizes[graph_idx - 1]
+                smaller_budget = smaller_size - num_non_draft_tokens_total
+                smaller_ms = verify_cost_ms[smaller_size] + kv_ms
+                larger_ms = verify_cost_ms[graph_sizes[graph_idx]] + kv_ms
+                accepted = num_tokens_to_estimated_accepted_tokens
+                # The target graph's forward cost applies across DP ranks.
+                # Step down one graph if target-forward efficiency holds.
+                if (
+                    smaller_budget > 0
+                    and smaller_ms < larger_ms
+                    and accepted[smaller_budget] * larger_ms
+                    >= accepted[draft_budget] * smaller_ms
+                    and np.all(
+                        self.req_states.num_computed_prefill_tokens[slots]
+                        >= self.req_states.prefill_len.np[slots]
+                    )
+                ):
+                    draft_budget = smaller_budget
         # For draft early exit: drafting one more position costs draft_cost_ms / k
         # (drafting time taken as linear in positions); it pays off if it adds at
         # least that much time's worth of tokens at this step's expected rate.
@@ -848,6 +880,7 @@ def maybe_create_adaptive_verification_manager(
             "speculative config, or use a backend that does."
         )
 
+    parallel = vllm_config.parallel_config
     return AdaptiveVerificationManager(
         req_states,
         query_start_loc,
@@ -855,4 +888,11 @@ def maybe_create_adaptive_verification_manager(
         max_total_logits=max_total_logits,
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
         max_concurrent_batches=vllm_config.max_concurrent_batches,
+        prefer_smaller_dp_graphs=(
+            parallel.data_parallel_size > 1
+            and parallel.enable_expert_parallel
+            and parallel.prefill_context_parallel_size == 1
+            and not parallel.use_ubatching
+            and vllm_config.lora_config is None
+        ),
     )
