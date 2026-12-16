@@ -542,6 +542,22 @@ def _random_weights_fp8(model: torch.nn.Module) -> int:
     return built
 
 
+def _gate_in_attention_backend(model: torch.nn.Module) -> list[bool]:
+    """Whether each attention layer's backend applies the O-norm and O-gate."""
+    return [
+        module.o_norm_gate_in_attn
+        for module in model.modules()
+        if hasattr(module, "o_norm_gate_in_attn")
+    ]
+
+
+def _gate_in_the_model(model: torch.nn.Module) -> None:
+    """Apply the O-norm and O-gate in the model, not in the attention backend."""
+    for module in model.modules():
+        if hasattr(module, "o_norm_gate_in_attn"):
+            module.o_norm_gate_in_attn = False
+
+
 def _converted_layers(model: torch.nn.Module) -> list[str]:
     """The FP8 dense layers that take the fused norms' FP8 rows."""
     return sorted(
@@ -553,18 +569,22 @@ def _converted_layers(model: torch.nn.Module) -> list[str]:
 
 @rocm_gfx950
 @multi_gpu_test(num_gpus=2)
-@pytest.mark.parametrize("stream", ["replicated", "token_sharded", "ulysses"])
+@pytest.mark.parametrize(
+    "stream", ["replicated", "replicated_fp8_kv", "token_sharded", "ulysses"]
+)
 def test_fp8_dense_prompt_logprobs_stay_close_to_the_bf16_path(
     two_layer_checkpoint, monkeypatch, stream: str
 ) -> None:
     """Prompt logprobs of a two-layer Muse Spark with O(1) random weights at TEP2
     with the FP8 dense linears stay within the FP8 error of BF16: on a replicated
-    stream, on a token-sharded stream (gathered FP8 activations) and with the
-    Ulysses prefill gathering the FP8 shards."""
+    stream (also with an FP8 KV cache, where the attention backend applies the
+    O-norm and O-gate and the BF16 reference applies them in the model), on a
+    token-sharded stream (gathered FP8 activations) and with the Ulysses prefill
+    gathering the FP8 shards."""
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     # `apply_model` sends the weight function to the TP workers.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
-    if stream != "replicated":
+    if not stream.startswith("replicated"):
         monkeypatch.setenv("VLLM_ROCM_MUSE_SP_MIN_TOKENS", "256")
     from vllm import LLM, SamplingParams
 
@@ -572,7 +592,10 @@ def test_fp8_dense_prompt_logprobs_stay_close_to_the_bf16_path(
     prompt = list(range(3, 512)) * 2
 
     def prompt_logprobs(
-        additional_config: dict, converted: list[str], **kwargs
+        additional_config: dict,
+        converted: list[str],
+        gate_in_model: bool = False,
+        **kwargs,
     ) -> torch.Tensor:
         llm = LLM(
             model=str(two_layer_checkpoint),
@@ -589,6 +612,11 @@ def test_fp8_dense_prompt_logprobs_stay_close_to_the_bf16_path(
         )
         llm.apply_model(_random_weights_fp8)
         assert llm.apply_model(_converted_layers) == [converted] * 2
+        if gate_in_model:
+            llm.apply_model(_gate_in_the_model)
+        elif kwargs.get("kv_cache_dtype") == "fp8":
+            gated = llm.apply_model(_gate_in_attention_backend)
+            assert all(layers and all(layers) for layers in gated), gated
         out = llm.generate(
             [{"prompt_token_ids": prompt}],
             SamplingParams(max_tokens=1, temperature=0, prompt_logprobs=0),
@@ -602,10 +630,15 @@ def test_fp8_dense_prompt_logprobs_stay_close_to_the_bf16_path(
         return torch.tensor(values)
 
     base = {"ulysses_prefill": "full"} if stream == "ulysses" else {}
-    reference = prompt_logprobs(base, [])
+    kv = (
+        {"kv_cache_dtype": "fp8", "attention_backend": "ROCM_AITER_FA"}
+        if stream.endswith("fp8_kv")
+        else {}
+    )
+    reference = prompt_logprobs(base, [], gate_in_model=bool(kv), **kv)
     names = ["feed_forward.pooler", "feed_forward.unpooler", "self_attn.qkv_proj"]
     fp8_layers = sorted(f"{layer}.{name}" for layer in range(2) for name in names)
-    fp8 = prompt_logprobs(base, fp8_layers, quantization_config=FP8_DENSE)
+    fp8 = prompt_logprobs(base, fp8_layers, quantization_config=FP8_DENSE, **kv)
     delta = (reference - fp8).abs()
     assert delta.mean() < 0.06, delta.mean()
 
