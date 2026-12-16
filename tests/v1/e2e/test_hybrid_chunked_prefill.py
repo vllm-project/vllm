@@ -3,6 +3,7 @@
 
 import pytest
 
+from tests.models.utils import check_logprobs_close
 from tests.v1.core.utils import uniform_spec
 from vllm import SamplingParams
 from vllm.platforms import current_platform
@@ -212,3 +213,80 @@ def test_qwen_mtp_mamba_prefix_cache_hit_is_bounded(vllm_runner, monkeypatch):
             if code not in output.outputs[0].text
         ]
         assert not missed, f"{arm} cache missed access codes for prompts {missed}"
+
+
+def test_ngram_one_token_prompt_joining_a_running_decode(vllm_runner, monkeypatch):
+    """One-token prompts that join a running speculative decode must pass
+    `check_logprobs_close` against the same prompts run alone.
+    Padded with placeholder drafts, they would run as first prefill chunks whose
+    recurrent state keeps the placeholders.
+    """
+    # In-process engine, so each step() schedules exactly one batch.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    max_tokens = 16
+    with vllm_runner(
+        "Qwen/Qwen3.5-0.8B",
+        speculative_config={
+            "method": "ngram_gpu",
+            "num_speculative_tokens": 3,
+            "prompt_lookup_max": 3,
+            "prompt_lookup_min": 1,
+        },
+        max_num_seqs=4,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+    ) as llm:
+        engine = llm.get_llm().llm_engine
+        params = SamplingParams(
+            temperature=0.0, max_tokens=max_tokens, ignore_eos=True, logprobs=2
+        )
+        long_params = SamplingParams(temperature=0.0, max_tokens=64, ignore_eos=True)
+
+        def generate(token: int, join_running: bool) -> tuple:
+            one = f"one-{token}-{join_running}"
+            long = f"long-{token}"
+            if join_running:
+                long_prompt = {"prompt_token_ids": list(range(1000, 1200))}
+                engine.add_request(long, long_prompt, long_params)
+                # Step until the long request has finished its prefill and decodes.
+                long_tokens = 0
+                for step in range(8):
+                    for out in engine.step():
+                        if out.request_id == long:
+                            assert not out.finished
+                            long_tokens = len(out.outputs[0].token_ids)
+                    print(f"{long}: step {step}, {long_tokens} tokens")
+                    if long_tokens > 0:
+                        break
+                assert long_tokens > 0, "the long request never started decoding"
+            engine.add_request(one, {"prompt_token_ids": [token]}, params)
+            done = None
+            # Whether the step that prefills the one-token prompt also decodes the
+            # long request, i.e. whether both ran in one batch.
+            shared_first_step = None
+            for step in range(200):
+                if not engine.has_unfinished_requests():
+                    break
+                outs = {out.request_id: out for out in engine.step()}
+                if one in outs and shared_first_step is None:
+                    shared_first_step = long in outs and not outs[long].finished
+                if one in outs and outs[one].finished:
+                    done = outs[one].outputs[0]
+                if step % 20 == 0:
+                    print(f"{one}: step {step}, outputs for {sorted(outs)}")
+            assert not engine.has_unfinished_requests(), "requests did not finish"
+            assert done is not None and len(done.token_ids) == max_tokens
+            assert shared_first_step == join_running
+            return done.token_ids, done.text, done.logprobs
+
+        alone, joined = zip(
+            *[
+                (generate(token, False), generate(token, True))
+                for token in [16, 32, 151643]
+            ]
+        )
+    check_logprobs_close(
+        outputs_0_lst=alone,
+        outputs_1_lst=joined,
+        name_0="alone",
+        name_1="joining",
+    )
