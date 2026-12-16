@@ -16,6 +16,7 @@ from collections import deque
 from collections.abc import Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import quote
 
@@ -29,12 +30,12 @@ from vllm.distributed.aux_output_connector._codec import (
     _metadata_checksum_algo,
     _resolve_checksum_algo,
     _serialize_object,
-    _serialize_object_into,
     _serialize_object_to_slice,
 )
 from vllm.distributed.aux_output_connector._mooncake import (
-    _MR_ALIGN,
+    _MR_MIN_SLAB_BYTES,
     _READ_MR_PIPE_CHUNK,
+    _align_up,
     _set_mr_bytes_hook,
 )
 from vllm.distributed.aux_output_connector._mooncake import (
@@ -268,36 +269,6 @@ def _sleep_or_abort(delay: float, stop_event: threading.Event | None) -> None:
         raise _ReaderAborted
 
 
-def _get(
-    store: AuxObjectStore,
-    key: str,
-    deadline: float,
-    timeout_s: float,
-    *,
-    stop_event: threading.Event | None = None,
-) -> bytes:
-    sleep_s = 0.001
-    while True:
-        if stop_event is not None and stop_event.is_set():
-            raise _ReaderAborted
-        if (data := store.get(key)) is not None:
-            return data
-        if (reason := store.get(_drop_marker(key))) is not None:
-            if (data := store.get(key)) is not None:
-                return data
-            raise BlockObjectStoreError(
-                f"auxiliary-output object {key!r} is missing, and the engine "
-                f"dropped it: {bytes(reason).decode(errors='replace')}"
-            )
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise BlockObjectStoreError(
-                f"auxiliary-output object {key!r} is missing after {timeout_s}s"
-            )
-        _sleep_or_abort(min(sleep_s, remaining), stop_event)
-        sleep_s = min(sleep_s * 4.0, 0.05)
-
-
 def _get_batch(
     store: AuxObjectStore,
     keys: Sequence[str],
@@ -308,7 +279,8 @@ def _get_batch(
     stop_event: threading.Event | None = None,
 ) -> dict[str, bytes]:
     """Fetch all `keys` in vectorized batches when the store supports `get_batch`
-    (or zero-copy `batch_get_into` into registered Read MR `mr_slot`)."""
+    (or zero-copy `batch_get_into` into registered Read MR `mr_slot`), falling
+    back to per-key `store.get`."""
     unique_keys = list(dict.fromkeys(keys))
     if not unique_keys:
         return {}
@@ -317,14 +289,14 @@ def _get_batch(
         if (mr_slot is not None and getattr(store, "_supports_mr_get", False))
         else None
     )
-    batch_fn = getattr(store, "get_batch_views", None) or getattr(
+    raw_batch_fn = getattr(store, "get_batch_views", None) or getattr(
         store, "get_batch", None
     )
-    if not callable(batch_fn) and not callable(mr_fn):
-        return {
-            k: _get(store, k, deadline, timeout_s, stop_event=stop_event)
-            for k in unique_keys
-        }
+
+    def _single_get_batch(ks: Sequence[str]) -> list[bytes | None]:
+        return [store.get(k) for k in ks]
+
+    batch_fn = raw_batch_fn if callable(raw_batch_fn) else _single_get_batch
     results: dict[str, bytes] = {}
     missing = unique_keys
     sleep_s = 0.001
@@ -336,7 +308,6 @@ def _get_batch(
             values = mr_fn(missing, mr_slot)
             used_mr_once = True
         else:
-            assert callable(batch_fn)
             values = batch_fn(missing)
         still_missing: list[str] = []
         for k, v in zip(missing, values, strict=True):
@@ -346,12 +317,7 @@ def _get_batch(
                 still_missing.append(k)
         if not still_missing:
             break
-        marker_keys = [_drop_marker(k) for k in still_missing]
-        markers = (
-            batch_fn(marker_keys)
-            if callable(batch_fn)
-            else [store.get(mk) for mk in marker_keys]
-        )
+        markers = batch_fn([_drop_marker(k) for k in still_missing])
         for k, reason in zip(still_missing, markers, strict=True):
             if reason is not None:
                 if (retry := store.get(k)) is not None:
@@ -382,11 +348,10 @@ def read_aux_rows(
 ) -> np.ndarray:
     """Concatenate `field` of the objects `keys`; wait up to `timeout_s` in
     total for objects still being written, unless the engine dropped them."""
-    deadline = time.monotonic() + timeout_s
-    parts = [
-        _load(key, _get(store, key, deadline, timeout_s))[0][field] for key in keys
-    ]
-    return np.concatenate(parts) if parts else np.empty(0)
+    if not keys:
+        return np.empty(0)
+    raw = _get_batch(store, keys, time.monotonic() + timeout_s, timeout_s)
+    return np.concatenate([_load(key, raw[key])[0][field] for key in keys])
 
 
 def cp_token_ranges(
@@ -408,26 +373,15 @@ def cp_token_ranges(
         return []
     if cp_size == 1:
         return [(0, seq_len)]
-    if not zigzag:
-        if seq_len % cp_size != 0:
-            raise ValueError(
-                f"seq_len ({seq_len}) must be divisible by cp_size ({cp_size})"
-            )
-        chunk = seq_len // cp_size
-        start = cp_rank * chunk
-        return [(start, start + chunk)]
-    num_chunks = 2 * cp_size
+    num_chunks = 2 * cp_size if zigzag else cp_size
     if seq_len % num_chunks != 0:
         raise ValueError(
-            f"seq_len ({seq_len}) must be divisible by 2 * cp_size ({num_chunks})"
+            f"seq_len ({seq_len}) must be divisible by "
+            f"{'2 * cp_size' if zigzag else 'cp_size'} ({num_chunks})"
         )
     chunk = seq_len // num_chunks
-    first_idx = cp_rank
-    second_idx = num_chunks - 1 - cp_rank
-    return [
-        (first_idx * chunk, (first_idx + 1) * chunk),
-        (second_idx * chunk, (second_idx + 1) * chunk),
-    ]
+    indices = (cp_rank, num_chunks - 1 - cp_rank) if zigzag else (cp_rank,)
+    return [(idx * chunk, (idx + 1) * chunk) for idx in indices]
 
 
 def slice_aux_spans(
@@ -684,35 +638,31 @@ def read_aux_spans_batch(
             return r_buf, t_buf, p_buf
         with alloc_lock:
             n_rows = seq_total_rows[seq_idx]
-            if seq_rows[seq_idx] is None:
-                seq_rows[seq_idx] = np.empty((n_rows, *row_tail), dtype=row_dtype)
-            else:
-                rb = seq_rows[seq_idx]
-                assert rb is not None
-                if (
-                    rb.ndim != 1 + len(row_tail)
-                    or rb.shape[0] < n_rows
-                    or rb.shape[1:] != row_tail
-                    or rb.dtype != row_dtype
-                ):
-                    raise ValueError(
-                        f"out[{seq_idx}] has shape {rb.shape} and dtype {rb.dtype}, "
-                        f"expected (>= {n_rows}, *{row_tail}) and {row_dtype}"
-                    )
-            if seq_tids[seq_idx] is None:
-                seq_tids[seq_idx] = np.empty(n_rows, dtype=tid_dtype)
-            if seq_pos[seq_idx] is None:
-                seq_pos[seq_idx] = np.empty(n_rows, dtype=np.int64)
-            r_buf, t_buf, p_buf = (
-                seq_rows[seq_idx],
-                seq_tids[seq_idx],
-                seq_pos[seq_idx],
-            )
-            assert r_buf is not None and t_buf is not None and p_buf is not None
+            if (r_buf := seq_rows[seq_idx]) is None:
+                r_buf = seq_rows[seq_idx] = np.empty(
+                    (n_rows, *row_tail), dtype=row_dtype
+                )
+            elif (
+                r_buf.ndim != 1 + len(row_tail)
+                or r_buf.shape[0] < n_rows
+                or r_buf.shape[1:] != row_tail
+                or r_buf.dtype != row_dtype
+            ):
+                raise ValueError(
+                    f"out[{seq_idx}] has shape {r_buf.shape} and dtype {r_buf.dtype}, "
+                    f"expected (>= {n_rows}, *{row_tail}) and {row_dtype}"
+                )
+            if (t_buf := seq_tids[seq_idx]) is None:
+                t_buf = seq_tids[seq_idx] = np.empty(n_rows, dtype=tid_dtype)
+            if (p_buf := seq_pos[seq_idx]) is None:
+                p_buf = seq_pos[seq_idx] = np.empty(n_rows, dtype=np.int64)
             return r_buf, t_buf, p_buf
 
     deadline = time.monotonic() + timeout_s
-    use_mr_pipe = bool(getattr(store, "_supports_mr_get", False)) and len(all_keys) >= 4
+    use_mr_pipe = (
+        bool(getattr(store, "_supports_mr_get", False))
+        and len(all_keys) >= _PARALLEL_OBJECT_MIN_COUNT
+    )
     chunk_iter = (
         _iter_mr_chunks(store, all_keys, deadline, timeout_s)
         if use_mr_pipe
@@ -761,19 +711,17 @@ def read_aux_spans_batch(
     _AUX_METRICS.record_cp_read(
         sum(fetched_tokens_by_key.values()), sum(seq_total_rows)
     )
-    results: list[tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, str]]] = []
-    for r_buf, t_buf, p_buf, meta, n_rows in zip(
-        seq_rows, seq_tids, seq_pos, seq_meta, seq_total_rows, strict=True
-    ):
-        if r_buf is None or t_buf is None or p_buf is None:
-            results.append(_empty_span_result())
-        else:
-            results.append((r_buf[:n_rows], t_buf, p_buf, meta))
-    return results
+    return [
+        _empty_span_result()
+        if r_buf is None or t_buf is None or p_buf is None
+        else (r_buf[:n_rows], t_buf, p_buf, meta)
+        for r_buf, t_buf, p_buf, meta, n_rows in zip(
+            seq_rows, seq_tids, seq_pos, seq_meta, seq_total_rows, strict=True
+        )
+    ]
 
 
 _PARALLEL_OBJECT_MIN_COUNT = 4
-_PARALLEL_WRITE_MIN_BYTES = 2 * 1024 * 1024
 _PARALLEL_READ_MIN_BYTES = 4 * 1024 * 1024
 _MAX_LOAD_WORKERS = max(1, int(os.environ.get("VLLM_AUX_OUTPUT_READ_WORKERS", "8")))
 _READ_POOL_LOCK = threading.Lock()
@@ -907,18 +855,13 @@ def _is_private_tail_key(key: str) -> bool:
 
 class AuxSampleReleaser:
     """Release the objects of a cache salt shared by `num_samples` samples one
-    sample at a time while preserving content-addressed prefix-cache safety.
+    sample at a time.
 
-    Invariant:
-      - Request-private `tail-<uuid>` objects are never indexed in the prefix
-        cache and may be removed as soon as their owning sample is released.
-      - Content-addressed `<block_hash>` objects (at ANY position, including
-        `start >= num_shared_tokens` such as shared reasoning `<think>` blocks)
-        may be hit by any in-flight sibling until all `num_samples` producers
-        have registered; therefore `<block_hash>` objects are only eligible for
-        per-sample refcount removal once the producer set is closed
-        (`len(registered) >= num_samples`), or via `remove_prefix` on the final
-        release.
+    Tracks per-key reference counts for objects at `start >= num_shared_tokens`;
+    releasing a sample removes its unreferenced objects, and the final release
+    (`len(released) + 1 >= num_samples`) removes the entire salt prefix.
+    Callers are expected to register all sibling samples sharing a salt before
+    releasing them (or release the group with `remove_prefix` at completion).
     """
 
     def __init__(
@@ -941,56 +884,30 @@ class AuxSampleReleaser:
         self._lock = threading.Lock()
         self._keys: dict[Any, set[str]] = {}
         self._counts: dict[str, int] = {}
-        self._registered: set[Any] = set()
         self._released: set[Any] = set()
-        self._deferred: set[str] = set()
 
     def add(self, sample: Any, objects: Sequence[Sequence[Any]] | None) -> None:
         """Register the `[key, start, end]` entries of a response of `sample`."""
         with self._lock:
             if sample in self._released:
                 return
-            self._registered.add(sample)
             own = self._keys.setdefault(sample, set())
             for key, start, _ in objects or ():
-                if (start >= self._num_shared_tokens or _is_private_tail_key(key)) and (
-                    key not in own
-                ):
+                if start >= self._num_shared_tokens and key not in own:
                     own.add(key)
                     self._counts[key] = self._counts.get(key, 0) + 1
-                    self._deferred.discard(key)
-            if len(self._registered) >= self._num_samples and self._deferred:
-                to_remove = sorted(self._deferred)
-                self._store.remove(to_remove)
-                self._deferred.clear()
 
     def release(self, sample: Any) -> None:
-        """Release `sample` and remove its provably unreferenced objects."""
+        """Release `sample` and remove the objects no remaining sample lists."""
         with self._lock:
             if sample in self._released:
                 return
-            self._registered.add(sample)
-            keys = self._keys.get(sample, ())
-            producers_closed = len(self._registered) >= self._num_samples
             if len(self._released) + 1 >= self._num_samples:
                 self._store.remove_prefix(self._prefix)
-                self._deferred.clear()
-            else:
-                removable: list[str] = []
-                deferred_now: list[str] = []
-                for key in keys:
-                    if self._counts[key] == 1:
-                        if producers_closed or _is_private_tail_key(key):
-                            removable.append(key)
-                        else:
-                            deferred_now.append(key)
-                if producers_closed and self._deferred:
-                    removable.extend(sorted(self._deferred))
-                if removable:
-                    self._store.remove(removable)
-                    if producers_closed:
-                        self._deferred.clear()
-                self._deferred.update(deferred_now)
+            elif removable := [
+                key for key in self._keys.get(sample, ()) if self._counts[key] == 1
+            ]:
+                self._store.remove(removable)
             self._released.add(sample)
             for key in self._keys.pop(sample, ()):
                 self._counts[key] -= 1
@@ -1025,7 +942,11 @@ class _PreparedBatch:
 
 _MR_OBJ_HEADER_SLACK = 8192
 _MR_COALESCE_MAX_OBJECTS = 32
-_MR_WRITE_CHUNK_BYTES = 64 * 1024 * 1024
+_MR_WRITE_CHUNK_BYTES = _MR_MIN_SLAB_BYTES
+
+
+def _batch_nbytes(objects: AuxObjects) -> int:
+    return sum(a.nbytes for _, fields, _ in objects for a in fields.values())
 
 
 def _split_mr_chunks(objects: AuxObjects, max_bytes: int) -> list[AuxObjects]:
@@ -1040,8 +961,7 @@ def _split_mr_chunks(objects: AuxObjects, max_bytes: int) -> list[AuxObjects]:
         obj_bytes = sum(a.nbytes for a in obj[1].values())
         if cur and cur_bytes + obj_bytes > max_bytes:
             chunks.append(cur)
-            cur = []
-            cur_bytes = 0
+            cur, cur_bytes = [], 0
         cur.append(obj)
         cur_bytes += obj_bytes
     if cur:
@@ -1051,7 +971,8 @@ def _split_mr_chunks(objects: AuxObjects, max_bytes: int) -> list[AuxObjects]:
 
 class AuxObjectWriter:
     """Write objects in the background, as safetensors with one array per
-    field and the CRC-32 of the arrays in the metadata. A batch not written
+    field and a checksum (XXH3-64 when `xxhash` is installed, else CRC-32) of
+    the arrays in the metadata. A batch not written
     within `timeout_s` of being queued is dropped: the store refused it until
     then (refusals are retried every `_RETRY_INTERVAL_S`), or it was still
     queued behind a put that had not returned. A batch whose put fails
@@ -1069,17 +990,11 @@ class AuxObjectWriter:
         store: AuxObjectStore,
         *,
         timeout_s: float,
-        serialize_workers: int = 1,
         checksum_algo: str | None = None,
         dedup_existing: bool | None = None,
     ) -> None:
         self._store = store
         self._timeout_s = timeout_s
-        # Default to single-threaded serialization inside vLLM worker processes:
-        # zero-MMAP _serialize_object_into already exceeds 4 GB/s on one thread
-        # while avoiding multi-thread Python GIL contention with eager PyTorch
-        # kernel dispatch. Standalone bulk writers may pass serialize_workers>1.
-        self._serialize_workers = max(1, int(serialize_workers))
         self._checksum_algo = _resolve_checksum_algo(
             checksum_algo
             if checksum_algo is not None
@@ -1104,11 +1019,8 @@ class AuxObjectWriter:
         self._marked: set[str] = set()
         self._dropped: list[str] = []
         self._full_warned_at = float("-inf")
-        self._ser_pool: ThreadPoolExecutor | None = None
-        # Reusable pre-faulted uint8 scratch slabs (owned solely by _run thread).
-        self._scratch_pool: list[np.ndarray | None] = []
         # When the store supports pre-registered RDMA MR puts, overlap Stage 1
-        # (serialization into Ping-Pong MR slots) with Stage 2 (RDMA send).
+        # (serialization into triple-buffered MR slots) with Stage 2 (RDMA send).
         self._use_mr_pipeline = bool(getattr(store, "_supports_mr_put", False))
         self._free_mr_slots: queue.Queue[int] | None = None
         self._send_queue: (
@@ -1129,11 +1041,19 @@ class AuxObjectWriter:
         )
         self._thread.start()
 
-    def _enqueue(self, objects: AuxObjects, *, on_done: Any = None) -> None:
+    def put(self, objects: Sequence[Any], *, on_done: Any = None) -> None:
+        """Queue `(key, fields)` or `(key, fields, metadata)` objects as one
+        batch: a caller that puts once per step waits at most once per step."""
+        normalized: AuxObjects = [
+            (obj[0], obj[1], obj[2] if obj[2] is not None else {})
+            if len(obj) == 3
+            else (obj[0], obj[1], {})
+            for obj in objects
+        ]
         chunks = (
-            _split_mr_chunks(objects, _MR_WRITE_CHUNK_BYTES)
+            _split_mr_chunks(normalized, _MR_WRITE_CHUNK_BYTES)
             if self._use_mr_pipeline
-            else [objects]
+            else [normalized]
         )
         chunk_done: Any = on_done
         if on_done is not None and len(chunks) > 1:
@@ -1157,7 +1077,7 @@ class AuxObjectWriter:
                 self._expire(time.monotonic())
             if self._num_queued() >= _MAX_QUEUED_BATCHES:
                 self._drop(
-                    objects, "the queue is full after a write missed its deadline"
+                    normalized, "the queue is full after a write missed its deadline"
                 )
                 self._cond.notify_all()
                 return
@@ -1167,17 +1087,6 @@ class AuxObjectWriter:
                     self._markers.pop(_drop_marker(key), None)
                 self._pending.append(_Batch(chunk, deadline, on_done=chunk_done))
             self._cond.notify_all()
-
-    def put(self, objects: Sequence[Any], *, on_done: Any = None) -> None:
-        """Queue `(key, fields)` or `(key, fields, metadata)` objects as one
-        batch: a caller that puts once per step waits at most once per step."""
-        normalized: AuxObjects = [
-            (obj[0], obj[1], obj[2] if obj[2] is not None else {})
-            if len(obj) == 3
-            else (obj[0], obj[1], {})
-            for obj in objects
-        ]
-        self._enqueue(normalized, on_done=on_done)
 
     def _num_queued(self) -> int:
         return len(self._pending) + len(self._in_flight)
@@ -1216,8 +1125,9 @@ class AuxObjectWriter:
         caps: list[int] = []
         cursor = 0
         for _, fields, _ in objects:
-            raw_bytes = sum(a.nbytes for a in fields.values())
-            cap = (raw_bytes + _MR_OBJ_HEADER_SLACK + _MR_ALIGN - 1) & ~(_MR_ALIGN - 1)
+            cap = _align_up(
+                sum(a.nbytes for a in fields.values()) + _MR_OBJ_HEADER_SLACK
+            )
             offsets.append(cursor)
             caps.append(cap)
             cursor += cap
@@ -1226,15 +1136,15 @@ class AuxObjectWriter:
         if slab_pair is None:
             return None
         slab_arr, slab_ptr = slab_pair
-        sizes_opt = self._map_objects(
-            objects,
-            lambda i: _serialize_object_to_slice(
-                objects[i][1],
-                objects[i][2],
-                slab_arr[offsets[i] : offsets[i] + caps[i]],
+        sizes_opt = [
+            _serialize_object_to_slice(
+                fields,
+                meta,
+                slab_arr[off : off + cap],
                 checksum_algo=algo,
-            ),
-        )
+            )
+            for (_, fields, meta), off, cap in zip(objects, offsets, caps, strict=True)
+        ]
         if not all(sz is not None for sz in sizes_opt):
             return None
         return _PreparedBatch(
@@ -1262,33 +1172,10 @@ class AuxObjectWriter:
                 return slab
             assert self._free_mr_slots is not None
             self._free_mr_slots.put(slot)
-        if not self._use_mr_pipeline and getattr(
-            self._store, "_accepts_buffer_view", False
-        ):
-            if len(self._scratch_pool) < len(objects):
-                self._scratch_pool.extend(
-                    [None] * (len(objects) - len(self._scratch_pool))
-                )
-            encoded = self._map_objects(
-                objects,
-                lambda i: _serialize_object_into(
-                    objects[i][1],
-                    objects[i][2],
-                    self._scratch_pool[i],
-                    checksum_algo=algo,
-                ),
-            )
-            values: list[Any] = []
-            for idx, (buf, view) in enumerate(encoded):
-                self._scratch_pool[idx] = buf
-                values.append(view)
-        else:
-            values = self._map_objects(
-                objects,
-                lambda i: _serialize_object(
-                    objects[i][1], objects[i][2], checksum_algo=algo
-                ),
-            )
+        values = [
+            _serialize_object(fields, meta, checksum_algo=algo)
+            for _, fields, meta in objects
+        ]
         return _PreparedBatch(batch, None, keys, values=values)
 
     def _finish_send(self, prepared: _PreparedBatch) -> None:
@@ -1297,18 +1184,17 @@ class AuxObjectWriter:
         error: str | None = None
         written_bytes = 0
         try:
-            if prepared.keys:
-                keys = prepared.keys
+            if keys := prepared.keys:
                 if prepared.ptrs is not None and prepared.sizes is not None:
-                    ps, sz = prepared.ptrs, prepared.sizes
                     store_any: Any = self._store
-                    send_fn = lambda: store_any.put_batch_from_mr(keys, ps, sz)
-                    nbytes = sum(sz)
+                    send_fn = partial(
+                        store_any.put_batch_from_mr, keys, prepared.ptrs, prepared.sizes
+                    )
+                    nbytes = sum(prepared.sizes)
                 else:
                     assert prepared.values is not None
-                    vals = prepared.values
-                    send_fn = lambda: self._store.put_batch(keys, vals)
-                    nbytes = sum(len(v) for v in vals)
+                    send_fn = partial(self._store.put_batch, keys, prepared.values)
+                    nbytes = sum(len(v) for v in prepared.values)
                 error = self._send_with_retry(keys, batch.deadline, send_fn)
                 if error is None:
                     written_bytes = nbytes
@@ -1339,7 +1225,7 @@ class AuxObjectWriter:
         if not self._use_mr_pipeline:
             return batch
         merged_objs = list(batch.objects)
-        merged_bytes = sum(a.nbytes for _, f, _ in merged_objs for a in f.values())
+        merged_bytes = _batch_nbytes(merged_objs)
         merged_keys = {k for k, _, _ in merged_objs}
         callbacks = [batch.on_done] if batch.on_done is not None else []
         min_deadline = batch.deadline
@@ -1349,7 +1235,7 @@ class AuxObjectWriter:
             <= _MR_COALESCE_MAX_OBJECTS
         ):
             nxt = self._pending[0]
-            nxt_bytes = sum(a.nbytes for _, f, _ in nxt.objects for a in f.values())
+            nxt_bytes = _batch_nbytes(nxt.objects)
             if merged_bytes + nxt_bytes > _MR_WRITE_CHUNK_BYTES or any(
                 k in merged_keys for k, _, _ in nxt.objects
             ):
@@ -1433,10 +1319,6 @@ class AuxObjectWriter:
             if self._send_queue is not None and self._sender_thread is not None:
                 self._send_queue.put(None)
                 self._sender_thread.join()
-            if self._ser_pool is not None:
-                self._ser_pool.shutdown(wait=True)
-                self._ser_pool = None
-            self._scratch_pool.clear()
             self._store.close()
 
     def _settle_batch(
@@ -1522,24 +1404,6 @@ class AuxObjectWriter:
 
     def _queued_too_long(self) -> str:
         return f"still queued behind another write {self._timeout_s:g} s after queuing"
-
-    def _map_items(self, count: int, total_bytes: int, fn: Any) -> list[Any]:
-        if (
-            self._serialize_workers > 1
-            and count >= _PARALLEL_OBJECT_MIN_COUNT
-            and total_bytes >= _PARALLEL_WRITE_MIN_BYTES
-        ):
-            if self._ser_pool is None:
-                self._ser_pool = ThreadPoolExecutor(
-                    max_workers=self._serialize_workers,
-                    thread_name_prefix="vllm-aux-ser",
-                )
-            return _pool_map_wait(self._ser_pool, fn, range(count))
-        return [fn(idx) for idx in range(count)]
-
-    def _map_objects(self, objects: AuxObjects, fn: Any) -> list[Any]:
-        total_bytes = sum(a.nbytes for _, fields, _ in objects for a in fields.values())
-        return self._map_items(len(objects), total_bytes, fn)
 
     def _send_with_retry(
         self, keys: list[str], deadline: float, send_fn: Any

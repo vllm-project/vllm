@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import zlib
 from typing import Any
@@ -35,30 +36,18 @@ _SAFETENSORS_TO_NP_DTYPE: dict[str, np.dtype[Any]] = {
     v: k for k, v in _NP_TO_SAFETENSORS_DTYPE.items()
 }
 
-_xxhash: Any = None
+_xxhash: Any
 try:
-    import xxhash as _xxhash_mod
-
-    _xxhash = _xxhash_mod
+    import xxhash as _xxhash
 except ImportError:
-    pass
+    _xxhash = None
 
-_google_crc32c: Any = None
-try:
-    import google_crc32c as _google_crc32c_mod
-
-    _google_crc32c = _google_crc32c_mod
-except ImportError:
-    pass
-
-_CHECKSUM_META_KEYS: tuple[str, ...] = ("xxh3_64", "crc32c", "crc32", "checksum")
+_CHECKSUM_META_KEYS: tuple[str, ...] = ("xxh3_64", "crc32", "checksum")
 
 
 def _resolve_checksum_algo(algo: str | None = None) -> str:
     name = (
-        algo
-        if algo is not None
-        else os.environ.get("VLLM_AUX_OUTPUT_CHECKSUM", "crc32")
+        algo if algo is not None else os.environ.get("VLLM_AUX_OUTPUT_CHECKSUM", "auto")
     ).lower()
     if name == "auto":
         return "xxh3_64" if _xxhash is not None else "crc32"
@@ -68,15 +57,9 @@ def _resolve_checksum_algo(algo: str | None = None) -> str:
         if _xxhash is None:
             raise RuntimeError("checksum_algo='xxh3_64' requires the 'xxhash' package")
         return name
-    if name == "crc32c":
-        if _google_crc32c is None:
-            raise RuntimeError(
-                "checksum_algo='crc32c' requires the 'google_crc32c' package"
-            )
-        return name
     raise ValueError(
         f"Unsupported auxiliary-output checksum_algo {name!r}; "
-        "expected 'crc32', 'crc32c', 'xxh3_64', 'none', or 'auto'."
+        "expected 'crc32', 'xxh3_64', 'none', or 'auto'."
     )
 
 
@@ -98,12 +81,6 @@ def _checksum(
         for c in chunks:
             h.update(c)
         return h.hexdigest()
-    if algo == "crc32c":
-        assert _google_crc32c is not None
-        h_c = _google_crc32c.Checksum()
-        for c in chunks:
-            h_c.update(c.tobytes() if isinstance(c, memoryview) else c)
-        return f"{int.from_bytes(h_c.digest(), 'big'):08x}"
     crc = 0
     for c in chunks:
         crc = zlib.crc32(c, crc)
@@ -113,7 +90,7 @@ def _checksum(
 def _metadata_checksum_algo(metadata: dict[str, str]) -> str | None:
     if metadata.get("checksum") == "none":
         return "none"
-    for key in ("xxh3_64", "crc32c", "crc32"):
+    for key in ("xxh3_64", "crc32"):
         if key in metadata:
             return key
     return None
@@ -123,7 +100,7 @@ def _prepare_safetensors(
     fields: dict[str, np.ndarray],
     metadata: dict[str, str],
     *,
-    checksum_algo: str = "crc32",
+    checksum_algo: str = "auto",
 ) -> tuple[bytes, int, list[np.ndarray]] | bytes:
     """Plan a standard little-endian Safetensors payload with checksum metadata.
 
@@ -167,21 +144,13 @@ def _prepare_safetensors(
     return header_bytes, 8 + len(header_bytes) + offset, arrays
 
 
-def _write_st_header(dst: np.ndarray, off: int, header_bytes: bytes) -> int:
-    """Write 8-byte little-endian Safetensors header length + JSON at `dst[off:]`."""
-    end = off + 8 + len(header_bytes)
-    dst[off : off + 8] = np.frombuffer(
-        len(header_bytes).to_bytes(8, "little"), dtype=np.uint8
-    )
-    dst[off + 8 : end] = np.frombuffer(header_bytes, dtype=np.uint8)
-    return end
-
-
 def _write_safetensors_into(
     dst: np.ndarray, header_bytes: bytes, arrays: list[np.ndarray]
 ) -> None:
     """Write a planned Safetensors payload into a contiguous uint8 slice."""
-    pos = _write_st_header(dst, 0, header_bytes)
+    pos = 8 + len(header_bytes)
+    dst[:8] = np.frombuffer(len(header_bytes).to_bytes(8, "little"), dtype=np.uint8)
+    dst[8:pos] = np.frombuffer(header_bytes, dtype=np.uint8)
     for a in arrays:
         src = a.view(np.uint8).ravel()
         if src.size:
@@ -200,9 +169,9 @@ def _fast_safetensors_load(
     if header_size == 0 or data_start > len(data):
         raise ValueError("invalid safetensors header size")
     header_raw = data[8:data_start]
-    if not isinstance(header_raw, (bytes, bytearray)):
-        header_raw = bytes(header_raw)
-    header = json.loads(header_raw)
+    header = json.loads(
+        header_raw if isinstance(header_raw, (bytes, bytearray)) else bytes(header_raw)
+    )
     if not isinstance(header, dict):
         raise ValueError("safetensors header must be a JSON object")
     raw_meta = header.get("__metadata__")
@@ -217,22 +186,20 @@ def _fast_safetensors_load(
             raise ValueError(f"invalid tensor header for {name!r}")
         np_dtype = _SAFETENSORS_TO_NP_DTYPE.get(info.get("dtype", ""))
         if np_dtype is None:
-            raw_bytes = data if isinstance(data, bytes) else bytes(data)
-            return load(raw_bytes), metadata
+            return load(data if isinstance(data, bytes) else bytes(data)), metadata
         shape = tuple(int(d) for d in info["shape"])
+        if any(dim < 0 for dim in shape):
+            raise ValueError(f"negative dimension in shape for {name!r}")
         start, end = info["data_offsets"]
         if not (isinstance(start, int) and isinstance(end, int)):
             raise ValueError(f"invalid data_offsets for {name!r}")
-        count = 1
-        for dim in shape:
-            if dim < 0:
-                raise ValueError(f"negative dimension in shape for {name!r}")
-            count *= dim
-        expected_nbytes = count * np_dtype.itemsize
-        if not (0 <= start <= end <= payload_len) or (end - start) != expected_nbytes:
+        count = math.prod(shape)
+        if (
+            not (0 <= start <= end <= payload_len)
+            or (end - start) != count * np_dtype.itemsize
+        ):
             raise ValueError(f"out-of-bounds tensor offsets for {name!r}")
-        if end > max_end:
-            max_end = end
+        max_end = max(max_end, end)
         fields[name] = np.frombuffer(
             data, dtype=np_dtype, count=count, offset=data_start + start
         ).reshape(shape)
@@ -267,7 +234,7 @@ def _serialize_object_to_slice(
     metadata: dict[str, str],
     dst_u8: np.ndarray,
     *,
-    checksum_algo: str = "crc32",
+    checksum_algo: str = "auto",
 ) -> int | None:
     """Serialize one object directly into a pre-registered MR slab slice."""
     plan = _prepare_safetensors(fields, metadata, checksum_algo=checksum_algo)
@@ -278,32 +245,11 @@ def _serialize_object_to_slice(
     return total_size
 
 
-def _serialize_object_into(
-    fields: dict[str, np.ndarray],
-    metadata: dict[str, str],
-    scratch: np.ndarray | None,
-    *,
-    checksum_algo: str = "crc32",
-) -> tuple[np.ndarray | None, bytes | memoryview]:
-    """Serialize one object into a reusable uint8 scratch buffer."""
-    plan = _prepare_safetensors(fields, metadata, checksum_algo=checksum_algo)
-    if isinstance(plan, bytes):
-        return scratch, plan
-    header_bytes, total_size, arrays = plan
-    if scratch is None or scratch.size < total_size:
-        scratch = np.empty(
-            max(total_size, scratch.size * 2 if scratch is not None else 0),
-            dtype=np.uint8,
-        )
-    _write_safetensors_into(scratch[:total_size], header_bytes, arrays)
-    return scratch, memoryview(scratch[:total_size])
-
-
 def _serialize_object(
     fields: dict[str, np.ndarray],
     metadata: dict[str, str],
     *,
-    checksum_algo: str = "crc32",
+    checksum_algo: str = "auto",
 ) -> bytes:
     """Serialize one object's fields to safetensors bytes with checksum metadata."""
     plan = _prepare_safetensors(fields, metadata, checksum_algo=checksum_algo)

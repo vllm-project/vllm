@@ -33,6 +33,14 @@ _REGEX_SYNTAX = re.compile(r"[\\^$.*+?()[\]{}|]")
 _ON_MR_BYTES_DELTA: Callable[[int], None] | None = None
 
 
+def _align_up(nbytes: int, align: int = _MR_ALIGN) -> int:
+    return (nbytes + align - 1) & ~(align - 1)
+
+
+def _round_slot_cap(nbytes: int) -> int:
+    return max(_READ_MR_MIN_SLOT_CAP, _align_up(int(nbytes * 1.25), 65536))
+
+
 def _escape(text: str) -> str:
     return _REGEX_SYNTAX.sub(r"\\\g<0>", text)
 
@@ -46,7 +54,7 @@ class _MRSlab:
     """Page-aligned, pre-faulted host memory region registered as an RDMA MR."""
 
     def __init__(self, nbytes: int) -> None:
-        aligned = (max(nbytes, _MR_MIN_SLAB_BYTES) + _MR_ALIGN - 1) & ~(_MR_ALIGN - 1)
+        aligned = _align_up(max(nbytes, _MR_MIN_SLAB_BYTES))
         self._mm: mmap.mmap | None = mmap.mmap(
             -1,
             aligned,
@@ -91,15 +99,14 @@ class MooncakeAuxObjectStore:
         # Native MooncakeDistributedStore consumes Python Buffer views in C++
         # and exposes pre-registered MR RDMA (`register_buffer`/`batch_put_from`).
         self._accepts_buffer_view = type(store).__module__.startswith("mooncake")
-        self._supports_mr_put = (
-            self._accepts_buffer_view
-            and callable(getattr(store, "register_buffer", None))
-            and callable(getattr(store, "batch_put_from", None))
+        has_register = self._accepts_buffer_view and callable(
+            getattr(store, "register_buffer", None)
         )
-        self._supports_mr_get = (
-            self._accepts_buffer_view
-            and callable(getattr(store, "register_buffer", None))
-            and callable(getattr(store, "batch_get_into", None))
+        self._supports_mr_put = has_register and callable(
+            getattr(store, "batch_put_from", None)
+        )
+        self._supports_mr_get = has_register and callable(
+            getattr(store, "batch_get_into", None)
         )
         self._write_mr_slabs: dict[int, _MRSlab] = {}
         self._read_mr_slabs: dict[int, _MRSlab] = {}
@@ -199,20 +206,16 @@ class MooncakeAuxObjectStore:
             slab.close(getattr(self._store, "unregister_buffer", None))
             del slabs[slot]
             self._update_tracked_mr_bytes_locked()
+        new_slab: _MRSlab | None = None
         try:
             new_slab = _MRSlab(new_size)
-            rc = self._store.register_buffer(new_slab.ptr, new_slab.nbytes)
-            if rc != 0:
-                new_slab.close()
-                logger.warning(
-                    "Mooncake register_buffer(%d B) returned %s.", new_slab.nbytes, rc
+            if (rc := self._store.register_buffer(new_slab.ptr, new_slab.nbytes)) != 0:
+                raise RuntimeError(
+                    f"register_buffer({new_slab.nbytes} B) returned {rc}"
                 )
-                if is_read:
-                    self._supports_mr_get = False
-                else:
-                    self._supports_mr_put = False
-                return None
         except Exception as e:
+            if new_slab is not None:
+                new_slab.close()
             logger.warning("Mooncake MR slab registration failed (%s).", e)
             if is_read:
                 self._supports_mr_get = False
@@ -258,11 +261,7 @@ class MooncakeAuxObjectStore:
                     max_sz = sz
         with self._mr_lock:
             if max_sz > 0:
-                probed = max(
-                    _READ_MR_MIN_SLOT_CAP, (int(max_sz * 1.25) + 65535) & ~65535
-                )
-                if probed > self._read_slot_cap:
-                    self._read_slot_cap = probed
+                self._read_slot_cap = max(self._read_slot_cap, _round_slot_cap(max_sz))
             return self._read_slot_cap
 
     def read_pipe_chunk_size(self, sample_keys: Sequence[str]) -> int:
@@ -308,13 +307,9 @@ class MooncakeAuxObjectStore:
         for i, rc in enumerate(rcs):
             if 0 < rc <= slot_cap:
                 views[i] = memoryview(slab_arr[i * slot_cap : i * slot_cap + rc])
-            elif rc == _MC_BUFFER_TOO_SMALL:
+            elif rc == _MC_BUFFER_TOO_SMALL or rc > slot_cap:
                 oversized_idx.append(i)
-            elif rc in (0, _MC_KEY_NOT_FOUND):
-                views[i] = None
-            elif rc > slot_cap:
-                oversized_idx.append(i)
-            elif unexpected_err is None:
+            elif rc not in (0, _MC_KEY_NOT_FOUND) and unexpected_err is None:
                 unexpected_err = (key_list[i], rc)
         if unexpected_err is not None:
             raise RuntimeError(
@@ -330,7 +325,7 @@ class MooncakeAuxObjectStore:
                     max_seen = len(val)
             with self._mr_lock:
                 if max_seen > self._read_slot_cap:
-                    self._read_slot_cap = (int(max_seen * 1.25) + 65535) & ~65535
+                    self._read_slot_cap = _round_slot_cap(max_seen)
         return views
 
     def put_batch_from_mr(
@@ -382,14 +377,10 @@ class MooncakeAuxObjectStore:
             if callable(buf_fn):
                 raw = buf_fn(key_list)
                 if isinstance(raw, list) and len(raw) == len(key_list):
-                    views: list[memoryview | bytes | None] = []
-                    for h in raw:
-                        if h is None:
-                            views.append(None)
-                            continue
-                        mv = memoryview(h)
-                        views.append(mv if len(mv) > 0 else None)
-                    return views
+                    return [
+                        mv if h is not None and len(mv := memoryview(h)) > 0 else None
+                        for h in raw
+                    ]
         return self.get_batch(key_list)
 
     def remove_prefix(self, prefix: str) -> None:
@@ -412,11 +403,9 @@ class MooncakeAuxObjectStore:
     def close(self) -> None:
         with self._mr_lock:
             unreg = getattr(self._store, "unregister_buffer", None)
-            for slab in self._write_mr_slabs.values():
-                slab.close(unreg)
-            self._write_mr_slabs.clear()
-            for slab in self._read_mr_slabs.values():
-                slab.close(unreg)
-            self._read_mr_slabs.clear()
+            for slabs in (self._write_mr_slabs, self._read_mr_slabs):
+                for slab in slabs.values():
+                    slab.close(unreg)
+                slabs.clear()
             self._update_tracked_mr_bytes_locked()
         self._store.close()

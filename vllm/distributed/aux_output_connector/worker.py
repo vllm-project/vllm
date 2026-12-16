@@ -7,8 +7,7 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Iterable, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor, wait
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import TYPE_CHECKING, Any
@@ -54,9 +53,6 @@ if TYPE_CHECKING:
 _DEFAULT_ARRAY_POOL_MAX_BYTES = max(
     0, int(os.environ.get("VLLM_AUX_OUTPUT_HOST_POOL_BYTES", str(256 * 1024 * 1024)))
 )
-_COPY_POOL_WORKERS = max(1, int(os.environ.get("VLLM_AUX_OUTPUT_COPY_WORKERS", "4")))
-_COPY_POOL_MIN_ITEMS = 4
-_COPY_POOL_MIN_BYTES = 2 * 1024 * 1024
 
 
 class _HostArrayPool:
@@ -114,7 +110,6 @@ class _ObjectRun:
         fields: dict[str, np.ndarray],
         *,
         extra_metadata: dict[str, str] | None = None,
-        pending_copies: list[tuple[np.ndarray, np.ndarray]] | None = None,
     ) -> None:
         if extra_metadata:
             self.extra_metadata.update(extra_metadata)
@@ -145,11 +140,8 @@ class _ObjectRun:
                     block_dict: dict[str, np.ndarray] = {}
                     for name, part in parts.items():
                         dst = pool.acquire(part.shape, part.dtype)
+                        np.copyto(dst, part)
                         block_dict[name] = dst
-                        if pending_copies is not None:
-                            pending_copies.append((dst, part))
-                        else:
-                            np.copyto(dst, part)
                     self.blocks[block] = block_dict
                 else:
                     self.blocks[block] = {
@@ -410,7 +402,7 @@ class AuxOutputWorkerConnector(ABC):
         """Apply one scheduler step's metadata, under `_lock`."""
 
     @abstractmethod
-    def _close_output_storage(self) -> Any: ...
+    def _close_output_storage(self) -> Callable[[], None] | None: ...
 
     def prepare_output(self, input_batch: InputBatch) -> PendingAuxOutput | None:
         """Snapshot one step's R3 tensor for asynchronous CPU transfer."""
@@ -473,7 +465,7 @@ class AuxOutputWorkerConnector(ABC):
                 self._pinned_slabs.clear()
             cleanup = self._close_output_storage()
         if cleanup is not None:
-            cleanup.close()
+            cleanup()
 
 
 class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
@@ -743,7 +735,6 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
     the objects the scheduler names to the writer."""
 
     _array_pool: _HostArrayPool | None = None
-    _copy_pool: ThreadPoolExecutor | None = None
 
     def __init__(
         self,
@@ -755,7 +746,6 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         self._writer: AuxObjectWriter | None = None
         self._runs: dict[str, _ObjectRun] = {}
         self._array_pool = _HostArrayPool()
-        self._copy_pool = None
 
     def _submit_to_writer(
         self,
@@ -770,43 +760,6 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             writer.put(objects, on_done=lambda arrs=recyclable: pool.release(arrs))
         else:
             writer.put(objects)
-
-    def _run_pending_copies(
-        self, pending_copies: list[tuple[np.ndarray, np.ndarray]]
-    ) -> None:
-        if not pending_copies:
-            return
-        total_bytes = sum(dst.nbytes for dst, _ in pending_copies)
-        if (
-            len(pending_copies) >= _COPY_POOL_MIN_ITEMS
-            and total_bytes >= _COPY_POOL_MIN_BYTES
-        ):
-            if self._copy_pool is None:
-                self._copy_pool = ThreadPoolExecutor(
-                    max_workers=_COPY_POOL_WORKERS,
-                    thread_name_prefix="vllm-aux-copy",
-                )
-            n = len(pending_copies)
-            n_chunks = min(_COPY_POOL_WORKERS, n)
-            step = (n + n_chunks - 1) // n_chunks
-            chunks = [pending_copies[i : i + step] for i in range(0, n, step)]
-
-            def _copy_chunk(chunk: list[tuple[np.ndarray, np.ndarray]]) -> None:
-                for dst, src in chunk:
-                    np.copyto(dst, src)
-
-            futs = [self._copy_pool.submit(_copy_chunk, chunk) for chunk in chunks]
-            try:
-                for fut in futs:
-                    fut.result()
-            except BaseException:
-                for fut in futs:
-                    fut.cancel()
-                wait(futs)
-                raise
-        else:
-            for dst, src in pending_copies:
-                np.copyto(dst, src)
 
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
         """Connect the object store once the KV cache layout is resolved."""
@@ -837,33 +790,23 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         recyclable: list[np.ndarray] = []
         writer: AuxObjectWriter | None = None
         with self._lock:
-            if self._writer is None or pending not in self._pending_outputs:
-                pending.routed_experts_gpu = None
-                pending.input_ids_gpu = None
-                return {}
             try:
+                if self._writer is None or pending not in self._pending_outputs:
+                    return {}
                 routed_experts = pending.routed_experts
                 input_ids = pending.input_ids
-                pending_copies: list[tuple[np.ndarray, np.ndarray]] = []
-                touched_runs: list[_ObjectRun] = []
                 for request_id, token_start, _, _, kept in pending.kept_slices():
                     assert input_ids is not None
                     fields: dict[str, np.ndarray] = {"token_ids": input_ids[kept]}
                     if routed_experts is not None:
                         fields["routed_experts"] = routed_experts[kept]
                     run = pending.runs[request_id]
-                    run.add(
-                        token_start,
-                        fields,
-                        pending_copies=pending_copies,
-                    )
-                    touched_runs.append(run)
-                self._run_pending_copies(pending_copies)
-                for run in touched_runs:
+                    run.add(token_start, fields)
                     objects.extend(run.take_ready(recyclable=recyclable))
                 writer = self._writer
             finally:
-                self._pending_outputs.remove(pending)
+                if pending in self._pending_outputs:
+                    self._pending_outputs.remove(pending)
                 pending.routed_experts_gpu = None
                 pending.input_ids_gpu = None
         self._submit_to_writer(writer, objects, recyclable)
@@ -909,23 +852,19 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             return (self._writer, objects, recyclable)
         return None
 
-    def _close_output_storage(self) -> Any:
+    def _close_output_storage(self) -> Callable[[], None]:
         writer, self._writer = self._writer, None
-        copy_pool, self._copy_pool = self._copy_pool, None
         array_pool = self._array_pool
 
-        class _Cleanup:
-            def close(self) -> None:
-                try:
-                    if writer is not None:
-                        writer.close()
-                finally:
-                    if copy_pool is not None:
-                        copy_pool.shutdown(wait=True)
-                    if array_pool is not None:
-                        array_pool.clear()
+        def _cleanup() -> None:
+            try:
+                if writer is not None:
+                    writer.close()
+            finally:
+                if array_pool is not None:
+                    array_pool.clear()
 
-        return _Cleanup()
+        return _cleanup
 
 
 def get_aux_output_connector(

@@ -415,43 +415,10 @@ def test_sample_releaser_encodes_the_salt_and_retries_a_failed_removal(
     assert sorted(client.objects) == keys[num_removed:]
 
 
-def test_sample_releaser_producer_set_closure_and_rejects_none_salt():
+def test_sample_releaser_rejects_none_salt():
     store = DictObjectStore()
     with pytest.raises(ValueError, match="non-None cache_salt"):
         AuxSampleReleaser(store, "p", None, num_samples=2, num_shared_tokens=16)
-
-    # Producer-set closure: sample 0 releasing before sample 1 registers must
-    # NOT delete a content-addressed response block that sample 1 may also hit
-    # (e.g. shared `<think>\n` prefix), while private `tail-*` keys ARE removed
-    # early and deferred blocks are flushed as soon as all producers register.
-    shared_resp = ("p/g/resp0", 16, 32)
-    tail0 = ("p/g/tail-0000", 32, 40)
-    other_resp = ("p/g/resp1", 16, 32)
-    store.put_batch([shared_resp[0], tail0[0], other_resp[0]], [b"r", b"t", b"o"])
-
-    releaser = AuxSampleReleaser(store, "p", "g", num_samples=2, num_shared_tokens=16)
-    releaser.add(0, [shared_resp, tail0])
-    releaser.release(0)
-    assert tail0[0] not in store.objects
-    assert shared_resp[0] in store.objects
-
-    # Late producer 1 registers WITHOUT shared_resp -> deferred flush deletes it.
-    releaser.add(1, [other_resp])
-    assert shared_resp[0] not in store.objects
-    assert other_resp[0] in store.objects
-    releaser.release(1)
-    assert not store.objects
-
-    # Late producer 1 DOES list shared_resp -> rescued from deferred set.
-    store.put_batch([shared_resp[0]], [b"r"])
-    releaser2 = AuxSampleReleaser(store, "p", "g", num_samples=2, num_shared_tokens=16)
-    releaser2.add(0, [shared_resp])
-    releaser2.release(0)
-    assert shared_resp[0] in store.objects
-    releaser2.add(1, [shared_resp])
-    assert shared_resp[0] in store.objects
-    releaser2.release(1)
-    assert not store.objects
 
 
 def test_read_aux_spans_uses_vectorized_get_batch_and_clear_markers_uses_remove():
@@ -1099,22 +1066,9 @@ def test_fast_safetensors_codec_cross_compatible_with_reference_safetensors():
         np.testing.assert_array_equal(fast_loaded[k], arr)
 
 
-def test_buffer_view_store_uses_scratch_pool_and_fires_on_done():
-    class _BufferViewStore(DictObjectStore):
-        _accepts_buffer_view = True
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.saw_memoryview = False
-
-        def put_batch(self, keys, values):
-            for v in values:
-                if isinstance(v, memoryview):
-                    self.saw_memoryview = True
-            super().put_batch(keys, [bytes(v) for v in values])
-
-    store = _BufferViewStore()
-    writer = AuxObjectWriter(store, timeout_s=5, serialize_workers=4)
+def test_writer_fires_on_done_and_roundtrips():
+    store = DictObjectStore()
+    writer = AuxObjectWriter(store, timeout_s=5)
     done_count = 0
 
     def _mark_done() -> None:
@@ -1138,7 +1092,6 @@ def test_buffer_view_store_uses_scratch_pool_and_fires_on_done():
     wait_for_writer(writer)
     writer.close()
 
-    assert store.saw_memoryview is True
     assert done_count == 2
     rows, tids, pos = read_aux_spans(
         store,
@@ -1276,7 +1229,7 @@ def _make_fake_mr_store(
 
 def test_mr_pipeline_double_buffered_put_and_zero_copy_buffer_read():
     native, store = _make_fake_mr_store(mr_put=True)
-    writer = AuxObjectWriter(store, timeout_s=5.0, serialize_workers=4)
+    writer = AuxObjectWriter(store, timeout_s=5.0)
     done_count = 0
 
     def _done() -> None:
@@ -1338,37 +1291,43 @@ def test_mr_pipeline_falls_back_when_register_buffer_fails():
     writer.close()
 
 
-@pytest.mark.parametrize("algo", ["crc32", "crc32c", "xxh3_64", "none"])
-def test_checksum_algorithms_roundtrip_and_corruption_detection(algo):
+@pytest.mark.parametrize("algo", [None, "auto", "crc32", "xxh3_64", "none"])
+def test_checksum_algorithms_roundtrip_and_corruption_detection(algo, monkeypatch):
     from vllm.distributed.aux_output_connector._codec import (
-        _google_crc32c,
         _load,
+        _resolve_checksum_algo,
         _serialize_object,
         _xxhash,
     )
 
+    monkeypatch.delenv("VLLM_AUX_OUTPUT_CHECKSUM", raising=False)
     if algo == "xxh3_64" and _xxhash is None:
         pytest.skip("xxhash not installed")
-    if algo == "crc32c" and _google_crc32c is None:
-        pytest.skip("google_crc32c not installed")
 
+    resolved = _resolve_checksum_algo(algo)
+    if algo in (None, "auto"):
+        assert resolved == ("xxh3_64" if _xxhash is not None else "crc32")
     tids = np.arange(16, dtype=np.int32)
     hs = np.arange(16 * 32, dtype=np.int16).reshape(16, 32)
-    raw = _serialize_object(
-        {"token_ids": tids, "hidden_states": hs},
-        {"start": "0"},
-        checksum_algo=algo,
+    raw = (
+        _serialize_object({"token_ids": tids, "hidden_states": hs}, {"start": "0"})
+        if algo is None
+        else _serialize_object(
+            {"token_ids": tids, "hidden_states": hs},
+            {"start": "0"},
+            checksum_algo=algo,
+        )
     )
     fields, meta = _load("job/g/chk", raw)
-    if algo == "none":
+    if resolved == "none":
         assert meta.get("checksum") == "none"
     else:
-        assert algo in meta
+        assert resolved in meta
     np.testing.assert_array_equal(fields["hidden_states"], hs)
     np.testing.assert_array_equal(fields["token_ids"], tids)
 
     # Flip one byte in the tensor payload -> must raise AuxObjectCorrupted when hashed.
-    if algo != "none":
+    if resolved != "none":
         corrupted = bytearray(raw)
         corrupted[-1] ^= 0xFF
         with pytest.raises(AuxObjectCorrupted, match="does not match its checksum"):
