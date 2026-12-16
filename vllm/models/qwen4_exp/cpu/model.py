@@ -401,6 +401,21 @@ class Qwen4ExpModel(nn.Module):
         else:
             self.hyper_connection_mixer = None
 
+        # The MTP drafter starts from the pre-final-mixer multi stream
+        # [T, hc_count*H], which the final mixer materializes anyway.
+        spec_config = vllm_config.speculative_config
+        self._mtp_hidden_buffer: torch.Tensor | None = None
+        if (
+            spec_config is not None
+            and spec_config.method == "mtp"
+            and get_pp_group().is_last_rank
+        ):
+            self._mtp_hidden_buffer = torch.empty(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                config.hc_count * config.hidden_size,
+                dtype=vllm_config.model_config.dtype,
+            )
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
@@ -455,11 +470,13 @@ class Qwen4ExpModel(nn.Module):
         final_mixer = self.hyper_connection_mixer
         assert final_mixer is not None
         if block_output is not None:
-            _, sample_hidden_states, _ = final_mixer.combine_and_mix(
+            multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
                 hidden_states, block_output, injection
             )
         else:
-            _, sample_hidden_states, _ = final_mixer.mix(hidden_states)
+            multi_hidden, sample_hidden_states, _ = final_mixer.mix(hidden_states)
+        if self._mtp_hidden_buffer is not None:
+            self._mtp_hidden_buffer[: multi_hidden.shape[0]].copy_(multi_hidden)
         return sample_hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -577,6 +594,9 @@ class Qwen4ExpForCausalLM(
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
+        return self.model._mtp_hidden_buffer
 
     @classmethod
     def get_ple_mamba_state_dtype_from_config(
@@ -818,6 +838,9 @@ class Qwen4ExpForConditionalGeneration(
                 "Qwen4Exp language_model_only does not accept multimodal embeddings"
             )
         return inputs_embeds
+
+    def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
+        return self.language_model.get_mtp_target_hidden_states()
 
     def forward(
         self,

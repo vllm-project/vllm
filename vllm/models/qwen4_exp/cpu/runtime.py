@@ -32,10 +32,17 @@ def verify_cpu_config(vllm_config: "VllmConfig") -> None:
         raise NotImplementedError(
             "Qwen4Exp CPU N-gram PLE embedding requires pipeline_parallel_size=1."
         )
-    if vllm_config.speculative_config is not None:
-        raise NotImplementedError(
-            "Qwen4Exp CPU support does not yet support speculative decoding."
-        )
+    spec_config = vllm_config.speculative_config
+    if spec_config is not None:
+        if spec_config.method not in ("mtp", "ngram"):
+            raise NotImplementedError(
+                "Qwen4Exp CPU speculative decoding supports only the 'mtp' and "
+                f"'ngram' methods, got {spec_config.method!r}."
+            )
+        if spec_config.index_share_for_mtp_iteration:
+            raise NotImplementedError(
+                "Qwen4Exp CPU MTP does not support index_share_for_mtp_iteration."
+            )
     if vllm_config.lora_config is not None:
         raise NotImplementedError("Qwen4Exp CPU support does not yet support LoRA.")
     if vllm_config.model_config.dtype != torch.bfloat16:

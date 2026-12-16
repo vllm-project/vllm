@@ -10,6 +10,8 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
+from ...common.ops.ple import _ple_conv_kernel, _ple_conv_writeback_kernel
+
 
 def _require_cpu_triton(*tensors: torch.Tensor) -> None:
     if not HAS_TRITON:
@@ -410,235 +412,50 @@ def ple_gate(
     )
 
 
-@triton.jit(do_not_specialize=["num_reqs", "bs_iters"])
-def _ple_conv_kernel(
-    x_ptr,
-    state_ptr,
-    weight_ptr,
-    residual_ptr,
-    state_idx_ptr,
-    query_start_ptr,
-    has_initial_ptr,
-    num_reqs,
-    bs_iters,
-    state_idx_stride,
-    state_bs,
-    state_ws,
-    state_cs,
-    C: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-    STATE_LEN: tl.constexpr,
-    DILATION: tl.constexpr,
-    KERNEL_SIZE: tl.constexpr,
-    MODE: tl.constexpr,
-    HAS_INIT: tl.constexpr,
-    NULL_STATE_ID: tl.constexpr,
-):
-    token = tl.program_id(0)
-    channel_block = tl.program_id(1)
-    channels = channel_block * BLOCK_C + tl.arange(0, BLOCK_C)
-    channel_mask = channels < C
-    output_token = token.to(tl.int64)
-
-    if MODE == "decode":
-        request = token
-        query_start = token
-        query_offset = tl.full([], 0, tl.int32)
-        in_range = True
-    else:
-        lower = tl.full([], 1, tl.int32)
-        upper = tl.full([], num_reqs + 1, tl.int32)
-        for _ in range(bs_iters):
-            middle = (lower + upper) // 2
-            boundary = tl.load(
-                query_start_ptr + middle, mask=middle <= num_reqs, other=0
-            )
-            lower = tl.where(boundary <= token, middle + 1, lower)
-            upper = tl.where(boundary <= token, upper, middle)
-        request = tl.minimum(lower - 1, num_reqs - 1)
-        query_start = tl.load(query_start_ptr + request)
-        query_offset = (token - query_start).to(tl.int32)
-        in_range = token < tl.load(query_start_ptr + num_reqs)
-
-    state_id = tl.load(state_idx_ptr + request * state_idx_stride).to(tl.int64)
-    state_valid = state_id != NULL_STATE_ID
-    safe_state_id = tl.where(state_valid, state_id, 0)
-    if HAS_INIT:
-        has_initial = tl.load(has_initial_ptr + request, mask=state_valid, other=0) != 0
-    else:
-        has_initial = state_valid
-    read_state = state_valid & has_initial
-    output_valid = in_range & state_valid
-
-    state_base = state_ptr + safe_state_id * state_bs
-    accumulator = tl.zeros([BLOCK_C], tl.float32)
-    for kernel_index in tl.static_range(0, KERNEL_SIZE):
-        history_offset = query_offset + DILATION * kernel_index
-        from_state = history_offset <= STATE_LEN - 1
-        state_value = tl.load(
-            state_base + history_offset * state_ws + channels * state_cs,
-            mask=channel_mask & read_state & from_state,
-            other=0.0,
-        )
-        input_token = (query_start + history_offset - STATE_LEN).to(tl.int64)
-        input_value = tl.load(
-            x_ptr + input_token * C + channels,
-            mask=channel_mask & output_valid & (~from_state),
-            other=0.0,
-        )
-        tap = tl.where(from_state, state_value, input_value).to(tl.float32)
-        weight = tl.load(
-            weight_ptr + channels * KERNEL_SIZE + kernel_index,
-            mask=channel_mask,
-            other=0.0,
-        ).to(tl.float32)
-        accumulator += weight * tap
-
-    convolution = accumulator.to(residual_ptr.dtype.element_ty).to(tl.float32)
-    convolution = convolution * tl.sigmoid(convolution)
-    convolution = tl.where(output_valid, convolution, 0.0).to(
-        residual_ptr.dtype.element_ty
-    )
-    residual = tl.load(
-        residual_ptr + output_token * C + channels,
-        mask=channel_mask,
-        other=0.0,
-    )
-    tl.store(
-        residual_ptr + output_token * C + channels,
-        residual + convolution,
-        mask=channel_mask,
-    )
-
-    if MODE == "decode":
-        decode_input = tl.load(
-            x_ptr + output_token * C + channels,
-            mask=channel_mask & state_valid,
-            other=0.0,
-        )
-        for state_index in tl.static_range(0, STATE_LEN):
-            if state_index < STATE_LEN - 1:
-                next_state = tl.load(
-                    state_base + (state_index + 1) * state_ws + channels * state_cs,
-                    mask=channel_mask & state_valid & has_initial,
-                    other=0.0,
-                )
-            else:
-                next_state = decode_input
-            tl.store(
-                state_base + state_index * state_ws + channels * state_cs,
-                next_state,
-                mask=channel_mask & state_valid,
-            )
-
-
-@triton.jit
-def _ple_conv_writeback_kernel(
-    x_ptr,
-    state_ptr,
-    state_idx_ptr,
-    query_start_ptr,
-    has_initial_ptr,
-    state_idx_stride,
-    state_bs,
-    state_ws,
-    state_cs,
-    C: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-    STATE_LEN: tl.constexpr,
-    HAS_INIT: tl.constexpr,
-    NULL_STATE_ID: tl.constexpr,
-):
-    request = tl.program_id(0)
-    channel_block = tl.program_id(1)
-    channels = channel_block * BLOCK_C + tl.arange(0, BLOCK_C)
-    channel_mask = channels < C
-
-    state_id = tl.load(state_idx_ptr + request * state_idx_stride).to(tl.int64)
-    state_valid = state_id != NULL_STATE_ID
-    if not state_valid:
-        return
-    query_start = tl.load(query_start_ptr + request)
-    query_end = tl.load(query_start_ptr + request + 1)
-    query_length = (query_end - query_start).to(tl.int32)
-    if query_length <= 0:
-        return
-
-    has_initial = (
-        tl.load(has_initial_ptr + request, mask=state_valid, other=0) != 0
-        if HAS_INIT
-        else True
-    )
-    source_valid = state_valid & has_initial
-    state_base = state_ptr + state_id * state_bs
-    for state_index in tl.static_range(0, STATE_LEN):
-        history_offset = query_length + state_index
-        from_state = history_offset <= STATE_LEN - 1
-        state_value = tl.load(
-            state_base + history_offset * state_ws + channels * state_cs,
-            mask=channel_mask & from_state & source_valid,
-            other=0.0,
-        )
-        input_token = (query_start + history_offset - STATE_LEN).to(tl.int64)
-        input_value = tl.load(
-            x_ptr + input_token * C + channels,
-            mask=channel_mask & (~from_state),
-            other=0.0,
-        )
-        value = tl.where(from_state, state_value, input_value)
-        tl.store(
-            state_base + state_index * state_ws + channels * state_cs,
-            value,
-            mask=channel_mask,
-        )
-
-
-def _ple_conv(
+def _launch_ple_conv(
     inputs: torch.Tensor,
-    residual: torch.Tensor,
+    conv_output: torch.Tensor,
     conv_state: torch.Tensor,
     conv_weights: torch.Tensor,
     state_indices: torch.Tensor,
-    conv_mode: str,
+    mode: str,
     dilation: int,
-    query_start_loc: torch.Tensor | None = None,
-    has_initial_states: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None,
+    num_accepted_tokens: torch.Tensor | None,
+    has_initial_states: torch.Tensor | None,
+    spec_query_len: int,
+    token_indices: torch.Tensor | None,
 ) -> None:
-    """Add short-convolution output and update CPU-resident state."""
-    required = [inputs, residual, conv_state, conv_weights, state_indices]
-    required.extend(
-        tensor for tensor in (query_start_loc, has_initial_states) if tensor is not None
-    )
-    _require_cpu_triton(*required)
-    if inputs.ndim != 2 or residual.shape != inputs.shape:
-        raise ValueError("inputs and residual must be matching 2D tensors")
-    if conv_weights.ndim != 2 or conv_weights.shape[0] != inputs.shape[1]:
-        raise ValueError("conv_weights must have one row per input channel")
-    if not inputs.is_contiguous() or not residual.is_contiguous():
-        raise ValueError("PLE convolution inputs and residual must be contiguous")
-    if not conv_weights.is_contiguous():
-        raise ValueError("PLE convolution weights must be contiguous")
-
     token_count, channels = inputs.shape
+    if token_indices is not None:
+        token_count = token_indices.numel()
     kernel_size = conv_weights.shape[1]
     state_len = (kernel_size - 1) * dilation
+    kernel_spec_query_len = spec_query_len if mode == "spec" else 1
+    state_width = state_len + kernel_spec_query_len - 1
     if (
         conv_state.ndim != 3
         or conv_state.shape[1] != channels
-        or conv_state.shape[2] < state_len
+        or conv_state.shape[2] < state_width
     ):
         raise ValueError(
             "conv_state must have shape [slots, channels, window], with "
-            f"channels={channels} and window >= {state_len}"
+            f"channels={channels} and window >= {state_width}"
         )
-    if dilation <= 0 or kernel_size <= 0:
-        raise ValueError("PLE convolution kernel size and dilation must be positive")
 
-    if conv_mode == "decode":
+    if mode == "decode":
         num_reqs = token_count
         binary_search_iters = 1
         has_initial_states_arg = has_initial_states is not None
-    elif conv_mode == "prefill":
+    elif mode == "spec":
+        if query_start_loc is None or num_accepted_tokens is None:
+            raise ValueError(
+                "query_start_loc and num_accepted_tokens are required for spec decode"
+            )
+        num_reqs = state_indices.numel()
+        binary_search_iters = max(num_reqs, 1).bit_length()
+        has_initial_states_arg = False
+    elif mode == "prefill":
         if query_start_loc is None or has_initial_states is None:
             raise ValueError(
                 "query_start_loc and has_initial_states are required for prefill"
@@ -649,20 +466,32 @@ def _ple_conv(
         binary_search_iters = max(num_reqs, 1).bit_length()
         has_initial_states_arg = True
     else:
-        raise ValueError(f"Unsupported short-conv mode: {conv_mode}")
+        raise ValueError(f"Unsupported short-conv mode: {mode}")
 
     state_bs, state_cs, state_ws = conv_state.stride()
     state_idx_stride = state_indices.stride(0)
+    # Triton-CPU ignores a runtime-false mask on the scalar token-map load, so
+    # pass an identity map instead of a placeholder pointer.
+    token_map = (
+        token_indices
+        if token_indices is not None
+        else torch.arange(token_count, dtype=torch.int32)
+    )
     block_channels = min(256, triton.next_power_of_2(channels))
+    grid_channels = triton.cdiv(channels, block_channels)
     if token_count:
-        _ple_conv_kernel[(token_count, triton.cdiv(channels, block_channels))](
+        _ple_conv_kernel[(token_count, grid_channels)](
             inputs,
             conv_state,
             conv_weights,
-            residual,
+            conv_output,
+            None,
             state_indices,
             query_start_loc,
+            num_accepted_tokens,
             has_initial_states,
+            token_map,
+            True,
             num_reqs,
             binary_search_iters,
             state_idx_stride,
@@ -674,18 +503,24 @@ def _ple_conv(
             STATE_LEN=state_len,
             DILATION=dilation,
             KERNEL_SIZE=kernel_size,
-            MODE=conv_mode,
+            SPEC_QUERY_LEN=kernel_spec_query_len,
+            MODE=mode,
             HAS_INIT=has_initial_states_arg,
             NULL_STATE_ID=NULL_BLOCK_ID,
+            FUSE_RESIDUAL=False,
+            launch_pdl=False,
             num_cpu_threads=0,
         )
-    if conv_mode != "decode" and num_reqs:
-        _ple_conv_writeback_kernel[(num_reqs, triton.cdiv(channels, block_channels))](
+    if mode != "decode" and num_reqs:
+        _ple_conv_writeback_kernel[(num_reqs, grid_channels)](
             inputs,
             conv_state,
             state_indices,
             query_start_loc,
+            num_accepted_tokens,
             has_initial_states,
+            token_map,
+            True,
             state_idx_stride,
             state_bs,
             state_ws,
@@ -693,6 +528,9 @@ def _ple_conv(
             C=channels,
             BLOCK_C=block_channels,
             STATE_LEN=state_len,
+            SPEC_QUERY_LEN=kernel_spec_query_len,
+            STATE_WIDTH=state_width,
+            MODE=mode,
             HAS_INIT=has_initial_states_arg,
             NULL_STATE_ID=NULL_BLOCK_ID,
             num_cpu_threads=0,
@@ -701,26 +539,64 @@ def _ple_conv(
 
 def ple_conv(
     inputs: torch.Tensor,
-    residual: torch.Tensor,
+    conv_output: torch.Tensor,
     conv_state: torch.Tensor,
     conv_weights: torch.Tensor,
     state_indices: torch.Tensor,
     *,
-    mode: Literal["decode", "prefill"],
+    mode: Literal["decode", "spec", "prefill"],
     dilation: int,
     query_start_loc: torch.Tensor | None = None,
+    num_accepted_tokens: torch.Tensor | None = None,
     has_initial_states: torch.Tensor | None = None,
+    spec_query_len: int = 1,
+    token_indices: torch.Tensor | None = None,
 ) -> None:
-    _ple_conv(
+    """Write activated short-convolution output and update CPU-resident state.
+
+    Rows keep the original token order: `token_indices` maps the logical rows
+    of a mixed spec/non-spec batch back to `inputs` and `conv_output`.
+    """
+    _require_cpu_triton(
+        *(
+            tensor
+            for tensor in (
+                inputs,
+                conv_output,
+                conv_state,
+                conv_weights,
+                state_indices,
+                query_start_loc,
+                num_accepted_tokens,
+                has_initial_states,
+                token_indices,
+            )
+            if tensor is not None
+        )
+    )
+    if inputs.ndim != 2 or conv_output.shape != inputs.shape:
+        raise ValueError("inputs and conv_output must be matching 2D tensors")
+    if conv_weights.ndim != 2 or conv_weights.shape[0] != inputs.shape[1]:
+        raise ValueError("conv_weights must have one row per input channel")
+    if not inputs.is_contiguous() or not conv_output.is_contiguous():
+        raise ValueError("PLE convolution inputs and outputs must be contiguous")
+    if not conv_weights.is_contiguous():
+        raise ValueError("PLE convolution weights must be contiguous")
+    if dilation <= 0 or conv_weights.shape[1] <= 0:
+        raise ValueError("PLE convolution kernel size and dilation must be positive")
+    _launch_ple_conv(
         inputs,
-        residual,
+        conv_output,
         conv_state,
         conv_weights,
         state_indices,
         mode,
         dilation,
         query_start_loc,
+        num_accepted_tokens,
         has_initial_states,
+        spec_query_len,
+        token_indices,
     )
 
 

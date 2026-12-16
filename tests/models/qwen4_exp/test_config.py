@@ -559,11 +559,26 @@ def test_cpu_model_state_ngram_views_and_zero_reqs() -> None:
         ({}, False, True, NotImplementedError, "AMX"),
         ({"dtype": torch.float16}, True, True, NotImplementedError, "BF16"),
         (
-            {"speculative_config": object()},
+            {
+                "speculative_config": SimpleNamespace(
+                    method="eagle3", index_share_for_mtp_iteration=None
+                )
+            },
             True,
             True,
             NotImplementedError,
-            "speculative",
+            "'mtp' and 'ngram'",
+        ),
+        (
+            {
+                "speculative_config": SimpleNamespace(
+                    method="mtp", index_share_for_mtp_iteration=True
+                )
+            },
+            True,
+            True,
+            NotImplementedError,
+            "index_share_for_mtp_iteration",
         ),
         ({}, True, False, ValueError, "Triton"),
         (

@@ -82,6 +82,10 @@ class Qwen4ExpQSACPUMetadata(Qwen4ExpQSAMetadata):
 
 
 class Qwen4ExpQSACPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
+    # The dense-path scheduler metadata bakes in each request's seq_len, so
+    # every draft decode step must rebuild it.
+    supports_draft_decode_metadata_update = False
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,

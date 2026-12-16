@@ -231,6 +231,40 @@ def test_cpu_ple_gate_matches_torch_reference() -> None:
             _ConvBatchCase(num_decodes=2, prefill_query_lens=(2, 5), channels=64),
             id="mixed-short-chunk",
         ),
+        pytest.param(
+            _ConvBatchCase(
+                spec_query_lens=(1, 4, 4, 0),
+                num_accepted=(1, 2, 4, 1),
+                spec_query_len=4,
+                graph_padding=4,
+                channels=64,
+            ),
+            id="spec-padded",
+        ),
+        pytest.param(
+            _ConvBatchCase(
+                spec_query_lens=(3, 4),
+                num_accepted=(2, 4),
+                num_decodes=1,
+                prefill_query_lens=(5,),
+                spec_query_len=4,
+                channels=64,
+            ),
+            id="spec-mixed",
+        ),
+        pytest.param(
+            _ConvBatchCase(
+                spec_query_lens=(1, 2),
+                num_accepted=(0, 1),
+                num_decodes=2,
+                prefill_query_lens=(0, 8, 3),
+                channels=640,
+                kernel_size=3,
+                dilation=2,
+                spec_query_len=3,
+            ),
+            id="spec-mixed-varied",
+        ),
     ],
 )
 def test_cpu_ple_short_conv_matches_shared_reference(
