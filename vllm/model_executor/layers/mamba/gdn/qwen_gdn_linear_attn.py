@@ -1856,7 +1856,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 z=z,
                 weight=self.norm.weight,
                 out=out2d,
-                out_proj=self.out_proj,
+                # SP consumes BF16 and quantizes each shard in the projection.
+                out_proj=self.out_proj if output_projection is None else None,
                 eps=self.norm.eps,
                 num_v_heads=self.num_v_heads // self.tp_size,
                 head_v_dim=self.head_v_dim,

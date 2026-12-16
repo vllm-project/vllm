@@ -139,7 +139,7 @@ from .ops.fused_norm_quant import (
     gemma_add_rms_norm_quant,
 )
 from .ops.gemm_rs import gemm_rs
-from .sequence_parallel import init_fused_sp_min_tokens, use_fused_sp
+from .sequence_parallel import CudaSPFusion, init_fused_sp, use_fused_sp
 
 
 def _norm_quant_spec(
@@ -171,11 +171,11 @@ def _fused_gdn_gated_rms_norm_quant(
     *,
     x: torch.Tensor,
     out: torch.Tensor,
-    out_proj: LinearBase,
+    out_proj: LinearBase | None,
     **kwargs,
 ) -> torch.Tensor | QuantizedActivation:
     """GDN gated norm, quantized for out_proj when it takes static FP8."""
-    if get_input_quant_key(out_proj) != kFp8StaticTensorSym:
+    if out_proj is None or get_input_quant_key(out_proj) != kFp8StaticTensorSym:
         fused_gdn_gated_rms_norm(x=x, out=out, **kwargs)
         return out
     scale = out_proj.input_scale
@@ -307,8 +307,10 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         vllm_config: VllmConfig,
         layer_type: str,
         prefix: str = "",
+        sp_fusion: CudaSPFusion | None = None,
     ) -> None:
         super(Qwen3NextDecoderLayer, self).__init__()
+        self.sp_fusion = sp_fusion or CudaSPFusion()
 
         config = vllm_config.model_config.hf_text_config
         model_config = vllm_config.model_config
@@ -439,7 +441,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             )
 
     def _gdn_sp_output(self, x: torch.Tensor) -> torch.Tensor:
-        return gemm_rs(self.linear_attn.out_proj, x)
+        return gemm_rs(self.linear_attn.out_proj, x, self.sp_fusion.gemm_rs)
 
     def _fused_sp_attention(
         self, hidden_states: torch.Tensor, positions: torch.Tensor
@@ -453,12 +455,14 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             )
         else:
             attn = self.self_attn
-            qkv = ag_gemm(attn.qkv_proj, hidden_states, num_tokens)
+            qkv = ag_gemm(
+                attn.qkv_proj, hidden_states, num_tokens, self.sp_fusion.ag_gemm
+            )
             q, k, v, gate = attn._project_qkv_gate(qkv, positions)
             hidden_states = attn.attn(q, k, v)
             if gate is not None:
                 hidden_states, _ = fused_sigmoid_gate_mul(hidden_states, gate)
-            hidden_states = gemm_rs(attn.o_proj, hidden_states)
+            hidden_states = gemm_rs(attn.o_proj, hidden_states, self.sp_fusion.gemm_rs)
 
         if self.layer_scale:
             hidden_states = hidden_states * (
@@ -489,8 +493,15 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             hidden_states = self.mlp(hidden_states, already_sequence_parallel=True)
         else:
             assert isinstance(self.mlp, Qwen3NextMLP)
-            gate_up = ag_gemm(self.mlp.gate_up_proj, hidden_states, positions.shape[-1])
-            hidden_states = gemm_rs(self.mlp.down_proj, self.mlp.act_fn(gate_up))
+            gate_up = ag_gemm(
+                self.mlp.gate_up_proj,
+                hidden_states,
+                positions.shape[-1],
+                self.sp_fusion.ag_gemm,
+            )
+            hidden_states = gemm_rs(
+                self.mlp.down_proj, self.mlp.act_fn(gate_up), self.sp_fusion.gemm_rs
+            )
         if self.layer_scale:
             hidden_states = hidden_states * (
                 self.ffn_layer_scale.to(hidden_states.dtype)[0] + 1
@@ -604,21 +615,18 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         else:
             self.embed_tokens = PPMissingLayer()
 
+        self.fused_sp_min_tokens, sp_fusion = init_fused_sp(vllm_config)
+
         def get_layer(prefix: str):
             return Qwen3_5DecoderLayer(
                 vllm_config,
                 layer_type=config.layer_types[extract_layer_index(prefix)],
+                sp_fusion=sp_fusion,
                 prefix=prefix,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
-        )
-        # Dense can switch to SP dynamically. MoE requires an existing SP layout.
-        self.fused_sp_min_tokens = (
-            init_fused_sp_min_tokens(vllm_config)
-            if config.model_type == "qwen3_5_text" or self.use_sequence_parallel
-            else None
         )
         # Mirror of the decoder layers' flag (uniform across layers): when
         # True, every layer returns its MLP/MoE output as an un-reduced TP
