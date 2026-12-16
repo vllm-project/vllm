@@ -588,8 +588,7 @@ class SnapshotIndex:
         self, request: Request
     ) -> dict[tuple[int, int], list[KVCacheBlock]]:
         """This request's pending-group blocks hashed since the last commit,
-        as windows by (group id, position). Others are uncached unless a node
-        holds them."""
+        as windows by (group id, position)."""
         states: dict[tuple[int, int], list[KVCacheBlock]] = {}
         num_hashed = len(request.block_hashes) * self.hash_block_size
         for gid, block, pos, key in self.pending_states:
@@ -605,8 +604,6 @@ class SnapshotIndex:
                 )
             ):
                 states[(gid, pos)] = [block]
-            elif block.block_id not in self.owner:
-                self.pool._maybe_evict_cached_block(block)
         self.pending_states.clear()
         return states
 
