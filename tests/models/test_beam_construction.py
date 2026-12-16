@@ -16,7 +16,13 @@ import torch
 from torch import nn
 
 from vllm import LLM, SamplingParams
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    UnquantizedLinearMethod,
+)
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.models.beam import model as beam
+from vllm.models.beam.nvidia import attention as nvidia_attention
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.beam import BeamConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
@@ -64,16 +70,17 @@ TINY_CONFIG = {
 )
 @pytest.mark.usefixtures("enable_pickle")
 @pytest.mark.parametrize(
-    "enforce_eager,tp_size,num_experts,enable_ep",
+    "enforce_eager,tp_size,num_experts,enable_ep,enable_lora",
     [
-        (True, 1, 8, False),
-        (False, 1, 8, False),
-        (True, 4, 2, False),
-        (True, 4, 8, True),
+        (True, 1, 8, False, False),
+        (False, 1, 8, False, False),
+        (True, 4, 2, False, False),
+        (True, 4, 8, True, False),
+        (False, 1, 8, False, True),
     ],
 )
 def test_beam_builds_and_generates(
-    tmp_path, enforce_eager, tp_size, num_experts, enable_ep
+    tmp_path, enforce_eager, tp_size, num_experts, enable_ep, enable_lora
 ):
     """Release-style metadata must load and generate in both execution modes."""
     if torch.accelerator.device_count() < tp_size:
@@ -98,6 +105,7 @@ def test_beam_builds_and_generates(
         enforce_eager=enforce_eager,
         tensor_parallel_size=tp_size,
         enable_expert_parallel=enable_ep,
+        enable_lora=enable_lora,
     )
     outputs = llm.generate(
         {"prompt_token_ids": [5, 6, 7, 8]},
@@ -165,6 +173,49 @@ def test_dense_only_pipeline_stage_initializes(monkeypatch):
     assert model.num_moe_layers == 0
     assert model.num_logical_experts == 0
     assert model.num_local_physical_experts == 0
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "lora_enabled,wrapped,expect_low_latency",
+    [
+        (False, False, True),
+        (True, False, False),
+        (False, True, False),
+    ],
+)
+def test_low_latency_projection_is_not_warmed_up_with_lora(
+    monkeypatch, lora_enabled, wrapped, expect_low_latency
+):
+    """The low-latency `qkv_gate_proj` GEMM reads the base weight directly, so
+    `BeamAttention.process_weights_after_loading` only enables and warms it up
+    when LoRA is disabled and the projection is not wrapped."""
+    warmed_up = []
+    monkeypatch.setattr(nvidia_attention, "use_low_latency_gemm", lambda w: True)
+    monkeypatch.setattr(
+        nvidia_attention, "warmup_packed_projection", lambda w: warmed_up.append(w)
+    )
+
+    layer = nvidia_attention.BeamAttention.__new__(nvidia_attention.BeamAttention)
+    nn.Module.__init__(layer)
+    layer.merged_qkv_gate = True
+    layer.lora_enabled = lora_enabled
+    layer.low_latency_projection = False
+
+    if wrapped:
+        # Simulate a LoRA-wrapped layer during reload (no `.weight` attribute).
+        layer.qkv_gate_proj = nn.Identity()
+    else:
+        proj = MergedColumnParallelLinear.__new__(MergedColumnParallelLinear)
+        nn.Module.__init__(proj)
+        proj.quant_method = UnquantizedLinearMethod()
+        proj.weight = nn.Parameter(torch.empty(4, 4))
+        layer.qkv_gate_proj = proj
+
+    finalize_model_weights(nn.ModuleList([layer]))
+
+    assert layer.low_latency_projection is expect_low_latency
+    assert len(warmed_up) == (1 if expect_low_latency else 0)
 
 
 class _AddOneLayer(nn.Module):
