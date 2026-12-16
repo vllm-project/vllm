@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
     get_pcp_group,
@@ -221,6 +221,29 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         assert shared_output is not None
         assert isinstance(routed, UnfinalizedMoEOutput)
         return MoEOutput(routed=routed, shared_output=shared_output)
+
+
+def _validate_pcp_kv_transfer(vllm_config: VllmConfig) -> None:
+    parallel_config = vllm_config.parallel_config
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if parallel_config.prefill_context_parallel_size <= 1 or kv_transfer_config is None:
+        return
+
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlPullConnector
+
+    if (
+        kv_transfer_config.kv_connector_module_path is not None
+        or kv_transfer_config.kv_buffer_device != "cuda"
+        or KVConnectorFactory.get_connector_class(kv_transfer_config)
+        is not NixlPullConnector
+    ):
+        raise NotImplementedError(
+            "DeepSeek-V4.1 PCP KV transfer requires the built-in NIXL pull "
+            "connector with kv_buffer_device='cuda'."
+        )
+    if parallel_config.pipeline_parallel_size != 1:
+        raise NotImplementedError("DeepSeek-V4.1 PCP with NIXL pull requires PP=1.")
 
 
 def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
@@ -584,10 +607,17 @@ class DeepseekV4DecoderLayer(nn.Module):
         ops/mhc_boundary.py), in place so captured graphs see reloads."""
         if self.hc_attn_boundary_weight is None:
             return
-        from .ops.mhc_boundary import prepare_boundary_weight
+        from .ops.mhc_boundary import prepare_boundary_weight, warmup_mhc_boundary
 
         self.hc_attn_boundary_weight.copy_(prepare_boundary_weight(self.hc_attn_fn))
         self.hc_ffn_boundary_weight.copy_(prepare_boundary_weight(self.hc_ffn_fn))
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is not None and vllm_config.kernel_config.enable_jit_warmup:
+            warmup_mhc_boundary(
+                self.hidden_size,
+                self.hc_sinkhorn_iters,
+                vllm_config.compilation_config.cudagraph_capture_sizes or [],
+            )
 
     def forward(
         self,
@@ -870,7 +900,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     or vllm_config.speculative_config.enable_adaptive_verification
                 )
             )
-            or vllm_config.kv_transfer_config is not None
             or (
                 vllm_config.cache_config.enable_prefix_caching
                 and not vllm_config.cache_config.swa_bounded_replay
@@ -879,10 +908,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         ):
             raise NotImplementedError(
                 "DeepSeek-V4.1 PCP currently requires DCP=1, with no "
-                "microbatching, KV transfer, or MegaMoE. "
+                "microbatching or MegaMoE. "
                 "Speculative decoding requires fixed-length DSpark with PP=1. "
                 "Prefix caching requires SWA bounded replay."
             )
+        _validate_pcp_kv_transfer(vllm_config)
         self.use_native_mega_moe = (
             vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
         )
@@ -1175,15 +1205,19 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # token embedding to hc_mult streams before the first decoder
         # layer and keeps that shape until the final hc collapse — plus the
         # (num_tokens, hc_mult) pre-mix the next rank's first layer needs
-        # for its attention collapse.
+        # for its attention collapse. With sequence parallelism, each TP rank
+        # receives its own rows of both.
+        rows = batch_size
+        if self.use_sequence_parallel:
+            rows = cdiv(batch_size, get_tensor_model_parallel_world_size())
         tensors = {
             "hidden_states": torch.zeros(
-                (batch_size, self.hc_mult, self.config.hidden_size),
+                (rows, self.hc_mult, self.config.hidden_size),
                 dtype=dtype,
                 device=device,
             ),
             "pre_mix": torch.zeros(
-                (batch_size, self.hc_mult),
+                (rows, self.hc_mult),
                 dtype=torch.float32,
                 device=device,
             ),
@@ -1296,9 +1330,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(
-                    forward_context.is_padding, hidden_states
+                    forward_context.is_padding, positions
                 )
-            hidden_states = sp_shard(hidden_states)
+            if get_pp_group().is_first_rank:
+                hidden_states = sp_shard(hidden_states)
             input_ids = sp_shard(input_ids)
 
         local_input_ids = input_ids
@@ -1324,8 +1359,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if not get_pp_group().is_first_rank:
             assert intermediate_tensors is not None
             pre_mix = intermediate_tensors["pre_mix"]
-            if self.use_sequence_parallel:
-                pre_mix = sp_shard(pre_mix)
         aux_hidden_by_layer: dict[int, torch.Tensor] = {}
         hidden_states, residual, post_mix, res_mix, pre_mix = self._run_layers(
             range(self.start_layer, self.decoder_replay_start),
@@ -1370,10 +1403,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         ] + late_aux
 
         if not get_pp_group().is_last_rank:
-            # PP transport expects tensors replicated across TP ranks.
-            if self.use_sequence_parallel:
-                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-                pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
             return IntermediateTensors(
                 {
                     "hidden_states": hidden_states,
