@@ -7,10 +7,43 @@ arithmetic each helper performs, not measured from the kernel they check.
 They are shared so that every model's tests are bounded the same way.
 The one exception is `_FP8_BLOCK_PRECISION`, an empirical envelope.
 
+Two things carry a bound through a formula. `RoundingModel` takes the
+gradient of an elementwise formula by autograd, and is the shorter way to
+write a primitive. `Bounded` and the propagators under it carry
+`(exact value, bound)` forward one operation at a time, with a closed form
+for each reduction, and is the way to write a whole decode: the autograd
+route differentiates `result.sum()`, which is only the per-element
+derivative when the Jacobian is diagonal, and materializing a Jacobian for
+a 640-key softmax is not affordable.
+
+What the result means, stated plainly so nobody reads more into it:
+
+- It is a **first-order** bound. Second-order products of two error terms
+  are dropped, here as in `RoundingModel`.
+- It bounds the distance from *an emulation*, not from the real number. A
+  caller that reproduces a kernel's intermediate rounding in its float64
+  reference (`reference.ordered_sum`'s `order=` and `round_to=`) declares a
+  `depth` that excludes those steps, and that rounding then contributes
+  nothing, because the reference already did it.
+- A worst-case forward bound grows like K where the error actually grows
+  like sqrt(K); at K=5120 the ratio is 0.6366 sqrt(3) sqrt(K), about 79. So
+  a bound over an unemulated, unpinned reduction of that depth is useless:
+  bounding MXFP8 activation rounding at K=5120 gives relative 2.85, where a
+  completely wrong answer is about 1. Tightness comes back from emulating
+  the rounding and from declaring the real `depth`, both of which cost
+  nothing in rigor. See `mfma_accumulation_bound`.
+- `_FP8_BLOCK_PRECISION` is empirical, and at K=5120 with block=32 it is
+  about 97% of the resulting GEMV bound. So "no model supplies a tolerance"
+  is true of this file and "every bound is derived" is not.
+
 ISA references:
 - CDNA3: https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/instruction-set-architectures/amd-instinct-mi300-cdna3-instruction-set-architecture.pdf
 - CDNA4: https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/instruction-set-architectures/amd-instinct-cdna4-instruction-set-architecture.pdf
 """
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 
@@ -117,26 +150,264 @@ def mfma_accumulation_bound(
     b: torch.Tensor,
     acc: torch.Tensor,
     block: int | None = None,
+    *,
+    depth: int | None = None,
 ) -> torch.Tensor:
     """Worst-case error of an MFMA computing `D = C + A B^T` with fp32
-    accumulation over K: `(K + 1) 2^-24 (|C| + |A| |B|^T)`.
+    accumulation over K: `depth * 2^-24 (|C| + |A| |B|^T)`.
 
     Products of bf16 or fp8 operands are exact in fp32, so only the adds
     round. For FP8 MFMAs, pass `block` to add the block-sum term
     `block * _FP8_BLOCK_PRECISION * sum_blocks max_k |a_k b_k|`.
+
+    `depth` is the number of rounding steps the caller's float64 reference
+    did **not** already reproduce, defaulting to `K + 1`: every add, plus
+    the accumulator's. Two things make the real number much smaller, and
+    neither gives anything up.
+
+    A kernel that pins its summation order sums a tree, not a chain. The
+    DeepSeek-V4.1 router sums 5120 products as 4 parts of 8 waves of 5
+    butterfly steps, so its longest dependent chain is 47 adds, not 5121:
+    `depth=47` is 109x tighter than the default and equally true. This is
+    the RFC's "whether the summation order is pinned", priced.
+
+    A caller whose reference emulates the rounding (`reference.ordered_sum`
+    with `order=` and `round_to=`) passes the count of what is left, down to
+    `depth=0` when every step is emulated and this term is zero.
 
     Args:
         a: Dequantized float64 operand, `[..., M, K]`.
         b: Dequantized float64 operand, `[..., N, K]`.
         acc: Accumulator input C, `[..., M, N]`.
         block: FP8 K-block size, or None for an fp32 accumulation.
+        depth: Unemulated rounding steps, or None for `K + 1`.
 
     """
-    bound = (
-        (a.shape[-1] + 1)
-        * F32_ROUNDOFF
-        * (acc.abs() + a.abs() @ b.abs().transpose(-1, -2))
-    )
+    if depth is None:
+        depth = a.shape[-1] + 1
+    assert depth >= 0, f"a rounding depth cannot be negative, got {depth}"
+    bound = depth * F32_ROUNDOFF * (acc.abs() + a.abs() @ b.abs().transpose(-1, -2))
     if block is not None:
         bound = bound + block * _FP8_BLOCK_PRECISION * _block_max_products(a, b, block)
     return bound
+
+
+# ------------------------------------------------------------- propagation
+@dataclass(frozen=True, slots=True)
+class Bounded:
+    """A float64 value and a bound on how far an implementation of it lands.
+
+    `value` is the exact result of the arithmetic up to this point, possibly
+    with a kernel's intermediate rounding emulated into it. `error` bounds
+    `|implementation - value|` elementwise, and is non-negative.
+
+    The propagators below each take the incoming `error` through their own
+    Jacobian and add what their own arithmetic rounds off, so a decode is
+    written once as a walk through them and yields its reference and its
+    tolerance from the same expression. There is then no second place for
+    the two to disagree about what the kernel computes.
+    """
+
+    value: torch.Tensor
+    error: torch.Tensor
+
+    def __post_init__(self) -> None:
+        assert self.value.shape == self.error.shape, (
+            f"a bound is elementwise: {tuple(self.error.shape)} does not "
+            f"match the value's {tuple(self.value.shape)}"
+        )
+        assert self.value.dtype == R.F64 and self.error.dtype == R.F64, (
+            "propagate in float64, so the propagation is not itself the "
+            f"error: got {self.value.dtype} and {self.error.dtype}"
+        )
+
+    @staticmethod
+    def exact(value: torch.Tensor) -> "Bounded":
+        """An input the kernel receives bit-exactly, so far contributing no
+        error of its own."""
+        value = value.double()
+        return Bounded(value, torch.zeros_like(value))
+
+    @staticmethod
+    def stored(
+        value: torch.Tensor, round_to: Callable[[torch.Tensor], torch.Tensor]
+    ) -> "Bounded":
+        """An input the kernel receives already rounded to a storage format,
+        `round_to` being the rule from `reference` (`bf16_rne`, say).
+
+        The rounding is *emulated*, not bounded: the reference holds the
+        rounded value, so it contributes nothing. This is the cheapest
+        tightening available and the reason the rules are shared."""
+        return Bounded.exact(round_to(value.double()))
+
+    def relative(self) -> torch.Tensor:
+        """The bound as a fraction of the value, for reporting."""
+        return self.error / self.value.abs().clamp(min=R.FLT_MIN)
+
+
+def elementwise(
+    argument: Bounded,
+    value: torch.Tensor,
+    derivative: torch.Tensor,
+    *,
+    relative: float = F32_ROUNDOFF,
+    absolute: float = 0.0,
+) -> Bounded:
+    """An elementwise function of one argument, given its exact `value` and
+    its `derivative` at `argument.value`.
+
+    `|f(x_hat) - f(x)| <= |f'(x)| |x_hat - x|` to first order, plus the
+    rounding of computing it, modelled as `value * (1 + relative) +
+    absolute` exactly as `RoundingModel` does."""
+    error = derivative.abs() * argument.error + relative * value.abs() + absolute
+    return Bounded(value, error)
+
+
+def rounded(
+    x: Bounded, *, relative: float = F32_ROUNDOFF, absolute: float = 0.0
+) -> Bounded:
+    """One more rounding of a value already computed, such as a float32
+    result being stored to bf16 (`relative=2**-8`)."""
+    return Bounded(x.value, x.error + relative * x.value.abs() + absolute)
+
+
+def exp2(x: Bounded) -> Bounded:
+    """`V_EXP_F32`, which is base 2: the kernels fold `LOG2E` into the
+    argument rather than paying a second transcendental. 1 ulp, denormals
+    flushed, as `transcendental_bound` documents."""
+    value = torch.exp2(x.value)
+    return elementwise(
+        x,
+        value,
+        value * math.log(2.0),
+        relative=TRANSCENDENTAL_RELATIVE,
+        absolute=TRANSCENDENTAL_FLUSH,
+    )
+
+
+def add(x: Bounded, y: Bounded, *, relative: float = F32_ROUNDOFF) -> Bounded:
+    """`x + y`. The errors add because they may point the same way; this is
+    a bound, not an estimate."""
+    value = x.value + y.value
+    return Bounded(value, x.error + y.error + relative * value.abs())
+
+
+def mul(x: Bounded, y: Bounded, *, relative: float = F32_ROUNDOFF) -> Bounded:
+    """`x * y`, first order: `|y| dx + |x| dy`."""
+    value = x.value * y.value
+    error = y.value.abs() * x.error + x.value.abs() * y.error + relative * value.abs()
+    return Bounded(value, error)
+
+
+def dot(
+    a: Bounded,
+    b: Bounded,
+    acc: Bounded | None = None,
+    *,
+    depth: int | None = None,
+    block: int | None = None,
+) -> Bounded:
+    """`acc + a b^T`, for `a` `[..., M, K]` and `b` `[..., N, K]`.
+
+    The operands' own errors go through the product's Jacobian, `|da| |b|^T
+    + |a| |db|^T`, and the accumulation's rounding comes from
+    `mfma_accumulation_bound`, which is where `depth` and `block` are
+    explained. The second-order `|da| |db|^T` is dropped."""
+    value = a.value @ b.value.transpose(-1, -2)
+    propagated = a.error @ b.value.abs().transpose(-1, -2) + a.value.abs() @ (
+        b.error.transpose(-1, -2)
+    )
+    if acc is None:
+        acc = Bounded.exact(torch.zeros_like(value))
+    value = value + acc.value
+    propagated = propagated + acc.error
+    generated = mfma_accumulation_bound(a.value, b.value, acc.value, block, depth=depth)
+    return Bounded(value, propagated + generated)
+
+
+def normalize(x: Bounded, dim: int = -1, *, depth: int | None = None) -> Bounded:
+    """`x / sum(x)` over `dim`, for non-negative `x`: a softmax's second
+    half, a Sinkhorn pass, a renormalized route.
+
+    With `p = x / s`, the Jacobian is `(delta_ij - p_i) / s`, so the
+    propagated error is `((1 - p) e_i + p (sum(e) - e_i)) / s`, every term
+    of which is non-negative because `0 <= p <= 1`.
+
+    Composing `exp2` with this gives back the exact softmax Jacobian
+    `p_i (delta_ij - p_j)` in `O(n)`, without forming it."""
+    assert (x.value >= 0).all(), (
+        "normalize is for non-negative values; its Jacobian bound uses "
+        "0 <= p <= 1, which a mixed-sign row breaks"
+    )
+    total = x.value.sum(dim, keepdim=True)
+    assert (total > 0).all(), "normalize cannot divide an all-zero row"
+    p = x.value / total
+    propagated = (
+        (1 - p) * x.error + p * (x.error.sum(dim, keepdim=True) - x.error)
+    ) / total
+    # The sum rounds `depth` times and the divide once, both relative to p.
+    if depth is None:
+        depth = x.value.shape[dim]
+    generated = p.abs() * (depth + 1) * F32_ROUNDOFF
+    return Bounded(p, propagated + generated)
+
+
+def rms_norm(x: Bounded, eps: float, *, depth: int | None = None) -> Bounded:
+    """`x * rsqrt(mean(x^2) + eps)` over the last dimension, without the
+    learned weight: multiply that in with `mul` afterwards.
+
+    With `m = mean(x^2) + eps` and `r = m^-0.5`, the Jacobian is
+    `delta_ij r - x_i x_j r^3 / n`. The diagonal keeps its sign rather than
+    being split by the triangle inequality: the two terms there subtract,
+    and bounding them apart overstates by `2 x_i^2 / (n m)`, which is a
+    third of the bound at a typical element.
+
+    `eps` sits next to a *mean*, so it means the same thing at every hidden
+    size, which is the definition `reference.rms_norm` is held to."""
+    n = x.value.shape[-1]
+    m = (x.value * x.value).mean(-1, keepdim=True) + eps
+    r = m.rsqrt()
+    value = x.value * r
+    off_diagonal = x.value.abs() * r.pow(3) / n
+    diagonal = (r - x.value * x.value * r.pow(3) / n).abs()
+    weighted = x.value.abs() * x.error
+    propagated = diagonal * x.error + off_diagonal * (
+        weighted.sum(-1, keepdim=True) - weighted
+    )
+    # n products and n-1 adds and the eps, then rsqrt, then the multiply. A
+    # relative error on m is halved on r, hence on the result.
+    if depth is None:
+        depth = n + 1
+    generated = (
+        value.abs()
+        * (depth * F32_ROUNDOFF / 2 + TRANSCENDENTAL_RELATIVE + F32_ROUNDOFF)
+        + x.value.abs() * TRANSCENDENTAL_FLUSH
+    )
+    return Bounded(value, propagated + generated)
+
+
+def weighted_sum(
+    values: Bounded,
+    weights: Bounded,
+    dim: int = -2,
+    *,
+    depth: int | None = None,
+) -> Bounded:
+    """`sum_i w_i v_i` over `dim`, which is how a token combines its
+    experts and how flash decoding combines its chunks.
+
+    The order of that sum is part of what the kernel computes, so a caller
+    whose reference already summed in the kernel's order with
+    `reference.moe_combine`'s `order=` and `round_to=` passes the `depth`
+    that is left, down to 0."""
+    terms = values.value * weights.value
+    value = terms.sum(dim)
+    propagated = (
+        weights.value.abs() * values.error + values.value.abs() * weights.error
+    ).sum(dim)
+    # Each product rounds once, and summing n of them in a fixed order
+    # rounds `depth` more, all relative to the sum of the magnitudes.
+    if depth is None:
+        depth = values.value.shape[dim] - 1
+    generated = (depth + 1) * F32_ROUNDOFF * terms.abs().sum(dim)
+    return Bounded(value, propagated + generated)
