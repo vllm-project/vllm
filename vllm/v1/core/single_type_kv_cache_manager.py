@@ -1188,6 +1188,10 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # Duck-typed pools (e.g. mooncake's ExternalCachedBlockPool) may not
         # carry the memo attributes; getattr defaults let them skip memoization
         # and fall back to a plain scan.
+        # The v1 scheduler runs on a single asyncio event loop in the engine
+        # core process, so cache-hit scans and BlockPool mutations are
+        # serialized on one thread; a generation change is sufficient
+        # invalidation and no lock is required.
         memo = getattr(block_pool, "_find_longest_cache_hit_memo", None)
         generation = getattr(block_pool, "cache_generation", 0)
         memo_generation = getattr(block_pool, "_find_longest_cache_hit_generation", -1)
