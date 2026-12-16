@@ -45,10 +45,11 @@ class KVLoadTracker:
         """Track the load of a request's tokens `[start_token, end_token)`, into
         blocks already allocated to it."""
         block_ids = self._kv_cache_manager.get_block_ids(request_id)
-        groups = self._kv_cache_manager.kv_cache_config.kv_cache_groups
         load = [
-            ids[start_token // group.block_size : cdiv(end_token, group.block_size)]
-            for group, ids in zip(groups, block_ids, strict=True)
+            ids[start_token // block_size : cdiv(end_token, block_size)]
+            for block_size, ids in zip(
+                self._kv_cache_manager.group_block_sizes, block_ids, strict=True
+            )
         ]
         if is_async:
             self._loads.started[request_id] = load
@@ -82,10 +83,11 @@ def discard_corrupted_kv(
         # Only from steps in flight when the requests were failed.
         return set()
     # HiSparse host groups have their own block pool.
+    kv_cache_groups = kv_cache_manager.kv_cache_config.kv_cache_groups
     groups = [
-        (i, group)
-        for i, group in enumerate(kv_cache_manager.kv_cache_config.kv_cache_groups)
-        if not group.host_resident
+        (i, block_size)
+        for i, block_size in enumerate(kv_cache_manager.group_block_sizes)
+        if not kv_cache_groups[i].host_resident
     ]
     blocks = {
         req_id: kv_cache_manager.get_blocks(req_id).blocks for req_id in request_ids
@@ -93,10 +95,10 @@ def discard_corrupted_kv(
     # Block ID -> (request, first token position of the block) holding it.
     holders: defaultdict[int, list[tuple[str, int]]] = defaultdict(list)
     for req_id, req_blocks in blocks.items():
-        for i, group in groups:
+        for i, block_size in groups:
             for j, block in enumerate(req_blocks[i]):
                 if not block.is_null:
-                    holders[block.block_id].append((req_id, j * group.block_size))
+                    holders[block.block_id].append((req_id, j * block_size))
 
     first_bad_pos: dict[str, int] = {}
     bad_block_ids: set[int] = set()
@@ -106,8 +108,8 @@ def discard_corrupted_kv(
         if first_bad_pos.get(req_id, pos + 1) <= pos:
             continue
         first_bad_pos[req_id] = pos
-        for i, group in groups:
-            for block in blocks[req_id][i][pos // group.block_size :]:
+        for i, block_size in groups:
+            for block in blocks[req_id][i][pos // block_size :]:
                 if not block.is_null and block.block_id not in bad_block_ids:
                     bad_block_ids.add(block.block_id)
                     pending.extend(holders[block.block_id])

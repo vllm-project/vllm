@@ -10,8 +10,8 @@ import torch
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
 
-PREFIX = "Repeat after me: " + " ".join(f"word{i}" for i in range(150))
-PROMPTS = [PREFIX + f" and then story number {i}." for i in range(6)]
+PREFIX = "Repeat after me: " + " ".join(f"word{i}" for i in range(300))
+PROMPTS = [PREFIX + f" and then story number {i}." for i in range(7)]
 
 
 def _num_mismatches(worker) -> int:
@@ -22,6 +22,40 @@ def _corrupt_kv_cache(worker) -> None:
     # Flip low bits of every block but the null block, as a stray write would.
     for cache in worker.model_runner.kv_caches:
         cache[1:].view(torch.uint8).add_(1)
+
+
+def check_fails_only_requests_reading_corrupted_kv(monkeypatch, model, **kwargs):
+    monkeypatch.setenv("VLLM_KV_INTEGRITY_CHECK_SAMPLES", "4")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    llm = LLM(
+        model,
+        enable_prefix_caching=True,
+        # Chunk the prefills so later chunks read KV written by earlier steps.
+        max_num_batched_tokens=256,
+        max_model_len=2048,
+        gpu_memory_utilization=0.3,
+        **kwargs,
+    )
+    params = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True)
+    llm.generate(PROMPTS[:1], params)
+    # Prefix-cache hits on the first request's blocks.
+    llm.generate(PROMPTS[1:4], params)
+    assert not any(llm.llm_engine.collective_rpc(_num_mismatches))
+
+    llm.llm_engine.collective_rpc(_corrupt_kv_cache)
+    # Reads the corrupted blocks through a prefix-cache hit.
+    (output,) = llm.generate(PROMPTS[4:5], params)
+    assert output.outputs[0].finish_reason == "error"
+    assert not output.outputs[0].token_ids
+    num_mismatches = llm.llm_engine.collective_rpc(_num_mismatches)
+    assert all(num_mismatches)
+
+    # The corrupted blocks were evicted, so the prefix is computed or loaded
+    # again, and then hit.
+    for prompt in PROMPTS[5:]:
+        (output,) = llm.generate(prompt, params)
+        assert output.outputs[0].finish_reason == "length"
+    assert llm.llm_engine.collective_rpc(_num_mismatches) == num_mismatches
 
 
 @pytest.mark.parametrize(
@@ -38,32 +72,6 @@ def _corrupt_kv_cache(worker) -> None:
     ids=["no_connector", "offloading"],
 )
 def test_fails_only_requests_reading_corrupted_kv(monkeypatch, kv_transfer_config):
-    monkeypatch.setenv("VLLM_KV_INTEGRITY_CHECK_SAMPLES", "4")
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
-    llm = LLM(
-        "Qwen/Qwen3-0.6B",
-        enable_prefix_caching=True,
-        # Chunk the prefills so later chunks read KV written by earlier steps.
-        max_num_batched_tokens=64,
-        max_model_len=512,
-        gpu_memory_utilization=0.3,
-        kv_transfer_config=kv_transfer_config,
+    check_fails_only_requests_reading_corrupted_kv(
+        monkeypatch, "Qwen/Qwen3-0.6B", kv_transfer_config=kv_transfer_config
     )
-    params = SamplingParams(temperature=0, max_tokens=32)
-    llm.generate(PROMPTS[:1], params)
-    # Prefix-cache hits on the first request's blocks.
-    llm.generate(PROMPTS[1:4], params)
-    assert llm.llm_engine.collective_rpc(_num_mismatches) == [0]
-
-    llm.llm_engine.collective_rpc(_corrupt_kv_cache)
-    # Reads the corrupted blocks through a prefix-cache hit.
-    (output,) = llm.generate(PROMPTS[4:5], params)
-    assert output.outputs[0].finish_reason == "error"
-    assert not output.outputs[0].token_ids
-    (num_mismatches,) = llm.llm_engine.collective_rpc(_num_mismatches)
-    assert num_mismatches > 0
-
-    # The corrupted blocks were evicted, so the prefix is computed or loaded again.
-    (output,) = llm.generate(PROMPTS[5:], params)
-    assert output.outputs[0].finish_reason == "length"
-    assert llm.llm_engine.collective_rpc(_num_mismatches) == [num_mismatches]

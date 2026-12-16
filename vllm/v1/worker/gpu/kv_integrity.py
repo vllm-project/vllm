@@ -23,6 +23,13 @@ connector is recorded once its load finishes, before any request's reads of it
 are verified. Whether it was loaded intact is for KV checksums to verify
 (`enable_kv_checksum`), which read it right after it is recorded, so that no
 later change is missed by both.
+
+With context parallelism, each rank checks the KV it holds. Decode context
+parallelism (DCP) stores only some token positions on each rank, packed densely:
+slots and block offsets are rank-local, and positions are converted to global ones
+when reported. Prefill context parallelism (PCP) splits the batch's queries into
+rows, whose context includes the preceding tokens of the same step, and gathers
+the KV they write to every PCP rank.
 """
 
 from collections import deque
@@ -34,7 +41,7 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
-from vllm.distributed import get_tp_group
+from vllm.distributed import get_pcp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -52,6 +59,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 logger = init_logger(__name__)
 
@@ -70,7 +78,10 @@ _NO_MISMATCH = 2**31 - 1
 @dataclass
 class _GroupMirror:
     group_id: int
+    # Tokens per block on this rank.
     block_size: int
+    # (size, rank) of DCP if it shards the group's tokens, else (1, 0).
+    dcp: tuple[int, int]
     # [num_blocks, block_size * K] samples.
     mirror: torch.Tensor
     # Per (token in block, sample), flattened: where the sample is read from.
@@ -91,16 +102,30 @@ class KVIntegrityChecker:
         num_samples: int,
         max_num_reqs: int,
         report_failures: bool,
+        pcp_manager: "PCPManager | None",
+        cp_interleave: int,
     ):
         self.base = base
         self.groups = groups
         self.num_samples = num_samples
         self.report_failures = report_failures
-        tp_group = get_tp_group()
-        self.tp_group = tp_group.device_group if tp_group.world_size > 1 else None
+        self.pcp_manager = pcp_manager
+        self.cp_interleave = cp_interleave
+        # The ranks holding other KV of the same requests (DCP spans these too).
+        self.replica_groups = [
+            group.device_group
+            for group in (get_tp_group(), get_pcp_group())
+            if group.world_size > 1
+        ]
         device = base.device
-        # Per request: the first token position whose KV changed.
+        # Per request (and per row of a PCP rank's batch, of which a request has
+        # up to two): the first token position whose KV changed.
         self.first_bad_pos = torch.empty(max_num_reqs, dtype=torch.int32, device=device)
+        self.row_first_bad_pos = (
+            self.first_bad_pos
+            if pcp_manager is None
+            else torch.empty(2 * max_num_reqs, dtype=torch.int32, device=device)
+        )
         # The last checked step's first_bad_pos on the host, and its requests.
         self._step_results: tuple[torch.Tensor, list[str]] | None = None
         # Block IDs, per KV cache group, of async loads in progress, and of the
@@ -134,11 +159,9 @@ class KVIntegrityChecker:
         for g in self.groups:
             self._verify(g, i32.view(1, 2), i32, i32, 1)
             self._record(g, slots, 0)
-        if self.report_failures and self.tp_group is not None:
-            # Set up the communicator outside serving.
-            torch.distributed.all_reduce(
-                self.first_bad_pos[:1], torch.distributed.ReduceOp.MIN, self.tp_group
-            )
+        if self.report_failures:
+            # Set up the communicators outside serving.
+            self._reduce_across_ranks(self.first_bad_pos[:1])
         torch.accelerator.synchronize()
 
     def bind_loads(self, loads: KVLoads) -> None:
@@ -186,12 +209,11 @@ class KVIntegrityChecker:
 
         num_reqs = input_batch.num_reqs
         self.step_count.zero_()
-        self.first_bad_pos[:num_reqs].fill_(_NO_MISMATCH)
-        num_tokens = input_batch.num_tokens_after_padding
+        row_first_bad_pos = self.row_first_bad_pos[:num_reqs].fill_(_NO_MISMATCH)
         for g in self.groups:
             # Record first: a request's context can include slots another
             # request wrote in this step (blocks are cached when scheduled).
-            self._record(g, slot_mappings[g.group_id], num_tokens)
+            self._record(g, slot_mappings[g.group_id], slot_mappings.shape[1])
             self._verify(
                 g,
                 block_tables[g.group_id],
@@ -201,15 +223,24 @@ class KVIntegrityChecker:
             )
 
         if self.report_failures:
-            first_bad_pos = self.first_bad_pos[:num_reqs]
-            if self.tp_group is not None:
-                # Each rank samples only its own KV heads.
-                torch.distributed.all_reduce(
-                    first_bad_pos, torch.distributed.ReduceOp.MIN, self.tp_group
+            req_ids = input_batch.req_ids
+            first_bad_pos = row_first_bad_pos
+            if self.pcp_manager is not None:
+                # From this rank's rows to the requests of the whole batch.
+                req_ids = self.pcp_manager.global_batch.req_ids
+                index = {req_id: i for i, req_id in enumerate(req_ids)}
+                rows = np.array([index[r] for r in input_batch.req_ids], np.int64)
+                first_bad_pos = self.first_bad_pos[: len(req_ids)].fill_(_NO_MISMATCH)
+                first_bad_pos.scatter_reduce_(
+                    0,
+                    async_tensor_h2d(rows, device=self.base.device),
+                    row_first_bad_pos,
+                    "amin",
                 )
+            self._reduce_across_ranks(first_bad_pos)
             self._step_results = (
                 first_bad_pos.to("cpu", non_blocking=True),
-                list(input_batch.req_ids),
+                list(req_ids),
             )
 
         if len(self._pending) == _NUM_RESULT_BUFFERS:
@@ -222,6 +253,12 @@ class KVIntegrityChecker:
         event = torch.cuda.Event()
         event.record()
         self._pending.append((buf, event, list(input_batch.req_ids)))
+
+    def _reduce_across_ranks(self, first_bad_pos: torch.Tensor) -> None:
+        for group in self.replica_groups:
+            torch.distributed.all_reduce(
+                first_bad_pos, torch.distributed.ReduceOp.MIN, group
+            )
 
     def add_results_taker(
         self, take_results: Callable[[ModelRunnerOutput], None] | None
@@ -268,7 +305,9 @@ class KVIntegrityChecker:
             g.group_id,
             self.counts,
             self.records,
-            self.first_bad_pos,
+            self.row_first_bad_pos,
+            *g.dcp,
+            self.cp_interleave,
             MAX_RECORDS=_MAX_RECORDS,
             K=self.num_samples,
             ALIGNED=g.aligned,
@@ -353,12 +392,6 @@ def maybe_create_kv_integrity_checker(
         return None
     vllm_config = model_runner.vllm_config
     parallel_config = vllm_config.parallel_config
-    if (
-        parallel_config.decode_context_parallel_size > 1
-        or parallel_config.prefill_context_parallel_size > 1
-    ):
-        logger.warning("KV integrity check does not support context parallelism.")
-        return None
     kv_cache_config = model_runner.kv_cache_config
     kv_caches = model_runner.kv_caches_by_layer
     forward_context = vllm_config.compilation_config.static_forward_context
@@ -420,6 +453,11 @@ def maybe_create_kv_integrity_checker(
             _GroupMirror(
                 group_id=group_id,
                 block_size=bs,
+                dcp=(
+                    (model_runner.dcp_size, model_runner.dcp_rank)
+                    if group.dcp_sharded
+                    else (1, 0)
+                ),
                 mirror=torch.zeros(
                     kv_cache_config.num_blocks,
                     num_entries,
@@ -460,6 +498,8 @@ def maybe_create_kv_integrity_checker(
         num_samples,
         max_num_reqs=model_runner.max_num_reqs,
         report_failures=report_failures,
+        pcp_manager=model_runner.pcp_manager,
+        cp_interleave=model_runner.block_tables.cp_interleave,
     )
     checker.warmup()
     model_runner.kv_connector.set_kv_integrity_checker(checker)
@@ -531,6 +571,9 @@ def _verify_kernel(
     counts_ptr,  # [2]: step, total
     records_ptr,  # [MAX_RECORDS, 7]
     first_bad_pos_ptr,  # [num_reqs], int32
+    dcp_size,
+    dcp_rank,
+    cp_interleave,
     MAX_RECORDS: tl.constexpr,
     K: tl.constexpr,
     ALIGNED: tl.constexpr,
@@ -544,6 +587,11 @@ def _verify_kernel(
     )
     # Tokens computed before this step: what the step's attention read.
     context_len = tl.load(seq_lens_ptr + row) - query_len
+    # Those that this DCP rank holds, as in `_dcp_local_seq_lens_kernel`.
+    cycle = dcp_size * cp_interleave
+    rest = context_len % cycle - dcp_rank * cp_interleave
+    rest = tl.minimum(tl.maximum(rest, 0), cp_interleave)
+    context_len = context_len // cycle * cp_interleave + rest
     row_ptr = block_table_ptr + row * block_table_stride
     for start in range(split * BLOCK, context_len, num_splits * BLOCK):
         pos = start + tl.arange(0, BLOCK)
@@ -564,6 +612,11 @@ def _verify_kernel(
             if num_bad > 0:
                 tl.atomic_add(counts_ptr + 1, num_bad)
                 first_bad = tl.min(tl.where(bad, pos, 2**31 - 1))
+                first_bad = (
+                    first_bad // cp_interleave * cycle
+                    + dcp_rank * cp_interleave
+                    + first_bad % cp_interleave
+                )
                 tl.atomic_min(first_bad_pos_ptr + row, first_bad)
                 rec = tl.atomic_add(counts_ptr + 0 * pos, 1, mask=bad)
                 rec_mask = bad & (rec < MAX_RECORDS)
