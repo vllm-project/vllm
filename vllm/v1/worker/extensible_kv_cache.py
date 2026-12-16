@@ -611,8 +611,8 @@ def extend_kv_cache(
         runner.kv_cache_config,
         runner.kv_caches_by_layer,
         runner.output_copy_stream,
+        runner.kv_integrity,
     )
-    runner.kv_connector.set_kv_integrity_checker(runner.kv_integrity)
 
 
 def measure_kv_cache_bytes(

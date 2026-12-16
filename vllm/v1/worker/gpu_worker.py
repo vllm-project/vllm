@@ -155,7 +155,6 @@ from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_m
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
-from .gpu.kv_integrity import maybe_create_kv_integrity_checker
 from .gpu.warmup import (
     preserve_serving_state,
     run_kv_cache_sizing_warmup,
@@ -1381,11 +1380,8 @@ class Worker(WorkerBase):
         wait_for_async_model_load(self.model_runner.model)
         startup_timing.dump()
 
-        if not self.vllm_config.is_mm_encoder_only:
-            # Created after warmup, whose steps read context they never wrote.
-            self.model_runner.kv_integrity = maybe_create_kv_integrity_checker(
-                self.model_runner
-            )
+        if self.model_runner.kv_integrity is not None:
+            self.model_runner.kv_integrity.warmup_and_enable()
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.

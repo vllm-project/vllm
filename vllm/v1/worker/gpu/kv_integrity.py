@@ -129,10 +129,11 @@ class KVIntegrityChecker:
             tuple[torch.cuda.Event, torch.Tensor, torch.Tensor, list[str]]
         ] = deque()
         self.total_mismatches = 0
+        self._enabled = False
 
-    def warmup(self) -> None:
-        """Compile the kernels with empty inputs: the checker is created after
-        model warmup, whose steps read context they never wrote."""
+    def warmup_and_enable(self) -> None:
+        """Compile the kernels with empty inputs and start checking steps. Call
+        after model warmup, whose steps read context they never wrote."""
         zeros = torch.zeros(2, dtype=torch.int32, device=self.base.device)
         first_bad_pos = self._no_mismatches(1)
         for g in self.groups:
@@ -142,6 +143,7 @@ class KVIntegrityChecker:
             # Set up the communicators outside serving.
             self._reduce_across_ranks(first_bad_pos)
         torch.accelerator.synchronize()
+        self._enabled = True
 
     def bind_loads(self, loads: KVLoads) -> None:
         """Take the step's news of KV loads, before its forward if any."""
@@ -171,6 +173,8 @@ class KVIntegrityChecker:
     ) -> None:
         """Record the step's writes and verify its context reads. Call after
         the forward, on the forward's stream."""
+        if not self._enabled:
+            return
         assert block_tables is not None and slot_mappings is not None
         self._poll(block=False)
 
@@ -343,7 +347,7 @@ class KVIntegrityChecker:
 def maybe_create_kv_integrity_checker(
     model_runner: "GPUModelRunner",
 ) -> KVIntegrityChecker | None:
-    """Create and warm up the checker if enabled; call after model warmup."""
+    """Create the checker if enabled; call once the KV caches are allocated."""
     num_samples = envs.VLLM_KV_INTEGRITY_CHECK_SAMPLES
     if num_samples <= 0:
         return None
@@ -441,7 +445,7 @@ def maybe_create_kv_integrity_checker(
             "KV integrity check: mismatches are only logged with pipeline "
             "parallelism; the affected requests are not failed."
         )
-    checker = KVIntegrityChecker(
+    return KVIntegrityChecker(
         base,
         groups,
         num_samples,
@@ -449,9 +453,6 @@ def maybe_create_kv_integrity_checker(
         pcp_manager=model_runner.pcp_manager,
         cp_interleave=model_runner.block_tables.cp_interleave,
     )
-    checker.warmup()
-    model_runner.kv_connector.set_kv_integrity_checker(checker)
-    return checker
 
 
 @triton.jit

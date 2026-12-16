@@ -161,7 +161,10 @@ from vllm.v1.worker.gpu.kv_connector import (
     KVConnector,
     get_kv_connector,
 )
-from vllm.v1.worker.gpu.kv_integrity import KVIntegrityChecker
+from vllm.v1.worker.gpu.kv_integrity import (
+    KVIntegrityChecker,
+    maybe_create_kv_integrity_checker,
+)
 from vllm.v1.worker.gpu.lora_utils import (
     LoraState,
     create_lora_capture_hook,
@@ -942,11 +945,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_caches_by_layer = kv_caches_dict
+            self.kv_integrity = maybe_create_kv_integrity_checker(self)
             self.kv_connector = get_kv_connector(
                 self.vllm_config,
                 self.kv_cache_config,
                 kv_caches_dict,
                 self.output_copy_stream,
+                self.kv_integrity,
             )
 
             # AuxOutput connector requires resolved kv_cache_config.

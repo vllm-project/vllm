@@ -134,9 +134,6 @@ class KVConnector:
     def reset_capture_state(self) -> None:
         pass
 
-    def set_kv_integrity_checker(self, checker: "KVIntegrityChecker | None") -> None:
-        """Have `checker`, if any, record the KV that the connector loads."""
-
 
 class ActiveKVConnector(KVConnector):
     def __init__(
@@ -145,6 +142,7 @@ class ActiveKVConnector(KVConnector):
         kv_cache_config: "KVCacheConfig",
         kv_caches_dict: KVCacheViews,
         output_copy_stream: torch.Stream,
+        kv_integrity: "KVIntegrityChecker | None" = None,
     ):
         self.vllm_config = vllm_config
         self.kv_connector = get_kv_transfer_group()
@@ -154,7 +152,8 @@ class ActiveKVConnector(KVConnector):
         self.kv_checksum_worker = create_kv_checksum_worker(
             vllm_config, kv_cache_config, kv_caches_dict
         )
-        self._kv_integrity: KVIntegrityChecker | None = None
+        # Records the KV that the connector loads.
+        self._kv_integrity = kv_integrity
 
         self._pending_load_kwargs: dict[str, Any] | None = None
         self._output_copy_stream = output_copy_stream
@@ -281,9 +280,6 @@ class ActiveKVConnector(KVConnector):
 
     def reset_capture_state(self) -> None:
         self.kv_connector.reset_capture_state()
-
-    def set_kv_integrity_checker(self, checker: "KVIntegrityChecker | None") -> None:
-        self._kv_integrity = checker
 
     def post_forward(
         self, finished_req_ids: set[str], defer_finalize: bool = False
@@ -504,11 +500,12 @@ def get_kv_connector(
     kv_cache_config: "KVCacheConfig",
     kv_caches_dict: KVCacheViews,
     output_copy_stream: torch.Stream,
+    kv_integrity: "KVIntegrityChecker | None" = None,
 ) -> KVConnector:
     if not has_kv_transfer_group():
         # No-op connector.
         return NO_OP_KV_CONNECTOR
 
     return ActiveKVConnector(
-        vllm_config, kv_cache_config, kv_caches_dict, output_copy_stream
+        vllm_config, kv_cache_config, kv_caches_dict, output_copy_stream, kv_integrity
     )
