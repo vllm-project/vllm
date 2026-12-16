@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
+from typing import Any
 
 import deep_ep
 import torch
@@ -87,7 +88,7 @@ def _expanded_recv_metadata(
 
 
 class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
-    """Prepare/Finalize using DeepEP v2 ElasticBuffer (unified API).
+    """Prepare/Finalize using a DeepEP v2 buffer API.
 
     Defaults to non-expanded dispatch without CPU synchronization.
     The receive capacity is bounded by the DP-wide padded token count. Expert
@@ -111,7 +112,7 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     def __init__(
         self,
-        buffer: deep_ep.ElasticBuffer,
+        buffer: Any,
         num_dispatchers: int,
         dp_size: int,
         rank_expert_offset: int,

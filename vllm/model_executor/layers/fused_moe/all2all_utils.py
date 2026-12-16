@@ -38,7 +38,7 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import (
-    has_deep_ep,
+    has_deep_ep_v1,
     has_deep_ep_v2,
     has_mooncake_ep,
     has_moonep,
@@ -112,7 +112,7 @@ def flashinfer_one_sided_dispatch_layout(
 logger = init_logger(__name__)
 
 if current_platform.is_cuda_alike():
-    if has_deep_ep():
+    if has_deep_ep_v1():
         from .prepare_finalize.deepep_ht import DeepEPHTPrepareAndFinalize
         from .prepare_finalize.deepep_ll import (
             DEEPEP_QUANT_BLOCK_SHAPE,
@@ -299,7 +299,8 @@ def maybe_make_prepare_finalize(
         assert moe.dp_size == all2all_manager.dp_world_size
 
         use_fp8_dispatch = (
-            quant_config is not None
+            input_dtype is None
+            and quant_config is not None
             and quant_config.quant_dtype == current_platform.fp8_dtype()
             and quant_config.is_block_quantized
         )

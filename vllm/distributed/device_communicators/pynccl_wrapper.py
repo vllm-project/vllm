@@ -53,6 +53,8 @@ class ncclUniqueId(ctypes.Structure):
 
 NCCL_UNIQUE_ID_BYTES = ctypes.sizeof(ncclUniqueId)
 
+NCCL_GIN_TYPE_GDAKI = 3
+
 
 # Mirror of NCCL's versioned ncclCommProperties_t (nccl_device/core.h,
 # v2.31.2-1, 144 bytes). ncclCommQueryProperties fills fields gated by the

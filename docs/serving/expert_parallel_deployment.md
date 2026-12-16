@@ -12,8 +12,9 @@ Before using EP, you need to install the necessary dependencies. We are actively
 2. **For disaggregated serving**: Install `gdrcopy` by running the [`install_gdrcopy.sh`](../../tools/install_gdrcopy.sh) script (e.g., `install_gdrcopy.sh "${GDRCOPY_OS_VERSION}" "12.8" "x64"`). You can find available OS versions [here](https://developer.download.nvidia.com/compute/redist/gdrcopy/CUDA%2012.8/).
 
 !!! note "NCCL version (CUDA 13+)"
-    The `deepep_v2` backend requires NCCL >= 2.30.4. PyTorch ships an older
-    NCCL, so you must upgrade it before building or running DeepEP. See the
+    The `deepep_v2` backend requires NCCL >= 2.30.4 with DeepEP 2.1 and
+    NCCL >= 2.32.3 with DeepEP 2.6. PyTorch ships an older NCCL, so you must
+    upgrade it before building or running DeepEP. See the
     [EP kernels guide](../../tools/ep_kernels) for instructions.
 
 Builds using NCCL < 2.31 require the same NCCL version at runtime. Rebuild
@@ -21,13 +22,11 @@ DeepEP after changing that version.
 
 ### DeepEP GIN barrier patch diagnostics
 
-`tools/ep_kernels/install_python_libraries.sh` automatically applies the GIN
-barrier visibility patch to pinned DeepEP 2.1 (`a56d6156`). It reports when the patch
-is already applied, warns when another DeepEP revision causes it to skip the
-patch, and aborts the build if application fails. A skip warning means this
-vendored fix was not applied; check that your chosen DeepEP revision contains
-the equivalent ordering fixes. Use a fresh build workspace before retrying a
-failed application.
+`tools/ep_kernels/install_python_libraries.sh` applies the GIN barrier
+visibility patch for pinned DeepEP 2.1 (`a56d6156`) and DeepEP 2.6 (`7131f4b`).
+It reports when the patch is already applied, warns when it skips a different
+revision, and aborts the build if application fails. Use a fresh build workspace
+before retrying a failed application.
 
 ### Backend Selection Guide
 
