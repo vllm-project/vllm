@@ -76,6 +76,11 @@ def can_reuse_fused_moe_kernel(parallel_config: ParallelConfig) -> bool:
     return parallel_config.all2all_backend in ("nixl_ep", "mooncake_ep")
 
 
+def _defer_group_warmup() -> bool:
+    # Warming new groups next to a serving engine deadlocks on RCCL and XCCL.
+    return current_platform.is_rocm() or current_platform.is_xpu()
+
+
 def broadcast_expert_mapping(
     physical_to_logical: torch.Tensor | None,
     dp_group: StatelessGroupCoordinator,
@@ -310,8 +315,9 @@ class ElasticEPScalingExecutor:
         self._prepare_eplb_communicator(get_standby_eplb_group())
         if new_dp_size > old_dp_size:
             self.transfer_weights(old_dp_size, new_dp_size)
-        # On ROCm this deadlocks while serving; warm_and_capture warms these at commit.
-        if not current_platform.is_rocm():
+        # On ROCm/XPU this deadlocks while serving; warm_and_capture warms these
+        # at commit.
+        if not _defer_group_warmup():
             self._warm_target_groups(get_standby_dp_group(), standby_ep_group)
         if new_dp_size > old_dp_size and self._can_reuse_fused_moe_kernel():
             target_world_group = get_standby_world_group()
@@ -639,7 +645,7 @@ class ElasticEPScalingExecutor:
         if not self._can_reuse_fused_moe_kernel():
             # warm_and_capture's dummy run warms the deferred dp/ep groups.
             self.warm_and_capture()
-        elif current_platform.is_rocm():
+        elif _defer_group_warmup():
             # Reuse path skips warm_and_capture; warm the deferred groups here.
             self._warm_target_groups(get_dp_group(), get_ep_group())
         self._perform_eplb_reshuffle(async_op=True)
@@ -654,7 +660,7 @@ class ElasticEPScalingExecutor:
             retired_groups = self.switch_and_prepare()
             if not self._can_reuse_fused_moe_kernel():
                 self.warm_and_capture()
-            elif current_platform.is_rocm():
+            elif _defer_group_warmup():
                 # Reuse path skips warm_and_capture; warm the deferred groups here.
                 self._warm_target_groups(get_dp_group(), get_ep_group())
             self._start_group_cleanup(retired_groups)
@@ -713,7 +719,7 @@ class ElasticEPScalingExecutor:
             expert_weights=expert_weights,
         )
         torch.accelerator.synchronize()
-        if not current_platform.is_rocm():
+        if not _defer_group_warmup():
             self._warm_target_groups(get_dp_group(), get_ep_group())
         if self._can_reuse_fused_moe_kernel():
             sync_flashinfer_autotune_cache(self.worker.model_runner, get_world_group())
