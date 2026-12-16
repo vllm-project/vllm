@@ -23,9 +23,10 @@ def decode_frames():
     spec = importlib.util.spec_from_file_location("dots3_note_video_budget", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module._decode_frames
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, spec.name, module)
+        spec.loader.exec_module(module)
+        yield module._decode_frames
 
 
 def _video_bytes(tmp_path: Path) -> bytes:
@@ -40,7 +41,9 @@ def test_secondary_video_decode_rejects_when_request_budget_is_exhausted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decode_frames
 ):
     frame_bytes = 64 * 64 * 3
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 11 * frame_bytes)
+    monkeypatch.setitem(
+        vars(envs), "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 11 * frame_bytes
+    )
     budget = MediaDecodedBudget()
     budget.charge(8 * frame_bytes)
 
@@ -53,7 +56,9 @@ def test_secondary_video_decode_rejects_when_request_budget_is_exhausted(
 def test_secondary_video_decode_rejects_without_request_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decode_frames
 ):
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 3 * 64 * 64 * 3)
+    monkeypatch.setitem(
+        vars(envs), "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 3 * 64 * 64 * 3
+    )
 
     with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
         decode_frames(_video_bytes(tmp_path), 4096, 4096, 85)
@@ -63,7 +68,9 @@ def test_secondary_video_decode_accepts_frames_within_request_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decode_frames
 ):
     frame_bytes = 64 * 64 * 3
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 16 * frame_bytes)
+    monkeypatch.setitem(
+        vars(envs), "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 16 * frame_bytes
+    )
     budget = MediaDecodedBudget()
     budget.charge(8 * frame_bytes)
 
@@ -77,7 +84,7 @@ def test_secondary_video_decode_accepts_frames_within_request_budget(
 def test_secondary_video_decode_checks_frame_pixel_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decode_frames
 ):
-    monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", 64 * 64 - 1)
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_IMAGE_PIXELS", 64 * 64 - 1)
 
     with pytest.raises(ValueError, match="VLLM_MAX_IMAGE_PIXELS"):
         decode_frames(_video_bytes(tmp_path), 4096, 4096, 85)
