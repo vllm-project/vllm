@@ -891,14 +891,24 @@ def _qsa_sparse_paged_splitk(
         partial_lse = out
     else:
         # FP32 partials preserve accuracy when merging independently normalized
-        # splits.
+        # splits. Round total partial rows to a power of two so slightly larger
+        # batches reuse cached allocator blocks instead of reserving outgrown
+        # segments, and slice a dense front view so the kernels see the same
+        # unpadded layout.
+        num_query_heads, head_dim = q.shape[1], q.shape[2]
+        total_partial_rows = num_splits * q.shape[0]
+        rounded_partial_rows = triton.next_power_of_2(total_partial_rows)
         partial_output = torch.empty(
-            (num_splits, *q.shape), dtype=torch.float32, device=q.device
-        )
-        partial_lse = torch.empty(
-            (num_splits, q.shape[0], q.shape[1]),
+            rounded_partial_rows * num_query_heads * head_dim,
             dtype=torch.float32,
             device=q.device,
+        )[: total_partial_rows * num_query_heads * head_dim].view(num_splits, *q.shape)
+        partial_lse = torch.empty(
+            rounded_partial_rows * num_query_heads,
+            dtype=torch.float32,
+            device=q.device,
+        )[: total_partial_rows * num_query_heads].view(
+            num_splits, q.shape[0], num_query_heads
         )
 
     # Only overlap when a merge kernel follows; single-pass has no consumer to chain.

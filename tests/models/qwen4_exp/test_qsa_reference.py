@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import dataclasses
+import gc
 import itertools
 import math
 from dataclasses import replace
@@ -2217,6 +2218,105 @@ def test_qsa_sparse_paged_attention_correctness(
     expected = expected * torch.sigmoid(output_gate)
 
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@requires_qsa_kernels
+def test_qsa_splitk_workspace_reuses_cached_memory_and_matches_unrounded() -> None:
+    """Growing split-K batches within one power-of-two bucket reuse the same
+    cached workspace without reserving new CUDA segments and produce bit-exact
+    outputs identical to the unrounded power-of-two batch."""
+    torch.manual_seed(11)
+    row_counts = (65, 75, 85, 95, 105, 115, 128)
+    max_rows = max(row_counts)
+    num_query_heads = 24
+    num_kv_heads = 2
+    head_dim = 256
+    page_size = 64
+    num_pages = 33
+    compress_ratio = 4
+    block_topk = 512
+
+    q_full = torch.randn(
+        max_rows, num_query_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    gate_full = torch.randn_like(q_full)
+    out_full = torch.empty_like(q_full)
+    kv_cache = torch.randn(
+        num_pages,
+        page_size,
+        num_kv_heads,
+        2 * head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    k_cache, v_cache = kv_cache.split(head_dim, dim=-1)
+    block_table = torch.arange(num_pages, device="cuda", dtype=torch.int32).unsqueeze(0)
+    token_to_req_full = torch.zeros(max_rows, device="cuda", dtype=torch.int32)
+    positions_full = torch.full(
+        (max_rows,), num_pages * page_size - 1, device="cuda", dtype=torch.int64
+    )
+    block_ids_full = (
+        torch.arange(block_topk, device="cuda", dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(max_rows, -1)
+        .contiguous()
+    )
+
+    def run(rows: int, out: torch.Tensor) -> torch.Tensor:
+        return qsa_ops.qsa_sparse_paged_attention(
+            q_full[:rows],
+            k_cache,
+            v_cache,
+            block_ids_full[:rows],
+            block_table,
+            token_to_req_full[:rows],
+            use_prefill_config=True,
+            out=out,
+            output_gate=gate_full[:rows],
+            positions=positions_full[:rows],
+            compress_ratio=compress_ratio,
+        )
+
+    # Zero-row edge case.
+    empty_out = run(0, out_full[:0])
+    assert empty_out.shape == (0, num_query_heads, head_dim)
+
+    # Compute the exact power-of-two batch (128 rows, num_splits=8 -> no
+    # padding) as the bit-exact baseline and warm up Triton compilation before
+    # measuring allocator growth.
+    baseline_out = torch.full_like(q_full, float("nan"))
+    run(max_rows, baseline_out)
+    torch.accelerator.synchronize()
+    gc.collect()
+    torch.accelerator.empty_cache()
+
+    reserved_first: int | None = None
+    segments_first: int | None = None
+    for rows in row_counts:
+        out = out_full[:rows]
+        out.fill_(float("nan"))
+        run(rows, out)
+        torch.accelerator.synchronize()
+
+        reserved = torch.accelerator.memory_reserved()
+        segments = torch.accelerator.memory_stats()["segment.all.current"]
+        if reserved_first is None:
+            reserved_first = reserved
+            segments_first = segments
+        else:
+            assert reserved == reserved_first, (
+                f"Reserved memory grew at rows={rows}: {reserved} != {reserved_first}"
+            )
+            assert segments == segments_first, (
+                f"Allocator segments grew at rows={rows}: "
+                f"{segments} != {segments_first}"
+            )
+
+        # Every rounded batch must match the unrounded 128-row output
+        # bit-for-bit.
+        assert torch.equal(out, baseline_out[:rows]), (
+            f"Rounded split-K output diverged at rows={rows}"
+        )
 
 
 @requires_qsa_kernels
