@@ -636,6 +636,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             activation=self.moe.activation,
         )
 
+    def _w2_shape(self, hidden_size: int, intermediate_size: int) -> tuple[int, int]:
+        """(rows, input size) of each expert's w2 on this rank, from the
+        layer's hidden size and intermediate size per partition: row parallel."""
+        return hidden_size, intermediate_size
+
     @staticmethod
     def _encode_mxfp4_weight_scale(loaded_weight: torch.Tensor) -> torch.Tensor:
         if loaded_weight.dtype == torch.uint8:
@@ -728,14 +733,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w13_weight_scale, {"weight_loader": scale_weight_loader})
         w13_weight_scale.quant_method = "block"
 
-        # down_proj (row parallel)
+        # down_proj
+        w2_rows, w2_inter = self._w2_shape(hidden_size, intermediate_size_per_partition)
         w2_weight = torch.nn.Parameter(
-            torch.zeros(
-                num_experts,
-                hidden_size,
-                intermediate_size_per_partition // 2,
-                dtype=weight_dtype,
-            ),
+            torch.zeros(num_experts, w2_rows, w2_inter // 2, dtype=weight_dtype),
             requires_grad=False,
         )
         layer.register_parameter("w2_weight", w2_weight)
@@ -744,10 +745,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         w2_weight_scale = torch.nn.Parameter(
             torch.zeros(
-                num_experts,
-                hidden_size,
-                intermediate_size_per_partition // mxfp4_block,
-                dtype=scale_dtype,
+                num_experts, w2_rows, w2_inter // mxfp4_block, dtype=scale_dtype
             ),
             requires_grad=False,
         )
@@ -813,16 +811,17 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 and w13_scale.shape[1] == intermediate_size * self.moe.w13_num_shards
                 and w13_scale.shape[2] == hidden_size // sf_block_size
             )
+            w2_rows, w2_inter = self._w2_shape(hidden_size, intermediate_size)
             assert (
                 w2.dim() == 3
                 and w2.shape[0] == num_experts
-                and w2.shape[1] == hidden_size
-                and w2.shape[2] == intermediate_size // 2
+                and w2.shape[1] == w2_rows
+                and w2.shape[2] == w2_inter // 2
             )
             assert (
                 w2_scale.dim() == 3
-                and w2_scale.shape[1] == hidden_size
-                and w2_scale.shape[2] == intermediate_size // sf_block_size
+                and w2_scale.shape[1] == w2_rows
+                and w2_scale.shape[2] == w2_inter // sf_block_size
             )
             if w13_bias is not None:
                 assert (
