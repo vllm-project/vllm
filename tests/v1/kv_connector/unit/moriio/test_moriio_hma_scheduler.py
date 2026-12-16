@@ -1033,6 +1033,28 @@ def test_scheduler_rejects_circular_buffer_in_hybrid_write():
         )
 
 
+@pytest.mark.usefixtures("restore_moriio_role")
+def test_write_keeps_circular_buffer_block_without_mamba():
+    # DeepSeek-V4.1 shape: attention plus a ring group (its KV compressor).
+    tail = KVCacheGroup.from_layers(
+        {"tail": CircularBufferManager.layer_config(_tail_spec(block_size=8))}
+    )
+    config = SimpleNamespace(kv_cache_groups=[_attn_group(), tail])
+    config.transfer_groups = tuple(config.kv_cache_groups)
+    config.select_transfer_block_ids = lambda blocks: tuple(blocks)
+
+    sched = moriio_connector.MoRIIOConnectorScheduler(
+        _gate_vllm_config(read_mode=False), "engine", config
+    )
+
+    # Both the decode's notify and the prefill's save list come from this
+    # clamp: 20 prompt tokens keep two 16-token attention blocks and drop the
+    # lookahead block, while the ring keeps its single block.
+    assert sched._clamp_to_prompt_blocks(
+        SimpleNamespace(num_prompt_tokens=20), [[10, 11, 12], [42]]
+    ) == [[10, 11], [42]]
+
+
 def test_split_block_groups_rejects_non_hybrid_use():
     sched = _FakeScheduler(_has_mamba=False)
 
@@ -1151,6 +1173,7 @@ def _make_read_scheduler():
         _reqs_need_send={},
         _reqs_need_abort={},
         _req_kv_params={},
+        _write_recvs_in_flight={},
         _max_decode_tail_blocks=1,
     )
 
@@ -1169,6 +1192,35 @@ def _make_read_request(remote_block_ids, num_prompt_tokens=2):
             "remote_notify_port": 6001,
         },
     )
+
+
+@pytest.mark.parametrize("peer_known", [True, False])
+def test_read_release_without_prefill_address_is_skipped(peer_known):
+    """After a failed KV load the frontend finishes a cleanup copy of the
+    request under an id that embeds no prefill address. Its release cannot be
+    routed, so it is skipped instead of failing the next connector metadata."""
+    sched = _make_read_scheduler()
+    sched._has_mamba = False
+    sched.blocks_per_sw = [0]
+    sched._write_recvs_in_flight = {}
+    params = {
+        "do_remote_prefill": True,
+        "transfer_id": "tx",
+        "remote_engine_id": "prefill",
+        "remote_block_ids": [[10, 11]],
+    }
+    if peer_known:
+        params.update(
+            remote_host="127.0.0.1", remote_handshake_port=6000, remote_notify_port=6001
+        )
+    request = SimpleNamespace(
+        request_id="ad780c39f0ad1090", kv_transfer_params=params, status=None
+    )
+
+    assert sched.request_finished(request, []) == (False, None)
+    meta = sched.build_connector_meta(SchedulerOutput.make_empty())
+
+    assert list(meta.reqs_to_recv) == (["ad780c39f0ad1090"] if peer_known else [])
 
 
 @pytest.mark.parametrize("external_tokens", [0, 256])
@@ -1307,6 +1359,7 @@ def _mixed_precision_read_step(scheduler, local_block_ids):
 def _report_read_result(scheduler, meta, dst_block_ids, read_failed):
     worker = _FakeWorker(
         _has_mamba=False,
+        _single_kv_cache_group=True,
         _recving_local_blocks={"req": dst_block_ids},
         _invalid_block_ids=set(),
         _unzeroed_read_block_ids=meta.unzeroed_read_block_ids,
@@ -1513,6 +1566,44 @@ def test_update_state_preserves_each_mamba_group():
     ]
 
 
+@pytest.mark.parametrize(
+    "case, routable",
+    [
+        ("full", True),
+        ("no_address", False),
+        ("no_transfer_id", False),
+        ("bad_port", False),
+        ("no_remote_engine", False),
+    ],
+)
+def test_read_abort_before_scheduling_releases_only_routable_requests(case, routable):
+    """The serving layer submits a pre-aborted request under its own id after
+    rejecting one; unless add_new_req can route its release, it must not reach
+    build_connector_meta, which would raise and kill the engine."""
+    sched = _make_read_scheduler()
+    sched._has_mamba = False
+    sched.blocks_per_sw = [0]
+    request = _make_read_request([[10, 11]])
+    request.request_id = "9ed3b2574f8750be"
+    request.status = moriio_connector.RequestStatus.FINISHED_ABORTED
+    params = request.kv_transfer_params
+    if case == "no_address":
+        for key in ("remote_host", "remote_handshake_port", "remote_notify_port"):
+            del params[key]
+    elif case == "no_transfer_id":  # llm-d sidecar requests carry none
+        del params["transfer_id"]
+    elif case == "bad_port":
+        params["remote_notify_port"] = "not-a-port"
+    elif case == "no_remote_engine":
+        del params["remote_engine_id"]
+
+    assert sched.request_finished(request, [[]]) == (False, None)
+
+    assert ("9ed3b2574f8750be" in sched._reqs_need_recv) is routable
+    meta = sched.build_connector_meta(SchedulerOutput.make_empty())
+    assert ("9ed3b2574f8750be" in meta.reqs_to_recv) is routable
+
+
 def test_align_read_blocks_allows_configured_lookahead_tail():
     assert moriio_connector.MoRIIOConnectorScheduler._align_read_blocks(
         [100, 101, 102], [10], max_decode_tail_blocks=2
@@ -1577,6 +1668,7 @@ def test_write_producer_queues_grouped_attention_blocks():
         transfer_id_to_request_id={},
         _reqs_need_save={},
         _req_kv_params={},
+        _unfinished_write_sends=set(),
     )
     request = SimpleNamespace(
         request_id="req",
@@ -1662,6 +1754,8 @@ def _make_register_worker(caches, geoms, *, disable_hma: bool = True):
         tp_rank=0,
         dp_rank=0,
         is_producer=False,
+        dcp_size=1,
+        cp_kv_cache_interleave_size=1,
         vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="x")),
             scheduler_config=SimpleNamespace(
