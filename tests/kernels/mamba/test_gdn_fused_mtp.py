@@ -5,6 +5,7 @@ prefill conv kernel."""
 
 from __future__ import annotations
 
+import dataclasses
 import types
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -286,8 +287,16 @@ def test_fused_forward_uses_packed_entrypoint() -> None:
             [SPEC_TOKENS, 64],
             None,
             [NUM_SPEC, -1],
+            1,
+            id="mixed-mtp-spec-prefix",
+        ),
+        pytest.param(
+            [96, 128],
+            [64, SPEC_TOKENS],
+            None,
+            [-1, NUM_SPEC],
             0,
-            id="mixed-mtp-falls-back",
+            id="mixed-mtp-interleaved-falls-back",
         ),
         pytest.param([96], [64], None, [-1], 0, id="pure-prefill"),
         pytest.param([128], [1], None, [-1], 0, id="pure-decode"),
@@ -393,9 +402,14 @@ def test_fused_model_path_matches_reference(
         norm_weight,
         output_gate_activation,
     )
+    ref_context = types.SimpleNamespace(
+        attn_metadata={
+            PREFIX: dataclasses.replace(metadata, is_spec_prefix_contiguous=False)
+        }
+    )
     reference_out = torch.zeros_like(output_gate)
     with patch.object(
-        qwen_gdn_linear_attn, "get_forward_context", return_value=context
+        qwen_gdn_linear_attn, "get_forward_context", return_value=ref_context
     ):
         reference_layer._forward_core(
             mixed_qkv=mixed_qkv.clone(),
