@@ -36,13 +36,6 @@ class CheckpointEvictionPolicy(Enum):
         self.evict_superseded_decode_first = decode_first in ("superseded", "all")
         self.evict_latest_decode_first = decode_first == "all"
 
-    def should_queue(self, node: CheckpointNode) -> bool:
-        # Full context needs every ancestor. Other groups can release state
-        # between checkpoints, but keep branch points while children share them.
-        if self.tail_first:
-            return not node.children
-        return len(node.children) <= 1
-
 
 @dataclass(slots=True)
 class CheckpointNode:
@@ -181,7 +174,9 @@ class CheckpointCache:
 
         parent = self.nodes[node.parent]
         parent.children.add(prefix_hash)
-        if not policy.should_queue(parent):
+        # Full context needs every ancestor. Other groups can release state
+        # between checkpoints, but keep branch points while children share them.
+        if policy.tail_first or len(parent.children) > 1:
             self.eviction_order.pop(node.parent, None)
         elif decode and parent.num_tokens <= num_prompt_tokens:
             self.touch(node.parent)
@@ -324,11 +319,12 @@ class CheckpointCache:
             parent = self.nodes[node.parent]
             parent.children.remove(prefix_hash)
             parent.children.update(node.children)
-            if not self.eviction_policy.should_queue(parent):
+            tail_first = self.eviction_policy.tail_first
+            if parent.children and (tail_first or len(parent.children) > 1):
                 self.eviction_order.pop(node.parent, None)
             else:
                 self.eviction_order[node.parent] = None
-                if self.eviction_policy.tail_first:
+                if tail_first:
                     # Evict the newly exposed tail next.
                     self.eviction_order.move_to_end(node.parent, last=False)
 
