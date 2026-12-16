@@ -333,7 +333,8 @@ when the sender runs more than a few collectives ahead.
 On Intel XPU, start the trainer and the vLLM server with the same device list
 (`ZE_AFFINITY_MASK`) and have the trainer select a card the server does not use,
 for example with `torch.xpu.set_device`. If each process sees only its own card,
-the first weight broadcast hangs (seen with oneCCL 2022.1.2).
+the first weight broadcast hangs (seen with oneCCL 2022.1.2 and 2022.2.3, see
+[oneCCL #248](https://github.com/uxlfoundation/oneCCL/issues/248)).
 
 ## Limitations
 

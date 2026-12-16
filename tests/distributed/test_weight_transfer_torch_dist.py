@@ -134,19 +134,12 @@ class TestBroadcast:
 
 
 class TestDestroy:
-    def test_leaves_the_group_off_the_caller(self, monkeypatch: pytest.MonkeyPatch):
-        unregistered: list[str] = []
-        monkeypatch.setattr(
-            "torch.distributed.distributed_c10d._unregister_process_group",
-            lambda name: unregistered.append(name),
-        )
+    def test_leaves_the_group_off_the_caller(self):
         aborted_on: list[str] = []
         shutdowns: list[None] = []
         released = threading.Event()
 
         class Group:
-            group_name = "weight-transfer"
-
             def abort(self):
                 aborted_on.append(threading.current_thread().name)
 
@@ -169,7 +162,6 @@ class TestDestroy:
         # shutdown waits for the peer (or dies if it is gone) on oneCCL.
         assert aborted_on == ["weight-transfer-pg-reaper"]
         assert not shutdowns
-        assert unregistered == ["weight-transfer"]
         assert released.is_set()
         assert comm.disabled
         assert comm.process_group is None

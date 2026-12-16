@@ -38,8 +38,6 @@ def _reap_process_group(pending: list["ProcessGroup"]) -> threading.Thread:
     """
 
     def reap() -> None:
-        from torch.distributed.distributed_c10d import _unregister_process_group
-
         # `abort()` rather than `shutdown()`: abort drops the local state, while
         # shutdown asks the transport to finalize, which means waiting on a peer
         # that may never arrive (and on oneCCL, failing hard enough to take the
@@ -47,8 +45,6 @@ def _reap_process_group(pending: list["ProcessGroup"]) -> threading.Thread:
         # flight to lose -- every round ends synchronized.
         with contextlib.suppress(Exception):
             pending[0].abort()
-        with contextlib.suppress(Exception):
-            _unregister_process_group(pending[0].group_name)
         while pending:
             pending.pop()  # the destructor lands here, on nobody's critical path
 
