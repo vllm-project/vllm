@@ -505,6 +505,12 @@ class EngineArgs:
     max_cudagraph_capture_size: int | None = get_field(
         CompilationConfig, "max_cudagraph_capture_size"
     )
+    cuda_graph_persistence: Literal["save", "load"] | None = (
+        CompilationConfig.cuda_graph_persistence
+    )
+    cuda_graph_persistence_config: str | None = (
+        CompilationConfig.cuda_graph_persistence_config
+    )
     ir_op_priority: IrOpPriorityConfig = get_field(KernelConfig, "ir_op_priority")
     # Note: Specifying a custom executor backend by passing a class
     # is intended for expert use only. The API may change without
@@ -1930,6 +1936,13 @@ class EngineArgs:
             "--max-cudagraph-capture-size",
             **compilation_kwargs["max_cudagraph_capture_size"],
         )
+        compilation_group.add_argument(
+            "--cuda-graph-persistence", **compilation_kwargs["cuda_graph_persistence"]
+        )
+        compilation_group.add_argument(
+            "--cuda-graph-persistence-config",
+            **compilation_kwargs["cuda_graph_persistence_config"],
+        )
 
         # Kernel arguments
         kernel_kwargs = get_kwargs(KernelConfig)
@@ -3038,6 +3051,13 @@ class EngineArgs:
             compilation_config.max_cudagraph_capture_size = (
                 self.max_cudagraph_capture_size
             )
+        for name in ("cuda_graph_persistence", "cuda_graph_persistence_config"):
+            if (value := getattr(self, name)) is not None:
+                if getattr(compilation_config, name) is not None:
+                    raise ValueError(
+                        f"{name} and compilation_config.{name} are mutually exclusive"
+                    )
+                setattr(compilation_config, name, value)
 
         offload_config = OffloadConfig(
             offload_backend=self.offload_backend,

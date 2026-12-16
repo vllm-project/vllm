@@ -434,9 +434,13 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc_allreduce(worker)
 
     # FlashInfer autotune for Hopper (SM 9.0) and Blackwell (SM 10.0) GPUs
-    if not worker.vllm_config.kernel_config.enable_flashinfer_autotune:
+    has_tactics = has_flashinfer() and current_platform.has_device_capability(90)
+    if worker.vllm_config.compilation_config.cuda_graph_persistence is not None:
+        if has_tactics:
+            load_stored_flashinfer_tactics(worker.model_runner)
+    elif not worker.vllm_config.kernel_config.enable_flashinfer_autotune:
         logger.info_once("Skipping FlashInfer autotune because it is disabled.")
-    elif has_flashinfer() and current_platform.has_device_capability(90):
+    elif has_tactics:
         with _outside_kv_cache_transient_window(worker):
             flashinfer_autotune(worker.model_runner)
 
@@ -614,6 +618,53 @@ def _load_shared_autotune_cache(cache_path: Path, tuner, tune_group) -> bool:
     if not loaded:
         tuner.clear_cache()
     return loaded
+
+
+def load_stored_flashinfer_tactics(runner: "GPUModelRunner") -> None:
+    """Serve the FlashInfer tactics stored by an earlier start of this
+    configuration without --cuda-graph-persistence, and tune nothing.
+
+    SAVE and LOAD of persisted CUDA graphs must allocate alike, and a tuning
+    pass does not (it profiles; a stored hit skips it). Both read the same
+    store instead, so they and the start that tuned pick the same kernels.
+    Shapes without a stored tactic use FlashInfer's heuristics.
+    """
+    from flashinfer.autotuner import AutoTuner
+
+    from vllm.distributed.parallel_state import (
+        get_pp_group,
+        get_tp_group,
+        get_world_group,
+    )
+
+    if use_flashinfer_autotune_v2(runner):
+        from flashinfer import autotune_v2
+
+        cache_root = resolve_flashinfer_autotune_v2_root()
+        # Attaches the managed store for the rest of the process, replay only.
+        with autotune_v2(mode="replay", cache_root=cache_root):
+            pass
+        logger.info_once(
+            "CUDA graph persistence: FlashInfer tactics served from the managed "
+            "autotune store (root=%s), not tuned.",
+            cache_root if cache_root is not None else "flashinfer default",
+        )
+        return
+    tune_group = get_tp_group() if get_pp_group().world_size > 1 else get_world_group()
+    cache_path = resolve_rank_flashinfer_autotune_file(runner)
+    if _load_shared_autotune_cache(cache_path, AutoTuner.get(), tune_group):
+        logger.info_once(
+            "CUDA graph persistence: FlashInfer tactics loaded from %s, not tuned.",
+            cache_path,
+        )
+    else:
+        logger.warning_once(
+            "CUDA graph persistence: no stored FlashInfer tactics for this "
+            "configuration on every rank (%s); FlashInfer uses its heuristics. "
+            "Start once without --cuda-graph-persistence to tune and store "
+            "them, then SAVE again.",
+            cache_path,
+        )
 
 
 @instrument(span_name="FlashInfer autotune")
