@@ -63,7 +63,9 @@ def partition_storages(
         if s["device"] != device.type or s["nbytes"] <= SYNC_STORAGE_MAX_BYTES
     }
     sync.update(
-        view["storage"] for view in manifest["tensors"].values() if not view["is_param"]
+        view["storage"]
+        for view in manifest["tensors"].values()
+        if not view.get("deferrable", False)
     )
     return (
         [i for i in range(len(storages)) if i in sync],
