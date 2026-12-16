@@ -139,11 +139,11 @@ class SnapshotNode:
             node = node.parent
         return nodes[::-1]
 
-    def all_blocks(self) -> Iterator[KVCacheBlock]:
-        for blocks in self.blocks:
-            yield from blocks
+    def all_blocks(self) -> list[KVCacheBlock]:
+        blocks = [block for group in self.blocks for block in group]
         if self.state is not None:
-            yield from self.state
+            blocks += self.state
+        return blocks
 
 
 class _ReqState:
@@ -318,9 +318,13 @@ class SnapshotIndex:
         entries = self.owner.get(block.block_id)
         if entries is None:
             return True
-        entries[:] = [e for e in entries if e[0] is not node]
-        if entries:
-            return False
+        if len(entries) == 1:
+            if entries[0][0] is not node:
+                return False
+        else:
+            entries[:] = [e for e in entries if e[0] is not node]
+            if entries:
+                return False
         del self.owner[block.block_id]
         return True
 
@@ -941,11 +945,7 @@ class SnapshotIndex:
                 assert blocks is not None
                 # Skip a victim whose free blocks other windows still hold:
                 # dropping it frees nothing and loses a resumable snapshot.
-                if any(
-                    _queued(b)
-                    and all(n is victim for n, _ in self.owner.get(b.block_id, ()))
-                    for b in blocks
-                ):
+                if self._frees_a_block(victim, blocks):
                     break
             else:
                 return
@@ -953,6 +953,19 @@ class SnapshotIndex:
                 short -= self._drop_state(victim)
             else:
                 short -= self._remove(victim)
+
+    def _frees_a_block(
+        self, victim: SnapshotNode, blocks: Sequence[KVCacheBlock]
+    ) -> bool:
+        """Whether one of `blocks` is free and held by `victim` alone."""
+        for block in blocks:
+            if _queued(block):
+                for node, _ in self.owner.get(block.block_id, ()):
+                    if node is not victim:
+                        break
+                else:
+                    return True
+        return False
 
     def _reclaim(self, node: SnapshotNode, blocks: Sequence[KVCacheBlock]) -> int:
         """Drop `node`'s claims on `blocks`; uncache the free ones no other
@@ -1009,7 +1022,7 @@ class SnapshotIndex:
         node.alive = False
         del self.nodes[node.key]
         self._pop_candidate(node)
-        return self._reclaim(node, list(node.all_blocks()))
+        return self._reclaim(node, node.all_blocks())
 
     def _rehome(
         self,
