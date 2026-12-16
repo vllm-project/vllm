@@ -7,11 +7,25 @@
 //! there and cannot be imported.
 
 use std::f32::consts::PI as PI_F32;
+use std::sync::LazyLock;
 
 use llm_multimodal::TransformError;
 
+const MAX_KERNEL_BYTES: usize = 64 * 1024 * 1024;
+const AUDIO_LIMIT_ENV: &str = "SMG_AUDIO_MAX_DECODED_BYTES";
+
+// Match llm-multimodal's private per-clip decoder limit.
+static MAX_AUDIO_BYTES: LazyLock<usize> = LazyLock::new(|| {
+    std::env::var(AUDIO_LIMIT_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|&bytes| bytes > 0)
+        .unwrap_or(256 * 1024 * 1024)
+});
+
 /// Match torchaudio's default `functional.resample`: band-limited sinc
 /// interpolation with a Hann window, filter width 6, and rolloff 0.99.
+/// Reject kernels over 64 MiB and outputs over the decoder's per-clip limit.
 pub(super) fn bandlimited_resample(
     samples: &[f32],
     src_sample_rate: usize,
@@ -38,9 +52,12 @@ pub(super) fn bandlimited_resample(
         .checked_mul(2)
         .and_then(|value| value.checked_add(orig_freq))
         .ok_or_else(|| TransformError::ShapeError("audio resample kernel is too large".into()))?;
-    let kernel_values = new_freq
-        .checked_mul(kernel_len)
-        .ok_or_else(|| TransformError::ShapeError("audio resample kernel size overflow".into()))?;
+    let kernel_values = checked_buffer_len(
+        new_freq as u128 * kernel_len as u128,
+        MAX_KERNEL_BYTES,
+        "audio resample kernel byte limit",
+    )?;
+    let target_len = output_len(samples.len(), orig_freq, new_freq, *MAX_AUDIO_BYTES)?;
     let mut kernels = Vec::new();
     kernels.try_reserve_exact(kernel_values).map_err(|error| {
         TransformError::ShapeError(format!("failed to allocate audio resample kernel: {error}"))
@@ -65,10 +82,6 @@ pub(super) fn bandlimited_resample(
         }
     }
 
-    let target_len_u128 = (samples.len() as u128 * new_freq as u128).div_ceil(orig_freq as u128);
-    let target_len = usize::try_from(target_len_u128).map_err(|_| {
-        TransformError::ShapeError("resampled audio length exceeds usize".to_string())
-    })?;
     let mut output = Vec::new();
     output.try_reserve_exact(target_len).map_err(|error| {
         TransformError::ShapeError(format!("failed to allocate resampled audio: {error}"))
@@ -98,6 +111,32 @@ pub(super) fn bandlimited_resample(
     Ok(output)
 }
 
+fn output_len(
+    input_len: usize,
+    orig_freq: usize,
+    new_freq: usize,
+    limit: usize,
+) -> Result<usize, TransformError> {
+    let samples = (input_len as u128 * new_freq as u128).div_ceil(orig_freq as u128);
+    checked_buffer_len(samples, limit, AUDIO_LIMIT_ENV)
+}
+
+fn checked_buffer_len(
+    values: u128,
+    limit: usize,
+    knob: &'static str,
+) -> Result<usize, TransformError> {
+    let bytes = values.saturating_mul(size_of::<f32>() as u128);
+    if bytes > limit as u128 {
+        return Err(TransformError::DecodedTooLarge {
+            bytes: usize::try_from(bytes).unwrap_or(usize::MAX),
+            limit,
+            knob,
+        });
+    }
+    Ok(values as usize)
+}
+
 fn greatest_common_divisor(mut lhs: usize, mut rhs: usize) -> usize {
     while rhs != 0 {
         (lhs, rhs) = (rhs, lhs % rhs);
@@ -107,9 +146,38 @@ fn greatest_common_divisor(mut lhs: usize, mut rhs: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use llm_multimodal::TransformError;
+    use super::*;
 
-    use super::bandlimited_resample;
+    #[test]
+    fn resample_kernel_limit_includes_filter_padding() {
+        // The unpadded 4095 x 4096 kernel fits, but its window does not.
+        assert!(matches!(
+            bandlimited_resample(&[0.0], 4095, 4096),
+            Err(TransformError::DecodedTooLarge { bytes, limit: MAX_KERNEL_BYTES, .. })
+                if bytes > MAX_KERNEL_BYTES
+        ));
+    }
+
+    #[test]
+    fn resampled_output_limit_counts_rounded_up_samples() {
+        assert_eq!(output_len(3, 2, 3, 20).unwrap(), 5);
+        assert!(matches!(
+            output_len(3, 2, 3, 19),
+            Err(TransformError::DecodedTooLarge {
+                bytes: 20,
+                limit: 19,
+                knob: AUDIO_LIMIT_ENV,
+            })
+        ));
+    }
+
+    #[test]
+    fn resampled_output_limit_precedes_narrowing() {
+        assert!(matches!(
+            output_len(usize::MAX, 1, usize::MAX, usize::MAX),
+            Err(TransformError::DecodedTooLarge { .. })
+        ));
+    }
 
     #[test]
     fn bandlimited_resample_matches_torchaudio_golden_vector() {
