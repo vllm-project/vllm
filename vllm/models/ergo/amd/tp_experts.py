@@ -102,6 +102,27 @@ def _finalize_slice_kernel(
     tl.store(out_ptr + t * Hs + cols, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
 
+@triton.jit
+def _interleave_kernel(
+    src_ptr,
+    dst_ptr,
+    T,
+    dst_stride,
+    D: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """`dst[t, s * D + c] = src[s, t, c]`: the all-gathered `[tp, T, D]`
+    slices into the `[T, tp * D]` output, whole slice rows per program."""
+    t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
+    s = tl.program_id(1)
+    cols = tl.arange(0, BLOCK_D)
+    m = (t[:, None] < T) & (cols[None, :] < D)
+    x = tl.load(src_ptr + (s * T + t[:, None]).to(tl.int64) * D + cols[None, :], mask=m)
+    dst = dst_ptr + t[:, None].to(tl.int64) * dst_stride + s * D + cols[None, :]
+    tl.store(dst, x, mask=m)
+
+
 class HsplitMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 experts whose w2 each rank holds as `[E, hidden / tp,
     intermediate]` where the experts kernel is AITER's CK MXFP4 (BF16
@@ -425,8 +446,11 @@ class HsplitExperts:
             self.tp_rank * hidden_slice, self.eps, K=top_k, BLOCK=BLOCK, num_warps=4,
         )  # fmt: skip
         if num_tokens >= GATHER_DIM0_MIN_TOKENS:
-            gathered = tp.all_gather(mine, dim=0).view(self.tp_size, num_tokens, -1)
-            output.view(num_tokens, self.tp_size, -1).copy_(gathered.transpose(0, 1))
+            _interleave_kernel[(triton.cdiv(num_tokens, 8), self.tp_size)](
+                tp.all_gather(mine, dim=0), output, num_tokens, output.stride(0),
+                D=hidden_slice, BLOCK_T=8, BLOCK_D=triton.next_power_of_2(hidden_slice),
+                num_warps=4,
+            )  # fmt: skip
         else:
             output.copy_(tp.all_gather(mine, dim=-1))
         if self._forked:
