@@ -4,7 +4,6 @@
 
 import asyncio
 import shutil
-from collections.abc import Sequence
 
 import pytest
 import torch
@@ -39,26 +38,9 @@ EXPECTED_LORA_OUTPUT = [
     "SELECT poll_source FROM candidate GROUP BY poll_source ORDER BY count(*) DESC LIMIT 1",  # noqa: E501
 ]
 
-EXPECTED_BASE_MODEL_OUTPUT = [
-    "SELECT COUNT(Candidate_ID) FROM candidate",
-    "SELECT COUNT(Candidate_ID) FROM candidate",
-    (
-        "SELECT Candidate_ID, COUNT(*) as Total_Candidates\nFROM candidate\nINNER JOIN people ON candidate.People_ID = people.People_ID",  # noqa: E501
-        "SELECT Candidate_ID FROM candidate WHERE People_ID IN (SELECT People_ID FROM people)",  # noqa: E501
-        "SELECT Candidate_ID FROM candidate INNER JOIN people ON candidate.People_ID = people.People_ID",  # noqa: E501
-    ),
-    # There are multiple acceptable responses
-    (
-        "SELECT Candidate_ID, Poll_Source FROM candidate WHERE People_ID IN (SELECT People_ID FROM people) ORDER BY COUNT(*) DESC LIMIT 1",  # noqa: E501
-        "SELECT Candidate_ID, Poll_Source FROM candidate WHERE COUNT(People_ID) = (SELECT COUNT(People_ID) FROM people) ORDER BY Candidate_ID DESC LIMIT 1",  # noqa: E501
-    ),
-]
 
-
-def _output_matches(generated: str, accepted: str | Sequence[str]) -> bool:
-    if isinstance(accepted, str):
-        accepted = (accepted,)
-    return any(generated.startswith(s) for s in accepted)
+def _output_matches(generated: str, accepted: str, *, exact: bool = False) -> bool:
+    return generated == accepted if exact else generated.startswith(accepted)
 
 
 PROMPTS = [
@@ -89,6 +71,12 @@ def generate_and_test(
         ]
 
     sampling_params = vllm.SamplingParams(temperature=0, max_tokens=64)
+    base_reference = []
+    if lora_id is None or isinstance(lora_id, list) and None in lora_id:
+        base_reference = [
+            output.outputs[0].text.strip()
+            for output in llm.generate(prompts, sampling_params)
+        ]
     outputs = llm.generate(prompts, sampling_params, lora_request=lora_request)
     # Print the outputs.
     generated_texts: list[str] = []
@@ -102,16 +90,16 @@ def generate_and_test(
         req_lora_id = lora_id[i] if isinstance(lora_id, list) else lora_id
         generated_text = generated_texts[i]
         expected_output = (
-            EXPECTED_LORA_OUTPUT[i]
-            if req_lora_id is not None
-            else EXPECTED_BASE_MODEL_OUTPUT[i]
+            EXPECTED_LORA_OUTPUT[i] if req_lora_id is not None else base_reference[i]
         )
-        assert _output_matches(generated_text, expected_output), (
-            f"Output {i}: {generated_text!r} does not match any of {expected_output!r}"
-        )
+        assert _output_matches(
+            generated_text, expected_output, exact=req_lora_id is None
+        ), f"Output {i}: {generated_text!r} vs {expected_output!r}"
 
 
-def test_olmoe_lora_mixed(vllm_runner, olmoe_lora_files):
+def test_olmoe_lora_mixed(vllm_runner, olmoe_lora_files, monkeypatch):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     with vllm_runner(
         MODEL_PATH,
         max_model_len=1024,
@@ -200,10 +188,9 @@ async def _generate_on_rank(
     return await asyncio.gather(*(one(i, p) for i, p in enumerate(PROMPTS)))
 
 
-def _check(outputs: list[str], expected: list) -> None:
-    # The last prompt's greedy output varies with how EP splits the batch.
-    for i, (out, exp) in enumerate(zip(outputs[:3], expected)):
-        assert _output_matches(out, exp), f"Output {i}: {out!r} vs {exp!r}"
+def _check(outputs: list[str], expected: list[str], *, exact: bool = False) -> None:
+    for i, (out, exp) in enumerate(zip(outputs, expected, strict=True)):
+        assert _output_matches(out, exp, exact=exact), f"Output {i}: {out!r} vs {exp!r}"
 
 
 async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
@@ -219,6 +206,8 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
         )
     )
     try:
+        # Keep rank 0 free of user requests until the adapter has been loaded.
+        base_reference = await _generate_on_rank(engine, "base-reference", 1, None)
         lora = LoRARequest("1", 1, lora_path)
         # Rank 0 must apply the adapter even before it receives any requests.
         first_outputs = await _generate_on_rank(engine, "first-use", 1, lora)
@@ -228,7 +217,7 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
             _generate_on_rank(engine, "base", 0, None),
             _generate_on_rank(engine, "lora", 1, lora),
         )
-        _check(base_outputs, EXPECTED_BASE_MODEL_OUTPUT)
+        _check(base_outputs, base_reference, exact=True)
         _check(lora_outputs, EXPECTED_LORA_OUTPUT)
     finally:
         engine.shutdown()
@@ -236,6 +225,8 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
 
 @pytest.mark.parametrize("ep", [False, True])
 @multi_gpu_test(num_gpus=2)
-def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep):
+def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep, monkeypatch):
     """LoRA must work when the other DP rank is idle or serving base requests."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     asyncio.run(_run_dp2_ep(olmoe_lora_files, ep))
