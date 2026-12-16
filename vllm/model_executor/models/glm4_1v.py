@@ -663,9 +663,12 @@ class Glm4vVisionTransformer(nn.Module):
             bias=False,
             prefix=f"{prefix}.merger",
         )
-        self.embeddings = Glm4vVisionEmbeddings(vision_config)
+        # None in GLM-OCR, which only uses rotary position embeddings
+        self.embeddings: Glm4vVisionEmbeddings | None = Glm4vVisionEmbeddings(
+            vision_config
+        )
 
-        self.post_conv_layernorm = RMSNorm(
+        self.post_conv_layernorm: RMSNorm | None = RMSNorm(
             vision_config.hidden_size, eps=vision_config.rms_norm_eps
         )
         self.downsample = Conv2dLayer(
@@ -730,19 +733,6 @@ class Glm4vVisionTransformer(nn.Module):
         sin_combined = sin[pos_ids].flatten(1)
         return cos_combined, sin_combined, pos_ids
 
-    def compute_attn_mask_seqlen(
-        self,
-        cu_seqlens: torch.Tensor,
-    ) -> torch.Tensor | None:
-        max_seqlen = None
-        if self.attn_backend in {
-            AttentionBackendEnum.FLASH_ATTN,
-            AttentionBackendEnum.ROCM_AITER_FA,
-            AttentionBackendEnum.TRITON_ATTN,
-        }:
-            max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
-        return max_seqlen
-
     def pos_embeds_interpolate(self, grid_thw: list[list[int]]) -> torch.Tensor:
         """Pre-compute absolute position embeddings for all input samples.
         The original `self.embeddings` fused token embeddings and position embeddings
@@ -755,6 +745,7 @@ class Glm4vVisionTransformer(nn.Module):
         forward graph compatible with CUDA graph replay. Coordinate generation matches
         `rot_pos_emb` exactly to guarantee spatial alignment.
         """
+        assert self.embeddings is not None
         device = self.embeddings.position_embedding.weight.device
         dtype = self.dtype
         all_embeds = []
@@ -841,7 +832,8 @@ class Glm4vVisionTransformer(nn.Module):
         metadata: dict[str, torch.Tensor | None] = {}
 
         # Positional embeddings
-        metadata["pos_embeds"] = self.pos_embeds_interpolate(grid_thw_list)
+        if self.embeddings is not None:
+            metadata["pos_embeds"] = self.pos_embeds_interpolate(grid_thw_list)
         rotary_cos, rotary_sin, _ = self.rot_pos_emb(grid_thw_list)
         metadata["rotary_pos_emb_cos"] = rotary_cos
         metadata["rotary_pos_emb_sin"] = rotary_sin
@@ -918,10 +910,10 @@ class Glm4vVisionTransformer(nn.Module):
         # patchify
         x = self.input_norm(x.to(device=self.device), self.dtype)
         x = self.patch_embed(x)
-        x = self.post_conv_layernorm(x)
-
-        pos_embeds = encoder_metadata["pos_embeds"]
-        x = x + pos_embeds
+        if self.post_conv_layernorm is not None:
+            x = self.post_conv_layernorm(x)
+        if self.embeddings is not None:
+            x = x + encoder_metadata["pos_embeds"]
 
         # transformers
         x = x.unsqueeze(1)
@@ -2144,7 +2136,12 @@ class Glm4vForConditionalGeneration(
         # prune+append for video). The encoder CUDA graph path bypasses that
         # post-process, producing inconsistent embedding formats vs eager. So
         # disable CUDA graph for all modalities when pruning is on.
-        modalities = [] if self.is_multimodal_pruning_enabled else ["image", "video"]
+        # TORCH_SDPA splits the packed batch with host-side sequence lengths.
+        graph_safe = (
+            self.visual.attn_backend != AttentionBackendEnum.TORCH_SDPA
+            and not self.is_multimodal_pruning_enabled
+        )
+        modalities = ["image", "video"] if graph_safe else []
 
         # Compute max_frames_per_video for budget sizing.
         max_frames = self.get_max_frames_per_video() if "video" in modalities else 1
