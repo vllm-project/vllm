@@ -235,13 +235,13 @@ def flash_restored_attention(
         )
         for part in tile.partitions:
             out, lse, _ = fa_utils.flash_attn_varlen_func(
-                query[part.query_indices],
-                keys.flatten(0, 1)[part.kv_indices],
-                values.flatten(0, 1)[part.kv_indices],
-                part.cu_query,
-                part.cu_kv,
-                part.max_query_len,
-                part.max_kv_len,
+                q=query[part.query_indices],
+                k=keys.flatten(0, 1)[part.kv_indices],
+                v=values.flatten(0, 1)[part.kv_indices],
+                cu_seqlens_q=part.cu_query,
+                cu_seqlens_k=part.cu_kv,
+                max_seqlen_q=part.max_query_len,
+                max_seqlen_k=part.max_kv_len,
                 softmax_scale=scale,
                 causal=part.causal,
                 return_attn_probs=True,

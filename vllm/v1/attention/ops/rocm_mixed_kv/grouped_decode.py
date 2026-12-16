@@ -86,7 +86,7 @@ def grouped_stage1(
     for begin in range(lower, upper, BLOCK_KV):
         visible = begin + offsets < upper
         page = tl.load(Table + row.to(tl.int64) * stride_tb + begin // BLOCK_SIZE)
-        slot = tl.load(Slots + page) if HAS_NATIVE else -1
+        slot = tl.load(Slots + page) if HAS_NATIVE else tl.full((), -1, tl.int32)
         if HAS_NATIVE and slot >= 0:
             addresses = (
                 (slot.to(tl.int64) * BLOCK_SIZE + offsets) * NUM_KV_HEADS + kv_head
