@@ -28,6 +28,16 @@ def init_model_state(
 def resolve_model_state_cls(
     vllm_config: VllmConfig, model: nn.Module
 ) -> type[ModelState]:
+    from vllm.model_executor.specialized_decode import model_state_with_provider
+
+    return model_state_with_provider(
+        _resolve_model_state_cls(vllm_config, model), model
+    )
+
+
+def _resolve_model_state_cls(
+    vllm_config: VllmConfig, model: nn.Module
+) -> type[ModelState]:
     # Let the model provide its own ModelState if it defines one.
     if hasattr(model, "get_model_state_cls"):
         return model.get_model_state_cls()
