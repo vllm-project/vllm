@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from vllm.config import VllmConfig
+from vllm.lora.dp_manager import DPLoRAManager
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -48,7 +50,7 @@ def _make_async_llm(add_request_async) -> AsyncLLM:
         cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
         parallel_config=SimpleNamespace(enable_fault_tolerance=False),
     )
-    llm.output_processor = OutputProcessor(tokenizer=None, log_stats=False)
+    llm.output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
     llm.scheduler_config = SimpleNamespace(
         max_num_queued_reqs=None,
         max_num_queued_tokens=None,
@@ -66,12 +68,14 @@ def _make_async_llm(add_request_async) -> AsyncLLM:
         resources=SimpleNamespace(engine_dead=False),
         shutdown=MagicMock(),
     )
+    llm._dp_lora_manager = DPLoRAManager(llm.engine_core)
     return llm
 
 
 def _make_llm_engine(add_request) -> LLMEngine:
     engine = LLMEngine.__new__(LLMEngine)
-    engine.output_processor = OutputProcessor(tokenizer=None, log_stats=False)
+    engine.vllm_config = VllmConfig()
+    engine.output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
     engine.input_processor = SimpleNamespace(
         assign_request_id=lambda _req: None,
         apply_watermarking=lambda *_: None,

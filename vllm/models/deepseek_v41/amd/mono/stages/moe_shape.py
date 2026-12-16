@@ -42,7 +42,7 @@ SORT_NETS = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MoeBuild:
     tokens: int
     # routed experts and a token's top-k: the target's, or the DSpark draft's
@@ -57,7 +57,7 @@ class MoeBuild:
     tuned: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RouteShape:
     """A build's routing: `experts` routed experts, `topk` a token of
     `tokens`, the task counts and placements that follow, and the route table
@@ -78,8 +78,18 @@ class RouteShape:
     tuned: bool = False  # ``MoeBuild.tuned``
 
     @property
+    def tp4_tuned(self) -> bool:
+        """The TP4 tuned build (`layer.MonoBuild.tp4_tuned`)."""
+        return self.tuned and self.tp == 4
+
+    @property
     def dims(self) -> Dims:
         return Dims(self.tp)
+
+    @property
+    def down_y(self) -> bool:
+        """Down by queue units (`mplan.down_y`, `moe.run_down_y`)."""
+        return mplan.down_y(self.tp, self.tokens, self.experts)
 
     @property
     def ug_parts(self) -> int:
