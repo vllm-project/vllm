@@ -575,11 +575,17 @@ class Qwen3_5ForCausalLMBase(
         "lm_head": "output_embeddings",
     }
 
-    # Some community text-only checkpoints keep the extraneous
-    # `model.language_model.` prefix inherited from the VL training stack.
-    # Strip it so both prefixed and clean checkpoints load correctly.
+    # Community text-only checkpoints may keep the VL training stack's
+    # `model.language_model.` / bare `language_model.` prefix and carry a
+    # vision tower that the text-only model does not use.
     hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_prefix={"model.language_model.": "model.", "mtp.": None},
+        orig_to_new_prefix={
+            "model.language_model.": "model.",
+            "language_model.": "model.",
+            "model.visual.": None,
+            "visual.": None,
+            "mtp.": None,
+        },
     )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
