@@ -35,9 +35,11 @@ from vllm.v1.attention.ops.rocm_mixed_kv.attention import (
     write_native,
 )
 from vllm.v1.attention.ops.rocm_mixed_kv.integration import (
+    RESTORE_PLAN_BYTES,
     MixedKVWorkerState,
     flash_restore_workspace_bytes,
     fused_workspace_bytes,
+    graph_restore_workspace_bytes,
 )
 from vllm.v1.attention.ops.rocm_mixed_kv.restore import (
     Tile,
@@ -46,8 +48,10 @@ from vllm.v1.attention.ops.rocm_mixed_kv.restore import (
 )
 from vllm.v1.attention.ops.triton_turboquant_store import triton_turboquant_store
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, KVQuantMode
-
-_RESTORE_PLAN_BYTES = 32 * 1024
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 
 @dataclass
@@ -76,8 +80,24 @@ class RocmMixedKVMetadataBuilder(TurboQuantMetadataBuilder):
         return RocmMixedKVCaptureMetadata(**vars(metadata))
 
     def _reserve_workspace(self) -> None:
-        # MixedKV charges its bounded workspace to the physical budget.
-        pass
+        config = self.vllm_config
+        mixed = config.attention_config.rocm_mixed_kv
+        if (
+            config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+            and mixed.execution_mode == "adaptive"
+            and self.kv_cache_spec.head_size == 128
+            and is_flash_attn_varlen_func_available()
+            and is_workspace_manager_initialized()
+        ):
+            shape = (
+                1,
+                mixed.restore_tile_tokens or 1024,
+                self.kv_cache_spec.num_kv_heads,
+                self.kv_cache_spec.head_size,
+            )
+            current_workspace_manager().get_simultaneous(
+                (shape, torch.bfloat16), (shape, torch.bfloat16)
+            )
 
 
 class RocmMixedKVAttentionBackend(AttentionBackend):
@@ -183,7 +203,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
         self.graph_enabled = (
             config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
         )
-        self.fused_workspace_budget = fused_workspace_bytes(
+        self.attention_workspace_budget = fused_workspace_bytes(
             config.scheduler_config.max_num_batched_tokens,
             self.num_heads,
             self.head_size,
@@ -192,6 +212,19 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
         self.adaptive_restore = (
             head_size == 128 and is_flash_attn_varlen_func_available()
         )
+        if self.graph_enabled and self.adaptive_restore:
+            self.attention_workspace_budget = max(
+                self.attention_workspace_budget,
+                graph_restore_workspace_bytes(
+                    config.scheduler_config.max_num_batched_tokens,
+                    config.scheduler_config.max_num_seqs,
+                    reserved_tile,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_size,
+                    self.max_num_kv_splits,
+                ),
+            )
 
     def _store_kv(self, key, value, kv_cache, slot_mapping, layer) -> None:
         inline_limit = 2048 if self.head_size == 128 else 64
@@ -412,9 +445,9 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
                 self.head_size,
                 self.max_num_kv_splits,
             )
-            + _RESTORE_PLAN_BYTES
+            + RESTORE_PLAN_BYTES
         )
-        return bytes_needed <= self.fused_workspace_budget
+        return bytes_needed <= self.attention_workspace_budget
 
     def _restore(self, query, cache, out, md, layer, requests, tokens) -> None:
         tile = self.mixed_config.restore_tile_tokens or 1024
@@ -457,7 +490,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
                     and md.max_seq_len <= 16 * tile
                     and (
                         tokens == 0
-                        or _RESTORE_PLAN_BYTES
+                        or RESTORE_PLAN_BYTES
                         + fused_workspace_bytes(
                             tokens,
                             self.num_heads,
@@ -472,9 +505,22 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
                     tiles = md.restore_tiles
             else:
                 tiles = md.restore_tiles
+            buffers = None
+            if self.graph_enabled and is_workspace_manager_initialized():
+                shape = (1, tile, self.num_kv_heads, self.head_size)
+                keys, values = current_workspace_manager().get_simultaneous(
+                    (shape, query.dtype), (shape, query.dtype)
+                )
+                buffers = (keys, values)
             out.copy_(
                 flash_restored_attention(
-                    *args, seq_lens, layer._tq_centroids, self.scale, tiles, tile
+                    *args,
+                    seq_lens,
+                    layer._tq_centroids,
+                    self.scale,
+                    tiles,
+                    tile,
+                    kv_workspace=buffers,
                 )
             )
         else:

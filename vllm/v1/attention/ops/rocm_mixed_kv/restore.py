@@ -160,6 +160,8 @@ def flash_restored_attention(
     scale: float,
     tiles: Iterable[Tile],
     tile_tokens: int,
+    *,
+    kv_workspace: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Restore each tile once, then merge native softmax states per query."""
     page_size = packed_cache.shape[1]
@@ -167,8 +169,11 @@ def flash_restored_attention(
     num_kv_heads = packed_cache.shape[2]
     head_dim = query.shape[-1]
     shape = (num_requests, tile_tokens, num_kv_heads, head_dim)
-    keys = torch.empty(shape, dtype=query.dtype, device=query.device)
-    values = torch.empty_like(keys)
+    if kv_workspace is None:
+        keys = torch.empty(shape, dtype=query.dtype, device=query.device)
+        values = torch.empty_like(keys)
+    else:
+        keys, values = kv_workspace
     native_k, native_v = native_kv if native_kv is not None else (None, None)
     running = query.new_zeros(query.shape)
     running_lse = torch.full(

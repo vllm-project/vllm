@@ -12,6 +12,12 @@ from vllm.v1.attention.ops.rocm_mixed_kv.attention import (
     restored_attention,
     write_native,
 )
+from vllm.v1.attention.ops.rocm_mixed_kv.integration import (
+    RESTORE_PLAN_BYTES,
+    flash_restore_workspace_bytes,
+    fused_workspace_bytes,
+    graph_restore_workspace_bytes,
+)
 from vllm.v1.attention.ops.rocm_mixed_kv.restore import (
     flash_restored_attention,
     plan_restoration,
@@ -32,6 +38,24 @@ def test_sidecar_budget_includes_block_map():
     assert aligned.total_bytes <= 460
     # The next logical block would round the packed backing up to 384 B.
     assert 384 + 128 + 9 * 4 > 460
+
+
+def test_graph_restore_reservation_covers_single_prefill_and_decode():
+    for max_tokens, max_requests, heads, kv_heads in (
+        (2048, 80, 16, 2),
+        (512, 8, 32, 8),
+    ):
+        budget = graph_restore_workspace_bytes(
+            max_tokens, max_requests, 1024, heads, kv_heads, 128, 32
+        )
+        packed = fused_workspace_bytes(max_tokens, heads, 128, 32)
+        assert packed + 4 * 1024 * kv_heads * 128 <= budget
+        for decodes in range(max_requests):
+            restore = flash_restore_workspace_bytes(
+                1, 1024, max_tokens - decodes, heads, kv_heads, 128
+            )
+            split = fused_workspace_bytes(decodes, heads, 128, 32)
+            assert restore + split + RESTORE_PLAN_BYTES <= budget
 
 
 def test_sidecar_eviction_and_reuse():
@@ -272,6 +296,19 @@ def test_mixed_attention_matches_reconstructed_cache(
             16,
         )
         torch.testing.assert_close(flash, expected, atol=0.008, rtol=0.016)
+        if head_dim == 128 and selected_pages == (2, 3):
+            buffers = tuple(
+                keys.new_empty((2, 16, kv_heads, head_dim)) for _ in range(2)
+            )
+            reused = flash_restored_attention(
+                *args[:5],
+                args[6],
+                *args[8:],
+                plan_restoration([0, 1, 7], [21, 35], 16, device),
+                16,
+                kv_workspace=buffers,
+            )
+            torch.testing.assert_close(reused, flash, atol=0, rtol=0)
 
     if head_dim == 128 and selected_pages == (2, 3):
         # The same captured addresses must observe new page choices on replay.

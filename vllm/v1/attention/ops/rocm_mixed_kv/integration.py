@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+RESTORE_PLAN_BYTES = 32 * 1024
+
 
 def _mixed_group(
     groups: list["KVCacheGroup"],
@@ -69,6 +71,32 @@ def flash_restore_workspace_bytes(
     return requests * tile_tokens * (
         48 * kv_heads * dim + 32
     ) + query_tokens * heads * (8 * dim + 16)
+
+
+def graph_restore_workspace_bytes(
+    max_query_tokens: int,
+    max_requests: int,
+    tile: int,
+    heads: int,
+    kv_heads: int,
+    dim: int,
+    splits: int,
+) -> int:
+    # One prefill may share a step with at most max_requests - 1 decodes.
+    # Decode scratch increases up to FUSED_QUERY_TILE. Beyond it, the
+    # prefill has fewer query outputs and the decode scratch stays bounded.
+    decodes = max(0, min(max_requests - 1, FUSED_QUERY_TILE, max_query_tokens - 128))
+    restore = (
+        flash_restore_workspace_bytes(
+            1, tile, max_query_tokens - decodes, heads, kv_heads, dim
+        )
+        + fused_workspace_bytes(decodes, heads, dim, splits)
+        + RESTORE_PLAN_BYTES
+    )
+    # The BF16 K/V tile remains resident in the worker workspace even on a
+    # packed fallback step. The restore estimate already includes the tile.
+    packed = fused_workspace_bytes(max_query_tokens, heads, dim, splits)
+    return max(restore, packed + 4 * tile * kv_heads * dim)
 
 
 def plan_mixed_kv(
@@ -143,12 +171,17 @@ def plan_mixed_kv(
     )
     if mixed.execution_mode == "restore":
         workspace = flash_bytes if flash_available else restore_bytes
-    elif (
-        mixed.execution_mode == "adaptive"
-        and dim == 128
-        and config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
-        and flash_available
-    ):
+    elif mixed.execution_mode == "adaptive" and dim == 128 and flash_available:
+        if graph_mode != CUDAGraphMode.NONE:
+            flash_bytes = graph_restore_workspace_bytes(
+                config.scheduler_config.max_num_batched_tokens,
+                max_reqs,
+                tile,
+                num_heads,
+                spec.num_kv_heads,
+                dim,
+                config.attention_config.tq_max_kv_splits_for_cuda_graph,
+            )
         workspace = max(fused_bytes, flash_bytes)
     else:
         workspace = fused_bytes
