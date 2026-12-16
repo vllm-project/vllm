@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Deterministic policy experiment. NOT a GPU or vLLM engine benchmark."""
 
+import argparse
 import json
 import math
 from dataclasses import dataclass, field
@@ -116,14 +117,65 @@ def run(adaptive, scenario="mixed"):
     }
 
 
-if __name__ == "__main__":
-    print(
-        json.dumps(
-            [
-                run(policy, scenario)
-                for scenario in ("short_only", "long_only", "mixed")
-                for policy in (False, True)
-            ],
-            indent=2,
+def probe_after_drain(device_context_divisor: int) -> dict:
+    """Measure fresh admission after learning from a synthetic long prompt."""
+    controller = AdaptivePrefillController(target_ms=40, token_ms=0.03)
+    now = 0.0
+    prompt_tokens = 32768
+    context = 0
+    step = 0
+    while True:
+        decode = step == 0 or context == prompt_tokens
+        request_id = "baseline" if step == 0 else "long"
+        budget = controller.begin(
+            now, int(decode), 2048, set() if decode else {request_id}
         )
+        grant = 1 if decode else budget.limit(
+            request_id, prompt_tokens - context, context
+        )
+        if grant <= 0:
+            raise RuntimeError("Synthetic prompt made no progress")
+        contexts = {} if decode else {request_id: context}
+        if not decode:
+            budget.admit(request_id, grant, context)
+        controller.commit(
+            step, budget, {request_id: grant}, contexts, int(decode), now
+        )
+        device_ms = 0.5
+        if not decode:
+            device_ms += 0.03 * grant * (1 + context / device_context_divisor)
+        controller.complete(step, device_ms)
+        now += device_ms / 1000
+        if decode and context == prompt_tokens:
+            break
+        if not decode:
+            context += grant
+        step += 1
+
+    budget = controller.begin(now, 0, 2048, {"fresh"})
+    grant = budget.limit("fresh", prompt_tokens, 0)
+    return {
+        "evidence": "synthetic_policy_simulation_not_gpu",
+        "device_context_divisor": device_context_divisor,
+        "fresh_prefill_tokens": grant,
+        "estimated_ms": round(controller.step_ms + grant * budget.token_ms, 2),
+        "synthetic_ms": round(0.5 + grant * 0.03, 2),
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--after-drain", action="store_true",
+        help="Compare fresh prefill grants under synthetic context-cost mismatch.",
     )
+    args = parser.parse_args()
+    if args.after_drain:
+        results = [probe_after_drain(divisor) for divisor in (4096, 8192, 32768)]
+    else:
+        results = [
+            run(policy, scenario)
+            for scenario in ("short_only", "long_only", "mixed")
+            for policy in (False, True)
+        ]
+    print(json.dumps(results, indent=2))

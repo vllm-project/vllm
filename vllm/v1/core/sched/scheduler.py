@@ -772,6 +772,7 @@ class Scheduler(SchedulerInterface):
         # For logging.
         scheduled_timestamp = time.monotonic()
 
+        running_for_admission = self.running
         adaptive_budget = None
         adaptive_contexts: dict[str, int] = {}
         if self.adaptive_prefill is not None:
@@ -785,9 +786,11 @@ class Scheduler(SchedulerInterface):
                 sum(r.request_id not in prefill_ids for r in self.running),
                 token_budget,
                 prefill_ids,
+                running_prefill_ids={r.request_id for r in self.running},
             )
             # Keep decode first; rotate partial prompts by last progress.
-            self.running.sort(
+            running_for_admission = sorted(
+                self.running,
                 key=lambda r: (
                     r.request_id in prefill_ids,
                     self.adaptive_prefill.last_progress.get(r.request_id, 0),
@@ -821,8 +824,8 @@ class Scheduler(SchedulerInterface):
 
         # First, schedule the RUNNING requests.
         req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
-            request = self.running[req_index]
+        while req_index < len(running_for_admission) and token_budget > 0:
+            request = running_for_admission[req_index]
             if input_budget <= draft_slots:
                 break
 
@@ -977,9 +980,14 @@ class Scheduler(SchedulerInterface):
                     if not self._request_blocks_can_be_freed(preempted_req):
                         break
 
-                    if self.policy == SchedulingPolicy.PRIORITY:
-                        victim_index = self.running.index(preempted_req)
-                        del self.running[victim_index]
+                    if (
+                        self.policy == SchedulingPolicy.PRIORITY
+                        or adaptive_budget is not None
+                    ):
+                        victim_index = running_for_admission.index(preempted_req)
+                        del running_for_admission[victim_index]
+                        if running_for_admission is not self.running:
+                            self.running.remove(preempted_req)
                         if victim_index < req_index:
                             req_index -= 1
 
@@ -1024,14 +1032,14 @@ class Scheduler(SchedulerInterface):
 
             if new_blocks is None:
                 if (
-                    self.policy == SchedulingPolicy.PRIORITY
+                    (
+                        self.policy == SchedulingPolicy.PRIORITY
+                        or adaptive_budget is not None
+                    )
                     and request.status == RequestStatus.PREEMPTED
                 ):
-                    # The request was the lowest-priority running request and
-                    # preempted itself. The requests after it have higher
-                    # priority and may still fit (it just freed its blocks);
-                    # it was removed from `self.running`, so `req_index`
-                    # already points at the next one.
+                    # Preempting this request freed blocks. Its removal from
+                    # the admission list positions req_index at the next one.
                     continue
                 # Cannot schedule this request.
                 break

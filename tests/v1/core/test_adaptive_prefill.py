@@ -44,6 +44,18 @@ class TestAdaptivePrefill(unittest.TestCase):
 
         self.assertEqual(controller.token_ms, 0.02)
 
+    def test_waiting_prefill_does_not_enable_forced_progress(self):
+        controller = AdaptivePrefillController(target_ms=40, max_wait_ms=250)
+        controller.begin(0, 1, 8192, {"waiting"}, running_prefill_ids=set())
+        budget = controller.begin(
+            0.3, 1, 8192, {"waiting"}, running_prefill_ids=set()
+        )
+        self.assertFalse(budget.force_progress)
+        budget = controller.begin(
+            0.3, 1, 8192, {"waiting"}, running_prefill_ids={"waiting"}
+        )
+        self.assertTrue(budget.force_progress)
+
     def test_context_and_token_limit(self):
         b = PrefillBudget(10, 0.1, 80)
         self.assertEqual(b.limit("a", 1000, 0), 80)

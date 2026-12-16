@@ -97,7 +97,13 @@ class AdaptivePrefillController:
         self.pending: dict[int, PendingStep] = {}
 
     def begin(
-        self, now: float, decode_reqs: int, max_tokens: int, prefill_ids: set[str]
+        self,
+        now: float,
+        decode_reqs: int,
+        max_tokens: int,
+        prefill_ids: set[str],
+        *,
+        running_prefill_ids: set[str] | None = None,
     ) -> PrefillBudget:
         self.last_progress = {
             rid: self.last_progress.get(rid, now) for rid in prefill_ids
@@ -122,8 +128,10 @@ class AdaptivePrefillController:
             else inflight
         )
         allowance = max(0.0, step_allowance - step_reserve)
+        age_candidates = prefill_ids if running_prefill_ids is None else running_prefill_ids
         aged = any(
-            (now - t) * 1000 >= self.max_wait_ms for t in self.last_progress.values()
+            (now - self.last_progress[rid]) * 1000 >= self.max_wait_ms
+            for rid in prefill_ids & age_candidates
         )
         if aged or decode_reqs == 0:
             # Already-issued work must finish before spending the same reserve.
