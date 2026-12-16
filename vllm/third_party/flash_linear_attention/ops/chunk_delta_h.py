@@ -11,6 +11,7 @@
 import torch
 
 from vllm import envs
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
@@ -35,6 +36,11 @@ def _prune_configs(configs, named_args, **kwargs):
     # hits get separate autotune keys, so each could pick a different one.
     if envs.VLLM_BATCH_INVARIANT:
         return [c for c in configs if c.num_warps == 4]
+    # With K > 64 the 2-warp BV=64 tile spills the recurrent state to local
+    # memory. Benchmarking it on a cold autotune cache reserves about 1.4 GiB
+    # of device memory (A100), which memory profiling takes from the KV cache.
+    if current_platform.is_cuda() and {**named_args, **kwargs}["K"] > 64:
+        return [c for c in configs if not (c.num_warps == 2 and c.kwargs["BV"] == 64)]
     return configs
 
 

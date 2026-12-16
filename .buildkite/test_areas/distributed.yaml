@@ -578,6 +578,11 @@ steps:
       - vllm/platforms/rocm.py
       - vllm/models/muse_spark/amd/mono/
       - tests/distributed/test_muse_spark_drafter_fp8_kv.py
+      - vllm/models/ergo/amd/
+      - vllm/v1/worker/gpu/sample/gumbel.py
+      - vllm/v1/worker/gpu/spec_decode/draft_logits.py
+      - vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
+      - tests/models/ergo/test_amd_markov_fp32.py
       commands:
       - export NCCL_CUMEM_HOST_ENABLE=0
       # TODO(akaratza): drop NCCL_RAS_ENABLE once RCCL's RAS thread no longer
@@ -587,6 +592,7 @@ steps:
       - export TORCH_CPP_LOG_LEVEL=INFO
       - torchrun --nproc-per-node=8 examples/features/torchrun/torchrun_dp_example_offline.py --tp-size=2 --pp-size=1 --dp-size=4 --enable-ep
       - pytest -v -s tests/distributed/test_muse_spark_drafter_fp8_kv.py -m 'distributed(num_gpus=8)'
+      - pytest -v -s tests/models/ergo/test_amd_markov_fp32.py -m 'distributed(num_gpus=8)'
 
 # Key kept from the former A100 step's mirror for job history and retries.
 - label: ':amd: (MI355) Distributed'
@@ -696,7 +702,7 @@ steps:
     tests/models/hy_v4/test_sequence_parallel.py
   mirror:
     amd:
-      label: ":amd: (MI355) HY4 Distributed"
+      label: ":amd: (MI355) HY4 and ShardQ Distributed"
       dind: false
       device: mi355_2
       num_devices: 2
@@ -708,6 +714,9 @@ steps:
       source_file_dependencies:
       - vllm/models/hy_v4/
       - vllm/models/hy_v4_flash/
+      - vllm/models/deepseek_v32/
+      - vllm/models/kimi_k3/amd/
+      - vllm/models/mistral/amd/
       - vllm/model_executor/layers/attention/
       - vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
       - vllm/v1/attention/backends/mla/indexer.py
@@ -720,6 +729,7 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       - tests/utils.py
+      - tests/models/deepseek_v32/test_shardq_sequence_parallel.py
       - tests/models/hy_v4/test_shardq_sinks.py
       - tests/models/hy_v4/test_sequence_parallel.py
       - tests/models/test_hyv4_rocm.py
@@ -727,6 +737,7 @@ steps:
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/hy_v4/test_shardq_sinks.py
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/hy_v4/test_sequence_parallel.py
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'distributed(num_gpus=2)'
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v32/test_shardq_sequence_parallel.py -k rocm
 
 - label: ":nvidia: (H100) [Nightly] Distributed Features"
   key: distributed-tests-2xh100-2xmi300
@@ -740,6 +751,8 @@ steps:
     - pytest -v -s tests/distributed/test_context_parallel.py
     - pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_a2a_matches_reference
     - pytest -v -s tests/v1/attention/test_shardq.py
+    - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
+    - pytest -v -s tests/distributed/test_flashinfer_dcp.py
     - pytest -v -s tests/v1/distributed/test_dbo.py
     # nccl.m2n uses ncclDevCommCreate, which requires NVLink/SM90+.
     - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer_m2n.py
