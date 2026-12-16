@@ -226,3 +226,20 @@ def test_cudagraph_summary_groups_steps_by_mode_and_batch():
             "max_prefill_cudagraph_capture_tokens=512."
         ),
     ]
+
+
+def test_cudagraph_summary_shared_routine_has_no_request_limit():
+    """FULL mode captures no request-keyed decode graphs: decode batches replay
+    the token-keyed graphs, so only the token limit applies to them."""
+    cudagraph_logging = CUDAGraphLogging(
+        CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.FULL,
+            max_prefill_cudagraph_capture_tokens=512,
+            max_decode_cudagraph_capture_requests=128,
+        )
+    )
+    cudagraph_logging.observe(CUDAGraphStat(120, 128, 8, "FULL", True))
+    assert cudagraph_logging.summary().splitlines()[0] == (
+        "CUDA graphs: 1 steps, 0.0% eager (configured FULL, FULL graphs for decode "
+        "and prefill up to 512 tokens):"
+    )

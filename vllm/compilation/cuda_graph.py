@@ -77,17 +77,13 @@ class CUDAGraphLogging:
         max_decode_requests = compilation_config.max_decode_cudagraph_capture_requests
         self.max_prefill_tokens = 0
         limits = [mode.name]
+        # Shared routines use token-keyed graphs for both batch kinds.
+        separate = mode.separate_routine()
         if mixed_mode != CUDAGraphMode.NONE and max_prefill_tokens:
             self.max_prefill_tokens = max_prefill_tokens
-            limits.append(
-                f"{mixed_mode.name} prefill graphs up to {max_prefill_tokens} tokens"
-            )
-        # Shared routines use token-keyed graphs for both batch kinds.
-        if (
-            mode.separate_routine()
-            and decode_mode == CUDAGraphMode.FULL
-            and max_decode_requests
-        ):
+            kind = "prefill graphs" if separate else "graphs for decode and prefill"
+            limits.append(f"{mixed_mode.name} {kind} up to {max_prefill_tokens} tokens")
+        if separate and decode_mode == CUDAGraphMode.FULL and max_decode_requests:
             budget = compilation_config.max_decode_cudagraph_capture_tokens
             limits.append(
                 f"FULL decode graphs up to {max_decode_requests} requests"
