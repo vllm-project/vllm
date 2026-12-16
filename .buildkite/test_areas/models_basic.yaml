@@ -555,6 +555,7 @@ steps:
   source_file_dependencies:
   - vllm/models/glm5next/
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+  - vllm/model_executor/model_loader/reload/
   - tests/models/glm5next/
   - vllm/model_executor/layers/mamba/checkpoint.py
   working_dir: "/vllm-workspace/"
@@ -706,6 +707,22 @@ steps:
       pytest -v -s
       tests/models/qwen4_exp/test_config.py
       tests/models/qwen4_exp/test_ple.py
+
+- label: ":cpu: Ergo ROCm MonoKernel (host)"
+  key: ergo-monokernel-host-cpu
+  automatic_shard: true
+  depends_on:
+  - image-build-cpu
+  timeout_in_minutes: 20
+  device: cpu-small
+  source_file_dependencies:
+  - vllm/models/ergo/amd/
+  - vllm/config/kernel.py
+  - vllm/model_executor/model_loader/reload/
+  - tests/models/ergo/amd/test_mono_host.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/models/ergo/amd/test_mono_host.py
 
 - label: ":nvidia: (B200) Qwen3.5"
   key: qwen3-5-unit-tests-b200
