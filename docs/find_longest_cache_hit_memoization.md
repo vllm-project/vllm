@@ -35,11 +35,13 @@ memoization:
 ## Solution
 
 Memoize `find_longest_cache_hit` results keyed by
-`(id(block_hashes), len(block_hashes), block_hashes_version, max_length)`,
-invalidated when the cached-block set may have changed. `block_hashes_version`
-is a per-request counter incremented on every `block_hashes` mutation, so
-same-length in-place mutations (e.g. `clear`+`extend`) cannot produce a stale
-memo hit.
+`(id(block_hashes), len(block_hashes), block_hashes_version, max_length,
+kv_cache_group_ids)`, invalidated when the cached-block set may have changed.
+`block_hashes_version` is a per-request counter incremented on every
+`block_hashes` mutation, so same-length in-place mutations (e.g. `clear`+`extend`)
+cannot produce a stale memo hit. `kv_cache_group_ids` prevents groups that share
+a BlockPool (hybrid models) from colliding when they score the same request with
+the same max_length.
 
 ### Design
 
@@ -60,7 +62,7 @@ given KV cache group.
 2. If it differs from the stored generation, clears the memo and updates the
    stored generation.
 3. Computes `_key = (id(block_hashes), len(block_hashes),
-   block_hashes_version, max_length)`.
+   block_hashes_version, max_length, tuple(kv_cache_group_ids))`.
 4. Returns the cached result if present.
 5. Otherwise runs the scan, stores `result = (computed_blocks, hit_length)` in
    the memo, and returns it.
@@ -90,9 +92,21 @@ Benchmarking the redundant-call scenario (R = 2–10 scans per step) showed
 - `vllm/v1/core/block_pool.py` — generation counter, memo storage, accessor,
   generation bumps on mutation paths.
 - `vllm/v1/core/single_type_kv_cache_manager.py` — memo lookup/invalidation in
-  `SlidingWindowManager.find_longest_cache_hit`.
+  `SlidingWindowManager.find_longest_cache_hit`; key now includes
+  `block_hashes_version` and `kv_cache_group_ids`.
+- `vllm/v1/request.py` — `Request._block_hashes_version` counter, incremented
+  in `update_block_hashes`, `clear_block_hashes`, and `truncate_block_hashes`.
+- `vllm/v1/core/kv_cache_coordinator.py` — `block_hashes_version` threaded
+  through base and all coordinator subclasses to the manager.
+- `vllm/v1/core/kv_cache_manager.py` — call sites pass
+  `block_hashes_version=request._block_hashes_version`.
+- `vllm/v1/simple_kv_offload/manager.py` — call sites pass
+  `block_hashes_version=request._block_hashes_version`.
+- `vllm/v1/core/sched/scheduler.py` and
+  `vllm/v1/core/sched/prefix_lm_scheduler.py` — use
+  `Request.clear_block_hashes()` so version accounting is centralized.
 - `tests/v1/core/test_single_type_kv_cache_manager.py` — unit tests for memo
-  hit identity and invalidation on cache change.
+  hit identity, invalidation on cache change, and same-length mutations.
 
 ### Environment / verification notes
 

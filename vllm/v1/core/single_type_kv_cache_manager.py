@@ -1204,11 +1204,15 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # list is garbage-collected (see the Known limitation note in the design
         # doc).
         original_block_hashes = block_hashes
+        # Include kv_cache_group_ids so that, in hybrid models where groups share
+        # a BlockPool, two groups scoring the same request with the same
+        # max_length cannot collide and return each other's blocks.
         _key = (
             id(original_block_hashes),
             len(original_block_hashes),
             block_hashes_version,
             max_length,
+            tuple(kv_cache_group_ids),
         )
         _cached = None if memo is None else memo.get(_key)
         if _cached is not None and _cached[0] is original_block_hashes:
