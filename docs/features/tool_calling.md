@@ -394,6 +394,9 @@ Checking.<tool_call>{"name":"get_weather","arguments":{"city":"Dallas"}}</tool_c
 
 The parser supports parallel calls. In non-streaming replies, tags inside
 inline code, fenced code blocks and indented Markdown code blocks stay literal.
+If a reply mixes formats, a valid call array in a JSON fence or after
+`[TOOL_CALLS]` takes precedence over `<tool_call>` tags. An empty array does
+not hide a separate tagged call.
 
 Supported models:
 

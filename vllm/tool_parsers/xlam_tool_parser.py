@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import Any, Optional, Union
 
 import regex as re
+from markdown_it import MarkdownIt
 
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
@@ -65,7 +66,7 @@ class xLAMToolParser(ToolParser):
         }
 
     def preprocess_model_output(
-        self, model_output: str, *, include_xml: bool = True
+        self, model_output: str, *, streaming: bool = True
     ) -> tuple[Optional[str], Optional[str]]:
         """
         Preprocess the model output to extract content and potential tool calls.
@@ -73,7 +74,7 @@ class xLAMToolParser(ToolParser):
             Tuple of (content, potential_tool_calls_json)
         """
         patterns = (
-            self.streaming_patterns if include_xml else self.json_code_block_patterns
+            self.streaming_patterns if streaming else self.json_code_block_patterns
         )
         # Check for thinking tag
         thinking_match = re.search(self.thinking_tag_pattern, model_output)
@@ -118,7 +119,8 @@ class xLAMToolParser(ToolParser):
             except json.JSONDecodeError:
                 # Even if it's not valid JSON yet, it might be a tool call in progress
                 if (
-                    "{" in model_output
+                    streaming
+                    and "{" in model_output
                     and "name" in model_output
                     and "arguments" in model_output
                 ):
@@ -127,20 +129,25 @@ class xLAMToolParser(ToolParser):
         # If no tool calls found, return the original output as content
         return model_output, None
 
-    _code_blocks = (
-        r"^ {0,3}(?P<fence>`{3,}+(?=[^`\n]*$)|~{3,})"
-        # Indented code cannot interrupt a paragraph.
-        r"|(?:\A|^[ \t]*\r?\n)(?:(?: {4}| {0,3}\t)[^\n]*\n?)+"
-    )
+    _markdown = MarkdownIt("commonmark", {"html": False}).disable("inline")
     _tagged_blocks = re.compile(
-        _code_blocks + r"|<think>.*?(?:</think>|\Z)|</think>"
-        r"|\\[\\`]|(?P<ticks>`+)|(?P<tag><tool_call>)\s*",
-        re.DOTALL | re.MULTILINE,
+        r"<think>.*?(?:</think>|\Z)|</think>"
+        r"|\\[\\`]|(?P<ticks>`+)|(?P<tag><tool_call>)",
+        re.DOTALL,
     )
-    _fence_ends = re.compile(r"^ {0,3}(`{3,}+|~{3,}+)[ \t]*\r?$", re.MULTILINE)
-    _inline_markers = re.compile(
-        _code_blocks + r"|^[ \t]*\r?$|(?P<ticks>`+)", re.MULTILINE
-    )
+    _inline_markers = re.compile(r"^[ \t]*\r?$|(?P<ticks>`+)", re.MULTILINE)
+
+    @classmethod
+    def _mask_code_blocks(cls, text: str) -> str:
+        if not re.search(r"[\r\n`~]|\A[ \t]", text):
+            return text
+        # Keep character offsets for JSON decoding and slicing the original output.
+        lines = re.split(r"(?<=\n)|(?<=\r)(?!\n)", text)
+        for token in cls._markdown.parse(text):
+            if token.type in ("code_block", "fence") and token.map:
+                for i in range(*token.map):
+                    lines[i] = "\n" * len(lines[i])
+        return "".join(lines)
 
     @classmethod
     def _inline_code_ends(cls, text: str) -> dict[int, int]:
@@ -174,18 +181,11 @@ class xLAMToolParser(ToolParser):
         calls: list[dict] = []
         content: list[str] = []
         decoder = json.JSONDecoder()
-        inline_ends = self._inline_code_ends(model_output)
+        visible = self._mask_code_blocks(model_output)
+        inline_ends = self._inline_code_ends(visible)
         start = pos = 0
-        while match := self._tagged_blocks.search(model_output, pos):
+        while match := self._tagged_blocks.search(visible, pos):
             pos = match.end()
-            if fence := match["fence"]:
-                for closing in self._fence_ends.finditer(model_output, pos):
-                    if closing[1].startswith(fence):
-                        pos = closing.end()
-                        break
-                else:
-                    break
-                continue
             if match["ticks"]:
                 pos = inline_ends.get(match.start(), pos)
                 continue
@@ -196,8 +196,12 @@ class xLAMToolParser(ToolParser):
                 start = 0
             if not match["tag"]:
                 continue
+            # Markdown indentation inside an open tag is JSON whitespace.
+            value = re.search(r"\S", model_output, pos=pos)
+            if not value:
+                break
             try:
-                data, pos = decoder.raw_decode(model_output, pos)
+                data, pos = decoder.raw_decode(model_output, value.start())
             except json.JSONDecodeError:
                 continue
             end = re.match(r"\s*</tool_call>", model_output, pos=pos)
@@ -214,10 +218,7 @@ class xLAMToolParser(ToolParser):
         if not content:
             return model_output, calls
         content.append(model_output[start:])
-        text = "".join(content)
-        if re.match(self._code_blocks, text, re.MULTILINE):
-            return text.rstrip(), calls
-        return text.strip(), calls
+        return "".join(content).rstrip(), calls
 
     def extract_tool_calls(
         self, model_output: str, request: ChatCompletionRequest
@@ -226,17 +227,16 @@ class xLAMToolParser(ToolParser):
         Extract tool calls from a complete model output.
         """
         try:
-            content: str | None = model_output
-            tool_calls_data = []
-            if "<tool_call>" in model_output:
+            content, payload = self.preprocess_model_output(
+                model_output, streaming=False
+            )
+            tool_calls_data = json.loads(payload) if payload else None
+            if not isinstance(tool_calls_data, list):
+                content, tool_calls_data = model_output, []
+            if "<tool_call>" in model_output and not any(
+                self._valid_tagged_call(call) for call in tool_calls_data
+            ):
                 content, tool_calls_data = self._parse_tagged_calls(model_output)
-            if not tool_calls_data:
-                legacy_content, payload = self.preprocess_model_output(
-                    model_output, include_xml=False
-                )
-                data = json.loads(payload) if payload else None
-                if isinstance(data, list):
-                    content, tool_calls_data = legacy_content, data
 
             tool_calls: list[ToolCall] = []
 

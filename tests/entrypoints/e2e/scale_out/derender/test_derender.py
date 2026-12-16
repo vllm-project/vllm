@@ -101,8 +101,12 @@ async def test_derender_chat_roundtrip(client):
 
 
 def test_derender_xlam_single_tagged_call(tokenizer):
+    """Only the tagged call outside Markdown examples should reach tool_calls."""
     tag = '<tool_call>{"name":"get_weather","arguments":{"city":"Dallas"}}</tool_call>'
-    example = f"Here is an example:\n\n    {tag}"
+    real = tag.replace("Dallas", "Tokyo")
+    legacy = '[TOOL_CALLS][{"name":"get_weather","arguments":{"city":"London"}}]'
+    heading = f"## Example\n    {tag}"
+    indented = f"\n\n    {tag}"
     args = [
         "--enforce-eager",
         "--enable-scale-out",
@@ -112,7 +116,7 @@ def test_derender_xlam_single_tagged_call(tokenizer):
     ]
 
     def derender(server: RemoteOpenAIServer, text: str) -> dict:
-        ids = tokenizer.encode(text, add_special_tokens=False)
+        ids = _encode(tokenizer, text)
         response = httpx.post(
             server.url_for("v1/chat/completions/derender"),
             json={
@@ -131,17 +135,34 @@ def test_derender_xlam_single_tagged_call(tokenizer):
         return response.json()["choices"][0]
 
     with RemoteOpenAIServer(MODEL_NAME, args) as server:
-        choice = derender(server, f"Checking.{tag}")
-        literal = derender(server, example)
+        for example in (
+            f"Here is an example:\n\n    {tag}",
+            heading,
+            f"```text\nDemo\n```\n    {tag}",
+            f"> ~~~xml\n> {tag}\n> ~~~",
+            f"- ~~~xml\n  {tag}\n  ~~~",
+        ):
+            literal = derender(server, example)
+            assert literal["finish_reason"] == "stop", example
+            assert literal["message"]["content"] == example
+            assert not literal["message"].get("tool_calls")
 
-    assert choice["finish_reason"] == "tool_calls"
-    assert choice["message"]["content"] == "Checking."
-    (call,) = choice["message"]["tool_calls"]
-    assert call["function"]["name"] == "get_weather"
-    assert json.loads(call["function"]["arguments"]) == {"city": "Dallas"}
-    assert literal["finish_reason"] == "stop"
-    assert literal["message"]["content"] == example
-    assert not literal["message"].get("tool_calls")
+        for text, content, city in (
+            (f"Checking.{tag}", "Checking.", "Dallas"),
+            (f"Checking.\n    {tag}", "Checking.", "Dallas"),
+            (f"{heading}\n\n{real}", heading, "Tokyo"),
+            (f"{indented}\n\n{real}", indented, "Tokyo"),
+            (f"\n    {tag}\n\n{real}", f"\n    {tag}", "Tokyo"),
+            (f"{legacy}\n{tag}", tag, "London"),
+            (f"[TOOL_CALLS][]\n{real}", "[TOOL_CALLS][]", "Tokyo"),
+        ):
+            choice = derender(server, text)
+            assert choice["finish_reason"] == "tool_calls", text
+            message = choice["message"]
+            assert message["content"] == content
+            (call,) = message["tool_calls"]
+            assert call["function"]["name"] == "get_weather"
+            assert json.loads(call["function"]["arguments"]) == {"city": city}
 
 
 @pytest.mark.asyncio

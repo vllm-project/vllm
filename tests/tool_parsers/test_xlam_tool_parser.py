@@ -156,12 +156,38 @@ def test_empty_tagged_array_with_legacy_calls(xlam_tool_parser):
 
 
 @pytest.mark.parametrize(
+    "output",
+    [
+        '[TOOL_CALLS][{"name":"time","arguments":{}}]\n' + TAGGED_CALL,
+        TAGGED_CALL + '\n```json\n[{"name":"time","arguments":{}}]\n```',
+    ],
+)
+def test_legacy_calls_take_precedence_over_tagged_call(xlam_tool_parser, output):
+    result = xlam_tool_parser.extract_tool_calls(output, request=None)
+    assert result.content == TAGGED_CALL
+    (call,) = result.tool_calls
+    assert call.function.name == "time"
+
+
+@pytest.mark.parametrize("array", ["[]", "[null]", "[invalid]"])
+def test_tagged_call_after_unusable_legacy_array(xlam_tool_parser, array):
+    prefix = f"[TOOL_CALLS]{array}"
+    output = f"{prefix}\n{TAGGED_CALL}"
+    result = xlam_tool_parser.extract_tool_calls(output, request=None)
+    assert result.content == prefix
+    (call,) = result.tool_calls
+    assert call.function.name == "weather"
+
+
+@pytest.mark.parametrize(
     "prefix",
     [
         r"Use \` for inline code. ",
         "Use the ` character. ",
         f"~~~~xml\n{TAGGED_CALL}\n~~~~~\n",
+        f"> - ~~~xml\n>   {TAGGED_CALL}\n>   ~~~\n\n",
         f"    {TAGGED_CALL}\n",
+        f"\n\n    {TAGGED_CALL}\n\n",
         f"Example:\n\n    output:\n\t{TAGGED_CALL}\n",
         "Checking.\n    ",
         "Checking.\n\n   ",
@@ -173,6 +199,15 @@ def test_tagged_array_after_markdown(xlam_tool_parser, prefix):
     assert result.content == prefix.rstrip()
     (call,) = result.tool_calls
     assert call.function.name == "time"
+    assert json.loads(call.function.arguments) == {}
+
+
+def test_indented_json_inside_tag(xlam_tool_parser):
+    output = '<tool_call>\n\n    {"name":"weather","arguments":{}}\n</tool_call>'
+    result = xlam_tool_parser.extract_tool_calls(output, request=None)
+    assert result.content == ""
+    (call,) = result.tool_calls
+    assert call.function.name == "weather"
     assert json.loads(call.function.arguments) == {}
 
 
