@@ -68,7 +68,6 @@ from vllm.utils.host_memory import (
     unregister_host_range,
 )
 from vllm.utils.platform_utils import is_uva_available
-from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 logger = init_logger(__name__)
 
@@ -911,7 +910,7 @@ class DPSharedEngramStorage:
                     "Engram shared-memory initialization failed: " + failures
                 )
             assert tensor is not None
-            gpu_view = get_accelerator_view_from_cpu_tensor(tensor)
+            gpu_view = current_platform.get_accelerator_view_from_cpu_tensor(tensor)
             stack.pop_all()
             return tensor, gpu_view, file
 
@@ -1275,8 +1274,10 @@ class ParallelEngramEmbedding(nn.Module):
         src = (self.weight.data_ptr(), self.weight_scale_inv.data_ptr())
         if self._view_src != src:
             self._views = (
-                get_accelerator_view_from_cpu_tensor(self.weight.data),
-                get_accelerator_view_from_cpu_tensor(self.weight_scale_inv.data),
+                current_platform.get_accelerator_view_from_cpu_tensor(self.weight.data),
+                current_platform.get_accelerator_view_from_cpu_tensor(
+                    self.weight_scale_inv.data
+                ),
             )
             self._view_src = src
         assert self._views is not None

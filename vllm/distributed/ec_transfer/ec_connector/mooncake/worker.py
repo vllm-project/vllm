@@ -84,9 +84,10 @@ class _FanoutError(RuntimeError):
 class ECMooncakeWorker:
     """Orchestrate consumer reservations and producer push batches.
 
-    Consumers may use TP, PP, and DP. Only the first PP stage receives encoder
-    outputs, and each TP rank exposes a consecutive control port and receives
-    the same source concurrently. Producers remain unsharded and unreplicated.
+    Consumers may use TP, PCP, PP, and DP. Only the first PP stage receives
+    encoder outputs, and each PCP/TP rank exposes a consecutive control port
+    and receives the same source concurrently. Producers remain unsharded
+    and unreplicated.
     With DP, the caller must route both halves of a request to the same replica
     and pass that replica's control address to the producer.
     """
@@ -122,8 +123,8 @@ class ECMooncakeWorker:
         )
         self._consumer_rank_resolved = False
         self._is_receiving_rank = True
-        self._tp_rank = 0
-        self._tp_size = 1
+        self._shard_rank = 0
+        self._shard_count = 1
         self._control_server: ConsumerControlServer | None = None
         # Worker producer
         self._producer_memory = ProducerMemoryPool(
@@ -177,17 +178,24 @@ class ECMooncakeWorker:
             return
         self._consumer_rank_resolved = True
         try:
-            from vllm.distributed.parallel_state import get_pp_group, get_tp_group
+            from vllm.distributed.parallel_state import (
+                get_pcp_group,
+                get_pp_group,
+                get_tp_group,
+            )
 
             tp_group = get_tp_group()
-            self._tp_rank = tp_group.rank_in_group
-            self._tp_size = tp_group.world_size
+            pcp_group = get_pcp_group()
+            self._shard_rank = (
+                pcp_group.rank_in_group * tp_group.world_size + tp_group.rank_in_group
+            )
+            self._shard_count = pcp_group.world_size * tp_group.world_size
             self._is_receiving_rank = get_pp_group().is_first_rank
         except AssertionError:
             # Groups are only absent outside a distributed run, where this
             # worker is the whole consumer.
-            self._tp_rank = 0
-            self._tp_size = 1
+            self._shard_rank = 0
+            self._shard_count = 1
             self._is_receiving_rank = True
 
     def start_services(self) -> None:
@@ -225,13 +233,13 @@ class ECMooncakeWorker:
             # and takes cancellations, so it listens where the Consumer
             # advertises itself (`ec_ip`), not on every interface.
             self._control_host,
-            base_port + self._tp_rank,
+            base_port + self._shard_rank,
             self._reserve_push_destination,
             self._push_status,
             self._reservations.complete,
             self._reservations.cancel,
             self._reservations.expire,
-            peer_ports=[base_port + rank for rank in range(self._tp_size)],
+            peer_ports=[base_port + rank for rank in range(self._shard_count)],
             device=consumer_pool.device,
             drain_ready=self._reservations.drain_ready,
         )

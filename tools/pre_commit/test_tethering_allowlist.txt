@@ -33,9 +33,6 @@ tests/distributed/test_mq_connect_ip.py  # no distributed.yaml job collects this
 tests/distributed/test_split_group.py  # no distributed.yaml job collects this path
 tests/distributed/test_weight_transfer_nccl_uid.py  # sibling test_weight_transfer.py is tethered; not added to that job (#53784)
 
-# tests/entrypoints/cli/
-tests/entrypoints/cli/test_serve.py  # added by #53124 (2026-09-15); no job collects tests/entrypoints/cli/
-
 # tests/kernels/
 tests/kernels/test_shuffle_rows.py  # explicitly --ignore'd in kernels.yaml with no follow-up job
 
@@ -45,6 +42,7 @@ tests/lora/test_deepseekv2_tp.py  # --ignore'd from sharded LoRA run; no dedicat
 tests/lora/test_qwen3moe_tp.py  # --ignore'd from sharded LoRA run; no dedicated *_tp job
 
 # tests/models/
+tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_all_gather.py  # SM80-only 8-GPU collective; CI has no 8xA100 agent and skips 100% on H100
 tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_all_reduce.py  # SM80-only 8-GPU collective; CI has no 8xA100 agent and skips 100% on H100
 
 # tests/v1/ - the v1 subtree is otherwise covered by many `pytest v1/...` jobs.

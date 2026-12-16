@@ -16,9 +16,6 @@ from vllm.model_executor.kernels.linear.mixed_precision.cutlass import (
 from vllm.model_executor.kernels.linear.mixed_precision.dynamic_4bit import (
     Dynamic4bitLinearKernel,
 )
-from vllm.model_executor.kernels.linear.mixed_precision.exllama import (
-    ExllamaLinearKernel,
-)
 from vllm.model_executor.kernels.linear.mixed_precision.humming import (
     HummingLinearKernel,
 )
@@ -57,7 +54,6 @@ __all__ = [
     "CPUWNA16LinearKernel",
     "CutlassW4A8LinearKernel",
     "Dynamic4bitLinearKernel",
-    "ExllamaLinearKernel",
     "HummingLinearKernel",
     "MacheteLinearKernel",
     "MarlinLinearKernel",
