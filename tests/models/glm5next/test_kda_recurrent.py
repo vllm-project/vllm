@@ -265,29 +265,22 @@ def test_fused_recurrent_kda_more_than_65535_programs(num_seqs: int, num_heads: 
     assert torch.equal(full_state, ref_state)
 
 
-def _aiter_kda_decode_runnable() -> bool:
-    if not current_platform.is_rocm():
-        return False
-    from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.platforms.rocm import get_cdna_version
-
-    return get_cdna_version() >= 4 and rocm_aiter_ops._kda_gluon_decode_importable()
-
-
-@pytest.mark.skipif(
-    not _aiter_kda_decode_runnable(),
-    reason="Needs AITER's Gluon KDA decode kernel (CDNA4+)",
-)
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="Requires ROCm")
+# Local heads of GLM-5.3-Flash's 64 at tensor parallel 1, 2, 4 and 8.
+@pytest.mark.parametrize("heads", [64, 32, 16, 8])
 @pytest.mark.parametrize("dim_first", [False, True])
 @torch.inference_mode()
-def test_aiter_decode_route_follows_replayed_step(dist_init, monkeypatch, dim_first):
+def test_aiter_decode_route_follows_replayed_step(
+    dist_init, monkeypatch, dim_first, heads
+):
     """AITER's single-launch decode kernel runs on plain decode steps only.
 
     Breakable PIECEWISE graphs replay `_forward` against each step's metadata,
     so the route is chosen there. Capture on an all-decode batch, then replay a
-    mixed step (stock chain) and a decode step (one fused launch); a route fixed
-    in `forward` fails one of the two. The reference is a layer built without
-    AITER, with the same weights and caches, in the same conv-state layout.
+    mixed step (Triton kernels) and a decode step (one AITER launch); a route
+    fixed in `forward` fails one of the two. The reference is a layer built
+    without AITER, with the same weights and caches, in the same conv-state
+    layout.
     """
     from transformers import Glm5NextTextConfig
 
@@ -297,16 +290,15 @@ def test_aiter_decode_route_follows_replayed_step(dist_init, monkeypatch, dim_fi
     from vllm.config import CUDAGraphMode, set_current_vllm_config
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.glm5next.common.kda import Glm5NextLinearAttention
-    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.utils.torch_utils import set_default_torch_dtype, set_random_seed
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
     from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 
-    torch.manual_seed(0)
+    set_random_seed(0)
     device = torch.device("cuda")
-    # 32 heads: one rank's share of GLM-5.3-Flash's 64 at tensor parallel 2. With
-    # hidden_size = heads * D, o_proj can be the identity, so the layer output is
-    # the normed core output the tolerances below are set for.
-    heads, max_tokens, num_slots = 32, 64, 80
+    # With hidden_size = heads * D, o_proj can be the identity, so the layer
+    # output is the normed core output the tolerances below are set for.
+    max_tokens, num_slots = 64, 80
     hidden_size = heads * D
     config = Glm5NextTextConfig(
         hidden_size=hidden_size,
@@ -324,18 +316,24 @@ def test_aiter_decode_route_follows_replayed_step(dist_init, monkeypatch, dim_fi
             set_default_torch_dtype(torch.bfloat16),
             torch.device(device),
         ):
-            for index, (name, use_aiter) in enumerate((("stock", "0"), ("fused", "1"))):
+            for index, (name, use_aiter) in enumerate(
+                (("triton", "0"), ("aiter", "1"))
+            ):
                 with monkeypatch.context() as env:
                     env.setenv("VLLM_ROCM_USE_AITER", use_aiter)
                     rocm_aiter_ops.refresh_env_variables()
+                    if use_aiter == "1" and not (
+                        rocm_aiter_ops.is_kda_gluon_decode_available()
+                    ):
+                        pytest.skip("Needs AITER's Gluon KDA decode kernel (CDNA4+)")
                     layers[name] = Glm5NextLinearAttention(
                         config, vllm_config, prefix=f"model.layers.{index}.linear_attn"
                     )
     finally:
         rocm_aiter_ops.refresh_env_variables()
 
-    stock = layers["stock"]
-    for name, param in stock.named_parameters():
+    triton_layer = layers["triton"]
+    for name, param in triton_layer.named_parameters():
         if name.endswith("conv1d.weight"):
             param.normal_(0, 0.5)
         elif name == "A_log":
@@ -348,19 +346,19 @@ def test_aiter_decode_route_follows_replayed_step(dist_init, monkeypatch, dim_fi
             param.copy_(torch.eye(hidden_size))
         else:  # Input projections.
             param.normal_(0, param.shape[1] ** -0.5)
-    layers["fused"].load_state_dict(stock.state_dict())
+    layers["aiter"].load_state_dict(triton_layer.state_dict())
     # load_state_dict skips the weight loaders and the non-persistent decode
     # conv weight; vLLM's loaders end with this hook.
     # The AITER layer runs f_b and g_b as one batched GEMM, which can round an
     # element one bf16 ulp from the two calls. The reference runs them the same
     # way, so the steps below differ only in the decode kernels.
-    stock._batch_gate_b = layers["fused"]._batch_gate_b
+    triton_layer._batch_gate_b = layers["aiter"]._batch_gate_b
     for layer in layers.values():
         layer.process_weights_after_loading()
     # get_state_shape orients the conv state by the process-wide layout: (dim,
     # state_len) per slot when dim-first (DS), else (state_len, dim) (SD).
-    conv_shape, state_shape = stock.get_state_shape()
-    if stock._conv_state_dim_first != dim_first:
+    conv_shape, state_shape = triton_layer.get_state_shape()
+    if triton_layer._conv_state_dim_first != dim_first:
         conv_shape = conv_shape[::-1]
     for layer in layers.values():
         layer._conv_state_dim_first = dim_first
@@ -437,7 +435,7 @@ def test_aiter_decode_route_follows_replayed_step(dist_init, monkeypatch, dim_fi
         graphs[name] = (capture, static_hidden, output)
 
     def replay(name: str, step_metadata: GDNAttentionMetadata, hidden: torch.Tensor):
-        """The outputs, caches and fused launches of one replay of graph `name`
+        """The outputs, caches and AITER launches of one replay of graph `name`
         from the saved caches."""
         capture, static_hidden, output = graphs[name]
         launches.clear()
@@ -451,41 +449,42 @@ def test_aiter_decode_route_follows_replayed_step(dist_init, monkeypatch, dim_fi
         conv, recurrent = (cache.clone() for cache in layers[name].kv_cache)
         return output[:num_tokens].clone(), conv, recurrent, launches[:]
 
-    # The fused kernel keeps outputs in fp32 where the stock chain rounds to bf16:
+    # AITER's kernel keeps outputs in fp32 where the Triton kernels round to bf16:
     # 2 bf16 ulp of the largest value. State rtol is Kimi-K3's spec-decode one, as
-    # one of these 41.9M elements reaches 3.8e-3, past its packed-decode 2e-3.
-    fused_rtol = 2 * torch.finfo(torch.bfloat16).eps
-    fused_state_tol = {"atol": 2e-3, "rtol": 3e-2}
-    # (query lengths, expected fused launches (rows each), output rtol, state tol)
+    # at 32 heads one of the 41.9M state elements reaches 3.8e-3, past its
+    # packed-decode 2e-3.
+    aiter_rtol = 2 * torch.finfo(torch.bfloat16).eps
+    aiter_state_tol = {"atol": 2e-3, "rtol": 3e-2}
+    # (query lengths, expected AITER launches (rows each), output rtol, state tol)
     steps: list[tuple[list[int], list[int], float, dict[str, float]]] = [
-        ([1, 1, 50], [], 0, {"atol": 0, "rtol": 0}),  # Mixed: stock, bit for bit.
-        ([1, 1, 1], [3], fused_rtol, fused_state_tol),  # Decode: one fused launch.
+        ([1, 1, 50], [], 0, {"atol": 0, "rtol": 0}),  # Mixed: Triton, bit for bit.
+        ([1, 1, 1], [3], aiter_rtol, aiter_state_tol),  # Decode: one AITER launch.
     ]
     for query_lens, expected_launches, rtol, state_tol in steps:
         step_metadata = metadata(query_lens)
         hidden = torch.randn(max_tokens, hidden_size, device=device).bfloat16()
         torch.accelerator.synchronize()
-        stock_out, stock_conv, stock_state, stock_launches = replay(
-            "stock", step_metadata, hidden
+        triton_out, triton_conv, triton_state, triton_launches = replay(
+            "triton", step_metadata, hidden
         )
-        fused_out, fused_conv, fused_state, fused_launches = replay(
-            "fused", step_metadata, hidden
+        aiter_out, aiter_conv, aiter_state, aiter_launches = replay(
+            "aiter", step_metadata, hidden
         )
 
-        assert stock_launches == []
-        assert fused_launches == expected_launches, (
-            f"{query_lens}: fused launches (rows each) {fused_launches}"
+        assert triton_launches == []
+        assert aiter_launches == expected_launches, (
+            f"{query_lens}: AITER launches (rows each) {aiter_launches}"
         )
         # The requests own slots 1..len(query_lens); every other slot is as saved.
         untouched = torch.ones(num_slots, dtype=torch.bool, device=device)
         untouched[1 : len(query_lens) + 1] = False
-        for cache, saved in zip((fused_conv, fused_state), saved_caches):
+        for cache, saved in zip((aiter_conv, aiter_state), saved_caches):
             assert torch.equal(cache[untouched], saved[untouched])
         torch.testing.assert_close(
-            fused_out, stock_out, rtol=rtol, atol=rtol * stock_out.abs().max().item()
+            aiter_out, triton_out, rtol=rtol, atol=rtol * triton_out.abs().max().item()
         )
-        torch.testing.assert_close(fused_state, stock_state, **state_tol)
-        torch.testing.assert_close(fused_conv, stock_conv, rtol=0, atol=0)
+        torch.testing.assert_close(aiter_state, triton_state, **state_tol)
+        torch.testing.assert_close(aiter_conv, triton_conv, rtol=0, atol=0)
 
 
 @torch.inference_mode()
@@ -664,6 +663,9 @@ def test_batched_gate_gemm_keeps_two_calls_with_lora(dist_init, monkeypatch):
         # The Triton path checkpoints on its 64-token chunk boundaries.
         ("triton", 64),
         ("triton", 256),
+        # AITER FlashKDA splits each row at its checkpoint.
+        ("aiter_flashkda", 64),
+        ("aiter_flashkda", 256),
     ],
 )
 @pytest.mark.parametrize("dim_first", [False, True])
@@ -703,6 +705,12 @@ def test_prefill_checkpoint_resumes_suffix(
         D, torch.bfloat16, torch.float32, -5.0
     ):
         pytest.skip("requires FlashInfer KDA prefill")
+    elif backend == "aiter_flashkda":
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+        if not rocm_aiter_ops.is_kda_flashkda_prefill_available():
+            pytest.skip("requires AITER FlashKDA with paged state")
 
     torch.manual_seed(42)
     device = torch.device("cuda")
@@ -719,8 +727,8 @@ def test_prefill_checkpoint_resumes_suffix(
     layer.kda_lower_bound = -5.0
     layer.kda_prefill_backend = backend
     layer.kda_decode_backend = "triton"
-    layer._use_aiter_decode = False
     layer.kda_prefill_conv = "causal_conv1d"
+    layer._use_aiter_decode = False
     layer._conv_state_dim_first = dim_first
     layer.conv1d = SimpleNamespace(
         weight=torch.randn(width, 1, 4, device=device) * 0.1, bias=None
@@ -866,10 +874,174 @@ def test_prefill_checkpoint_resumes_suffix(
     torch.testing.assert_close(recurrent[3], expected_state, atol=0.003, rtol=0.03)
 
 
-@pytest.mark.parametrize("conv", ["vllm", "aiter", "fp32 weights", "short step"])
+@pytest.mark.parametrize(
+    "heads,lengths,has_initial",
+    [
+        # 32 local heads: the default 64 KDA heads at tensor parallel size 2.
+        (32, [37, 100], [True, False]),
+        # Tensor parallel size 4, and a 4096-token sequence that starts from a
+        # cached state: long enough, with few enough heads, that AITER splits
+        # its recurrence into segments.
+        (16, [37, 4096], [False, True]),
+    ],
+)
+@pytest.mark.parametrize("with_checkpoint", [False, True])
+@torch.inference_mode()
+def test_aiter_flashkda_prefill_matches_triton(
+    monkeypatch, heads, lengths, has_initial, with_checkpoint
+):
+    """With `flashkda` on ROCm the layer's prefill runs AITER FlashKDA on
+    the paged state and output in place, and matches the Triton chunk path
+    to bf16 precision (chunk size 32 vs 64), checkpoint included."""
+    from types import SimpleNamespace
+
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.mamba import kda_checkpoint
+    from vllm.model_executor.layers.mamba.checkpoint import (
+        MambaPrefillCheckpointMetadata,
+    )
+    from vllm.model_executor.layers.mamba.kda_checkpoint import (
+        FlashKDAPrefillCheckpointExporter,
+    )
+    from vllm.models.glm5next.common import kda
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+    from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+    from vllm.v1.worker.workspace import WorkspaceManager
+
+    # VLLM_ROCM_USE_AITER is read at import, and CI does not set it.
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    if not rocm_aiter_ops.is_kda_flashkda_prefill_available():
+        pytest.skip("requires gfx942/gfx950 and AITER FlashKDA with paged state")
+
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    num_tokens, num_slots = sum(lengths), 4
+    width, state_len, slot_size = 3 * heads * D, 3, heads * D * D
+    layer = object.__new__(kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.prefix = "layer.0"
+    layer.local_num_heads = heads
+    layer.head_dim = D
+    layer.local_projection_size = heads * D
+    layer.conv_size = 4
+    layer.kda_safe_gate = True
+    layer.kda_lower_bound = LOWER_BOUND
+    layer.kda_decode_backend = "triton"
+    layer.kda_prefill_conv = "causal_conv1d"
+    layer._use_aiter_decode = False
+    layer._aiter_conv1d_exact = False
+    layer._conv_state_dim_first = False
+    layer._triton_checkpoint_spec = ((len(lengths), heads, D, D), torch.float32)
+    layer._checkpoint_exporter = (
+        FlashKDAPrefillCheckpointExporter(state_len=state_len)
+        if with_checkpoint
+        else None
+    )
+    workspace = WorkspaceManager(device)
+    monkeypatch.setattr(kda, "current_workspace_manager", lambda: workspace)
+    monkeypatch.setattr(kda_checkpoint, "current_workspace_manager", lambda: workspace)
+    layer.conv1d = SimpleNamespace(
+        weight=0.5 * torch.randn(width, 1, 4, device=device), bias=None
+    )
+    layer.A_log = 0.5 * torch.randn(1, 1, heads, 1, device=device)
+    layer.dt_bias = 0.1 * torch.randn(heads * D, device=device)
+
+    # Padded slot strides, as in the hybrid KV cache.
+    conv_storage = torch.randn(
+        num_slots, width * state_len + 8, device=device, dtype=torch.bfloat16
+    )
+    recurrent_storage = 0.5 * torch.randn(num_slots, slot_size + 8, device=device)
+    projected = torch.randn(
+        num_tokens, width + heads, device=device, dtype=torch.bfloat16
+    )
+    raw_qkv, beta = projected[:, :width], projected[:, width:].unsqueeze(0)
+    gate = torch.randn(1, num_tokens, heads, D, device=device, dtype=torch.bfloat16)
+
+    cu_cpu = torch.tensor([0, lengths[0], num_tokens], dtype=torch.int32)
+    nums, batch_ptr, chunk_offsets = compute_causal_conv1d_metadata(
+        cu_cpu, device=device
+    )
+    checkpoint = None
+    if with_checkpoint:
+        # Only the second row has a checkpoint, mid-row, into slot 3.
+        offsets = [0, 64 * max(1, lengths[1] // 128)]
+        checkpoint = MambaPrefillCheckpointMetadata(
+            torch.tensor(offsets, dtype=torch.int32, device=device),
+            torch.tensor([0, 3], dtype=torch.int32, device=device),
+            offsets=offsets,
+            query_lens=list(lengths),
+        )
+    metadata = GDNAttentionMetadata(
+        num_prefills=len(lengths),
+        num_prefill_tokens=num_tokens,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=0,
+        num_spec_decode_tokens=0,
+        num_actual_tokens=num_tokens,
+        has_initial_state=torch.tensor(has_initial, device=device),
+        non_spec_query_start_loc=cu_cpu.to(device),
+        non_spec_state_indices_tensor=torch.tensor(
+            [1, 2], dtype=torch.int32, device=device
+        ),
+        checkpoint=checkpoint,
+        nums_dict=nums,
+        batch_ptr=batch_ptr,
+        token_chunk_offset_ptr=chunk_offsets,
+    )
+    monkeypatch.setattr(
+        kda,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={layer.prefix: metadata}),
+    )
+
+    prefill_calls = []
+    kda_flashkda_prefill = rocm_aiter_ops.kda_flashkda_prefill
+
+    def spy(**kwargs):
+        prefill_calls.append(kwargs)
+        return kda_flashkda_prefill(**kwargs)
+
+    monkeypatch.setattr(rocm_aiter_ops, "kda_flashkda_prefill", staticmethod(spy))
+
+    def run(backend: str):
+        conv_pool, recurrent_pool = conv_storage.clone(), recurrent_storage.clone()
+        conv = conv_pool[:, : width * state_len].view(num_slots, state_len, width)
+        recurrent = recurrent_pool[:, :slot_size].view(num_slots, heads, D, D)
+        layer.kv_cache = (conv, recurrent)
+        layer.kda_prefill_backend = backend
+        out = torch.full(
+            (1, num_tokens, heads, D), float("nan"), device=device, dtype=torch.bfloat16
+        )
+        layer._forward(raw_qkv, gate, beta, out, gate[0])
+        return out, recurrent, conv
+
+    triton_out, triton_recurrent, triton_conv = run("triton")
+    assert not prefill_calls
+    out, recurrent, conv = run("aiter_flashkda")
+    assert len(prefill_calls) == (2 if with_checkpoint else 1)
+
+    torch.testing.assert_close(out, triton_out, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(recurrent, triton_recurrent, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(conv, triton_conv, rtol=0, atol=0)
+    written = slice(1, 4 if with_checkpoint else 3)
+    for actual, expected in (
+        (out, triton_out),
+        (recurrent[written], triton_recurrent[written]),
+    ):
+        actual, expected = actual.float(), expected.float()
+        error = (actual - expected).norm() / expected.norm()
+        assert error < 2e-2, f"relative L2 error {error:.2e}"
+
+
+@pytest.mark.parametrize(
+    "conv", ["vllm", "aiter", "fp32 weights", "short step", "no schedule"]
+)
 @pytest.mark.parametrize("num_decodes", [0, 3])
 @torch.inference_mode()
-def test_aiter_flashkda_prefill_matches_triton(monkeypatch, num_decodes, conv):
+def test_aiter_flashkda_prefill_with_decodes_matches_triton(
+    monkeypatch, num_decodes, conv
+):
     """With `flashkda` on ROCm the layer's prefill runs AITER FlashKDA on
     the paged state and output in place, and matches the Triton chunk path
     to bf16 precision (chunk size 32 vs 64). Decodes in the same step take
@@ -881,7 +1053,10 @@ def test_aiter_flashkda_prefill_matches_triton(monkeypatch, num_decodes, conv):
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.models.glm5next.common import kda
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
-    from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+    from vllm.v1.attention.backends.utils import (
+        build_conv1d_chunk_schedule,
+        compute_causal_conv1d_metadata,
+    )
 
     # VLLM_ROCM_USE_AITER is read at import, and CI does not set it.
     monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
@@ -906,7 +1081,7 @@ def test_aiter_flashkda_prefill_matches_triton(monkeypatch, num_decodes, conv):
     layer.kda_safe_gate = True
     layer.kda_lower_bound = LOWER_BOUND
     layer.kda_decode_backend = "triton"
-    layer.kda_prefill_conv = "causal_conv1d"
+    layer.kda_prefill_conv = "causal_conv1d" if conv == "vllm" else "aiter"
     layer._use_aiter_decode = False
     layer._conv_state_dim_first = False
     layer._triton_checkpoint_spec = None
@@ -942,6 +1117,13 @@ def test_aiter_flashkda_prefill_matches_triton(monkeypatch, num_decodes, conv):
     nums, batch_ptr, chunk_offsets = compute_causal_conv1d_metadata(
         cu_cpu, device=device
     )
+    # The metadata builder prebuilds AITER's conv schedule for large steps.
+    nums[kda.AITER_CONV1D_BLOCK_M] = build_conv1d_chunk_schedule(
+        cu_cpu, kda.AITER_CONV1D_BLOCK_M, device
+    )
+    if conv == "no schedule":
+        # A step the builder gave no schedule (below its minimum size).
+        del nums[kda.AITER_CONV1D_BLOCK_M]
     # Decode-first, with the prefill-only views the metadata builder adds.
     slots = torch.tensor(
         [*range(3, 3 + num_decodes), 1, 2], dtype=torch.int32, device=device
@@ -957,6 +1139,7 @@ def test_aiter_flashkda_prefill_matches_triton(monkeypatch, num_decodes, conv):
         num_actual_tokens=num_tokens,
         has_initial_state=has_initial_state,
         non_spec_query_start_loc=cu_cpu.to(device),
+        non_spec_query_lens_cpu=cu_cpu.diff().tolist(),
         non_spec_state_indices_tensor=slots,
         prefill_query_start_loc=(cu_cpu[num_decodes:] - num_decodes).to(device),
         prefill_state_indices=slots[num_decodes:],
@@ -992,7 +1175,7 @@ def test_aiter_flashkda_prefill_matches_triton(monkeypatch, num_decodes, conv):
     # The step here is far below the size from which the layer takes AITER's
     # conv, so that size moves to this step's, or to one token more.
     min_tokens = num_tokens + (conv == "short step")
-    monkeypatch.setattr(kda, "_AITER_CONV1D_MIN_TOKENS", min_tokens)
+    monkeypatch.setattr(kda, "AITER_CONV1D_MIN_TOKENS", min_tokens)
 
     def run(backend: str):
         conv_pool, recurrent_pool = conv_storage.clone(), recurrent_storage.clone()
@@ -1012,8 +1195,10 @@ def test_aiter_flashkda_prefill_matches_triton(monkeypatch, num_decodes, conv):
     assert len(prefill_calls) == 1
     assert prefill_calls[0]["q"].shape[1] == sum(prefill_lengths)
     assert prefill_calls[0]["cu_seqlens"].tolist() == [0, 37, 137]
-    # Both runs' convs, or none: fp32 weight values and a step below the
-    # minimum size keep vLLM's kernel.
+    # The host lengths cover the prefills only, as the wrapper requires.
+    assert list(prefill_calls[0]["query_lens_cpu"]) == prefill_lengths
+    # Both runs' convs, or none: fp32 weight values, a step below the minimum
+    # size and a step without the builder's schedule keep vLLM's kernel.
     expected_convs = [torch.bfloat16] * 2 if conv == "aiter" else []
     assert conv_weight_dtypes == expected_convs
 
@@ -1029,41 +1214,59 @@ def test_aiter_flashkda_prefill_matches_triton(monkeypatch, num_decodes, conv):
         assert error < 2e-2, f"relative L2 error {error:.2e}"
 
 
-def test_aiter_conv1d_prefill_kill_switch(monkeypatch):
-    """`VLLM_ROCM_USE_AITER_CAUSAL_CONV1D=0` keeps vLLM's prefill conv."""
-    import vllm.envs as envs
+def test_resolve_kda_prefill_conv_aiter(monkeypatch):
+    """The `kda_prefill_conv` value `aiter`: `auto` takes it where AITER's HIP
+    conv can run, `causal_conv1d` pins vLLM's kernel, and `aiter` raises where
+    it cannot run."""
+    from types import SimpleNamespace
+
     from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.models.glm5next.common import kda
 
-    # VLLM_ROCM_USE_AITER is read at import, and CI does not set it.
-    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
-    monkeypatch.delenv("VLLM_ROCM_USE_AITER_CAUSAL_CONV1D", raising=False)
-    assert envs.VLLM_ROCM_USE_AITER_CAUSAL_CONV1D
-    if not rocm_aiter_ops.is_causal_conv1d_prefill_available():
-        pytest.skip("requires gfx950 and AITER's HIP prefill conv")
-
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_CAUSAL_CONV1D", "0")
+    bf16, resolve = torch.bfloat16, kda._resolve_kda_prefill_conv
+    # Whatever the platform, so that `auto` reaches the AITER branch.
+    monkeypatch.setattr(kda, "current_platform", SimpleNamespace(is_cuda=lambda: False))
     monkeypatch.setattr(
-        rocm_aiter_ops,
-        "_CAUSAL_CONV1D_ENABLED",
-        envs.VLLM_ROCM_USE_AITER_CAUSAL_CONV1D,
+        rocm_aiter_ops, "is_causal_conv1d_prefill_available", lambda: True
     )
-    assert not rocm_aiter_ops.is_causal_conv1d_prefill_available()
+    assert resolve("aiter", 4, bf16, bf16) == "aiter"
+    assert resolve("auto", 4, bf16, bf16) == "aiter"
+    assert resolve("causal_conv1d", 4, bf16, bf16) == "causal_conv1d"
+    # "auto" falls back, "aiter" raises, for width, activation and state dtypes
+    # the kernel does not take.
+    for args in (
+        (3, bf16, bf16),
+        (4, torch.float16, torch.float16),
+        (4, bf16, torch.float32),
+    ):
+        assert resolve("auto", *args) == "causal_conv1d"
+        with pytest.raises(ValueError, match="kda_prefill_conv=aiter"):
+            resolve("aiter", *args)
+    monkeypatch.setattr(
+        rocm_aiter_ops, "is_causal_conv1d_prefill_available", lambda: False
+    )
+    assert resolve("auto", 4, bf16, bf16) == "causal_conv1d"
+    with pytest.raises(ValueError, match="kda_prefill_conv=aiter"):
+        resolve("aiter", 4, bf16, bf16)
 
 
-@pytest.mark.parametrize("prefill_len", [700, 5000])
+@pytest.mark.parametrize("prefill_len", [700, 5000, 65536])
 @pytest.mark.parametrize("dim_first", [False, True])
 @torch.inference_mode()
 def test_aiter_conv1d_prefill_matches_vllm(monkeypatch, dim_first, prefill_len):
     """AITER's HIP prefill conv, called as the layer calls it, matches
     `causal_conv1d_fn` on the layer's fp32 weights holding bf16 values: the
     conv state exactly and q|k|v to one bf16 ulp, as it truncates to bf16
-    where `causal_conv1d_fn` rounds to nearest. Its 32-token tiles are
-    scheduled from vLLM's 8-token schedule."""
+    where `causal_conv1d_fn` rounds to nearest. Its 32-token tiles follow the
+    metadata builder's schedule."""
     from types import SimpleNamespace
 
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
-    from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+    from vllm.v1.attention.backends.utils import (
+        build_conv1d_chunk_schedule,
+        compute_causal_conv1d_metadata,
+    )
 
     # VLLM_ROCM_USE_AITER is read at import, and CI does not set it.
     monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
@@ -1093,6 +1296,7 @@ def test_aiter_conv1d_prefill_matches_vllm(monkeypatch, dim_first, prefill_len):
 
     def metadata():
         nums, batch_ptr, offsets = compute_causal_conv1d_metadata(cu_cpu, device=device)
+        nums[32] = build_conv1d_chunk_schedule(cu_cpu, 32, device)
         return SimpleNamespace(
             nums_dict=nums, batch_ptr=batch_ptr, token_chunk_offset_ptr=offsets
         )

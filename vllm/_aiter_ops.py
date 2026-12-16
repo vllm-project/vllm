@@ -11,7 +11,6 @@ import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 import regex as re
 import torch
 import torch.distributed as dist
@@ -2469,7 +2468,6 @@ class rocm_aiter_ops:
         VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION: Controls Triton unified attention.
         VLLM_ROCM_USE_AITER_FP8BMM: Controls FP8 batched matrix multiply.
         VLLM_ROCM_USE_AITER_TRITON_ROPE: Controls Triton rotary embeddings.
-        VLLM_ROCM_USE_AITER_CAUSAL_CONV1D: Controls the HIP prefill causal conv1d.
         VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: Controls Triton sparse MLA (gfx950).
         VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA: Routes the fp8_ds_mla sparse MLA
             calls the FlyDSL kernel supports to it (gfx950).
@@ -2549,7 +2547,6 @@ class rocm_aiter_ops:
     _LINEAR_HIPBMM_ENABLED = envs.VLLM_ROCM_USE_AITER_LINEAR_HIPBMM
     # TODO: Consolidate under VLLM_ROCM_USE_AITER_ROPE
     _TRITON_ROTARY_EMBED = envs.VLLM_ROCM_USE_AITER_TRITON_ROPE
-    _CAUSAL_CONV1D_ENABLED = envs.VLLM_ROCM_USE_AITER_CAUSAL_CONV1D
     _TRITON_SPARSE_MLA = envs.VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA
     _FLYDSL_SPARSE_MLA = envs.VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA
     _FLYDSL_SPARSE_MLA_MIN_TOKENS = envs.VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS
@@ -2584,7 +2581,6 @@ class rocm_aiter_ops:
         cls._FP4BMM_ENABLED = envs.VLLM_ROCM_USE_AITER_FP4BMM
         cls._LINEAR_HIPBMM_ENABLED = envs.VLLM_ROCM_USE_AITER_LINEAR_HIPBMM
         cls._TRITON_ROTARY_EMBED = envs.VLLM_ROCM_USE_AITER_TRITON_ROPE
-        cls._CAUSAL_CONV1D_ENABLED = envs.VLLM_ROCM_USE_AITER_CAUSAL_CONV1D
         cls._TRITON_SPARSE_MLA = envs.VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA
         cls._FLYDSL_SPARSE_MLA = envs.VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA
         cls._FLYDSL_SPARSE_MLA_MIN_TOKENS = (
@@ -3045,29 +3041,32 @@ class rocm_aiter_ops:
 
     @staticmethod
     @functools.cache
-    def _kda_flashkda_paged_prefill_importable() -> bool:
+    def _kda_flashkda_prefill_params() -> frozenset[str]:
         import inspect
 
         try:
             from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
         except ImportError:
-            return False
-        # AITER releases before v0.1.23 export it without the paged
-        # state_cache / out arguments.
-        return "state_cache" in inspect.signature(chunk_kimi_delta_attn).parameters
+            return frozenset()
+        return frozenset(inspect.signature(chunk_kimi_delta_attn).parameters)
+
+    @classmethod
+    def _kda_flashkda_paged_prefill_importable(cls) -> bool:
+        # AITER v0.1.31 is the first release whose FlashKDA prefill takes
+        # host sequence bounds (cu_seqlens_cpu) and, on gfx950, exports
+        # prefill checkpoints (checkpoint_offsets).
+        return "cu_seqlens_cpu" in cls._kda_flashkda_prefill_params()
 
     @classmethod
     @if_aiter_supported
     def is_kda_flashkda_prefill_available(cls) -> bool:
-        """Whether AITER's FlashKDA prefill with paged state can run here.
-
-        Limited to gfx950, the only arch AITER's FlashKDA Gluon kernels target.
-        """
-        from vllm.platforms.rocm import on_gfx950
+        """Whether AITER's FlashKDA prefill with paged state can run here:
+        Gluon kernels on gfx950, Triton kernels on gfx942."""
+        from vllm.platforms.rocm import on_gfx942, on_gfx950
 
         return (
             cls._AITER_ENABLED
-            and on_gfx950()
+            and (on_gfx950() or on_gfx942())
             and cls._kda_flashkda_paged_prefill_importable()
         )
 
@@ -3093,10 +3092,16 @@ class rocm_aiter_ops:
 
         return (
             cls._AITER_ENABLED
-            and cls._CAUSAL_CONV1D_ENABLED
             and on_gfx950()
             and cls._causal_conv1d_prefill_importable()
         )
+
+    @classmethod
+    def kda_flashkda_prefill_writes_checkpoints(cls) -> bool:
+        """AITER FlashKDA exports prefill checkpoints only on its Gluon pass C."""
+        from vllm.platforms.rocm import on_gfx950
+
+        return on_gfx950()
 
     @classmethod
     def get_aiter_allreduce(cls):
@@ -6661,6 +6666,7 @@ class rocm_aiter_ops:
         state_indices: torch.Tensor,
         has_initial_state: torch.Tensor,
         out: torch.Tensor,
+        query_lens_cpu: list[int] | None = None,
     ) -> torch.Tensor:
         """Run AITER FlashKDA chunked prefill over a paged recurrent state.
 
@@ -6675,7 +6681,13 @@ class rocm_aiter_ops:
         from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
 
         logger.info_once("Dispatching AITER FlashKDA KDA prefill.")
-        # AITER reads cu_seqlens on the host to plan its chunks and segments.
+        extra = {}
+        if query_lens_cpu is not None and len(query_lens_cpu) + 1 == cu_seqlens.numel():
+            # Host bounds: AITER plans from them and never reads cu_seqlens back.
+            extra["cu_seqlens_cpu"] = torch.tensor(
+                [0, *itertools.accumulate(query_lens_cpu)], dtype=torch.int32
+            )
+        # Otherwise AITER reads cu_seqlens on the host to plan its chunks.
         with gpu_sync_allowed():
             chunk_kimi_delta_attn(
                 q=q,
@@ -6699,6 +6711,7 @@ class rocm_aiter_ops:
                 state_cache=state_cache,
                 state_indices=state_indices,
                 has_initial_state=has_initial_state,
+                **extra,
             )
         return out
 
@@ -6721,7 +6734,9 @@ class rocm_aiter_ops:
         `[dim, tokens]` with the channels contiguous and ordered q|k|v,
         `weight` bf16 `[dim, 4]`, and `conv_states` the bf16
         `[lines, dim, 3]` cache, updated in place. `metadata` is the step's
-        GDN attention metadata. Returns contiguous `q`, `k` and `v`,
+        GDN attention metadata, whose `nums_dict[32]` holds the 32-token
+        chunk schedule that the metadata builder prebuilds
+        (`build_conv1d_chunk_schedule`). Returns contiguous `q`, `k` and `v`,
         `[tokens, k_dim]`, `[tokens, k_dim]` and `[tokens, v_dim]`.
         """
         from aiter.ops.causal_conv1d_fwd_split_qkv import (
@@ -6729,22 +6744,6 @@ class rocm_aiter_ops:
         )
 
         block_m = 32
-        nums_dict = metadata.nums_dict
-        if block_m not in nums_dict:
-            # The 32-token schedule follows from the builder's 8-token chunk counts,
-            # ceil(ceil(n / 8) / 4) = ceil(n / 32), so AITER need not read back.
-            nums = (-(-nums_dict[8]["nums"] // (block_m // 8))).numpy()
-            tot = int(nums.sum())
-            chunk_ids = np.arange(tot) - np.repeat(np.cumsum(nums) - nums, nums)
-            nums_dict[block_m] = {
-                "tot": tot,
-                "batch_ptr": async_tensor_h2d(
-                    np.repeat(np.arange(nums.size), nums), x.device, torch.int32
-                ),
-                "token_chunk_offset_ptr": async_tensor_h2d(
-                    chunk_ids, x.device, torch.int32
-                ),
-            }
         # AITER reads the flags as uint8. A bool tensor's bytes already are, so a
         # view saves its cast, one kernel per layer.
         if has_initial_state.dtype == torch.bool:

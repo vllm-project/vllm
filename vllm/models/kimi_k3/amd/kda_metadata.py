@@ -18,14 +18,16 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
-from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
 )
-from vllm.v1.attention.backends.utils import CommonAttentionMetadata
+from vllm.v1.attention.backends.utils import (
+    CommonAttentionMetadata,
+    build_conv1d_chunk_schedule,
+)
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 _BLOCK_T = 256
@@ -94,33 +96,6 @@ def prepare_chunk_metadata_device(
         num_warps=4,
     )
     return chunk_indices, chunk_offsets
-
-
-def _to_device(t: torch.Tensor, device: torch.device) -> torch.Tensor:
-    if PIN_MEMORY:
-        t = t.pin_memory()
-    return t.to(device, non_blocking=True)
-
-
-def build_conv1d_chunk_schedule(
-    query_start_loc_cpu: torch.Tensor, block_m: int, device: torch.device
-) -> dict[str, int | torch.Tensor]:
-    """Host-built AITER conv1d chunk schedule: no D2H sync, own buffers."""
-    assert query_start_loc_cpu.device.type == "cpu"
-    nums = (-(-query_start_loc_cpu.diff() // block_m)).to(torch.int64)
-    tot = int(nums.sum())
-    batch_ptr = torch.repeat_interleave(
-        torch.arange(nums.numel(), dtype=torch.int32), nums
-    )
-    starts = torch.repeat_interleave(nums.cumsum(0) - nums, nums)
-    token_chunk_offset_ptr = (torch.arange(tot, dtype=torch.int64) - starts).to(
-        torch.int32
-    )
-    return {
-        "tot": tot,
-        "batch_ptr": _to_device(batch_ptr, device),
-        "token_chunk_offset_ptr": _to_device(token_chunk_offset_ptr, device),
-    }
 
 
 def _adaptive_verification_enabled(vllm_config: VllmConfig) -> bool:
