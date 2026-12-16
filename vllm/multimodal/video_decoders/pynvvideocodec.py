@@ -75,8 +75,9 @@ PYNVVIDEOCODEC_DECODER_CACHE_SIZE = 2
 PYNVVIDEOCODEC_DECODE_SURFACES = 22
 # Bound native frame surfaces retained by each batch decode call.
 PYNVVIDEOCODEC_DECODE_BATCH_SIZE = 16
-# Frame size assumed for the decoder reservation when max dimensions are unset.
-PYNVVIDEOCODEC_DEFAULT_MAX_DIMENSION = 1920
+# Default largest video accepted, in either orientation.
+PYNVVIDEOCODEC_DEFAULT_MAX_WIDTH = 1920
+PYNVVIDEOCODEC_DEFAULT_MAX_HEIGHT = 1080
 # Per-API-server CUDA context and driver allocation, measured with
 # PyNvVideoCodec 2.0.4 on H100.
 PYNVVIDEOCODEC_CUDA_CONTEXT_BYTES = int(1.8 * 1024 * MiB_bytes)
@@ -103,9 +104,9 @@ def validate_pynvvideocodec_hw_decoders(hw_decoders: object) -> int:
 def validate_pynvvideocodec_max_dimensions(
     max_width: object,
     max_height: object,
-) -> tuple[int | None, int | None]:
+) -> tuple[int, int]:
     if max_width is None and max_height is None:
-        return None, None
+        return PYNVVIDEOCODEC_DEFAULT_MAX_WIDTH, PYNVVIDEOCODEC_DEFAULT_MAX_HEIGHT
     if max_width is None or max_height is None:
         raise ValueError("max_width and max_height must be set together")
     if isinstance(max_width, bool) or not isinstance(max_width, int) or max_width < 1:
@@ -123,21 +124,14 @@ def get_pynvvideocodec_decoder_gpu_memory_bytes(
     max_width: object,
     max_height: object,
 ) -> int:
-    """GPU memory one decoder slot can hold: its NV12 surfaces, the RGB batch
+    """GPU memory one hardware decoder can hold: its NV12 surfaces, the RGB batch
     it retains, and the stacked copy of that batch."""
     max_width, max_height = validate_pynvvideocodec_max_dimensions(
         max_width, max_height
     )
-    pixels = (max_width or PYNVVIDEOCODEC_DEFAULT_MAX_DIMENSION) * (
-        max_height or PYNVVIDEOCODEC_DEFAULT_MAX_DIMENSION
-    )
-    return PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES + pixels * (
+    return PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES + max_width * max_height * (
         3 * PYNVVIDEOCODEC_DECODE_SURFACES // 2 + 6 * PYNVVIDEOCODEC_DECODE_BATCH_SIZE
     )
-
-
-def _decoder_surface_bytes(width: int, height: int) -> int:
-    return width * height * 3 * PYNVVIDEOCODEC_DECODER_CACHE_SIZE
 
 
 # Distinct (device, codec, chroma format, bit depth) combinations; real deployments
@@ -429,8 +423,8 @@ class PyNvVideoCodecVideoBackendMixin:
         cls,
         data: bytes,
         nvc,
-        max_width: int | None = None,
-        max_height: int | None = None,
+        max_width: int = PYNVVIDEOCODEC_DEFAULT_MAX_WIDTH,
+        max_height: int = PYNVVIDEOCODEC_DEFAULT_MAX_HEIGHT,
     ) -> tuple[int, int]:
         demuxer = nvc.CreateDemuxer(io.BytesIO(data).readinto)
         width = demuxer.Width()
@@ -458,19 +452,9 @@ class PyNvVideoCodecVideoBackendMixin:
         ):
             raise ValueError("Invalid or unsupported video file.")
 
-        if max_width is None or max_height is None:
-            max_dimension = max(width, height)
-            orientation_mb_count = ((max_dimension + 15) // 16) ** 2
-            if (
-                max_dimension <= width_max
-                and max_dimension <= height_max
-                and orientation_mb_count <= mb_num_max
-                and _decoder_surface_bytes(max_dimension, max_dimension)
-                <= PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES
-            ):
-                return max_dimension, max_dimension
-            return width, height
-
+        # The bounds hold in either orientation: match the video's.
+        if (width < height) != (max_width < max_height):
+            max_width, max_height = max_height, max_width
         decoder_max_width = min(max_width, width_max)
         decoder_max_height = min(max_height, height_max)
         decoder_mb_count = ((decoder_max_width + 15) // 16) * (
@@ -480,7 +464,10 @@ class PyNvVideoCodecVideoBackendMixin:
             decoder_max_width = width
             decoder_max_height = height
         if width > decoder_max_width or height > decoder_max_height:
-            raise ValueError("Invalid or unsupported video file.")
+            raise ValueError(
+                f"Video is {width}x{height}, larger than the {max_width}x"
+                f"{max_height} limit; raise max_width and max_height."
+            )
         return decoder_max_width, decoder_max_height
 
     @classmethod
@@ -641,8 +628,8 @@ class PyNvVideoCodecVideoBackendMixin:
         loader_cls,
         data: bytes,
         target: VideoTargetMetadata,
-        max_width: int | None = None,
-        max_height: int | None = None,
+        max_width: int = PYNVVIDEOCODEC_DEFAULT_MAX_WIDTH,
+        max_height: int = PYNVVIDEOCODEC_DEFAULT_MAX_HEIGHT,
         *,
         keyframe_sampling: str | None = None,
         **kwargs,

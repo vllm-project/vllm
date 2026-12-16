@@ -739,13 +739,25 @@ def test_pynvvideocodec_rejects_unsupported_decoder_caps():
         )
 
 
-def test_pynvvideocodec_uses_bounded_orientation_envelope_by_default():
+@pytest.mark.parametrize(
+    ("width", "height", "expected"),
+    [
+        (1920, 1080, (1920, 1080)),
+        (1080, 1920, (1080, 1920)),
+        (1280, 720, (1920, 1080)),
+        (2160, 1080, None),
+        (3840, 2160, None),
+    ],
+)
+def test_pynvvideocodec_default_bounds_accept_either_orientation(
+    width: int, height: int, expected: tuple[int, int] | None
+):
     class FakeDemuxer:
         def Width(self):
-            return 1920
+            return width
 
         def Height(self):
-            return 1080
+            return height
 
         def GetNvCodecId(self):
             return "h264"
@@ -772,47 +784,18 @@ def test_pynvvideocodec_uses_bounded_orientation_envelope_by_default():
                 "mb_num_max": 262144,
             }
 
-    assert PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
-        b"valid.mp4", FakeNvc
-    ) == (1920, 1920)
-
-
-def test_pynvvideocodec_default_orientation_envelope_respects_decoder_caps():
-    class FakeDemuxer:
-        def Width(self):
-            return 4096
-
-        def Height(self):
-            return 2160
-
-        def GetNvCodecId(self):
-            return "h264"
-
-        def ChromaFormat(self):
-            return "420"
-
-        def BitDepth(self):
-            return 8
-
-    class FakeNvc:
-        @staticmethod
-        def CreateDemuxer(read):
-            return FakeDemuxer()
-
-        @staticmethod
-        def GetDecoderCaps(device_index, codec, chroma_format, bit_depth):
-            return {
-                "supported": 1,
-                "width_min": 48,
-                "width_max": 4096,
-                "height_min": 16,
-                "height_max": 4096,
-                "mb_num_max": 40000,
-            }
-
-    assert PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
-        b"valid.mp4", FakeNvc
-    ) == (4096, 2160)
+    if expected is None:
+        with pytest.raises(ValueError, match="raise max_width and max_height"):
+            PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
+                b"valid.mp4", FakeNvc
+            )
+    else:
+        assert (
+            PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
+                b"valid.mp4", FakeNvc
+            )
+            == expected
+        )
 
 
 def test_pynvvideocodec_validates_configured_decoder_bounds():
@@ -857,7 +840,7 @@ def test_pynvvideocodec_validates_configured_decoder_bounds():
 
     with pytest.raises(
         ValueError,
-        match=r"^Invalid or unsupported video file\.$",
+        match="raise max_width and max_height",
     ):
         PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
             b"valid.mp4",
@@ -959,7 +942,7 @@ def test_pynvvideocodec_caches_decoder_caps_per_stream_format():
     for source in (b"a.mp4", b"b.mp4", b"c-hevc.mp4", b"d-hevc.mp4"):
         assert PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
             source, FakeNvc
-        ) == (1280, 1280)
+        ) == (1920, 1080)
     assert calls == ["h264", "hevc"]
     cache_size = _get_decoder_caps.cache_info().maxsize
     assert cache_size == PYNVVIDEOCODEC_DECODER_CAPS_CACHE_SIZE
