@@ -789,8 +789,12 @@ steps:
   - vllm/models/nemotron_h/
   - vllm/v1/worker/gpu/spec_decode/litetree/
   - vllm/v1/worker/gpu/spec_decode/tree_utils/
+  - vllm/v1/worker/gpu/spec_decode/speculator_config.py
+  - vllm/v1/worker/gpu/model_states/
+  - vllm/v1/worker/gpu/attn_utils.py
   - vllm/model_executor/layers/mamba/
   - vllm/model_executor/warmup/
+  - vllm/v1/attention/backend.py
   - vllm/v1/attention/backends/flashinfer.py
   - vllm/v1/attention/backends/mamba2_attn.py
   - vllm/v1/worker/mamba_utils.py

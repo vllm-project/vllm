@@ -222,9 +222,11 @@ class TreeState:
             tree step that was committed.
         active: host flag: the tree kernels verify the rows of this step, as
             the chain when it has no draft tree.
-        logits: host field: the target's logits of the nodes, [N, vocab],
-            from the commit of a tree step until the proposer takes them,
-            else None. The tensor that was sampled from, not a copy.
+        logits: host field: the target's logits of the nodes, [N, vocab]:
+            set when the model state computes the logits of a tree step,
+            kept by its commit only if a path was committed, and taken by
+            the proposer; None otherwise. The tensor that was sampled from,
+            not a copy.
 
     """
 

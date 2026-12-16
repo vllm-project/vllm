@@ -35,8 +35,9 @@ from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
 
 
 class TreeVerifyMixin(DefaultModelState):
-    """Model-state mixin that verifies draft trees with the tree hooks of the
-    runner. It carries the parents that the runner verifies a step along
+    """Model-state mixin that verifies draft trees with the runner's tree
+    inputs (`SpecTreeInputs`) and its tree sampler (`TreeRejectionSampler`).
+    It carries the parents that the runner verifies a step along
     (`InputBatch.spec_tree_parents`) to the tree layers of a target with
     Mamba2 layers and attention over a paged key/value cache without
     positional encoding, and the path that the runner accepted

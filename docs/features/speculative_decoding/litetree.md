@@ -172,15 +172,16 @@ node without such a child; the step emits the draft tokens of that path
 followed by the target token of its last node. Every emitted token is one the
 target itself sampled, whatever the drafts were.
 
-The tree head gives weight (`litetree_sampled_token_weight`) to the token it
-predicts the target's sampler will pick: it computes the noise that sampler
-keys by the seed of the request and the position, with the seed vLLM draws for
-a request without a `seed`. The tree sampler draws through the server's
-regular sampler, which samples a request without a `seed` that sets `top_k` or
-`top_p` with FlashInfer's fused top-k / top-p sampler where that sampler is
-available; the fused sampler does not use the keyed noise, so the prediction
-does not apply to such a request. The emitted tokens are exactly the target's
-sampling either way.
+For a request that samples at temperature 1.0, the tree head gives weight
+(`litetree_sampled_token_weight`) to the token it predicts the target's
+sampler will pick: it computes the noise that sampler keys by the seed of the
+request and the position, with the seed vLLM draws for a request without a
+`seed`. At another temperature the head makes no such prediction. The tree
+sampler draws through the server's regular sampler, which samples a request
+without a `seed` that sets `top_k` or `top_p` with FlashInfer's fused top-k /
+top-p sampler where that sampler is available; the fused sampler does not use
+the keyed noise, so the prediction does not apply to such a request either.
+The emitted tokens are exactly the target's sampling either way.
 
 ### Commit
 
@@ -260,6 +261,12 @@ LiteTree makes the other checks of the list.
   validation error (HTTP 400). This is vLLM's validation for every speculator
   that drafts trees (see
   [Custom Speculators](README.md#custom-speculators-experimental)).
+  The logprob parameters are rejected for a request with `max_tokens` 1 as
+  well, so what sends such requests is not served: beam search
+  (`use_beam_search`, `LLM.beam_search`) and the Generative Scoring API
+  (`/generative_scoring`) fail with that error, as would the Decisions APIs
+  (`/v1/decisions`, `/v1/systemone`), which vLLM does not offer for
+  Nemotron-H.
   `trace_decode_token_ids` is rejected as well, as on any server that runs
   without trace replay. `temperature`, `top_p`, `top_k` and `seed` are served.
     - `response_format` and tool calls that vLLM constrains with a grammar (a
@@ -293,8 +300,8 @@ otherwise unchanged:
       a draft row and of the target's next-token distribution after a
       verified node (0.95).
     - `litetree_sampled_token_weight`: the weight, in a candidate's score, of
-      the token the target's sampler picks with the step's keyed noise (0.5);
-      see [Sample-and-match](#sample-and-match).
+      the token the target's sampler picks with the step's keyed noise, at
+      temperature 1.0 (0.5); see [Sample-and-match](#sample-and-match).
 - `tree_head/model.safetensors`: the head's tensors by name.
 
 Start-up fails with an error that names the entry or the tensors in question

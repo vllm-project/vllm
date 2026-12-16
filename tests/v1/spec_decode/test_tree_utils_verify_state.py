@@ -3,10 +3,10 @@
 """`TreeVerifyMixin`: the hooks with which a model state verifies draft trees
 along the parents of the runner. The hooks are first called one by one on
 stand-in batches, and flags, tables and recorded calls are compared. A whole
-step then runs with the runner's tree inputs and its tree sampler: its
-results are node indices and token ids, so they are compared exactly. The
-tree kernels of the target are tested with the model
-(`tests/models/nemotron_h`)."""
+step then runs with the runner's tree inputs and its tree sampler, and the
+acceptance kernel of that sampler runs on the trees of each size: the results
+are node indices and token ids, so they are compared exactly. The tree
+kernels of the target are tested with the model (`tests/models/nemotron_h`)."""
 
 from types import SimpleNamespace
 
@@ -15,14 +15,26 @@ import pytest
 import torch
 from torch import nn
 
-from tests.models.nemotron_h.utils import CHAIN, STAR, requires_cuda, root_path
+from tests.models.nemotron_h.utils import (
+    CHAIN,
+    ENUMERATED_NUM_NODES,
+    SAMPLED_NUM_NODES,
+    STAR,
+    requires_cuda,
+    root_path,
+    trees_of,
+)
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import Attention
 from vllm.sampling_params import SamplingParams
+from vllm.triton_utils import triton
 from vllm.v1.worker.gpu.input_batch import InputBuffers, SpecTreeInputs
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.sample.sampler import Sampler
-from vllm.v1.worker.gpu.spec_decode.tree_rejection_sampler import TreeRejectionSampler
+from vllm.v1.worker.gpu.spec_decode.tree_rejection_sampler import (
+    TreeRejectionSampler,
+    _tree_accept_kernel,
+)
 from vllm.v1.worker.gpu.spec_decode.tree_utils.commit import KeyValueCommit, MambaCommit
 from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import TreeState
 from vllm.v1.worker.gpu.spec_decode.tree_utils.verify_state import TreeVerifyMixin
@@ -250,6 +262,73 @@ def prepared(monkeypatch):
         lambda self, seq_lens: calls.append((self.parent.tolist(), seq_lens)),
     )
     return calls
+
+
+def test_bind_tree_layers_refuses_a_layer_that_verifies_no_trees():
+    """The runner verifies a tree step along the tree whatever a layer
+    computes, so every layer of the target with a cache must be a tree layer.
+    A model with a stock attention layer is refused when the model state is
+    built: the error counts the tree layers and names the class of the
+    other."""
+    model_state = object.__new__(ModelState)
+    model_state.vllm_config, model_state.model = make_server()
+    model_state.device = torch.device("cpu")
+    # The backend implementation of a stock attention layer binds no tree.
+    model_state.model.attn.impl = SimpleNamespace()
+
+    with pytest.raises(ValueError) as error:
+        model_state.bind_tree_layers()
+
+    message = str(error.value)
+    assert message.startswith("tree verification requires a target model")
+    assert "1 tree layers and these others: ['SimpleNamespace']" in message
+
+
+@pytest.mark.parametrize(
+    ("cudagraph_mode", "accepted"),
+    [
+        pytest.param(CUDAGraphMode.FULL_AND_PIECEWISE, True, id="FULL_AND_PIECEWISE"),
+        pytest.param(CUDAGraphMode.FULL_DECODE_ONLY, True, id="FULL_DECODE_ONLY"),
+        # A FULL graph of every step, and no FULL graph of the decode steps.
+        pytest.param(CUDAGraphMode.FULL, False, id="FULL"),
+        pytest.param(CUDAGraphMode.PIECEWISE, False, id="PIECEWISE"),
+        pytest.param(CUDAGraphMode.NONE, False, id="NONE"),
+    ],
+)
+def test_initialize_kv_cache_binds_the_commits_under_full_decode_graphs_only(
+    monkeypatch, events, cudagraph_mode, accepted
+):
+    """Tree steps are validated with FULL CUDA graphs of the decode steps and
+    of no other step. `initialize_kv_cache` refuses any other graph mode by
+    its name and binds nothing. Under the two modes it accepts, it hands each
+    commit the caches of its layers, the key/value rows first."""
+    bound = []
+    for commit_cls in (KeyValueCommit, MambaCommit):
+        monkeypatch.setattr(
+            commit_cls,
+            "bind_kv_caches",
+            lambda self, *args: bound.append((type(self).__name__, *args)),
+        )
+    model_state = make_model_state(events)
+    model_state.vllm_config.compilation_config.cudagraph_mode = cudagraph_mode
+    kv_cache_config = SimpleNamespace()
+
+    if not accepted:
+        with pytest.raises(ValueError, match=f"got {cudagraph_mode.name}:"):
+            model_state.initialize_kv_cache(kv_cache_config, SimpleNamespace())
+        assert bound == []
+        return
+
+    model_state.initialize_kv_cache(kv_cache_config, SimpleNamespace())
+
+    assert names(bound) == ["KeyValueCommit", "MambaCommit"]
+    model = model_state.model
+    layers = (("attn", model.attn), ("mixer", model.mixer))
+    for (_, *args), (name, layer) in zip(bound, layers):
+        config, layer_names, kv_caches = args
+        assert config is kv_cache_config
+        assert layer_names == [name]
+        assert_same_objects(kv_caches, [layer.kv_cache])
 
 
 @pytest.mark.parametrize(
@@ -716,16 +795,119 @@ def test_step_emits_the_tokens_of_the_stock_sampler(
     assert output.sampled_token_ids[0, :num_sampled].tolist() == want_sampled
     assert output.num_sampled.tolist() == [num_sampled]
     assert output.num_rejected.tolist() == [num_rows - num_sampled]
-    assert input_batch.spec_tree_path[0, :num_sampled].tolist() == want_path
+    # The whole row of the sampler's buffer, which the commit and the
+    # proposer take: behind the accepted path it is the identity.
+    path_row = want_path + list(range(num_sampled, NUM_NODES))
+    assert input_batch.spec_tree_path[0].tolist() == path_row
     # Only a tree step is committed and left for the proposer.
     commits = ["KeyValueCommit", "MambaCommit"] if is_tree_step else []
     assert names(events) == ["preprocess_state", *commits, "postprocess_state"]
     if is_tree_step:
         for _, *step_args in events[1:3]:
             assert_same_objects(step_args, (model_state.base_metadata, slot_mappings))
-        assert tree.accepted_path[0, :num_sampled].tolist() == want_path
+        assert tree.accepted_path[0].tolist() == path_row
         assert tree.num_accepted_drafts.tolist() == [num_sampled - 1]
         assert tree.node_tokens.tolist() == [tokens]
         assert tree.logits is logits
     else:
         assert tree.logits is None
+
+
+def accept_reference(parent, tokens, target_tokens):
+    """The acceptance rule of the runner's tree sampler on the rows of one
+    request: `tokens` are the tokens of the rows and `target_tokens` the
+    token that the target sampled at each row. From the root, the lowest row
+    that is a child of the row accepted last and holds the target token of
+    that row is accepted, down to a row without such a child. Returns the
+    accepted rows and the tokens that the step emits, which are the target
+    tokens of those rows."""
+    path = [0]
+    while True:
+        last = path[-1]
+        children = [
+            row
+            for row in range(1, len(tokens))
+            if parent[row] == last and tokens[row] == target_tokens[last]
+        ]
+        if not children:
+            return path, [target_tokens[row] for row in path]
+        path.append(children[0])
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("num_nodes", "num_rows"),
+    [
+        # A tree step, a row per node: every tree of 2, 3, 5 and 8 nodes and
+        # a sample of the trees of 12 and of 31 nodes. With 3, 5, 12 and 31
+        # nodes the kernel has vector lanes that are no nodes.
+        *(
+            pytest.param(num_nodes, num_nodes, id=f"{num_nodes}_nodes")
+            for num_nodes in (*ENUMERATED_NUM_NODES, *SAMPLED_NUM_NODES)
+        ),
+        # Fewer rows than the tree has nodes, as in a step that the context
+        # limit of the model cuts short.
+        pytest.param(NUM_NODES, 5, id=f"{NUM_NODES}_nodes-5_rows"),
+    ],
+)
+def test_tree_sampler_accepts_the_path_of_the_reference(num_nodes, num_rows):
+    """The acceptance kernel of the runner's tree sampler against
+    `accept_reference` on the trees of each size: a request per tree, all in
+    one launch, with random node tokens and target tokens of a vocabulary of
+    3, so that siblings often hold the same token and the lowest one must be
+    taken. For every request the kernel returns the number of accepted rows
+    as the number of sampled tokens, emits the target tokens of the accepted
+    rows, and leaves the accepted rows in the path, which is the identity
+    behind them."""
+    device = torch.device("cuda")
+    trees = trees_of(num_rows)
+    # The few trees of a small size are tested on many draws of the tokens.
+    trees = trees * max(1, 256 // len(trees))
+    num_reqs = len(trees)
+    generator = torch.Generator().manual_seed(num_nodes + num_rows)
+    shape = (num_reqs, num_rows)
+    tokens = torch.randint(3, shape, generator=generator, dtype=torch.int32)
+    target_tokens = torch.randint(3, shape, generator=generator)
+    # The parents table has a column per node. The columns behind the rows
+    # of a request name the root: a kernel that read them would take rows of
+    # the next request for children of the root.
+    parents = torch.zeros(num_reqs, num_nodes, dtype=torch.int32, device=device)
+    parents[:, :num_rows] = torch.tensor(trees, dtype=torch.int32, device=device)
+    path = torch.zeros(num_reqs, num_nodes, dtype=torch.int32, device=device)
+    sampled = torch.zeros(num_reqs, num_nodes, dtype=torch.int64, device=device)
+    num_sampled = torch.zeros(num_reqs, dtype=torch.int32, device=device)
+    num_tokens = num_reqs * num_rows
+
+    # The arguments in the order and with the dtypes of the launch in
+    # `TreeRejectionSampler.__call__`.
+    _tree_accept_kernel[(num_reqs,)](
+        path,
+        path.stride(0),
+        num_sampled,
+        sampled,
+        sampled.stride(0),
+        target_tokens.flatten().to(device),
+        tokens.flatten().to(device),
+        # Every root is behind its prompt: position 0, a prompt of 0 tokens.
+        torch.zeros(num_tokens, dtype=torch.int64, device=device),
+        torch.arange(num_tokens, dtype=torch.int64, device=device),
+        num_rows * torch.arange(num_reqs + 1, dtype=torch.int32, device=device),
+        parents,
+        parents.stride(0),
+        torch.arange(num_reqs, dtype=torch.int64, device=device),
+        torch.zeros(num_reqs, dtype=torch.int32, device=device),
+        TREE_SIZE=num_nodes,
+        PADDED_TREE_SIZE=triton.next_power_of_2(num_nodes),
+        num_warps=1,
+    )
+
+    tokens, target_tokens = tokens.tolist(), target_tokens.tolist()
+    results = zip(num_sampled.tolist(), sampled.tolist(), path.tolist())
+    for i, (got_num, got_sampled, got_path) in enumerate(results):
+        want_path, want_sampled = accept_reference(
+            trees[i], tokens[i], target_tokens[i]
+        )
+        assert got_num == len(want_path)
+        assert got_sampled[:got_num] == want_sampled
+        # Behind the accepted rows the path is the identity.
+        assert got_path == want_path + list(range(len(want_path), num_nodes))

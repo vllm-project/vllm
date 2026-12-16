@@ -128,9 +128,10 @@ def admit(params: SamplingParams, litetree: bool) -> None:
 )
 def test_litetree_refuses_what_tree_verification_does_not_serve(kwargs):
     """A LiteTree config drafts trees, so the engine admits its requests by
-    the rule of the tree hooks: logprobs, and the features that read the rows
-    before a row as its history, are refused, each by its name. The same
-    server with the chain drafter admits them."""
+    the rule of tree verification
+    (`InputProcessor._validate_spec_tree_params`): logprobs, and the features
+    that read the rows before a row as its history, are refused, each by its
+    name. The same server with the chain drafter admits them."""
     (name,) = kwargs
     refusal = f"{name} is not supported with tree speculative decoding"
 
@@ -152,8 +153,9 @@ def test_litetree_refuses_what_tree_verification_does_not_serve(kwargs):
         {"prompt_logprob_token_ids": [[1, 2]]},
     ],
 )
-def test_litetree_admits_what_the_tree_hooks_admit(kwargs):
+def test_litetree_admits_what_tree_verification_admits(kwargs):
     """LiteTree adds no rule of its own to the admission of a request: what
-    the tree hooks do not refuse is admitted, such as `min_tokens`, a logit
-    bias, a token allow-list and prompt logprobs."""
+    `InputProcessor._validate_spec_tree_params` does not refuse is admitted,
+    such as `min_tokens`, a logit bias, a token allow-list and prompt
+    logprobs."""
     admit(SamplingParams(**kwargs), litetree=True)
