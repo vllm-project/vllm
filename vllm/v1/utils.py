@@ -372,7 +372,8 @@ def rust_frontend_args(
         args_dict["decisions_read_strategy"] = strategy
 
     # Python always uses native Harmony parsing for GPT-OSS.
-    if model_config is not None and model_config.hf_config.model_type == "gpt_oss":
+    hf_config = getattr(model_config, "hf_config", None)
+    if getattr(hf_config, "model_type", None) == "gpt_oss":
         args_dict.setdefault("tool_call_parser", "openai")
         args_dict.setdefault("reasoning_parser", "openai_gptoss")
 
