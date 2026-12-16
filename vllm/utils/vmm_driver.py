@@ -34,6 +34,7 @@ MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR = 1
 _DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED = 110
 _DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED = 128
 MEM_HANDLE_TYPE_FABRIC = 0x8
+FABRIC_HANDLE_SIZE = 64
 _IMEX_CHANNELS = "/dev/nvidia-caps-imex-channels/channel*"
 
 DevicePtr = ctypes.c_ulonglong
@@ -306,6 +307,23 @@ class VmmDriver:
         )
         return handle.value
 
+    def supports_fabric(self, device_index: int) -> bool:
+        return False
+
+    def export_fabric(self, handle: int) -> bytes:
+        raise RuntimeError("FABRIC handles are not supported by this driver")
+
+    def import_fabric(self, fabric_handle: bytes) -> int:
+        raise RuntimeError("FABRIC handles are not supported by this driver")
+
+    def address_range(self, ptr: int) -> tuple[int, int]:
+        raise RuntimeError("Address range queries are not supported by this driver")
+
+    def retain_allocation_handle(self, ptr: int) -> int:
+        raise RuntimeError(
+            "Retaining allocation handles is not supported by this driver"
+        )
+
 
 class CudaVmmDriver(VmmDriver):
     dlpack_device_type = 2  # kDLCUDA
@@ -351,10 +369,23 @@ class CudaVmmDriver(VmmDriver):
             ctypes.c_int,
         ]
         lib.cuDeviceGetAttribute.restype = ctypes.c_int
+        lib.cuMemGetAddressRange_v2.argtypes = [
+            ctypes.POINTER(DevicePtr),
+            ctypes.POINTER(ctypes.c_size_t),
+            DevicePtr,
+        ]
+        lib.cuMemGetAddressRange_v2.restype = ctypes.c_int
+        lib.cuMemRetainAllocationHandle.argtypes = [
+            ctypes.POINTER(MemHandle),
+            ctypes.c_void_p,
+        ]
+        lib.cuMemRetainAllocationHandle.restype = ctypes.c_int
         self._rdma_capable: dict[int, bool] = {}
         self._fabric_capable: dict[int, bool] = {}
 
     def _device_attribute(self, attribute: int, device_index: int) -> bool:
+        if self._lib.cuInit(0) != _SUCCESS:
+            return False
         flag = ctypes.c_int()
         result = self._lib.cuDeviceGetAttribute(
             ctypes.byref(flag), attribute, device_index
@@ -370,6 +401,59 @@ class CudaVmmDriver(VmmDriver):
             self._rdma_capable[device_index] = capable
         return capable
 
+    def supports_fabric(self, device_index: int) -> bool:
+        """Return whether `device_index` can create/export CUDA FABRIC handles."""
+        if (fabric := self._fabric_capable.get(device_index)) is None:
+            fabric = (
+                self._device_attribute(
+                    _DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, device_index
+                )
+                and imex_channel_available()
+            )
+            self._fabric_capable[device_index] = fabric
+        return fabric
+
+    def export_fabric(self, handle: int) -> bytes:
+        buf = (ctypes.c_ubyte * FABRIC_HANDLE_SIZE)()
+        self._check(
+            self._fns["export"](ctypes.byref(buf), handle, MEM_HANDLE_TYPE_FABRIC, 0)
+        )
+        return bytes(buf)
+
+    def import_fabric(self, fabric_handle: bytes) -> int:
+        view = memoryview(fabric_handle)
+        if view.nbytes != FABRIC_HANDLE_SIZE:
+            raise ValueError(
+                f"Expected {FABRIC_HANDLE_SIZE}-byte fabric handle, got {view.nbytes}"
+            )
+        buf = (ctypes.c_ubyte * FABRIC_HANDLE_SIZE).from_buffer_copy(view)
+        handle = MemHandle()
+        self._check(
+            self._fns["import"](
+                ctypes.byref(handle), ctypes.byref(buf), MEM_HANDLE_TYPE_FABRIC
+            )
+        )
+        return handle.value
+
+    def address_range(self, ptr: int) -> tuple[int, int]:
+        base = DevicePtr()
+        size = ctypes.c_size_t()
+        self._check(
+            self._lib.cuMemGetAddressRange_v2(
+                ctypes.byref(base), ctypes.byref(size), ptr
+            )
+        )
+        return base.value, size.value
+
+    def retain_allocation_handle(self, ptr: int) -> int:
+        handle = MemHandle()
+        self._check(
+            self._lib.cuMemRetainAllocationHandle(
+                ctypes.byref(handle), ctypes.c_void_p(ptr)
+            )
+        )
+        return handle.value
+
     def _make_alloc_prop(
         self, device_index: int, export_handle_types: int = 0
     ) -> _MemAllocationProp:
@@ -381,14 +465,7 @@ class CudaVmmDriver(VmmDriver):
             self.supports_gpudirect_rdma_with_vmm(device_index)
         )
         # UCX's cuda_ipc can only map driver-mapped memory through a FABRIC handle.
-        if (fabric := self._fabric_capable.get(device_index)) is None:
-            fabric = (
-                self._device_attribute(
-                    _DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, device_index
-                )
-                and imex_channel_available()
-            )
-            self._fabric_capable[device_index] = fabric
+        fabric = self.supports_fabric(device_index)
         # POSIX file descriptors with FABRIC are unverified, so they are only
         # requested alone: importers that take fds (LMCache) also take FABRIC.
         if fabric and export_handle_types != MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR:

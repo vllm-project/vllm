@@ -24,7 +24,13 @@ from vllm.preload.utils import (
     collect_tensors,
     export_model_attrs,
 )
-from vllm.preload.weight_seed.core import acknowledge_lease, get_mover
+from vllm.preload.weight_seed.core import (
+    FABRIC_IPC_BACKEND,
+    MOONCAKE_BACKEND,
+    acknowledge_lease,
+    get_mover,
+    parse_seed_backend,
+)
 from vllm.preload.weight_seed.seed import WeightShardSeed
 from vllm.preload.weight_seed.utils import build_manifest
 from vllm.tracing import instrument
@@ -134,25 +140,48 @@ class ModelShareEngine:
         check_weight_cache_loader_support(
             self.vllm_config, self.model_config, is_draft=self.is_draft
         )
-        payload = self.transport.fetch(self.seed, None)
-        assert payload is not None
-        manifest, seed = payload["manifest"], payload["seed"]
         device = torch.device(
             current_platform.device_type, torch.accelerator.current_device_index()
         )
-        mover = get_mover(seed["backend"])
-        can_overlap = (
+        overlap_allowed = (
             self.vllm_config.speculative_config is None
             and not self.model_config.word_embeddings_untied_by_checkpoint
         )
+        payload = self.transport.fetch(self.seed, None)
+        assert payload is not None
         with ExitStack() as stack:
-            if can_overlap:
-                tensors, wait_copy = mover.fill_async(manifest, seed, device)
-                stack.callback(acknowledge_lease, self.transport)
-                stack.callback(wait_copy)
-            else:
-                tensors = mover.fill(manifest, seed, device)
-                acknowledge_lease(self.transport)
+            for attempt in range(2):
+                manifest, seed = payload["manifest"], payload["seed"]
+                backend = parse_seed_backend(seed["backend"])
+                mover = get_mover(backend)
+                can_overlap = overlap_allowed and mover.supports_async
+                try:
+                    if can_overlap:
+                        tensors, wait_copy = mover.fill_async(manifest, seed, device)
+                        stack.callback(acknowledge_lease, self.transport)
+                        stack.callback(wait_copy)
+                    else:
+                        tensors = mover.fill(manifest, seed, device)
+                except Exception as e:
+                    with suppress(Exception):
+                        acknowledge_lease(self.transport)
+                    if (
+                        attempt > 0
+                        or backend != FABRIC_IPC_BACKEND
+                        or isinstance(self.transport.source, str)
+                    ):
+                        raise
+                    logger.warning(
+                        "NVLink Fabric weight copy failed (%s); falling back to %s",
+                        e,
+                        MOONCAKE_BACKEND,
+                    )
+                    payload = self.transport.fetch(self.seed, MOONCAKE_BACKEND)
+                    assert payload is not None
+                    continue
+                if not can_overlap:
+                    acknowledge_lease(self.transport)
+                break
 
             model = build_model_from_processed_weights(
                 self.vllm_config,
@@ -166,7 +195,7 @@ class ModelShareEngine:
             )
             if can_overlap:
                 _PENDING_ASYNC_LOADS[model] = stack.pop_all().close
-        logger.info("Loaded %d tensors from peer (%s)", len(tensors), seed["backend"])
+        logger.info("Loaded %d tensors from peer (%s)", len(tensors), backend)
         return model
 
     def share(self, target: torch.nn.Module | WeightCacheState) -> None:
