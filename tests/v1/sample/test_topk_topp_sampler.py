@@ -970,13 +970,15 @@ class TestTritonTopkTopp:
         _assert_exact_filter(source, actual, None, p)
 
     def test_cuda_graph_replay(self):
-        """Device k/p are read at replay time, and the grid barrier resets."""
+        """Device k/p are read at replay time, and the grid barrier resets. Row 0 is a
+        flat row of BF16 logits: its top-p-only replay takes the tie cut."""
         from vllm.v1.worker.gpu.sample.topk_topp_triton import (
             apply_top_k_top_p_triton,
         )
 
         batch, vocab = 4, 65536
         source = torch.randn(batch, vocab, generator=self.generator)
+        source[0] = (source[0] * 0.1 - 12).bfloat16().float()
         k = torch.tensor([1, 20, 2000, vocab], dtype=torch.int32)
         p = torch.tensor([0.1, 0.5, 0.8, 1.0])
         logits = source.clone()
