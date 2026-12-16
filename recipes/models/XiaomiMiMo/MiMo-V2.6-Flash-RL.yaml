@@ -355,12 +355,16 @@ guide: |
   `auto`), `--max-num-seqs 16` and `--max-num-batched-tokens 8192`,
   driven through `/v1/chat/completions`. A ~5.6K-token prompt was evicted
   from the GPU prefix cache by ~6.6M tokens of distinct traffic and
-  re-sent. The effective prefix-cache capacity of the DiffKV hybrid
-  layout is `num_gpu_blocks` × 128 ≈ 6.1M tokens (48,076 blocks across
-  two KV-cache groups of 64- and 128-token blocks) — roughly 11× the
-  startup log's "GPU KV cache size" figure — and stores flow at
-  ~24.8 KB/token, so the CPU tier must hold well over 6.6M tokens of
-  stores for a reload to be possible.
+  re-sent. In this run, eviction required ~6.6M tokens of distinct
+  traffic — roughly 11× the startup log's "GPU KV cache size" figure —
+  consistent with the ~6.1M tokens covered by the 48,076 `num_gpu_blocks`
+  (two KV-cache groups of 64- and 128-token blocks sharing one block
+  pool). We report that figure as an observation from this validation,
+  not a general sizing rule for the DiffKV layout. Stores flowed at
+  ~24.8 KB/token in this configuration, and the 192 GiB CPU tier below
+  was sized for this specific eviction workload — it had to retain the
+  pressure traffic for the reload to succeed — so scale the tier to the
+  retention your own traffic requires.
 
   **CPU tier:** `TieringOffloadingSpec` with a 192 GiB total CPU tier,
   `blocks_per_chunk: 1`, LRU eviction. The re-sent request was served
