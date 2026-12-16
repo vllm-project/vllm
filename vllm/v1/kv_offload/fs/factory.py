@@ -27,6 +27,7 @@ class FSWorkerFactory:
     extra_config=).
     """
 
+    extra_config_keys = frozenset({"fs_backend", "fs_backend_module_path"})
     _registry: dict[str, Callable[[], type[FSOffloadingWorker]]] = {}
 
     @classmethod

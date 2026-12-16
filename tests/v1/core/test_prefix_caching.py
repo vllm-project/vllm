@@ -44,6 +44,7 @@ from vllm.multimodal.inputs import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
@@ -66,6 +67,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseHostManager,
     HiSparseHotManager,
     MambaManager,
+    SparseSlidingWindowManager,
 )
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseTransferCommand
@@ -630,6 +632,17 @@ def test_hisparse_indexer_offload_is_capped_by_missing_host_prefix():
 def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
     nested, available_tokens, imported_tokens, host_blocks
 ):
+    from tests.v1.kv_connector.unit.utils import as_single_stage, create_vllm_config
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.v1.kv_offload.base import (
+        CompletedTransfer,
+        LookupResult,
+        ReqContext,
+        StepEndContext,
+        StoreTrigger,
+        make_offload_key,
+    )
+
     manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
     tokens = list(range(64))
     original = make_request("original", tokens, HISPARSE_BLOCK_SIZE, sha256)
@@ -641,38 +654,46 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
     manager.free(original)
     manager.block_pool.evict_blocks({missing_indexer})
 
-    defer = True
-
-    def lookup(request, num_computed_tokens, max_num_new_tokens=None):
-        nonlocal defer
-        if defer:
-            defer = False
-            return None, False
-        available = available_tokens
-        if max_num_new_tokens is not None:
-            available = min(available, max_num_new_tokens)
-        return available, available > 0
-
-    connector = object.__new__(OffloadingConnector)
-    connector._kv_cache_config = manager.kv_cache_config
-    connector.connector_scheduler = SimpleNamespace(
-        get_num_new_matched_tokens=lookup, bind_core_block_ids=lambda _: None
+    options: dict[str, Any] = dict(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
     )
     if nested:
         for _ in range(2):
-            outer = object.__new__(MultiConnector)
-            outer._connectors = (connector,)
-            outer._requests_to_connector = {}
-            connector = outer
+            options = dict(
+                kv_connector="MultiConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={"connectors": [options]},
+            )
+    config = create_vllm_config(block_size=HISPARSE_BLOCK_SIZE, **options)
+    connector = KVConnectorFactory.create_connector(
+        config, KVConnectorRole.SCHEDULER, as_single_stage(manager.kv_cache_config)
+    )
     connector.bind_kv_cache_manager(manager)
     scheduler = SimpleNamespace(connector=connector, kv_cache_manager=manager)
     resumed = make_request("resumed", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    connector.on_new_request(resumed)
+
+    # Include the local block too: the retry starts at zero after host eviction.
+    leaf = connector
+    while isinstance(leaf, MultiConnector):
+        (leaf,) = leaf.sub_connectors
+    assert isinstance(leaf, OffloadingConnector)
+    store = leaf.scheduler.manager
+    ctx = ReqContext(original.request_id)
+    end = 1 + max(1, available_tokens // HISPARSE_BLOCK_SIZE)
+    keys = [make_offload_key(h, 1) for h in original.block_hashes[:end]]
+    trigger = StoreTrigger.ON_COMPUTE
+    assert store.prepare_store(keys, ctx, trigger=trigger) is not None
 
     blocks, local, _, diverged = Scheduler._get_local_prefix_cache_hit(
         scheduler, resumed
     )
     assert local == 16 and not diverged
     assert connector.get_num_new_matched_tokens(resumed, local) == (None, False)
+    transfer = CompletedTransfer(keys, ctx, trigger, success=available_tokens > 0)
+    store.on_step_end(StepEndContext(transfers=[transfer]))
 
     blocks, local, _, diverged = Scheduler._get_local_prefix_cache_hit(
         scheduler, resumed
@@ -703,6 +724,9 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
     # A surviving indexer offload must not make absent host KV look computed.
     _host_manager(manager).block_pool.evict_blocks({missing_host})
     retry = make_request("retry", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    connector.on_new_request(retry)
+    if available_tokens:
+        assert store.lookup(keys[0], ReqContext(retry.request_id)) is LookupResult.HIT
     _, local, _, _ = Scheduler._get_local_prefix_cache_hit(scheduler, retry)
     assert local == 0
     assert connector.get_num_new_matched_tokens(retry, local) == (0, False)
@@ -725,13 +749,15 @@ def allocate_external_prefix(
 def test_nixl_hisparse_full_block_import_keeps_a_writable_tail(num_tokens):
     """Import every real token and restore the page used by last-token replay."""
     from tests.v1.kv_connector.unit.utils import create_vllm_config
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
-        NixlPullConnectorScheduler,
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import (
+        NixlPullConnector,
     )
 
     manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
     config = create_vllm_config(block_size=HISPARSE_BLOCK_SIZE)
-    connector = NixlPullConnectorScheduler(config, "test", manager.kv_cache_config)
+    connector = NixlPullConnector(
+        config, KVConnectorRole.SCHEDULER, manager.kv_cache_config
+    )
     connector.bind_kv_cache_manager(manager)
     request = make_request(
         "import", list(range(num_tokens)), HISPARSE_BLOCK_SIZE, sha256
@@ -2499,6 +2525,31 @@ def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded):
 
     manager.free(req0)
     manager.free(req1)
+
+
+@pytest.mark.parametrize("dcp", [1, 2, 4])
+def test_block_ids_for_computed_tokens_use_dcp_block_size(dcp):
+    """The block ids handed to a KV connector cover the computed tokens in
+    DCP-scaled blocks and leave out the lookahead block, which a receiver
+    allocated without lookahead does not have."""
+    block_size = 16 * dcp
+    manager = KVCacheManager(
+        make_kv_cache_config(16, 64),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        scheduler_block_size=block_size,
+        dcp_world_size=dcp,
+    )
+    # 3 lookahead tokens push the 62 prompt tokens into one more block.
+    req = make_request("0", list(range(62)), block_size, sha256)
+    assert manager.allocate_slots(req, 62, num_lookahead_tokens=3) is not None
+    (block_ids,) = manager.get_block_ids("0")
+    num_computed_blocks = cdiv(62, block_size)
+    assert len(block_ids) == num_computed_blocks + 1
+    assert manager.get_block_ids_for_computed_tokens("0", 62) == (
+        block_ids[:num_computed_blocks],
+    )
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
@@ -7870,3 +7921,196 @@ def test_mamba_sync_external_hit_fits_its_prediction(
     # The prediction is exact: everything reserved was taken.
     assert pool.get_num_free_blocks() == 0
     pool.free_blocks(filler)
+
+
+def _sparse_swa_kv_cache_manager(num_blocks: int = 200) -> KVCacheManager:
+    spec = {"num_kv_heads": 1, "head_size": 1, "dtype": torch.float32}
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["full"], AttentionSpec(block_size=16, **spec)),
+            new_kv_cache_group(
+                ["conv"],
+                SparseSlidingWindowManager.layer_config(
+                    AttentionSpec(block_size=4, **spec),
+                    sliding_window=4,
+                    max_in_flight_steps=2,
+                ),
+            ),
+        ],
+    )
+    return make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=4,
+        retention_interval=0,
+    )
+
+
+def _prefill_sparse_swa_in_chunks(
+    manager, request, chunks, computed_blocks=None, num_hit=0
+):
+    """Allocate `chunks` and assert every step's conv history stays backed."""
+    conv_manager = manager.coordinator.single_type_managers[1]
+    start = num_hit
+    for num_new_tokens in chunks:
+        blocks = manager.allocate_slots(
+            request,
+            num_new_tokens,
+            num_hit if start == num_hit else 0,
+            computed_blocks if start == num_hit else None,
+            full_sequence_must_fit=True,
+        )
+        assert blocks is not None
+        conv_blocks = conv_manager.req_to_blocks[request.request_id]
+        for position in range(max(start - 3, 0), start):
+            assert not conv_blocks[position // 4].is_null, position
+        num_held_blocks = sum(not block.is_null for block in conv_blocks)
+        assert num_held_blocks <= conv_manager.max_admission_blocks_per_request
+        start += num_new_tokens
+        request.num_computed_tokens = start
+    return conv_manager.req_to_blocks[request.request_id]
+
+
+@pytest.mark.parametrize("chunks", [(100,), (13, 51, 36), (97, 3)])
+@pytest.mark.parametrize("follow_up", [list(range(100)), list(range(150))])
+def test_sparse_swa_reuses_prompt_prefix(chunks, follow_up):
+    manager = _sparse_swa_kv_cache_manager()
+    request = make_request("0", list(range(100)), 4, sha256)
+    computed_blocks, _, _ = manager.get_computed_blocks(request)
+    _prefill_sparse_swa_in_chunks(manager, request, chunks, computed_blocks)
+    manager.free(request)
+
+    follower = make_request("1", follow_up, 4, sha256)
+    _, num_hit_tokens, _ = manager.get_computed_blocks(follower)
+    assert num_hit_tokens == 96
+
+
+def test_sparse_swa_reuses_shared_prefix_junction():
+    manager = _sparse_swa_kv_cache_manager()
+    req0 = make_request("0", list(range(100)), 4, sha256)
+    computed_blocks, _, _ = manager.get_computed_blocks(req0)
+    _prefill_sparse_swa_in_chunks(manager, req0, (100,), computed_blocks)
+    manager.free(req0)
+
+    req1 = make_request("1", list(range(70)) + [999] * 40, 4, sha256)
+    computed_blocks, num_hit_tokens, boundary = manager.get_computed_blocks(req1)
+    assert num_hit_tokens == 0
+    assert boundary == 64
+    req1.shared_prefix_boundary = boundary
+    _prefill_sparse_swa_in_chunks(manager, req1, (110,), computed_blocks)
+    manager.free(req1)
+
+    req2 = make_request("2", list(range(70)) + [888] * 40, 4, sha256)
+    _, num_hit_tokens, _ = manager.get_computed_blocks(req2)
+    assert num_hit_tokens == 64
+
+
+def test_sparse_swa_resumes_a_hit_from_a_backed_tail():
+    manager = _sparse_swa_kv_cache_manager()
+    request = make_request("0", list(range(100)), 4, sha256)
+    computed_blocks, _, _ = manager.get_computed_blocks(request)
+    conv_blocks = _prefill_sparse_swa_in_chunks(
+        manager, request, (64, 36), computed_blocks
+    )
+    assert [i for i, b in enumerate(conv_blocks) if not b.is_null] == [15, 23, 24]
+    manager.free(request)
+    assert manager.block_pool.get_usage() == 0
+
+    follower = make_request("1", list(range(140)), 4, sha256)
+    computed_blocks, num_hit_tokens, _ = manager.get_computed_blocks(follower)
+    assert num_hit_tokens == 96
+    conv_blocks = _prefill_sparse_swa_in_chunks(
+        manager, follower, (44,), computed_blocks, num_hit=96
+    )
+    assert not conv_blocks[23].is_null
+
+
+def test_sparse_swa_load_backs_the_rows_before_its_hit():
+    manager = _sparse_swa_kv_cache_manager()
+    conv_manager = manager.coordinator.single_type_managers[1]
+    request = make_request("0", list(range(164)), 4, sha256)
+    free_blocks = manager.block_pool.get_num_free_blocks()
+    assert manager.allocate_slots(request, 100, num_external_computed_tokens=64)
+    conv_blocks = conv_manager.req_to_blocks[request.request_id]
+    backed = [i for i, block in enumerate(conv_blocks) if not block.is_null]
+    assert backed == [15, 39, 40]
+    num_full_attention_blocks = 11
+    assert free_blocks - manager.block_pool.get_num_free_blocks() == (
+        num_full_attention_blocks + len(backed)
+    )
+
+
+def test_kv_cache_manager_encapsulation_helpers():
+    null_blk = KVCacheBlock(block_id=0, is_null=True)
+    hashed_0 = KVCacheBlock(block_id=1)
+    hashed_0.set_block_hash(make_block_hash_with_group_id(BlockHash(b"h0"), 0))
+    unhashed_1 = KVCacheBlock(block_id=2)
+    hashed_2 = KVCacheBlock(block_id=3)
+    hashed_2.set_block_hash(make_block_hash_with_group_id(BlockHash(b"h2"), 1))
+    blocks = KVCacheBlocks(blocks=([null_blk, hashed_0, unhashed_1], [hashed_2]))
+    assert blocks.get_num_hashed_blocks_per_group() == (1, 1)
+
+    block_size = 16
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=block_size * 2,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float16,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                _mamba_layer(
+                    block_size=block_size * 2,
+                    shapes=((2, 2),),
+                    dtypes=(torch.float32,),
+                    enable_prefix_caching=True,
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+
+    initial_free = manager.get_num_free_blocks()
+    assert initial_free == 31
+    assert manager.hash_block_size == block_size
+    assert manager.group_block_sizes == (32, 32)
+    assert manager.enable_partial_hash_hits is True
+
+    req = make_request("r0", list(range(64)), block_size, sha256)
+    assert manager.get_request_remaining_blocks(req) > 0
+    allocated = manager.allocate_slots(req, 32)
+    assert allocated is not None
+    req.num_computed_tokens = 32
+    assert manager.get_num_free_blocks() < initial_free
+
+    fa_bid = manager.get_block_ids(req.request_id)[0][0]
+    assert manager.has_cached_block(req.block_hashes[1], 0) is True
+    assert manager.has_cached_block(BlockHash(b"missing"), 0) is False
+    assert manager.get_num_cached_tokens_per_group(req) == (32, 32)
+
+    # Deferred block return round-trip.
+    popped = manager.pop_blocks_for_free(req)
+    assert popped
+    manager.free_blocks(reversed(popped))
+    assert manager.get_num_free_blocks() == initial_free
+
+    # Block-ID refcount pinning round-trip.
+    manager.touch_block_ids([fa_bid])
+    assert manager.get_num_free_blocks() == initial_free - 1
+    manager.free_block_ids([fa_bid])
+    assert manager.get_num_free_blocks() == initial_free

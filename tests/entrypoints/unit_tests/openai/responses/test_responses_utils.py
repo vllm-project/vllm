@@ -8,6 +8,7 @@ import pytest
 from openai.types.responses import (
     CustomTool,
     FunctionTool,
+    NamespaceTool,
     ResponseCustomToolCall,
     ResponseToolSearchCall,
     ToolSearchTool,
@@ -25,6 +26,7 @@ from openai.types.responses.response_reasoning_item import (
 )
 
 from vllm.entrypoints.generate.base.protocol import FunctionCall
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.openai.responses.utils import (
     _construct_message_from_response_item,
     build_response_output_items,
@@ -36,6 +38,7 @@ from vllm.entrypoints.openai.responses.utils import (
     should_continue_final_message,
 )
 from vllm.exceptions import VLLMValidationError
+from vllm.tool_parsers.utils import custom_tool_parameters
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -294,14 +297,99 @@ class TestResponsesUtils:
 
 
 class TestCustomTools:
-    def test_custom_tool_call_output_item(self):
+    def test_custom_tools_are_rendered_as_function_shims(self):
+        grammar = {"type": "grammar", "syntax": "lark", "definition": 'start: "pwd"'}
+        request = ResponsesRequest.model_validate(
+            {
+                "input": "hi",
+                "tools": [
+                    {
+                        "type": "custom",
+                        "name": "emit_command",
+                        "description": "Emit a command.",
+                    },
+                    {
+                        "type": "custom",
+                        "name": "apply_patch",
+                        "description": "Edit files.",
+                        "format": grammar,
+                        "defer_loading": True,
+                    },
+                ],
+            }
+        )
+
+        custom, patched = request.tools
+        assert isinstance(custom, CustomTool)
+        assert isinstance(patched, CustomTool)
+        assert custom.format is None
+        assert patched.format is not None
+        assert patched.format.type == "grammar"
+
+        tool_dicts = construct_tool_dicts(request.template_tools(), request.tool_choice)
+        assert tool_dicts is not None
+        emit, patch = (tool["function"] for tool in tool_dicts)
+        assert [emit["name"], patch["name"]] == ["emit_command", "apply_patch"]
+        assert emit["description"] == "Emit a command."
+        assert patch["description"].startswith("Edit files.")
+        assert patch["defer_loading"] is True
+        assert grammar["definition"] in patch["description"]
+        for function in (emit, patch):
+            assert function["parameters"] == custom_tool_parameters()
+
+    def test_namespaced_custom_tool_is_rendered_as_function_shim(self):
+        grammar = {"type": "grammar", "syntax": "lark", "definition": 'start: "pwd"'}
+        request = ResponsesRequest.model_validate(
+            {
+                "input": [
+                    {
+                        "type": "additional_tools",
+                        "role": "developer",
+                        "tools": [
+                            {
+                                "type": "namespace",
+                                "name": "crm",
+                                "description": "CRM",
+                                "tools": [
+                                    {
+                                        "type": "custom",
+                                        "name": "lookup",
+                                        "format": grammar,
+                                        "defer_loading": True,
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+
+        [namespace] = request.tools
+        assert isinstance(namespace, NamespaceTool)
+
+        tool_dicts = construct_tool_dicts(request.template_tools(), request.tool_choice)
+        assert tool_dicts is not None
+        [lookup] = (tool["function"] for tool in tool_dicts)
+        assert lookup["name"] == "crm__lookup"
+        assert lookup["parameters"] == custom_tool_parameters()
+        assert lookup["defer_loading"] is True
+        assert grammar["definition"] in lookup["description"]
+
+    def test_custom_tool_call_output_items(self):
         tools = [
             CustomTool(type="custom", name="emit_command", format={"type": "text"}),
+            NamespaceTool(
+                type="namespace",
+                name="crm",
+                description="CRM",
+                tools=[CustomTool(type="custom", name="apply_patch")],
+            ),
             FunctionTool(
                 type="function", name="get_weather", parameters={}, strict=None
             ),
         ]
-        custom, function = build_response_output_items(
+        custom, namespaced, function = build_response_output_items(
             reasoning=None,
             content=None,
             tool_calls=[
@@ -309,18 +397,41 @@ class TestCustomTools:
                     id="call_1", name="emit_command", arguments='{"input": "pwd"}'
                 ),
                 FunctionCall(
-                    id="call_2", name="get_weather", arguments='{"city": "Paris"}'
+                    id="call_2",
+                    name="crm__apply_patch",
+                    arguments='{"input": "patch"}',
+                ),
+                FunctionCall(
+                    id="call_3", name="get_weather", arguments='{"city": "Paris"}'
                 ),
             ],
             tools=tools,
         )
         assert isinstance(custom, ResponseCustomToolCall)
-        assert (custom.call_id, custom.input) == ("call_1", "pwd")
+        assert (custom.call_id, custom.name, custom.namespace, custom.input) == (
+            "call_1",
+            "emit_command",
+            None,
+            "pwd",
+        )
         assert custom.id.startswith("ctc_")
+        assert isinstance(namespaced, ResponseCustomToolCall)
+        assert (
+            namespaced.call_id,
+            namespaced.name,
+            namespaced.namespace,
+            namespaced.input,
+        ) == ("call_2", "apply_patch", "crm", "patch")
         assert isinstance(function, ResponseFunctionToolCall)
         assert function.arguments == '{"city": "Paris"}'
 
-    def test_custom_tool_history_replays_through_function_shim(self):
+    @pytest.mark.parametrize(
+        ("namespace", "expected_name"),
+        [(None, "emit_command"), ("crm", "crm__emit_command")],
+    )
+    def test_custom_tool_history_replays_through_function_shim(
+        self, namespace, expected_name
+    ):
         messages = construct_chat_messages_with_tool_call(
             [
                 make_reasoning_item(content_text="Run pwd."),
@@ -329,6 +440,7 @@ class TestCustomTools:
                     id="ctc_1",
                     call_id="call_exec",
                     name="emit_command",
+                    namespace=namespace,
                     input='echo "hi"',
                 ),
                 {
@@ -348,7 +460,7 @@ class TestCustomTools:
                         "id": "call_exec",
                         "type": "function",
                         "function": {
-                            "name": "emit_command",
+                            "name": expected_name,
                             "arguments": '{"input": "echo \\"hi\\""}',
                         },
                     }
