@@ -183,14 +183,18 @@ class Mailbox:
             cache_modifier=_SCOPE_CM[a.space],
         )
 
-    def poll(self, specs, batch=POLL_MAX):
+    def poll(self, specs, batch=POLL_MAX, live=None):
         """Poll the pairs in `specs` (one space) until every tag is current; return
-        the value words."""
+        the value words. `live` (a traced bool a spec): a dead spec loads nothing,
+        reads zeros and is not waited for."""
         if const_expr(len(specs) == 0):
             return []
         if const_expr(len(specs) > batch):
-            return self.poll(specs[:batch], batch) + self.poll(specs[batch:], batch)
-        load_all, pending, unpack = self._batch(specs)
+            head, tail = (None, None) if live is None else (live[:batch], live[batch:])
+            return self.poll(specs[:batch], batch, head) + self.poll(
+                specs[batch:], batch, tail
+            )
+        load_all, pending, unpack = self._batch(specs, live)
         return unpack(_spin(load_all, pending))
 
     def poll_masked(self, specs, gap=1, limit=POLL_MAX):
@@ -257,7 +261,7 @@ class Mailbox:
         load_all, pending, unpack = self._batch(specs)
         return unpack(_spin(load_all, pending, first=first))
 
-    def _batch(self, specs):
+    def _batch(self, specs, live=None):
         spaces = {a.space for a, _, _ in specs}
         assert len(spaces) == 1, f"one poll batch spans {spaces}"
         cm = _SCOPE_CM[spaces.pop()]
@@ -266,25 +270,29 @@ class Mailbox:
 
         def load_all():
             words = []
-            for b, (_, i, n) in zip(bases, specs):
+            for k, (b, (_, i, n)) in enumerate(zip(bases, specs)):
                 w = fx.Vector(
                     bo.buffer_load(
-                        rsrc(b),
+                        rsrc(b, None if live is None else MASK_OOB),
                         fx.Int32(i) * 2,
                         vec_width=2 * n,
                         dtype=T.i32,
                         cache_modifier=cm,
+                        mask=None if live is None else live[k],
                     )
                 )
                 words += [w[e] for e in range(2 * n)]
             return fx.Vector.from_elements(words, fx.Int32)
 
-        nw = sum(2 * n for _, _, n in specs)
-
         def pending(v):
-            bad = v[1] != tag
-            for e in range_constexpr(3, nw, 2):
-                bad = bad | (v[e] != tag)
+            bad, e = None, 1
+            for k, (_, _, n) in enumerate(specs):
+                for _ in range(n):
+                    b = v[e] != tag
+                    if const_expr(live is not None):
+                        b = b & live[k]  # ty: ignore[not-subscriptable]
+                    bad = b if bad is None else bad | b
+                    e += 2
             return bad
 
         def unpack(v):
