@@ -1030,6 +1030,7 @@ pub(crate) async fn finalize_rendered_prompt_pre_expanded_raw(
     request: &ChatRequest,
     rendered: RenderedPrompt,
     info: Option<&MultimodalModelInfo>,
+    max_model_len: Option<usize>,
 ) -> Result<(Prompt, Option<Vec<PreExpandedMediaItem>>)> {
     let media_parts = extract_media_parts(request, rendered.media_order.as_deref())?;
     if media_parts.is_empty() {
@@ -1048,7 +1049,7 @@ pub(crate) async fn finalize_rendered_prompt_pre_expanded_raw(
         Prompt::TokenIds(token_ids) => token_ids,
     };
     let raw_items = info
-        .prepare_pre_expanded_raw_images(media_parts, &mut prompt_token_ids)
+        .prepare_pre_expanded_raw_images(media_parts, &mut prompt_token_ids, max_model_len)
         .instrument(mm_request_span(&request.request_id))
         .await?;
 
@@ -1457,13 +1458,20 @@ impl MultimodalModelInfo {
         Ok(())
     }
 
-    /// Fetch raw images, read only their headers to expand prompt placeholders
-    /// without decoding pixels or allocating tensors, and return wire-ready
-    /// [`PreExpandedMediaItem`] entries sorted by placeholder offset.
+    /// Fetch raw images, expand their prompt placeholders, and return
+    /// wire-ready [`PreExpandedMediaItem`] entries sorted by placeholder
+    /// offset.
+    ///
+    /// Placeholders are planned from image headers when the model allows it,
+    /// and otherwise by full preprocessing whose tensors are dropped; see
+    /// [`Self::plan_pre_expanded_images`]. `max_model_len` sizes images the
+    /// way [`Self::prepare_multimodal`] does, so it must match the worker's
+    /// for models whose image size depends on the token budget.
     pub(crate) async fn prepare_pre_expanded_raw_images(
         &self,
         media_parts: Vec<MediaContentPart>,
         prompt_token_ids: &mut Vec<u32>,
+        max_model_len: Option<usize>,
     ) -> Result<Vec<PreExpandedMediaItem>> {
         if media_parts.is_empty() {
             return Ok(Vec::new());
@@ -1503,15 +1511,12 @@ impl MultimodalModelInfo {
                 }
             }
         }
-        if !self.supports_lightweight_image_expansion() {
-            return Err(Error::UnsupportedMultimodalContent(
-                "lightweight image pre-expansion is not supported for this model",
-            ));
-        }
 
+        let vision_context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
         let fetched = self.fetch_raw_media(media_parts, None).await?;
         debug_assert!(fetched.videos.is_empty() && fetched.audios.is_empty());
-        let (prepared, raw_and_hashes) = self.plan_pre_expanded_images(fetched.images).await?;
+        let (prepared, raw_and_hashes) =
+            self.plan_pre_expanded_images(fetched.images, vision_context).await?;
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &[prepared])?;
         let media_ranges = ranges.remove(&Modality::Image).unwrap_or_default();
         if media_ranges.len() != raw_and_hashes.len() || media_ranges.len() != part_meta.len() {
@@ -2485,6 +2490,63 @@ mod tests {
         // Python's tiler does, and the length check refuses the prompt
         // downstream.
         assert_eq!(prepare(&info, &cache, Some(100)).await, (254, 1008));
+    }
+
+    /// A Nemotron image planned on a remote frontend by full preprocessing
+    /// gets the grid the worker computes under the same token budget, so the
+    /// worker accepts its placeholder; under a different budget the grids
+    /// differ and the worker rejects it.
+    #[tokio::test]
+    async fn nemotron_pre_expanded_image_matches_the_worker_under_a_binding_budget() {
+        let info = nemotron_omni_info();
+        let mut tokens = vec![11; 100];
+        tokens.push(1018);
+        // 303 tokens left beside the text: the grid shrinks to 30x38.
+        let items = info
+            .prepare_pre_expanded_raw_images(vec![png_640x480()], &mut tokens, Some(403))
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].placeholder.length, 287);
+        assert_eq!(tokens.len(), 100 + 287);
+
+        let raw = |item: &PreExpandedMediaItem| PreExpandedRawMedia {
+            part: MediaContentPart::ImageData {
+                data: item.bytes.to_vec(),
+                mime_type: item.mime_type.clone(),
+                uuid: None,
+                detail: None,
+            },
+            placeholder: item.placeholder.clone(),
+            expected_mm_hash: Some(item.mm_hash.clone()),
+        };
+        let mut features = Vec::new();
+        info.append_pre_expanded_raw(
+            &mut features,
+            vec![raw(&items[0])],
+            &tokens,
+            ModelDtype::Float32,
+            Some(403),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(features.len(), 1);
+        assert_eq!(features[0].mm_position, items[0].placeholder);
+
+        // Without a budget the worker keeps the full 30x40 grid.
+        let err = info
+            .append_pre_expanded_raw(
+                &mut Vec::new(),
+                vec![raw(&items[0])],
+                &tokens,
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.kind().is_invalid_request(), "{err:?}");
     }
 
     /// One flat preprocessing batch is split into per-image engine items,
@@ -3910,19 +3972,19 @@ mod tests {
         raw
     }
 
-    /// Lightweight header-only image expansion covers every registered spec in
-    /// the multimodal registry (both in-repo overrides and `llm-multimodal`):
-    /// - every allowlisted image spec matches full pixel preprocessing bit-for-bit
-    ///   on `prompt_token_ids`, placeholder ranges (`offset`, `length`, `is_embed`),
-    ///   and `mm_hash` across PNG, rectangular PNG, EXIF-rotated JPEG, and
-    ///   `ImageDetail::{Low, High, Auto}`;
-    /// - every unsupported image spec (plus `llava` with the Pixtral tower) is
-    ///   cleanly rejected with `InvalidRequest`;
+    /// Pre-expanded image planning covers every registered spec in the
+    /// multimodal registry (both in-repo overrides and `llm-multimodal`):
+    /// - every image spec matches full pixel preprocessing bit-for-bit on
+    ///   `prompt_token_ids`, placeholder ranges (`offset`, `length`,
+    ///   `is_embed`), and `mm_hash` across PNG, rectangular PNG, EXIF-rotated
+    ///   JPEG, and `ImageDetail::{Low, High, Auto}`;
+    /// - allowlisted specs are planned from headers, and the rest (plus `llava`
+    ///   with the Pixtral tower) by full preprocessing;
     /// - audio-only specs have no image support;
     /// - adding a new spec to `llm-multimodal` or `vllm-chat` fails this test
     ///   until it is explicitly verified and classified.
     #[tokio::test]
-    async fn lightweight_pre_expanded_images_match_full_preprocessing_for_all_registered_specs() {
+    async fn pre_expanded_images_match_full_preprocessing_for_all_registered_specs() {
         use std::collections::BTreeSet;
 
         use super::cache::TEST_PNG_BASE64;
@@ -3930,7 +3992,7 @@ mod tests {
         let rect_png = solid_png(112, 56);
         let rotated_jpeg = jpeg_with_exif_orientation(96, 32, 6);
 
-        let supported_models: Vec<(&'static str, MultimodalModelInfo)> = vec![
+        let header_only_models: Vec<(&'static str, MultimodalModelInfo)> = vec![
             ("deepseek_v41", deepseek_v41_info()),
             (
                 "gemma4",
@@ -3989,6 +4051,7 @@ mod tests {
                     TestTokenizer::new().with_regular_token("<|media_pad|>", 163_605),
                 ),
             ),
+            ("kimi_k3", kimi_k3_info()),
             (
                 "llava",
                 test_info(
@@ -4099,8 +4162,7 @@ mod tests {
                 .with_regular_token("[IMG_BREAK]", 1012)
                 .with_regular_token("[IMG_END]", 1013),
         );
-        let unsupported_image_models: Vec<(&'static str, MultimodalModelInfo)> = vec![
-            ("kimi_k3", kimi_k3_info()),
+        let full_preprocessing_models: Vec<(&'static str, MultimodalModelInfo)> = vec![
             ("llama4", llama4_info()),
             ("nemotron_vl", nemotron_omni_info()),
             ("nemotron_vl_tiled", nemotron_vl_tiled_info),
@@ -4113,13 +4175,16 @@ mod tests {
         let registered: BTreeSet<&'static str> =
             models::test_helpers::builtin().all_spec_names().into_iter().collect();
         let mut accounted: BTreeSet<&'static str> = BTreeSet::new();
-        for &(name, _) in &supported_models {
-            assert!(accounted.insert(name), "duplicate supported spec `{name}`");
-        }
-        for &(name, _) in &unsupported_image_models {
+        for &(name, _) in &header_only_models {
             assert!(
                 accounted.insert(name),
-                "duplicate unsupported spec `{name}`"
+                "duplicate header-only spec `{name}`"
+            );
+        }
+        for &(name, _) in &full_preprocessing_models {
+            assert!(
+                accounted.insert(name),
+                "duplicate full-preprocessing spec `{name}`"
             );
         }
         for &name in audio_only_specs {
@@ -4127,7 +4192,7 @@ mod tests {
         }
         assert_eq!(
             accounted, registered,
-            "every registered multimodal spec must be verified for lightweight image expansion"
+            "every registered multimodal spec must be verified for pre-expanded images"
         );
 
         let parts = vec![
@@ -4151,12 +4216,24 @@ mod tests {
             },
         ];
 
-        for (expected_spec, info) in &supported_models {
+        let models = header_only_models
+            .into_iter()
+            .map(|(name, info)| (name, info, true))
+            .chain(full_preprocessing_models.into_iter().map(|(name, info)| (name, info, false)))
+            // Allowlisted by spec name, but the header-only plan reports
+            // `InvalidPreprocessedField`, so it falls back too.
+            .chain(std::iter::once(("llava", llava_pixtral_info, true)));
+        for (expected_spec, info, allowlisted) in models {
             let image = info
                 .image
                 .as_ref()
                 .unwrap_or_else(|| panic!("{expected_spec}: expected image support"));
-            assert_eq!(image.spec.raw.name(), *expected_spec);
+            assert_eq!(image.spec.raw.name(), expected_spec);
+            assert_eq!(
+                info.supports_lightweight_image_expansion(),
+                allowlisted,
+                "{expected_spec}: header-only allowlist"
+            );
             let marker = &image.placeholder.marker_token_ids;
             let mut base_tokens = vec![10];
             base_tokens.extend_from_slice(marker);
@@ -4180,9 +4257,9 @@ mod tests {
 
             let mut light_tokens = base_tokens;
             let light_items = info
-                .prepare_pre_expanded_raw_images(parts.clone(), &mut light_tokens)
+                .prepare_pre_expanded_raw_images(parts.clone(), &mut light_tokens, Some(8192))
                 .await
-                .unwrap_or_else(|e| panic!("{expected_spec} lightweight prepare failed: {e}"));
+                .unwrap_or_else(|e| panic!("{expected_spec} pre-expanded prepare failed: {e}"));
 
             assert_eq!(
                 light_tokens, full_tokens,
@@ -4215,34 +4292,6 @@ mod tests {
                 full_features[2].mm_hash.as_deref()
             );
         }
-
-        let single_png = vec![MediaContentPart::ImageUrl {
-            url: Arc::new(format!("data:image/png;base64,{TEST_PNG_BASE64}")),
-            detail: None,
-            uuid: None,
-            max_long_side_pixel: None,
-        }];
-        for (expected_spec, info) in unsupported_image_models
-            .into_iter()
-            .chain(std::iter::once(("llava", llava_pixtral_info)))
-        {
-            let image = info
-                .image
-                .as_ref()
-                .unwrap_or_else(|| panic!("{expected_spec}: expected image support"));
-            assert_eq!(image.spec.raw.name(), expected_spec);
-            let mut tokens = vec![1];
-            tokens.extend_from_slice(&image.placeholder.marker_token_ids);
-            tokens.push(2);
-            let err = info
-                .prepare_pre_expanded_raw_images(single_png.clone(), &mut tokens)
-                .await
-                .unwrap_err();
-            assert!(
-                err.kind().is_invalid_request(),
-                "{expected_spec}: expected InvalidRequest, got {err:?}"
-            );
-        }
     }
 
     #[tokio::test]
@@ -4267,7 +4316,7 @@ mod tests {
         ] {
             let mut tokens = vec![1, QWEN3_IMAGE_PAD_ID, 2];
             let err = qwen
-                .prepare_pre_expanded_raw_images(vec![part], &mut tokens)
+                .prepare_pre_expanded_raw_images(vec![part], &mut tokens, None)
                 .await
                 .expect_err("unsupported pre-expanded media option must be rejected");
             assert!(err.kind().is_invalid_request(), "{err:?}");

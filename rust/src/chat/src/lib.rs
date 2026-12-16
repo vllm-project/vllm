@@ -87,8 +87,8 @@ pub struct ChatRequestProcessor {
     /// requests are rejected without one unless pre-expanded raw media mode is
     /// enabled.
     model_dtype: Option<ModelDtype>,
-    /// Whether multimodal requests without `model_dtype` use lightweight
-    /// header-only pre-expansion and forward raw media bytes to a remote `Llm`.
+    /// Whether multimodal requests without `model_dtype` expand image
+    /// placeholders locally and forward raw media bytes to a remote `Llm`.
     prefers_pre_expanded_raw_media: bool,
     /// Effective runtime context length. Absent for render-only frontends
     /// without a configured `--max-model-len`.
@@ -162,8 +162,8 @@ impl ChatRequestProcessor {
         self
     }
 
-    /// Enable lightweight header-only multimodal pre-expansion for remote
-    /// `Llm` implementations that forward raw bytes instead of pixel tensors.
+    /// Enable local image placeholder expansion for remote `Llm`
+    /// implementations that forward raw bytes instead of pixel tensors.
     pub fn with_prefers_pre_expanded_raw_media(mut self, enabled: bool) -> Self {
         self.prefers_pre_expanded_raw_media = enabled;
         self
@@ -203,6 +203,7 @@ impl ChatRequestProcessor {
                     request,
                     rendered,
                     self.backend.multimodal_model_info(),
+                    self.max_model_len,
                 )
                 .await?;
                 Ok((prompt, None, raw_items))

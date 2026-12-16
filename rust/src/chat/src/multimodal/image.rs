@@ -121,11 +121,12 @@ impl MultimodalModelInfo {
     /// Explicit allowlist of specs verified against full pixel preprocessing in
     /// the exhaustive multimodal registry parity test. Excluded specs either
     /// need `model_specific` tensors from full preprocessing (`llama4`,
-    /// `step3_vl`), depend on the request token budget (`nemotron_vl`,
-    /// `nemotron_vl_tiled`), or expect `(width, height)` in `item_sizes`
-    /// (`kimi_k3`). Under `llava`, checkpoints using the Pixtral vision tower
-    /// require `model_specific["image_sizes"]` and are rejected cleanly via
-    /// `InvalidPreprocessedField` in [`Self::plan_pre_expanded_images`].
+    /// `step3_vl`) or depend on the request token budget (`nemotron_vl`,
+    /// `nemotron_vl_tiled`). Under `llava`, checkpoints using the Pixtral
+    /// vision tower require `model_specific["image_sizes"]`, which the
+    /// header-only plan detects via `InvalidPreprocessedField`. Images of
+    /// excluded models are still planned, by full preprocessing; see
+    /// [`Self::plan_pre_expanded_images`].
     // TODO: use a processor/spec capability flag once llm-multimodal exposes one.
     pub(super) fn supports_lightweight_image_expansion(&self) -> bool {
         let Some(image) = &self.image else {
@@ -140,6 +141,7 @@ impl MultimodalModelInfo {
                 | "inkling"
                 | "inkling2"
                 | "kimi_k25"
+                | "kimi_k3"
                 | "llava"
                 | "llava_next"
                 | "minimax_m3"
@@ -151,9 +153,15 @@ impl MultimodalModelInfo {
         )
     }
 
-    /// Read image headers only (no pixel decoding or tensor allocation),
-    /// compute exact placeholder replacements, and return the prepared media
-    /// alongside each image's encoded bytes and `content:<blake3>` hash.
+    /// Compute exact placeholder replacements for fetched images and return
+    /// the prepared media alongside each image's encoded bytes and
+    /// `content:<blake3>` hash.
+    ///
+    /// Images of models in [`Self::supports_lightweight_image_expansion`] are
+    /// planned from their headers alone, without decoding pixels or
+    /// allocating tensors. Other models' images are fully preprocessed with
+    /// `preprocessing_context`, exactly as the worker will, and only the
+    /// resulting replacements are kept.
     #[tracing::instrument(
         name = "mm_stage",
         target = MM_STAGE_TARGET,
@@ -163,16 +171,12 @@ impl MultimodalModelInfo {
     pub(super) async fn plan_pre_expanded_images(
         &self,
         sources: Vec<(RawMediaInput<ImageSource, ImageFetchConfig>, String)>,
+        preprocessing_context: VisionPreprocessingContext,
     ) -> Result<(PreparedMedia, Vec<(bytes::Bytes, String)>)> {
         let support = self
             .image
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Image))?;
-        if !self.supports_lightweight_image_expansion() {
-            return Err(Error::UnsupportedMultimodalContent(
-                "lightweight image pre-expansion is not supported for this model",
-            ));
-        }
 
         let frames = futures::future::try_join_all(
             sources
@@ -180,35 +184,18 @@ impl MultimodalModelInfo {
                 .map(|(input, key)| async move { self.decode_image_input(input, &key).await }),
         )
         .await?;
+        let raw_and_hashes: Vec<_> = frames
+            .iter()
+            .map(|frame| (frame.raw_bytes.clone(), format!("content:{}", frame.hash)))
+            .collect();
 
-        let mut feature_token_counts = Vec::with_capacity(frames.len());
-        let mut item_sizes = Vec::with_capacity(frames.len());
-        let mut raw_and_hashes = Vec::with_capacity(frames.len());
-        for frame in &frames {
-            let size = frame.size();
-            let tokens = support.processor.calculate_num_tokens(size.width, size.height)?;
-            feature_token_counts.push(tokens);
-            item_sizes.push((size.height, size.width));
-            raw_and_hashes.push((frame.raw_bytes.clone(), format!("content:{}", frame.hash)));
-        }
-
-        let synthetic = PreprocessedEncoderInputs {
-            encoder_input: ndarray::ArrayD::<f32>::zeros(vec![0]).into(),
-            feature_token_counts,
-            item_sizes,
-            model_specific: HashMap::new(),
-        };
-        let replacements: Vec<PromptReplacement> = match support
-            .spec
-            .prompt_replacements_for(&self.context, &synthetic)
-        {
-            Ok(replacements) => replacements,
-            Err(Error::MultimodalSpec(ModelRegistryError::InvalidPreprocessedField { .. })) => {
-                return Err(Error::UnsupportedMultimodalContent(
-                    "lightweight image pre-expansion is not supported for this model",
-                ));
+        let replacements = match self.plan_images_from_headers(support, &frames)? {
+            Some(replacements) => replacements,
+            None => {
+                let preprocessed =
+                    self.preprocess_images(support, &frames, preprocessing_context).await?;
+                support.spec.prompt_replacements_for(&self.context, &preprocessed)?
             }
-            Err(error) => return Err(error),
         };
         if replacements.len() != raw_and_hashes.len() {
             return Err(multimodal!(
@@ -225,5 +212,42 @@ impl MultimodalModelInfo {
             Vec::new(),
         );
         Ok((prepared, raw_and_hashes))
+    }
+
+    /// Placeholder replacements for `frames` from their header dimensions
+    /// alone, or `None` when this model needs full preprocessing to know them.
+    fn plan_images_from_headers(
+        &self,
+        support: &VisionModalitySupport,
+        frames: &[Arc<ImageFrame>],
+    ) -> Result<Option<Vec<PromptReplacement>>> {
+        if !self.supports_lightweight_image_expansion() {
+            return Ok(None);
+        }
+        let mut feature_token_counts = Vec::with_capacity(frames.len());
+        let mut item_sizes = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let size = frame.size();
+            feature_token_counts
+                .push(support.processor.calculate_num_tokens(size.width, size.height)?);
+            // `(width, height)`, as `DynamicImage::dimensions` reports them
+            // and as the processors whose replacements read the size (e.g.
+            // MoonViT for Kimi-K3) emit it.
+            item_sizes.push((size.width, size.height));
+        }
+
+        let synthetic = PreprocessedEncoderInputs {
+            encoder_input: ndarray::ArrayD::<f32>::zeros(vec![0]).into(),
+            feature_token_counts,
+            item_sizes,
+            model_specific: HashMap::new(),
+        };
+        match support.spec.prompt_replacements_for(&self.context, &synthetic) {
+            Ok(replacements) => Ok(Some(replacements)),
+            Err(Error::MultimodalSpec(ModelRegistryError::InvalidPreprocessedField { .. })) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
