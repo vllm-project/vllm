@@ -107,15 +107,6 @@ class EkaMixer2RMSNormGated(Mixer2RMSNormGated):
         # Runs inside the opaque mamba_mixer2 op, so forward_native is never compiled.
         return True
 
-    def forward_native(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        input_dtype = x.dtype
-        x = x.float() * nn.functional.silu(gate.float())
-        *prefix_dims, hidden_dim = x.shape
-        x = x.view(*prefix_dims, hidden_dim // self.group_size, self.group_size)
-        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
-        x = x.view(*prefix_dims, hidden_dim)
-        return (self.weight.float() * x).to(input_dtype)
-
     def forward_cuda(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         return rms_norm_gated(
             x,

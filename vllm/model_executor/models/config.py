@@ -1114,6 +1114,8 @@ class EkaV1ForCausalLMConfig(VerifyAndUpdateConfig):
             # kv_lora_rank=512 (head_size=576). Eka uses 256 + 64 = 320, which
             # TRITON_MLA supports directly.
             attention_config.backend = AttentionBackendEnum.TRITON_MLA
+
+
 class Inkling2Config(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
