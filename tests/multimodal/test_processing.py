@@ -20,7 +20,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.inputs import MultiModalFieldConfig, batched_tensors_equal
-from vllm.multimodal.parse import MultiModalDataParser
+from vllm.multimodal.parse import MultiModalDataParser, VideoProcessorItems
 from vllm.multimodal.processing.context import (
     BaseProcessingInfo,
     InputProcessingContext,
@@ -1766,6 +1766,66 @@ def test_epd_video_declaration_enables_partition_and_cache_keys(
     changed = run([0, 1], [values[0] + 8, values[1]])
     assert changed["mm_hashes"]["video"][0] != parent["mm_hashes"]["video"][0]
     assert changed["mm_hashes"]["video"][1] == parent["mm_hashes"]["video"][1]
+
+
+class _StubItemCache:
+    def __init__(self, cached: list[bool]) -> None:
+        self._cached = cached
+
+    def is_cached(self, mm_hashes):
+        return self._cached
+
+
+class _StubCacheProcessor:
+    def __init__(self) -> None:
+        parser = MultiModalDataParser()
+
+        class Info:
+            def parse_mm_data(self, mm_data, *, validate=True):
+                return parser.parse_mm_data(mm_data)
+
+        self.info = Info()
+
+
+def test_partial_cache_miss_keeps_video_metadata():
+    """A partially cached request must keep the loader metadata of the videos
+    that are rebuilt from their frames."""
+    parser = MultiModalDataParser()
+    frames = np.zeros((2, 8, 8, 3), dtype=np.uint8)
+    metadata = [
+        {
+            "fps": 2.0,
+            "duration": 1.0,
+            "total_num_frames": 2,
+            "frames_indices": [0, 1],
+            "video_backend": "opencv",
+        },
+        {
+            "fps": 5.0,
+            "duration": 0.8,
+            "total_num_frames": 4,
+            "frames_indices": [0, 3, 7, 9],
+            "video_backend": "opencv",
+        },
+    ]
+    items = parser.parse_mm_data({"video": [(frames, m) for m in metadata]})
+    video_items = items["video"]
+    assert isinstance(video_items, VideoProcessorItems)
+    assert video_items.metadata == metadata
+
+    processor = _StubCacheProcessor()
+
+    _, missing = BaseMultiModalProcessor._get_cache_missing_items(
+        processor,
+        _StubItemCache([True, False]),
+        items,
+        {"video": ["hash-0", "hash-1"]},
+    )
+
+    assert missing["video"].get_count() == 1
+    missing_video = missing["video"]
+    assert isinstance(missing_video, VideoProcessorItems)
+    assert missing_video.metadata == [metadata[1]]
 
 
 def test_processor_inputs_hashes_partial_uuids():
