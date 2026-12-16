@@ -113,7 +113,7 @@ class NCCLWeightTransferInitInfo(WeightTransferInitInfo):
     default with weight updates) and run without EPLB; init refuses otherwise."""
     metadata: list[tuple[str, str, list[int]]] | None = None
     """(name, dtype name, shape) of every tensor the trainer sends; required
-    with `use_load_plan`."""
+    with `use_load_plan`, where every update must send all of them."""
 
     def __post_init__(self) -> None:
         _ = self.nccl_unique_id_bytes

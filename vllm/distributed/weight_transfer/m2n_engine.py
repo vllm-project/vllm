@@ -466,10 +466,6 @@ class M2NWeightTransferEngine(
                 dst = plan_destination(
                     placement, plan.get_dest(meta.name), meta, mesh, worker
                 )
-                dst.loaded = tuple(
-                    f"{write.module}.{write.tensor}" if write.module else write.tensor
-                    for write in plan.entries[meta.name].writes or ()
-                )
                 destinations.append(dst)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
@@ -530,8 +526,6 @@ class M2NWeightTransferEngine(
             if self._plan is not None:
                 raise
             preflight_error = f"{type(exc).__name__}: {exc}"
-
-        from vllm.model_executor.model_loader.reload.direct import mark_loaded
 
         if self._plan is None:
             # The first update plans against the model `start_weight_update`
@@ -614,8 +608,6 @@ class M2NWeightTransferEngine(
                         event.record(stream)
                         fallbacks[index] = (buffer, event)
                     else:
-                        for target in destination.loaded:
-                            mark_loaded(self.model, target)
                         processed += 1
                 issued.add(index)
                 while next_consume is not None and next_consume in issued:
@@ -644,6 +636,9 @@ class M2NWeightTransferEngine(
                     "model.load_weights did not consume the complete M2N update"
                 )
             self._next_parameter_index += processed
+            self._plan.mark_delivered(
+                self.model, (self._metas[index].name for index in indices)
+            )
         except BaseException:
             if transfer_started:
                 # Buffers and the suspended iterator outlive communicator abort.
