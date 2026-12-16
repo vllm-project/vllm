@@ -303,8 +303,8 @@ impl ChatRenderer for FakeChatBackend {
         }
 
         let mut prompt = String::new();
-        if !request.tools().is_empty() {
-            let names = request.tools().iter().map(|tool| tool.name.as_str());
+        if !request.listed_tools().is_empty() {
+            let names = request.listed_tools().iter().map(|tool| tool.name.as_str());
             prompt.push_str(&format!("tools: {}\n", names.collect::<Vec<_>>().join(",")));
         }
         for message in &request.messages {

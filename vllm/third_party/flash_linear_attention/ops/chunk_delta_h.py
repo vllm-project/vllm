@@ -10,6 +10,7 @@
 
 import torch
 
+from vllm import envs
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
@@ -26,6 +27,15 @@ if torch.version.hip:
     _CHUNK_DELTA_H_NUM_STAGES = [1] if on_gfx1250() else [2, 3]
 else:
     _CHUNK_DELTA_H_NUM_STAGES = [2, 3, 4]
+
+
+def _prune_configs(configs, named_args, **kwargs):
+    # Batch invariance: on sm100, num_warps=4 and num_warps=2 use different
+    # MMA instructions that round differently. Cold prefills and prefix-cache
+    # hits get separate autotune keys, so each could pick a different one.
+    if envs.VLLM_BATCH_INVARIANT:
+        return [c for c in configs if c.num_warps == 4]
+    return configs
 
 
 @triton.heuristics(
@@ -47,6 +57,7 @@ else:
         for BV in [32, 64]
     ],
     key=["H", "K", "V", "BT"],
+    prune_configs_by={"early_config_prune": _prune_configs},
     use_cuda_graph=use_cuda_graph,
 )
 @triton.jit(

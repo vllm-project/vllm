@@ -158,6 +158,7 @@ InTreeMoEBackend = Literal[
     "emulation",
     "rdna3",
     "rdna3_int4_int8",
+    "rdna_hybrid",
 ]
 # Out-of-tree platforms add names via `Platform.get_moe_backends`.
 MoEBackend = InTreeMoEBackend | str
@@ -314,7 +315,6 @@ LinearBackend = Literal[
     "machete",
     "fbgemm",
     "conch",
-    "exllama",
     "emulation",
     "xpu",
     "xpu_woq",
@@ -445,6 +445,14 @@ class KernelConfig:
     models, hardware and parallel layouts support it is model-specific; an
     unsupported deployment is refused at startup."""
 
+    monokernel_tp_experts: bool = False
+    """Ergo on ROCm with `monokernel`: run the routed experts tensor-parallel
+    inside the launch (every rank works every picked expert on its slice of the
+    weights) instead of expert-parallel, at the decode widths of at most 15
+    tokens. This evens out the ranks' expert work, at the cost of a second,
+    sliced copy of the routed experts on every rank, taken from the KV cache:
+    their size divided by the TP size, about 67 GiB a GPU for Ergo at TP8."""
+
     amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
     """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see
     `AmdKernelsConfig`."""
@@ -499,6 +507,9 @@ class KernelConfig:
       on RDNA3/RDNA3.5 (ROCm gfx11) for up to 64 tokens, Triton WNA16
       otherwise; auto-selected for `quantization_config.moe.activation`
       `int8_per_group_32`
+    - "rdna_hybrid": Use the hybrid W4A16 kernels, HIP skinny GEMM for decode
+      and Triton for prefill (ROCm gfx115x only, symmetric int4 with
+      group size 128)
     - "hpc": Use HPC kernels (FP8 and Hopper only)
     - "emulation": use BF16/FP16 GEMM, dequantizing weights and
                    running QDQ on activations.
@@ -573,7 +584,6 @@ class KernelConfig:
     - "machete": Use Machete kernels (mixed-precision)
     - "fbgemm": Use FBGEMM kernels
     - "conch": Use Conch mixed-precision kernels
-    - "exllama": Use Exllama mixed-precision kernels
     - "emulation": Use slow dequant-to-BF16 emulation (for testing only)
     - "xpu": Use XPU kernels
     - "xpu_woq": Use XPU kernels for weight-only quantization (e.g. W8A16)

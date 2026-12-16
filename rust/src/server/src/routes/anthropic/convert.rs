@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 use thiserror_ext::AsReport as _;
 use vllm_chat::{
@@ -11,10 +13,10 @@ use vllm_chat::{
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
 use super::types::{
-    AssistantContent, AssistantInputBlock, ClientTool, ImageSource, InputMessage, MessagesInput,
-    MessagesRequest, OutputConfig, OutputEffort, OutputFormat, TextBlock, TextContent,
-    ThinkingConfig, ToolChoice, ToolChoiceKind, ToolResultBlock, ToolResultContent, UserContent,
-    UserInputBlock,
+    AddedTool, AssistantContent, AssistantInputBlock, ClientTool, ImageSource, InputMessage,
+    MessagesInput, MessagesRequest, OutputConfig, OutputEffort, OutputFormat, SystemBlock,
+    SystemContent, TextBlock, TextContent, ThinkingConfig, ToolChoice, ToolChoiceKind,
+    ToolResultBlock, ToolResultContent, UserContent, UserInputBlock,
 };
 use super::validate::{validate_messages_input, validate_messages_request};
 use crate::error::{ApiError, chat_request_error, invalid_request};
@@ -103,10 +105,18 @@ pub(super) fn prepare_chat_request(
             messages.push(ChatMessage::system(text));
         }
     }
+    let mut additions = Vec::new();
     for message in input.messages {
-        append_message(&mut messages, message);
+        append_message(&mut messages, &mut additions, message);
     }
-    let tool_context = resolve_tool_context(&messages, input.tools, input.tool_choice)?;
+    let tools = input
+        .tools
+        .unwrap_or_default()
+        .into_iter()
+        .map(ChatTool::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
+    let tools = apply_tool_additions(&mut messages, tools, additions)?;
+    let tool_context = resolve_tool_context(&messages, tools, input.tool_choice)?;
     // A final turn that calls tools is closed history: continuing it cuts the
     // prompt after its text and drops the calls.
     let continuation = matches!(messages.last(), Some(ChatMessage::Assistant { content })
@@ -146,16 +156,77 @@ pub(super) fn prepare_chat_request(
     })
 }
 
+/// Move each added tool to the message that adds it, and return the tools left
+/// at the request level.
+///
+/// A name has one definition, the latest, so an addition takes the tool away
+/// from wherever it was declared before. Naming a tool that is already loaded
+/// changes nothing.
+fn apply_tool_additions(
+    messages: &mut Vec<ChatMessage>,
+    tools: Vec<ChatTool>,
+    additions: Vec<(usize, AddedTool)>,
+) -> Result<Vec<ChatTool>, ApiError> {
+    if additions.is_empty() {
+        return Ok(tools);
+    }
+
+    // Each tool with the index of its message, in declaration order, and the
+    // position of each name's definition in that list.
+    let mut latest: HashMap<_, _> =
+        tools.iter().enumerate().map(|(slot, tool)| (tool.name.clone(), slot)).collect();
+    let mut declared: Vec<_> = tools.into_iter().map(|tool| Some((None, tool))).collect();
+    for (message_index, added) in additions {
+        let mut tool = match added {
+            AddedTool::ToolReference { name } => {
+                let Some(&slot) = latest.get(&name) else {
+                    return Err(invalid_request!(
+                        param = "messages",
+                        "tool_addition references tool '{name}', which is not declared in tools"
+                    ));
+                };
+                match declared[slot].take_if(|(_, tool)| tool.defer_loading == Some(true)) {
+                    Some((_, tool)) => tool,
+                    None => continue,
+                }
+            }
+            AddedTool::ToolDefinition { definition } => {
+                let tool = ChatTool::try_from(definition)?;
+                if let Some(&slot) = latest.get(&tool.name) {
+                    declared[slot] = None;
+                }
+                tool
+            }
+        };
+        tool.defer_loading = None;
+        latest.insert(tool.name.clone(), declared.len());
+        declared.push(Some((Some(message_index), tool)));
+    }
+
+    let mut request_tools = Vec::new();
+    for (message_index, tool) in declared.into_iter().flatten() {
+        let Some(message_index) = message_index else {
+            request_tools.push(tool);
+            continue;
+        };
+        let ChatMessage::Developer { tools, .. } = &mut messages[message_index] else {
+            unreachable!("only system messages add tools");
+        };
+        tools.get_or_insert_default().push(tool);
+    }
+    // A message without text is empty once its additions changed nothing or
+    // moved to a later message.
+    messages.retain(|message| {
+        !matches!(message, ChatMessage::Developer { content, tools: None } if content.is_empty())
+    });
+    Ok(request_tools)
+}
+
 fn resolve_tool_context(
     messages: &[ChatMessage],
-    tools: Option<Vec<ClientTool>>,
+    tools: Vec<ChatTool>,
     tool_choice: Option<ToolChoice>,
 ) -> Result<ResolvedToolContext, ApiError> {
-    let tools = tools
-        .unwrap_or_default()
-        .into_iter()
-        .map(ChatTool::try_from)
-        .collect::<Result<Vec<_>, _>>()?;
     let (tool_choice, parallel) = match tool_choice {
         Some(choice) => (
             Some(match choice.kind {
@@ -184,10 +255,32 @@ impl MessagesInput {
     }
 }
 
-fn append_message(messages: &mut Vec<ChatMessage>, message: InputMessage) {
+/// Append `message`, and to `additions` the tools it adds with its index.
+fn append_message(
+    messages: &mut Vec<ChatMessage>,
+    additions: &mut Vec<(usize, AddedTool)>,
+    message: InputMessage,
+) {
     match message {
         InputMessage::System { content } => {
-            messages.push(ChatMessage::developer(content.into_content(), None));
+            let content = match content {
+                SystemContent::Text(text) => ChatContent::Text(text),
+                SystemContent::Blocks(blocks) => {
+                    let mut parts = Vec::new();
+                    for block in blocks {
+                        match block {
+                            SystemBlock::Text { text, .. } => {
+                                parts.push(ChatContentPart::text(text))
+                            }
+                            SystemBlock::ToolAddition { tool, .. } => {
+                                additions.push((messages.len(), tool))
+                            }
+                        }
+                    }
+                    parts_to_content(parts)
+                }
+            };
+            messages.push(ChatMessage::developer(content, None));
         }
         InputMessage::Assistant { content } => messages.push(match content {
             AssistantContent::Text(text) => ChatMessage::assistant_text(text),
@@ -372,16 +465,20 @@ impl TextContent {
             }
         }
     }
+}
 
-    fn into_content(self) -> ChatContent {
+impl SystemContent {
+    /// Strip leading billing header lines and return whether content remains.
+    fn strip_billing_headers(&mut self) -> bool {
         match self {
-            Self::Text(text) => ChatContent::Text(text),
-            Self::Blocks(blocks) => parts_to_content(
-                blocks
-                    .into_iter()
-                    .map(|TextBlock::Text { text, .. }| ChatContentPart::text(text))
-                    .collect(),
-            ),
+            Self::Text(text) => strip_billing_header_line(text),
+            Self::Blocks(blocks) => {
+                blocks.retain_mut(|block| match block {
+                    SystemBlock::Text { text, .. } => strip_billing_header_line(text),
+                    SystemBlock::ToolAddition { .. } => true,
+                });
+                !blocks.is_empty()
+            }
         }
     }
 }
