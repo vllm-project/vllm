@@ -7,10 +7,12 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import msgspec
 import pytest
 import torch
 import zmq
 
+from tests.v1.core.utils import create_requests
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     circular_buffer_layer,
     make_kv_cache_group,
@@ -18,7 +20,12 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
 )
 from tests.v1.kv_connector.unit.test_multi_connector import _lookahead_connector_config
 from vllm import SamplingParams
-from vllm.config import KVEventsConfig, set_current_vllm_config
+from vllm.config import (
+    KVEventsConfig,
+    KVTransferConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -1199,8 +1206,8 @@ def test_get_num_new_matched_tokens_async_defers_then_reports():
 
 def test_protocol_tags_are_distinct_and_non_empty():
     """Protocol tags must be unique and non-empty to avoid collision."""
-    tags = {protocol.LOOKUP_MSG, protocol.RESET_MSG}
-    assert len(tags) == 2
+    tags = {protocol.LOOKUP_MSG, protocol.RESET_MSG, protocol.REMOVE_MSG}
+    assert len(tags) == 3
     for tag in tags:
         assert isinstance(tag, bytes)
         assert len(tag) > 0
@@ -1810,3 +1817,60 @@ def test_reset_running_requests_resumes_in_reporting_step():
     assert isinstance(resumed.kv_connector_metadata, MooncakeStoreConnectorMetadata)
     (meta,) = resumed.kv_connector_metadata.requests
     assert meta.can_save
+
+
+@pytest.mark.cpu_test
+def test_scheduler_removes_blocks_that_failed_kv_checksums():
+    """Send only mismatched hashes, translating engine groups to Store groups."""
+    vllm_config = _make_vllm_config()
+    vllm_config.kv_transfer_config.enable_kv_checksum = True
+    kv_config = _make_kv_cache_config()
+    ring = circular_buffer_layer(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+    )
+    kv_config.kv_cache_groups.insert(0, make_kv_cache_group(["ring"], ring))
+    (request,) = create_requests(1, num_tokens=48)
+    with (
+        set_current_vllm_config(vllm_config),
+        patch.object(worker, "make_zmq_socket") as socket,
+    ):
+        conn = mooncake_store_connector.MooncakeStoreConnector(
+            vllm_config, KVConnectorRole.SCHEDULER, kv_config
+        )
+    socket.return_value.recv.return_value = protocol.RESP_OK
+    enabled, on_mismatch = conn.get_kv_checksum_policy(request)
+    assert enabled
+    assert on_mismatch is not None
+    on_mismatch(request, {})
+    on_mismatch(request, {1: [1, 2]})
+    assert conn.reset_cache()  # Wait for the queued removal.
+    removal, reset = socket.return_value.send_multipart.call_args_list
+    tag, payload = removal.args[0]
+    assert tag == protocol.REMOVE_MSG
+    assert msgspec.msgpack.decode(payload) == [
+        [0, request.block_hashes[1]],
+        [0, request.block_hashes[2]],
+    ]
+    assert reset.args[0] == (protocol.RESET_MSG,)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "option,value",
+    [
+        ("store_tp_size", 1),
+        ("store_pp_size", 2),
+        ("enable_store_tp_lcm", True),
+        ("custom_mem_pool", "nvlink"),
+        ("load_async", False),
+    ],
+)
+def test_kv_checksum_rejects_incompatible_store_options(option, value):
+    config = KVTransferConfig(
+        kv_connector="MooncakeStoreConnector",
+        kv_role="kv_both",
+        enable_kv_checksum=True,
+        kv_connector_extra_config={option: value},
+    )
+    with pytest.raises(ValueError, match=option):
+        VllmConfig(kv_transfer_config=config)

@@ -15,7 +15,7 @@ import os
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -27,6 +27,7 @@ from vllm.distributed.kv_events import (
     KVConnectorKVEvents,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVChecksumMismatchCallback,
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
@@ -53,6 +54,9 @@ from .data import MooncakeStoreConnectorMetadata
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
 from .worker import MooncakeStoreWorker
+
+if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_checksum.worker import KVChecksumWorker
 
 
 class MooncakeStoreKVEvents(KVConnectorKVEvents):
@@ -125,6 +129,34 @@ class MooncakeStoreKVEvents(KVConnectorKVEvents):
 
 class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     """KV connector using MooncakeDistributedStore as shared KV pool."""
+
+    @staticmethod
+    def _is_capacity_only(config: KVTransferConfig) -> bool:
+        """A capacity-only consumer contributes storage and transfers no KV."""
+        extra = config.kv_connector_extra_config
+        return (
+            config.kv_role == "kv_consumer"
+            and not extra.get("enable_lookup", True)
+            and not extra.get("save_decode_cache", False)
+        )
+
+    @classmethod
+    def validate_kv_checksum(cls, kv_transfer_config: KVTransferConfig) -> None:
+        if cls._is_capacity_only(kv_transfer_config):
+            return
+        extra = kv_transfer_config.kv_connector_extra_config
+        for key, incompatible in (
+            ("store_tp_size", extra.get("store_tp_size") is not None),
+            ("store_pp_size", extra.get("store_pp_size") is not None),
+            ("enable_store_tp_lcm", extra.get("enable_store_tp_lcm")),
+            ("custom_mem_pool", extra.get("custom_mem_pool")),
+        ):
+            if incompatible:
+                raise ValueError(
+                    f"Mooncake Store KV checksums are incompatible with {key}"
+                )
+        if not extra.get("load_async", True):
+            raise ValueError("Mooncake Store KV checksums require load_async")
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
@@ -204,15 +236,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert vllm_config.kv_transfer_config is not None
         assert kv_cache_config is not None, "kv_cache_config is required"
         self.kv_role = vllm_config.kv_transfer_config.kv_role
-        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        save_decode_cache = extra_config.get("save_decode_cache", False)
-        # Capacity-only: contributes its segment to the store pool but transfers
-        # no KV, so the KV-cache-shape invariants below cannot be reached.
-        self._capacity_only = (
-            self.kv_role == "kv_consumer"
-            and not extra_config.get("enable_lookup", True)
-            and not save_decode_cache
-        )
+        self._capacity_only = self._is_capacity_only(vllm_config.kv_transfer_config)
         if not self._capacity_only:
             self._validate_kv_cache_config(vllm_config, kv_cache_config)
         self._kv_cache_config = kv_cache_config
@@ -362,9 +386,25 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 self._kv_cache_events = None
             yield from events
 
+    @property
+    def sends_kv_checksums(self) -> bool:
+        return False
+
+    def get_kv_checksum_policy(
+        self, request: Request
+    ) -> tuple[bool, KVChecksumMismatchCallback | None]:
+        assert self.connector_scheduler is not None
+        if self.connector_scheduler.kv_checksums:
+            return True, self.connector_scheduler.on_kv_checksum_mismatch
+        return False, None
+
     # ============================================================
     # Worker-side methods
     # ============================================================
+
+    def set_kv_checksum_worker(self, kv_checksum_worker: "KVChecksumWorker") -> None:
+        assert self.connector_worker is not None
+        self.connector_worker.set_kv_checksum_worker(kv_checksum_worker)
 
     def get_mem_pool_context(self) -> AbstractContextManager | None:
         """Return a context manager for the custom MemPool, or None.

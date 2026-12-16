@@ -11,6 +11,7 @@ from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
     MooncakeStoreCoordinator,
+    offloads_kv_checksums,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
     BoundaryPut,
@@ -132,7 +133,6 @@ class MooncakeStoreScheduler:
         self.enable_kv_events = bool(
             kv_event_config and kv_event_config.enable_kv_cache_events
         )
-        self.client = LookupKeyClient(vllm_config)
         self.kv_cache_config = kv_cache_config
         self._store_group_ids = kv_cache_config.prefix_cacheable_group_ids
         # Map scheduler group IDs to store group indices. Groups outside the
@@ -169,6 +169,7 @@ class MooncakeStoreScheduler:
         )
         self._store_coord: MooncakeStoreCoordinator | None = None
         self.enable_partial_hash_hits = False
+        self.kv_checksums = False
         if not self._capacity_only:
             assert all(map(is_mamba_prefix_caching_group, mamba_groups.values())), (
                 "MooncakeStoreScheduler requires prefix caching for Mamba layers"
@@ -177,7 +178,11 @@ class MooncakeStoreScheduler:
                 kv_cache_config, vllm_config, self._block_size, self._hash_block_size
             )
             self.enable_partial_hash_hits = self._store_coord.enable_partial_hash_hits
+            self.kv_checksums = offloads_kv_checksums(
+                self._store_coord, vllm_config, kv_cache_config
+            )
 
+        self.client = LookupKeyClient(vllm_config)
         self._kv_cache_manager: KVCacheManager | None = None
         self._num_workers = vllm_config.parallel_config.world_size
         self._next_store_job_id = 0
@@ -821,6 +826,28 @@ class MooncakeStoreScheduler:
         request no longer defers its own free.
         """
         return bool(self._pinned_saves)
+
+    def on_kv_checksum_mismatch(
+        self, request: Request, mismatches: dict[int, list[int]]
+    ) -> None:
+        """Best-effort eviction of corrupt blocks from every rank."""
+        blocks = [
+            (
+                self._store_group_id_by_kv_cache_group_id[group_id],
+                request.block_hashes[i],
+            )
+            for group_id, positions in mismatches.items()
+            if group_id in self._store_group_id_by_kv_cache_group_id
+            for i in positions
+        ]
+        if blocks:
+            logger.warning(
+                "Removing %d Mooncake store blocks of request %s that failed their "
+                "KV checksums.",
+                len(blocks),
+                request.request_id,
+            )
+            self.client.remove(blocks)
 
     def reset_store(self) -> bool:
         """Trigger a global `remove_all(force=True)` on the Mooncake master.

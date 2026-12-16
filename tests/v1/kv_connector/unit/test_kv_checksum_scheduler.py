@@ -9,12 +9,14 @@ unverifiable one per kv_load_failure_policy."""
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pybase64 as base64
 import pytest
 import torch
 
+from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     KVChecksumBlocks,
     KVChecksumGroup,
@@ -32,6 +34,9 @@ from vllm.distributed.kv_transfer.kv_checksum.scheduler import (
 from vllm.distributed.kv_transfer.kv_checksum.worker import KVChecksumWorker
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
+    MooncakeLookupResult,
 )
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -1082,6 +1087,193 @@ def test_load_from_a_cache_tier_is_not_checksummed(monkeypatch):
     output = consumer.schedule()
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert output.kv_checksum_scheduled is None
+
+
+@pytest.fixture
+def store_client():
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+        "scheduler.LookupKeyClient"
+    ) as client:
+        client.return_value.lookup.return_value = MooncakeLookupResult(2 * BLOCK_SIZE)
+        yield client.return_value
+
+
+def _pd_and_store_config(check_pd: bool, check_store: bool):
+    config = create_vllm_config(kv_connector="MultiConnector")
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        enable_kv_checksum=check_pd,
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_both"},
+                {
+                    "kv_connector": "MooncakeStoreConnector",
+                    "kv_role": "kv_consumer",
+                    "enable_kv_checksum": check_store,
+                    "kv_connector_extra_config": {}
+                    if check_store
+                    else {"store_tp_size": 1},
+                },
+            ]
+        },
+    )
+    return config
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("check_pd", [True, False])
+def test_kv_checksum_follows_pd_or_store_child(store_client, check_pd):
+    config = _pd_and_store_config(check_pd, not check_pd)
+    engine = create_scheduler(config, num_blocks=64)
+    pd = create_request(num_tokens=64, do_remote_prefill=True)
+    store = create_request(num_tokens=64)
+    producer = create_request(num_tokens=64, do_remote_decode=True)
+    store_client.lookup.side_effect = [
+        MooncakeLookupResult(32),
+        MooncakeLookupResult(32),
+        MooncakeLookupResult(0),
+    ]
+    for request in (pd, store, producer):
+        engine.add_request(request)
+    output = engine.schedule()
+    assert pd.status == store.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert producer.request_id in output.num_scheduled_tokens
+    checksums = output.kv_checksum_scheduled
+    assert checksums is not None
+    assert set(checksums.reqs_to_recv) == {
+        pd.request_id if check_pd else store.request_id
+    }
+    assert set(checksums.reqs_to_send) == ({producer.request_id} if check_pd else set())
+
+
+def _resume_producer_from_store(store_client, prompt_tokens: int, tp_size: int):
+    config = _pd_and_store_config(check_pd=True, check_store=True)
+    config.parallel_config.tensor_parallel_size = tp_size
+    scheduler = create_scheduler(
+        config, kv_cache_config=_kv_cache_config(HEADS, LAYERS)
+    )
+    # Keep the producer running after it samples the first token.
+    request = create_request(1, prompt_tokens, max_tokens=3)
+    request.kv_transfer_params = {"do_remote_decode": True}
+    req_id = request.request_id
+    store_client.lookup.side_effect = [
+        MooncakeLookupResult(0),
+        MooncakeLookupResult(2 * BLOCK_SIZE),
+    ]
+    scheduler.add_request(request)
+    prefill = scheduler.schedule()
+    _block_ids(prefill, req_id, send=True)
+    scheduler.update_from_output(prefill, create_model_runner_output([request]))
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert request.status == RequestStatus.PREEMPTED
+    output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    tags = np.array(
+        [int.from_bytes(h[:8], "little") ^ 7 for h in request.block_hashes],
+        dtype=np.uint64,
+    )
+    return scheduler, request, output, tags
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("missing", [None, "rank", "group", "block"])
+def test_resumed_store_load_requires_complete_coverage(store_client, missing):
+    """After preemption the report belongs to the new load. Incomplete
+    reports fail the load without evicting unverified KV."""
+    scheduler, request, output, tags = _resume_producer_from_store(
+        store_client, NUM_TOKENS, tp_size=2
+    )
+    req_id = request.request_id
+    records = []
+    for rank in range(2):
+        if rank and missing == "rank":
+            continue
+        values = tags[:1] if rank and missing == "block" else tags
+        groups = (
+            {} if rank and missing == "group" else {0: KVChecksumGroup(0, [], values)}
+        )
+        records.append(
+            KVChecksumRecord((0, 0, rank), {req_id: groups}, frozenset(), {0: 7})
+        )
+    result = create_model_runner_output([], finished_recving={req_id})
+    assert result.kv_connector_output is not None
+    result.kv_connector_output.kv_checksums = records
+    errors = _error_ids(scheduler.update_from_output(output, result))
+    assert errors == ({req_id} if missing else set())
+    store_client.remove.assert_not_called()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("prompt_tokens", [2 * BLOCK_SIZE, NUM_TOKENS])
+def test_resumed_producer_sends_fresh_checksums(store_client, prompt_tokens):
+    """Checksum the current blocks once after a full or partial prompt hit."""
+    scheduler, request, load, tags = _resume_producer_from_store(
+        store_client, prompt_tokens, tp_size=1
+    )
+    req_id = request.request_id
+    _, loaded_ids = _block_ids(load, req_id, send=False)
+    result = create_model_runner_output([], finished_recving={req_id})
+    assert result.kv_connector_output is not None
+    group = KVChecksumGroup(0, [], tags)
+    result.kv_connector_output.kv_checksums = [
+        KVChecksumRecord((0, 0, 0), {req_id: {0: group}}, frozenset(), {0: 7})
+    ]
+    assert not _error_ids(scheduler.update_from_output(load, result))
+
+    resumed = scheduler.schedule()
+    start, ids = _block_ids(resumed, req_id, send=True)
+    assert start == 0 and ids[: len(loaded_ids)] == loaded_ids
+    values = np.arange(len(ids), dtype=np.uint64)
+    group = KVChecksumGroup(0, [(1, 0)], values[:, None])
+    result = create_model_runner_output([request])
+    report = KVChecksumRecord((0, 0, 0), {req_id: {0: group}}, frozenset(), {0: 7})
+    result.kv_connector_output = KVConnectorOutput(kv_checksums=[report])
+    scheduler.update_from_output(resumed, result)
+
+    decode = scheduler.schedule()
+    assert decode.kv_checksum_scheduled is None
+    result = create_model_runner_output([request])
+    finished = scheduler.update_from_output(decode, result)
+    params = finished[0].outputs[0].kv_transfer_params
+    assert params is not None
+    data = base64.b64decode(params[KV_TRANSFER_PARAMS_KEY])
+    payload = KVChecksumPayload.from_bytes(data)
+    assert payload.num_tokens == prompt_tokens
+    np.testing.assert_array_equal(payload.groups[0][3], values)
+
+
+@_NEEDS_TRITON
+@pytest.mark.parametrize("fault", [None, "bit", "other_prefix", "checksum"])
+def test_offloaded_kv_load_is_checked_against_its_checksums(store_client, fault):
+    """A mismatch on any TP rank evicts exactly the affected prefix blocks."""
+    engine = _Engine("kv_both", connector="MooncakeStoreConnector", tp_size=2)
+    request = create_request(1, NUM_TOKENS)
+    engine.scheduler.add_request(request)
+    output = engine.schedule()
+    start, ids = _block_ids(output, request.request_id, send=False)
+    assert (start, len(ids)) == (0, 2)
+    for kv in engine.kv.values():
+        kv[ids] = torch.randint_like(kv[ids], 256)
+    stored_for = create_request(2, NUM_TOKENS) if fault == "other_prefix" else request
+    for worker in engine.workers:
+        checksums = worker.init_block_checksums()
+        worker.save_block_checksums([(0, start, ids, stored_for.block_hashes)])
+    if fault == "bit":
+        engine.kv[LAYERS[1]][ids[-1], 1, 0, 0] ^= 1
+    if fault == "checksum":
+        checksums[ids[-1]] ^= 1
+
+    errors = _error_ids(engine.finish_step(output, {request.request_id}))
+    assert errors == ({request.request_id} if fault else set())
+    if fault:
+        bad = [0, 1] if fault == "other_prefix" else [1]
+        store_client.remove.assert_called_once_with(
+            [(0, request.block_hashes[i]) for i in bad]
+        )
+    else:
+        store_client.remove.assert_not_called()
 
 
 @_NEEDS_TRITON
