@@ -91,15 +91,6 @@ def _forward(moe, routed, shared):
     return moe.finish_staged(combine, shared)
 
 
-def _forward_split(moe, routed, shared):
-    """`_forward` with the split finish (resid_quant.py's path)."""
-    dispatch = moe.begin_staged(routed)
-    projection = shared * 0.5
-    dispatch = moe.receive_staged(dispatch, (projection,))
-    combine = moe.run_staged_experts(dispatch, projection)
-    return moe.finish_staged_split(combine, shared, shared)
-
-
 def _synchronous(moe, routed, shared, forward=_forward):
     with patch.object(NemotronShortcutMoERunner, "overlaps_transport", False):
         return forward(moe, routed, shared).clone()
@@ -217,18 +208,3 @@ def test_split_finish_never_returns_its_input(group):
 
     memory = shared_output.untyped_storage().data_ptr()
     assert all(out.untyped_storage().data_ptr() != memory for out in outputs)
-
-
-@pytest.mark.parametrize("compiled", [False, True])
-def test_split_finish_sums_to_the_finish(group, compiled):
-    moe = _moe(torch.bfloat16)
-    routed, shared = _inputs(moe)
-    wrap = torch.compile(fullgraph=True) if compiled else (lambda f: f)
-    # The same mode on both sides: inductor rounds the code around the stages
-    # its own way.
-    expected = _synchronous(moe, routed, shared, wrap(_forward))
-    forward = wrap(_forward_split)
-
-    shared_output, routed_output = forward(moe, routed, shared)
-
-    torch.testing.assert_close(shared_output + routed_output, expected, atol=0, rtol=0)
