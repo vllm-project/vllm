@@ -573,14 +573,15 @@ On NVIDIA Hopper, use `--lora-target-modules experts` for BF16 or ModelOpt NVFP4
 Muse Spark routed experts, or `--lora-target-modules qkv_proj experts` for both
 attention and experts. For the Hugging Face model, set PEFT's
 `target_parameters=["mlp.experts.gate_up_proj", "mlp.experts.down_proj"]` to
-adapt both stacked expert weights. Use BF16 adapter factors with the Hopper Marlin NVFP4 backend.
+adapt both stacked expert weights. Use `--lora-dtype auto`
+to match the adapter dtype to the expert input dtype.
 Both the Triton and Marlin backends apply the updates
 before the per-expert RMSNorm and subsequent router-weighted sum.
 
-Hopper also supports BF16 adapters on Muse Spark routed experts quantized
+Hopper also supports adapters on Muse Spark routed experts quantized
 online with `quantization="online"` and
 `quantization_config={"moe": "fp8_per_channel"}`. This uses Triton W8A8
-for the base projections and BF16 for the adapter factors. Choose
+for the base projections. Choose
 `lora_target_modules=["experts"]` for a routed-expert adapter.
 
 ### Embedding Modules

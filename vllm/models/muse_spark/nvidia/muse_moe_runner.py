@@ -176,16 +176,19 @@ def _validate_route_major_deployment(
 
 
 def _validate_quantized_route_major_deployment(moe: FusedMoEConfig) -> None:
+    if moe.is_lora_enabled and not current_platform.is_device_capability_family(90):
+        raise NotImplementedError("Muse Spark quantized expert LoRA requires Hopper.")
     if moe.is_lora_enabled:
         config = get_current_vllm_config_or_none()
-        if not (
-            current_platform.is_device_capability_family(90)
-            and config is not None
-            and config.lora_config is not None
-            and config.lora_config.lora_dtype == torch.bfloat16
+        # The one-shot kernel reads both factors using the output element type.
+        if (
+            config is None
+            or config.lora_config is None
+            or config.lora_config.lora_dtype != moe.in_dtype
         ):
             raise NotImplementedError(
-                "Muse Spark quantized expert LoRA requires BF16 adapters on Hopper."
+                "Muse Spark quantized expert LoRA requires the adapter dtype "
+                "to match the expert input dtype. Use --lora-dtype auto."
             )
     _validate_route_major_deployment(moe, supports_lora=True)
 

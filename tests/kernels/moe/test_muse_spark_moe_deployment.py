@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Deployment policy for the Muse Spark post-expert-norm MoE (CPU only)."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -133,19 +135,20 @@ def test_hopper_route_major_deployments(kwargs, match):
         _validate_route_major_deployment(_moe_config(**kwargs))
 
 
-@pytest.mark.parametrize("factor_dtype", [torch.bfloat16, torch.float32])
-def test_quantized_expert_lora_dtype(factor_dtype, monkeypatch):
+@pytest.mark.parametrize("input_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("factor_dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_quantized_expert_lora_dtype(input_dtype, factor_dtype, monkeypatch):
     from vllm.platforms import current_platform
 
-    moe = _moe_config(is_lora_enabled=True)
+    moe = replace(_moe_config(is_lora_enabled=True), in_dtype=input_dtype)
     config = VllmConfig()
     config.lora_config = LoRAConfig(lora_dtype=factor_dtype)
     monkeypatch.setattr(
         current_platform, "is_device_capability_family", lambda cap: cap == 90
     )
     with set_current_vllm_config(config):
-        if factor_dtype == torch.bfloat16:
+        if factor_dtype == input_dtype:
             _validate_quantized_route_major_deployment(moe)
         else:
-            with pytest.raises(NotImplementedError, match="requires BF16 adapters"):
+            with pytest.raises(NotImplementedError, match="match the expert input"):
                 _validate_quantized_route_major_deployment(moe)
