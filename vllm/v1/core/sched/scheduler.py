@@ -3008,7 +3008,7 @@ class Scheduler(SchedulerInterface):
                     )
                 )
 
-        # KV Connector: update state for finished KV Transfers.
+        # Drain scheduler-side KV completions when TP=1 returns None on 0-token steps.
         if self.connector is not None:
             self._update_from_kv_xfer_finished(
                 kv_connector_output or KVConnectorOutput()
