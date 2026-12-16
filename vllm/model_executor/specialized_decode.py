@@ -14,20 +14,13 @@ The contract separates **static gates** (startup admission, fail-fast) from
    ``"auto"`` (default): no provider. ``"latency_specialized"``: the
    highest-priority automatic provider of the architecture whose
    ``config_reasons`` are empty. ``"<name>"``: that provider. Nothing fits:
-   one ValueError listing every candidate's reasons. Resolved once per process
-   before the model is built (``model_loader.utils.initialize_model``), so
-   stage-1 refusals happen before any weight is allocated.
-3. Dynamic execution: the provider's ``build`` (after load, before memory
-   profiling and graph capture; through the model runner state) returns an
-   executor and attaches it to the module whose layer loop it serves
-   (``attach_executor``). Models that opt in call
-   ``specialized_decode_plan(self, positions, intermediate_tensors)`` once per
-   forward and run ``step.layer(i) or layer`` in their layer loop.
-4. Lifecycle: the model runner state calls ``executor.bind_caches()`` after
-   every KV-cache bind (``initialize_kv_cache`` and ``rebind_kv_cache``) and
-   ``executor.after_step()`` once per step (fail-stop).
-
-Without a provider every helper is a no-op and the default path is unchanged.
+   one ValueError listing every candidate's reasons. Only classes declaring
+   ``supports_decode_provider = True`` participate, before weight allocation.
+   Named providers do not change global kernel flags.
+3. After loading, ``build`` returns an executor and attaches it to the
+   backbone via ``attach_executor``. The model uses ``specialized_decode_layers``.
+4. The GPU runner binds caches after every KV initialization and calls
+   ``after_step`` after each non-dummy forward, including graph replay.
 """
 
 from collections.abc import Callable, Iterator, Sequence
@@ -53,11 +46,10 @@ class Step(Protocol):
 
 
 class DecodeExecutor(Protocol):
-    def plan(
-        self, positions: torch.Tensor, intermediate_tensors: Any
-    ) -> Step | None:
+    def plan(self, positions: torch.Tensor, intermediate_tensors: Any) -> Step | None:
         """This step's plan from host state that is identical on every rank;
-        None runs the stock layers. Under FULL graphs it runs at capture."""
+        None runs the stock layers. FULL graphs plan only at capture: the
+        plan must cover every replay of that graph, including padded batches."""
 
     def bind_caches(self) -> None: ...
 
@@ -80,8 +72,6 @@ class DecodeProvider:
 
 # (arch, platform) -> providers
 _providers: dict[tuple[str, str], dict[str, DecodeProvider]] = {}
-# id(vllm_config) -> (arch, selected provider or None)
-_selected: dict[int, tuple[str, DecodeProvider | None]] = {}
 
 
 def _platform() -> str:
@@ -99,11 +89,9 @@ def register_decode_provider(
     _providers.setdefault((arch, platform), {})[provider.name] = provider
 
 
-def decode_providers(
-    arch: str, platform: str | None = None
-) -> list[DecodeProvider]:
+def decode_providers(arch: str, platform: str | None = None) -> list[DecodeProvider]:
     ps = _providers.get((arch, platform or _platform()), {})
-    return sorted(ps.values(), key=lambda p: -p.priority)
+    return sorted(ps.values(), key=lambda p: (-p.priority, p.name))
 
 
 def decode_backend(vllm_config) -> str:
@@ -123,46 +111,39 @@ def _architecture(vllm_config) -> str:
 def resolve_decode_provider(
     vllm_config, arch: str | None = None
 ) -> DecodeProvider | None:
-    """The provider this deployment runs (cached per config), None for the
-    stock decode. Raises when the switch asks for one that cannot serve."""
-    arch = arch or _architecture(vllm_config)
-    cached = _selected.get(id(vllm_config))
-    if cached is not None and cached[0] == arch:
-        return cached[1]
+    """Validate an opted-in deployment; the loaded model owns the result."""
     backend = decode_backend(vllm_config)
-    provider = None
-    if backend != AUTO:
-        candidates = decode_providers(arch)
-        if backend != LATENCY_SPECIALIZED:
-            candidates = [p for p in candidates if p.name == backend]
-            if not candidates:
-                names = ", ".join(p.name for p in decode_providers(arch)) or "none"
-                raise ValueError(
-                    f"decode_backend={backend!r}: no such specialized decode "
-                    f"provider for {arch} on {_platform()} (available: {names})"
-                )
-        else:
-            candidates = [p for p in candidates if p.auto]
-        verdicts = {p.name: p.config_reasons(vllm_config) for p in candidates}
-        fits = [p for p in candidates if not verdicts[p.name]]
-        if not fits:
-            detail = "; ".join(
-                f"[{n}] " + "; ".join(r) for n, r in verdicts.items()
-            )
+    if backend in (AUTO, "stock"):
+        return None
+    arch = arch or _architecture(vllm_config)
+    candidates = decode_providers(arch)
+    if backend != LATENCY_SPECIALIZED:
+        candidates = [p for p in candidates if p.name == backend]
+        if not candidates:
+            names = ", ".join(p.name for p in decode_providers(arch)) or "none"
             raise ValueError(
-                f"decode_backend={backend!r} cannot serve {arch} on "
-                f"{_platform()}: {detail or 'no specialized decode provider'} "
-                "(use decode_backend=auto for the stock decode)"
+                f"decode_backend={backend!r}: no such specialized decode "
+                f"provider for {arch} on {_platform()} (available: {names})"
             )
-        provider = fits[0]
-        refused = {n: r for n, r in verdicts.items() if r}
-        logger.info(
-            "Specialized decode provider %s selected for %s%s",
-            provider.name,
-            arch,
-            f" (refused: {refused})" if refused else "",
+    else:
+        candidates = [p for p in candidates if p.auto]
+    verdicts = {p.name: p.config_reasons(vllm_config) for p in candidates}
+    fits = [p for p in candidates if not verdicts[p.name]]
+    if not fits:
+        detail = "; ".join(f"[{n}] " + "; ".join(r) for n, r in verdicts.items())
+        raise ValueError(
+            f"decode_backend={backend!r} cannot serve {arch} on "
+            f"{_platform()}: {detail or 'no specialized decode provider'} "
+            "(use decode_backend=auto for the stock decode)"
         )
-    _selected[id(vllm_config)] = (arch, provider)
+    provider = fits[0]
+    refused = {n: r for n, r in verdicts.items() if r}
+    logger.info(
+        "Specialized decode provider %s selected for %s%s",
+        provider.name,
+        arch,
+        f" (refused: {refused})" if refused else "",
+    )
     return provider
 
 
@@ -213,35 +194,18 @@ def specialized_decode_layers(
     specialized = specialized_decode_plan(module, positions, intermediate_tensors)
     if specialized is None:
         return stock
-    return ((idx, specialized.layer(idx) or layer) for idx, layer in stock)
+
+    def replacements() -> Iterator[tuple[int, Callable]]:
+        for idx, layer in stock:
+            replacement = specialized.layer(idx)
+            yield idx, layer if replacement is None else replacement
+
+    return replacements()
 
 
-def model_state_with_provider(state_cls: type, model: nn.Module) -> type:
-    """``state_cls`` extended with the selected provider's lifecycle (build
-    after load, bind at every KV-cache bind/rebind, after_step per step), or
-    ``state_cls`` unchanged."""
+def build_decode_executor(model: nn.Module, vllm_config) -> DecodeExecutor | None:
+    """Build once after loading, before profiling or graph capture."""
     provider = getattr(model, "decode_provider", None)
-    if provider is None or provider.build is None:
-        return state_cls
-
-    class SpecializedDecodeState(state_cls):  # type: ignore[valid-type,misc]
-        def __init__(self, vllm_config, model, *args, **kwargs):
-            super().__init__(vllm_config, model, *args, **kwargs)
-            self.specialized_decode = provider.build(model, vllm_config)
-
-        def initialize_kv_cache(self, *args, **kwargs):
-            super().initialize_kv_cache(*args, **kwargs)
-            self.specialized_decode.bind_caches()
-
-        def rebind_kv_cache(self, *args, **kwargs):
-            if hasattr(super(), "rebind_kv_cache"):
-                super().rebind_kv_cache(*args, **kwargs)
-            self.specialized_decode.bind_caches()
-
-        def compute_sample_logits(self, hidden_states):
-            logits = super().compute_sample_logits(hidden_states)
-            self.specialized_decode.after_step()
-            return logits
-
-    SpecializedDecodeState.__name__ = f"{provider.name}_{state_cls.__name__}"
-    return SpecializedDecodeState
+    if not isinstance(provider, DecodeProvider) or provider.build is None:
+        return None
+    return provider.build(model, vllm_config)
