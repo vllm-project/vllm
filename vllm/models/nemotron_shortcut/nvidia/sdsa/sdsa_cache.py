@@ -80,6 +80,22 @@ def sdsa_core_cache_dtypes(vllm_config: VllmConfig) -> tuple[str, ...]:
     return (target, draft)
 
 
+# Layers per HiSparse state group with NVFP4 K/V. The core page is small there (288 B
+# per token and layer against 512 B for FP8), so the packed block is set by the state
+# page and grows with the group size: 10-layer groups give a 1152-token block,
+# 6-layer groups 704, near the FP8 block of 640.
+NVFP4_STATE_GROUP_LAYERS = 6
+
+
+def hisparse_state_group_layers(vllm_config: VllmConfig, num_sparse_layers: int) -> int:
+    """The target layers per state group under HiSparse (the model's
+    `get_hisparse_state_group_layers`): the number of SDSA layers, as the default
+    hybrid grouping does, or fewer with NVFP4 K/V."""
+    if vllm_config.cache_config.cache_dtype == "nvfp4":
+        return min(NVFP4_STATE_GROUP_LAYERS, num_sparse_layers)
+    return num_sparse_layers
+
+
 def packed_sdsa_block_size(
     vllm_config: VllmConfig,
     core_bytes_per_token: int,
@@ -104,6 +120,15 @@ def packed_sdsa_block_size(
     num_sdsa, num_gdp = num_sdsa_and_gdp_layers(vllm_config)
     if not (num_sdsa and num_gdp):
         return None
+    if vllm_config.attention_config.hisparse_config is not None:
+        # HiSparse packs every layer's core page into one block row and keeps the
+        # indexer in a GPU group of its own, so the row holds only the cores and the
+        # states of the largest state group HiSparse plans.
+        from vllm.v1.hisparse.layout import plan_state_groups
+
+        target = hisparse_state_group_layers(vllm_config, num_sdsa)
+        states = max(plan_state_groups(target, num_gdp)) * state_bytes
+        return alignment * cdiv(states, alignment * num_sdsa * core_bytes_per_token)
     model_config = vllm_config.model_config
     num_mtp = num_mtp_sdsa_layers(vllm_config)
     mtp_core = core_bytes_per_token
