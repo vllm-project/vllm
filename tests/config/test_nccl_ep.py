@@ -144,6 +144,20 @@ def test_engine_args_rejects_comm_suspend_only_for_nccl_ep(mixtral_ep_args, back
     assert config.parallel_config.resolved_nccl_ep_config is None
 
 
+def test_llm_rejects_nccl_ep_with_elastic_ep(mixtral_ep_args):
+    from vllm import LLM
+
+    mixtral_ep_args.data_parallel_size = 1
+    mixtral_ep_args.tensor_parallel_size = 2
+    mixtral_ep_args.enable_eplb = True
+    mixtral_ep_args.eplb_config.use_async = False
+    mixtral_ep_args.enable_elastic_ep = True
+    with pytest.raises(
+        ValueError, match="NCCL-EP cannot be used with --enable-elastic-ep"
+    ):
+        LLM.from_engine_args(mixtral_ep_args)
+
+
 def test_llm_rejects_nccl_ep_comm_suspend(mixtral_ep_args):
     from vllm import LLM
 

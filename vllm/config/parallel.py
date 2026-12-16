@@ -737,6 +737,8 @@ class ParallelConfig:
         return value
 
     def _validate_nccl_ep(self) -> None:
+        if self.enable_elastic_ep:
+            raise ValueError("NCCL-EP cannot be used with --enable-elastic-ep.")
         config = resolve_nccl_ep_config(self.nccl_ep_config)
         if (
             config.decode is not None
