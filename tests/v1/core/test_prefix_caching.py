@@ -2874,11 +2874,13 @@ def _make_hybrid_kv_cache_config(
             - "full": full attention
             - "sliding_window": sliding window with window=2*block_size
             - "sliding_window_large": sliding window with window=4*block_size
+            - "dflash": draft window with window=2*block_size
             - "mamba": MambaSpec in prefix-caching ("align") mode
 
     """
     spec_map = {
         "full": lambda: _attention_spec(block_size),
+        "dflash": lambda: _dflash_layer(block_size, 2 * block_size, 2),
         "sliding_window": lambda: _swa_layer(block_size, sliding_window=2 * block_size),
         "sliding_window_large": lambda: _swa_layer(
             block_size, sliding_window=4 * block_size
@@ -5391,21 +5393,9 @@ def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
     request's end (here tokens 37..43, block 9), not below the hit like plain
     SWA."""
     block_size = 4
-    kv_cache_config = KVCacheConfig(
-        num_blocks=64,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(["layer1"], _attention_spec(block_size)),
-            new_kv_cache_group(
-                ["draft"],
-                _dflash_layer(block_size, sliding_window=8, num_speculative_tokens=2),
-            ),
-        ],
-    )
     manager = make_kv_cache_manager(
-        kv_cache_config=kv_cache_config,
+        _make_hybrid_kv_cache_config(block_size, 64, ["full", "dflash"]),
         max_model_len=8192,
-        enable_caching=True,
         hash_block_size=block_size,
     )
 
@@ -5446,6 +5436,41 @@ def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
     held = [b for b in manager.coordinator.get_blocks("1")[1] if not b.is_null]
     # The 44-token request's tail from block 8, except blocks the hit left null.
     assert len(held) == num_held_blocks
+
+
+@pytest.mark.parametrize("retention_interval", [None, 0])
+def test_dflash_refilled_tail_evicts_with_target(retention_interval):
+    manager = _make_hybrid_manager(
+        ["full", "dflash"], retention_interval=retention_interval
+    )
+    pool = manager.block_pool
+    req = make_request("0", list(range(64)), 16, sha256)
+    assert manager.allocate_slots(req, 64) is not None
+    target, draft = manager.get_blocks("0").blocks
+    manager.free(req)
+    pool.evict_blocks({draft[3].block_id})
+
+    # Only the shorter prompt still reads draft block 3.
+    short = make_request("1", list(range(80)), 16, sha256)
+    long = make_request("2", list(range(96)), 16, sha256)
+    assert manager.get_computed_blocks(long)[1] == 64
+    blocks, hit, _ = manager.get_computed_blocks(short)
+    assert hit == 48
+    coordinator = manager.coordinator
+    assert isinstance(coordinator, HybridKVCacheCoordinator)
+    _, hits = coordinator.find_connector_cache_hits(short.block_hashes, 64, 80)
+    assert hits == (64, 48)
+
+    assert manager.allocate_slots(short, 16, hit, blocks) is not None
+    manager.free(short)
+    blocks, hit, _ = manager.get_computed_blocks(short)
+    assert hit == 64
+    refilled = blocks.blocks[1][3]
+    assert refilled.cache_ref_cnt == 1
+    # Reclaim the duplicate target block, then the leaf and its draft together.
+    pool.get_new_blocks(pool.free_block_queue.num_free_blocks + 2)
+    assert refilled.block_hash is None and target[3].block_hash is None
+    assert target[2].block_hash is not None
 
 
 def test_hybrid_cache_blocks_clamped_to_lcm():
@@ -7852,7 +7877,8 @@ def test_mamba_deprioritize_preempted_request_keeps_old_state(status):
 @pytest.mark.parametrize("num_children", [1, 2])
 def test_evicted_prefix_history_survives_until_last_child_leaves(num_children):
     manager = _make_hybrid_manager(
-        ["full", "mamba", "mamba", "sliding_window_large"], retention_interval=0
+        ["full", "mamba", "mamba", "sliding_window_large", "dflash"],
+        retention_interval=0,
     )
     pool = manager.block_pool
     root = make_request("root", [1] * 40, 16, sha256)
@@ -7872,15 +7898,16 @@ def test_evicted_prefix_history_survives_until_last_child_leaves(num_children):
         assert [b.is_null for b in blocks.blocks[3]] == [True] + [False] * 4
 
     # Children share the full history and the last block of the root's window.
-    cached = pool.get_cached_block(root.block_hashes[1], [0, 3])
+    cached = pool.get_cached_block(root.block_hashes[1], [0, 3, 4])
     assert cached is not None
-    history, window = cached
-    assert history.cache_ref_cnt == window.cache_ref_cnt == 1
+    history, window, draft = cached
+    assert history.cache_ref_cnt == window.cache_ref_cnt == draft.cache_ref_cnt == 1
     for i, probe in enumerate(probes):
         blocks = pool.get_cached_block(probe.block_hashes[-1], [1, 2])
         assert blocks is not None
         pool.evict_blocks({blocks[0].block_id})
         assert manager.get_computed_blocks(probe)[1] == 0
+        assert draft.cache_ref_cnt == num_children - i
         for child in probes[i + 1 :]:
             remaining, hit, _ = manager.get_computed_blocks(child)
             assert hit == 80

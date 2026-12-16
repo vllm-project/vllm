@@ -139,8 +139,15 @@ class KVCacheCoordinator:
             retention, scheduler_block_size, kv_cache_config
         )
         self.attention_groups = prefix_lookup_groups(kv_cache_config.kv_cache_groups)
+        self.draft_groups = [
+            g
+            for g in self.attention_groups
+            if enable_checkpoint_cache and g.manager_cls is DFlashSlidingWindowManager
+        ]
         if not any(
-            g.manager_cls.supports_sparse_retention for g in self.attention_groups
+            g.manager_cls.supports_sparse_retention
+            for g in self.attention_groups
+            if g not in self.draft_groups
         ):
             retention = None
         self.retention_interval = retention
@@ -182,6 +189,7 @@ class KVCacheCoordinator:
         full, limited = split_lookup_groups(self.attention_groups)
         self.full_context_groups = full
         self.limited_context_groups = limited
+        self.target_windows = [g for g in limited if g not in self.draft_groups]
 
         if not enable_caching:
             return
@@ -220,20 +228,15 @@ class KVCacheCoordinator:
                     manager.cache_hit_alignment_tokens = hash_block_size
 
         # External stores use block hashes directly.
-        if not enable_checkpoint_cache:
+        if not enable_checkpoint_cache or any(m.retains_longer_hit for m in managers):
             return
 
         window_reaches = []
-        for g in limited:
+        for g in self.target_windows:
             assert all(managers[i].dcp_world_size == 1 for i in g.group_ids)
             window_reaches.append(g.manager_cls.sliding_window_reach(g.manager_config))
 
-        # Checkpoints need fixed dependencies in a single pool.
-        for m in managers:
-            if m.retains_longer_hit or isinstance(m, DFlashSlidingWindowManager):
-                return
-
-        if not limited:
+        if not window_reaches:
             policy = CheckpointEvictionPolicy.TAIL_FIRST
         elif retention is None and max(window_reaches) >= 2 * scheduler_block_size:
             # Dense overlapping windows are cheaper to look up directly.
@@ -245,7 +248,7 @@ class KVCacheCoordinator:
 
         self.checkpoint_cache.eviction_policy = policy
         self.checkpoint_cache.block_sizes = {
-            i: g.block_size for g in (*limited, *full) for i in g.group_ids
+            i: g.block_size for g in (*self.target_windows, *full) for i in g.group_ids
         }
 
     def get_num_blocks_to_allocate(
@@ -545,19 +548,39 @@ class KVCacheCoordinator:
     def _cache_checkpoint(
         self, request: Request, pos: int, *, save_decode: bool = False
     ) -> None:
-        """Index a checkpoint only when every group can resume here."""
+        """Index the target prefix and attach any newly cached draft blocks."""
         step = self._cache_hit_alignment_tokens
         hashes = request.block_hashes
         key = hashes[pos // self.hash_block_size - 1]
-        if key in self.checkpoint_cache.nodes:
-            return
+        cache = self.checkpoint_cache
+        node = cache.nodes.get(key)
+        if node is None:
+            parent = cache.find_checkpoint(hashes, pos - step, step)
+            node = self._build_checkpoint(
+                hashes, pos, parent, request, save_decode=save_decode
+            )
+            if node is None:
+                return
+            cache.insert(key, node, request.num_prompt_tokens)
 
-        parent = self.checkpoint_cache.find_checkpoint(hashes, pos - step, step)
-        node = self._build_checkpoint(
-            hashes, pos, parent, request, save_decode=save_decode
-        )
-        if node is not None:
-            self.checkpoint_cache.insert(key, node, request.num_prompt_tokens)
+        for group in self.draft_groups:
+            start = cache.nodes[node.parent].num_tokens if node.parent else 0
+            size = group.block_size
+            for gid in group.group_ids:
+                manager = self.single_type_managers[gid]
+                if save_decode:
+                    first, end = group.get_required_context_block_range(pos, pos)
+                    manager.cache_decode_blocks(request, first, end)
+                table = manager.req_to_blocks[request.request_id]
+                held = {b.block_hash for b in node.blocks[gid]}
+                for block in table[start // size : pos // size]:
+                    if (
+                        block.block_hash is not None
+                        and not block.cache_ref_cnt
+                        and block.block_hash not in held
+                    ):
+                        node.blocks[gid].append(block)
+                        block.cache_ref_cnt += 1
 
     def _build_checkpoint(
         self,
@@ -570,7 +593,7 @@ class KVCacheCoordinator:
     ) -> CheckpointNode | None:
         managers = self.single_type_managers
         first_block = [0] * len(managers)
-        for group in self.limited_context_groups:
+        for group in self.target_windows:
             first, end = group.get_required_context_block_range(pos, pos)
             for gid in group.group_ids:
                 first_block[gid] = first
@@ -739,30 +762,47 @@ class KVCacheCoordinator:
         while an overestimate could skip blocks a draft reads.
         """
         alignment = self._cache_hit_alignment_tokens
-        if self.checkpoint_cache.block_sizes:
+        if num_request_tokens is None:
+            num_request_tokens = max_cache_hit_length + 1
+        cache = self.checkpoint_cache
+        if cache.block_sizes:
             end = round_down(
                 min(max_cache_hit_length, len(block_hashes) * self.hash_block_size),
                 alignment,
             )
-            key = self.checkpoint_cache.find_checkpoint(block_hashes, end, alignment)
-            node = self.checkpoint_cache.nodes[key] if key is not None else None
+            blocks: list[list[KVCacheBlock]] = [[] for _ in self.single_type_managers]
+            limit = end
+            if self.draft_groups and cache.nodes:
+                # A shorter hit only shrinks the window before the request end.
+                limit, _ = match_limited_context(
+                    self.draft_groups,
+                    self.block_pool,
+                    block_hashes,
+                    0,
+                    min(end, cache.max_tokens),
+                    alignment,
+                    num_request_tokens,
+                    blocks,
+                )
+            key = cache.find_checkpoint(block_hashes, limit, alignment)
+            node = cache.nodes[key] if key is not None else None
             hit = shared = node.num_tokens if node else 0
             if hit < end and self.limited_context_groups and self.full_context_groups:
                 group = self.full_context_groups[0]
                 shared = extend_full_context_hit(
                     group, self.block_pool, block_hashes, hit, end, alignment
                 )
-                if shared > hit and self.retention_interval is not None:
+                boundary = min(shared, limit)
+                if boundary > hit and self.retention_interval is not None:
                     # A sibling can branch inside a retained window. Validate
                     # just that boundary without indexing every shorter prefix.
-                    node = self._build_checkpoint(block_hashes, shared, key) or node
-            blocks, hit = self.checkpoint_cache.get_checkpoint_blocks(
-                node, len(self.single_type_managers), self.block_pool.null_block
-            )
+                    node = self._build_checkpoint(block_hashes, boundary, key) or node
+            hit = cache.get_checkpoint_blocks(node, blocks, self.block_pool.null_block)
+            for _, size, gids in self.draft_groups:
+                for gid in gids:
+                    del blocks[gid][hit // size :]
             return tuple(blocks), hit, shared - hit
 
-        if num_request_tokens is None:
-            num_request_tokens = max_cache_hit_length + 1
         return find_longest_cache_hit(
             self.full_context_groups,
             self.limited_context_groups,
@@ -868,8 +908,9 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         managers = self.single_type_managers
         key = self.checkpoint_cache.find_checkpoint(block_hashes, end, alignment)
         node = self.checkpoint_cache.nodes[key] if key is not None else None
-        blocks, start = self.checkpoint_cache.get_checkpoint_blocks(
-            node, len(managers), self.block_pool.null_block
+        blocks: list[list[KVCacheBlock]] = [[] for _ in managers]
+        start = self.checkpoint_cache.get_checkpoint_blocks(
+            node, blocks, self.block_pool.null_block
         )
         hit_lengths = [0] * len(managers)
         for group in self.full_context_groups:
@@ -885,7 +926,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 (group,),
                 pool,
                 block_hashes,
-                start,
+                0 if group in self.draft_groups else start,
                 end,
                 alignment,
                 num_request_tokens,

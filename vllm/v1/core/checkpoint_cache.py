@@ -66,6 +66,8 @@ class CheckpointCache:
         self.hash_block_size = hash_block_size
         self.eviction_policy = CheckpointEvictionPolicy.LRU
         self.nodes: dict[BlockHash, CheckpointNode] = {}
+        # Only required groups have a fixed range. Optional blocks follow
+        # their owner through eviction and are looked up by hash.
         self.block_sizes: dict[int, int] = {}
         self.max_tokens = 0
         # Idle copies held by another tier are reclaimed in release order.
@@ -96,12 +98,11 @@ class CheckpointCache:
     def get_checkpoint_blocks(
         self,
         node: CheckpointNode | None,
-        num_groups: int,
+        blocks_by_group: list[list[KVCacheBlock]],
         null_block: KVCacheBlock,
-    ) -> tuple[list[list[KVCacheBlock]], int]:
-        blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
+    ) -> int:
         if node is None:
-            return blocks_by_group, 0
+            return 0
         for gid, size in self.block_sizes.items():
             first = node.first_block[gid]
             count = cdiv(node.num_tokens, size) - first
@@ -116,7 +117,7 @@ class CheckpointCache:
             group_blocks.reverse()
             if first:
                 group_blocks[:0] = [null_block] * first
-        return blocks_by_group, node.num_tokens
+        return node.num_tokens
 
     def release(self, blocks: list[KVCacheBlock], evict_first: bool = False) -> None:
         if evict_first or self.nodes:
@@ -307,10 +308,9 @@ class CheckpointCache:
                 for gid, index in missing[node.parent].items():
                     if index >= node.first_block[gid]:
                         missing.setdefault(key, {})[gid] = index
-            for gid, size in self.block_sizes.items():
-                blocks = node.blocks[gid]
-                start = cdiv(node.num_tokens, size) - len(blocks)
-                for offset, block in enumerate(blocks):
+            for gid, blocks in enumerate(node.blocks):
+                for offset in reversed(range(len(blocks))):
+                    block = blocks[offset]
                     if block.block_id not in replacements:
                         continue
                     replacement = replacements[block.block_id]
@@ -319,11 +319,16 @@ class CheckpointCache:
                         block.cache_ref_cnt -= 1
                         replacement.cache_ref_cnt += 1
                         self.remove_block(replacement.block_id)
+                    elif gid not in self.block_sizes:
+                        # Losing optional draft KV leaves the target usable.
+                        blocks.pop(offset)
+                        block.cache_ref_cnt -= 1
                     else:
                         lost = missing.setdefault(key, {})
-                        index = start + offset
+                        size = self.block_sizes[gid]
+                        index = cdiv(node.num_tokens, size) - len(blocks) + offset
                         if index < node.num_tokens // size:
-                            lost[gid] = index
+                            lost[gid] = max(lost.get(gid, -1), index)
 
         # Remove children first to avoid copying history into invalid nodes.
         released: list[KVCacheBlock] = []
@@ -357,11 +362,12 @@ class CheckpointCache:
             if first_child is None:
                 first_child = child
             child.parent = node.parent
-            for gid, size in self.block_sizes.items():
-                start, end = node.inherited_block_range(
-                    gid, size, child.first_block[gid]
-                )
-                blocks = node.blocks[gid][start:end]
+            for gid, blocks in enumerate(node.blocks):
+                if (size := self.block_sizes.get(gid)) is not None:
+                    start, end = node.inherited_block_range(
+                        gid, size, child.first_block[gid]
+                    )
+                    blocks = blocks[start:end]
                 child.blocks[gid][:0] = blocks
                 if child is not first_child:
                     for block in blocks:
