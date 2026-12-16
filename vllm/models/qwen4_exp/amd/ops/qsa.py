@@ -377,6 +377,30 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     split_id = tl.program_id(2)
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+    # Dynamic bounds avoid padded main-loop iterations for uneven splits.
+    split_tile_start = split_id * NUM_TILES // NUM_SPLITS
+    split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
+    # The valid indices of a row come first. -1 pads the rest of the selection
+    # width, which is TOPK wide for every row. Find the end of the last valid
+    # index in the columns of this split, so that the loop does not read and
+    # score the padding. The scan reads only the index columns that the loop
+    # reads, from the end, so a full row stops after one block. It stays ahead
+    # of the query load: after it, one-split FP8 prefill on gfx950 is slower
+    # than without the scan.
+    split_start = split_tile_start * BLOCK_N
+    split_end = tl.minimum(split_tile_end * BLOCK_N, TOPK)
+    row_end = 0
+    scan_start = split_end
+    while (row_end == 0) & (scan_start > split_start):
+        scan_start = tl.maximum(scan_start - SCAN_BLOCK, split_start)
+        scan_columns = scan_start + tl.arange(0, SCAN_BLOCK)
+        scan_tokens = tl.load(
+            indices_ptr + row * stride_indices_row + scan_columns,
+            mask=scan_columns < split_end,
+            other=-1,
+        )
+        row_end = tl.max(tl.where(scan_tokens >= 0, scan_columns + 1, 0), axis=0)
+    split_tile_end = tl.minimum(split_tile_end, tl.cdiv(row_end, BLOCK_N))
 
     head_offsets = tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, HEAD_DIM)
@@ -411,27 +435,6 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
     accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
 
-    # Dynamic bounds avoid padded main-loop iterations for uneven splits.
-    split_tile_start = split_id * NUM_TILES // NUM_SPLITS
-    split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
-    # The valid indices of a row come first. -1 pads the rest of the selection
-    # width, which is TOPK wide for every row. Find the end of the last valid
-    # index in the columns of this split, so that the loop does not read and
-    # score the padding. The scan reads only the index columns that the loop
-    # reads.
-    row_end = 0
-    for scan_start in range(
-        split_tile_start * BLOCK_N, split_tile_end * BLOCK_N, SCAN_BLOCK
-    ):
-        scan_columns = scan_start + tl.arange(0, SCAN_BLOCK)
-        scan_tokens = tl.load(
-            indices_ptr + row * stride_indices_row + scan_columns,
-            mask=(scan_columns < TOPK) & (scan_columns < split_tile_end * BLOCK_N),
-            other=-1,
-        )
-        scan_end = tl.where(scan_tokens >= 0, scan_columns + 1, 0)
-        row_end = tl.maximum(row_end, tl.max(scan_end, axis=0))
-    split_tile_end = tl.minimum(split_tile_end, tl.cdiv(row_end, BLOCK_N))
     for tile in range(split_tile_start, split_tile_end):
         columns = tile * BLOCK_N + column_offsets
         logical_token = tl.load(
