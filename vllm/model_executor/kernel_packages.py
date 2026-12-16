@@ -83,6 +83,7 @@ def activate(vllm_config: "VllmConfig") -> None:
             "sleep mode": vllm_config.model_config.enable_sleep_mode,
             "EPLB": vllm_config.parallel_config.enable_eplb,
             "weight transfer": vllm_config.weight_transfer_config is not None,
+            "model share": vllm_config.load_config.load_format == "model_share",
             "CPU offload": offload.uva.cpu_offload_gb > 0
             or offload.prefetch.offload_group_size > 0,
         }
