@@ -1817,9 +1817,13 @@ class UMBPStoreConnectorScheduler:
                 )
                 if event.lazy_window_block_ids:
                     # These were picked because they were next to be evicted.
-                    pool.free_blocks(
-                        (pool.blocks[i] for i in event.lazy_window_block_ids),
-                        evict_first=True,
+                    window_blocks = [
+                        pool.blocks[block_id]
+                        for block_id in event.lazy_window_block_ids
+                    ]
+                    pool.free_blocks(window_blocks)
+                    pool.deprioritize_blocks(
+                        b for b in window_blocks if b.block_hash is not None
                     )
             if self.enable_kv_cache_events:
                 self._queue_event_objects(event)

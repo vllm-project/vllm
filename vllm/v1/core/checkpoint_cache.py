@@ -68,6 +68,8 @@ class CheckpointCache:
         self.nodes: dict[BlockHash, CheckpointNode] = {}
         self.block_sizes: dict[int, int] = {}
         self.max_tokens = 0
+        # Idle copies held by another tier are reclaimed in release order.
+        self._deprioritized: OrderedDict[int, KVCacheBlock] = OrderedDict()
         # Standalone blocks use their ID. Checkpoint hashes refer to nodes.
         self.eviction_order: OrderedDict[BlockHash | int, KVCacheBlock | None] = (
             OrderedDict()
@@ -125,9 +127,21 @@ class CheckpointCache:
             for block in blocks:
                 self.eviction_order[block.block_id] = block
 
+    def deprioritize(self, block: KVCacheBlock) -> None:
+        # Only standalone blocks can move independently of their checkpoint.
+        if self.eviction_order.get(block.block_id) is block:
+            del self.eviction_order[block.block_id]
+            self._deprioritized[block.block_id] = block
+
+    def remove_block(self, block_id: int) -> None:
+        if self.eviction_order.pop(block_id, None) is None:
+            self._deprioritized.pop(block_id, None)
+
     def evict(self, num_blocks: int) -> list[KVCacheBlock]:
         """Evict in queue order until at least num_blocks are available."""
         released: list[KVCacheBlock] = []
+        while self._deprioritized and len(released) < num_blocks:
+            released.append(self._deprioritized.popitem(last=False)[1])
         while len(released) < num_blocks:
             key, block = self.eviction_order.popitem(last=False)
             if isinstance(key, int):
@@ -161,7 +175,7 @@ class CheckpointCache:
         self.max_tokens = max(self.max_tokens, node.num_tokens)
         for block in chain.from_iterable(node.blocks):
             if not block.ref_cnt:
-                self.eviction_order.pop(block.block_id, None)
+                self.remove_block(block.block_id)
             block.cache_ref_cnt += 1
 
         policy = self.eviction_policy
@@ -257,6 +271,12 @@ class CheckpointCache:
         self, max_checkpoints: int
     ) -> Iterator[KVCacheBlock]:
         """Preview idle blocks for lazy offloading. Consume before mutation."""
+        if self._deprioritized:
+            yield from islice(self._deprioritized.values(), max_checkpoints)
+            max_checkpoints -= len(self._deprioritized)
+            if max_checkpoints <= 0:
+                return
+
         # Bound both the queue walk and the work on long prefixes.
         if not self.nodes:
             for block in islice(self.eviction_order.values(), max_checkpoints):
@@ -275,6 +295,7 @@ class CheckpointCache:
         self.nodes.clear()
         self.max_tokens = 0
         self.eviction_order.clear()
+        self._deprioritized.clear()
 
     def invalidate(self, replacements: dict[int, KVCacheBlock | None]) -> None:
         """Use surviving copies or drop checkpoints that need a discarded block."""
@@ -297,7 +318,7 @@ class CheckpointCache:
                         blocks[offset] = replacement
                         block.cache_ref_cnt -= 1
                         replacement.cache_ref_cnt += 1
-                        self.eviction_order.pop(replacement.block_id, None)
+                        self.remove_block(replacement.block_id)
                     else:
                         lost = missing.setdefault(key, {})
                         index = start + offset

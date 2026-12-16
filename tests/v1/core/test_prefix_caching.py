@@ -7515,7 +7515,8 @@ def test_evict_old_checkpoint_reclaims_only_its_exclusive_blocks(offloaded):
     if offloaded:
         # Offloading one block must preserve the checkpoint's eviction order.
         pool.touch(leaf[:1])
-        pool.free_blocks(leaf[:1], evict_first=True)
+        pool.free_blocks(leaf[:1])
+        pool.deprioritize_blocks(leaf[:1])
 
     # Neither prefix needs the first two sliding-window blocks.
     count = pool.get_num_uncached_free_blocks(pool.num_gpu_blocks) + 2

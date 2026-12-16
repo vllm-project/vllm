@@ -993,6 +993,36 @@ def test_free_kv_cache_block_queue_get_all_free_blocks():
     assert queue.get_all_free_blocks() == blocks[1:2] + blocks[3:] + [block_to_remove]
 
 
+def test_block_pool_free_and_deprioritize_blocks_ordering():
+    """free_blocks + deprioritize_blocks keeps [uncached, deprioritized, LRU]."""
+    from vllm.v1.core.block_pool import BlockPool
+
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)
+    c_lru, d1, d2, d3, pinned, uncached = pool.get_new_blocks(6)
+    for idx, blk in enumerate((c_lru, d1, d2, d3, pinned)):
+        blk.set_block_hash(
+            make_block_hash_with_group_id(BlockHash(f"h{idx}".encode()), 0)
+        )
+    pool.touch([pinned])  # ref_cnt == 2; stays referenced after one free_blocks.
+
+    pool.free_blocks([c_lru])
+    for batch in ([d1, d2, pinned], [d3, uncached]):
+        pool.free_blocks(batch)
+        before_count = pool.get_num_free_blocks()
+        pool.deprioritize_blocks(b for b in batch if b.block_hash is not None)
+        assert pool.get_num_free_blocks() == before_count
+
+    # One null block and one pinned block leave six available.
+    assert pool.get_num_free_blocks() == 6
+    assert pool.get_offload_candidates(6) == [d1, d2, d3, c_lru]
+    assert pool.get_new_blocks(1) == [uncached]
+    assert d1.block_hash is not None
+    # One more empty block precedes both batches of deprioritized blocks.
+    allocated = pool.get_new_blocks(5)
+    assert allocated[1:] == [d1, d2, d3, c_lru]
+    assert pinned not in allocated
+
+
 def test_generate_block_hash_extra_keys():
     request = make_request(
         request_id="0",

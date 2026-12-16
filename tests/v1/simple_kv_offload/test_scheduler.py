@@ -1301,8 +1301,9 @@ def test_lazy_walk_covers_bounded_replay_swa_groups() -> None:
 # ---------------------------------------------------------------------------
 # Test 2e: Lazy stores return offloaded blocks to the eviction end
 # ---------------------------------------------------------------------------
-def test_lazy_store_returns_blocks_to_eviction_end() -> None:
-    """Lazy: the allocator evicts offloaded blocks before newer cached ones."""
+@pytest.mark.parametrize("release_uncached", [False, True])
+def test_lazy_store_returns_blocks_to_eviction_end(release_uncached: bool) -> None:
+    """Evict offloaded blocks after empty blocks and before newer cached blocks."""
     fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, lazy=True)
     sched = fix.scheduler
     gpu_pool = fix.gpu_block_pool
@@ -1313,11 +1314,18 @@ def test_lazy_store_returns_blocks_to_eviction_end() -> None:
         gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, target))
     fillers = gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks() - 2 * target)
 
-    # The scan offloads the older request's blocks.
     meta = sched.build_connector_meta(make_scheduler_output({}))
     assert len(meta.store_gpu_blocks) == target
+    if release_uncached:
+        # An empty block becomes available while the lazy store is in flight.
+        uncached = fillers.pop()
+        gpu_pool.free_blocks([uncached])
     simulate_store_completion(sched, meta.store_event)
 
+    if release_uncached:
+        assert gpu_pool.get_new_blocks(1) == [uncached]
+        assert uncached.block_hash is None
+        fillers.append(uncached)
     evicted = gpu_pool.get_new_blocks(target)
     assert [b.block_id for b in evicted] == list(meta.store_gpu_blocks)
     gpu_pool.free_blocks(fillers + evicted)
@@ -1336,10 +1344,11 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
     req = make_request(num_blocks=target + 1)
     blocks = _allocate_gpu_blocks(gpu_pool, req, target + 1)
     gpu_pool.free_blocks(blocks[:-1])
-    # Even a block returned with evict_first follows all the empty blocks.
+    # Deprioritized blocks still follow all the empty blocks.
     fillers = gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks() - 2 * target)
     gpu_pool.touch(blocks[:1])
-    gpu_pool.free_blocks(blocks[:1], evict_first=True)
+    gpu_pool.free_blocks(blocks[:1])
+    gpu_pool.deprioritize_blocks(blocks[:1])
 
     for _ in range(2):
         meta = sched.build_connector_meta(make_scheduler_output({}))

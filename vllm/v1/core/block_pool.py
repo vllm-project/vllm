@@ -565,11 +565,9 @@ class BlockPool:
         self.free_blocks(blocks)
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
-        """Reclaim idle copies with no remaining readers first."""
-        order = self.checkpoint_cache.eviction_order
-        for block in reversed(list(blocks)):
-            if block.block_id in order:
-                order.move_to_end(block.block_id, last=False)
+        """Evict idle copies in FIFO order after empty blocks, before LRU."""
+        for block in blocks:
+            self.checkpoint_cache.deprioritize(block)
 
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
         """Acquire one reference to each non-null block.
@@ -587,7 +585,7 @@ class BlockPool:
                 if block.prev_free_block is not None:
                     self.free_block_queue.remove(block)
                 else:
-                    self.checkpoint_cache.eviction_order.pop(block.block_id, None)
+                    self.checkpoint_cache.remove_block(block.block_id)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
@@ -596,14 +594,11 @@ class BlockPool:
         """Return whether a block can be mutated by its sole owner."""
         return not block.is_null and block.ref_cnt == 1 and block.block_hash is None
 
-    def free_blocks(
-        self, ordered_blocks: Iterable[KVCacheBlock], evict_first: bool = False
-    ) -> None:
+    def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
         """Release one active reference per block.
 
         Args:
             ordered_blocks: Blocks in eviction priority order, first to last.
-            evict_first: Prefer evicting cached data held by another tier.
 
         """
         free = []
@@ -632,9 +627,9 @@ class BlockPool:
 
         self.free_block_queue.prepend_n(free)
         if cached:
-            self.checkpoint_cache.release(cached, evict_first)
+            self.checkpoint_cache.release(cached)
         for pool, blocks in other_pools.items():
-            pool.free_blocks(blocks, evict_first=evict_first)
+            pool.free_blocks(blocks)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict the given block IDs from the prefix cache after a failed write.
@@ -660,10 +655,10 @@ class BlockPool:
                 discarded[block_id] = block.block_hash
             self._remove_cached_block_hashes(block)
             if not block.ref_cnt and block.prev_free_block is None:
+                self.checkpoint_cache.remove_block(block_id)
                 if block_id in self._reuse_watchers:
                     self.checkpoint_cache.eviction_order[block_id] = block
                 else:
-                    self.checkpoint_cache.eviction_order.pop(block_id, None)
                     self.free_block_queue.append(block)
 
         if discarded:
