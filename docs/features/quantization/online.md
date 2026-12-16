@@ -323,11 +323,16 @@ vllm serve amd/Qwen3.6-35B-A3B-Quark-UINT4-G128 \
   a checkpoint-quantized lm_head raises `NotImplementedError`.
 - `targets` is mutually exclusive with `linear`, `moe` and `lm_head`; to also
   quantize the linear layers, add patterns for them to `targets`.
-- Models that read `lm_head.weight` directly (Gemma4 MTP, DiffusionGemma,
-  K2Horizon) or are converted to sequence classification raise an error.
-- Speculative-decoding drafters that share the target's lm_head (most MTP and
-  EAGLE drafters) use the quantized head; drafters that build their own lm_head
-  with the target's quantization config quantize it with the same value.
+- Models and drafters that read `lm_head.weight` directly (Gemma4 MTP,
+  DiffusionGemma, K2Horizon, DSpine, Inkling2 DSpark) or are converted to
+  sequence classification raise an error.
+- Models that build their lm_head without the quantization config (e.g.
+  DeepSeek-V4, gpt-oss, Qwen3-Next) keep it unquantized; a warning reports it
+  unless speculative decoding or pipeline parallelism is enabled.
+- Speculative-decoding drafters that share the target's lm_head (most MTP,
+  EAGLE, DSpark and DFlash drafters) use the quantized head. MTP drafters that
+  build their own lm_head quantize it with the same value; other drafters keep
+  their own lm_head unquantized.
 
 !!! warning
     An lm_head tied to the input embeddings (e.g. small Qwen3 and Gemma models)

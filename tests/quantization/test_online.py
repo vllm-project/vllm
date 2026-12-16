@@ -2299,7 +2299,7 @@ def test_log_online_quantization_for_composable_config(monkeypatch) -> None:
     ]
 
 
-def test_online_quantization_unmatched_target_patterns() -> None:
+def test_online_quantization_unmatched_selections() -> None:
     """Patterns that select no layer are reported in config order."""
     config = OnlineQuantizationConfig(
         quant_config_args(
@@ -2319,16 +2319,25 @@ def test_online_quantization_unmatched_target_patterns() -> None:
     )
     assert not config.quantized_layers.get("model.layers.0.mlp.experts")
 
-    assert config.unmatched_target_patterns == [
+    assert config.unmatched_selections == [
         r"re:.*self_atn\.o_proj",
         "lm_head",
     ]
     assert (
         OnlineQuantizationConfig(
             quant_config_args(linear="fp8_per_tensor")
-        ).unmatched_target_patterns
+        ).unmatched_selections
         == []
     )
+
+
+def test_online_quantization_unmatched_lm_head() -> None:
+    """`lm_head` is reported until a layer takes it, e.g. on a model that
+    builds its lm_head without a quantization config."""
+    config = OnlineQuantizationConfig(quant_config_args(lm_head="fp8_per_channel"))
+    assert config.unmatched_selections == ["lm_head"]
+    config.quantized_layers = {"lm_head": ("lm_head", "fp8_per_channel", None)}
+    assert config.unmatched_selections == []
 
 
 @pytest.mark.parametrize(
