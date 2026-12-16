@@ -459,6 +459,8 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
         "csrc/attention/octave_rdna4/torch_bindings.cpp"
         PROPERTIES COMPILE_DEFINITIONS VLLM_OCTAVE_RDNA4_REGISTER_EXTENSION)
     endif()
+    # Match the rest of _C so llvm-objdump sees every offload bundle.
+    target_compile_options(octave_rdna4 PRIVATE --offload-compress)
     target_link_libraries(_C PRIVATE octave_rdna4)
     message(STATUS
       "Building RDNA4 Octave ops for ${VLLM_OCTAVE_RDNA4_ARCHES}")
