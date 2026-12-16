@@ -796,6 +796,9 @@ def test_nixl_hisparse_full_block_import_keeps_a_writable_tail(num_tokens):
         Scheduler._load_restores_replay_window, scheduler
     )
     scheduler._kv_loader = MethodType(Scheduler._kv_loader, scheduler)
+    scheduler._loaded_kv_cache_group_ids_for_prefix = MethodType(
+        Scheduler._loaded_kv_cache_group_ids_for_prefix, scheduler
+    )
     Scheduler._update_waiting_for_remote_kv(scheduler, request)
     assert request.num_tokens - request.num_computed_tokens == 1
     assert _allocate_scheduled(manager, request, num_new_tokens=1) is not None
