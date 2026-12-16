@@ -19,6 +19,8 @@ A pick is a route (t, k) to this rank, numbered t TOPK + k."""
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
@@ -33,6 +35,7 @@ from vllm.models.ergo.amd.mono.ops import (
     bf16_round,
     hw_rsq,
     lds_addr,
+    lds_barrier,
     lds_signal,
     lds_wait_ge,
     rsrc,
@@ -112,23 +115,38 @@ def _code(word, byte):
 # ---------------------------------------------------------------- x in LDS
 @traced
 def xq_to_lds(c):
-    """Every token's MXFP8 x (XQ codes, XQS words; device scope) -> LDS."""
-    s, tid, xl = c["S"], c["tid"], c["xq_lds"]
-    n4 = s * H // 16
+    """Every token's MXFP8 x (XQ codes, XQS words; device scope) -> LDS by
+    LDS-DMA, nothing waited for (`xq_wait`): wave w copies 1 KB of each
+    token's codes, the first waves the scale words. Issued before the first
+    ug task's weights, the wait leaves those in flight."""
+    s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+    xl = lds_addr(c["xq_lds"])
+    assert H == WAVES * 64 * 16
     r_x = rsrc(c["xq"], s * H)
-    for i in range_constexpr((n4 + THREADS - 1) // THREADS):
-        e = fx.min(tid + THREADS * i, n4 - 1)
-        t, q = e // (H // 16), e % (H // 16)
-        v = _ld4(r_x, t * (H // 4) + 4 * q, CM_DEV)
-        if tid + THREADS * i < n4:
-            fx.ptr_store(v, xl + (t * XQ_PITCH // 4 + 4 * q))
-    ns = s * H // 32 // 4
-    for i in range_constexpr((ns + THREADS - 1) // THREADS):
-        e = fx.min(tid + THREADS * i, ns - 1)
-        v = _ld1(rsrc(c["xqs"], s * H // 32), e, CM_DEV)
-        if tid + THREADS * i < ns:
-            fx.ptr_store(v, xl + (s * XQ_PITCH // 4 + e))
-    gpu.barrier()
+    for t in range_constexpr(s):
+        _dma16(r_x, xl + (t * XQ_PITCH + wave * 1024), t * H + wave * 1024 + lane * 16)
+    if tid < s * H // 32 // 16:
+        r_s = rsrc(c["xqs"], s * H // 32)
+        _dma16(r_s, xl + (s * XQ_PITCH + wave * 1024), tid * 16)
+
+
+def _dma16(r, lds_base, voff):
+    """16 B a lane of buffer `r` at byte `voff` -> LDS at the wave-uniform
+    `lds_base` + 16 lane (device scope)."""
+    p = llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), uniform(lds_base).ir_value())
+    rocdl.raw_ptr_buffer_load_lds(
+        r, p, fx.Int32(16), fx.Int32(voff), fx.Int32(0), fx.Int32(0), aux=CM_DEV
+    )
+
+
+def xq_wait(n):
+    """`xq_to_lds`' copies landed in every wave; the newest `n` VMEM ops,
+    issued after them, stay in flight."""
+    rocdl.s_waitcnt(vmcnt=n)
+    lds_barrier()
+
+
+UG_LOADS = UG_STEPS + UG_STEPS // 2  # VMEM ops of one `ug_loads`
 
 
 # ---------------------------------------------------------------- ug
@@ -281,9 +299,11 @@ def run_ug(c, nu):
     total = nu * UG_GROUPS
     last = total - 1
     task = c["bid"]
-    ops = ug_loads(c, fx.max(fx.min(task, last), 0), task < total)
     if const_expr(c["S"] <= TILE_M):
         xq_to_lds(c)
+    ops = ug_loads(c, fx.max(fx.min(task, last), 0), task < total)
+    if const_expr(c["S"] <= TILE_M):
+        xq_wait(UG_LOADS)
     half = fx.Int32(0)
     while task + BLOCKS < total:
         nxt = ug_loads(c, task + BLOCKS)
