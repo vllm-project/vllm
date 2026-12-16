@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import cast
 
 import torch
@@ -15,7 +16,6 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.rotary_embedding.mrope import apply_interleaved_rope
 
 from ..common.qsa_indexer import (
     QSACompressedKeyCache,
@@ -28,6 +28,24 @@ from .ops.qsa import (
     qsa_select_paged_blocks,
     qsa_store_cache_rows,
 )
+
+
+@functools.cache
+def _mrope_axes(
+    width: int, mrope_section: tuple[int, ...], interleaved: bool
+) -> torch.Tensor:
+    """The M-RoPE position axis of every column of a cos/sin cache row."""
+    half = width // 2
+    if interleaved:
+        channels = torch.arange(half)
+        axes = torch.zeros(half, dtype=torch.int64)
+        axes[(channels % 3 == 1) & (channels < mrope_section[1] * 3)] = 1
+        axes[(channels % 3 == 2) & (channels < mrope_section[2] * 3)] = 2
+    else:
+        axes = torch.arange(len(mrope_section)).repeat_interleave(
+            torch.tensor(mrope_section)
+        )
+    return axes.repeat(2)
 
 
 def apply_qsa_rope(
@@ -49,22 +67,14 @@ def apply_qsa_rope(
             raise ValueError(
                 f"Expected 2D positions with 1 or 3 axes, got {positions.shape[0]}"
             )
-    cache = rotary_emb._match_cos_sin_cache_dtype(tensor)  # noqa: SLF001
-    cos, sin = cache[positions].chunk(2, dim=-1)
+    cos_sin = rotary_emb._match_cos_sin_cache_dtype(tensor)[positions]  # noqa: SLF001
     if positions.ndim == 2:
         assert mrope_section
-        if rotary_emb.mrope_interleaved:
-            cos = apply_interleaved_rope(cos, mrope_section)
-            sin = apply_interleaved_rope(sin, mrope_section)
-        else:
-            cos = torch.cat(
-                [m[i] for i, m in enumerate(cos.split(mrope_section, dim=-1))],
-                dim=-1,
-            )
-            sin = torch.cat(
-                [m[i] for i, m in enumerate(sin.split(mrope_section, dim=-1))],
-                dim=-1,
-            )
+        axes = _mrope_axes(
+            cos_sin.shape[-1], tuple(mrope_section), rotary_emb.mrope_interleaved
+        )
+        cos_sin = cos_sin.gather(0, axes.expand(1, *cos_sin.shape[1:])).squeeze(0)
+    cos, sin = cos_sin.chunk(2, dim=-1)
     rotated = rotary_emb.apply_rotary_emb(
         tensor[..., :rotary_dim],
         cos,
@@ -198,22 +208,25 @@ class QSAIndexer(nn.Module):
             raise RuntimeError("QSA side-cache metadata token counts disagree")
         return raw, compressed
 
+    def project(
+        self, hidden_states: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Q/K projection and the RoPE position rows the raw key cache stores,
+        computed in the compiled graph ahead of `update_caches`."""
+        qk, _ = self.index_qk_proj(hidden_states)
+        if not self.raw_key_cache.cache_rope_positions:
+            return qk, None
+        return qk, canonical_qsa_rope_positions(positions).contiguous()
+
     def _update_and_compress(
         self,
         token_k: torch.Tensor,
-        positions: torch.Tensor,
+        position_rows: torch.Tensor | None,
         raw_metadata: QSAIndexerMetadata,
         compressed_metadata: QSAIndexerMetadata,
     ) -> None:
         raw_key_cache = self.raw_key_cache.key_cache
         rope_position_cache = self.raw_key_cache.rope_position_cache
-        position_rows = (
-            None
-            if rope_position_cache is None
-            else canonical_qsa_rope_positions(positions)
-            .to(device=raw_key_cache.device)
-            .contiguous()
-        )
         pooled, first_positions, compressed_slots = qsa_compress_groups_with_ratio(
             token_k,
             position_rows,
@@ -250,10 +263,10 @@ class QSAIndexer(nn.Module):
 
     def update_caches(
         self,
-        hidden_states: torch.Tensor,
-        positions: torch.Tensor,
+        index_qk: torch.Tensor,
+        position_rows: torch.Tensor | None,
     ) -> tuple[torch.Tensor, QSAIndexerMetadata] | None:
-        """Project Q/K and update raw + compressed key caches.
+        """Update the raw + compressed key caches from `project`'s outputs.
 
         Defers Q RMSNorm + RoPE so callers on the dense fast path
         (`max_seq_len <= token_topk`) skip them completely.
@@ -263,9 +276,7 @@ class QSAIndexer(nn.Module):
             return None
         raw_metadata, compressed_metadata = metadata
         num_tokens = raw_metadata.num_actual_tokens
-        positions = positions[..., :num_tokens]
-        qk, _ = self.index_qk_proj(hidden_states[:num_tokens])
-        q_raw, token_k = qk.split(
+        q_raw, token_k = index_qk[:num_tokens].split(
             (
                 self.index_n_heads * self.index_head_dim,
                 self.index_kv_heads * self.index_head_dim,
@@ -274,7 +285,7 @@ class QSAIndexer(nn.Module):
         )
         self._update_and_compress(
             token_k.reshape(-1, 1, self.index_head_dim),
-            positions,
+            None if position_rows is None else position_rows[:num_tokens],
             raw_metadata,
             compressed_metadata,
         )

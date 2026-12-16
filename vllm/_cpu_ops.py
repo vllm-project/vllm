@@ -1480,6 +1480,25 @@ def hc_gated_residual_mix_cpu(
     )
 
 
+if hasattr(torch.ops._C, "qwen_moe_cpu"):
+
+    @register_fake("_C::qwen_moe_cpu")
+    def qwen_moe_cpu_fake(
+        x: torch.Tensor,
+        router_weight: torch.Tensor,
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        block_size: list[int],
+        top_k: int,
+        shared_gate_up: torch.Tensor | None,
+        shared_down: torch.Tensor | None,
+        shared_gate: torch.Tensor | None,
+    ) -> torch.Tensor:
+        return torch.empty_like(x)
+
+
 if hasattr(torch.ops._C, "paged_mqa_logits_cpu"):
 
     @register_fake("_C::paged_mqa_logits_cpu")

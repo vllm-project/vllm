@@ -226,6 +226,35 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_gated_residual_mix_cpu(
     const at::Tensor& packed_down_weight, const at::Tensor& packed_up_weight,
     int64_t hc_count, int64_t lowrank, double eps, int64_t num_injection);
 
+at::Tensor qwen_moe_cpu(const at::Tensor& x, const at::Tensor& router_weight,
+                        at::Tensor& w13, at::Tensor& w2,
+                        const at::Tensor& w13_scale, const at::Tensor& w2_scale,
+                        std::vector<int64_t> block_size, int64_t top_k,
+                        const std::optional<at::Tensor>& shared_gate_up,
+                        const std::optional<at::Tensor>& shared_down,
+                        const std::optional<at::Tensor>& shared_gate);
+
+void gdn_forward_cpu(
+    const at::Tensor& mixed_qkvz, const at::Tensor& ba, at::Tensor& conv_cache,
+    const at::Tensor& conv_weight, const at::Tensor& conv_weight_unpacked,
+    const std::optional<at::Tensor>& conv_bias, const at::Tensor& A_log,
+    const at::Tensor& dt_bias, at::Tensor& ssm_cache,
+    const at::Tensor& norm_weight, double eps, bool sigmoid_gate,
+    int64_t num_k_heads, int64_t head_k_dim,
+    const std::optional<at::Tensor>& spec_token_indices,
+    const std::optional<at::Tensor>& spec_state_indices,
+    const std::optional<at::Tensor>& num_accepted_tokens,
+    const std::optional<at::Tensor>& spec_query_start_loc, int64_t num_decodes,
+    const std::optional<at::Tensor>& decode_state_indices,
+    const std::optional<at::Tensor>& decode_query_start_loc,
+    const std::optional<at::Tensor>& prefill_token_indices,
+    int64_t prefill_token_start,
+    const std::optional<at::Tensor>& prefill_state_indices,
+    const std::optional<at::Tensor>& prefill_query_start_loc,
+    const std::optional<at::Tensor>& has_initial_state,
+    const std::optional<at::Tensor>& checkpoint_offsets,
+    const std::optional<at::Tensor>& checkpoint_slots, at::Tensor& out);
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> qsa_compress_groups_cpu(
     const at::Tensor& raw_keys, const std::optional<at::Tensor>& raw_positions,
     const at::Tensor& compressor_state_cache,
@@ -970,6 +999,28 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "(Tensor, Tensor, Tensor)");
   ops.impl("hc_gated_residual_mix_cpu", torch::kCPU,
            &hc_gated_residual_mix_cpu);
+
+  ops.def(
+      "gdn_forward_cpu(Tensor mixed_qkvz, Tensor ba, Tensor(a!) conv_cache, "
+      "Tensor conv_weight, Tensor conv_weight_unpacked, Tensor? conv_bias, "
+      "Tensor A_log, Tensor dt_bias, Tensor(b!) ssm_cache, Tensor norm_weight, "
+      "float eps, bool sigmoid_gate, int num_k_heads, int head_k_dim, "
+      "Tensor? spec_token_indices, Tensor? spec_state_indices, "
+      "Tensor? num_accepted_tokens, Tensor? spec_query_start_loc, "
+      "int num_decodes, Tensor? decode_state_indices, "
+      "Tensor? decode_query_start_loc, Tensor? prefill_token_indices, "
+      "int prefill_token_start, Tensor? prefill_state_indices, "
+      "Tensor? prefill_query_start_loc, Tensor? has_initial_state, "
+      "Tensor? checkpoint_offsets, Tensor? checkpoint_slots, Tensor(c!) out) "
+      "-> ()");
+  ops.impl("gdn_forward_cpu", torch::kCPU, &gdn_forward_cpu);
+
+  ops.def(
+      "qwen_moe_cpu(Tensor x, Tensor router_weight, Tensor w13, Tensor w2, "
+      "Tensor w13_scale, Tensor w2_scale, int[] block_size, int top_k, "
+      "Tensor? shared_gate_up, Tensor? shared_down, Tensor? shared_gate) "
+      "-> Tensor");
+  ops.impl("qwen_moe_cpu", torch::kCPU, &qwen_moe_cpu);
 
   ops.def(
       "qsa_compress_groups_cpu(Tensor raw_keys, Tensor? raw_positions, "

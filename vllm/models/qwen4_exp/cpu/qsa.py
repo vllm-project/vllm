@@ -467,8 +467,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
 
     def _run_qsa(
         self,
-        hidden_states: torch.Tensor,
+        index_qk: torch.Tensor,
         positions: torch.Tensor,
+        position_rows: torch.Tensor | None,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
@@ -494,7 +495,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
-        updated = self.indexer.update_caches(hidden_states, positions)
+        updated = self.indexer.update_caches(index_qk, position_rows)
         self.impl.do_kv_cache_update(
             self,
             key[:num_tokens],
@@ -543,6 +544,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
+        index_qk, position_rows = self.indexer.project(hidden_states, positions)
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
         num_tokens = hidden_states.shape[0]
         query = q.view(num_tokens, self.num_heads, self.head_dim)
@@ -552,8 +554,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         encoded_layer_name = _encode_layer_name(self.layer_name)
         if current_platform.opaque_attention_op():
             torch.ops.vllm.qwen4_exp_cpu_qsa_with_output(
-                hidden_states,
+                index_qk,
                 positions,
+                position_rows,
                 query,
                 key,
                 value,
@@ -562,8 +565,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )
         else:
             qwen4_exp_cpu_qsa_with_output(
-                hidden_states,
+                index_qk,
                 positions,
+                position_rows,
                 query,
                 key,
                 value,
@@ -578,8 +582,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
 
 
 def qwen4_exp_cpu_qsa_with_output(
-    hidden_states: torch.Tensor,
+    index_qk: torch.Tensor,
     positions: torch.Tensor,
+    position_rows: torch.Tensor | None,
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
@@ -592,8 +597,9 @@ def qwen4_exp_cpu_qsa_with_output(
     if not isinstance(layer, Qwen4ExpQSAAttention):
         raise TypeError(f"{layer_name} is not a Qwen4Exp QSA owner")
     layer._run_qsa(
-        hidden_states,
+        index_qk,
         positions,
+        position_rows,
         query,
         key,
         value,

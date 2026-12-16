@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.platforms import current_platform
 from vllm.platforms.interface import CpuArchEnum
 from vllm.triton_utils import HAS_TRITON
@@ -30,6 +31,11 @@ def verify_cpu_config(vllm_config: "VllmConfig") -> None:
     if vllm_config.parallel_config.pipeline_parallel_size > 1:
         raise NotImplementedError(
             "Qwen4Exp CPU support does not support pipeline parallelism."
+        )
+    if is_conv_state_dim_first():
+        raise NotImplementedError(
+            "Qwen4Exp CPU support requires the default (state_len, dim) SSM "
+            "conv-state layout; unset VLLM_SSM_CONV_STATE_LAYOUT."
         )
     spec_config = vllm_config.speculative_config
     if spec_config is not None:
