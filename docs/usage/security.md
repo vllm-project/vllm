@@ -105,6 +105,8 @@ denial of service:
 
 The request-wide media download and decode limits cover the entire batch in
 online pooling, scoring, reranking, embedding, and batched chat requests.
+When a synchronous HTTP media fetch follows a redirect, it closes the
+intermediate response without reading its body.
 
 Per-modality compressed file size limits can also be configured via
 `--media-io-kwargs` (e.g. `{"image": {"max_filesize_mb": 256}}` — default `256`
