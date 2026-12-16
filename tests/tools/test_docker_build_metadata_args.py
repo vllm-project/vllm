@@ -173,6 +173,73 @@ def test_vllm_openai_image_embeds_metadata_contract() -> None:
         assert expected in dockerfile
 
 
+def test_kv_connector_install_preserves_pytorch_family() -> None:
+    dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text()
+    connector_stage = dockerfile.split(
+        "FROM vllm-base AS vllm-openai-base", maxsplit=1
+    )[1].split("# Mooncake registers GPU memory", maxsplit=1)[0]
+
+    assert connector_stage.count("-c /tmp/kv-constraints.txt") == 3
+    for expected in (
+        "KV_REQUIREMENTS=/tmp/vllm-requirements/kv_connectors.txt",
+        "KV_REQUIREMENTS=/tmp/vllm-requirements/kv_connectors_cu12.txt",
+        (
+            "grep -E '^(torch|torchaudio|torchvision|triton|"
+            "cuda-bindings|cuda-python|cuda-toolkit)=='"
+        ),
+        ('uv pip install --system -c /tmp/kv-constraints.txt -r "${KV_REQUIREMENTS}"'),
+        (
+            "uv pip install --system -c /tmp/kv-constraints.txt "
+            '"mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}"'
+        ),
+        "rm -f /tmp/kv-installed.txt /tmp/kv-constraints.txt",
+        'uv pip freeze --system | grep -i "^torch=\\|^torchvision=\\|^torchaudio="',
+        "| diff -u /vllm-workspace/torch_lib_versions.txt -",
+        "import torch, torchvision, torchvision.ops, torchaudio, vllm",
+    ):
+        assert expected in connector_stage
+
+
+@pytest.mark.parametrize(
+    ("changed_package", "import_status"),
+    [(None, 0), ("torch", 0), ("torchvision", 0), ("torchaudio", 0), (None, 1)],
+)
+def test_kv_connector_validation_exit_status(
+    tmp_path: Path, changed_package: str | None, import_status: int
+) -> None:
+    dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text()
+    validation = dockerfile.split(
+        "rm -f /tmp/kv-installed.txt /tmp/kv-constraints.txt;", maxsplit=1
+    )[1].split("    fi\n", maxsplit=1)[0]
+    versions = "torchaudio==1\ntorch==1\ntorchvision==1\n"
+    expected = tmp_path / "expected.txt"
+    expected.write_text(versions)
+    installed = tmp_path / "installed.txt"
+    installed.write_text(
+        versions.replace(f"{changed_package}==1", f"{changed_package}==2")
+        + "unrelated-package==2\n"
+    )
+    probe = tmp_path / "imports.txt"
+    # Stub package discovery and the expensive imports, but execute the real
+    # Dockerfile pipeline so its exit status and short-circuiting are tested.
+    script = f"""
+uv() {{ cat {shlex.quote(str(installed))}; }}
+python3() {{ printf '%s\\n' "$*" > {shlex.quote(str(probe))}; return {import_status}; }}
+""" + validation.replace(
+        "/vllm-workspace/torch_lib_versions.txt", shlex.quote(str(expected))
+    )
+    result = subprocess.run(["sh", "-ec", script], capture_output=True, text=True)
+
+    assert (result.returncode == 0) == (changed_package is None and import_status == 0)
+    if changed_package is None:
+        assert probe.read_text().strip() == (
+            "-c import torch, torchvision, torchvision.ops, torchaudio, vllm"
+        )
+    else:
+        assert f"{changed_package}==2" in result.stdout
+        assert not probe.exists()
+
+
 def test_rust_build_cache_excludes_git_metadata() -> None:
     import torch
 
