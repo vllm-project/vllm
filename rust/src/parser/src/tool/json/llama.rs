@@ -72,7 +72,7 @@ impl Llama3JsonToolParser {
             return true;
         }
 
-        if self.buffer.is_empty() {
+        if self.buffer.text.is_empty() {
             return false;
         }
 
@@ -265,7 +265,9 @@ mod tests {
     use thiserror_ext::AsReport;
 
     use super::Llama3JsonToolParser;
-    use crate::tool::test_utils::{collect_stream, split_by_chars, test_tools};
+    use crate::tool::test_utils::{
+        collect_stream, skipped_special_token, split_by_chars, test_tools,
+    };
     use crate::tool::{ToolParser, ToolParserOutput, ToolParserTestExt as _};
 
     fn build_tool_call(function_name: &str, parameters: &str) -> String {
@@ -332,6 +334,24 @@ mod tests {
 
         assert_eq!(output.normal_text(), input);
         assert!(output.calls().is_empty());
+    }
+
+    /// A special token the decoder skips, such as `<|python_tag|>`, arrives as
+    /// a piece without text. Ahead of the call it must not commit the stream
+    /// to passthrough.
+    #[test]
+    fn llama_json_parses_a_call_after_a_skipped_special_token() {
+        let mut parser = Llama3JsonToolParser::new(&test_tools());
+        let mut output = ToolParserOutput::default();
+        parser.parse_into(skipped_special_token(), &mut output).unwrap();
+        let call = build_tool_call("get_weather", r#"{"location":"Tokyo"}"#);
+        output.append(parser.parse_chunk(&call).unwrap());
+        output.append(parser.finish().unwrap());
+        let output = output.coalesce();
+
+        assert_eq!(output.normal_text(), "");
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(output.calls()[0].name.as_deref(), Some("get_weather"));
     }
 
     #[test]

@@ -132,7 +132,7 @@ impl GlmXmlToolParser {
 
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
-        if !self.buffer.is_empty() {
+        if !self.buffer.text.is_empty() {
             match self.mode {
                 GlmMode::Text => output.push_text(self.buffer.take()),
                 GlmMode::ToolCall { .. } => {
@@ -278,8 +278,10 @@ mod tests {
     use thiserror_ext::AsReport;
 
     use super::{Glm45MoeToolParser, Glm47MoeToolParser};
-    use crate::tool::test_utils::{collect_stream, split_by_chars, test_tokenizer, test_tools};
-    use crate::tool::{ToolParser, ToolParserContext, ToolParserTestExt as _};
+    use crate::tool::test_utils::{
+        collect_stream, skipped_special_token, split_by_chars, test_tokenizer, test_tools,
+    };
+    use crate::tool::{ToolParser, ToolParserContext, ToolParserOutput, ToolParserTestExt as _};
 
     fn glm45_tool_call(function_name: &str, params: &[(&str, &str)]) -> String {
         let params = params
@@ -476,6 +478,22 @@ mod tests {
         let error = parser.finish().unwrap_err();
 
         assert!(error.as_report().to_string().contains("incomplete GLM MoE tool call"));
+    }
+
+    /// A token the decoder skips after the opener adds no text, so `finish`
+    /// treats the stream as it does a bare opener.
+    #[test]
+    fn glm45_finish_ignores_a_skipped_special_token_after_the_opener() {
+        let mut parser = Glm45MoeToolParser::new(&test_tools());
+
+        parser.parse_chunk("<tool_call>").unwrap();
+        parser
+            .parse_into(skipped_special_token(), &mut ToolParserOutput::default())
+            .unwrap();
+        let output = parser.finish().unwrap();
+
+        assert_eq!(output.normal_text(), "");
+        assert!(output.calls().is_empty());
     }
 
     #[test]
