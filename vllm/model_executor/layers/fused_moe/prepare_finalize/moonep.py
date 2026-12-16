@@ -8,26 +8,26 @@ interface.
 MoonEP differs from DeepEP-style backends in two ways that shape this
 integration:
 
-- ``dispatch`` returns tokens already grouped by expert *row* (a fixed
-  ``[NvS, H]`` layout with ``NvS = S x K`` real slots plus padding) together
-  with a ``cu_seqlens[2 * epn]`` segment table and an opaque ``plan``. There
+- `dispatch` returns tokens already grouped by expert *row* (a fixed
+  `[NvS, H]` layout with `NvS = S x K` real slots plus padding) together
+  with a `cu_seqlens[2 * epn]` segment table and an opaque `plan`. There
   is no per-token topk id tensor after dispatch; the expert compute must be a
-  grouped GEMM over ``cu_seqlens`` segments.
-- Rows ``[epn, 2 * epn)`` of the weight/segment space are dynamic
-  redundant-expert prefetch slots (``epn = E / R`` local experts per rank).
-  ``plan.experts_to_copy`` names the source expert of each slot and
-  ``Buffer.prefetch_weight`` must run between dispatch and expert compute.
+  grouped GEMM over `cu_seqlens` segments.
+- Rows `[epn, 2 * epn)` of the weight/segment space are dynamic
+  redundant-expert prefetch slots (`epn = E / R` local experts per rank).
+  `plan.experts_to_copy` names the source expert of each slot and
+  `Buffer.prefetch_weight` must run between dispatch and expert compute.
 
 Weight ownership follows MoonEP's contract: each rank keeps only its own
-``epn`` experts; the prefetch slots live in one process-global symmetric
+`epn` experts; the prefetch slots live in one process-global symmetric
 pool per projection that every layer shares. See
-:class:`MoonEPExpertWeightPools`.
+`MoonEPExpertWeightPools`.
 
 Limitations:
 - BF16 / unquantized only, eager only.
 - Route weights are applied inside the expert compute and MoonEP's
-  ``combine`` performs the K-sum, so ``finalize`` requires
-  ``TopKWeightAndReduceNoOP``.
+  `combine` performs the K-sum, so `finalize` requires
+  `TopKWeightAndReduceNoOP`.
 """
 
 import os
@@ -53,16 +53,16 @@ MOONEP_WEIGHT_TILE = 128
 class MoonEPExpertWeights(NamedTuple):
     """One MoE layer's expert weights in MoonEP's compute layout.
 
-    ``gate``/``up``/``down`` are contiguous ``[2 * epn, ...]`` compute views:
-    rows ``[0, epn)`` are this rank's own experts (global ids
-    ``[ep_rank * epn, (ep_rank + 1) * epn)``), rows ``[epn, 2 * epn)`` alias
+    `gate`/`up`/`down` are contiguous `[2 * epn, ...]` compute views:
+    rows `[0, epn)` are this rank's own experts (global ids
+    `[ep_rank * epn, (ep_rank + 1) * epn)`), rows `[epn, 2 * epn)` alias
     this rank's slice of the process-global prefetch pool, filled by
-    ``Buffer.prefetch_weight``. ``*_prefetch_buffer`` are the ``[R, epn, ...]``
-    all-rank pool views that ``prefetch_weight`` writes through.
+    `Buffer.prefetch_weight`. `*_prefetch_buffer` are the `[R, epn, ...]`
+    all-rank pool views that `prefetch_weight` writes through.
 
     The prefetch slots never need re-zeroing between calls: the planner
-    marks unused slots with ``-1`` in ``plan.experts_to_copy`` (skipped by
-    ``prefetch_weight``) and gives them an empty ``cu_seqlens`` segment, so
+    marks unused slots with `-1` in `plan.experts_to_copy` (skipped by
+    `prefetch_weight`) and gives them an empty `cu_seqlens` segment, so
     stale slot contents are never read; used slots are fully overwritten.
     """
 
@@ -100,13 +100,13 @@ class MoonEPExpertWeights(NamedTuple):
 class _MoonEPPrefetchPool:
     """This rank's prefetch slots for one projection shape, mapped everywhere.
 
-    Allocates one VMM chunk of ``num_local_experts`` expert rows (padded to
+    Allocates one VMM chunk of `num_local_experts` expert rows (padded to
     the VMM granularity) and exports it so that:
 
-    - every EP rank maps all ranks' chunks as the ``[R, epn, ...]``
-      prefetch-buffer view that ``prefetch_weight`` writes through, and
+    - every EP rank maps all ranks' chunks as the `[R, epn, ...]`
+      prefetch-buffer view that `prefetch_weight` writes through, and
     - each layer on this rank can map the chunk again, right behind its own
-      expert weights, to form the contiguous ``[2 * epn, ...]`` compute view.
+      expert weights, to form the contiguous `[2 * epn, ...]` compute view.
     """
 
     def __init__(
@@ -174,9 +174,9 @@ class _MoonEPPrefetchPool:
     def map_local_chunk_before_prefetch_slots(
         self, local_chunk_shareable: torch.Tensor
     ) -> torch.Tensor:
-        """Map ``[local chunk, this rank's prefetch chunk]`` back to back.
+        """Map `[local chunk, this rank's prefetch chunk]` back to back.
 
-        Returns the ``[2 * padded_epn, ...]`` mapping. The caller places its
+        Returns the `[2 * padded_epn, ...]` mapping. The caller places its
         expert weights at the end of the first chunk so they abut the
         prefetch payload at the start of the second.
         """
@@ -209,14 +209,14 @@ class MoonEPExpertWeightPools:
 
     One instance per EP group (owned by the MoonEP all2all manager). The
     pools are created collectively on first use and shared by every MoE
-    layer, so the extra memory is ``epn`` expert weights per projection per
+    layer, so the extra memory is `epn` expert weights per projection per
     rank in total, not per layer.
 
     Why the local experts live in CUDA VMM allocations rather than
-    ``torch.empty``: the expert GEMM addresses weights by row in one
-    contiguous ``[2 * epn, ...]`` tensor whose second half must be the
+    `torch.empty`: the expert GEMM addresses weights by row in one
+    contiguous `[2 * epn, ...]` tensor whose second half must be the
     symmetric prefetch chunk (imported and written by every EP rank, shared
-    by all layers). Only ``cuMemCreate``-backed physical memory can be mapped
+    by all layers). Only `cuMemCreate`-backed physical memory can be mapped
     into a chosen virtual range next to another mapping, and caching
     allocator memory has no such handle, so each layer's local experts are
     copied once into a VMM chunk and mapped directly in front of the
@@ -235,24 +235,24 @@ class MoonEPExpertWeightPools:
       that is the tuned grouped GEMM item of RFC #52095.
 
     Single-inflight invariant: every same-shaped layer's prefetch rows
-    ``[epn, 2 * epn)`` alias the same physical slots, so layer N+1's
-    ``prefetch_weight`` must not start before layer N's expert GEMMs have
+    `[epn, 2 * epn)` alias the same physical slots, so layer N+1's
+    `prefetch_weight` must not start before layer N's expert GEMMs have
     finished reading them. The current path holds this trivially:
-    ``MoonEPPrepareAndFinalize`` is synchronous (``supports_async`` is
+    `MoonEPPrepareAndFinalize` is synchronous (`supports_async` is
     False) and prefetch runs on the main stream right before the compute
     that consumes it. Enabling MoonEP's async prefetch / DBO requires
     per-inflight-layer (double-buffered) pools or explicit cross-layer
-    events; see :meth:`check_synchronous_use`.
+    events; see `check_synchronous_use`.
 
-    Relies on MoonEP's VMM primitives (``moonep._C.nvl_dist_alloc`` /
-    ``nvl_dist_map``) and two private helpers in ``moonep.buffer``
-    (``_map_nvl_dist_tensor``, ``_use_fabric_for_group``), as of the
-    MoonEP commit pinned in ``tools/ep_kernels/install_python_libraries.sh``
-    (``MOONEP_COMMIT_HASH``). Re-check this class against
-    ``moonep/buffer.py`` and MoonEP's weight-buffer README section whenever
+    Relies on MoonEP's VMM primitives (`moonep._C.nvl_dist_alloc` /
+    `nvl_dist_map`) and two private helpers in `moonep.buffer`
+    (`_map_nvl_dist_tensor`, `_use_fabric_for_group`), as of the
+    MoonEP commit pinned in `tools/ep_kernels/install_python_libraries.sh`
+    (`MOONEP_COMMIT_HASH`). Re-check this class against
+    `moonep/buffer.py` and MoonEP's weight-buffer README section whenever
     that pin moves: the chunk layout assumed here (local weights at the end
     of their VMM block, prefetch payload at the start of the next) is what
-    makes the ``[2 * epn]`` view contiguous.
+    makes the `[2 * epn]` view contiguous.
     """
 
     def __init__(self, group: dist.ProcessGroup | None):
@@ -277,8 +277,8 @@ class MoonEPExpertWeightPools:
         """Place a layer's local experts into MoonEP's compute layout.
 
         Args:
-            w13_local: ``[epn, 2I, H]`` BF16, gate rows first.
-            w2_local: ``[epn, H, I]`` BF16.
+            w13_local: `[epn, 2I, H]` BF16, gate rows first.
+            w2_local: `[epn, H, I]` BF16.
 
         """
         epn, intermediate_size = _validate_local_expert_weights(w13_local, w2_local)
@@ -308,12 +308,12 @@ class MoonEPExpertWeightPools:
     def _place_local_experts(
         self, projection: str, local_weight: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Copy ``local_weight`` ``[epn, ...]`` into a VMM chunk mapped right in
+        """Copy `local_weight` `[epn, ...]` into a VMM chunk mapped right in
         front of this rank's prefetch slots.
 
         Returns:
-            The ``[2 * epn, ...]`` compute view (local rows, then the
-            prefetch slots) and the ``[R, epn, ...]`` all-rank prefetch view.
+            The `[2 * epn, ...]` compute view (local rows, then the
+            prefetch slots) and the `[R, epn, ...]` all-rank prefetch view.
 
         """
         epn = local_weight.size(0)
@@ -374,7 +374,7 @@ class MoonEPExpertWeightPools:
 def _validate_local_expert_weights(
     w13_local: torch.Tensor, w2_local: torch.Tensor
 ) -> tuple[int, int]:
-    """Check the local expert shapes and return ``(epn, intermediate_size)``."""
+    """Check the local expert shapes and return `(epn, intermediate_size)`."""
     if w13_local.dtype != torch.bfloat16 or w2_local.dtype != torch.bfloat16:
         raise NotImplementedError("MoonEP supports BF16 weights only.")
 
@@ -422,17 +422,17 @@ MOONEP_MIN_DISPATCH_TOKENS = 128
 
 
 class MoonEPBufferPool:
-    """Lazily creates ``moonep.Buffer`` instances at power-of-two capacities.
+    """Lazily creates `moonep.Buffer` instances at power-of-two capacities.
 
-    ``Buffer`` fixes its token capacity ``S`` at construction, so a single
+    `Buffer` fixes its token capacity `S` at construction, so a single
     full-capacity buffer would pad every dispatch to
-    ``max_num_batched_tokens``. The pool instead serves the smallest
+    `max_num_batched_tokens`. The pool instead serves the smallest
     power-of-two capacity that fits the step's token count, so decode-sized
     batches dispatch a few hundred slots rather than the full capacity.
 
     Selection must be identical on every EP rank (dispatch is collective and
-    ``Buffer`` construction is itself a collective): callers derive the token
-    count from ``dp_metadata`` (the max across DP ranks) so all ranks create
+    `Buffer` construction is itself a collective): callers derive the token
+    count from `dp_metadata` (the max across DP ranks) so all ranks create
     and pick the same buffer at the same step.
     """
 
@@ -448,7 +448,7 @@ class MoonEPBufferPool:
         return min(max(cap, MOONEP_MIN_DISPATCH_TOKENS), self.max_tokens_per_rank)
 
     def get(self, num_tokens: int) -> tuple[int, Any]:
-        """Return ``(capacity, buffer)`` for the given step token count."""
+        """Return `(capacity, buffer)` for the given step token count."""
         from moonep import Buffer  # type: ignore[import-not-found]
 
         capacity = self.capacity_for(num_tokens)
@@ -467,11 +467,11 @@ class MoonEPBufferPool:
 class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     """Prepare/Finalize using MoonEP balanced dispatch/combine.
 
-    ``prepare`` pads the batch to the selected buffer's static token
-    capacity, dispatches, runs ``prefetch_weight`` for the planned redundant
-    experts, and stashes the ``plan`` for ``finalize`` (the same pattern
+    `prepare` pads the batch to the selected buffer's static token
+    capacity, dispatches, runs `prefetch_weight` for the planned redundant
+    experts, and stashes the `plan` for `finalize` (the same pattern
     DeepEP-HT uses for its handle). Downstream expert compute must consume
-    the expert-grouped ``[NvS, H]`` layout via ``cu_seqlens``.
+    the expert-grouped `[NvS, H]` layout via `cu_seqlens`.
     """
 
     def __init__(
@@ -518,7 +518,7 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     @property
     def num_dispatched_slots(self) -> int:
-        """``NvS`` of the buffer selected by the current step's prepare()."""
+        """`NvS` of the buffer selected by the current step's prepare()."""
         assert self._buffer is not None, "prepare() has not been called"
         return int(self._buffer._ctx["NvS"])
 

@@ -5,6 +5,7 @@ import pytest
 import pytest_asyncio
 import requests
 
+import vllm.envs as envs
 from tests.utils import RemoteOpenAIServer
 from vllm.tokenizers import get_tokenizer
 
@@ -23,8 +24,11 @@ def server():
         "--enforce-eager",
         "--max-num-seqs",
         "128",
-        "--enable-tokenizer-info-endpoint",
     ]
+    # The Rust frontend does not implement /tokenizer_info and fails startup with
+    # this flag; its CI lane deselects the tokenizer_info tests.
+    if not envs.VLLM_USE_RUST_FRONTEND:
+        args.append("--enable-tokenizer-info-endpoint")
 
     with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
         yield remote_server
@@ -107,7 +111,7 @@ async def test_tokenize_chat(
                     conversation=conversation,
                     tokenize=False,
                 )
-                tokens = tokenizer.encode(prompt, add_special_tokens=add_special)  # type: ignore[arg-type]
+                tokens = tokenizer.encode(prompt, add_special_tokens=add_special)
 
                 response = requests.post(
                     server.url_for("tokenize"),
@@ -176,7 +180,7 @@ async def test_tokenize_chat_with_tools(
                     tools=tools,
                     tokenize=False,
                 )
-                tokens = tokenizer.encode(prompt, add_special_tokens=add_special)  # type: ignore[arg-type]
+                tokens = tokenizer.encode(prompt, add_special_tokens=add_special)
 
                 response = requests.post(
                     server.url_for("tokenize"),

@@ -4,11 +4,11 @@
 
 Two paths, both compared against the pure-PyTorch reference MoE:
 - MoonEPPrepareAndFinalize + a reference segment-loop expert runner over
-  MoonEP's expert-grouped ``[NvS, H]`` layout;
+  MoonEP's expert-grouped `[NvS, H]` layout;
 - the full modular kernel, MoonEPPrepareAndFinalize + MoonEPExperts through
   FusedMoEKernel.
-Each rank owns only its ``epn = E / world_size`` experts, placed through
-``MoonEPExpertWeightPools`` exactly as the engine path does.
+Each rank owns only its `epn = E / world_size` experts, placed through
+`MoonEPExpertWeightPools` exactly as the engine path does.
 Requires NVSwitch multicast capable GPUs.
 """
 
@@ -50,7 +50,7 @@ class MulticastNotAvailableError(RuntimeError):
     pass
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class TestConfig:
     topk: int
     m: int
@@ -61,7 +61,7 @@ class TestConfig:
     apply_router_weight_on_input: bool = False
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class TestTensors:
     rank_tokens: torch.Tensor
     topk: torch.Tensor
@@ -104,8 +104,8 @@ def reference_moonep_experts(
 ) -> torch.Tensor:
     """Segment loop over MoonEP's expert-grouped layout.
 
-    ``prefetch_weight`` has already materialized redundant experts' weights
-    in rows ``[epn, 2 * epn)``, so every segment reads its own row. Route
+    `prefetch_weight` has already materialized redundant experts' weights
+    in rows `[epn, 2 * epn)`, so every segment reads its own row. Route
     weights are applied here; MoonEP's combine does the K-sum.
     """
     output = torch.empty_like(hidden_nvsh)
@@ -170,7 +170,7 @@ def place_local_experts(
     w1: torch.Tensor,
     w2: torch.Tensor,
 ) -> tuple["MoonEPExpertWeightPools", "MoonEPExpertWeights"]:
-    """Place this rank's ``epn`` experts of the global ``w1``/``w2`` the way
+    """Place this rank's `epn` experts of the global `w1`/`w2` the way
     the engine's weight conversion does."""
     num_experts = w1.shape[0]
     assert num_experts % pgi.world_size == 0
