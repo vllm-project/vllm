@@ -89,3 +89,18 @@ def get_transfer_id(kv_transfer_params: dict[str, Any]) -> TransferId | None:
     if isinstance(transfer_id, str) and transfer_id:
         return transfer_id
     return None
+
+
+def get_cuda_gpu_uuids(device_id: int) -> tuple[list[str], list[str]]:
+    import torch
+
+    if not torch.cuda.is_available():
+        return [], []
+    visible = []
+    for index in range(torch.accelerator.device_count()):
+        uuid = getattr(torch.cuda.get_device_properties(index), "uuid", None)
+        if uuid is None:
+            return [], []
+        visible.append(str(uuid))
+    own = [visible[device_id]] if 0 <= device_id < len(visible) else []
+    return own, visible
