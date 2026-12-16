@@ -2405,7 +2405,9 @@ class TestPushShutdown:
         worker.nixl_wrapper.get_new_notifs.side_effect = lambda: next(inbox, {})
         worker.start_load_kv(meta)
 
-    def _submit(self, worker, resume: threading.Event | None = None):
+    def _submit(
+        self, worker, gate: threading.Event | None = None, *, fail_post: bool = False
+    ):
         """Optionally hold the last post before either handle is published."""
         agent = worker.nixl_wrapper
         posted = threading.Event()
@@ -2413,8 +2415,10 @@ class TestPushShutdown:
         def post(handle):
             if handle == 8:
                 posted.set()
-                if resume is not None:
-                    assert resume.wait(10)
+                if gate is not None:
+                    assert gate.wait(10)
+                if fail_post:
+                    raise RuntimeError("WRITE post result unknown")
             return "PROC"
 
         agent.transfer.side_effect = post
@@ -2444,6 +2448,20 @@ class TestPushShutdown:
         kv_transfer_state.ensure_kv_transfer_shutdown()
         worker.shutdown()
         assert ref() is None
+        self._assert_drain_order(agent)
+
+    def test_shutdown_during_submission(self, worker):
+        # The last post raises after shutdown starts, but may have reached NIXL.
+        agent = self._submit(worker, gate=worker._push_writer_stop, fail_post=True)
+        assert not worker._sending_transfers
+        agent.check_xfer_state.side_effect = ["DONE", "PROC", "DONE"]
+        worker.shutdown()
+        assert worker._send_failures == {"p"}
+        assert not worker._inflight_pushes
+        self._assert_drain_order(agent)
+
+    @staticmethod
+    def _assert_drain_order(agent):
         ops = {"check_xfer_state", "release_xfer_handle", "deregister_memory"}
         assert [c for c in agent.method_calls if c[0] in ops] == [
             mock_call.check_xfer_state(7),
@@ -2475,6 +2493,22 @@ class TestPushShutdown:
             with pytest.raises(TimeoutError):
                 worker.shutdown()
         assert not worker.nixl_wrapper.deregister_memory.called
+
+    def test_shutdown_timeout_keeps_memory(self, worker):
+        agent = self._submit(worker)
+        agent.check_xfer_state.side_effect = lambda _: "PROC"
+        self._expire_drain(worker)
+        assert worker._sending_transfers["p"] == [7, 8]
+        assert worker._inflight_pushes == {"p": "peer"}
+        assert worker.device_kv_caches
+        assert not agent.release_xfer_handle.called
+        assert not agent.release_dlist_handle.called
+        assert not agent.remove_remote_agent.called
+
+        agent.check_xfer_state.side_effect = None
+        worker.shutdown()
+        assert agent.release_xfer_handle.call_args_list == [mock_call(7), mock_call(8)]
+        assert agent.deregister_memory.call_count == 1
 
     @pytest.mark.parametrize("state", ["ERR", "DONE"])
     def test_retry_only_unreleased_handle(self, worker, state):
