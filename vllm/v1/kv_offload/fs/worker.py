@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Abstract base for filesystem-backed offloading workers."""
 
+import os
 import time
 from abc import abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import ClassVar
 
 import torch
 
@@ -54,10 +56,16 @@ class FSOffloadingWorker(OffloadingWorker):
     submit_io().
     """
 
+    extra_config_keys: ClassVar[frozenset[str]] = frozenset()
+
     def __init__(self, file_mapper: FileMapper, blocks_per_file: int):
         self._file_mapper = file_mapper
         self._blocks_per_file = blocks_per_file
         self._transfers: dict[int, _Transfer] = {}
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        """The I/O runs on host threads, so the host waits out the copies."""
+        self.wait(job_ids)
 
     @abstractmethod
     def submit_io(
@@ -219,7 +227,9 @@ class FSOffloadingWorker(OffloadingWorker):
 class ThreadPoolFSWorker(FSOffloadingWorker):
     """FSOffloadingWorker that dispatches per-file I/O to a thread pool.
 
-    Subclasses implement write_block / read_block for the actual I/O.
+    Subclasses implement write_block / read_block for the actual I/O. Files
+    must follow the FileOp sizes and offsets: after a failed read, a file that
+    ends before the last byte its ops need is removed.
     """
 
     def __init__(
@@ -248,13 +258,37 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
         """Read file data into device memory."""
 
+    def _load_block(self, file_path: str, ops: list[FileOp]) -> None:
+        try:
+            self.read_block(file_path, ops)
+        except Exception:
+            self._remove_if_short(file_path, ops)
+            raise
+
+    def _remove_if_short(self, file_path: str, ops: list[FileOp]) -> None:
+        """Remove the file if it ends before the last byte ops need.
+
+        Stores skip existing files, so a short one would fail every load.
+        The size is checked at the path, not on the fd that was read: another
+        process may have replaced the file since it was opened.
+        """
+        required_size = max(op.file_offset + op.size_bytes for op in ops)
+        try:
+            if os.path.getsize(file_path) < required_size:
+                os.remove(file_path)
+                logger.warning("Removed short block file %s", file_path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.warning("Failed to check or remove block file %s: %s", file_path, e)
+
     def submit_io(
         self,
         file_ops: list[tuple[str, list[FileOp]]],
         is_store: bool,
         ready_event: torch.Event,
     ) -> list[IOCompletion]:
-        io_fn = self.write_block if is_store else self.read_block
+        io_fn = self.write_block if is_store else self._load_block
 
         def _do_io(
             event: torch.Event,
