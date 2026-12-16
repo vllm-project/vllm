@@ -21,6 +21,7 @@ class Gemma4RotaryEmbedding(RotaryEmbedding):
     computation to match HF's _compute_proportional_rope_parameters:
     - Frequency exponents use head_dim (not rotary_dim) as denominator
     - Non-rotated dims are zero-padded (cos=1, sin=0 = identity rotation)
+    - Frequencies are divided by the RoPE scaling factor (1.0 by default)
 
     When partial_rotary_factor=1.0 (the default for some variants), ALL dims are
     rotated and this is equivalent to standard RotaryEmbedding with
@@ -35,7 +36,9 @@ class Gemma4RotaryEmbedding(RotaryEmbedding):
         base: float,
         is_neox_style: bool,
         dtype: torch.dtype,
+        scaling_factor: float = 1.0,
     ) -> None:
+        self.scaling_factor = scaling_factor
         # Number of rotation angle pairs (from partial_rotary_factor)
         self.rope_angles = rotary_dim // 2
         # Non-rotated angle pairs per half
@@ -74,11 +77,12 @@ class Gemma4RotaryEmbedding(RotaryEmbedding):
                     torch.zeros(self.nope_angles, dtype=torch.float),
                 ]
             )
-        return inv_freq
+        return inv_freq / self.scaling_factor
 
     def extra_repr(self) -> str:
         s = f"head_size={self.head_size}, rotary_dim={self.rotary_dim}"
         s += f", rope_angles={self.rope_angles}, nope_angles={self.nope_angles}"
         s += f", max_position_embeddings={self.max_position_embeddings}"
         s += f", base={self.base}, is_neox_style={self.is_neox_style}"
+        s += f", scaling_factor={self.scaling_factor}"
         return s

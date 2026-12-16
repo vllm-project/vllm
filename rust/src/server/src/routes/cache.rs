@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -11,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::utils::{deserialize_query_bool, utility_call_error};
+use crate::utils::{Json, deserialize_query_bool, utility_call_error};
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct ResetPrefixCacheParams {
@@ -49,6 +48,11 @@ pub async fn reset_mm_cache(State(state): State<Arc<AppState>>) -> Result<Status
         .reset_mm_cache()
         .await
         .map_err(|error| utility_call_error("reset_mm_cache", error))?;
+
+    // Also clear the frontend-side (P0) shm cache so both sides stay in sync.
+    if let Some(cache) = state.chat.mm_processor_cache() {
+        cache.clear();
+    }
 
     Ok(StatusCode::OK)
 }
