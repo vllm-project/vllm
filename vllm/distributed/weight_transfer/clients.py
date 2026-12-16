@@ -65,9 +65,17 @@ class HTTPVLLMWeightSyncClient:
     `/finish_weight_update`, `/shutdown_weight_transfer_engine`.
     """
 
-    def __init__(self, base_url: str, timeout: float = 300) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 300,
+        lora_adapter: dict[str, Any] | None = None,
+    ) -> None:
+        """With `lora_adapter` (`lora_name`, `peft_config`, optional
+        `is_3d_lora_weight`), updates target that adapter, not the base model."""
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.lora_adapter = lora_adapter
 
     def _post(self, path: str, json: dict[str, Any] | None = None) -> Any:
         import requests
@@ -85,7 +93,10 @@ class HTTPVLLMWeightSyncClient:
         self._post("shutdown_weight_transfer_engine")
 
     def start_weight_update(self) -> None:
-        self._post("start_weight_update")
+        lora = self.lora_adapter
+        self._post(
+            "start_weight_update", None if lora is None else {"lora_adapter": lora}
+        )
 
     def update_weights(self, update_info: WeightTransferUpdatePayload) -> None:
         self._post(

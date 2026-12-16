@@ -306,6 +306,23 @@ impl AppState {
             .await
     }
 
+    /// Adapter for a LoRA weight update session; see `LoraManager::prepare_weight_update`.
+    pub(crate) async fn prepare_lora_weight_update(
+        &self,
+        lora_name: String,
+        is_3d_lora_weight: bool,
+    ) -> Result<LoadedLora, LoadLoraError> {
+        self.ensure_lora_enabled()?;
+        self.lora_manager
+            .prepare_weight_update(&self.served_model_names, lora_name, is_3d_lora_weight)
+            .await
+    }
+
+    /// Serve the adapter that a finished LoRA weight update loaded.
+    pub(crate) async fn commit_lora_weight_update(&self, adapter: LoadedLora) {
+        self.lora_manager.commit_weight_update(adapter).await;
+    }
+
     fn ensure_lora_enabled(&self) -> Result<(), LoraDisabledError> {
         self.llm().info().supports_lora.then_some(()).ok_or(LoraDisabledError)
     }
