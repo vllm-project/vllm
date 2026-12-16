@@ -4885,6 +4885,86 @@ def test_sparse_retention_keeps_the_lookahead_replay_boundary(
     assert lookup(resend)[1] == (64 if lookahead == 1 else 48)
 
 
+@pytest.mark.parametrize(
+    ("spec_types", "for_connector"),
+    [
+        (["sliding_window"], False),
+        (["mamba"], False),
+        (["dflash"], False),
+        (["chunked_local"], False),
+        (["full", "mamba"], True),
+    ],
+    ids=["sw", "mamba", "dflash", "chunked-local", "full+mamba-connector"],
+)
+def test_lookup_stops_at_the_last_block_hash_on_an_empty_cache(
+    spec_types: list[str], for_connector: bool
+):
+    """The lookup may cover a block that the lookahead leaves without a hash."""
+    block_size, lookahead = 16, 2
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 64, spec_types),
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=block_size,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    # 17 tokens: the lookup covers block 0, but its hash needs token 17.
+    request = make_request(
+        "0",
+        list(range(block_size + 1)),
+        block_size,
+        sha256,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    assert request.block_hashes == []
+    lookup = (
+        manager.get_computed_blocks_for_connector
+        if for_connector
+        else manager.get_computed_blocks
+    )
+    assert lookup(request)[1] == 0
+
+
+def test_dflash_null_prefix_reaches_past_the_last_block_hash():
+    """Blocks before the DFlash window need no hash, so they stay in the hit."""
+    block_size, lookahead = 16, 2
+    manager = make_kv_cache_manager(
+        KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(
+                    ["draft"],
+                    _dflash_layer(
+                        sliding_window=2,
+                        num_speculative_tokens=2,
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ),
+                )
+            ],
+        ),
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=block_size,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    # 65 tokens: hashes for blocks 0-2 only, and the window starts at block 4.
+    request = make_request(
+        "0",
+        list(range(4 * block_size + 1)),
+        block_size,
+        sha256,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    assert len(request.block_hashes) == 3
+    blocks, num_computed_tokens, _ = manager.get_computed_blocks(request)
+    assert num_computed_tokens == 4 * block_size
+    assert all(block.is_null for block in blocks.blocks[0])
+
+
 @pytest.mark.parametrize("lookahead", [1, 2])
 def test_kv_events_reconstruct_lookahead_block_hashes(lookahead: int):
     block_size = 2
