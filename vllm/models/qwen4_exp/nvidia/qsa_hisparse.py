@@ -431,17 +431,20 @@ def hisparse_decode_paged_cache(
     return kv_cache, runtime.index_group.shared_topk.physical_topk_indices
 
 
-def _cap_primts(
+def _cap_kv_len(
     metadata: Qwen4ExpQSANvidiaMetadata, block_table: torch.Tensor, page_size: int
 ) -> Qwen4ExpQSANvidiaMetadata:
-    """Bound the PrimTS plan's KV length by the table it reads."""
+    """Bound the FlashInfer plans' KV length by the table they read."""
+    kv_len = block_table.shape[1] * page_size
     primts = metadata.nvfp4_primts
-    if primts is None or block_table.shape[1] * page_size >= primts.max_seq_len:
-        return metadata
-    return replace(
-        metadata,
-        nvfp4_primts=replace(primts, max_seq_len=block_table.shape[1] * page_size),
-    )
+    if primts is not None and kv_len < primts.max_seq_len:
+        metadata = replace(metadata, nvfp4_primts=replace(primts, max_seq_len=kv_len))
+    prefill = metadata.flashinfer_prefill
+    if prefill is not None and kv_len < prefill.max_seq_len_kv:
+        metadata = replace(
+            metadata, flashinfer_prefill=replace(prefill, max_seq_len_kv=kv_len)
+        )
+    return metadata
 
 
 def run_hisparse_qsa_attention(
@@ -466,7 +469,7 @@ def run_hisparse_qsa_attention(
             layer,
             rows,
             impl.kv_view(cache.view.cache),
-            _cap_primts(metadata, block_table, cache.view.block_size),
+            _cap_kv_len(metadata, block_table, cache.view.block_size),
             use_prefill_config=use_prefill_config,
             block_table=block_table,
         )
@@ -536,7 +539,7 @@ def run_hisparse_qsa_attention(
         layer,
         replace(prefill_rows, token_to_req=req_ids),
         impl.kv_view(staged_cache),
-        _cap_primts(
+        _cap_kv_len(
             replace(
                 metadata,
                 seq_lens=metadata.seq_lens[metadata.num_decodes :],
