@@ -18,7 +18,6 @@ from PIL import Image
 from transformers import AutoVideoProcessor, Qwen3VLVideoProcessor
 from transformers.video_utils import VideoMetadata
 
-from vllm import envs
 from vllm.assets.base import get_vllm_public_assets
 from vllm.models.minimax_m3.common.mm_preprocess import MiniMaxM3VideoBackend
 from vllm.multimodal.video import (
@@ -1648,13 +1647,19 @@ def test_video_backend_handles_broken_frames(monkeypatch: pytest.MonkeyPatch):
         )
 
 
-def test_opencv_decode_frame_limit_respected(tmp_path: Path):
-    """A short video under the walk cap loads successfully."""
+def test_opencv_decode_frame_limit_respected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A video at the configured frame limit loads successfully."""
     video_bytes = _tiny_opencv_video_bytes(tmp_path, num_frames=20)
-    assert envs.VLLM_MAX_VIDEO_DECODE_FRAMES >= 20
-    frames, metadata = VideoBackend.load_bytes(
-        video_bytes, num_frames=8, backend="opencv"
-    )
+    monkeypatch.setenv("VLLM_MAX_VIDEO_DECODE_FRAMES", "20")
+    opencv_decoders._reset_decode_pool()
+    try:
+        frames, metadata = VideoBackend.load_bytes(
+            video_bytes, num_frames=8, backend="opencv"
+        )
+    finally:
+        opencv_decoders._reset_decode_pool()
     assert frames.shape[0] == 8
     assert metadata["total_num_frames"] == 20
 
