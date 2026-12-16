@@ -501,6 +501,9 @@ class CommonAttentionMetadata:
     this KV cache group, planned by the scheduler. `None` when no row exports
     a checkpoint."""
 
+    replay_request_indices: torch.Tensor | None = None
+    """MRV2 request slots for GDN ReplaySSM, excluding padded rows."""
+
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
 

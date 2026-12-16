@@ -171,6 +171,7 @@ def test_qwen_gdn_replayssm_warmup_covers_serving_launches(
                     num_reqs, 1, hv, v, dtype=torch.bfloat16, device=device
                 ),
                 ssm_state_indices=indices,
+                ring_indices=torch.arange(num_reqs, device=device),
                 write_pos=torch.zeros(num_reqs, dtype=torch.int32, device=device),
                 is_flush=torch.zeros(num_reqs, dtype=torch.int8, device=device),
                 use_qk_l2norm_in_kernel=True,
@@ -270,6 +271,7 @@ def test_qwen_gdn_replayssm_verify_warmup_covers_every_variant(
                 ),
                 torch.empty(num_tokens, hv, v, dtype=torch.bfloat16, device=device),
                 max_query_len=tokens_per_req,
+                ring_indices=torch.arange(num_reqs, device=device),
                 logical_window=window,
                 scale=k**-0.5,
             )

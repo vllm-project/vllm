@@ -718,21 +718,6 @@ class VllmConfig:
         )
 
     @property
-    def use_gdn_replayssm_request_slots(self) -> bool:
-        if not isinstance(self.additional_config, dict):
-            return False
-        enabled = self.additional_config.get("gdn_replayssm_request_slots", False)
-        if not isinstance(enabled, bool):
-            raise ValueError("gdn_replayssm_request_slots must be a boolean")
-        return enabled
-
-    @property
-    def use_paged_gdn_replayssm(self) -> bool:
-        return (
-            self.cache_config.use_replayssm and not self.use_gdn_replayssm_request_slots
-        )
-
-    @property
     def use_replayssm_trackers(self) -> bool:
         """ReplaySSM whose rings follow the runner-committed trackers."""
         return (
@@ -4272,50 +4257,6 @@ class VllmConfig:
         if self.model_config is not None and self.model_config.dtype != torch.bfloat16:
             raise ValueError(
                 f"--mamba-ssm-cache-dtype {ssm_dtype} requires BF16 activations"
-            )
-        return self
-
-    @model_validator(mode="after")
-    def validate_gdn_replayssm_request_slots(self) -> "VllmConfig":
-        if not self.use_gdn_replayssm_request_slots:
-            return self
-        model = self.model_config
-        parallel = self.parallel_config
-        spec = self.speculative_config
-        if (
-            not self.cache_config.use_replayssm
-            or self.mamba_config.backend != MambaBackendEnum.TRITON
-            or model is None
-            or model.architecture
-            not in (
-                "Qwen3_5ForCausalLM",
-                "Qwen3_5MoeForCausalLM",
-                "Qwen3_5ForConditionalGeneration",
-                "Qwen3_5MoeForConditionalGeneration",
-            )
-            or not current_platform.is_cuda()
-            or not model.enforce_eager
-            or self.cache_config.enable_prefix_caching
-            or self.kv_transfer_config is not None
-            or parallel.pipeline_parallel_size != 1
-            or parallel.prefill_context_parallel_size != 1
-            or parallel.decode_context_parallel_size != 1
-            or parallel.use_ubatching
-        ):
-            raise ValueError(
-                "gdn_replayssm_request_slots requires colocated Qwen3.5/3.6 "
-                "Triton ReplaySSM on CUDA with eager execution, prefix caching off, "
-                "PP=PCP=DCP=1 and no microbatching"
-            )
-        if spec is not None and (
-            spec.method != "mtp"
-            or self.num_spec_tokens_for_verification != 3
-            or spec.prefill_context_kv_only
-            or spec.enable_adaptive_verification
-            or spec.uses_dynamic_speculative_decoding()
-        ):
-            raise ValueError(
-                "gdn_replayssm_request_slots supports standard decode or fixed MTP3"
             )
         return self
 

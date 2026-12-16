@@ -68,9 +68,7 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
     # Resolve the physical state slot; zero the output and bail for padded rows.
     state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq).to(tl.int64)
     p_o = o + (i_n * HV + i_hv) * V + o_v
-    ring_idx = state_idx
-    if ring_indices is not None:
-        ring_idx = tl.load(ring_indices + i_n).to(tl.int64)
+    ring_idx = tl.load(ring_indices + i_n).to(tl.int64)
     if (state_idx <= 0) | (ring_idx < 0):
         tl.store(
             p_o, tl.zeros([BV], dtype=tl.float32).to(p_o.dtype.element_ty), mask=mask_v
@@ -284,19 +282,18 @@ def fused_recurrent_gated_delta_rule_replayssm(
     ssm_state_indices: torch.Tensor,
     write_pos: torch.Tensor,
     is_flush: torch.Tensor,
+    ring_indices: torch.Tensor,
     use_qk_l2norm_in_kernel: bool = False,
     block_v: int | None = None,
     num_warps: int | None = None,
     num_stages: int | None = None,
     nk: int | None = None,
-    ring_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Cached GDN autoregressive decode (one new token per sequence).
 
-    Same call surface as ``fused_recurrent_gated_delta_rule_packed_decode``
-    plus the three ring caches (``d_cache``/``k_cache``/``g_cache``) and the
-    per-decode-row ``write_pos`` cursor. ``initial_state`` is both the
-    checkpoint read (h0) and the (flush-only) checkpoint write (ht), in place.
+    Each row reads its checkpoint from ``initial_state[ssm_state_indices[i]]``
+    and updates it in place on flush. ``ring_indices[i]`` selects the request's
+    d, k and g rings independently of the checkpoint page.
     """
     B, H, HV, K, V = validate_packed_decode_inputs(
         mixed_qkv, a, b, A_log, dt_bias, initial_state, out, ssm_state_indices
@@ -341,16 +338,14 @@ def fused_recurrent_gated_delta_rule_replayssm(
     if nk is None:
         nk = min(cfg_nk, max(1, triton.next_power_of_2(K) // 16))
 
-    num_slots = initial_state.shape[0]
-    if ring_indices is not None:
-        if (
-            ring_indices.shape != (B,)
-            or ring_indices.device != mixed_qkv.device
-            or ring_indices.dtype not in (torch.int32, torch.int64)
-            or not ring_indices.is_contiguous()
-        ):
-            raise ValueError("Expected a contiguous integer ring index per decode row.")
-        num_slots = d_cache.shape[0]
+    if (
+        ring_indices.shape != (B,)
+        or ring_indices.device != mixed_qkv.device
+        or ring_indices.dtype not in (torch.int32, torch.int64)
+        or not ring_indices.is_contiguous()
+    ):
+        raise ValueError("Expected a contiguous integer ring index per decode row.")
+    num_slots = d_cache.shape[0]
 
     # Cache shape sanity (per ring slot): d=(HV, L, V), k=(H, L, K), g=(HV, L).
     if tuple(d_cache.shape[1:]) != (HV, max_cache_len, V):

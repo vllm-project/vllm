@@ -58,6 +58,7 @@ def test_replayssm_flush_keeps_beta_in_fp32(act_dtype):
         g_cache=torch.zeros(2, 1, 16, device=device),
         out=torch.empty(1, 1, 1, 1, device=device, dtype=act_dtype),
         ssm_state_indices=torch.ones(1, device=device, dtype=torch.int32),
+        ring_indices=torch.zeros(1, device=device, dtype=torch.int64),
         write_pos=torch.zeros(1, device=device, dtype=torch.int32),
         is_flush=torch.ones(1, device=device, dtype=torch.int8),
         use_qk_l2norm_in_kernel=False,
@@ -92,6 +93,7 @@ def test_replayssm_rejects_misaddressed_inputs(defect, error):
         g_cache=torch.zeros(num_slots, HV, L, device=device),
         out=torch.empty(batch, 1, HV, V, device=device),
         ssm_state_indices=torch.tensor([1, 2], device=device, dtype=torch.int32),
+        ring_indices=torch.arange(batch, device=device),
         write_pos=torch.zeros(batch, device=device, dtype=torch.int32),
         is_flush=torch.zeros(batch, device=device, dtype=torch.int8),
     )
@@ -124,19 +126,6 @@ def _state_tolerances(
     if state_dtype == torch.float32:
         return 1e-5, 1e-5
     return 1e-2, 2e-2
-
-
-_STATE_DTYPE_NAMES = {
-    torch.float32: "float32",
-    torch.bfloat16: "bfloat16",
-    torch.float16: "float16",
-}
-
-
-def _ring_dtype(state_dtype: torch.dtype, act_dtype: torch.dtype) -> torch.dtype:
-    return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
-        act_dtype, "auto", _STATE_DTYPE_NAMES[state_dtype], use_replayssm=True
-    )[2]
 
 
 def _run_gdn_standard_decode(
@@ -199,7 +188,7 @@ def _run_gdn_standard_decode(
     state_cached = state0.clone()
     state_before = state0.clone()
 
-    cache_dtype = _ring_dtype(state_dtype, act_dtype)
+    cache_dtype = MambaStateDtypeCalculator.gdn_replay_dtypes(state_dtype)[0]
     d_cache = torch.zeros(
         num_state_slots,
         num_v_heads,
@@ -268,6 +257,7 @@ def _run_gdn_standard_decode(
             g_cache=g_cache,
             out=out_cached,
             ssm_state_indices=ssm_state_indices,
+            ring_indices=ssm_state_indices,
             write_pos=write_pos,
             is_flush=is_flush,
             use_qk_l2norm_in_kernel=True,
@@ -426,7 +416,7 @@ def test_replayssm_standard_decode_gdn_per_row_write_pos(
     )
     state_packed = state0.clone()
     state_cached = state0.clone()
-    cache_dtype = _ring_dtype(state_dtype, act_dtype)
+    cache_dtype = MambaStateDtypeCalculator.gdn_replay_dtypes(state_dtype)[0]
     d_cache = torch.zeros(
         num_state_slots,
         num_v_heads,
@@ -483,6 +473,7 @@ def test_replayssm_standard_decode_gdn_per_row_write_pos(
             g_cache=g_cache,
             out=out_c,
             ssm_state_indices=idx,
+            ring_indices=idx,
             write_pos=write_pos,
             is_flush=is_flush,
             use_qk_l2norm_in_kernel=True,
@@ -516,7 +507,8 @@ def test_replayssm_standard_decode_gdn_per_row_write_pos(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Need CUDA device")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_gdn_request_slots_match_paged_decode(dtype):
+@pytest.mark.parametrize("align_block_size", [0, 128])
+def test_gdn_request_slots_follow_decode_reordering(dtype, align_block_size):
     from vllm.model_executor.layers.mamba.ops.gdn_replayssm import (
         reset_gdn_replay_cursors,
     )
@@ -549,14 +541,25 @@ def test_gdn_request_slots_match_paged_decode(dtype):
         qkv = torch.randn(4, 96, device=device, dtype=torch.bfloat16)
         gate = torch.randn(4, 1, device=device, dtype=torch.bfloat16)
         bias = torch.zeros(1, device=device)
+        seq_lens = torch.full_like(pages, 126 + step) if align_block_size else None
         outputs = []
-        for pool, cache, indices in ((state, rings, None), (detached, local, requests)):
+        for pool, cache, indices in (
+            (state, rings, pages),
+            (detached, local, requests),
+        ):
             # A filtered request must be skipped even with a non-null page.
-            slots = pages if indices is None else torch.where(indices < 0, 1, pages)
+            slots = torch.where(indices < 0, 1, pages)
             pos = torch.empty_like(pages)
             flush = torch.empty_like(pages, dtype=torch.int8)
             plan_replayssm_decode(
-                cache[-1][:, 0], slots, pos, flush, 4, ring_indices=indices
+                cache[-1][:, 0],
+                slots,
+                pos,
+                flush,
+                4,
+                seq_lens=seq_lens,
+                align_block_size=align_block_size,
+                ring_indices=indices,
             )
             out = qkv.new_empty(4, 1, 1, 32)
             fused_recurrent_gated_delta_rule_replayssm(
@@ -578,6 +581,8 @@ def test_gdn_request_slots_match_paged_decode(dtype):
             outputs.append(out)
         assert outputs[0].equal(outputs[1]) and outputs[1].isfinite().all()
         assert detached.equal(state)
-        assert cursors.tolist() == [(step + 1) % 4, 3, (step + 1) % 4]
+        # At token 128 the aligned run flushes early and restarts its ring.
+        cursor = (step - 2 if align_block_size and step >= 2 else step + 1) % 4
+        assert cursors.tolist() == [cursor, 3, cursor]
         for a, b in zip(rings[:3], local[:3], strict=True):
             assert a[order].view(torch.uint8).equal(b.view(torch.uint8))

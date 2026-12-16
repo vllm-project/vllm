@@ -94,12 +94,10 @@ def plan_replayssm_decode(
 ) -> None:
     """Plan one Triton ReplaySSM standard-decode step on the GPU.
 
-    `ring_pos[slot]` counts the tokens buffered since the slot's last
-    full-state write; it may be a strided view (the in-page ring trackers).
-    For each decode row this writes the step's
-    `write_pos`/`is_flush` (read by every layer of the cache group) and
-    advances the slot's counter, so the runner supplies no ring metadata.
-    Prefill resets the counters in the same layer.
+    `ring_pos[slot]` counts tokens buffered since the last full-state write.
+    GDN indexes it by request via `ring_indices`. Mamba2 uses the state page.
+    One layer advances the counters and writes `write_pos` and `is_flush`
+    for the group. The same layer resets the counters on prefill.
 
     With `align_block_size` > 0 (prefix caching, see
     `get_replayssm_align_block_size`), the ring restarts at the first step of

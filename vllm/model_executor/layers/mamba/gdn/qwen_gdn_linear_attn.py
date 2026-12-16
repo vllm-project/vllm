@@ -925,9 +925,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     @classmethod
     def allocate_request_replay_buffers(
         cls, config: VllmConfig, max_num_reqs: int, device: torch.device
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | None:
         layers = get_layers_from_vllm_config(config, cls)
-        assert layers, "GDN ReplaySSM requires Qwen GDN layers"
+        if not layers:
+            return None
         # Reserve before profiling. The cache layout later binds one column
         # per group, with at most one group per layer.
         trackers = torch.zeros(
@@ -947,7 +948,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             rings = tuple(
                 torch.empty((max_num_reqs, *shape), dtype=dtype, device=device)
-                for shape, dtype in zip(shapes[:-1], dtypes[:-1], strict=True)
+                for shape, dtype in zip(shapes, dtypes, strict=True)
             )
             layer.request_replay_buffers = (*rings, trackers[:, i])
             nbytes += sum(t.nbytes for t in rings)
@@ -972,17 +973,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.head_v_dim,
             self.conv_kernel_size,
             self.num_spec,
-            self.cache_config.replayssm_buffer_len
-            if self.use_paged_gdn_replayssm
-            else None,
-        )
-
-    def get_state_dtype(self) -> tuple[torch.dtype, ...]:
-        return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
-            self.model_config.dtype,
-            self.cache_config.mamba_cache_dtype,
-            self.cache_config.mamba_ssm_cache_dtype,
-            self.use_paged_gdn_replayssm,
         )
 
     def __init__(
@@ -1000,7 +990,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         a_log_dtype: torch.dtype = torch.float32,
     ) -> None:
         super().__init__(config, vllm_config, prefix)
-        self.use_paged_gdn_replayssm = vllm_config.use_paged_gdn_replayssm
 
         self.beta_scale = (
             2.0 if getattr(config, "linear_allow_neg_eigval", False) else 1.0
@@ -1260,22 +1249,27 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def make_replayssm_materializer(
         self, layers: Sequence[Self], plan: ReplaySSMPlan
-    ) -> Callable[[int], None]:
+    ) -> Callable[[int, torch.Tensor | None], None]:
         # Per layer: the state's and the d, k and g rings' base pointers and
         # slot strides.
         tables: list[torch.Tensor] = []
-        for idx in range(1, 5):
-            states = [layer.kv_cache[idx] for layer in layers]
+        buffers = [
+            (layer.kv_cache[1], *layer.replayssm_buffers[:3]) for layer in layers
+        ]
+        for column in zip(*buffers, strict=True):
+            states = list(column)
             tables += [_cuda_i64_ptrs(states), _cuda_i64_slot_strides(states)]
-        state, d_ring, k_ring = self.kv_cache[1:4]
+        state, d_ring, k_ring, _ = buffers[0]
         state_dtype, ring_dtype = state.dtype, d_ring.dtype
         num_v_heads, head_v_dim, head_k_dim = state.shape[1:]
         num_k_heads, ring_buffer_len = k_ring.size(1), d_ring.size(2)
 
-        def materialize(num_reqs: int) -> None:
+        def materialize(num_reqs: int, idx_mapping: torch.Tensor | None) -> None:
+            assert idx_mapping is not None
             gdn_replayssm_materialize(
                 *tables,
                 *plan,
+                ring_indices=idx_mapping,
                 num_reqs=num_reqs,
                 state_dtype=state_dtype,
                 ring_dtype=ring_dtype,
@@ -2785,9 +2779,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             num_spec_decodes = attn_metadata.num_spec_decodes
             d_cache, k_cache, g_cache, trackers = self.replayssm_buffers
-            assert (
-                attn_metadata.spec_ring_indices is None
-            ) == self.use_paged_gdn_replayssm
+            assert attn_metadata.spec_ring_indices is not None
             # Column 0 holds the live checkpoint slot. The runner advances the
             # ring trackers after rejection sampling.
             gdn_replayssm_verify(
@@ -2805,7 +2797,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 spec_state_indices_tensor[:num_spec_decodes, 0],
                 spec_query_start_loc[: num_spec_decodes + 1],
                 spec_out,
-                ring_indices=attn_metadata.spec_ring_indices,
+                ring_indices=attn_metadata.spec_ring_indices[:num_spec_decodes],
                 max_query_len=self.num_spec + 1,
                 logical_window=self.replayssm_buffer_len,
                 scale=self.head_k_dim**-0.5,
@@ -3003,17 +2995,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # Cached decode appends to the ring that prefill leaves empty.
                 ring_indices = attn_metadata.non_spec_ring_indices
                 cursors = self._replayssm_ring_start
-                if self.use_paged_gdn_replayssm:
-                    cursors.index_fill_(0, prefill_state_indices.long(), 0)
-                else:
-                    assert ring_indices is not None
-                    reset_gdn_replay_cursors[(attn_metadata.num_prefills,)](
-                        cursors,
-                        prefill_state_indices,
-                        ring_indices[attn_metadata.num_decodes :],
-                        prefill_state_indices.stride(0),
-                        cursors.stride(0),
-                    )
+                assert ring_indices is not None
+                reset_gdn_replay_cursors[(attn_metadata.num_prefills,)](
+                    cursors,
+                    prefill_state_indices,
+                    ring_indices[attn_metadata.num_decodes :],
+                    prefill_state_indices.stride(0),
+                    cursors.stride(0),
+                )
 
             if split_non_spec and prefill_in_place:
                 core_attn_out[:num_decode_tokens] = core_attn_out_decode.squeeze(0)
@@ -3473,9 +3462,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert attn_metadata.write_pos_d is not None
         assert attn_metadata.is_flush_d is not None
         ring_indices = attn_metadata.non_spec_ring_indices
-        assert (ring_indices is None) == self.use_paged_gdn_replayssm
-        if ring_indices is not None:
-            ring_indices = ring_indices[: state_indices.size(0)]
+        assert ring_indices is not None
+        ring_indices = ring_indices[: state_indices.size(0)]
         if self._plans_replayssm_decode:
             assert self.replayssm_buffer_len is not None
             plan_replayssm_decode(
