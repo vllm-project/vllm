@@ -206,14 +206,13 @@ class TestMediaConnectorErrorHandling:
 
         dns_error = requests.exceptions.ConnectionError("Name or service not known")
         with (
-            patch.object(
-                connector.connection, "get_response", side_effect=dns_error
-            ) as mock_get,
-            pytest.raises(VLLMUnprocessableEntityError),
+            patch.object(requests.Session, "get", side_effect=dns_error) as mock_get,
+            pytest.raises(VLLMUnprocessableEntityError) as exc_info,
         ):
             connector.fetch_image("https://nonexistent.example/image.jpg")
 
         assert mock_get.call_count == 3
+        assert exc_info.value.__cause__ is dns_error
 
     def test_fetch_image_download_size_limit_error(self):
         connector = MediaConnector()
