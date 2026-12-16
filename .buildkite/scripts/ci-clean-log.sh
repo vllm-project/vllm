@@ -1,5 +1,5 @@
 #!/bin/bash
-# Usage: ./ci_clean_log.sh ci.log
+# Usage: .buildkite/scripts/ci-clean-log.sh ci.log
 # This script strips timestamps and color codes from CI log files.
 
 # Check if argument is given
