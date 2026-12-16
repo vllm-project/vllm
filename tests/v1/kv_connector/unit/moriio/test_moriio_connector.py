@@ -946,7 +946,8 @@ def test_write_mode_defers_save_until_prompt_complete_with_lookahead():
 
 def test_clamp_to_prompt_blocks_clamps_each_group_by_its_own_block_size():
     # Two full-attention groups with different block sizes are each clamped to
-    # their own prompt-block count; a sliding-window group is left untouched.
+    # their own prompt-block count; a sliding-window group's lookahead blocks
+    # are dropped too, so P and D pair the same window blocks.
     scheduler = MoRIIOConnectorScheduler.__new__(MoRIIOConnectorScheduler)
     scheduler.blocks_per_sw = [0, 0, 3]
     scheduler._has_mamba = False
@@ -956,10 +957,10 @@ def test_clamp_to_prompt_blocks_clamps_each_group_by_its_own_block_size():
     block_ids = [
         [0, 1, 2, 3, 4],  # ceil(40/16)=3 -> clamp to 3
         [10, 11, 12],  # ceil(40/32)=2 -> clamp to 2
-        [20, 21, 22, 23, 24],  # sliding-window -> untouched
+        [0, 21, 22, 23, 24],  # sliding-window, lookahead 23-24 -> clamp to 3
     ]
     clamped = scheduler._clamp_to_prompt_blocks(req, block_ids)
-    assert clamped == [[0, 1, 2], [10, 11], [20, 21, 22, 23, 24]]
+    assert clamped == [[0, 1, 2], [10, 11], [0, 21, 22]]
 
 
 def _make_hybrid_kv_cache_config() -> KVCacheConfig:
@@ -1195,26 +1196,9 @@ def _fake_speculative_config(num_speculative_tokens: int = 1) -> SimpleNamespace
 def _spec_vllm_config() -> VllmConfig:
     vllm_config = create_vllm_config(role="kv_producer", read_mode=False)
     vllm_config.speculative_config = _fake_speculative_config()
-    # HMA off => the WRITE+hybrid guard is skipped, so construction reaches the
-    # spec-decode guard (the only path that hits it).
+    # HMA off: the path a uniform sliding-window model takes.
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
     return vllm_config
-
-
-def test_spec_decode_rejected_with_sliding_window_groups():
-    """MoRIIO + speculative decoding fails closed on sliding-window models,
-    since the prompt-block clamp only covers full-attention groups. The only
-    reachable path is a uniform SWA model with HMA disabled."""
-    vllm_config = _spec_vllm_config()
-    with (
-        set_current_vllm_config(vllm_config),
-        pytest.raises(NotImplementedError, match="speculative decoding"),
-    ):
-        MoRIIOConnector(
-            vllm_config,
-            KVConnectorRole.SCHEDULER,
-            _make_sliding_window_only_kv_cache_config(),
-        )
 
 
 def test_spec_decode_allowed_with_full_attention_only():

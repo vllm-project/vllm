@@ -776,24 +776,11 @@ class MoRIIOConnectorScheduler:
             for n_tokens, block_size in sw_sizes_tokens
         ]
         # Per-group block size over transfer_groups (matching blocks_per_sw and
-        # the connector's block payload), used to clamp each full-attention group
-        # to its prompt length on the WRITE save path.
+        # the connector's block payload), used to clamp each attention group to
+        # its prompt length on the WRITE save path.
         self._group_block_sizes = [
             g.block_size for g in kv_cache_config.transfer_groups
         ]
-        # The WRITE-mode prompt-block clamp only covers full-attention groups, so
-        # MoRIIO + speculative decoding is not yet safe on sliding-window /
-        # hybrid models. TODO: lift once SWA + spec is validated end-to-end.
-        if (
-            self.mode == MoRIIOMode.WRITE
-            and vllm_config.speculative_config is not None
-            and any(bps != 0 for bps in self.blocks_per_sw)
-        ):
-            raise NotImplementedError(
-                "MoRIIO with speculative decoding is not yet supported for "
-                "sliding-window / hybrid models: the prompt-block clamp is only "
-                "validated for full-attention KV groups."
-            )
         # In WRITE mode and chunked prefill, we perform the write after the last chunk.
         # Hence we need to track once we are in the last chunk. We do this by computing
         # len(block_ids[g]) * block_size[g] for a full attn group g, as hybrid groups
@@ -1468,17 +1455,16 @@ class MoRIIOConnectorScheduler:
             params["do_remote_prefill"] = False
 
     def _clamp_to_prompt_blocks(self, req: "Request", block_ids: BlockIds) -> BlockIds:
-        """Drop trailing speculative-lookahead blocks the consumer never
-        allocated, keeping each full-attention group's prompt blocks.
+        """Drop trailing speculative-lookahead blocks, keeping each attention
+        group's prompt blocks.
 
         Args:
             req: Request being saved.
             block_ids: Per-KV-cache-group local block ids.
 
         Returns:
-            `block_ids` with every full-attention group truncated to
-            `ceil(num_prompt_tokens / block_size)` leading blocks;
-            sliding-window groups are left unchanged.
+            `block_ids` with every attention group truncated to
+            `ceil(num_prompt_tokens / block_size)` leading blocks.
 
         """
         if self._has_mamba:
@@ -1506,8 +1492,6 @@ class MoRIIOConnectorScheduler:
         clamped = list(block_ids)
         changed = False
         for g, group_blocks in enumerate(block_ids):
-            if self.blocks_per_sw[g] != 0:
-                continue
             num_prompt_blocks = math.ceil(
                 req.num_prompt_tokens / self._group_block_sizes[g]
             )
