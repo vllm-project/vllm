@@ -410,9 +410,13 @@ class Scheduler(SchedulerInterface):
             else 0
         )
         self._spec_decode_step_blocks = sum(
-            cdiv(num_spec_decode_tokens, manager.block_size)
-            for manager in self.kv_cache_manager.coordinator.single_type_managers
-            if not isinstance(manager, MambaManager)
+            cdiv(num_spec_decode_tokens, block_size)
+            for group, block_size in zip(
+                self.kv_cache_config.kv_cache_groups,
+                self.kv_cache_manager.group_block_sizes,
+                strict=True,
+            )
+            if not issubclass(group.manager_cls, MambaManager)
         )
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
@@ -497,7 +501,7 @@ class Scheduler(SchedulerInterface):
         self.mamba_partial_cache_hit = (
             self.need_mamba_block_aligned_split
             and self.hash_block_size < self.block_size
-            and self.kv_cache_manager.coordinator.enable_partial_hash_hits
+            and self.kv_cache_manager.enable_partial_hash_hits
         )
         if self.prefill_chunk_alignment > 1:
             self._validate_prefill_chunk_alignment()
@@ -938,7 +942,7 @@ class Scheduler(SchedulerInterface):
                 [] if self.is_mm_encoder_only else None
             )
             evictions: list[tuple[str, int]] = []
-            new_encoder_compute_budget = encoder_compute_budget
+            encoder_compute_cost = 0
             new_cache_hits: list[int] | None = None
             if request.has_encoder_inputs:
                 new_cache_hits = []
@@ -957,6 +961,9 @@ class Scheduler(SchedulerInterface):
                     shift_computed_tokens=self.num_prefill_lookahead,
                     publication_inputs=publication_inputs,
                     new_cache_hits=new_cache_hits,
+                )
+                encoder_compute_cost = (
+                    encoder_compute_budget - new_encoder_compute_budget
                 )
 
             num_new_tokens = self._clip_prefill_chunk_end(
@@ -1138,7 +1145,7 @@ class Scheduler(SchedulerInterface):
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
-                encoder_compute_budget = new_encoder_compute_budget
+                encoder_compute_budget -= encoder_compute_cost
             if encoder_inputs_to_schedule or external_load_encoder_input:
                 self._allocate_encoder_inputs(
                     request,
@@ -3690,7 +3697,7 @@ class Scheduler(SchedulerInterface):
         that writes them may still be in flight.
         """
         if not self.defer_block_free or fence_seq <= self.processed_step_seq:
-            self.kv_cache_manager.block_pool.free_blocks(blocks)
+            self.kv_cache_manager.free_blocks(blocks)
             return
         self.deferred_frees.append((fence_seq, blocks[::-1]))
 
@@ -3707,7 +3714,7 @@ class Scheduler(SchedulerInterface):
                 break
             _, blocks = self.deferred_frees.popleft()
             # Free in reverse order so that the tail blocks are evicted first.
-            self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
+            self.kv_cache_manager.free_blocks(reversed(blocks))
 
     def _drain_deferred_loads(self) -> None:
         """Start deferred async loads whose fence step has completed."""
@@ -4034,21 +4041,13 @@ class Scheduler(SchedulerInterface):
 
     def _request_remaining_blocks(self, request: Request) -> int:
         """Blocks `request` still needs to hold its full sequence and be promoted."""
-        full_num_tokens = min(request.num_tokens, self.max_model_len)
-        num_tokens = full_num_tokens
-        if self.num_spec_tokens:
-            num_tokens += 1 + self.num_spec_tokens + self.num_lookahead_tokens
-        return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate(
-            request_id=request.request_id,
-            num_tokens=num_tokens,
-            new_computed_blocks=self.kv_cache_manager.empty_kv_cache_blocks.blocks,
-            num_encoder_tokens=0,
-            total_computed_tokens=request.num_computed_tokens,
-            num_local_computed_tokens=request.num_computed_tokens,
-            num_tokens_main_model=full_num_tokens,
-            apply_admission_cap=True,
-            prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
-            num_prompt_tokens=request.num_prompt_tokens,
+        extra_tokens = (
+            1 + self.num_spec_tokens + self.num_lookahead_tokens
+            if self.num_spec_tokens
+            else 0
+        )
+        return self.kv_cache_manager.get_request_remaining_blocks(
+            request, num_extra_tokens=extra_tokens
         )
 
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
