@@ -33,7 +33,9 @@ misses, and every TP rank raises with that list:
   linears and NVFP4 routed experts (`modelopt_mxfp8`, `moe_quant_algo: NVFP4`)
   on the default TRTLLM-gen MoE backend (not MegaMoE).
 - CUDA graphs: FULL graphs for decode batches only (`FULL_AND_PIECEWISE` or
-  `FULL_DECODE_ONLY`) with at least one capture size within the row cap.
+  `FULL_DECODE_ONLY`) with at least one capture size within the row cap, and
+  an eager run before every capture (`VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME`
+  unset), since that run compiles the stock stages' kernels.
 - No `torch.compile` of the model, no sleep mode, no LoRA or batch
   invariance. No KV transfer except `SimpleCPUOffloadConnector` (CPU KV
   offload): its per-layer hooks are no-ops and it loads and saves around the
