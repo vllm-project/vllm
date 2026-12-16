@@ -47,13 +47,12 @@ from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.distributed.utils import StatelessProcessGroup
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import MixtureOfExperts
-from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
 from .async_worker import start_async_worker
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
-from .eplb_utils import CpuGpuEvent
+from .eplb_utils import CpuGpuEvent, rearrangement_gain_too_small
 from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats, PhasedEplbStats
 from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
@@ -72,41 +71,6 @@ def _compute_eplb_load_stats(
     avg_tokens = num_tokens_per_rank.mean(dim=1).sum()
     max_tokens = num_tokens_per_rank.max(dim=1).values.sum()
     return avg_tokens, max_tokens
-
-
-def _rank_load_imbalance(
-    logical_loads: torch.Tensor,
-    physical_to_logical_map: torch.Tensor,
-    ep_size: int,
-) -> float:
-    """Per-layer rank load imbalance of a placement: the sum over layers of the
-    busiest rank's load divided by the sum over layers of the mean rank load.
-
-    Each MoE layer waits for its busiest rank, so the sum of per-layer maxima
-    tracks MoE time. Summing the load over layers before taking the max would
-    let hot spots on different ranks in different layers cancel out.
-
-    Args:
-        logical_loads: Load per logical expert, [num_layers, num_logical].
-        physical_to_logical_map: [num_layers, num_physical], all entries valid.
-        ep_size: Number of EP ranks; the physical slots split evenly over them.
-
-    """
-    loads = logical_loads.float()
-    mapping = physical_to_logical_map.to(device=loads.device, dtype=torch.long)
-    replica_counts = torch.zeros_like(loads)
-    replica_counts.scatter_add_(
-        dim=1, index=mapping, src=torch.ones_like(mapping, dtype=loads.dtype)
-    )
-    loads_per_replica = torch.gather(
-        loads / replica_counts.clamp_min(1), dim=1, index=mapping
-    )
-    loads_per_rank = loads_per_replica.reshape(loads.shape[0], ep_size, -1).sum(-1)
-    mean_load = loads_per_rank.mean(dim=1).sum()
-    if mean_load == 0:
-        return 1.0
-
-    return (loads_per_rank.max(dim=1).values.sum() / mean_load).item()
 
 
 def _planning_stats(
@@ -1212,34 +1176,22 @@ class EplbState:
                     old_physical_to_logical_map,
                 )
 
-                skip_rearrange = not is_profile and torch.equal(
-                    new_physical_to_logical_map, old_physical_to_logical_map
-                )
-                if (
-                    not skip_rearrange
-                    and not self.policy.gates_itself
-                    and current_platform.is_rocm()
-                    and not is_profile
-                    and rank_mapping is None
-                    and bool((old_physical_to_logical_map >= 0).all())
-                ):
-                    current_imbalance = _rank_load_imbalance(
-                        load_window_cpu, old_physical_to_logical_map, ep_group.size()
+                skip_rearrange = not is_profile and (
+                    torch.equal(
+                        new_physical_to_logical_map, old_physical_to_logical_map
                     )
-                    proposed_imbalance = _rank_load_imbalance(
-                        load_window_cpu, new_physical_to_logical_map, ep_group.size()
-                    )
-                    relative_improvement = (
-                        current_imbalance - proposed_imbalance
-                    ) / current_imbalance
-                    skip_rearrange = relative_improvement < 0.05
-                    if skip_rearrange and is_main_rank:
-                        logger.info(
-                            "[EPLB] Skip rearrange: imbalance %.4f -> "
-                            "%.4f (no material gain)",
-                            current_imbalance,
-                            proposed_imbalance,
+                    or (
+                        rank_mapping is None
+                        and not self.policy.gates_itself
+                        and rearrangement_gain_too_small(
+                            load_window_cpu,
+                            old_physical_to_logical_map,
+                            new_physical_to_logical_map,
+                            ep_group.size(),
+                            log=is_main_rank,
                         )
+                    )
+                )
 
                 if not skip_rearrange:
                     # Update expert weights

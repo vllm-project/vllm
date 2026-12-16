@@ -10,6 +10,7 @@ import torch
 
 from vllm.config import ParallelConfig
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -143,3 +144,65 @@ def override_envs_for_eplb(
             f"cooperative MoE backend (deep_gemm_mega_moe)",
             scope="global",
         )
+
+
+def rank_load_imbalance(
+    logical_loads: torch.Tensor,
+    physical_to_logical_map: torch.Tensor,
+    ep_size: int,
+) -> float:
+    """Per-layer rank load imbalance of a placement: the sum over layers of the
+    busiest rank's load divided by the sum over layers of the mean rank load.
+
+    Each MoE layer waits for its busiest rank, so the sum of per-layer maxima
+    tracks MoE time. Summing the load over layers before taking the max would
+    let hot spots on different ranks in different layers cancel out.
+
+    Args:
+        logical_loads: Load per logical expert, [num_layers, num_logical].
+        physical_to_logical_map: [num_layers, num_physical], all entries valid.
+        ep_size: Number of EP ranks; the physical slots split evenly over them.
+
+    """
+    loads = logical_loads.float()
+    mapping = physical_to_logical_map.to(device=loads.device, dtype=torch.long)
+    replica_counts = torch.zeros_like(loads)
+    replica_counts.scatter_add_(
+        dim=1, index=mapping, src=torch.ones_like(mapping, dtype=loads.dtype)
+    )
+    loads_per_replica = torch.gather(
+        loads / replica_counts.clamp_min(1), dim=1, index=mapping
+    )
+    loads_per_rank = loads_per_replica.reshape(loads.shape[0], ep_size, -1).sum(-1)
+    mean_load = loads_per_rank.mean(dim=1).sum()
+    if mean_load == 0:
+        return 1.0
+
+    return (loads_per_rank.max(dim=1).values.sum() / mean_load).item()
+
+
+def rearrangement_gain_too_small(
+    logical_loads: torch.Tensor,
+    old_physical_to_logical_map: torch.Tensor,
+    new_physical_to_logical_map: torch.Tensor,
+    ep_size: int,
+    log: bool,
+) -> bool:
+    """Whether to keep the current placement because the new one lowers the
+    rank load imbalance by less than 5%; ROCm only."""
+    if (
+        not current_platform.is_rocm()
+        or old_physical_to_logical_map.shape != new_physical_to_logical_map.shape
+        or not bool((old_physical_to_logical_map >= 0).all())
+    ):
+        return False
+    current = rank_load_imbalance(logical_loads, old_physical_to_logical_map, ep_size)
+    proposed = rank_load_imbalance(logical_loads, new_physical_to_logical_map, ep_size)
+    too_small = (current - proposed) / current < 0.05
+    if too_small and log:
+        logger.info(
+            "[EPLB] Skip rearrange: imbalance %.4f -> %.4f (no material gain)",
+            current,
+            proposed,
+        )
+    return too_small
