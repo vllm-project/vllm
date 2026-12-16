@@ -9,8 +9,11 @@ not) so call sites need not thread it through.
 
 import functools
 
+import torch
+
 from vllm.platforms import current_platform
 from vllm.triton_utils import triton
+from vllm.utils.platform_utils import num_compute_units
 
 
 @functools.cache
@@ -115,6 +118,23 @@ def _gdn_verify(
             return ("fp32", min(block_v, head_v_dim), block_k, block_k_fold, num_stages)
     tiers = GDN_VERIFY_TILE_TIERS[state_fp32]
     return ("tile", min(_tier(tiers, num_state_heads) or head_v_dim, head_v_dim))
+
+
+# Materialize kernels (GDN and Mamba2) run a persistent grid of at most this
+# many programs per compute unit; each program strides over the (active
+# request, layer, tile) work items. Only the GPU knows how many requests are
+# active (most steps have none), so the grid must not scale with the batch: an
+# idle step then costs one short launch instead of a no-op program per item.
+MATERIALIZE_PROGRAMS_PER_CU = 4
+
+
+def replayssm_materialize_num_programs(device: torch.device, num_items: int) -> int:
+    """Persistent grid size for up to `num_items` materialize work items."""
+    index = device.index
+    if index is None:
+        index = torch.accelerator.current_device_index()
+    max_programs = MATERIALIZE_PROGRAMS_PER_CU * num_compute_units(index)
+    return max(1, min(num_items, max_programs))
 
 
 def get_replayssm_config(kernel: str, **shape) -> tuple:
