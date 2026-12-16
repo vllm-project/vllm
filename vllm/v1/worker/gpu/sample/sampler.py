@@ -120,8 +120,9 @@ class Sampler:
                 xpu_sampler_supported,
             ),
         }
+        # Read lazily: single-rank callers (e.g. tests) may pass a partial config.
         agreed = agree_on_sampling(
-            {
+            lambda: {
                 "seed": vllm_config.model_config.seed,
                 "data_parallel_index": vllm_config.parallel_config.data_parallel_index,
                 "logprobs_mode": logprobs_mode,

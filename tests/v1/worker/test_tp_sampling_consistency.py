@@ -29,3 +29,13 @@ def test_local_error_is_returned_not_raised():
 
     local, error = sampler_mod._local_support(True, unavailable_but_requested)
     assert local is False and isinstance(error, RuntimeError)
+
+
+def test_config_is_not_read_without_tp_group(monkeypatch: pytest.MonkeyPatch):
+    # Single-rank samplers may be built from a partial config (no model_config).
+    monkeypatch.setattr(tp_consistency, "_tp_cpu_group", lambda: None)
+
+    def not_read() -> dict:
+        raise AssertionError("config read without a TP group")
+
+    assert tp_consistency.agree_on_sampling(not_read, {"XPU": True}) == {"XPU": True}

@@ -9,6 +9,7 @@ and start from the same random state, or they silently continue on different
 tokens. The check below runs once, when the sampler is built.
 """
 
+from collections.abc import Callable
 from typing import Any
 
 
@@ -28,19 +29,22 @@ def _tp_cpu_group() -> Any | None:
 
 
 def agree_on_sampling(
-    config: dict[str, Any], supported: dict[str, bool]
+    config: dict[str, Any] | Callable[[], dict[str, Any]],
+    supported: dict[str, bool],
 ) -> dict[str, bool]:
     """Compare the sampling config across TP ranks and agree on fused samplers.
 
     One collective on the TP group: raise if `config` differs between ranks, and
-    return each entry of `supported` as True only if every rank supports it."""
+    return each entry of `supported` as True only if every rank supports it.
+    `config` may be a callable, evaluated only when there is a TP group."""
     group = _tp_cpu_group()
     if group is None:
         return dict(supported)
+    values = config() if callable(config) else config
     import torch.distributed as dist
 
     gathered: list[Any] = [None] * dist.get_world_size(group)
-    dist.all_gather_object(gathered, (config, supported), group=group)
+    dist.all_gather_object(gathered, (values, supported), group=group)
     configs = [c for c, _ in gathered]
     keys = sorted({k for c in configs for k in c})
     differing = {
