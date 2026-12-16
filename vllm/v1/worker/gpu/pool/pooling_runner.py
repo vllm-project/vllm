@@ -18,7 +18,14 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.states import RequestState
 
 _SUPPORTED_TASKS: frozenset[PoolingTask] = frozenset(
-    {"embed", "classify", "token_embed", "token_classify", "embed&token_classify"}
+    {
+        "embed",
+        "classify",
+        "token_embed",
+        "token_classify",
+        "embed&token_classify",
+        "plugin",
+    }
 )
 
 
@@ -202,8 +209,7 @@ class PoolingRunner:
             raise RuntimeError(
                 "CUDA out of memory occurred when warming up pooler "
                 f"({task=}) with {num_reqs} dummy requests. Please try "
-                "lowering `max_num_seqs` or `gpu_memory_utilization` when "
-                "initializing the engine."
+                "lowering `max_num_seqs` when initializing the engine."
             ) from e
 
     def dummy_pooler_run(self, hidden_states: torch.Tensor) -> None:

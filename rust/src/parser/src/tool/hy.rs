@@ -5,7 +5,7 @@ mod structural_tag;
 
 use std::sync::Arc;
 
-use vllm_tokenizer::{DecodedText, DynTokenizer};
+use vllm_tokenizer::DecodedText;
 use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, delimited, eof, repeat, seq, terminated};
 use winnow::prelude::*;
@@ -15,7 +15,7 @@ use winnow::token::{literal, rest, take_until};
 use self::structural_tag::HyStructuralTagBuilder;
 use super::parameters::ToolSchemas;
 use super::utils::{MarkerScanState, parse_buffered_event, safe_text_len, take_until_marker};
-use super::{Result, ToolCallDelta, ToolParser, ToolParserError, ToolParserOutput};
+use super::{JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserError, ToolParserOutput};
 use crate::tool::{StructuralTagBuilder, Tool};
 
 /// Wire-level HY tool-call dialect.
@@ -162,7 +162,9 @@ impl HyToolParser {
             }
             HyEvent::ToolCall { name, raw_params } => {
                 let arguments = self.tool_parameters.convert_params_with_schema(&name, raw_params);
-                let arguments = serde_json::to_string(&arguments)
+                // The template renders JSON values with Python separators.
+                let arguments = JsonStyle::Spaced
+                    .to_string(&arguments)
                     .map_err(|error| parsing_failed!("failed to serialize arguments: {}", error))?;
 
                 output.push_call(ToolCallDelta {
@@ -179,18 +181,9 @@ impl HyToolParser {
     }
 }
 
+// No `create`: suffix discovery belongs to the unified HY parser so its
+// reasoning and tool delimiters always use the same tokenizer-derived value.
 impl ToolParser for HyToolParser {
-    // Suffix discovery belongs to the unified HY parser so its reasoning and
-    // tool delimiters always use the same tokenizer-derived value.
-    fn create(_tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Err(ToolParserError::DummyUnifiedParser {
-            name: "hy".to_string(),
-        })
-    }
-
     fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
         Some(&self.structural_tag_builder)
     }
@@ -526,7 +519,7 @@ mod tests {
                             name: Some(
                                 "get_weather",
                             ),
-                            arguments: "{\"city\":\"Beijing\",\"date\":\"2026-03-30\"}",
+                            arguments: "{\"city\": \"Beijing\", \"date\": \"2026-03-30\"}",
                         },
                     ),
                     ToolCall(
@@ -535,7 +528,7 @@ mod tests {
                             name: Some(
                                 "get_weather",
                             ),
-                            arguments: "{\"city\":\"Hangzhou\",\"date\":\"2026-03-30\"}",
+                            arguments: "{\"city\": \"Hangzhou\", \"date\": \"2026-03-30\"}",
                         },
                     ),
                 ],
@@ -744,7 +737,7 @@ mod tests {
                             name: Some(
                                 "get_weather",
                             ),
-                            arguments: "{\"city\":\"Beijing\",\"date\":\"2026-03-30\"}",
+                            arguments: "{\"city\": \"Beijing\", \"date\": \"2026-03-30\"}",
                         },
                     ),
                     ToolCall(

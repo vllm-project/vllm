@@ -11,31 +11,16 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.lora import LoRAConfig
-from vllm.logger import init_logger
 from vllm.lora.layers import LoRAMapping, LoRAMappingType
 from vllm.lora.request import LoRARequest
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
 from vllm.model_executor.models import supports_lora
-
-logger = init_logger(__name__)
 
 
 # Defined as a mixin for GPUModelRunner
 class LoRAModelRunnerMixin:
     lora_config: LoRAConfig | None
     get_model: Callable[[], nn.Module]
-
-    def reset_lora_state(self) -> None:
-        """Invalidate LoRA state after base weights are replaced."""
-        if not self.lora_config:
-            return
-
-        from vllm.lora.layers.logits_processor import LogitsProcessorWithLoRA
-
-        self.lora_manager.remove_all_adapters()
-        for module in self.get_model().modules():
-            if isinstance(module, LogitsProcessorWithLoRA):
-                module.reset_sharded_to_full_mapping()
 
     def load_lora_model(
         self,
@@ -178,12 +163,14 @@ class LoRAModelRunnerMixin:
             # convert_mapping() will convert these to 0-indexed slot indices.
             if effective_num_loras > 0:
                 if include_no_lora:
-                    # Include -1 (no-LoRA) entries by cycling through
-                    # -1, 1, 2, ..., effective_num_loras
+                    # Include no-LoRA entries by cycling through
+                    # 1, 2, ..., effective_num_loras, 0 (0 maps to -1)
                     # This ensures prepare_tensors sees both LoRA and no-LoRA
-                    # tokens, computing num_active_loras = effective_num_loras+1
+                    # tokens, computing num_active_loras = effective_num_loras+1.
+                    # No-LoRA comes last so a single-request capture still
+                    # includes an adapter and launches the LoRA kernels.
                     cycle_values = np.array(
-                        list(range(1, effective_num_loras + 1)),
+                        [*range(1, effective_num_loras + 1), 0],
                         dtype=np.int32,
                     )
                     prompt_lora_mapping = cycle_values[
@@ -241,12 +228,15 @@ class LoRAModelRunnerMixin:
             num_sampled_tokens: Array of sampled token counts per request.
             remove_lora: Whether to remove LoRAs after the context exits.
             num_active_loras: Number of distinct active LoRAs to use.
-                LoRA is activated when num_active_loras > 0.
+                LoRA is activated when num_active_loras > 0. When it is 0, no
+                dummy LoRAs are added or removed, so loaded adapters are kept.
             mapping_type: Which LoRA mapping to build (language or encoder).
 
         """
         with (
-            self.maybe_setup_dummy_loras(lora_config, remove_lora),
+            self.maybe_setup_dummy_loras(
+                lora_config if num_active_loras > 0 else None, remove_lora
+            ),
             self.maybe_select_dummy_loras(
                 lora_config,
                 num_scheduled_tokens,
