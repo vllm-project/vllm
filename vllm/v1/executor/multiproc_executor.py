@@ -73,6 +73,7 @@ from vllm.v1.outputs import (
     KVConnectorOutput,
     ModelRunnerOutput,
 )
+from vllm.v1.worker.gpu.cudagraph_persistence import init_cuda_graph_persistence
 from vllm.v1.worker.worker_base import WorkerWrapperBase
 
 logger = init_logger(__name__)
@@ -929,8 +930,11 @@ class WorkerProc:
         )
 
         # Apply NUMA binding if configured
-        with numa_utils.configure_subprocess(
-            vllm_config, local_rank, process_kind="worker"
+        with (
+            numa_utils.configure_subprocess(
+                vllm_config, local_rank, process_kind="worker"
+            ),
+            init_cuda_graph_persistence(vllm_config).configure_subprocess(),
         ):
             proc.start()
 
