@@ -197,7 +197,7 @@ def _offloading_config(rank: int = 0) -> OffloadingConfig:
 
 
 class BareExternalOffloadingSpec(OffloadingSpec):
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(self, offloading_parent) -> OffloadingManager:
         raise NotImplementedError
 
     def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
