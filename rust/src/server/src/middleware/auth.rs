@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderValue, Method, StatusCode};
@@ -12,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::state::{ApiKeyHash, AppState, hash_api_key};
+use crate::utils::Json;
 
 const GUARDED_PREFIXES: &[&str] = &["/v1", "/v2", "/inference"];
 

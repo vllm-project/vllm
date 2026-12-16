@@ -16,6 +16,8 @@ use crate::buckets::BucketConfig;
 mod api_server;
 mod buckets;
 mod histogram;
+#[cfg(target_os = "linux")]
+mod process;
 mod renderer;
 mod request;
 mod scheduler;
@@ -61,6 +63,8 @@ impl Metrics {
         let request = RequestMetrics::register(&mut registry, &buckets);
         let api_server = ApiServerMetrics::register(&mut registry);
         let renderer = RendererMetrics::register(&mut registry);
+        #[cfg(target_os = "linux")]
+        process::ProcessCollector::register(&mut registry);
 
         Self {
             registry,

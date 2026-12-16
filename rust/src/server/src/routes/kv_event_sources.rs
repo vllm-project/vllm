@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
 use vllm_engine_core_client::protocol::handshake::KvEventsConfig;
 
 use crate::state::AppState;
+use crate::utils::Json;
 
 /// KV-event publisher config of each data-parallel rank, keyed by rank.
 /// `_frontend_endpoint`, this frontend's private address, is reported as

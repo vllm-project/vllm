@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import tempfile
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from itertools import count
 from pathlib import Path
@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import torch
+from transformers import PreTrainedConfig
 
 from vllm import SamplingParams
 from vllm.config import (
@@ -22,8 +23,10 @@ from vllm.config import (
     SchedulerConfig,
     SpeculativeConfig,
     VllmConfig,
+    set_current_vllm_config,
 )
 from vllm.config.kv_transfer import KVCacheAccess
+from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     contiguous_byte_ranges,
@@ -43,7 +46,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (  # 
 from vllm.model_executor.layers.mamba import mamba_utils
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+from vllm.model_executor.layers.mamba.linear.base import LinearAttention
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+from vllm.model_executor.layers.mamba.short_conv import ShortConv
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import sha256
@@ -64,6 +69,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheSpec,
+    KVCacheStage,
     MambaSpec,
     ManagerConfig,
     MultiComponentSpec,
@@ -85,6 +91,10 @@ EOS_TOKEN_ID = 50256
 
 def create_mock_connector() -> Mock:
     connector = Mock()
+    connector.get_loaded_kv_cache_group_ids.return_value = (0,)
+    connector.get_loaded_kv_cache_group_ids_for_prefix.side_effect = (
+        lambda request, end_token: connector.get_loaded_kv_cache_group_ids(request)
+    )
     connector.get_external_cache_hit_sources.side_effect = lambda request, num_tokens: (
         {CacheHitSource.EXTERNAL_UNSPECIFIED: num_tokens} if num_tokens else {}
     )
@@ -270,6 +280,55 @@ def KVCacheGroupSpec(layer_names, spec, **kwargs):
     return make_kv_cache_group(list(layer_names), spec, **kwargs)
 
 
+def as_single_stage(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
+    """`kv_cache_config` as the only pipeline stage of its model, unless it has
+    stages. A block takes the bytes its device tensors place per block, or
+    its groups' pages when it places none."""
+    if kv_cache_config.pipeline_stages:
+        return kv_cache_config
+    groups = kv_cache_config.kv_cache_groups
+    tensors = [t for t in kv_cache_config.kv_cache_tensors if not t.host_resident]
+    kv_cache_config.global_kv_cache_groups = tuple(groups)
+    kv_cache_config.pipeline_stages = (
+        KVCacheStage(
+            bytes_per_block=tensors[0].size // kv_cache_config.num_blocks
+            if tensors and kv_cache_config.num_blocks
+            else sum(group.page_size_bytes for group in groups),
+            layers=frozenset(name for g in groups for name in g.layer_names),
+        ),
+    )
+    return kv_cache_config
+
+
+def as_pipeline_stage(
+    kv_cache_config: KVCacheConfig,
+    global_groups: Sequence[KVCacheGroup],
+    stage_layers: Sequence[Collection[str]],
+) -> KVCacheConfig:
+    """`kv_cache_config`, the config of a pipeline stage's workers, as a stage
+    of the model whose groups are `global_groups` and whose stages hold
+    `stage_layers`. A block takes the bytes of its groups' pages."""
+    kv_cache_config.global_kv_cache_groups = tuple(global_groups)
+    kv_cache_config.pipeline_stages = tuple(
+        KVCacheStage(
+            bytes_per_block=sum(
+                group.page_size_bytes for group in kv_cache_config.stage_groups(layers)
+            ),
+            layers=frozenset(layers),
+        )
+        for layers in stage_layers
+    )
+    return kv_cache_config
+
+
+def make_stage_configs(config: KVCacheConfig) -> list[KVCacheConfig]:
+    """Project a tensor-free scheduler fixture onto each pipeline stage."""
+    return [
+        replace(config, kv_cache_groups=config.stage_groups(stage.layers))
+        for stage in config.pipeline_stages
+    ]
+
+
 def create_scheduler(
     vllm_config: VllmConfig,
     num_blocks: int = 10000,
@@ -306,7 +365,7 @@ def create_scheduler(
     )
     return scheduler_cls(
         vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
         collect_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=scheduler_block_size or block_size,
@@ -737,8 +796,10 @@ def make_kv_cache_config(
                 MambaManager.config(enable_prefix_caching=enable_prefix_caching),
             )
         )
-    return KVCacheConfig(
-        num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
+        )
     )
 
 
@@ -887,6 +948,40 @@ def make_nixl_push_scheduler(
     return sched
 
 
+def make_nixl_pcp_producer(
+    connector_cls: type[KVConnectorBase_V1],
+    pcp_rank: int,
+    pcp_size: int = 2,
+    dcp_size: int = 1,
+) -> Any:
+    """Build a worker-role NIXL connector for one PCP rank of a kv_producer.
+
+    The caller patches `base_worker.NixlWrapper`.
+    """
+    from unittest.mock import patch
+
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(kv_role="kv_producer", block_size=block_size)
+    vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
+    vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    base_worker = "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker"
+    with (
+        patch(
+            f"{base_worker}.get_current_attn_backends",
+            return_value=[FlashAttentionBackend],
+        ),
+        patch(f"{base_worker}.get_pcp_group") as mock_get_pcp_group,
+    ):
+        mock_get_pcp_group.return_value.rank_in_group = pcp_rank
+        return connector_cls(
+            vllm_config,
+            KVConnectorRole.WORKER,
+            make_kv_cache_config(block_size=block_size),
+        )
+
+
 def make_moriio_writer(fake_worker: Any) -> Any:
     """Build a MoRIIOWriter with internals stubbed for unit tests.
 
@@ -1023,11 +1118,12 @@ def rank_kv_heads(tp_rank: int, tp_size: int, total_num_kv_heads: int) -> range:
 def _mamba_layer_spec(layer_cls: Any):
     def build(*, conv_dim: int = 0, **kwargs) -> MambaSpec:
         spec, layout = MambaSpec(**kwargs), "SD" if conv_dim else "DS"
+        layer = MagicMock(spec=layer_cls, model_n_groups=1)
         with (
             patch.object(MambaBase, "get_kv_cache_spec", return_value=spec),
             patch.object(mamba_utils, "get_conv_state_layout", return_value=layout),
         ):
-            return layer_cls.get_kv_cache_spec(MagicMock(spec=layer_cls), None)
+            return layer_cls.get_kv_cache_spec(layer, None)
 
     return build
 
@@ -1037,6 +1133,93 @@ def _mamba_layer_spec(layer_cls: Any):
 # (dim, state_len), 1 for (state_len, dim).
 mamba2_spec = _mamba_layer_spec(MambaMixer2)
 gdn_spec = _mamba_layer_spec(GatedDeltaNetAttention)
+
+
+# Small Mamba layers by name: their conv state's `(global channels, replicated
+# across TP)` parts and their temporal state's global shape, sharded by heads.
+MAMBA_LAYERS: dict[str, tuple[list[tuple[int, bool]], tuple[int, ...] | None]] = {
+    "mamba2-1-group": ([(8, False), (4, True), (4, True)], (4, 2, 4)),
+    "mamba2-4-groups": ([(8, False), (16, False), (16, False)], (4, 2, 4)),
+    "linear-attention": ([], (4, 2, 2)),
+    "short-conv": ([(8, False)], None),
+}
+_MAMBA_CONV_STATES = 3
+
+
+def mamba_layer_spec(name: str, tp_size: int, conv_layout: str) -> MambaSpec:
+    """The spec that the real layer of `MAMBA_LAYERS[name]` declares for its
+    state on a rank of `tp_size`."""
+    vllm_config = create_vllm_config()
+    cache_config = vllm_config.cache_config
+    cache_config.mamba_block_size = cache_config.block_size
+    cache_config.mamba_ssm_cache_dtype = "float32"
+    prefix = "model.layers.0.mixer"
+    configs = {
+        "model_config": vllm_config.model_config,
+        "cache_config": cache_config,
+        "prefix": prefix,
+    }
+    tp_group = MagicMock(world_size=tp_size, rank_in_group=0)
+    with (
+        set_current_vllm_config(vllm_config),
+        patch.object(parallel_state, "_TP", tp_group),
+        patch.object(mamba_utils, "get_conv_state_layout", return_value=conv_layout),
+    ):
+        layer: MambaBase
+        if name == "linear-attention":
+            hf_config = PreTrainedConfig(
+                hidden_size=8, num_attention_heads=4, num_hidden_layers=1
+            )
+            layer = LinearAttention(hf_config, vllm_config, prefix)
+        elif name == "short-conv":
+            hf_config = PreTrainedConfig(
+                conv_L_cache=_MAMBA_CONV_STATES + 1, conv_bias=False
+            )
+            layer = ShortConv(hf_config, dim=8, layer_idx=0, **configs)
+        else:
+            layer = MambaMixer2(
+                hidden_size=8,
+                ssm_state_size=4,
+                conv_kernel_size=_MAMBA_CONV_STATES + 1,
+                intermediate_size=8,
+                use_conv_bias=True,
+                use_bias=False,
+                n_groups=int(name.split("-")[1]),
+                num_heads=4,
+                head_dim=2,
+                **configs,
+            )
+        return layer.get_kv_cache_spec(vllm_config)
+
+
+def mamba_rank_pages(
+    name: str,
+    tp_size: int,
+    tp_rank: int,
+    num_blocks: int,
+    conv_layout: str = "DS",
+    seed: int = 0,
+) -> tuple[MambaSpec, torch.Tensor]:
+    """A rank's spec of the `MAMBA_LAYERS[name]` layer, and its
+    `[num_blocks, page]` bytes of the random global state `seed` gives."""
+    spec = mamba_layer_spec(name, tp_size, conv_layout)
+    generator = torch.Generator().manual_seed(seed)
+
+    def shard(shape: tuple[int, ...], replicated: bool = False) -> torch.Tensor:
+        state = torch.randint(
+            0, 256, (num_blocks, *shape), dtype=torch.uint8, generator=generator
+        )
+        return state if replicated else state.chunk(tp_size, dim=1)[tp_rank]
+
+    conv_parts, temporal_shape = MAMBA_LAYERS[name]
+    states = []
+    if conv_parts:
+        content = (_MAMBA_CONV_STATES, spec.dtypes[0].itemsize)
+        conv = torch.cat([shard((dim, *content), rep) for dim, rep in conv_parts], 1)
+        states.append(conv if conv_layout == "DS" else conv.transpose(1, 2))
+    if temporal_shape is not None:
+        states.append(shard((*temporal_shape, spec.dtypes[-1].itemsize)))
+    return spec, torch.cat([state.flatten(1) for state in states], dim=1)
 
 
 def remote_layer_spec(
