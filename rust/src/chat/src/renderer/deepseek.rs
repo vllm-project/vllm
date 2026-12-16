@@ -22,7 +22,9 @@ use super::prompt_writer::{PromptWriter, SpecialTokenizer, control};
 use crate::EffortValue;
 use crate::error::{Error, Result, bail_invalid_messages};
 use crate::reasoning::ReasoningControl;
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool};
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantMessageExt, AssistantToolCall};
 
 const BOS_TOKEN: &str = "<｜begin▁of▁sentence｜>";
@@ -168,6 +170,7 @@ pub(super) fn render_request_with_media_order(
     };
     let reasoning_effort_prompt = reasoning_prompt(reasoning, dialect);
     let request_tools = request.initial_tools();
+    let tool_context = &request.tool_context;
     let synthetic_tool_system = needs_synthetic_tool_system(request, request_tools);
     let drop_thinking = request.parse_template_bool("drop_thinking")?.unwrap_or(true)
         && !rendered_tools_present(request, request_tools);
@@ -176,7 +179,7 @@ pub(super) fn render_request_with_media_order(
         // As deepseek-recipe: V4.1 lists deferred tools only once a tool
         // search result references them, so at least one tool, request-level
         // or message-scoped, must be listed.
-        if !request.tools().is_empty() && request.tools().iter().all(is_deferred) {
+        if !request.listed_tools().is_empty() && request.listed_tools().iter().all(is_deferred) {
             return Err(Error::AllToolsDeferred);
         }
     }
@@ -207,7 +210,14 @@ pub(super) fn render_request_with_media_order(
     let mut request_tools_attached = false;
     let mut render_index = 0isize;
     if synthetic_tool_system {
-        render_system_message(&mut out, None, request_tools, dialect, &mut media_order)?;
+        render_system_message(
+            &mut out,
+            tool_context,
+            None,
+            request_tools,
+            dialect,
+            &mut media_order,
+        )?;
         request_tools_attached = true;
         render_index += 1;
     }
@@ -240,6 +250,7 @@ pub(super) fn render_request_with_media_order(
                 };
                 render_system_message(
                     &mut out,
+                    tool_context,
                     Some((message_index, content)),
                     tools,
                     dialect,
@@ -249,6 +260,7 @@ pub(super) fn render_request_with_media_order(
             ChatMessage::Developer { content, tools } => {
                 render_developer_message(
                     &mut out,
+                    tool_context,
                     message_index,
                     content,
                     tools.as_deref().unwrap_or(&[]),
@@ -260,6 +272,7 @@ pub(super) fn render_request_with_media_order(
                 render_user_content_block(
                     &mut out,
                     request.messages.as_slice(),
+                    tool_context,
                     message_index,
                     &last_tool_call_order,
                     dialect,
@@ -632,13 +645,21 @@ fn write_updated_tool_schemas(
 /// Render a system turn, optionally followed by the V4 tool preamble.
 fn render_system_message(
     out: &mut PromptWriter<'_>,
+    tool_context: &ResolvedToolContext,
     content: Option<(usize, &ChatContent)>,
     tools: &[ChatTool],
     dialect: DsDialect,
     media_order: &mut Vec<MediaPartSource>,
 ) -> Result<()> {
     if let Some((message_index, content)) = content {
-        write_chat_content(out, content, dialect, message_index, media_order)?;
+        write_chat_content(
+            out,
+            tool_context,
+            content,
+            dialect,
+            message_index,
+            media_order,
+        )?;
     }
     if !tools.is_empty() {
         out.control("\n\n");
@@ -650,18 +671,26 @@ fn render_system_message(
 /// Developer messages are rendered as user-like turns with optional tools.
 fn render_developer_message(
     out: &mut PromptWriter<'_>,
+    tool_context: &ResolvedToolContext,
     message_index: usize,
     content: &ChatContent,
     tools: &[ChatTool],
     dialect: DsDialect,
     media_order: &mut Vec<MediaPartSource>,
 ) -> Result<()> {
-    if content.is_empty() {
+    if content.is_empty() && tools.is_empty() {
         bail_invalid_messages!("invalid DeepSeek developer message: empty content");
     }
 
     out.control(USER_SP_TOKEN);
-    write_chat_content(out, content, dialect, message_index, media_order)?;
+    write_chat_content(
+        out,
+        tool_context,
+        content,
+        dialect,
+        message_index,
+        media_order,
+    )?;
     if !tools.is_empty() {
         out.control("\n\n");
         render_tools(out, tools, dialect)?;
@@ -673,6 +702,7 @@ fn render_developer_message(
 fn render_user_content_block(
     out: &mut PromptWriter<'_>,
     messages: &[ChatMessage],
+    tool_context: &ResolvedToolContext,
     message_index: usize,
     tool_call_order: &HashMap<String, usize>,
     dialect: DsDialect,
@@ -689,7 +719,14 @@ fn render_user_content_block(
         }
         match &messages[message_index] {
             ChatMessage::User { content } => {
-                write_chat_content(out, content, dialect, message_index, media_order)?;
+                write_chat_content(
+                    out,
+                    tool_context,
+                    content,
+                    dialect,
+                    message_index,
+                    media_order,
+                )?;
             }
             ChatMessage::ToolResponse { .. } => {
                 let sorted_index = sorted_tool_indices
@@ -698,7 +735,14 @@ fn render_user_content_block(
                 let ChatMessage::ToolResponse { content, .. } = &messages[sorted_index] else {
                     unreachable!("sorted tool response index should reference a tool message");
                 };
-                write_tool_result(out, content, dialect, sorted_index, media_order)?;
+                write_tool_result(
+                    out,
+                    tool_context,
+                    content,
+                    dialect,
+                    sorted_index,
+                    media_order,
+                )?;
             }
             _ => unreachable!("user content block should only contain user content messages"),
         }
@@ -747,13 +791,21 @@ fn sorted_tool_response_indices(
 /// Render one tool response payload inside a V4 `<tool_result>` block.
 fn write_tool_result(
     out: &mut PromptWriter<'_>,
+    tool_context: &ResolvedToolContext,
     content: &ChatContent,
     dialect: DsDialect,
     message_index: usize,
     media_order: &mut Vec<MediaPartSource>,
 ) -> Result<()> {
     out.control("<tool_result>");
-    write_chat_content(out, content, dialect, message_index, media_order)?;
+    write_chat_content(
+        out,
+        tool_context,
+        content,
+        dialect,
+        message_index,
+        media_order,
+    )?;
     out.control("</tool_result>");
     Ok(())
 }
@@ -879,17 +931,27 @@ fn encode_arguments_to_dsml(
 /// Content parts are joined by a blank line for every role, as the reference
 /// Chat Completions conversion joins content blocks, and a tool reference is
 /// written as the tool's name, as deepseek-recipe's Messages conversion does.
+/// V4 names only tools it lists: a message referencing any other tool gets
+/// the referenced tools' schema lines instead, never both.
 /// The V4.1 dialect inlines the image placeholder at each image part's
 /// position unconditionally (matching the Python encoding's
 /// `IMAGE_PLACEHOLDER`); other dialects reject multimodal parts.
 fn write_chat_content(
     out: &mut PromptWriter<'_>,
+    tool_context: &ResolvedToolContext,
     content: &ChatContent,
     dialect: DsDialect,
     message_index: usize,
     media_order: &mut Vec<MediaPartSource>,
 ) -> Result<()> {
-    match content {
+    let listed = |name: &str| tool_context.listed_tools().iter().any(|tool| tool.name == name);
+    let content = match dialect {
+        DsDialect::V4 if !content.tool_references().all(listed) => {
+            content.tool_references_as_schema_lines(tool_context)
+        }
+        DsDialect::V4 | DsDialect::V41 => Cow::Borrowed(content),
+    };
+    match content.as_ref() {
         ChatContent::Text(text) => out.ordinary(text),
         ChatContent::Parts(parts) => {
             for (index, part) in parts.iter().enumerate() {
