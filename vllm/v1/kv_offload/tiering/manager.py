@@ -1387,7 +1387,7 @@ class TieringOffloadingManager(OffloadingManager):
                 # Drop this batch: its keys are no longer in flight, so the
                 # request reports them missing and recomputes instead of
                 # retrying a failing submit forever.
-                self._inflight_promotion_keys.difference_update(entry.keys)
+                self._forget_promotions(entry.keys)
                 self._promotion_failed_requests.add(entry.req_context.req_id)
                 for retry_tier_idx, retry_entry in entries[idx + 1 :]:
                     self._pending_load_submissions.setdefault(retry_tier_idx, {})[
@@ -1554,6 +1554,11 @@ class TieringOffloadingManager(OffloadingManager):
 
         if primary_result.keys_to_store:
             state.pending_primary_stores += 1
+            # A queued promotion skips a key this store writes, so the store
+            # holds that key's slot instead.
+            self._unallocated_promotion_keys.difference_update(
+                primary_result.keys_to_store
+            )
 
         # Step 3: For request-level tiers, cascade chunks already in primary
         request_level_tiers = state.request_level_tiers

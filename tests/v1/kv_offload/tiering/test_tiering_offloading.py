@@ -1159,6 +1159,39 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(second, other) is None
         assert self.manager.commit_hits(second[:2], other) is not None
 
+    def test_store_of_a_queued_promotion_holds_its_room(self, manager_setup):
+        """A store that writes keys queued for promotion holds their slots,
+        so admission does not count that room twice."""
+        queued, wanted = to_keys(range(3)), to_keys(range(3, 5))
+        for key in [*queued, *wanted]:
+            self.secondary_tier1.chunks[key] = True
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+
+        assert self.manager.commit_hits(queued, _CTX) is not None
+        trigger = StoreTrigger.ON_COMPUTE
+        assert self.manager.prepare_store(queued, other, trigger=trigger)
+        assert self.manager.commit_hits(wanted, other) is not None
+
+    def test_failed_promotion_submit_frees_its_room(self, manager_setup, monkeypatch):
+        """A promotion whose submit raises gives back the room it held."""
+        first, second = to_keys(range(3)), to_keys(range(3, 6))
+        for key in [*first, *second]:
+            self.secondary_tier1.chunks[key] = True
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+
+        def submit_raising(job_metadata):
+            raise RuntimeError("submit failed")
+
+        monkeypatch.setattr(self.secondary_tier1, "submit_load", submit_raising)
+        assert self.manager.commit_hits(first, _CTX) is not None
+        with pytest.raises(RuntimeError, match="submit failed"):
+            self._simulate_on_schedule_end()
+        assert self.manager.commit_hits(second, other) is not None
+
     def test_lookups_reserve_no_room_for_promotions(self, manager_setup):
         """Lookups reserve nothing: evictable chunks the walk saw outside the
         committed set are room for the commit's promotions."""
