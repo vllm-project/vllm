@@ -3,12 +3,16 @@
 
 """BF16 activation quantization fused with short FP8 WMMA tiles."""
 
+from collections.abc import Callable
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu
 
 from .activation_quant import _pack, _row_scale
+from .types import NvFp4ShortWmmaConfig
 from .wmma import _decode_word, _load_multiplier, _scale_value
 
 
@@ -315,7 +319,7 @@ def _short_wmma(
 
 
 @flyc.jit
-def launch_short_wmma(
+def _launch_short_wmma(
     a: fx.Tensor,
     out: fx.Tensor,
     weights,
@@ -339,3 +343,42 @@ def launch_short_wmma(
     _short_wmma(
         a, out, weights, scales, factor, n, k, width, rows, waves, columns, paired
     ).launch(grid=(n // columns, blocks_m, 1), block=(waves * 32, 1, 1), stream=stream)
+
+
+_compiled_short_wmmas: dict[
+    tuple[torch.device, int, int, NvFp4ShortWmmaConfig], Callable[..., None]
+] = {}
+
+
+def short_wmma(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scales: torch.Tensor,
+    factor: torch.Tensor,
+    out: torch.Tensor,
+    config: NvFp4ShortWmmaConfig,
+) -> None:
+    n, k = out.shape[1], x.shape[1]
+    args = (
+        x,
+        out.flatten(),
+        weight.view(torch.int32).flatten(),
+        scales.view(
+            torch.int32 if k != 2048 or config.columns >= 32 else torch.uint8
+        ).flatten(),
+        factor,
+    )
+    stream = fx.Stream(torch.cuda.current_stream(x.device))
+    key = (x.device, n, k, config)
+    compiled = _compiled_short_wmmas.get(key)
+    if compiled is not None:
+        compiled(*args, n, k, *config, stream)
+        return
+
+    tensors = [
+        flyc.from_torch_tensor(v, use_32bit_stride=True).mark_shape_dynamic(0)
+        for v in args
+    ]
+    _compiled_short_wmmas[key] = flyc.compile(
+        _launch_short_wmma, *tensors, n, k, *config, stream
+    )

@@ -20,13 +20,12 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
-from .rdna4.config import (
+from .rdna4.config_selector import activation_counter_count, select_schedule
+from .rdna4.types import (
     NVFP4_GROUP_SIZE,
+    NvFp4DotConfig,
     NvFp4RowSplitConfig,
-    activation_counter_count,
-    overlap_rows,
-    select_activation,
-    select_schedule,
+    NvFp4ShortWmmaConfig,
 )
 
 
@@ -55,34 +54,39 @@ def _rdna4_nvfp4_gemm(
     with torch.accelerator.device_index(x.device.index):
         if input_scale is not None:
             x = ref_nvfp4_quant_dequant(x, input_scale, NVFP4_GROUP_SIZE)
-        activation = (
-            select_activation(m, out_features, k)
-            if x.dtype == torch.bfloat16 and x.storage_offset() % 8 == 0
-            else None
+        schedule = select_schedule(
+            m,
+            out_features,
+            k,
+            bf16_conversion=x.dtype == torch.bfloat16 and x.storage_offset() % 8 == 0,
         )
-        config = select_schedule(
-            m, out_features, k, bf16_conversion=activation is not None
-        )
-        counters = None
-        if activation is not None:
-            from .rdna4.activation import overlap_prefill, quantize_or_dot
+        if isinstance(schedule, NvFp4DotConfig):
+            from .rdna4.fused_dot import fused_dot
 
-            rows = overlap_rows(m, out_features, k)
-            if rows:
-                assert not isinstance(config, NvFp4RowSplitConfig)
-                overlap_prefill(x, weight, scales, weight_scale, out, config, rows)
-                return out
-            width, columns = activation
-            if not columns:
-                count = activation_counter_count(config, m, out_features, k, width)
-                if count:
-                    counters = x.new_empty(count, dtype=torch.int32)
-            prepared = quantize_or_dot(
-                x, weight, scales, weight_scale, out, width, columns, counters
-            )
-            if prepared is None:
-                return out
-            a, token_scales = prepared
+            fused_dot(x, weight, scales, weight_scale, out, schedule)
+            return out
+        if isinstance(schedule, NvFp4ShortWmmaConfig):
+            from .rdna4.short_wmma import short_wmma
+
+            short_wmma(x, weight, scales, weight_scale, out, schedule)
+            return out
+
+        config, width, rows = schedule
+        if rows:
+            from .rdna4.overlap_prefill import overlap_prefill
+
+            assert not isinstance(config, NvFp4RowSplitConfig)
+            overlap_prefill(x, weight, scales, weight_scale, out, config, rows)
+            return out
+
+        counters = None
+        if width:
+            from .rdna4.activation_quant import quantize_activation
+
+            count = activation_counter_count(config, m, out_features, k, width)
+            if count:
+                counters = x.new_empty(count, dtype=torch.int32)
+            a, token_scales = quantize_activation(x, out_features, width, counters)
         else:
             a, token_scales = ops.scaled_fp8_quant(x, use_per_token_if_dynamic=True)
             token_scales = token_scales.flatten()

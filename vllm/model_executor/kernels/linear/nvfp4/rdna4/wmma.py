@@ -13,7 +13,8 @@ import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu, llvm, scf
 
-from .config import NVFP4_GROUP_SIZE, NvFp4GemmConfig, interleave_local_k
+from .config_selector import interleave_local_k
+from .types import NVFP4_GROUP_SIZE, NvFp4GemmConfig
 
 
 def _lookup(word):

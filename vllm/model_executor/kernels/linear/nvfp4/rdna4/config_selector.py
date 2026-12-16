@@ -1,57 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""FP8 WMMA schedules for RDNA 4."""
+"""Select the activation and projection schedules for RDNA 4."""
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from functools import lru_cache
 
-NVFP4_GROUP_SIZE = 16
+from .types import (
+    NvFp4DotConfig,
+    NvFp4GemmConfig,
+    NvFp4RowSplitConfig,
+    NvFp4ShortWmmaConfig,
+    NvFp4WmmaSchedule,
+)
 
 
-@dataclass(frozen=True)
-class NvFp4GemmConfig:
-    group_tile_m: int = 16
-    group_tile_n: int = 64
-    stage_k: int = 64
-    waves_per_group_m: int = 1
-    waves_per_group_n: int = 2
-    traversal_group_m: int = 1
-    split_k: int = 1
-    wave_groups_m: int = 1
-    wave_groups_n: int = 1
-    k_unroll: int = 2
-    right_cache_modifier: int = 0
-    left_cache_modifier: int = 0
-    left_in_registers: bool = True
-    right_in_registers: bool = False
-    lds_mode: str = "padding"
-    workgroup_split_k: int = 1
-    lds_buffers: int = 1
+@lru_cache(maxsize=512)
+def select_schedule(
+    m: int, n: int, k: int, *, bf16_conversion: bool
+) -> NvFp4DotConfig | NvFp4ShortWmmaConfig | NvFp4WmmaSchedule:
+    activation = _select_activation(m, n, k) if bf16_conversion else None
+    if activation is None:
+        return NvFp4WmmaSchedule(_select_wmma(m, n, k, bf16_conversion=False), 0, ())
 
-    @property
-    def group_threads(self) -> int:
-        return 32 * self.waves_per_group_m * self.waves_per_group_n
-
-    @property
-    def block_m(self) -> int:
-        return self.group_tile_m * self.wave_groups_m
-
-    @property
-    def block_n(self) -> int:
-        return self.group_tile_n * self.wave_groups_n
-
-    def output_groups(self, m: int, n: int) -> int:
-        blocks_m = (m + self.block_m - 1) // self.block_m
-        blocks_n = (n + self.block_n - 1) // self.block_n
-        return blocks_m * blocks_n * self.wave_groups_m * self.wave_groups_n
-
-
-@dataclass(frozen=True)
-class NvFp4RowSplitConfig:
-    split_row: int
-    bulk: NvFp4GemmConfig
-    tail: NvFp4GemmConfig
+    width, columns = activation
+    if columns >= 16 and width > 16:
+        return NvFp4ShortWmmaConfig(
+            width, columns, pair_partials(m, columns), small_wmma_rows(m, n, k)
+        )
+    if columns:
+        return NvFp4DotConfig(width, columns, prefetch_dot(m, n, k, columns))
+    return NvFp4WmmaSchedule(
+        _select_wmma(m, n, k, bf16_conversion=True), width, overlap_rows(m, n, k)
+    )
 
 
 def interleave_local_k(n: int, k: int, config: NvFp4GemmConfig) -> bool:
@@ -368,9 +349,8 @@ def _aligned(m: int, n: int, k: int, bf16_conversion: bool) -> NvFp4GemmConfig:
     )
 
 
-@lru_cache(maxsize=512)
-def select_schedule(
-    m: int, n: int, k: int, *, bf16_conversion: bool = True
+def _select_wmma(
+    m: int, n: int, k: int, *, bf16_conversion: bool
 ) -> NvFp4GemmConfig | NvFp4RowSplitConfig:
     """Use register tiles for decode and share decoded panels during prefill."""
     if k <= 64 and m > 16:
@@ -537,7 +517,7 @@ def small_wmma_rows(m: int, n: int, k: int) -> int:
     return 4
 
 
-def select_activation(m: int, n: int, k: int) -> tuple[int, int] | None:
+def _select_activation(m: int, n: int, k: int) -> tuple[int, int] | None:
     """BF16 values per thread and fused output columns (zero for separate WMMA)."""
     if not 2048 <= k <= 32768 or k % 256 or m * k >= 2**31:
         return None

@@ -3,10 +3,15 @@
 
 """Dynamic per-token BF16 to FP8 conversion on RDNA 4."""
 
+from collections.abc import Callable
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith, gpu, llvm, math
+
+from .config_selector import stream_activation
 
 
 def _maximum(x, y):
@@ -235,7 +240,7 @@ def _activation_quant(
 
 
 @flyc.jit
-def launch_activation_quant(
+def _launch_activation_quant(
     a: fx.Tensor,
     out: fx.Tensor,
     token_scales,
@@ -253,3 +258,43 @@ def launch_activation_quant(
         block=((k // width + 31) // 32 * 32, 1, 1),
         stream=stream,
     )
+
+
+_compiled_quant: dict[
+    tuple[torch.device, int, int, bool, bool], Callable[..., None]
+] = {}
+
+
+def quantize_activation(
+    x: torch.Tensor,
+    n: int,
+    width: int,
+    counters: torch.Tensor | None = None,
+    *,
+    workspace: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.shape
+    if workspace is None:
+        a = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+        tokens = torch.empty(m, device=x.device, dtype=torch.float32)
+    else:
+        a, tokens = workspace
+    stream_input = stream_activation(m, n, k, chunk=workspace is not None)
+    params = (k, width, stream_input, counters is not None)
+    args = (x, a.view(torch.int32).flatten(), tokens, counters)
+    stream = fx.Stream(torch.cuda.current_stream(x.device))
+    key = (x.device, *params)
+    compiled = _compiled_quant.get(key)
+    if compiled is not None:
+        compiled(*args, *params, stream)
+    else:
+        tensors = [
+            fx.Empty()
+            if v is None
+            else flyc.from_torch_tensor(v, use_32bit_stride=True).mark_shape_dynamic(0)
+            for v in args
+        ]
+        _compiled_quant[key] = flyc.compile(
+            _launch_activation_quant, *tensors, *params, stream
+        )
+    return a, tokens

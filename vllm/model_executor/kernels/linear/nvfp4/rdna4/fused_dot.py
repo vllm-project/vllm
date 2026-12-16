@@ -3,12 +3,16 @@
 
 """BF16 activation quantization fused with FP8 dot products."""
 
+from collections.abc import Callable
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu, llvm
 
 from .activation_quant import _load_row, _pack, _row_scale
+from .types import NvFp4DotConfig
 from .wmma import _load_multiplier, _lookup, _scale_value
 
 
@@ -172,7 +176,7 @@ def _fused_dot(
 
 
 @flyc.jit
-def launch_fused_dot(
+def _launch_fused_dot(
     a: fx.Tensor,
     out: fx.Tensor,
     weights,
@@ -189,4 +193,41 @@ def launch_fused_dot(
         grid=(fx.get_scalar(a.shape[0]), n // columns, 1),
         block=((k // width + 31) // 32 * 32, 1, 1),
         stream=stream,
+    )
+
+
+_compiled_dots: dict[
+    tuple[torch.device, int, int, NvFp4DotConfig], Callable[..., None]
+] = {}
+
+
+def fused_dot(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scales: torch.Tensor,
+    factor: torch.Tensor,
+    out: torch.Tensor,
+    config: NvFp4DotConfig,
+) -> None:
+    n, k = out.shape[1], x.shape[1]
+    args = (
+        x,
+        out.flatten(),
+        weight.view(torch.int32).flatten(),
+        scales.view(torch.uint8).flatten(),
+        factor,
+    )
+    stream = fx.Stream(torch.cuda.current_stream(x.device))
+    key = (x.device, n, k, config)
+    compiled = _compiled_dots.get(key)
+    if compiled is not None:
+        compiled(*args, n, k, *config, stream)
+        return
+
+    tensors = [
+        flyc.from_torch_tensor(v, use_32bit_stride=True).mark_shape_dynamic(0)
+        for v in args
+    ]
+    _compiled_dots[key] = flyc.compile(
+        _launch_fused_dot, *tensors, n, k, *config, stream
     )
