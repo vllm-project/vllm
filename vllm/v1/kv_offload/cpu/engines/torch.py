@@ -14,12 +14,16 @@ from typing import Any
 import numpy as np
 import torch
 
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
     CopyEngine,
     CopyStream,
 )
+
+
+_ROCM_SHARED_COPY_STREAM = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +43,11 @@ class TorchCopyStream(CopyStream):
 
     def __init__(self, engine: "TorchCopyEngine"):
         self._engine = engine
-        self._stream = engine.config.device_module.Stream()
+        self._stream = (
+            engine._shared_stream
+            if engine._shared_stream is not None
+            else engine.config.device_module.Stream()
+        )
         enable_timing = engine.config.enable_timing
         self._start = torch.Event(enable_timing=enable_timing)
         self._end = torch.Event(enable_timing=enable_timing)
@@ -97,6 +105,13 @@ class TorchCopyEngine(CopyEngine):
         self.config = config
         self.device_to_cpu = device_to_cpu
         self.ptr_dtype = config.ptr_dtype
+        if current_platform.is_rocm():
+            global _ROCM_SHARED_COPY_STREAM
+            if _ROCM_SHARED_COPY_STREAM is None:
+                _ROCM_SHARED_COPY_STREAM = config.device_module.Stream()
+            self._shared_stream = _ROCM_SHARED_COPY_STREAM
+        else:
+            self._shared_stream = None
 
     def new_stream(self) -> CopyStream:
         return TorchCopyStream(self)
