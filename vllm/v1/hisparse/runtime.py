@@ -231,7 +231,7 @@ def pin_tensor(tensor: torch.Tensor) -> None:
 
 
 def int64_address(tensor: torch.Tensor) -> int:
-    """The tensor's address as int64 bits (XPU USM addresses exceed 2**63)."""
+    """The tensor's address as int64 bits, for storing in an int64 tensor."""
     address = tensor.data_ptr()
     return address - (1 << 64) if address >= 1 << 63 else address
 
@@ -274,9 +274,12 @@ class HiSparseHostPool:
             self.backing = self.registered[:size]
         else:
             check_hisparse_host_memory(size)
-            self.backing, self.registered, self.pinned = (
-                get_hisparse_backend().allocate_host_pool(size)
-            )
+            pool = get_hisparse_backend().allocate_host_pool(size)
+            if pool is not None:
+                self.backing = self.registered = pool
+            else:
+                self.backing, self.registered = allocate_pinned_host_pool(size)
+                self.pinned = [self.registered]
         return self.backing
 
 
