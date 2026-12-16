@@ -1538,6 +1538,30 @@ def test_a_state_saved_inside_a_block_this_step_does_not_hold_admission(dcp: int
     assert scheduled["snapshot"] == scheduled["block"]
 
 
+@pytest.mark.parametrize("allow", [True, False])
+def test_partial_hash_hits_follow_the_caller(allow: bool):
+    """As block mode's coordinators, snapshot mode hits inside a block (here
+    the 32-token Mamba block over 16-token hashes) only if its caller allows
+    partial hits; otherwise snapshots sit on the 32-token scheduler block."""
+    coordinator = get_kv_cache_coordinator(
+        kv_cache_config=KVCacheConfig(
+            num_blocks=64, kv_cache_tensors=[], kv_cache_groups=LAYOUTS["mamba32"]()
+        ),
+        max_model_len=2048,
+        max_in_flight_tokens=2048,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        scheduler_block_size=32,
+        hash_block_size=BS,
+        allow_partial_hash_hits=allow,
+        prefix_caching_mode="snapshot",
+    )
+    assert isinstance(coordinator, SnapshotKVCacheCoordinator)
+    assert coordinator.enable_partial_hash_hits == allow
+    assert coordinator.index.g == (BS if allow else 32)
+
+
 def test_reset_clears_the_index_only_when_the_pool_resets():
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=64)
     index = _index(scheduler)
