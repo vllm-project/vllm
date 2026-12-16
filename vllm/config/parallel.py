@@ -45,7 +45,7 @@ ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
 EPLBPolicyOption = Literal["default"]
-DCPCommBackend = Literal["ag_rs", "a2a"]
+DCPCommBackend = Literal["ag_rs", "a2a", "flashinfer_a2a_fused"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
     "torch_nccl", "torch_gloo", "torch_xccl", "nixl", "pynccl", "symm_mem"
@@ -265,6 +265,46 @@ class EPLBConfig:
 
 
 @config
+class ExpertReplicaConfig:
+    """Static copies of experts for small expert-parallel MoE calls.
+
+    With expert parallelism every rank waits for the busiest rank. Each rank
+    also holds copies of other ranks' experts per MoE layer, placed once at
+    load; the model decides per step which copies compute. Unlike EPLB's
+    redundant experts the owners' placement stays linear and no weights move
+    after loading. Models opt in with `SupportsExpertReplicas` and check their
+    parallel layout; other models, sleep mode and weight transfer are refused
+    at startup."""
+
+    placement: Literal["hot", "ring1"] = "hot"
+    """Which experts each rank copies:
+
+    - "hot": `num_replicas` hot experts of other ranks per layer, chosen from
+      `load_profile`.
+    - "ring1": every expert of the next rank (rank r copies rank r + 1's, the
+      last rank rank 0's), without a profile. The copies are as large as the
+      rank's own experts, so this trades the most KV cache for the widest
+      choice of moves."""
+
+    num_replicas: int = Field(default=0, ge=0)
+    """Copies of other ranks' experts each expert-parallel rank holds per MoE
+    layer with the "hot" placement (per rank, unlike EPLB's global
+    `num_redundant_experts`); with "hot", 0 (default) disables replicas. Each
+    copy is allocated after the weights, so it comes out of the KV cache."""
+
+    load_profile: str | None = None
+    """Path of a `.npy` float array `[num_hidden_layers, num_experts]` of
+    non-negative expert selection loads by model layer; required with
+    `num_replicas`. Only the order and relative size within a layer matter.
+    `tools/expert_load_profile.py` builds one from responses served with
+    `--enable-return-routed-experts`."""
+
+    @property
+    def enabled(self) -> bool:
+        return self.num_replicas > 0 or self.placement == "ring1"
+
+
+@config
 class ParallelConfig:
     """Configuration for the distributed execution."""
 
@@ -345,6 +385,10 @@ class ParallelConfig:
     """Enable expert parallelism load balancing for MoE layers."""
     eplb_config: EPLBConfig = Field(default_factory=EPLBConfig)
     """Expert parallelism configuration."""
+    expert_replica_config: ExpertReplicaConfig = Field(
+        default_factory=ExpertReplicaConfig
+    )
+    """Expert replica configuration (expert parallelism without EPLB)."""
     expert_placement_strategy: ExpertPlacementStrategy = "linear"
     """The expert placement strategy for MoE layers:
 
@@ -452,9 +496,9 @@ class ParallelConfig:
     dbo_schedule: DBOSchedule | None = None
     """What one microbatch overlaps with the other's compute:
     `dispatch-combine-overlap` its expert all-to-all, `all-reduce-overlap` its
-    TP all-reduces. `all-reduce-overlap` needs tensor parallelism on one DP rank
-    without expert parallelism and is the default there; everywhere else the
-    default is `dispatch-combine-overlap`."""
+    TP all-reduces. `all-reduce-overlap` needs tensor parallelism on one DP rank;
+    it is the default without expert parallelism and opt-in with expert
+    parallelism. Everywhere else the default is `dispatch-combine-overlap`."""
 
     disable_nccl_for_dp_synchronization: bool | None = None
     """Forces the dp synchronization logic in vllm/v1/worker/dp_utils.py 
@@ -611,6 +655,11 @@ class ParallelConfig:
     - "a2a": All-to-All exchange of partial outputs + LSE, then
       combine with Triton kernel. Reduces NCCL calls from 3 to 2
       per layer for MLA models.
+    - "flashinfer_a2a_fused": FlashInfer's fused A2A exchange + LSE reduce in one
+      kernel. Requires FlashInfer >= 0.7.6, an MLA model, DCP ranks in one
+      NVLink domain, and no PCP. Switches the worker's PyTorch symmetric-memory
+      backend to NCCL. Batches larger than the DCP workspace use the "a2a"
+      combine.
 
     `None` selects the model default, which is "ag_rs" unless the model
     overrides it via [`set_dcp_defaults`][vllm.config.ParallelConfig.set_dcp_defaults].
@@ -814,6 +863,33 @@ class ParallelConfig:
             # Only EPLB needs the model's expert count to pick a default.
             self.eplb_config.num_redundant_experts = 0
 
+        replicas = self.expert_replica_config
+        if replicas.placement == "ring1" and (
+            replicas.num_replicas or replicas.load_profile is not None
+        ):
+            raise ValueError(
+                "expert_replica_config placement 'ring1' copies every expert of "
+                "the next rank: num_replicas and load_profile must be unset."
+            )
+        if replicas.enabled:
+            if not self.enable_expert_parallel:
+                raise ValueError("expert_replica_config needs enable_expert_parallel.")
+            if self.enable_eplb:
+                raise ValueError("expert_replica_config cannot be combined with EPLB.")
+            if self.expert_placement_strategy != "linear":
+                raise ValueError(
+                    "expert_replica_config needs the linear expert placement, got "
+                    f"expert_placement_strategy={self.expert_placement_strategy!r}."
+                )
+            if replicas.placement == "hot" and not replicas.load_profile:
+                raise ValueError(
+                    "expert_replica_config.num_replicas needs a load_profile."
+                )
+        elif replicas.load_profile is not None:
+            raise ValueError(
+                "expert_replica_config.load_profile is set but num_replicas is 0."
+            )
+
         tp = self.tensor_parallel_size
         pcp = self.prefill_context_parallel_size
         dcp = self.decode_context_parallel_size
@@ -828,6 +904,16 @@ class ParallelConfig:
                 f"Got TP={tp}, PCP={pcp}, DCP={dcp}; valid DCP sizes are "
                 f"{sorted({1, pcp, tp * pcp})}."
             )
+
+        if self.dcp_comm_backend == "flashinfer_a2a_fused" and dcp > 1:
+            # Deferred so the FlashInfer import stays off other DCP paths.
+            from vllm.utils.flashinfer import has_flashinfer_dcp_a2a_lse_reduce
+
+            if not (current_platform.is_cuda() and has_flashinfer_dcp_a2a_lse_reduce()):
+                raise ValueError(
+                    "dcp_comm_backend='flashinfer_a2a_fused' requires CUDA and "
+                    "FlashInfer >= 0.7.6."
+                )
 
         return self
 
@@ -1480,19 +1566,26 @@ class ParallelConfig:
                 f"be at least the number of microbatches ({self.num_ubatches})."
             )
 
-        pure_tp = (
-            self.tensor_parallel_size > 1
-            and self.data_parallel_size == 1
-            and not self.enable_expert_parallel
+        # VllmConfig checks for model and MoE backend exceptions once the
+        # communication backend has been resolved.
+        single_dp_rank_tp = (
+            self.tensor_parallel_size > 1 and self.data_parallel_size == 1
         )
         if self.dbo_schedule is None:
+            # TODO: Tune dbo_prefill_token_threshold and
+            # dbo_decode_token_threshold before enabling all-reduce-overlap by
+            # default for TP+EP on one DP rank. Keep the existing default
+            # (dispatch-combine-overlap) for TP+EP until threshold tuning avoids
+            # decode and short-prompt prefill regressions.
             self.dbo_schedule = (
-                "all-reduce-overlap" if pure_tp else "dispatch-combine-overlap"
+                "all-reduce-overlap"
+                if single_dp_rank_tp and not self.enable_expert_parallel
+                else "dispatch-combine-overlap"
             )
-        elif self.dbo_schedule == "all-reduce-overlap" and not pure_tp:
+        elif self.dbo_schedule == "all-reduce-overlap" and not single_dp_rank_tp:
             raise ValueError(
                 "dbo_schedule=all-reduce-overlap needs tensor parallelism on one "
-                "DP rank without expert parallelism."
+                "DP rank."
             )
 
         return self

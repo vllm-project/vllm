@@ -2,7 +2,7 @@
 
 ## Motivation
 
-The core motivation of the DBO system in vLLM is to overlap the sparse all-to-all communication in the MoE layer with the surrounding computation. This targets DP+EP deployments. For TP deployments without expert parallelism, the `all-reduce-overlap` [schedule](#schedules) overlaps the TP all-reduces instead.
+The core motivation of the DBO system in vLLM is to overlap the sparse all-to-all communication in the MoE layer with the surrounding computation. This targets DP+EP deployments. For TP deployments on one DP rank, with or without expert parallelism, the `all-reduce-overlap` [schedule](#schedules) overlaps the TP all-reduces instead.
 
 ## Introduction
 
@@ -29,7 +29,7 @@ Below is the overlap schedule that is currently implemented in vLLM.
 
 ## Running with DBO
 
-To enable the DBO system pass in the `--enable-dbo` argument to your vllm serve command. To overlap the all-to-all, this must be run in conjunction with `--data-parallel-size N` where N is greater than 1 and `--enable-expert-parallel`. With tensor parallelism on one DP rank and no expert parallelism, `--enable-dbo` runs the `all-reduce-overlap` [schedule](#schedules) instead. Additionally, there are two configuration knobs.
+To enable the DBO system pass in the `--enable-dbo` argument to your vllm serve command. To overlap the all-to-all, this must be run in conjunction with `--data-parallel-size N` where N is greater than 1 and `--enable-expert-parallel`. With tensor parallelism on one DP rank and no expert parallelism, `--enable-dbo` runs the `all-reduce-overlap` [schedule](#schedules) by default; with expert parallelism on one DP rank, pass `--dbo-schedule all-reduce-overlap` to opt in. Additionally, there are two configuration knobs.
 
 * `--dbo-decode-token-threshold` the minimum number of tokens in a decode-only batch required to enable DBO for that batch
 * `--dbo-prefill-token-threshold` the minimum number of tokens in a batch containing at least one prefill required to enable DBO for that batch
@@ -87,9 +87,11 @@ The `dbo_yield` method puts the current thread to sleep and wakes up the other U
 
 ## Schedules
 
-`--dbo-schedule` selects what the two microbatches overlap. Left unset, it is `all-reduce-overlap` with tensor parallelism on one DP rank and no expert parallelism, and `dispatch-combine-overlap` otherwise. Both run on the same runtime (`UBatchContext`, the token thresholds); they differ in where the microbatches hand off.
+`--dbo-schedule` selects what the two microbatches overlap. Left unset, it is `all-reduce-overlap` with tensor parallelism on one DP rank without expert parallelism, and `dispatch-combine-overlap` otherwise. With expert parallelism on one DP rank, pass `--dbo-schedule all-reduce-overlap` to opt in. Both run on the same runtime (`UBatchContext`, the token thresholds); they differ in where the microbatches hand off.
 
 * `dispatch-combine-overlap` is the schedule above: the hand-offs are the all-to-all yield points inside the `FusedMoEModularKernel`, and one microbatch's dispatch / combine overlaps the other's compute.
-* `all-reduce-overlap` makes each TP all-reduce a hand-off, in `GroupCoordinator._all_reduce_out_place`: the all-reduce runs on the comm stream while the other microbatch computes. It needs tensor parallelism on one DP rank without expert parallelism.
+* `all-reduce-overlap` makes each TP all-reduce in `GroupCoordinator._all_reduce_out_place` a hand-off. The all-reduce runs on the communication stream while the other microbatch computes. With one DP rank, the supported EP path shards experts across the TP group and reduces their outputs with TP all-reduce.
 
-Under `all-reduce-overlap` there is no DP handshake: the runner decides per step by the thresholds alone, and a split step runs eagerly. No all-to-all backend is needed, and multimodal models are supported, since the vision encoder runs outside the split.
+Under `all-reduce-overlap` there is no DP handshake: the runner decides per step by the thresholds alone, a split step runs eagerly, and the worker skips capturing unused two-microbatch CUDA graphs on one DP rank. No all-to-all backend is needed. Without EP, multimodal models are supported since the vision encoder runs outside the split. Model-specific residual sequence parallelism (such as HY V4 iHC or CUDA DeepSeek V3.2 / GLM MoE DSA) is excluded under `all-reduce-overlap`.
+
+With EP on one DP rank, opt into `--dbo-schedule all-reduce-overlap` for text generation with replicated token rows, and tune `--dbo-prefill-token-threshold` / `--dbo-decode-token-threshold` for the workload (for example, raising the decode threshold keeps decode steps on single-batch `FULL` CUDA graphs). Multimodal models and MoE backends that handle their own communication are excluded.

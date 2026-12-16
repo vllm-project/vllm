@@ -599,7 +599,7 @@ class MuseSparkAiterRouteExperts(_RouteOutputHandoff, AiterExperts):
         # One pre-quantized row per token (Ulysses FP4 gather), or None.
         prequant = take_prequant(hidden_states)
         if prequant is not None:
-            a1, a1_scale, local_index = prequant
+            a1, a1_scale, local_index, replicas = prequant
             if expert_map is not None:
                 assert local_index is not None
                 routes = prequant_routes_experts(
@@ -611,10 +611,13 @@ class MuseSparkAiterRouteExperts(_RouteOutputHandoff, AiterExperts):
                     self.quant_config,
                     expert_map,
                     local_index,
+                    replicas,
                 )
                 if routes is not None:
-                    self._park_route_output(routes, local_index)
+                    self._park_route_output(*routes)
                     return
+            if replicas is not None:
+                raise RuntimeError("Split replica routes need the native-routes path.")
             expanded_hidden_states = expand_rows(a1.view(torch.uint8), top_k).view(
                 a1.dtype
             )
