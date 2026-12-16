@@ -55,8 +55,7 @@ def test_each_step_starts_without_the_last_steps_plans():
 
 @pytest.fixture
 def forward_context(dist_init, monkeypatch):
-    monkeypatch.setattr(gdp_module, "missing_gdp_kernels", lambda: ())
-    monkeypatch.setattr(gdp_module, "gdp_replay_kernel_missing", lambda: False)
+    monkeypatch.setattr(gdp_module, "missing_gdp_kernels", lambda replay=False: ())
     with torch.inference_mode(), set_forward_context(None, get_current_vllm_config()):
         yield
 
@@ -167,11 +166,14 @@ def test_start_up_needs_flashinfers_gdp_conv_replay_api(monkeypatch, op, missing
     if "flashinfer" not in sys.modules:
         monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
     monkeypatch.setitem(sys.modules, "flashinfer.gdp_conv_replay_decode", module)
-    gdp_module.gdp_replay_kernel_missing.cache_clear()
+    gdp_module.missing_gdp_kernels.cache_clear()
     try:
-        assert gdp_module.gdp_replay_kernel_missing() is missing
+        replay_only = set(gdp_module.missing_gdp_kernels(replay=True)) - set(
+            gdp_module.missing_gdp_kernels()
+        )
+        assert bool(replay_only) is missing
     finally:
-        gdp_module.gdp_replay_kernel_missing.cache_clear()
+        gdp_module.missing_gdp_kernels.cache_clear()
 
 
 def _mixer(

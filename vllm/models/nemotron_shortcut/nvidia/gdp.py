@@ -237,43 +237,38 @@ def gdp_replay_state_shape(
     )
 
 
-# FlashInfer's GDP kernels: the module and the function the mixer calls.
+# FlashInfer's GDP kernels: the module, the function the mixer calls, and the
+# keywords it passes that older builds lack (until vLLM pins a FlashInfer with
+# flashinfer-ai/flashinfer#10771). GDP replay adds its own.
 _GDP_KERNELS = (
-    ("flashinfer.gdp_prefill", "chunk_gated_delta_product"),
-    ("flashinfer.cake_gdp", "cake_gated_delta_product_mtp"),
+    ("flashinfer.gdp_prefill", "chunk_gated_delta_product", ()),
+    ("flashinfer.cake_gdp", "cake_gated_delta_product_mtp", ()),
+)
+_GDP_REPLAY_KERNELS = (
+    ("flashinfer.gdp_conv_replay_decode", "gdp_conv_replay", ("hist_bank", "g_clamp")),
+    ("flashinfer.gdp_conv_replay_decode", "gated_rmsnorm", ()),
 )
 
 
 @functools.cache
-def missing_gdp_kernels() -> tuple[str, ...]:
-    """The FlashInfer GDP kernels this FlashInfer does not have: a module it
-    cannot import, or one without the function. Any other error while a
-    module loads raises."""
+def missing_gdp_kernels(replay: bool = False) -> tuple[str, ...]:
+    """The FlashInfer GDP kernels (with GDP replay's if `replay`) this
+    FlashInfer does not have: a module it cannot import, or one without the
+    function or its keywords. Any other error while a module loads raises."""
     missing = []
-    for module_name, name in _GDP_KERNELS:
+    for module_name, name, keywords in _GDP_KERNELS + (
+        _GDP_REPLAY_KERNELS if replay else ()
+    ):
         try:
             module = importlib.import_module(module_name)
         except ImportError:
             module = None
-        if not hasattr(module, name):
+        kernel = getattr(module, name, None)
+        if kernel is None:
             missing.append(f"{module_name}.{name}")
+        elif not set(keywords) <= inspect.signature(kernel).parameters.keys():
+            missing.append(f"{module_name}.{name}({', '.join(keywords)})")
     return tuple(missing)
-
-
-@functools.cache
-def gdp_replay_kernel_missing() -> bool:
-    """Whether FlashInfer's `gdp_conv_replay` (with its `hist_bank` and
-    `g_clamp` options) or `gated_rmsnorm` cannot be imported."""
-    try:
-        module = importlib.import_module("flashinfer.gdp_conv_replay_decode")
-        if not all(
-            hasattr(module, name) for name in ("gdp_conv_replay", "gated_rmsnorm")
-        ):
-            return True
-        options = inspect.signature(module.gdp_conv_replay).parameters
-        return not {"hist_bank", "g_clamp"} <= options.keys()
-    except Exception:  # ImportError, or a module failing to load
-        return True
 
 
 def gdp_prefill(
@@ -537,7 +532,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             raise NotImplementedError(
                 "Nemotron Shortcut GDP expects gdp_num_groups == gdp_num_heads"
             )
-        if missing := missing_gdp_kernels():
+        # On GDP layers, --use-replayssm selects FlashInfer's GDP replay. The flag
+        # has its own name: MambaBase.use_replayssm selects the shared ReplaySSM
+        # trackers (Mamba-2, Gated DeltaNet), which GDP replay does not use.
+        self.use_gdp_replayssm = cache_config is not None and cache_config.use_replayssm
+        if missing := missing_gdp_kernels(self.use_gdp_replayssm):
             raise RuntimeError(
                 "The GDP mixer needs FlashInfer's GDP kernels; missing: "
                 + ", ".join(missing)
@@ -602,16 +601,6 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # CuTe-DSL decode kernel cannot DLPack-export a tensor that requires grad.
         # The replay op reads them as one [A_log; dt_bias] tensor, so under replay
         # both are views of it and loading them fills it in place.
-        # On GDP layers, --use-replayssm selects FlashInfer's GDP replay. The flag
-        # has its own name: MambaBase.use_replayssm selects the shared ReplaySSM
-        # trackers (Mamba-2, Gated DeltaNet), which GDP replay does not use.
-        self.use_gdp_replayssm = cache_config is not None and cache_config.use_replayssm
-        if self.use_gdp_replayssm and gdp_replay_kernel_missing():
-            raise RuntimeError(
-                "--use-replayssm on GDP layers needs FlashInfer's "
-                "gdp_conv_replay_decode.gdp_conv_replay (with hist_bank and "
-                "g_clamp) and gated_rmsnorm"
-            )
         self.gate_params: torch.Tensor | None = None
         if self.use_gdp_replayssm:
             self.gate_params = torch.empty(2, self.num_heads, dtype=torch.float32)
