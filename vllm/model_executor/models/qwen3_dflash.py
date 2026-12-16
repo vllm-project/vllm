@@ -155,15 +155,11 @@ def _needs_separate_projections(
     """Whether draft layer `prefix` runs its q/k/v and gate/up shards as
     separate linears rather than one fused GEMM each.
 
-    True when the quantization config gives the shards of a fused projection
-    different formats (`get_linear_format`, e.g. ModelOpt MIXED_PRECISION with
-    a recipe per projection), which one fused linear cannot hold. The layer's
-    other fused projection is then split too: a checkpoint quantized per
-    projection also calibrates per-tensor scales (e.g. `weight_scale_2`) per
-    projection, while a fused GEMM shares one (NVFP4 keeps the largest and
-    warns about accuracy). This is a fallback for layers that would not build
-    fused; a layer whose fused projections each have one format stays fused,
-    whatever its scales.
+    True when the shards of either fused projection have different formats
+    (`get_linear_format`, e.g. ModelOpt MIXED_PRECISION with a recipe per
+    projection), which one fused linear cannot hold. The decision is per layer,
+    so both projections split together, which keeps the layer to two variants.
+    Layers whose fused projections each have one format stay fused.
     """
     if quant_config is None:
         return False
@@ -850,6 +846,7 @@ class DFlashQwen3Model(nn.Module):
                 prefix=maybe_prefix(prefix, "fc"),
                 return_bias=False,
             )
+        # getattr: subclasses may build layers that do not set this.
         num_separate = sum(
             getattr(layer, "separate_projections", False) for layer in self.layers
         )
