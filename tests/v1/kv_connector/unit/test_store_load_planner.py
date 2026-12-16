@@ -184,6 +184,24 @@ def test_sliding_window_loads_only_the_blocks_its_hit_restores(
     assert window_ends == ([48, 64, 80] if extra_retained_tokens else [64, 80])
 
 
+def test_key_whose_block_the_allocation_skipped_is_not_loaded():
+    """A group may not keep every block of a planned load (the allocation
+    gives a sliding window's block the null block): that key is not loaded,
+    and every other key keeps its GPU block."""
+    kv_cache_config = make_kv_cache_config(16, swa_enabled=True, sw_size=32)
+    ends = (16, 32, 48, 64)
+    store = HeldKeysStore({(group_id, end) for group_id in (0, 1) for end in ends})
+    planner = _planner(store, kv_cache_config)
+    request = create_request(num_tokens=80, block_size=16)
+
+    assert planner.get_num_new_matched_tokens(request, 0) == (64, True)
+    keys, block_ids = _load_keys(
+        planner, request, _blocks([1, 2, 3, 4], [0, 0, 0, 5]), num_tokens=64
+    )
+    assert keys == [(0, 0, 16), (0, 16, 32), (0, 32, 48), (0, 48, 64), (1, 48, 64)]
+    assert block_ids == [1, 2, 3, 4, 5]
+
+
 def test_pending_answer_waits_and_then_plans():
     store = HeldKeysStore({(0, 16), (0, 32)})
     store.pending = True

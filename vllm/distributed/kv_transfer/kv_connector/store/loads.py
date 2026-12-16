@@ -11,7 +11,7 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from itertools import compress, repeat
-from operator import is_not
+from operator import is_not, ne
 from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
@@ -90,6 +90,8 @@ class _Answers:
     ):
         assert len(results) == len(keys)
         self.results = results
+        # Group id -> the ends of its keys the store holds.
+        self.held: dict[int, set[int]] = {}
         # Group id -> (index of its keys in `keys`, their ends, the ends of
         # those the store holds, block size, whether it is downward-closed).
         self._groups: dict[int, tuple[int, list[int], set[int], int, bool]] = {}
@@ -101,6 +103,7 @@ class _Answers:
             held = set(compress(ends, map(is_not, answers, repeat(LookupResult.MISS))))
             held.difference_update(end for g, end in gone if g == group_id)
             closed = group_id in downward_closed_group_ids
+            self.held[group_id] = held
             self._groups[group_id] = (offset, ends, held, block_size, closed)
             offset += len(ends)
 
@@ -159,8 +162,11 @@ class _StoreView(CachedBlockLookup):
             return None
         if end <= self._num_local_tokens:
             return [_LOCAL_BLOCK] * len(kv_cache_group_ids)
+        held = self._answers.held
         for group_id in kv_cache_group_ids:
-            if self._answers.serving(group_id, end) is None:
+            if end not in held.get(group_id, ()) and (
+                self._answers.serving(group_id, end) is None
+            ):
                 return None
         return [_STORE_BLOCK] * len(kv_cache_group_ids)
 
@@ -354,14 +360,12 @@ class StoreLoadPlanner:
             planned.group_ids, planned.block_sizes, planned.ends
         ):
             group_block_ids = block_ids[group_id]
-            kept: list[int] = []
-            for end in ends:
-                block_id = group_block_ids[(end - 1) // block_size]
-                # A group may not keep every block of the hit, e.g. a sliding
-                # window's blocks that the allocation skipped.
-                if block_id != NULL_BLOCK_ID:
-                    kept.append(end)
-                    key_block_ids.append(block_id)
+            ids = [group_block_ids[(end - 1) // block_size] for end in ends]
+            # A group may not keep every block of the hit, e.g. a sliding
+            # window's blocks that the allocation skipped.
+            allocated = list(map(ne, ids, repeat(NULL_BLOCK_ID)))
+            kept = list(compress(ends, allocated))
+            key_block_ids += compress(ids, allocated)
             if kept:
                 group_ids.append(group_id)
                 block_sizes.append(block_size)
