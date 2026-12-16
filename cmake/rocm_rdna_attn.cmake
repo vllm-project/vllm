@@ -5,19 +5,23 @@
 # dtype) is a generated translation unit that builds the entries of the
 # family's table in csrc/rocm/rdna_<kernel>_configs.h with that head dim and
 # dtype and registers them, so the builds compile in parallel. The head dims
-# and dtypes are the enumerators of rdna_attn_types.h; an entry without a unit
+# and dtypes are enumerators of rdna_attn_types.h; an entry without a unit
 # makes rdna_<kernel>_configs() raise.
 #
 function(rdna_attn_target TARGET FAMILY ARCHES)
   set(_KERNELS decode decode_batch prefill)
-  set(_HEAD_DIMS 64 96 128 256 512)
+  # The head dims with entries in each kernel's tables: 32, 48, 72 and 80 only
+  # in the prefill tables (non-causal builds).
+  set(_HEAD_DIMS_decode 64 96 128 256 512)
+  set(_HEAD_DIMS_decode_batch ${_HEAD_DIMS_decode})
+  set(_HEAD_DIMS_prefill 32 48 64 72 80 96 128 256 512)
   set(_DTYPES Fp16 Bf16)
   string(TOLOWER ${FAMILY} _FAMILY_NAME)
   set(_OUT ${CMAKE_CURRENT_BINARY_DIR}/rdna_attn/${_FAMILY_NAME})
   set(_UNITS "")
   set(_DEPS "")
   foreach(_KERNEL IN LISTS _KERNELS)
-    foreach(_HEAD_DIM IN LISTS _HEAD_DIMS)
+    foreach(_HEAD_DIM IN LISTS _HEAD_DIMS_${_KERNEL})
       foreach(_DTYPE IN LISTS _DTYPES)
         string(TOLOWER ${_DTYPE} _DTYPE_NAME)
         set(_UNIT ${_OUT}/${_KERNEL}_d${_HEAD_DIM}_${_DTYPE_NAME}.hip)

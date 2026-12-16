@@ -145,6 +145,15 @@ void rdna_prefill_attn(
     const std::optional<torch::stable::Tensor>& plan,
     const std::optional<torch::stable::Tensor>& query_start_loc,
     int64_t head_group);
+void rdna_encoder_attn(
+    int64_t config, torch::stable::Tensor& q, torch::stable::Tensor& k,
+    torch::stable::Tensor& v, torch::stable::Tensor& out,
+    torch::stable::Tensor& partial_o, torch::stable::Tensor& partial_ml,
+    torch::stable::Tensor& counters, torch::stable::Tensor& seq_lens,
+    int64_t max_seq_len, double scale,
+    const std::optional<torch::stable::Tensor>& plan,
+    const std::optional<torch::stable::Tensor>& query_start_loc,
+    int64_t head_group);
 
 // RDNA3.5 only: Fused Gated Delta Net prefill kernel.
 // Mutates `out` and `final_state` in place.

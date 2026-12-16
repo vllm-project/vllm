@@ -136,6 +136,12 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "int max_seq_len, float scale, Tensor? mm_ranges=None, "
       "Tensor? plan=None, Tensor? query_start_loc=None, int head_group=0) -> "
       "()");
+  // The non-causal builds, on an encoder's Q, K and V in place.
+  rocm_ops.def(
+      "rdna_encoder_attn(int config, Tensor q, Tensor k, Tensor v, "
+      "Tensor! out, Tensor! partial_o, Tensor! partial_ml, Tensor! counters, "
+      "Tensor seq_lens, int max_seq_len, float scale, Tensor? plan=None, "
+      "Tensor? query_start_loc=None, int head_group=0) -> ()");
 #endif
 
 #ifdef VLLM_ROCM_GFX115X
@@ -172,6 +178,7 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
 #ifdef VLLM_ROCM_RDNA_ATTN
   rocm_ops.impl("rdna_decode_attn", TORCH_BOX(&rdna_decode_attn));
   rocm_ops.impl("rdna_prefill_attn", TORCH_BOX(&rdna_prefill_attn));
+  rocm_ops.impl("rdna_encoder_attn", TORCH_BOX(&rdna_encoder_attn));
 #endif
 #ifdef VLLM_ROCM_GFX115X
   rocm_ops.impl("rdna35_gdn_chunked", TORCH_BOX(&rdna35_gdn_chunked));

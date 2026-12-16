@@ -57,6 +57,7 @@ Audio frontend optimizations also apply when encoder graphs are disabled.
     Encoder CUDA Graph has currently been tested with `--mm-encoder-attn-backend=FLASH_ATTN` and `--mm-encoder-attn-backend=FLASHINFER` on Blackwell GPUs.
     For Qwen2-VL and Qwen2.5-VL only FA2 and FA3 has been tested.
     Encoder CUDA Graph has also been tested with AMD MI350X (gfx950) used `--mm-encoder-attn-backend=FLASH_ATTN` (the ROCm default).
+    `ROCM_RDNA_ATTN`, the default encoder attention backend on gfx1150..gfx1153 (opt-in on RDNA4 with `--mm-encoder-attn-backend=ROCM_RDNA_ATTN`), does not support Encoder CUDA Graph: with encoder graphs enabled it is not selected by default, and selecting it explicitly fails at startup.
 
 ### LLaVA-OneVision capture limits
 

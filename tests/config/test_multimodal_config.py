@@ -15,6 +15,7 @@ from vllm.config.model import ModelConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.config.utils import hash_config
 from vllm.config.vllm import VllmConfig
+from vllm.platforms import current_platform
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
@@ -50,6 +51,22 @@ def test_mm_encoder_attn_backend_str_conversion(backend):
 def test_mm_encoder_attn_backend_invalid():
     with pytest.raises(ValueError):
         MultiModalConfig(mm_encoder_attn_backend="not_a_backend")
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="a ROCm backend")
+def test_rocm_rdna_mm_encoder_rejects_encoder_cudagraph():
+    """ROCM_RDNA_ATTN plans each launch on the host, so a captured encoder
+    graph would replay stale plans: the combination fails at startup."""
+    from vllm.config.compilation import CompilationConfig
+
+    model_config = ModelConfig(
+        _MULTIMODAL_MODEL, mm_encoder_attn_backend="ROCM_RDNA_ATTN"
+    )
+    with pytest.raises(ValueError, match="ROCM_RDNA_ATTN is incompatible"):
+        VllmConfig(
+            model_config=model_config,
+            compilation_config=CompilationConfig(cudagraph_mm_encoder=True),
+        )
 
 
 def test_mm_hasher_algorithm_invalid():
