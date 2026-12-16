@@ -13,7 +13,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.utils import copy_weight_
 
 __all__ = [
@@ -26,8 +25,6 @@ __all__ = [
     "PackedColumnParameter",
     "RowvLLMParameter",
 ]
-
-logger = init_logger(__name__)
 
 
 class BasevLLMParameter(Parameter):
