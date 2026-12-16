@@ -77,7 +77,6 @@ class WorkerLoRAManager:
         self._load_timings: deque[LoRALoadTiming] = deque(
             maxlen=MAX_PENDING_LOAD_TIMINGS
         )
-        self._adapter_names: dict[int, str] = {}
         self._last_loaded_state: LoRALoadedState | None = None
         # Lazily initialized by create_lora_manager.
         self._adapter_manager: LoRAModelManager
@@ -214,7 +213,7 @@ class WorkerLoRAManager:
         except Exception as e:
             raise e
 
-        self._adapter_names[lora_request.lora_int_id] = lora_request.lora_name
+        lora.name = lora_request.lora_name
         return lora
 
     def add_dummy_lora(self, lora_request: LoRARequest, rank: int) -> bool:
@@ -322,24 +321,16 @@ class WorkerLoRAManager:
         if state == self._last_loaded_state and not load_times:
             return None
         self._last_loaded_state = state
-        self._adapter_names = {
-            i: self._adapter_names[i]
-            for i in state.registered_ids
-            if i in self._adapter_names
-        }
-
-        def name(lora_id: int) -> str:
-            return self._adapter_names.get(lora_id, str(lora_id))
+        adapters = self._adapter_manager.list_adapters()
 
         def names(ids: set[int]) -> list[str]:
-            return sorted({name(i) for i in ids})
+            return sorted({adapters[i].name for i in ids})
 
-        adapters = self._adapter_manager.list_adapters()
         return LoRALoadEvent(
             gpu_adapters=names(state.active_ids),
             cpu_adapters=names(state.registered_ids),
             pinned_adapters=names(state.pinned_ids),
-            ranks={name(i): adapters[i].rank for i in state.registered_ids},
+            ranks={adapters[i].name: adapters[i].rank for i in state.registered_ids},
             load_times=load_times,
         )
 

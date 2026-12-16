@@ -75,6 +75,7 @@ class LoRAModel:
 
         """
         self.id = lora_model_id
+        self.name = str(lora_model_id)
 
         assert lora_model_id > 0, (
             f"a valid lora id should be greater than 0, got {self.id}"

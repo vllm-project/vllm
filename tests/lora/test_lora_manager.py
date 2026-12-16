@@ -1578,11 +1578,9 @@ def test_lru_cache_worker_adapter_manager_load_events(
     assert "adapter-4" in event.gpu_adapters
     assert len(event.cpu_adapters) == 3
     assert {"adapter-1", "adapter-4"} <= set(event.cpu_adapters)
-    assert set(manager._adapter_names) == set(manager.list_adapters())
 
     manager.remove_all_adapters()
     assert take() == LoRALoadEvent()
-    assert manager._adapter_names == {}
 
 
 @pytest.mark.parametrize("device", DEVICES)
