@@ -23,15 +23,22 @@ from vllm.inputs import TokensPrompt
 from vllm.platforms import current_platform
 
 
-def _on_gfx950() -> bool:
-    if not current_platform.is_rocm():
-        return False
-    from vllm.platforms.rocm import on_gfx950
+def _aiter_experts() -> tuple[str, str | None] | None:
+    """This GPU's AITER MXFP4 experts for Ergo and their activation format."""
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx950, on_gfx1250
 
-    return on_gfx950()
+        if on_gfx950():
+            return "ErgoAiterMxfp4Experts", None
+        if on_gfx1250():
+            return "AiterTritonMxfp4Mxfp8Experts", "mxfp8"
+    return None
 
 
-pytestmark = pytest.mark.skipif(not _on_gfx950(), reason="gfx950 ROCm only")
+AITER_EXPERTS = _aiter_experts()
+pytestmark = pytest.mark.skipif(
+    AITER_EXPERTS is None, reason="gfx950 or gfx1250 ROCm only"
+)
 
 _FP4_GRID = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 
@@ -85,12 +92,14 @@ def test_aiter_mxfp4_matches_triton_experts(
     prompts = [
         TokensPrompt(prompt_token_ids=p) for p in _write_mxfp4_grid_checkpoint(tmp_path)
     ]
+    assert AITER_EXPERTS is not None
+    aiter_experts, activation = AITER_EXPERTS
     arms = {
         "TritonExperts": dict(moe_backend="triton"),
-        "ErgoAiterMxfp4Experts": dict(
+        aiter_experts: dict(
             moe_backend="aiter",
             quantization="online",
-            quantization_config={"moe": {"weight": "mxfp4", "activation": None}},
+            quantization_config={"moe": {"weight": "mxfp4", "activation": activation}},
         ),
     }
     bf16_args = {k: v for k, v in ENGINE_ARGS.items() if "quantization" not in k}
@@ -107,4 +116,4 @@ def test_aiter_mxfp4_matches_triton_experts(
             outputs[experts] = _prompt_logprobs(
                 llm.llm.generate(prompts, SAMPLING_PARAMS)
             )
-    _assert_close(outputs["TritonExperts"], outputs["ErgoAiterMxfp4Experts"])
+    _assert_close(outputs["TritonExperts"], outputs[aiter_experts])
