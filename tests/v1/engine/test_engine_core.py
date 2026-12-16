@@ -1040,6 +1040,7 @@ def _checkpoint_engine_core_proc() -> tuple[EngineCoreProc, MagicMock, MagicMock
     core.model_executor = executor
     core.vllm_config = MagicMock(kv_transfer_config=None)
     core.vllm_config.model_config.checkpoint_release_weights = False
+    core.vllm_config.model_config.enable_nccl_comm_suspend = False
     core.vllm_config.model_config.enable_sleep_mode = True
     core.vllm_config.aux_output_config.enabled = False
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
@@ -1273,15 +1274,28 @@ def test_checkpoint_prepare_release_weights_defaults_to_config(
     assert len(reloads) == int(released)
 
 
-def test_checkpoint_prepare_refuses_weight_release_unsupported_by_executor():
-    """An executor that cannot release the weights makes the engine refuse to
-    prepare with them released, with nothing paused. It still prepares
-    without."""
+@pytest.mark.parametrize(
+    ("unsupported", "message"),
+    [
+        ("executor", "does not support releasing weights"),
+        ("nccl_comm_suspend", "does not support --enable-nccl-comm-suspend"),
+    ],
+)
+def test_checkpoint_prepare_refuses_unsupported_weight_release(
+    unsupported: str, message: str
+):
+    """An executor that cannot release the weights, or communicators that
+    sleep would suspend, make the engine refuse to prepare with the weights
+    released, with nothing paused. It still prepares without."""
     core, scheduler, executor = _checkpoint_engine_core_proc()
-    executor.supports_checkpoint_release_weights = False
+    if unsupported == "executor":
+        executor.supports_checkpoint_release_weights = False
+    else:
+        core.vllm_config.model_config.enable_nccl_comm_suspend = True
+        core.vllm_config.parallel_config.world_size_across_dp = 2
 
     refusal = core.checkpoint_prepare("wait", release_weights=True)
-    assert refusal is not None and "does not support releasing weights" in refusal
+    assert refusal is not None and message in refusal
     assert core.checkpoint_state() == (CheckpointState.RUNNING, None)
     scheduler.set_pause_state.assert_not_called()
     executor.sleep.assert_not_called()

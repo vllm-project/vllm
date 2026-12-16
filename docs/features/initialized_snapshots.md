@@ -207,6 +207,10 @@ engine checkpoint lifecycle, but differ in what they release and allow:
 - The `/checkpoint/*` endpoints support compatible KV connectors. By default
   they keep model weights resident and release and restore only the KV cache.
   With `--checkpoint-release-weights` they also release and reload the weights.
+  The reload reads the model as at startup, so the restored process needs the
+  model files, or hub access, at the same path; a failed reload leaves the
+  checkpoint state `failed`. Weights changed after startup are not brought
+  back.
 
 ## Tradeoffs and limitations
 

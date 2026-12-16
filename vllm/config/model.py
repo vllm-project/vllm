@@ -428,9 +428,13 @@ class ModelConfig:
     checkpoint_release_weights: bool = False
     """Also release the model weights when preparing for a process checkpoint,
     as level 2 sleep does, so that the checkpoint does not contain them.
-    `/checkpoint/restore` reloads them through the model loader, as at startup.
-    By default they stay in GPU memory. Requires sleep mode, and does not
-    support `enable_nccl_comm_suspend`."""
+    `/checkpoint/restore` reloads them through the model loader, as at startup:
+    the restored process needs the model at the same path, and weights changed
+    after startup are not brought back. By default they stay in GPU memory.
+    Requires sleep mode and a local executor, and does not support data
+    parallel, `enable_nccl_comm_suspend`, weight transfer, the dummy load
+    format, or a draft model without `draft.*` in
+    `sleep_preserve_parameter_names`."""
     enable_cumem_allocator: bool = False
     """Enable the custom cumem allocator to leverage advanced GPU memory
     allocation features such as multi-node NVLink support.

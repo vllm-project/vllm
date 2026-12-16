@@ -2663,14 +2663,10 @@ class EngineCoreProc(EngineCore):
                 f"{type(kv_connector).__name__} does not support process "
                 "checkpoints with this configuration"
             )
-        if (
-            release_weights
-            and not self.model_executor.supports_checkpoint_release_weights
+        if release_weights and (
+            refusal := checkpoint_resources.release_weights_refusal(self)
         ):
-            return (
-                f"{type(self.model_executor).__name__} does not support "
-                "releasing weights for a process checkpoint"
-            )
+            return refusal
         if release_weights and any(self.collective_rpc("has_incomplete_weight_update")):
             return "Preparing for a checkpoint requires completed weight updates"
         self._checkpoint_state = CheckpointState.PREPARING

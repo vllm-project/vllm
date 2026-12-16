@@ -40,6 +40,8 @@ class AsyncOutputFuture(Future):
 
 
 class UniProcExecutor(Executor):
+    supports_checkpoint_release_weights: bool = True
+
     def _init_executor(self) -> None:
         """Initialize the worker and load the model."""
         self.driver_worker = WorkerWrapperBase(rpc_rank=0)
@@ -160,6 +162,9 @@ class ExecutorWithExternalLauncher(UniProcExecutor):
     deterministic, all the engines will generate the same outputs,
     and they don't need to synchronize the states with each other.
     """
+
+    # Releasing the weights is validated with local executors only.
+    supports_checkpoint_release_weights: bool = False
 
     def _init_executor(self) -> None:
         """Initialize the worker and load the model."""
