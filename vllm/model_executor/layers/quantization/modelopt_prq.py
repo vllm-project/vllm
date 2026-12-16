@@ -733,8 +733,6 @@ class PrqMoERuntime:
             **static,
         )
 
-        # FlashInfer uses the row layout for G256. The inclusive A16 limit
-        # covers every call, including each chunk of an oversized input.
         plan = moe.plan_weights(
             source=recipe.codec.moe_source(
                 moe,
@@ -743,10 +741,9 @@ class PrqMoERuntime:
                 recipe.codebook,
             ),
             activation=moe.ActivationSpec(
-                mode="a4",
+                mode="a16",
                 nonlinearity=layout.nonlinearity,
                 io_dtype=torch.bfloat16,
-                a16_max_tokens=capacity,
             ),
             geometry=moe.MoEGeometry(
                 num_experts=w13_seeds.shape[0],
@@ -1163,7 +1160,7 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
             weight_scales_2=self._pop_weight_scales(layer),
         )
 
-        prepared = self.runtime.experts._impl.representation_for("nvfp4")
+        prepared = self.runtime.experts._impl.representation_for("w4a16")
         # The prepared representation owns (or aliases) the storage; replace the
         # loader parameters with it.
         for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):

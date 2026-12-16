@@ -45,7 +45,7 @@ following `quantization.quant_algo` values:
 - `PRQ1`, `PRQ2`, and `PRQ3` are per-layer formats for `MIXED_PRECISION` on
   SM120/SM121. [ModelOpt exports these formats](https://github.com/NVIDIA/Model-Optimizer/pull/3809).
   Each input width per rank must divide evenly into groups of 16, 32, 64, 128,
-  or 256 weights. Groups of 64 and 256 require a build with
+  or 256 weights. G64, G256, and routed PRQ1/PRQ3 require
   [FlashInfer B12X native support](https://github.com/flashinfer-ai/flashinfer/pull/10844).
   PRQ quantizes weights only. Dense layers, shared experts, and routed ReLU2
   experts use BF16 activations for both prefill and decode.
