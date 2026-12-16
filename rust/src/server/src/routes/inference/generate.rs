@@ -76,9 +76,10 @@ pub async fn generate(
     }
     media.raw = body.content_parts.take().unwrap_or_default();
     let has_content_parts = !media.raw.is_empty();
+    let mm_cache = state.chat.mm_cache_pins();
     let mm_features = state
         .chat
-        .prepare_media(media, &mut body.token_ids)
+        .prepare_media(media, &mut body.token_ids, mm_cache.as_ref())
         .instrument(vllm_chat::mm_request_span(&request_context.request_id))
         .await
         .map_err(|e| {
@@ -132,6 +133,7 @@ pub async fn generate(
     .instrument(request_span.clone())
     .await
     .map_err(|error| text_request_error("failed to submit raw generate request", error))?;
+    drop(mm_cache);
 
     if stream {
         let chunk_streams = text_streams

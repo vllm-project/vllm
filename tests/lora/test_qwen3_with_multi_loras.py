@@ -52,7 +52,6 @@ def make_add_lora_request(name: str, path: str):
     )
 
 
-# Keep the GPU-count guard, but avoid multi_gpu_test's default fork on CUDA.
 @multi_gpu_only(num_gpus=2)
 @create_new_process_for_each_test(method="spawn")
 def test_multi_loras_with_tp_sync(vllm_runner):

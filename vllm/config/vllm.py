@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Iterable
 from contextlib import contextmanager
-from dataclasses import is_dataclass
+from dataclasses import fields, is_dataclass
 from datetime import datetime
 from enum import IntEnum
 from functools import lru_cache
@@ -43,7 +43,7 @@ from .ec_events import ECEventsConfig
 from .ec_manager_config import EncoderCacheManagerConfig
 from .ec_transfer import ECTransferConfig
 from .engram import EngramConfig, model_has_engram_layers
-from .kernel import KernelConfig
+from .kernel import NATIVE_MEGA_MOE_BACKENDS, PASSTHROUGH_ALL2ALL_BACKEND, KernelConfig
 from .kv_events import KVEventsConfig
 from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
 from .load import LoadConfig
@@ -56,6 +56,7 @@ from .mamba import (
     prefill_backend_ssm_dtypes,
 )
 from .model import ModelConfig
+from .model_share import ModelShareConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
 from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
@@ -561,6 +562,9 @@ class VllmConfig:
     sizes (fine-grained CUDA graphs, latency-oriented kernels).
     'throughput' favors aggregate tokens/sec at high concurrency (larger CUDA
     graphs, more aggressive batching, throughput-oriented kernels)."""
+
+    model_share_config: ModelShareConfig | None = None
+    """Configuration for copying weights from live peer vLLM engines."""
 
     weight_transfer_config: WeightTransferConfig | None = None
     """The configurations for weight transfer during RL training."""
@@ -1343,6 +1347,74 @@ class VllmConfig:
         # This is the same for all backends
         self.kv_transfer_config.kv_role = "kv_both"
 
+    def _build_hisparse_kv_transfer_config(self) -> None:
+        """Add HiSparse's connectors for `hisparse_config.auto_total_host_mem_gib`, with
+        an indexer offload tier sharing the budget under prefix caching, next
+        to any other connector (e.g. P/D) the user configured."""
+        hisparse_config = self.attention_config.hisparse_config
+        if hisparse_config is None or hisparse_config.auto_total_host_mem_gib is None:
+            return
+        if self.cache_config.kv_offloading_size is not None:
+            raise ValueError(
+                "hisparse_config.auto_total_host_mem_gib cannot be combined with "
+                "--kv-offloading-size."
+            )
+        kv_transfer_config = self.kv_transfer_config
+        if (
+            hisparse_host_pool_gib(kv_transfer_config)
+            == hisparse_config.auto_total_host_mem_gib
+        ):
+            return
+        if kv_transfer_config is not None and any(
+            kv_transfer_config.has_connector(name)
+            for name in (
+                "HiSparseConnector",
+                "OffloadingConnector",
+                "MooncakeStoreConnector",
+            )
+        ):
+            raise ValueError(
+                "hisparse_config.auto_total_host_mem_gib adds HiSparse's connectors "
+                "itself; remove HiSparseConnector and KV offloading connectors "
+                "from --kv-transfer-config, or configure them there without "
+                "hisparse_config.auto_total_host_mem_gib."
+            )
+        connectors: list[dict[str, Any]] = [
+            {
+                "kv_connector": "HiSparseConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {
+                    "host_pool_gib": hisparse_config.auto_total_host_mem_gib
+                },
+            }
+        ]
+        if self.cache_config.enable_prefix_caching:
+            connectors.append(
+                {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"}
+            )
+        if kv_transfer_config is None:
+            self.kv_transfer_config = KVTransferConfig(
+                kv_connector="MultiConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={"connectors": connectors},
+            )
+            return
+        if kv_transfer_config.kv_connector == "MultiConnector":
+            kv_transfer_config.kv_connector_extra_config["connectors"].extend(
+                connectors
+            )
+            return
+        user_connector = {
+            f.name: getattr(kv_transfer_config, f.name)
+            for f in fields(kv_transfer_config)
+            if f.name != "engine_id"
+        }
+        kv_transfer_config.kv_connector = "MultiConnector"
+        kv_transfer_config.kv_connector_module_path = None
+        kv_transfer_config.kv_connector_extra_config = {
+            "connectors": [user_connector, *connectors]
+        }
+
     def _verify_aux_output_compatibility(self) -> None:
         """Reject configurations unsupported by enabled auxiliary outputs."""
         if not self.aux_output_config.enabled:
@@ -1543,11 +1615,9 @@ class VllmConfig:
             return False
         if self.speculative_config is not None:
             speculative_config = self.speculative_config
-            if speculative_config.draft_sample_method != "probabilistic":
-                raise ValueError(
-                    "Speculative decoding with watermarking requires "
-                    "draft_sample_method='probabilistic'."
-                )
+            probabilistic_drafts = (
+                speculative_config.draft_sample_method == "probabilistic"
+            )
             if speculative_config.rejection_sample_method != "standard":
                 raise ValueError(
                     "Speculative decoding with watermarking requires "
@@ -1555,22 +1625,25 @@ class VllmConfig:
                 )
             if not speculative_config.speculator_config.supports_watermarking:
                 raise ValueError(
-                    "Watermarking supports only dflash, dspark, eagle, eagle3 and "
-                    "mtp speculative decoding, and not DFlash2 and LiLiCorr "
-                    "candidate-head drafters yet."
+                    "Watermarking supports only dflash (including DFlash2), dspark, "
+                    "eagle, eagle3 and mtp speculative decoding, and not LiLiCorr "
+                    "or DSpine drafters yet."
                 )
             if (
-                not watermark_config.allow_target_only_watermarking
+                probabilistic_drafts
+                and not watermark_config.allow_target_only_watermarking
                 and not watermark_config.supports_speculative_decoding
             ):
                 raise ValueError(
                     f"The '{watermark_config.algorithm}' watermarking algorithm "
-                    "does not support speculative decoding. Set "
+                    "does not support speculative decoding with probabilistic "
+                    "drafts. Use draft_sample_method='greedy', or set "
                     "allow_target_only_watermarking=true to leave draft tokens "
                     "unwatermarked."
                 )
             if (
-                watermark_config.allow_target_only_watermarking
+                probabilistic_drafts
+                and watermark_config.allow_target_only_watermarking
                 and not watermark_config.supports_speculative_decoding
             ):
                 logger.warning_once(
@@ -1579,8 +1652,11 @@ class VllmConfig:
                     "share of output tokens supplied by accepted drafts.",
                     scope="global",
                 )
-            if watermark_config.algorithm == "dual_key_gumbel" and (
-                watermark_config.alpha != get_field(WatermarkConfig, "alpha").default
+            if (
+                probabilistic_drafts
+                and watermark_config.algorithm == "dual_key_gumbel"
+                and watermark_config.alpha
+                != get_field(WatermarkConfig, "alpha").default
             ):
                 logger.warning_once(
                     "Speculative decoding selects the watermark key by token role: "
@@ -1737,6 +1813,14 @@ class VllmConfig:
         self._resolve_specialized_decode_switch()
         self._resolve_mm_encoder_only()
 
+        if (
+            self.model_share_config is not None
+            and self.model_share_config.peers
+            and self.load_config.load_format == "auto"
+        ):
+            logger.info("Model share peers set; using load_format='model_share'.")
+            self.load_config.load_format = "model_share"
+
         if self.is_mm_encoder_only and self.cache_config.enable_prefix_caching:
             # Such an instance publishes encoder embeddings and runs no language
             # model, so it holds no KV cache for prefix caching to reuse and its
@@ -1772,8 +1856,19 @@ class VllmConfig:
             )
 
             self.model_config.verify_with_parallel_config(self.parallel_config)
+            if (
+                self.parallel_config.dcp_comm_backend == "flashinfer_a2a_fused"
+                and self.parallel_config.decode_context_parallel_size > 1
+                and not self.model_config.use_mla
+            ):
+                raise ValueError(
+                    "dcp_comm_backend='flashinfer_a2a_fused' supports MLA models only"
+                )
 
             self.parallel_config.is_moe_model = self.model_config.is_moe
+
+            if self.ec_transfer_config is not None:
+                self.ec_transfer_config.verify_with_model_config(self.model_config)
 
         if (
             self.model_config is not None
@@ -2107,6 +2202,7 @@ class VllmConfig:
                 5 if self.model_config.max_model_len <= 256 * 1024 else 2
             )
 
+        self._build_hisparse_kv_transfer_config()
         if (
             self.attention_config.hisparse_config is None
             and self.kv_transfer_config is not None
@@ -2464,9 +2560,25 @@ class VllmConfig:
             and hisparse_host_pool_gib(self.kv_transfer_config) is None
         ):
             raise ValueError(
-                "HiSparse requires a KV transfer config with HiSparseConnector "
-                "and host_pool_gib; to combine it with another connector, nest "
-                "both in MultiConnector instead of using --kv-offloading-size."
+                "HiSparse requires hisparse_config.auto_total_host_mem_gib, or a KV "
+                "transfer config with HiSparseConnector and host_pool_gib; to "
+                "combine it with another connector, nest both in MultiConnector "
+                "instead of using --kv-offloading-size."
+            )
+        if (
+            self.attention_config.hisparse_config is not None
+            and self.cache_config.enable_prefix_caching
+            and self.kv_transfer_config is not None
+            and not self.kv_transfer_config.has_connector("OffloadingConnector")
+            and not self.kv_transfer_config.has_connector("MooncakeStoreConnector")
+        ):
+            logger.warning(
+                "HiSparse is running with prefix caching but nothing offloads "
+                "its indexer cache. A prefix hit needs the indexer cache too, "
+                "and it is evicted from the GPU long before the host pool "
+                "fills. Add an OffloadingConnector, or set "
+                "hisparse_config.auto_total_host_mem_gib instead of configuring "
+                "HiSparseConnector in --kv-transfer-config."
             )
         if (
             self.speculative_config is not None
@@ -3071,6 +3183,11 @@ class VllmConfig:
 
         # The upper bound of the compile ranges is the max_num_batched_tokens.
         compile_range_end = self.scheduler_config.max_num_batched_tokens
+        if compile_range_end is not None and self.speculative_config is not None:
+            speculator = self.speculative_config.speculator_config
+            compile_range_end = speculator.max_num_target_forward_tokens(
+                compile_range_end, self.scheduler_config.max_num_seqs
+            )
         if compile_range_end is not None:
             computed_compile_ranges_endpoints.append(compile_range_end)
 
@@ -3657,8 +3774,7 @@ class VllmConfig:
             )
 
     def _validate_kv_checksum(self) -> None:
-        """Validate `kv_transfer_config.enable_kv_checksum` against the platform
-        and parallel setup."""
+        """Validate `kv_transfer_config.enable_kv_checksum` against the platform."""
         if (
             self.kv_transfer_config is None
             or not self.kv_transfer_config.enable_kv_checksum
@@ -3671,13 +3787,6 @@ class VllmConfig:
         if not kv_checksum_platform_supported():
             raise ValueError(
                 "KV checksums (enable_kv_checksum) need Triton on CUDA, ROCm or XPU."
-            )
-        if (
-            self.parallel_config.decode_context_parallel_size > 1
-            or self.parallel_config.prefill_context_parallel_size > 1
-        ):
-            raise ValueError(
-                "KV checksums (enable_kv_checksum) do not support context parallelism."
             )
 
     def _validate_batch_sharded_sampling(self) -> None:
@@ -3755,6 +3864,33 @@ class VllmConfig:
         parallel_config = self.parallel_config
 
         schedule = parallel_config.dbo_schedule
+        if schedule == "all-reduce-overlap":
+            if parallel_config.enable_expert_parallel and (
+                parallel_config.all2all_backend == PASSTHROUGH_ALL2ALL_BACKEND
+                or self.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
+            ):
+                # Backends that own dispatch/combine can bypass TP all-reduces
+                # even on one DP rank.
+                unsupported.append("all-reduce-overlap with MoE megakernels")
+            # Model-local sequence parallelism is gated on TP > 1 (with or
+            # without EP); uneven microbatches can cross its token threshold
+            # and execute different numbers of all-reduce handoffs.
+            if model_config is not None and (
+                (
+                    model_config.architecture
+                    in ("HYV4ForCausalLM", "HYV4VLForConditionalGeneration")
+                    and getattr(model_config.hf_text_config, "enable_ihc", False)
+                )
+                or (
+                    model_config.architecture
+                    in ("DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM")
+                    and current_platform.is_cuda()
+                    and envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
+                )
+            ):
+                unsupported.append(
+                    "all-reduce-overlap with residual sequence parallelism"
+                )
         if self.lora_config is not None:
             unsupported.append("dual batch overlap with LoRA")
         if parallel_config.pipeline_parallel_size > 1:
@@ -3762,7 +3898,13 @@ class VllmConfig:
         if parallel_config.prefill_context_parallel_size > 1:
             unsupported.append("dual batch overlap with prefill context parallelism")
         if model_config is not None and (
-            (model_config.is_multimodal_model and schedule != "all-reduce-overlap")
+            (
+                model_config.is_multimodal_model
+                and (
+                    schedule != "all-reduce-overlap"
+                    or parallel_config.enable_expert_parallel
+                )
+            )
             or model_config.is_encoder_decoder
         ):
             unsupported.append("dual batch overlap with multimodal models")
