@@ -852,7 +852,7 @@ class GdpReplayTrackers:
                 num_sampled, num_rows, *self._tracker_args(), **_COMMIT_CONSTANTS
             )
             return
-        # One program lists the rows to publish in batch order.
+        # One program lists the rows to publish in plan order.
         _commit_publish_kernel[(1,)](
             num_sampled,
             publish.idx_mapping,
@@ -1178,8 +1178,8 @@ def validate_gdp_replay(vllm_config: VllmConfig) -> None:
         raise ValueError("GDP replay does not support adaptive verification")
     kv_transfer_config = vllm_config.kv_transfer_config
     if kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance:
-        # A transferred block arrives without a prefill here, so nothing would
-        # reset its replay trackers.
+        # A transferred request is new here, so `migrate` would zero the
+        # cursors its blocks carry.
         raise ValueError(
             "GDP replay does not support KV connectors (P/D disaggregation, "
             "KV cache offload) yet"
