@@ -170,17 +170,13 @@ class TestBroadcast:
         calls: list[tuple[str, int | None]] = []
         entered: list[object] = []
 
-        class FakeStreamCtx:
-            def __init__(self, stream):
-                self.stream = stream
-
+        class FakeStream:
             def __enter__(self):
-                entered.append(self.stream)
+                entered.append(self)
 
             def __exit__(self, *exc):
                 return False
 
-        monkeypatch.setattr(current_platform, "stream", FakeStreamCtx)
         monkeypatch.setattr(
             torch_dist_transport.dist,
             "broadcast",
@@ -194,7 +190,7 @@ class TestBroadcast:
 
         comm = _make_transport()
         comm.broadcast(torch.zeros(4), src=0)
-        stream = object()
+        stream = FakeStream()
         comm.broadcast(torch.zeros(4), src=0, stream=stream)
 
         # `group_src`, not `src`: the trainer is rank 0 of the transfer group but
@@ -238,9 +234,7 @@ class TestDestroy:
         # Both steps can block on the peer, so neither may run on the caller.
         assert threads == ["weight-transfer-pg-reaper"]
         assert comm.disabled
-        # The handle a trainer holds goes with it, so a late `close_communicator`
-        # cannot reach a group that is already gone.
-        assert comm.group.process_group is None
+        assert comm.process_group is None
 
     def test_does_not_wait_for_the_destructor(self, monkeypatch: pytest.MonkeyPatch):
         # Destroying the group is what blocks (oneCCL finalizes against a peer

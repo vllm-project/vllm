@@ -68,28 +68,12 @@ def _reap_process_group(pending: list["ProcessGroup"]) -> threading.Thread:
     return thread
 
 
-class _DummyTransferGroup:
-    """Dummy `.group` attribute, like the one `PyNcclCommunicator` has.
-
-    On `PyNcclCommunicator`, `.group` owns a TCP store and a socket, and TRL
-    frees them by setting `communicator.group.store = None`. This transport has
-    no store, so both fields are just `None`; without the attribute that line
-    fails with `AttributeError: 'TorchDistTransport' object has no attribute
-    'group'`.
-    """
-
-    def __init__(self, process_group: "ProcessGroup") -> None:
-        self.process_group = process_group
-        self.store = None
-        self.socket = None
-
-
 class TorchDistTransport:
     """`PyNcclCommunicator`-shaped broadcast over `torch.distributed`.
 
     Implements the surface the weight-transfer engines and
     `packed_nccl_broadcast_*` use -- `broadcast`, `rank`, `world_size`,
-    `available`/`disabled`, `group` -- so both sides of the transfer keep
+    `available`/`disabled` -- so both sides of the transfer keep
     running the NCCL engine's code with no branch of their own.
 
     Deliberately *not* a `DeviceCommunicatorBase`, despite `XpuCommunicator` and
@@ -115,7 +99,6 @@ class TorchDistTransport:
         self.rank = rank
         self.world_size = world_size
         self.backend = backend
-        self.group = _DummyTransferGroup(process_group)
         self._reaper: threading.Thread | None = None
         # This transport either transfers or raises; it never degrades to the
         # no-op state `PyNcclCommunicator` falls back to.
@@ -178,11 +161,7 @@ class TorchDistTransport:
         matching `PyNcclCommunicator.broadcast`; `torch.distributed` uses the
         current stream, so honor it by entering it.
         """
-        ctx = (
-            current_platform.stream(stream)
-            if stream is not None
-            else contextlib.nullcontext()
-        )
+        ctx = stream if stream is not None else contextlib.nullcontext()
         with ctx:
             dist.broadcast(tensor, group_src=src, group=self.process_group)
         # `broadcast` returns before the peer has the data, so the sender can run
@@ -206,10 +185,9 @@ class TorchDistTransport:
         # communicator, and a long-lived process that builds one per update round
         # would otherwise accumulate a registration for each.
         atexit.unregister(self.destroy)
-        # Hand the group over by list, holding no reference to it here: see
-        # `_reap_process_group` on why the loser of that race blocks.
+        # Hand the group over by list, holding no reference to it here, so the
+        # reaper thread drops the last one (see its docstring).
         pending = [self.process_group]
         self.process_group = None  # type: ignore[assignment]
-        self.group.process_group = None  # type: ignore[assignment]
         self.disabled = True
         self._reaper = _reap_process_group(pending)
