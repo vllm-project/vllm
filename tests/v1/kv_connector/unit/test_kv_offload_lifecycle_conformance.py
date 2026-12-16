@@ -201,8 +201,6 @@ class LifecycleAdapter(Protocol):
 
     def configure_async_save_delay(self, enabled: bool) -> None: ...
 
-    def configure_async_load(self, req_tokens: int) -> None: ...
-
     def finish_active_delayed_save(
         self, req_id: str, *, partial_only: bool = False
     ) -> bool: ...
@@ -264,15 +262,6 @@ class OffloadingConnectorAdapter:
             )
         else:
             spec.manager.prepare_store.side_effect = None
-
-    def configure_async_load(self, req_tokens: int) -> None:
-        from vllm.v1.kv_offload.base import LookupResult
-
-        spec = self._runner.offloading_spec
-        assert isinstance(spec, MockOffloadingSpec)
-        spec.manager.lookup.return_value = LookupResult.HIT_ASYNC
-        # commit_hits returns {group_idx: hit_count} or uses manager behavior; keep
-        # default zero-hit unless caller explicitly patches commit_hits.
 
     def step(
         self, *, complete_transfers: bool = True, finish_after: bool = False
@@ -435,10 +424,6 @@ class MultiConnectorAdapter:
         self._async_save = enabled
         for child in self.children:
             child.delay_async_save = enabled
-
-    def configure_async_load(self, req_tokens: int) -> None:
-        self.children[0].pending_hit_tokens = req_tokens
-        self.children[0].pending_async_load = True
 
     def step(
         self, *, complete_transfers: bool = True, finish_after: bool = False
