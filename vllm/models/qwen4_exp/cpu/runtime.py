@@ -18,19 +18,18 @@ def verify_cpu_config(vllm_config: "VllmConfig") -> None:
     """Reject runtime configurations unsupported by Qwen4Exp on CPU."""
     if current_platform.get_cpu_architecture() != CpuArchEnum.X86:
         raise NotImplementedError("Qwen4Exp CPU support currently requires x86-64.")
-    if not (
-        torch.cpu._is_amx_tile_supported()
-        and hasattr(torch.ops._C, "qsa_sparse_attention_cpu")
-    ):
+    if not torch.cpu._is_amx_tile_supported():
         raise NotImplementedError(
             "Qwen4Exp CPU support requires an x86-64 CPU with AMX support."
         )
-    if (
-        vllm_config.model_config.hf_text_config.ple_layer_ids
-        and vllm_config.parallel_config.pipeline_parallel_size > 1
-    ):
+    if not hasattr(torch.ops._C, "qsa_sparse_attention_cpu"):
         raise NotImplementedError(
-            "Qwen4Exp CPU N-gram PLE embedding requires pipeline_parallel_size=1."
+            "Qwen4Exp CPU support requires the AMX QSA kernels, which this vLLM "
+            "build does not include."
+        )
+    if vllm_config.parallel_config.pipeline_parallel_size > 1:
+        raise NotImplementedError(
+            "Qwen4Exp CPU support does not support pipeline parallelism."
         )
     spec_config = vllm_config.speculative_config
     if spec_config is not None:

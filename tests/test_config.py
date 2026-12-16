@@ -1394,6 +1394,7 @@ def test_dsa_models_default_to_breakable_cudagraph(
 
     monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
     default_breakable_cudagraph_architectures.cache_clear()
 
     model_config = SimpleNamespace(
@@ -1429,36 +1430,45 @@ def test_dsa_models_default_to_breakable_cudagraph(
 
 
 @pytest.mark.parametrize(
-    ("architecture", "is_rocm", "expected"),
+    ("architecture", "platform", "expected"),
     [
-        ("DeepseekV32ForCausalLM", False, True),
-        ("DeepseekV32ForCausalLM", True, False),
-        ("DeepseekV32MTPModel", False, True),
-        ("DeepseekV32MTPModel", True, True),
-        ("GlmMoeDsaForCausalLM", False, True),
-        ("GlmMoeDsaForCausalLM", True, True),
-        ("Glm5NextForCausalLM", False, True),
-        ("Glm5NextForConditionalGeneration", False, True),
-        ("Glm5NextMTPModel", False, True),
-        ("Qwen4ExpForCausalLM", False, True),
-        ("Qwen4ExpForCausalLM", True, True),
-        ("Qwen4ExpForConditionalGeneration", False, True),
-        ("Qwen4ExpForConditionalGeneration", True, True),
-        ("Qwen4MoeForConditionalGeneration", False, True),
-        ("Qwen4MoeForConditionalGeneration", True, True),
-        ("Qwen4ExpMTP", False, True),
-        ("Qwen4ExpMTP", True, True),
-        ("Qwen3_5ForConditionalGeneration", True, True),
+        ("DeepseekV32ForCausalLM", "cuda", True),
+        ("DeepseekV32ForCausalLM", "rocm", False),
+        ("DeepseekV32MTPModel", "cuda", True),
+        ("DeepseekV32MTPModel", "rocm", True),
+        ("GlmMoeDsaForCausalLM", "cuda", True),
+        ("GlmMoeDsaForCausalLM", "rocm", True),
+        ("Glm5NextForCausalLM", "cuda", True),
+        ("Glm5NextForConditionalGeneration", "cuda", True),
+        ("Glm5NextMTPModel", "cuda", True),
+        ("Qwen4ExpForCausalLM", "cuda", True),
+        ("Qwen4ExpForCausalLM", "rocm", True),
+        ("Qwen4ExpForConditionalGeneration", "cuda", True),
+        ("Qwen4ExpForConditionalGeneration", "rocm", True),
+        ("Qwen4MoeForConditionalGeneration", "cuda", True),
+        ("Qwen4MoeForConditionalGeneration", "rocm", True),
+        ("Qwen4ExpMTP", "cuda", True),
+        ("Qwen4ExpMTP", "rocm", True),
+        ("Qwen3_5ForConditionalGeneration", "rocm", True),
+        # CPU captures no CUDA graphs; BCG would only disable torch.compile.
+        ("DeepseekV32ForCausalLM", "cpu", False),
+        ("Qwen4ExpForCausalLM", "cpu", False),
+        ("Qwen4MoeForConditionalGeneration", "cpu", False),
+        ("Qwen4ExpMTP", "cpu", False),
+        ("Qwen3_5ForConditionalGeneration", "cpu", False),
     ],
 )
 def test_breakable_cudagraph_platform_default(
-    monkeypatch, architecture, is_rocm, expected
+    monkeypatch, architecture, platform, expected
 ):
     from vllm.config.vllm import default_breakable_cudagraph_architectures
     from vllm.platforms import current_platform
 
     monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: is_rocm)
+    for name in ("cuda", "rocm", "xpu", "cpu"):
+        monkeypatch.setattr(
+            current_platform, f"is_{name}", lambda n=name: n == platform
+        )
     default_breakable_cudagraph_architectures.cache_clear()
     config = SimpleNamespace(
         model_config=SimpleNamespace(architectures=[architecture]),

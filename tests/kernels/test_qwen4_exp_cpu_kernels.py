@@ -719,6 +719,34 @@ def test_qsa_cpu_kv_cache_update_handles_padded_kv_and_negative_slots() -> None:
 
 
 @requires_amx_qsa
+def test_topk_raw_mode_keeps_lowest_indices_among_cutoff_ties() -> None:
+    """Rows longer than the top-k width go through the heap; tied scores at the
+    cutoff keep the lowest block indices, even after a later larger score
+    evicts one of them."""
+    scores = torch.tensor([[0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 1.0]])
+    seq_lens = torch.tensor([scores.shape[1]], dtype=torch.int32)
+    out_raw = torch.empty((1, 4), dtype=torch.int32)
+    cpu_ops.topk_transform_512_cpu(scores, seq_lens, None, None, 0, out_raw)
+    assert out_raw[0].tolist() == [1, 2, 3, 6]
+
+
+@requires_amx_qsa
+@pytest.mark.parametrize("seq_len", [6, 10], ids=["too-few-finite", "heap"])
+def test_topk_raw_mode_skips_non_finite_scores(seq_len: int) -> None:
+    """Blocks without a finite indexer score are never selected; unused slots
+    are padded with -1 after the selected indices."""
+    scores = torch.arange(10, dtype=torch.float32).unsqueeze(0)
+    scores[0, 1] = float("-inf")
+    scores[0, 3] = float("nan")
+    scores[0, 5] = float("inf")
+    seq_lens = torch.tensor([seq_len], dtype=torch.int32)
+    out_raw = torch.empty((1, 4), dtype=torch.int32)
+    cpu_ops.topk_transform_512_cpu(scores, seq_lens, None, None, 0, out_raw)
+    finite = [i for i in range(seq_len) if i not in (1, 3, 5)]
+    expected = finite[-4:] + [-1] * (4 - len(finite[-4:]))
+    assert out_raw[0].tolist() == expected
+
+@requires_amx_qsa
 @pytest.mark.parametrize(
     "indexer_dtype",
     [torch.bfloat16, torch.float8_e4m3fn],
@@ -802,13 +830,6 @@ def test_qsa_select_paged_blocks_cpu_parity(indexer_dtype: torch.dtype) -> None:
             expected_set = sorted(idx[torch.isfinite(vals)].tolist())
         assert selected[r, :k].tolist() == expected_set
         assert all(x == -1 for x in selected[r, k:].tolist())
-
-    # Verify exact-tie breaking in topk_transform_512_cpu raw-only mode.
-    scores = ref_logits.clone()
-    scores[2, :10] = 999.0
-    out_raw = torch.empty((len(token_to_req), 512), dtype=torch.int32)
-    cpu_ops.topk_transform_512_cpu(scores, ref_vis, None, None, 0, out_raw)
-    assert out_raw[2, :10].tolist() == list(range(10))
 
     with pytest.raises(ValueError, match="divisible by ratio"):
         qsa_select_paged_blocks(

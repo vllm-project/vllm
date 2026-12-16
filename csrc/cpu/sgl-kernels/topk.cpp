@@ -676,10 +676,13 @@ struct TopKTransformElem {
   int32_t index;
 };
 
+// Among equal scores the heap top is the entry evicted first. Raw-index mode
+// keeps the lowest indices; page mode keeps the DeepSeek-V4 behavior.
 struct TopKTransformMinHeapCmp {
+  bool keep_lower_index;
   bool operator()(const TopKTransformElem& lhs, const TopKTransformElem& rhs) const {
     if (lhs.score == rhs.score) {
-      return lhs.index < rhs.index;
+      return keep_lower_index ? lhs.index < rhs.index : lhs.index > rhs.index;
     }
     return lhs.score > rhs.score;
   }
@@ -700,6 +703,11 @@ void topk_transform_512_cpu_kernel_impl(
     int64_t topk,
     int64_t page_size) {
   const bool write_page = out_page_indices != nullptr;
+  // Raw-index mode (Qwen4Exp QSA) drops non-finite scores and prefers lower
+  // indices on ties; page mode (DeepSeek-V4) selects every position of short
+  // rows and breaks ties as before.
+  const bool skip_non_finite = !write_page;
+  const TopKTransformMinHeapCmp heap_cmp{!write_page};
   int page_bits = 0;
   int64_t page_mask = 0;
   if (write_page) {
@@ -753,7 +761,7 @@ void topk_transform_512_cpu_kernel_impl(
       if (seq_len <= topk) {
         int64_t cnt = 0;
         for (int64_t i = 0; i < seq_len; ++i) {
-          if (std::isfinite(scores_row[i])) {
+          if (!skip_non_finite || std::isfinite(scores_row[i])) {
             store_slot(cnt++, static_cast<int32_t>(i));
           }
         }
@@ -767,7 +775,7 @@ void topk_transform_512_cpu_kernel_impl(
       int64_t i = 0;
       for (; i < seq_len && heap_size < topk; ++i) {
         const float score = scores_row[i];
-        if (std::isfinite(score)) {
+        if (!skip_non_finite || std::isfinite(score)) {
           heap[heap_size++] = {score, static_cast<int32_t>(i)};
         }
       }
@@ -781,18 +789,18 @@ void topk_transform_512_cpu_kernel_impl(
         continue;
       }
 
-      std::make_heap(heap, heap_end, TopKTransformMinHeapCmp());
+      std::make_heap(heap, heap_end, heap_cmp);
       for (; i < seq_len; ++i) {
         const float score = scores_row[i];
-        if (!std::isfinite(score)) {
+        if (skip_non_finite && !std::isfinite(score)) {
           continue;
         }
         const TopKTransformElem& current_min = heap[0];
         if (score > current_min.score ||
             (score == current_min.score && static_cast<int32_t>(i) < current_min.index)) {
-          std::pop_heap(heap, heap_end, TopKTransformMinHeapCmp());
+          std::pop_heap(heap, heap_end, heap_cmp);
           heap[topk - 1] = {score, static_cast<int32_t>(i)};
-          std::push_heap(heap, heap_end, TopKTransformMinHeapCmp());
+          std::push_heap(heap, heap_end, heap_cmp);
         }
       }
 
