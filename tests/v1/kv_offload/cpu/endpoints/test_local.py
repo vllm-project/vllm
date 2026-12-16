@@ -30,7 +30,7 @@ from vllm.v1.kv_offload.cpu.endpoints.local import (
     _canonical_block_sizes,
     pin_mmap_region,
 )
-from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime, RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 
@@ -74,7 +74,6 @@ def test_local_endpoint_rows_and_cleanup(iid):
             blocks_per_chunk=1,
             num_cpu_chunks=4,
             mmap_region=region,
-            runtime=MagicMock(spec=DeviceRuntime),
         )
 
         assert not endpoint.canonical_layout
@@ -89,11 +88,13 @@ def test_local_endpoint_rows_and_cleanup(iid):
     assert endpoint.cpu_rows == []
 
 
-@pytest.mark.parametrize("case", ["ready", "pin_fails", "stopped"])
-def test_local_endpoint_deferred_setup(iid, host_register, monkeypatch, case):
+@pytest.mark.parametrize("case,calls", [("ready", 2), ("pin_fails", 1), ("stopped", 0)])
+def test_local_endpoint_deferred_setup(iid, host_register, monkeypatch, case, calls):
     """The endpoint turns ready only after its region is pre-faulted and pinned."""
     register, _ = host_register
     register.return_value = case != "pin_fails"
+    runtime = MagicMock(spec=DeviceRuntime)
+    runtime.capabilities = RuntimeCapabilities(max_host_register_ranges=4)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(torch.accelerator, "set_device_index", lambda _: None)
     with _region(iid, num_chunks=3, num_workers=2, rank=1, populate=False) as region:
@@ -104,7 +105,8 @@ def test_local_endpoint_deferred_setup(iid, host_register, monkeypatch, case):
             mmap_region=region,
             defer_host_setup=True,
             pin_pace=0.0,
-            runtime=MagicMock(spec=DeviceRuntime),
+            local_world_size=2,
+            runtime=runtime,
         )
         if case == "stopped":
             endpoint._setup_stop.set()
@@ -114,7 +116,7 @@ def test_local_endpoint_deferred_setup(iid, host_register, monkeypatch, case):
         endpoint._setup_thread.join()
 
         assert endpoint.is_ready() == region.is_pinned == (case == "ready")
-        assert register.called == (case != "stopped")
+        assert register.call_count == calls
 
 
 def test_local_endpoint_cleans_region_when_construction_fails(iid, monkeypatch):
@@ -140,7 +142,7 @@ def test_stop_joins_deferred_setup(iid, monkeypatch):
     """stop() waits for an in-flight host setup before rows can be released."""
     entered = threading.Event()
     release = threading.Event()
-    runtime = MagicMock(spec=DeviceRuntime)
+    runtime = MagicMock(spec=DeviceRuntime, capabilities=RuntimeCapabilities())
 
     def block() -> None:
         entered.set()
@@ -181,23 +183,16 @@ def test_canonical_block_sizes_take_max_per_tensor():
 
 
 @pytest.mark.parametrize("worker_slot_only", [False, True])
-@pytest.mark.parametrize(
-    "max_chunk_bytes,max_ranges", [(None, None), (3 * PAGE_SIZE, 3)]
-)
 def test_pin_mmap_region_registers_row_aligned_chunks(
-    iid, host_register, worker_slot_only, max_chunk_bytes, max_ranges
+    iid, host_register, worker_slot_only
 ):
-    """Five 3-page rows split into 6 + 6 + 3 pages under a 7-page cap.
-    A three-range budget forces the same split even with a 3-page target."""
+    """Chunks end on row boundaries: 3-page rows under a 7-page cap register
+    as 6 + 6 + 3 pages, where a raw byte cap would give 7 + 7 + 1. A slot
+    spanning the whole row registers the same way."""
     register, unregister = host_register
     with _region(iid, num_chunks=5, cpu_page_size=3 * PAGE_SIZE) as region:
-        pin_mmap_region(
-            region,
-            worker_slot_only=worker_slot_only,
-            max_chunk_bytes=max_chunk_bytes,
-            max_ranges=max_ranges,
-        )
-        base = region.base_tensor.data_ptr()
+        pin_mmap_region(region, worker_slot_only=worker_slot_only)
+        base = region._base.data_ptr()
         assert register.call_args_list == [
             call(base, 6 * PAGE_SIZE),
             call(base + 6 * PAGE_SIZE, 6 * PAGE_SIZE),

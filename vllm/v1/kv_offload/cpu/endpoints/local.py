@@ -158,7 +158,7 @@ class LocalCPUEndpoint(CPUEndpoint):
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
         runtime: DeviceRuntime | None = None,
-        max_host_register_ranges: int | None = None,
+        local_world_size: int = 1,
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
         start(); prefault_shard is then the share this worker pre-faults first,
@@ -172,7 +172,6 @@ class LocalCPUEndpoint(CPUEndpoint):
         self._defer_host_setup = defer_host_setup and mmap_region is not None
         self._prefault_shard = prefault_shard
         self._pin_pace = pin_pace
-        self._max_host_register_ranges = max_host_register_ranges
         self._setup_stop = threading.Event()
         self._ready = threading.Event()
         self._setup_thread: threading.Thread | None = None
@@ -185,16 +184,15 @@ class LocalCPUEndpoint(CPUEndpoint):
                 self._device = torch.accelerator.current_device_index()
             else:
                 self._ready.set()
-            if (
-                mmap_region is not None
-                and self._pin_memory
-                and not self._defer_host_setup
-            ):
-                pin_mmap_region(
-                    mmap_region,
-                    worker_slot_only=not canonical_layout,
-                    max_ranges=max_host_register_ranges,
-                )
+            if mmap_region is not None and self._pin_memory:
+                limit = self._runtime.capabilities.max_host_register_ranges
+                self._max_ranges = max(1, limit // local_world_size) if limit else None
+                if not self._defer_host_setup:
+                    pin_mmap_region(
+                        mmap_region,
+                        worker_slot_only=self._worker_slot_only,
+                        max_ranges=self._max_ranges,
+                    )
             # A deferred region is pinned before is_ready(), or never used.
             self._host_memory_is_pinned = self._pin_memory and (
                 mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
@@ -314,7 +312,7 @@ class LocalCPUEndpoint(CPUEndpoint):
                     should_stop=self._setup_stop.is_set,
                     max_chunk_bytes=_DEFERRED_PIN_CHUNK_BYTES,
                     pace=self._pin_pace,
-                    max_ranges=self._max_host_register_ranges,
+                    max_ranges=self._max_ranges,
                 )
                 if not region.is_pinned:
                     if not self._setup_stop.is_set():

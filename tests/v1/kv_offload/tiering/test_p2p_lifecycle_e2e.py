@@ -14,7 +14,7 @@ from vllm.platforms import current_platform
 )
 @pytest.mark.parametrize("p2p_control_peer", ["skipped-prefill"], indirect=True)
 def test_inference_continues_during_secondary_memory_registration(
-    vllm_runner, monkeypatch, reserve_ports, p2p_control_peer
+    vllm_runner, monkeypatch, mocker, reserve_ports, p2p_control_peer
 ):
     """Serving and connector resets continue while P2P registers primary memory."""
     import threading
@@ -22,7 +22,6 @@ def test_inference_continues_during_secondary_memory_registration(
 
     from vllm import SamplingParams, TokensPrompt
     from vllm.config import KVTransferConfig
-    from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
     from vllm.distributed.nixl_utils import NixlWrapper
     from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 
@@ -31,15 +30,7 @@ def test_inference_continues_during_secondary_memory_registration(
     # The 16 MiB region would span multiple background registrations.
     caps = replace(CudaRuntime.capabilities, max_host_register_ranges=1)
     monkeypatch.setattr(CudaRuntime, "capabilities", caps)
-    host_register = CudaRTLibrary.cudaHostRegister
-    host_ranges = []
-
-    def register_host(lib, ptr, size, flags=0):
-        if threading.current_thread().name == "vllm_offload_host_setup":
-            host_ranges.append(size)
-        return host_register(lib, ptr, size, flags)
-
-    monkeypatch.setattr(CudaRTLibrary, "cudaHostRegister", register_host)
+    host_register = mocker.spy(CudaRuntime, "register_host")
     started = threading.Event()
     release = threading.Event()
     registered = threading.Event()
@@ -117,7 +108,7 @@ def test_inference_continues_during_secondary_memory_registration(
             assert started.wait(30), (
                 "secondary setup did not run on its background thread"
             )
-            assert len(host_ranges) == 1
+            assert host_register.call_count == 1
             assert not registered.is_set()
             assert fetches.empty()
             assert len(first.outputs[0].token_ids) == 8
