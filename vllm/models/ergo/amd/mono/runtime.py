@@ -241,8 +241,6 @@ def launch_widths(vllm_config, decode_query_len: int) -> tuple[int, ...]:
 def _layer_tensors(layer, next_norm) -> dict:
     """The launch's weights of decoder layer `layer` (vLLM's, in place)."""
     moe = layer.feed_forward
-    routed = moe.experts.routed_experts
-    experts = routed.quant_method.moe_kernel.fused_experts
     return {
         "w_o": layer.attention.wo.weight,
         "post_attn_w": layer.post_attention_norm.weight,
@@ -253,11 +251,7 @@ def _layer_tensors(layer, next_norm) -> dict:
         "router_bias": moe.router_bias,
         "w_su": moe.shared_up_proj.weight,
         "w_sd": moe.shared_down_proj.weight,
-        "w13": routed.w13_weight,
-        "w13s": experts.quant_config.w1_scale,
-        "w2": routed.w2_weight,
-        "w2s": experts.quant_config.w2_scale,
-        "enorm": routed.expert_output_norm_scale,
+        **moe.routed_expert_tensors(),
         "shared_scale": moe.shared_expert_output_norm.scale,
         "post_ffn_w": layer.post_ffn_norm.weight,
         "ffn_bc": layer.post_ffn_residual.branch_coefficient,
@@ -525,19 +519,11 @@ class ErgoMono:
             i: _tpx_tensors(t, self.tp_size) if tpx else {}
             for i, t in self.tensors.items()
         }
-        self.ring = None
-        if ring:
-            from .ring import RingPool
-
-            experts = {
-                i: {k: t[k] for k in RING_TENSORS} for i, t in self.tensors.items()
-            }
-            self.ring = RingPool(experts, tp, hot, device)
+        # the model's ring pool (`ErgoModel.ring`), which sets each step's half
+        self.ring = model.ring if ring else None
+        if self.ring is not None:
             for i, t in self.tensors.items():
                 t |= self.ring.ext[i] | {"ring_tables": self.ring.tables}
-                moe = model.layers[i].feed_forward
-                moe.expert_storage_moved()
-                moe.attach_ring(self.ring, i)
             logger.info(
                 "Ergo monokernel: ring, %d copies a block of rank r - 1's routed "
                 "experts (%d slots), %.1f GiB",
@@ -615,8 +601,6 @@ class ErgoMono:
         if i == self.first:  # a new step
             logger.info_once("Ergo monokernel: capturing %d rows", s)
             self.epoch[:1].add_(1)
-            if self.ring is not None:
-                self.ring.set_phase(self.epoch)
             self.stash = None
         # this layer's q, k, v from the previous launch, and whether its k / v
         # are in its cache already
