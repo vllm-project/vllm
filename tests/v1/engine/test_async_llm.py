@@ -679,13 +679,21 @@ async def test_multi_abort(output_kind: RequestOutputKind):
                 )
             )
 
-        # Let requests start generating, use a longer sleep to ensure all
-        # requests have exited prefill and produced at least one
-        # decode token before we abort.
-        await asyncio.sleep(1.0)
-
-        # Use multi-abort to abort multiple requests at once
         abort_request_ids = [request_ids[i] for i in REQUEST_IDS_TO_ABORT]
+
+        # FINAL_ONLY does not yield a partial output before the abort.
+        async def wait_for_tokens():
+            while True:
+                started = {
+                    state.external_req_id
+                    for state in engine.output_processor.request_states.values()
+                    if state.detokenizer and state.detokenizer.num_output_tokens()
+                }
+                if started.issuperset(abort_request_ids):
+                    return
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(wait_for_tokens(), timeout=60)
         await engine.abort(abort_request_ids, internal=False)
 
         # Wait for all tasks to complete

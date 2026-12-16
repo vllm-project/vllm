@@ -267,15 +267,15 @@ requires_cuda_not_rocm = pytest.mark.skipif(
 
 @requires_vmm_device
 def test_extensible_kv_cache_defaults():
-    """Unset, the extensible KV cache is on for the V2 runner on CUDA and the
-    budget is the whole device; turned off, or where unsupported, the standard
-    0.92 default returns. An explicit utilization is always kept."""
+    """CUDA and ROCm default to extensible sizing. XPU requires opt-in."""
+    enabled_by_default = not current_platform.is_xpu()
+    default_utilization = 1.0 if enabled_by_default else 0.92
     config = EngineArgs(model="facebook/opt-125m").create_engine_config(
         UsageContext.OPENAI_API_SERVER
     )
-    assert config.cache_config.enable_extensible_kv_cache
+    assert config.cache_config.enable_extensible_kv_cache is enabled_by_default
     assert config.cache_config.gpu_memory_utilization is None
-    assert config.cache_config.resolved_gpu_memory_utilization == 1.0
+    assert config.cache_config.resolved_gpu_memory_utilization == default_utilization
 
     config.cache_config.enable_extensible_kv_cache = False
     assert config.cache_config.resolved_gpu_memory_utilization == 0.92
@@ -288,7 +288,7 @@ def test_extensible_kv_cache_defaults():
     config = EngineArgs(
         model="facebook/opt-125m", gpu_memory_utilization=0.5
     ).create_engine_config(UsageContext.OPENAI_API_SERVER)
-    assert config.cache_config.enable_extensible_kv_cache
+    assert config.cache_config.enable_extensible_kv_cache is enabled_by_default
     assert config.cache_config.resolved_gpu_memory_utilization == 0.5
     config.cache_config.enable_extensible_kv_cache = False
     assert config.cache_config.resolved_gpu_memory_utilization == 0.5
