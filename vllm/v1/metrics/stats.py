@@ -213,6 +213,72 @@ class SchedulerIterationDetails:
     scheduled_workload: ScheduledWorkload | None = None
 
 
+KV_CHECKSUM_RESULT_VERIFIED = "verified"
+KV_CHECKSUM_RESULT_MISMATCH = "mismatch"
+KV_CHECKSUM_RESULT_UNVERIFIED = "unverified"
+KV_CHECKSUM_RESULTS = (
+    KV_CHECKSUM_RESULT_VERIFIED,
+    KV_CHECKSUM_RESULT_MISMATCH,
+    KV_CHECKSUM_RESULT_UNVERIFIED,
+)
+"""Outcomes of verifying a KV load against its producer's checksums."""
+
+KV_CHECKSUM_REASONS = (
+    # The load carried no producer checksums.
+    "missing",
+    # The producer's checksums could not be decoded.
+    "invalid",
+    # Not every worker reported its checksums.
+    "incomplete_workers",
+    # A worker checksummed other blocks than scheduled.
+    "other_blocks",
+    # None of the loaded groups can be checksummed.
+    "no_checksummed_group",
+    # A group is checksummed on one side only.
+    "one_side_only",
+    # A group holds other layers, dtypes or states on the producer.
+    "layout_mismatch",
+    # The two sides' block sizes are not multiples of each other.
+    "block_size_mismatch",
+    # The first loaded block starts inside a producer block.
+    "unaligned_start",
+    # The producer's checksums do not cover every loaded block.
+    "partial_coverage",
+    # A group has no block in common with the producer's.
+    "no_common_block",
+    # A replica of the KV was not checksummed.
+    "replica_missing",
+)
+"""Why a KV load could not be verified, or a producer's checksums not sent."""
+
+KV_CHECKSUM_UNSENT_REASONS = ("incomplete_workers", "other_blocks")
+"""The `KV_CHECKSUM_REASONS` a producer's checksums can go unsent for."""
+
+
+@dataclass(slots=True)
+class KVChecksumStats:
+    """KV checksum outcomes since the previous stats; only with
+    `kv_transfer_config.enable_kv_checksum`."""
+
+    # Loads verified against their producer's checksums, by result
+    # (`KV_CHECKSUM_RESULTS`). A load with any mismatching block is a mismatch.
+    loads: dict[str, int] = field(default_factory=dict)
+    # Mismatching block positions, over all groups of the mismatched loads.
+    mismatched_blocks: int = 0
+    # Unverified loads, by reason (`KV_CHECKSUM_REASONS`). A load with
+    # several reasons counts once for each.
+    unverified_reasons: dict[str, int] = field(default_factory=dict)
+    # Producer requests whose checksums were sent.
+    sent: int = 0
+    # Producer requests whose checksums were not sent, by reason.
+    unsent_reasons: dict[str, int] = field(default_factory=dict)
+
+    def is_empty(self) -> bool:
+        return not (
+            self.loads or self.mismatched_blocks or self.sent or self.unsent_reasons
+        )
+
+
 KV_FETCH_WAITING_TO_START = "waiting_to_start"
 KV_FETCH_IN_PROGRESS = "in_progress"
 KV_FETCH_COMPLETED_WAITING = "completed_waiting"
@@ -261,6 +327,8 @@ class SchedulerStats:
 
     spec_decoding_stats: SpecDecodingStats | None = None
     kv_connector_stats: dict[str, Any] | None = None
+    # Only with kv_transfer_config.enable_kv_checksum.
+    kv_checksum_stats: KVChecksumStats | None = None
     ec_connector_stats: dict[str, Any] | None = None
 
     waiting_lora_adapters: dict[str, int] = field(default_factory=dict)

@@ -6,6 +6,7 @@ NIXL push and Mooncake (checksums in the connector's messages): the consumer
 accepts a correct load whatever the TP and PP sizes, and handles a corrupted or
 unverifiable one per kv_load_failure_policy."""
 
+from collections import Counter
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -23,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_checksum.checksum import (
 )
 from vllm.distributed.kv_transfer.kv_checksum.kernels import DCPLayout
 from vllm.distributed.kv_transfer.kv_checksum.scheduler import (
+    _REASONS,
     KV_TRANSFER_PARAMS_KEY,
     KVChecksumPayload,
     KVChecksumScheduler,
@@ -46,6 +48,11 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+from vllm.v1.metrics.stats import (
+    KV_CHECKSUM_REASONS,
+    KV_CHECKSUM_UNSENT_REASONS,
+    KVChecksumStats,
+)
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import FinishReason, Request, RequestStatus
 
@@ -213,6 +220,7 @@ class _Engine:
             )
             for _ in range(tp_size)
         ]
+        self.checksum_stats: list[KVChecksumStats] = []
         self.workers = []
         for pp_rank, layers in enumerate(stages):
             for rank in range(pcp_size * tp_size):
@@ -297,7 +305,29 @@ class _Engine:
         model_runner_output.kv_connector_output = KVConnectorOutput(
             finished_recving=finished_recving, kv_checksums=checksums or None
         )
-        return self.scheduler.update_from_output(output, model_runner_output)
+        engine_outputs = self.scheduler.update_from_output(output, model_runner_output)
+        for eco in engine_outputs.values():
+            stats = eco.scheduler_stats
+            if stats is not None and stats.kv_checksum_stats is not None:
+                self.checksum_stats.append(stats.kv_checksum_stats)
+        return engine_outputs
+
+    def checksum_counts(self) -> dict[str, Any]:
+        """The KV checksum stats reported so far, summed."""
+        counts: dict[str, Any] = {
+            "loads": Counter(),
+            "unverified": Counter(),
+            "unsent": Counter(),
+            "mismatched_blocks": 0,
+            "sent": 0,
+        }
+        for stats in self.checksum_stats:
+            counts["loads"].update(stats.loads)
+            counts["unverified"].update(stats.unverified_reasons)
+            counts["unsent"].update(stats.unsent_reasons)
+            counts["mismatched_blocks"] += stats.mismatched_blocks
+            counts["sent"] += stats.sent
+        return counts
 
 
 def _block_ids(output: SchedulerOutput, req_id: str, send: bool) -> tuple[int, list]:
@@ -592,6 +622,52 @@ def test_mamba_group_clips_speculative_scratch_slot_unit():
     assert [e.reason for e in unverified] == ["no loaded group can be checksummed"]
 
 
+@pytest.mark.cpu_test
+def test_verify_counts_outcomes_unit():
+    """_verify counts each load once by result, an unverified load once per
+    distinct reason, and mismatching block positions; make_stats drains."""
+    sched = _cpu_scheduler(_kv_cache_config(HEADS, LAYERS))
+    blocks = KVChecksumBlocks(num_tokens=NUM_TOKENS, groups={0: (0, [1, 2, 3])})
+    record = KVChecksumRecord(
+        rank=(0, 0, 0), fingerprints={0: 7}, skipped_groups=frozenset(), checksums={}
+    )
+
+    def pending(expected: KVChecksumPayload | None, values: list[int]) -> _Pending:
+        group = KVChecksumGroup(
+            start=0,
+            replica_keys=[(1, 0)],
+            values=np.array(values, dtype=np.uint64)[:, None],
+        )
+        return _Pending(
+            blocks, expected=expected, reports={record.rank: ({0: group}, record)}
+        )
+
+    sent = KVChecksumPayload(
+        tp_size=1,
+        num_tokens=NUM_TOKENS,
+        groups={0: (7, BLOCK_SIZE, 0, np.array([1, 2, 3], dtype=np.uint64))},
+    )
+    assert sched._verify("ok", pending(sent, [1, 2, 3]))
+    assert not sched._verify("bad", pending(sent, [1, 9, 9]))
+    assert not sched._verify("none", pending(None, [1, 2, 3]))
+    invalid = pending(None, [1, 2, 3])
+    invalid.set_expected("invalid", b"not a payload")
+    assert not sched._verify("invalid", invalid)
+
+    stats = sched.make_stats()
+    assert stats.loads == {"verified": 1, "mismatch": 1, "unverified": 2}
+    assert stats.mismatched_blocks == 2
+    assert stats.unverified_reasons == {"missing": 1, "invalid": 1}
+    assert sched.make_stats().is_empty()
+
+
+@pytest.mark.cpu_test
+def test_unverified_reason_codes_unit():
+    """Every reason code has a message and is exported as a metric label."""
+    assert set(_REASONS) == set(KV_CHECKSUM_REASONS)
+    assert set(KV_CHECKSUM_UNSENT_REASONS) <= set(KV_CHECKSUM_REASONS)
+
+
 @_NEEDS_TRITON
 @pytest.mark.parametrize(
     "producer_tp_pp,consumer_tp_pp",
@@ -613,6 +689,13 @@ def test_correct_load_is_verified(connector, producer_tp_pp, consumer_tp_pp):
     assert not _error_ids(_load(producer, consumer, request, transfer))
     consumer.schedule()
     assert request.status == RequestStatus.RUNNING
+    producer_counts = producer.checksum_counts()
+    assert producer_counts["sent"] == 1
+    assert not producer_counts["unsent"]
+    consumer_counts = consumer.checksum_counts()
+    assert consumer_counts["loads"] == {"verified": 1}
+    assert not consumer_counts["unverified"]
+    assert consumer_counts["mismatched_blocks"] == 0
 
 
 @_NEEDS_TRITON
@@ -750,6 +833,12 @@ def test_prefix_hit_verifies_only_loaded_blocks(
     received = {request.request_id: transfer.sent} if transfer.sent else None
     engine_outputs = consumer.finish_step(output, {request.request_id}, received)
     assert _error_ids(engine_outputs) == (set() if verified else {request.request_id})
+    counts = consumer.checksum_counts()
+    if verified:
+        assert counts["loads"] == {"verified": 1}
+    else:
+        assert counts["loads"] == {"unverified": 1}
+        assert counts["unverified"] == {"unaligned_start": 1}
 
 
 @_NEEDS_TRITON
@@ -779,6 +868,7 @@ def test_partial_producer_coverage_is_unverified(caplog_vllm):
     engine_outputs = _load(producer, consumer, request, transfer, corrupt="stale-block")
     assert _error_ids(engine_outputs) == {request.request_id}
     assert "producer checksums do not cover all loaded blocks" in caplog_vllm.text
+    assert consumer.checksum_counts()["unverified"] == {"partial_coverage": 1}
 
 
 @_NEEDS_TRITON
@@ -814,6 +904,16 @@ def test_bad_load_follows_failure_policy(connector, fault, policy, caplog_vllm):
     )
     if fault == "corrupt":
         assert "KV checksum mismatch" in caplog_vllm.text
+    counts = consumer.checksum_counts()
+    if fault == "corrupt":
+        assert counts["loads"] == {"mismatch": 1}
+        assert counts["mismatched_blocks"] > 0
+        assert not counts["unverified"]
+    else:
+        assert counts["loads"] == {"unverified": 1}
+        reason = "missing" if fault == "no-checksums" else "invalid"
+        assert counts["unverified"] == {reason: 1}
+        assert counts["mismatched_blocks"] == 0
     if policy == "fail":
         assert _error_ids(engine_outputs) == {request.request_id}
         assert request.status == RequestStatus.FINISHED_ERROR
