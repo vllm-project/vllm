@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Define LoRA functionality mixin for model runners."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 
 import numpy as np
@@ -111,6 +111,7 @@ class LoRAModelRunnerMixin:
         mapping_type: LoRAMappingType = LoRAMappingType.LANGUAGE,
         num_sampled_tokens: np.ndarray | None = None,
         num_active_loras: int = 0,
+        lora_ids: Sequence[int] | None = None,
     ):
         """Context manager to select dummy LoRAs for capture/warmup.
 
@@ -122,6 +123,7 @@ class LoRAModelRunnerMixin:
             num_active_loras: Number of distinct active LoRAs to use.
                 - 0: No LoRA active (set up zero mappings).
                 - >0: Use exactly this many distinct LoRAs.
+            lora_ids: Map to these adapter ids instead of loading dummy ones.
 
         """
         if num_sampled_tokens is None:
@@ -157,6 +159,12 @@ class LoRAModelRunnerMixin:
                 effective_num_loras = min(num_active_loras, max_loras)
                 include_no_lora = False
 
+            ids = np.asarray(
+                lora_ids[:effective_num_loras]
+                if lora_ids is not None
+                else range(1, effective_num_loras + 1),
+                dtype=np.int32,
+            )
             # Make prompt lora mapping
             # Assign LoRA IDs cyclically to simulate a worst-case scenario.
             # LoRA IDs are 1-indexed (1 to max_loras) as required by LoRARequest.
@@ -169,18 +177,15 @@ class LoRAModelRunnerMixin:
                     # tokens, computing num_active_loras = effective_num_loras+1.
                     # No-LoRA comes last so a single-request capture still
                     # includes an adapter and launches the LoRA kernels.
-                    cycle_values = np.array(
-                        [*range(1, effective_num_loras + 1), 0],
-                        dtype=np.int32,
-                    )
+                    cycle_values = np.array([*ids, 0], dtype=np.int32)
                     prompt_lora_mapping = cycle_values[
                         np.arange(num_reqs, dtype=np.int32) % len(cycle_values)
                     ]
                 else:
                     # Use 1 to effective_num_loras (1-indexed lora IDs)
-                    prompt_lora_mapping = (
+                    prompt_lora_mapping = ids[
                         np.arange(num_reqs, dtype=np.int32) % effective_num_loras
-                    ) + 1
+                    ]
             else:
                 # No LoRA active - use 0 for all tokens (original behavior)
                 prompt_lora_mapping = np.zeros(num_reqs, dtype=np.int32)
@@ -198,7 +203,8 @@ class LoRAModelRunnerMixin:
                     lora_int_id=lora_id,
                     lora_path="/not/a/real/path",
                 )
-                for lora_id in range(1, effective_num_loras + 1)
+                for lora_id in ids.tolist()
+                if lora_ids is None
             }
 
             self._set_active_loras(

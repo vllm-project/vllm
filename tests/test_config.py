@@ -47,7 +47,12 @@ from vllm.config import (
     replace,
     update_config,
 )
-from vllm.config.compilation import CompilationMode, CUDAGraphMode, PassConfig
+from vllm.config.compilation import (
+    CompilationMode,
+    CUDAGraphMode,
+    PassConfig,
+    RuntimeCUDAGraphConfig,
+)
 from vllm.config.kernel import IrOpPriorityConfig
 from vllm.config.load import LoadConfig
 from vllm.config.mamba import MambaBackendEnum
@@ -1539,6 +1544,25 @@ def test_no_hisparse_connector_keeps_attention_config_unset(monkeypatch):
         )
     )
     assert config.attention_config.hisparse_config is None
+
+
+@pytest.mark.parametrize(
+    "runtime",
+    [
+        {"policy": "nope"},
+        {"policy": "vllm.v1.worker.gpu.cudagraph_policy.Capture"},
+        {"policy_kwargs": {"decay_steps": 8}},
+        {"policy": "frequency", "policy_kwargs": {"min_misses": 0}},
+    ],
+)
+def test_runtime_cudagraph_rejects_bad_policy(monkeypatch, runtime):
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    with pytest.raises(ValueError, match="Invalid runtime CUDA graph policy"):
+        VllmConfig(
+            compilation_config=CompilationConfig(
+                runtime_cudagraph_config=RuntimeCUDAGraphConfig(enabled=True, **runtime)
+            )
+        )
 
 
 def test_rocm_breakable_cudagraph_architecture_defaults(monkeypatch):

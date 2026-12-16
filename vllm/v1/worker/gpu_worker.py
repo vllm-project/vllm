@@ -1128,6 +1128,10 @@ class Worker(WorkerBase):
         ):
             self.model_runner._init_kv_zero_meta()
 
+    def _runtime_cudagraph_reserve(self) -> int:
+        manager = getattr(self.model_runner, "cudagraph_manager", None)
+        return manager.runtime_graph_reserve() if manager is not None else 0
+
     def extensible_kv_cache_unsupported_reason(self) -> str | None:
         # Every rank must reach the same decision: one that keeps the feature
         # would wait in the block-count all-reduces for one that dropped it.
@@ -1407,6 +1411,7 @@ class Worker(WorkerBase):
                     self.device,
                     init_free_memory=self.init_free_memory,
                     requested_memory=int(self.requested_memory),
+                    persistent_reserve_bytes=self._runtime_cudagraph_reserve(),
                 )
             )
 

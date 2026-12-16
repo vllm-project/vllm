@@ -81,9 +81,13 @@ steps:
   - vllm/config/compilation.py
   - vllm/config/vllm.py
   - vllm/compilation
+  - vllm/v1/worker/gpu/cudagraph_policy.py
   - vllm/v1/worker/gpu/cudagraph_utils.py
   - vllm/v1/worker/gpu/cudagraph_warmup.py
   - vllm/v1/worker/gpu/dp_utils.py
+  - vllm/v1/worker/gpu/lora_utils.py
+  - vllm/v1/worker/lora_model_runner_mixin.py
+  - vllm/lora/model_manager.py
   - vllm/v1/worker/encoder_cudagraph.py
   - vllm/v1/worker/encoder_cudagraph_defs.py
   - vllm/model_executor/models/encoder_cudagraph_utils.py
@@ -92,6 +96,7 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/cudagraph/test_cudagraph_dispatch.py
+    - pytest -v -s tests/v1/cudagraph/test_runtime_cudagraph.py
     - pytest -v -s tests/v1/cudagraph/test_cudagraph_mode.py
     - pytest -v -s tests/v1/cudagraph/test_breakable_cudagraph.py
     - pytest -v -s tests/v1/cudagraph/test_encoder_cudagraph.py

@@ -45,6 +45,9 @@ class _FakeCudaGraphManager:
         self._capture_mem_samples: list[int] | None = None
         self.use_breakable_cg = False
 
+    def runtime_graph_reserve(self) -> int:
+        return 0
+
     def needs_capture(self) -> bool:
         return self._needs_capture
 
