@@ -263,7 +263,7 @@ def test_qwen2_5_vl_video_fits_max_model_len(vllm_runner, model) -> None:
         enable_chunked_prefill=True,
         max_num_batched_tokens=8192,
         dtype=target_dtype,
-        limit_mm_per_prompt={"image": 0, "video": 1},
+        limit_mm_per_prompt={"image": 0, "video": {"count": 1, "num_frames": 2}},
     ) as vllm_model:
         outputs = vllm_model.generate_greedy([prompt], 8, videos=[(video, metadata)])
 

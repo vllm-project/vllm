@@ -13,7 +13,7 @@ import itertools
 import math
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from fractions import Fraction
-from functools import cache, cached_property, partial
+from functools import cache, cached_property, lru_cache, partial
 from typing import Any, cast
 
 import cv2
@@ -86,7 +86,6 @@ from vllm.transformers_utils.processors.nano_nemotron_vl import (
 from vllm.utils.torch_utils import async_tensor_h2d
 
 from .model import NemotronShortcutForCausalLM, check_sdsa_indexer_loaded
-from .sdsa import SdsaKVCacheGrouping
 
 logger = init_logger(__name__)
 
@@ -566,6 +565,39 @@ def video_prompt_token_ids(
     return token_ids
 
 
+@lru_cache(maxsize=8)
+def _markers_are_added_tokens(processor: ProcessorMixin) -> bool:
+    """Whether the image markers are added tokens with the processor's IDs.
+
+    The tokenizer splits added tokens out before its model runs, so a marker
+    always encodes as its own ID, whatever its neighbors."""
+    added = processor.tokenizer.get_added_vocab()
+    return all(
+        added.get(token) == token_id
+        for token, token_id in (
+            (processor.image_token, processor.image_token_id),
+            (processor.image_break_token, processor.image_break_token_id),
+            (processor.image_end_token, processor.image_end_token_id),
+        )
+    )
+
+
+def image_grid_token_ids(
+    processor: ProcessorMixin, height: int, width: int
+) -> list[int]:
+    """Token IDs of `processor.replace_image_token` for one image, without
+    building and tokenizing its text: one image token per merged patch, an
+    image break after each row, and an image end in place of the last break."""
+    if not _markers_are_added_tokens(processor):
+        text = processor.replace_image_token({"image_sizes": [(height, width)]}, 0)
+        return processor.tokenizer.encode(text, add_special_tokens=False)
+    multiple = processor.patch_size * processor.spatial_merge_size
+    row = [processor.image_token_id] * (width // multiple)
+    tokens = (row + [processor.image_break_token_id]) * (height // multiple)
+    tokens[-1] = processor.image_end_token_id
+    return tokens
+
+
 def profile_video_num_frames(
     seq_len: int,
     video_tokens: Callable[[int], int],
@@ -1013,11 +1045,7 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
             pixels = out_mm_kwargs["image"][item_idx]["pixel_values"].data
             assert isinstance(pixels, torch.Tensor)
             height, width = pixels.shape[-2:]
-            image_tokens = processor.replace_image_token(
-                {"image_sizes": [(height, width)]},
-                0,
-            )
-            tokens = processor.tokenizer.encode(image_tokens, add_special_tokens=False)
+            tokens = image_grid_token_ids(processor, height, width)
             return PromptUpdateDetails.select_token_id(tokens, processor.image_token_id)
 
         temporal_patch_size = cast(
@@ -1047,10 +1075,7 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
                 assert isinstance(pixels, torch.Tensor)
                 height, width = pixels.shape[-2:]
                 # A tubelet embeds as one frame's patch grid.
-                image_tokens = processor.replace_image_token(
-                    {"image_sizes": [(height, width)]}, 0
-                )
-                tubelet_tokens.append(encode(image_tokens))
+                tubelet_tokens.append(image_grid_token_ids(processor, height, width))
             tokens = video_prompt_token_ids(
                 encode, timestamps.tolist(), temporal_patch_size, tubelet_tokens
             )
@@ -1185,7 +1210,6 @@ class NemotronShortcutForConditionalGeneration(
     SupportsMultiModalPruning,
     SupportsPP,
     IsHybrid,
-    SdsaKVCacheGrouping,
 ):
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -1395,3 +1419,6 @@ class NemotronShortcutForConditionalGeneration(
         NemotronShortcutForCausalLM.get_mamba_state_shape_from_config
     )
     get_mamba_state_copy_func = NemotronShortcutForCausalLM.get_mamba_state_copy_func
+    get_packed_hybrid_block_size = (
+        NemotronShortcutForCausalLM.get_packed_hybrid_block_size
+    )
