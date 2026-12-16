@@ -87,6 +87,26 @@ of falling back to sparse MQA and labeling its timing as the requested backend.
 FP8 output comparisons also require an MHA prefill route; an automatic sparse
 MQA route reports an error instead of silently omitting output quantization.
 
+## MoE Kernel Benchmark
+
+`benchmarks/kernels/benchmark_moe.py` builds synthetic experts from the model
+dimensions. It does not resolve layer targets or per-layer overrides.
+For a model with multiple grouped INT4 sizes, select the size to benchmark:
+
+```bash
+python benchmarks/kernels/benchmark_moe.py --model /path/to/model \
+  --dtype int4_w4a16 --int4-group-size 64 --tp-size 1 --batch-size 256
+```
+
+The group size must divide the hidden size and the local intermediate size.
+With `--tune`, this example saves to `int4_g64/` by default. Without
+`--int4-group-size`, the default remains the current directory.
+An explicit `--save-dir` is used as given. Choose a different directory per
+group size because INT4 filenames omit the group size.
+
+To reuse a result, set `VLLM_TUNED_CONFIG_FOLDER` to its directory before
+starting the benchmark. The loader reads one directory at a time.
+
 ## Dataset Overview
 
 <style>
