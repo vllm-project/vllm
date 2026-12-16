@@ -29,7 +29,7 @@ mod state;
 
 pub use engine_state::{
     EngineSleepStateHandles, EngineSleepStateLabels, EngineStateMetrics, LoraAdapterNames,
-    LoraInfoExporter, LoraInfoLabels, SLEEP_STATES,
+    LoraInfoExporter, LoraInfoLabels, LoraLoadTransitionLabels, LoraLoadedLabels, SLEEP_STATES,
 };
 pub use kv_cache_residency::{
     KvCacheEvictionEvent, KvCacheResidencyHandles, KvCacheResidencyMetrics,
