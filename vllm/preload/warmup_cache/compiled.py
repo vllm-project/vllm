@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Compiled runtime artifact warmup cache."""
 
+import getpass
 import hashlib
 import importlib.metadata
 import os
+import tempfile
+import threading
 import time
 from collections.abc import Iterable
 from pathlib import Path
@@ -13,10 +16,13 @@ from typing import TYPE_CHECKING, Any
 import regex as re
 import torch
 
+import vllm.envs as envs
 from vllm.config.utils import hash_factors
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.preload.artifact_store import STORE_BACKENDS, ArtifactStore, artifact_key
+from vllm.preload.ipc_backends.base import StorageRecord
+from vllm.preload.transport import Seedable
 from vllm.preload.utils import is_draft_model_cacheable, warmup_runner
 from vllm.preload.warmup_cache.base import WarmupCache
 from vllm.preload.warmup_cache.common import (
@@ -24,12 +30,20 @@ from vllm.preload.warmup_cache.common import (
     _bundle,
     _install,
 )
+from vllm.preload.weight_seed.core import (
+    MOONCAKE_BACKEND,
+    WeightMover,
+    get_mover,
+    parse_seed_backend,
+)
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.preload.daemon import WeightCacheDaemon
     from vllm.preload.transport import SeedTransport
 
 logger = init_logger(__name__)
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _BUNDLE_KEY_RE = re.compile(
     artifact_key("compile_cache", "[0-9a-f]{64}", r"bundle\.tar")
 )
@@ -50,6 +64,16 @@ def _cache_roots() -> dict[str, Path]:
     }
 
 
+def _package_versions(names: Iterable[str]) -> list[str]:
+    versions = []
+    for name in names:
+        try:
+            versions.append(importlib.metadata.version(name))
+        except importlib.metadata.PackageNotFoundError:
+            versions.append("unknown")
+    return versions
+
+
 def _toolchain_factors(roots: dict[str, Path]) -> list[str]:
     """The toolchain versions that decide what the Triton root holds.
 
@@ -58,13 +82,58 @@ def _toolchain_factors(roots: dict[str, Path]) -> list[str]:
     """
     if "triton-cache" not in roots:
         return []
-    versions = []
-    for name in ("triton", "amd_aiter"):
-        try:
-            versions.append(importlib.metadata.version(name))
-        except importlib.metadata.PackageNotFoundError:
-            versions.append("unknown")
-    return versions
+    return _package_versions(("triton", "amd_aiter"))
+
+
+def _engine_cache_roots() -> dict[str, Path]:
+    """Resolve the node's compile cache roots, including library defaults.
+
+    Must be called before compilation/warmup so env vars later redirected by
+    Inductor (`TORCHINDUCTOR_CACHE_DIR`, `TRITON_CACHE_DIR`) keep their initial
+    paths.
+    """
+    home = Path.home()
+    env = os.environ.get
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = str(os.getuid())
+
+    roots: dict[str, Path] = {
+        "vllm-cache": Path(envs.VLLM_CACHE_ROOT).expanduser(),
+        "triton-cache": Path(
+            env("TRITON_CACHE_DIR") or home / ".triton" / "cache"
+        ).expanduser(),
+        "inductor-cache": Path(
+            env("TORCHINDUCTOR_CACHE_DIR")
+            or Path(tempfile.gettempdir()) / f"torchinductor_{user}"
+        ).expanduser(),
+        "torch-extensions": Path(
+            env("TORCH_EXTENSIONS_DIR") or home / ".cache" / "torch_extensions"
+        ).expanduser(),
+        "flashinfer-workspace": (
+            Path(env("FLASHINFER_WORKSPACE_BASE") or home).expanduser()
+            / ".cache"
+            / "flashinfer"
+        ),
+        "deep-gemm": Path(env("DG_JIT_CACHE_DIR") or home / ".deep_gemm").expanduser(),
+        "cuda-cache": Path(
+            env("CUDA_CACHE_PATH") or home / ".nv" / "ComputeCache"
+        ).expanduser(),
+        "tilelang-cache": Path(
+            env("TILELANG_CACHE_DIR") or home / ".tilelang" / "cache"
+        ).expanduser(),
+    }
+    for name, variable in (
+        ("cute-dsl", "CUTE_DSL_CACHE_DIR"),
+        ("flashinfer-autotune", "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR"),
+        ("flashinfer-cubins", "FLASHINFER_CUBIN_DIR"),
+        ("minfer-fmha", "MINFER_FMHA_CACHE_DIR"),
+        ("mm-sparse-attn-aot", "MM_SPARSE_ATTN_AOT_CACHE"),
+    ):
+        if value := env(variable):
+            roots[name] = Path(value).expanduser()
+    return roots
 
 
 class CompileArtifactWarmupCache(WarmupCache):
@@ -272,3 +341,234 @@ class CompileArtifactWarmupCache(WarmupCache):
             _install(bundle, self.roots)
             return
         raise RuntimeError("compiled cache bundle is missing from every shared store")
+
+
+class EngineCompileCacheSeed(Seedable):
+    """Engine-to-engine compile cache seeded over the weight mover data plane."""
+
+    kind = "engine_compile_cache"
+
+    def __init__(
+        self,
+        vllm_config: "VllmConfig",
+        *,
+        global_rank: int = 0,
+        device_index: int | None = None,
+        roots: dict[str, Path] | None = None,
+    ) -> None:
+        self.roots = dict(roots) if roots is not None else _engine_cache_roots()
+        self.cache_key = self._compute_cache_key(vllm_config, global_rank, device_index)
+        self._lock = threading.Lock()
+        self._ready = False
+        self._released = False
+        self._packed = False
+        self._buffer: torch.Tensor | None = None
+        self._mover: WeightMover | None = None
+        self._payload: dict[str, Any] | None = None
+        self._pack_thread: threading.Thread | None = None
+
+    def _compute_cache_key(
+        self,
+        vllm_config: "VllmConfig",
+        global_rank: int,
+        device_index: int | None,
+    ) -> str:
+        factors = {
+            "config": vllm_config.compile_factors(),
+            "roots": sorted(self.roots),
+            "toolchain": _package_versions(
+                ("triton", "amd_aiter", "flashinfer-python")
+            ),
+            "rank": global_rank,
+            "device": current_platform.get_device_name(device_index or 0),
+            "torch": torch.__version__,
+        }
+        return hash_factors(factors)
+
+    def _lock_path(self) -> Path | None:
+        if "vllm-cache" in self.roots:
+            return self.roots["vllm-cache"] / ".model_share_compile_cache.lock"
+        if self.roots:
+            return next(iter(self.roots.values())) / ".model_share_compile_cache.lock"
+        return None
+
+    def publish(self, *, eager: bool = False) -> None:
+        """Mark compile caches ready to serve after engine warmup finishes."""
+        with self._lock:
+            if self._released:
+                return
+            self._ready = True
+            if eager and self._pack_thread is None and not self._packed:
+                self._pack_thread = threading.Thread(
+                    target=self._ensure_packed,
+                    name="vllm-compile-cache-pack",
+                    daemon=True,
+                )
+                self._pack_thread.start()
+
+    def _ensure_packed(self) -> dict[str, Any] | None:
+        with self._lock:
+            if self._released or not self._ready:
+                return None
+            if self._packed:
+                return self._payload
+            self._packed = True
+            try:
+                bundle = _bundle(self.roots)
+            except Exception as error:
+                logger.warning(
+                    "Cannot bundle compile caches for peers; skipping: %s",
+                    error,
+                )
+                return None
+            if bundle is None:
+                return None
+            buf = torch.frombuffer(bytearray(bundle), dtype=torch.uint8)
+            mover = get_mover(MOONCAKE_BACKEND)
+            try:
+                record = StorageRecord(buf, buf.untyped_storage())
+                seed = mover.prepare_seed([record])
+            except Exception as error:
+                logger.warning(
+                    "Cannot register compile cache bundle for %s; skipping: %s",
+                    MOONCAKE_BACKEND,
+                    error,
+                )
+                return None
+            self._buffer = buf
+            self._mover = mover
+            self._payload = {
+                "version": 1,
+                "cache_key": self.cache_key,
+                "bundle_size": len(bundle),
+                "sha256": hashlib.sha256(bundle).hexdigest(),
+                "seed": seed,
+            }
+            logger.info(
+                "Published compile cache bundle (%.1f MiB) for peers",
+                len(bundle) / 2**20,
+            )
+            return self._payload
+
+    def release(self) -> None:
+        """Unregister packed buffers and stop serving compile caches."""
+        with self._lock:
+            self._released = True
+            self._ready = False
+            retained = False
+            if self._mover is not None:
+                try:
+                    self._mover.release()
+                except Exception as error:
+                    retained = True
+                    logger.warning(
+                        "Failed to release compile cache %s mover: %s",
+                        self._mover.name,
+                        error,
+                    )
+            self._payload = None
+            if not retained:
+                self._mover = None
+                self._buffer = None
+
+    def validate_remote(self, request: dict[str, Any]) -> None:
+        backend = parse_seed_backend(request.get("seed_backend", MOONCAKE_BACKEND))
+        if backend != MOONCAKE_BACKEND:
+            raise ValueError(
+                f"Seed backend {backend!r} is not supported for engine compile caches"
+            )
+
+    def request_params(self, ctx: Any = None) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "cache_key": self.cache_key,
+            "seed_backend": MOONCAKE_BACKEND,
+        }
+
+    def resolve(self, request: dict[str, Any]) -> dict[str, Any] | None:
+        version = request.get("version")
+        if isinstance(version, bool) or version != 1:
+            raise ValueError("unsupported compile cache version")
+        cache_key = request.get("cache_key")
+        if not isinstance(cache_key, str) or not _HEX64_RE.fullmatch(cache_key):
+            raise ValueError("invalid compile cache key")
+        if (
+            parse_seed_backend(request.get("seed_backend", MOONCAKE_BACKEND))
+            != MOONCAKE_BACKEND
+        ):
+            raise ValueError("unsupported compile cache seed backend")
+        if cache_key != self.cache_key:
+            return None
+        return self._ensure_packed()
+
+    def validate_payload(self, payload: Any) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("invalid compile cache descriptor")
+        version = payload.get("version")
+        if isinstance(version, bool) or version != 1:
+            raise ValueError("invalid compile cache descriptor")
+        if payload.get("cache_key") != self.cache_key:
+            raise ValueError("compile cache key mismatch")
+        size = payload.get("bundle_size")
+        if isinstance(size, int) and not isinstance(size, bool) and size > BUNDLE_LIMIT:
+            raise ValueError("compiled cache bundle is too large")
+        digest = payload.get("sha256")
+        seed = payload.get("seed")
+        if (
+            not isinstance(size, int)
+            or isinstance(size, bool)
+            or size <= 0
+            or not isinstance(digest, str)
+            or not _HEX64_RE.fullmatch(digest)
+            or not isinstance(seed, dict)
+        ):
+            raise ValueError("invalid compile cache descriptor")
+        if parse_seed_backend(seed.get("backend")) != MOONCAKE_BACKEND:
+            raise ValueError("unsupported compile cache seed backend")
+        regions = seed.get("regions")
+        if (
+            not isinstance(regions, list)
+            or len(regions) != 1
+            or not isinstance(regions[0], (list, tuple))
+            or len(regions[0]) != 2
+        ):
+            raise ValueError("invalid compile cache seed regions")
+        remote_ptr, region_size = regions[0]
+        if (
+            not isinstance(remote_ptr, int)
+            or isinstance(remote_ptr, bool)
+            or remote_ptr < 0
+            or not isinstance(region_size, int)
+            or isinstance(region_size, bool)
+            or region_size != size
+        ):
+            raise ValueError("invalid compile cache seed region")
+        session = seed.get("session")
+        if not isinstance(session, str) or not session:
+            raise ValueError("invalid compile cache seed session")
+        return {
+            "version": 1,
+            "cache_key": self.cache_key,
+            "bundle_size": size,
+            "sha256": digest,
+            "seed": seed,
+        }
+
+    def install(self, ctx: Any, payload: dict[str, Any]) -> None:
+        size = payload["bundle_size"]
+        seed = payload["seed"]
+        backend = parse_seed_backend(seed["backend"])
+        buf = torch.empty(size, dtype=torch.uint8)
+        get_mover(backend).copy_into([{"device": "cpu", "nbytes": size}], seed, [buf])
+        if hashlib.sha256(memoryview(buf.numpy())).hexdigest() != payload["sha256"]:
+            raise ValueError("compiled cache bundle checksum mismatch")
+        bundle = buf.numpy().tobytes()
+        del buf
+        installed = _install(
+            bundle, self.roots, overwrite=False, lock_path=self._lock_path()
+        )
+        logger.info(
+            "Installed %d compile cache file(s) (%.1f MiB) from peer",
+            installed,
+            size / 2**20,
+        )

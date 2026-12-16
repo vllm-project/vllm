@@ -658,6 +658,17 @@ class Worker(WorkerBase):
             )
 
         if (
+            not load_dummy_weights
+            and self.vllm_config.model_share_config is not None
+            and self.vllm_config.model_share_config.compile_cache
+            and self.vllm_config.load_config.load_format == "model_share"
+            and get_world_group().world_size > 1
+        ):
+            # Ensure node-local compile caches unpacked by rank 0 are visible
+            # before any rank starts profiling or compilation.
+            get_world_group().barrier()
+
+        if (
             self.vllm_config.load_config.release_weight_page_cache
             and not load_dummy_weights
         ):
@@ -1320,6 +1331,9 @@ class Worker(WorkerBase):
             rocm_aiter_ops.log_untuned_gemm_shapes()
 
         wait_for_async_model_load(self.model_runner.model)
+
+        if model_share_engine := getattr(self, "model_share_engine", None):
+            model_share_engine.publish_compile_cache()
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.

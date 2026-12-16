@@ -28,6 +28,8 @@ class ModelShareConfig:
     """Inline shared secret (mutually exclusive with `token_file`)."""
     fallback: bool = True
     """Fall back to disk when no peer can serve the weights."""
+    compile_cache: bool = True
+    """Synchronize compile caches with peers (best-effort)."""
 
     @field_validator("peers", mode="before")
     @classmethod

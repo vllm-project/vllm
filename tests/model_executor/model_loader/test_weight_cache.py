@@ -3027,3 +3027,438 @@ def test_mooncake_store_cross_process_e2e(tmp_path, monkeypatch):
         target = CompileArtifactWarmupCache(store_names=["mooncake"])
         target.install(None, target.validate_payload(payload))
         assert (target_dir / "kernel.cubin").read_bytes() == b"compiled-kernel"
+
+
+class _LoopbackMover:
+    """In-memory stand-in for MooncakeMover's RDMA registration and read."""
+
+    name = "mooncake"
+    supports_async = False
+
+    def __init__(self, registry: dict[int, bytes]) -> None:
+        self._registry = registry
+        self._owned: list[int] = []
+        self.released = False
+
+    def prepare_seed(self, storages) -> dict:
+        regions = []
+        for record in storages:
+            ptr = record.storage.data_ptr()
+            nbytes = record.storage.nbytes()
+            # Snapshot storage bytes keyed by pointer to emulate RDMA registration.
+            import ctypes
+
+            self._registry[ptr] = ctypes.string_at(ptr, nbytes)
+            self._owned.append(ptr)
+            regions.append([ptr, nbytes])
+        return {"backend": "mooncake", "session": "127.0.0.1:12345", "regions": regions}
+
+    def copy_into(self, storages, seed, buffers) -> None:
+        import torch
+
+        for buffer, (remote_ptr, nbytes) in zip(buffers, seed["regions"]):
+            raw = self._registry[remote_ptr]
+            assert len(raw) == nbytes
+            buffer.copy_(torch.frombuffer(bytearray(raw), dtype=torch.uint8))
+
+    def release(self) -> None:
+        for ptr in self._owned:
+            self._registry.pop(ptr, None)
+        self._owned.clear()
+        self.released = True
+
+
+def _engine_cache_env(monkeypatch, root: Path) -> None:
+    """Point every engine compile-cache env var at `root`."""
+    for var in (
+        "VLLM_CACHE_ROOT",
+        "TRITON_CACHE_DIR",
+        "TORCHINDUCTOR_CACHE_DIR",
+        "TORCH_EXTENSIONS_DIR",
+        "FLASHINFER_WORKSPACE_BASE",
+        "FLASHINFER_CUBIN_DIR",
+        "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR",
+        "DG_JIT_CACHE_DIR",
+        "CUDA_CACHE_PATH",
+        "CUTE_DSL_CACHE_DIR",
+        "TILELANG_CACHE_DIR",
+        "MINFER_FMHA_CACHE_DIR",
+        "MM_SPARSE_ATTN_AOT_CACHE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", str(root / "home"))
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(root / "vllm"))
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(root / "triton"))
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(root / "inductor"))
+    monkeypatch.setenv("CUDA_CACHE_PATH", str(root / "nv"))
+
+
+def test_engine_compile_cache_round_trip_over_transport(tmp_path, monkeypatch):
+    """Source ModelShareEngine publishes compile caches and receiver adopts them."""
+    from transformers import LlamaConfig
+
+    from vllm.config import CompilationConfig, ModelConfig, ModelShareConfig, VllmConfig
+    from vllm.preload.model_share import ModelShareEngine
+    from vllm.preload.transport import SeedConfig
+    from vllm.preload.warmup_cache import compiled as compiled_mod
+    from vllm.preload.warmup_cache.compiled import EngineCompileCacheSeed
+
+    registry: dict[int, bytes] = {}
+    movers: list[_LoopbackMover] = []
+
+    def fake_get_mover(backend, **_kwargs):
+        assert backend == "mooncake"
+        mover = _LoopbackMover(registry)
+        movers.append(mover)
+        return mover
+
+    monkeypatch.setattr(compiled_mod, "get_mover", fake_get_mover)
+
+    model_dir = tmp_path / "model"
+    LlamaConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        architectures=["LlamaForCausalLM"],
+    ).save_pretrained(model_dir)
+    model_cfg = ModelConfig(
+        model=str(model_dir), skip_tokenizer_init=True, max_model_len=128
+    )
+
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    _engine_cache_env(monkeypatch, src_root)
+    (src_root / "vllm" / "torch_compile_cache" / "h").mkdir(parents=True)
+    (src_root / "vllm" / "torch_compile_cache" / "h" / "artifact.bin").write_bytes(
+        b"vllm-compiled"
+    )
+    (src_root / "triton" / "k").mkdir(parents=True)
+    src_cubin = src_root / "triton" / "k" / "kernel.cubin"
+    src_cubin.write_bytes(b"triton-cubin")
+    (src_root / "triton" / "k" / "__grp__kernel.json").write_text(
+        json.dumps({"child_paths": {"kernel.cubin": str(src_cubin)}})
+    )
+    (src_root / "triton" / "k" / "kernel.lock").write_text("skip-me")
+    (src_root / "home" / ".cache" / "flashinfer").mkdir(parents=True)
+    (src_root / "home" / ".cache" / "flashinfer" / "jit.so").write_bytes(b"fi-jit")
+    (src_root / "home" / ".deep_gemm").mkdir(parents=True)
+    (src_root / "home" / ".deep_gemm" / "gemm.cubin").write_bytes(b"dg-cubin")
+
+    src_cfg = VllmConfig(
+        model_config=model_cfg,
+        compilation_config=CompilationConfig(mode=3),
+        model_share_config=ModelShareConfig(port=29700, token="compile-secret"),
+    )
+    source_seed = EngineCompileCacheSeed(src_cfg, global_rank=0, device_index=0)
+    source_engine = ModelShareEngine(
+        src_cfg,
+        model_cfg,
+        SeedConfig(listen=("127.0.0.1", 0), token="compile-secret"),
+        compile_cache=source_seed,
+    )
+    address = source_engine.transport.start_listener()
+    assert address is not None
+
+    try:
+        _engine_cache_env(monkeypatch, dst_root)
+        # Pre-existing local file must be preserved (not overwritten).
+        (dst_root / "triton" / "k").mkdir(parents=True)
+        (dst_root / "triton" / "k" / "existing.cubin").write_bytes(b"keep-local")
+        (dst_root / "home" / ".deep_gemm").mkdir(parents=True)
+        (dst_root / "home" / ".deep_gemm" / "gemm.cubin").write_bytes(b"local-dg")
+
+        dst_cfg = VllmConfig(
+            model_config=model_cfg,
+            compilation_config=CompilationConfig(mode=3),
+            model_share_config=ModelShareConfig(
+                peers=[f"{address[0]}:{address[1]}"], token="compile-secret"
+            ),
+        )
+        target_seed = EngineCompileCacheSeed(dst_cfg, global_rank=0, device_index=0)
+        target_engine = ModelShareEngine(
+            dst_cfg,
+            model_cfg,
+            SeedConfig(source=address, token="compile-secret"),
+            compile_cache=target_seed,
+        )
+
+        # Before source warmup finishes, adoption is a clean miss.
+        target_engine.adopt_compile_cache()
+        assert not (
+            dst_root / "vllm" / "torch_compile_cache" / "h" / "artifact.bin"
+        ).exists()
+
+        # After source publishes, receiver adopts and relocates Triton groups.
+        source_engine.publish_compile_cache()
+        target_engine.adopt_compile_cache()
+
+        assert (
+            dst_root / "vllm" / "torch_compile_cache" / "h" / "artifact.bin"
+        ).read_bytes() == b"vllm-compiled"
+        assert (
+            dst_root / "triton" / "k" / "kernel.cubin"
+        ).read_bytes() == b"triton-cubin"
+        assert not (dst_root / "triton" / "k" / "kernel.lock").exists()
+        assert (
+            dst_root / "home" / ".cache" / "flashinfer" / "jit.so"
+        ).read_bytes() == b"fi-jit"
+        assert (
+            dst_root / "home" / ".deep_gemm" / "gemm.cubin"
+        ).read_bytes() == b"local-dg"
+        assert (
+            dst_root / "triton" / "k" / "existing.cubin"
+        ).read_bytes() == b"keep-local"
+        relocated = json.loads(
+            (dst_root / "triton" / "k" / "__grp__kernel.json").read_text()
+        )
+        assert relocated["child_paths"] == {
+            "kernel.cubin": str((dst_root / "triton" / "k" / "kernel.cubin").resolve())
+        }
+
+        # Non-leader worker ranks do not issue duplicate adoption threads.
+        non_leader = ModelShareEngine(
+            dst_cfg,
+            model_cfg,
+            SeedConfig(source=address, token="compile-secret"),
+            compile_cache=target_seed,
+            local_rank=1,
+            rank_in_group=1,
+        )
+        assert non_leader._start_compile_cache_adopt() is None
+    finally:
+        source_engine.shutdown()
+
+    assert movers and movers[0].released
+    assert not registry
+
+
+def test_engine_compile_cache_mismatch_and_corrupt_graceful_fallback(
+    tmp_path, monkeypatch
+):
+    """Key mismatches, bad checksums, and dead peers degrade cleanly without error."""
+    from vllm.config import CompilationConfig, VllmConfig
+    from vllm.preload.transport import SeedConfig, SeedTransport
+    from vllm.preload.warmup_cache import compiled as compiled_mod
+    from vllm.preload.warmup_cache.compiled import EngineCompileCacheSeed
+
+    registry: dict[int, bytes] = {}
+    monkeypatch.setattr(
+        compiled_mod,
+        "get_mover",
+        lambda backend, **_kw: _LoopbackMover(registry),
+    )
+
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    _engine_cache_env(monkeypatch, src_root)
+    (src_root / "vllm").mkdir(parents=True)
+    (src_root / "vllm" / "k.bin").write_bytes(b"compiled")
+
+    source_seed = EngineCompileCacheSeed(
+        VllmConfig(compilation_config=CompilationConfig(mode=3)),
+        global_rank=0,
+        device_index=0,
+    )
+    source_seed.publish(eager=False)
+    source_transport = SeedTransport(
+        [source_seed],
+        SeedConfig(listen=("127.0.0.1", 0), token="secret"),
+    )
+    address = source_transport.start_listener()
+    assert address is not None
+
+    try:
+        _engine_cache_env(monkeypatch, dst_root)
+        # Different compilation mode -> different cache_key -> clean miss.
+        mismatched = EngineCompileCacheSeed(
+            VllmConfig(compilation_config=CompilationConfig(mode=0)),
+            global_rank=0,
+            device_index=0,
+        )
+        assert mismatched.cache_key != source_seed.cache_key
+        SeedTransport([mismatched], SeedConfig(source=address, token="secret")).adopt(
+            mismatched, None
+        )
+        assert not (dst_root / "vllm" / "k.bin").exists()
+
+        # Matching key but corrupted transfer bytes -> rejected before install.
+        matching = EngineCompileCacheSeed(
+            VllmConfig(compilation_config=CompilationConfig(mode=3)),
+            global_rank=0,
+            device_index=0,
+        )
+        payload = source_seed.resolve(matching.request_params())
+        assert payload is not None
+        ptr = payload["seed"]["regions"][0][0]
+        bad = bytearray(registry[ptr])
+        bad[0] ^= 0xFF
+        registry[ptr] = bytes(bad)
+        SeedTransport([matching], SeedConfig(source=address, token="secret")).adopt(
+            matching, None
+        )
+        assert not (dst_root / "vllm" / "k.bin").exists()
+    finally:
+        source_seed.release()
+        source_transport.close()
+
+    # Unreachable peer degrades cleanly.
+    SeedTransport(
+        [matching], SeedConfig(source=("127.0.0.1", get_open_port()), token="secret")
+    ).adopt(matching, None)
+    assert not (dst_root / "vllm" / "k.bin").exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "traversal",
+        "absolute",
+        "tar_symlink",
+        "tar_hardlink",
+        "disk_symlink_dir",
+        "disk_symlink_file",
+        "oversized_member",
+        "oversized_descriptor",
+        "unsupported_backend",
+    ],
+)
+def test_compile_cache_security_rejections(tmp_path, monkeypatch, case):
+    """Archive traversal, symlinks, hardlinks, and oversized payloads are rejected."""
+    import io
+    import tarfile
+
+    from vllm.config import VllmConfig
+    from vllm.preload.warmup_cache import common as common_mod
+    from vllm.preload.warmup_cache.common import BUNDLE_LIMIT, _install
+    from vllm.preload.warmup_cache.compiled import EngineCompileCacheSeed
+
+    target = tmp_path / "target"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    roots = {"vllm-cache": target}
+
+    if case == "oversized_descriptor":
+        seed = EngineCompileCacheSeed(VllmConfig(), roots=roots)
+        with pytest.raises(ValueError, match="bundle is too large"):
+            seed.validate_payload(
+                {
+                    "version": 1,
+                    "cache_key": seed.cache_key,
+                    "bundle_size": BUNDLE_LIMIT + 1,
+                    "sha256": "0" * 64,
+                    "seed": {
+                        "backend": "mooncake",
+                        "session": "s",
+                        "regions": [[1, BUNDLE_LIMIT + 1]],
+                    },
+                }
+            )
+        return
+
+    if case == "unsupported_backend":
+        seed = EngineCompileCacheSeed(VllmConfig(), roots=roots)
+        with pytest.raises(ValueError, match="unsupported compile cache seed backend"):
+            seed.resolve(
+                {
+                    "version": 1,
+                    "cache_key": seed.cache_key,
+                    "seed_backend": "peer_ipc",
+                }
+            )
+        with pytest.raises(ValueError, match="unsupported compile cache seed backend"):
+            seed.validate_payload(
+                {
+                    "version": 1,
+                    "cache_key": seed.cache_key,
+                    "bundle_size": 16,
+                    "sha256": "0" * 64,
+                    "seed": {"backend": "peer_ipc", "regions": [[1, 16]]},
+                }
+            )
+        return
+
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:") as tar:
+        # Include a benign file first to assert all-or-nothing rejection.
+        benign = tarfile.TarInfo("vllm-cache/benign.bin")
+        benign.size = 2
+        tar.addfile(benign, io.BytesIO(b"ok"))
+
+        if case == "traversal":
+            info = tarfile.TarInfo("vllm-cache/sub/../../escaped.bin")
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+        elif case == "absolute":
+            info = tarfile.TarInfo("vllm-cache//etc/passwd")
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+        elif case == "tar_symlink":
+            info = tarfile.TarInfo("vllm-cache/link")
+            info.type = tarfile.SYMTYPE
+            info.linkname = str(outside / "pwned")
+            tar.addfile(info)
+        elif case == "tar_hardlink":
+            info = tarfile.TarInfo("vllm-cache/hlink")
+            info.type = tarfile.LNKTYPE
+            info.linkname = "vllm-cache/benign.bin"
+            tar.addfile(info)
+        elif case == "disk_symlink_dir":
+            target.mkdir()
+            (target / "sub").symlink_to(outside)
+            info = tarfile.TarInfo("vllm-cache/sub/escaped.bin")
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+        elif case == "disk_symlink_file":
+            target.mkdir()
+            (target / "file.bin").symlink_to(outside / "pwned")
+            info = tarfile.TarInfo("vllm-cache/file.bin")
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+        elif case == "oversized_member":
+            monkeypatch.setattr(common_mod, "BUNDLE_LIMIT", 16)
+            info = tarfile.TarInfo("vllm-cache/big.bin")
+            info.size = 32
+            tar.addfile(info, io.BytesIO(b"0" * 32))
+
+    with pytest.raises(ValueError):
+        _install(out.getvalue(), roots, overwrite=False)
+    assert not (target / "benign.bin").exists()
+    assert not list(outside.iterdir())
+
+
+def test_compile_cache_concurrent_unpack_safety(tmp_path):
+    """Concurrent multi-rank unpacks serialize cleanly and never clobber."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vllm.preload.warmup_cache.common import _bundle, _install
+
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    for idx in range(20):
+        path = src / f"sub{idx % 4}" / f"kernel_{idx}.bin"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"payload-{idx}".encode() * 128)
+    bundle = _bundle({"vllm-cache": src})
+    assert bundle is not None
+
+    # Pre-seed one file that must survive concurrent unpacks untouched.
+    preexisting = dst / "sub0" / "kernel_0.bin"
+    preexisting.parent.mkdir(parents=True)
+    preexisting.write_bytes(b"preexisting-local")
+    lock_path = dst / ".model_share_compile_cache.lock"
+    barrier = threading.Barrier(8)
+
+    def worker() -> int:
+        barrier.wait()
+        return _install(
+            bundle, {"vllm-cache": dst}, overwrite=False, lock_path=lock_path
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        counts = list(pool.map(lambda _: worker(), range(8)))
+
+    assert sum(counts) == 19
+    assert preexisting.read_bytes() == b"preexisting-local"
+    for idx in range(1, 20):
+        assert (dst / f"sub{idx % 4}" / f"kernel_{idx}.bin").read_bytes() == (
+            f"payload-{idx}".encode() * 128
+        )
+    assert not list(dst.rglob("*.tmp"))
