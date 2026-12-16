@@ -931,6 +931,7 @@ def get_kv_cache_coordinator(
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            allow_partial_hash_hits=allow_partial_hash_hits,
         )
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(

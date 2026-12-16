@@ -1393,6 +1393,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
+        allow_partial_hash_hits: bool = True,
     ):
         super().__init__(
             kv_cache_config,
@@ -1439,11 +1440,13 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             unsupported = "decode context parallelism with this layout"
         # Partial hits as `HybridKVCacheCoordinator` has them: snapshots then
         # sit on hash-block boundaries inside a block.
-        self.enable_partial_hash_hits = partial_hash_hits_enabled(
-            groups,
-            hash_block_size,
-            dcp_world_size,
-            [type(manager) for manager in self.single_type_managers],
+        self.enable_partial_hash_hits = allow_partial_hash_hits and (
+            partial_hash_hits_enabled(
+                groups,
+                hash_block_size,
+                dcp_world_size,
+                [type(manager) for manager in self.single_type_managers],
+            )
         )
         alignment = (
             hash_block_size if self.enable_partial_hash_hits else scheduler_block_size
