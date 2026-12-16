@@ -102,6 +102,15 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 `vllm/models/ergo/amd/akr_attention.py`, `akr_glue.py`, `akr_spec.py` and
 `ops/moe.py`.
 
+Without `--enable-expert-parallel` the routed experts are TP-sharded (w1 by
+intermediate rows, w2 by hidden rows) and run AITER's MXFP4 stages, with the
+MXFP8 intermediate and the routed rows all-gathered on the SDMA engines on
+eager steps of 2048+ tokens. `moe_experts`, and with it `moe_router` and
+`shared_overlap`, then take the stock path; the other routes, and
+`--monokernel` on the same weights, apply as above. This trades prefill speed
+for faster decode steps at one or two requests; expert parallelism stays the
+faster choice for prefill.
+
 | Route | Replaces | Rows | Needs |
 | --- | --- | --- | --- |
 | `attn_qkv_fused` | `wqkv` GEMM, q/k RMSNorm, RoPE and KV insert in one launch | 1-512 | |

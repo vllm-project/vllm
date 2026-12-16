@@ -546,10 +546,12 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             )
         run_experts = ROUTES.on("moe_experts")
         run_fused_ep = self.use_fused_ep_prefill and ROUTES.on("moe_fused_ep")
-        if self.tp_experts or not (run_experts or run_fused_ep):
+        if not (run_experts or run_fused_ep):
             return
         moe_parallel = self.experts.routed_experts.moe_config.moe_parallel_config
-        if not isinstance(experts, ErgoAiterMxfp4Experts):
+        if self.tp_experts:
+            reason = "TP-sharded experts (no expert parallelism)"
+        elif not isinstance(experts, ErgoAiterMxfp4Experts):
             reason = f"{type(experts).__name__} experts, not AITER MXFP4"
         elif not self.mxfp8_activations:
             reason = "the routed activations resolve to BF16, not MXFP8"
