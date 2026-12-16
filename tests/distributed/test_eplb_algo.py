@@ -963,3 +963,106 @@ def test_lpt_2d_replans_when_decode_and_prefill_peak_on_different_gpus():
     for load in (decode, prefill):
         assert (_imbalance(load, old, num_gpus) == 2).all()
         assert (_imbalance(load, new, num_gpus) < 1.2).all()
+
+
+def _colocated_replicas(phy2log: np.ndarray, num_gpus: int) -> np.ndarray:
+    """Per layer, the number of replicas that share a GPU with another replica
+    of the same logical expert."""
+    per_gpu = np.sort(phy2log.reshape(phy2log.shape[0], num_gpus, -1), axis=-1)
+    return (per_gpu[..., 1:] == per_gpu[..., :-1]).sum(axis=(1, 2))
+
+
+def test_rebalance_spreads_colocated_replicas():
+    """Replicas of one expert go to different GPUs when the loads allow it.
+
+    Before the fix, both replicas of expert 0 landed on GPU 3:
+    [[1, 3, 5, 1, 2, 6, 4, 0, 7, 0, 0, 2]]. Same bug as
+    https://github.com/deepseek-ai/EPLB/issues/22.
+    """
+    weight = torch.tensor([[85, 64, 51, 27, 31, 5, 8, 2]])
+    num_gpus = 4
+
+    phy2log = DefaultEplbPolicy().rebalance_experts(
+        EplbStats(weight, 12, 1, 1, num_gpus)
+    )
+
+    expected_phy2log = torch.tensor([[1, 0, 5, 1, 2, 6, 4, 0, 7, 3, 0, 2]])
+    assert torch.equal(phy2log, expected_phy2log)
+    assert _colocated_replicas(phy2log.numpy(), num_gpus).sum() == 0
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_spread_replicas_keeps_packing_valid(seed):
+    """Spreading co-located replicas keeps a valid packing, never raises the
+    heaviest pack, and leaves rows without co-located replicas unchanged."""
+    rng = np.random.default_rng(seed)
+    num_layers, num_logical, num_physical, num_packs = 16, 64, 96, 8
+    slots_per_pack = num_physical // num_packs
+    weight = rng.zipf(1.5, (num_layers, num_logical)).astype(np.float64)
+    phy2log, logcnt = DefaultEplbPolicy.replicate_experts(weight, num_physical)
+    items = np.take_along_axis(weight / logcnt, phy2log, axis=1)
+    pack_index, rank_in_pack = DefaultEplbPolicy.balanced_packing(items, num_packs)
+
+    new_pack_index, new_rank_in_pack = DefaultEplbPolicy.spread_replicas(
+        pack_index, rank_in_pack, items, phy2log, num_packs
+    )
+
+    def placed(packs: np.ndarray, ranks: np.ndarray) -> np.ndarray:
+        out = np.empty_like(phy2log)
+        np.put_along_axis(out, packs * slots_per_pack + ranks, phy2log, axis=1)
+        return out
+
+    def max_pack_weight(packs: np.ndarray) -> np.ndarray:
+        return np.array(
+            [
+                np.bincount(packs[layer], items[layer], num_packs).max()
+                for layer in range(num_layers)
+            ]
+        )
+
+    # Every slot is used exactly once.
+    slots = new_pack_index * slots_per_pack + new_rank_in_pack
+    assert np.array_equal(
+        np.sort(slots, axis=1), np.tile(np.arange(num_physical), (num_layers, 1))
+    )
+    before = _colocated_replicas(placed(pack_index, rank_in_pack), num_packs)
+    after = _colocated_replicas(placed(new_pack_index, new_rank_in_pack), num_packs)
+    assert before.sum() > 0
+    assert np.all(after <= before) and after.sum() < before.sum()
+    assert np.all(
+        max_pack_weight(new_pack_index) <= max_pack_weight(pack_index) * (1 + 1e-9)
+    )
+    unchanged = before == 0
+    assert np.array_equal(new_pack_index[unchanged], pack_index[unchanged])
+    assert np.array_equal(new_rank_in_pack[unchanged], rank_in_pack[unchanged])
+
+
+def test_rebalance_more_replicas_than_gpus():
+    """An expert with more replicas than GPUs must share GPUs; the result is
+    still a valid placement with that expert on every GPU."""
+    weight = torch.tensor([[1000, 1, 1, 1]])
+    num_gpus = 4
+
+    phy2log = DefaultEplbPolicy().rebalance_experts(
+        EplbStats(weight, 12, 1, 1, num_gpus)
+    )
+    _, logcnt = compute_logical_maps(phy2log, weight.shape[-1])
+
+    assert logcnt[0, 0] > num_gpus
+    assert torch.all(logcnt >= 1) and logcnt.sum() == 12
+    assert torch.all((phy2log.reshape(num_gpus, -1) == 0).any(dim=-1))
+
+
+def test_hierarchical_rebalance_spreads_replicas():
+    """In the hierarchical path, replicas are spread over the GPUs of a node."""
+    generator = torch.Generator().manual_seed(0)
+    weight = torch.randint(1, 1000, (8, 64), generator=generator)
+    num_gpus = 8
+
+    phy2log = DefaultEplbPolicy().rebalance_experts(
+        EplbStats(weight, 80, 8, 2, num_gpus)
+    )
+    _, logcnt = compute_logical_maps(phy2log, weight.shape[-1])
+
+    assert torch.all(logcnt >= 1) and torch.all(logcnt.sum(dim=-1) == 80)
+    assert _colocated_replicas(phy2log.numpy(), num_gpus).sum() == 0
