@@ -1797,18 +1797,22 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
 
 @requires_qsa_kernels
 @pytest.mark.parametrize(
-    ("decode_query_len", "num_requests"),
+    ("decode_query_len", "num_requests", "max_sequence_length"),
     [
-        (1, 2),
-        (2, 2),
-        (3, 2),
-        (4, 2),
-        (4, 33),
+        (1, 2, 320),
+        (2, 2, 320),
+        (3, 2, 320),
+        (4, 2, 320),
+        (4, 33, 2560),
+        (4, 3, 2052),  # First request crosses from 512 to 513 visible blocks.
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_qsa_decode_selection_correctness(
-    decode_query_len: int, num_requests: int, dtype: torch.dtype
+    decode_query_len: int,
+    num_requests: int,
+    max_sequence_length: int,
+    dtype: torch.dtype,
 ) -> None:
     torch.manual_seed(1)
     heads, head_dim = 4, 128
@@ -1816,9 +1820,7 @@ def test_qsa_decode_selection_correctness(
     q = torch.randn(rows, heads, head_dim, device="cuda", dtype=torch.bfloat16).to(
         dtype
     )
-    page_size, pages_per_request, max_sequence_length = (
-        (16, 40, 2560) if num_requests > 32 else (4, 20, 320)
-    )
+    page_size, pages_per_request = (4, 20) if max_sequence_length == 320 else (16, 40)
     num_pages = num_requests * pages_per_request
     cache = torch.randn(
         num_pages,

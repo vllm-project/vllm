@@ -17,7 +17,7 @@ _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _DECODE_BLOCK_N = 64
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["skip_through"])
 def _qsa_mqa_paged_uniform_kernel(
     q_ptr,
     k_cache_ptr,
@@ -30,6 +30,7 @@ def _qsa_mqa_paged_uniform_kernel(
     stride_cache_token,
     stride_table_req,
     stride_logits_row,
+    skip_through,
     PAGE_SIZE: tl.constexpr,
     PAGE_TABLE_WIDTH: tl.constexpr,
     NUM_HEADS: tl.constexpr,
@@ -58,7 +59,8 @@ def _qsa_mqa_paged_uniform_kernel(
         other=0,
     )
     max_visible = tl.max(visible, axis=0)
-    if tile_start * BLOCK_N >= max_visible:
+    # Cooperative top-k emits sequential indices without reading these scores.
+    if tl.maximum(tile_start * BLOCK_N, skip_through) >= max_visible:
         return
     tile_end = tl.minimum(tile_start + TILES_PER_PROG, tl.cdiv(max_visible, BLOCK_N))
     tile_end = tl.minimum(tile_end, tl.cdiv(NUM_COLUMNS, BLOCK_N))
@@ -378,6 +380,7 @@ def warmup_qsa_mqa_paged_decode(
             k_cache.stride(1),
             page_table.stride(0),
             columns,
+            0,
             PAGE_SIZE=page_size,
             PAGE_TABLE_WIDTH=page_table_width,
             NUM_HEADS=num_heads,
@@ -573,35 +576,38 @@ def _gvr2_topk(
     )
 
 
-def _topk(
-    logits: torch.Tensor,
-    visible_blocks: torch.Tensor,
-    token_topk: int,
-    compress_ratio: int,
-    block_indices: torch.Tensor,
-    topk_workspace: torch.Tensor,
-    topk_backend: str,
-    prefill: bool,
-) -> None:
-    # gvr_2 where it can run, else the cooperative/persistent chain.
-    block_topk = token_topk // compress_ratio
+def _select_topk_backend(
+    logits: torch.Tensor, block_topk: int, topk_backend: str, prefill: bool
+) -> str:
     if use_gvr2_topk(topk_backend, block_topk, logits.shape[1]):
-        _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
-        return
-    cooperative_supported = (
+        return "flashinfer_gvr2"
+    if (
         logits.shape[0] <= 64
         and logits.stride(0) % 4 == 0
         and current_platform.has_device_capability(90)
         and not current_platform.is_device_capability_family(110)
         and not current_platform.is_device_capability_family(120)
-    )
-    # Explicit persistent forces it for decode; prefill keeps the chain.
-    use_cooperative_topk = cooperative_supported and (
-        prefill or topk_backend != "persistent"
-    )
+        and (prefill or topk_backend != "persistent")
+    ):
+        return "cooperative"
+    return "persistent"
+
+
+def _topk(
+    logits: torch.Tensor,
+    visible_blocks: torch.Tensor,
+    block_topk: int,
+    block_indices: torch.Tensor,
+    topk_workspace: torch.Tensor,
+    topk_backend: str,
+    prefill: bool,
+) -> None:
+    if topk_backend == "flashinfer_gvr2":
+        _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
+        return
     topk_op = (
         torch.ops._C.cooperative_topk
-        if use_cooperative_topk
+        if topk_backend == "cooperative"
         else torch.ops._C.persistent_topk
     )
     topk_op(
@@ -654,6 +660,8 @@ def qsa_select_paged_decode(
 
     columns = page_table.shape[1] * k_cache.shape[1]
     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
+    block_topk = token_topk // compress_ratio
+    backend = _select_topk_backend(logits, block_topk, topk_backend, prefill=False)
     tiles_per_program = _decode_tiles_per_program(num_requests, columns)
     use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
     grid = (
@@ -670,6 +678,7 @@ def qsa_select_paged_decode(
         *k_cache.stride()[:2],
         *page_table.stride()[:-1],
         *logits.stride()[:-1],
+        block_topk if backend == "cooperative" else 0,
         PAGE_SIZE=k_cache.shape[1],
         PAGE_TABLE_WIDTH=page_table.shape[1],
         NUM_HEADS=q.shape[1],
@@ -685,11 +694,10 @@ def qsa_select_paged_decode(
     _topk(
         logits,
         visible_blocks,
-        token_topk,
-        compress_ratio,
+        block_topk,
         block_indices,
         torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device),
-        topk_backend,
+        backend,
         prefill=False,
     )
 
@@ -760,14 +768,14 @@ def qsa_select_paged_prefill(
             query_offset=query_start,
             num_queries=query_end - query_start,
         )
+        block_topk = token_topk // compress_ratio
         _topk(
             logits,
             visible_blocks[query_slice],
-            token_topk,
-            compress_ratio,
+            block_topk,
             block_indices[query_slice],
             topk_workspace,
-            topk_backend,
+            _select_topk_backend(logits, block_topk, topk_backend, prefill=True),
             prefill=True,
         )
 
