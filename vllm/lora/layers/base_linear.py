@@ -308,6 +308,7 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             x = x.flatten(0, 1)
 
         output.add_(lora_result)
+        lora_result.record_stream(torch.cuda.current_stream())
 
         # Reshape the flattened output back to its original shape,
         # as some MM encoders cannot handle flattened inputs.
