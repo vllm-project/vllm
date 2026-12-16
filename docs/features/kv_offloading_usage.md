@@ -142,6 +142,15 @@ cause an OOM kill after the server becomes healthy.
 
 An engine can pass `/health` while a P2P tier is still preparing for handoff.
 
+## Process checkpoints
+
+On CUDA, `--enable-sleep-mode --checkpoint-prepare-on-startup` defers native CPU
+and multi-tier allocation until restore. Preparing a running engine releases its
+offload resources. Restore creates an empty CPU tier and starts the configured
+secondary tiers. The P2P listener's address and port must be available on the
+destination. Restore uses the background initialization settings described above.
+HiSparse checkpointing is unsupported. See the [process checkpoint APIs](../serving/online_serving/README.md#process-checkpoint-apis).
+
 ## Direct Storage Setup
 
 Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`; the only backend is `gds`, which uses NVIDIA GPUDirect Storage (cuFile) and requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.

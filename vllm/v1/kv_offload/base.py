@@ -848,6 +848,7 @@ class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
     supports_canonical_layout: ClassVar[bool] = False
+    supports_checkpoint: ClassVar[bool] = False
     STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
         StoreTrigger.ON_COMPUTE,
     )
@@ -883,6 +884,10 @@ class OffloadingSpec(ABC):
 
         """
         return ()
+
+    def verify_shutdown(self) -> None:
+        """Raise if resources still prevent a process checkpoint after shutdown."""
+        raise NotImplementedError
 
     def __init__(self, config: OffloadingConfig):
         if config.canonical_layout and not self.supports_canonical_layout:

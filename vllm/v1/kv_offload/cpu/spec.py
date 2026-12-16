@@ -55,6 +55,7 @@ def _all_workers_barrier() -> None:
 class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
+    supports_checkpoint = True
     STORE_TRIGGERS_ALLOWED = (
         StoreTrigger.ON_COMPUTE,
         StoreTrigger.ON_PREEMPTION,
@@ -269,9 +270,11 @@ class CPUOffloadingSpec(OffloadingSpec):
 
         # scheduler-side
         self._manager: OffloadingManager | None = None
+        self._scheduler_mmap: SharedOffloadRegion | None = None
 
         # worker-side
         self._worker: CPUOffloadingWorker | None = None
+        self._worker_mmap: SharedOffloadRegion | None = None
 
         self.eviction_policy: str = self.extra_config.get("eviction_policy", "lru")
         self.cache_policy_module_path: str | None = self.extra_config.get(
@@ -364,6 +367,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 populate=not self.async_init,
                 registrar=runtime,
             )
+        self._worker_mmap = mmap_region
         endpoint = LocalCPUEndpoint(
             kv_caches=kv_caches,
             blocks_per_chunk=self.blocks_per_chunk,
@@ -379,6 +383,14 @@ class CPUOffloadingSpec(OffloadingSpec):
         except Exception:
             endpoint.cleanup()
             raise
+
+    @override
+    def verify_shutdown(self) -> None:
+        # Cleanup intentionally leaves an exported buffer mapped. Capturing it
+        # would include the deleted backing file in the process image.
+        for region in (self._worker_mmap, self._scheduler_mmap):
+            if region is not None and region.mmap_obj is not None:
+                raise RuntimeError(f"{region.mmap_path} is still mapped after shutdown")
 
     @override
     def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
