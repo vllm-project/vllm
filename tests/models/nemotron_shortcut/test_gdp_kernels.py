@@ -296,10 +296,16 @@ def test_fp16_decode_replay_skips_padded_rows(width):
 
 @pytest.mark.parametrize("heads", [4, 24])
 @pytest.mark.parametrize(
-    "lengths,fp16",
-    [((1,), False), ((7, 130), False), ((64, 1, 200), False), ((1, 7, 0), True)],
+    "lengths,fp16,philox_rounds",
+    [
+        ((1,), False, 0),
+        ((7, 130), False, 0),
+        ((64, 1, 200), False, 0),
+        ((1, 7, 0), True, 7),
+        ((1, 7, 0), True, 0),
+    ],
 )
-def test_prefill_kernel_matches_recurrence(lengths, heads, fp16):
+def test_prefill_kernel_matches_recurrence(lengths, heads, fp16, philox_rounds):
     """Prefill over packed sequences of different lengths, from initial
     states, with each token's Householder steps on dim 1."""
     mixer = _mixer(heads, num_householder=3 if fp16 else 2)
@@ -335,7 +341,7 @@ def test_prefill_kernel_matches_recurrence(lengths, heads, fp16):
                 starts,
                 cu_seqlens_cpu=starts_cpu,
                 slots=(read, write),
-                philox_rounds=7,
+                philox_rounds=philox_rounds,
             )
 
         _, returned = run()
@@ -348,8 +354,9 @@ def test_prefill_kernel_matches_recurrence(lengths, heads, fp16):
         first = pool.clone()
         backing.copy_(original)
         graph.replay()
+        # Stochastic rounding draws a new seed per replay. 0 rounds to nearest.
         for slot in (1, 3):
-            assert not torch.equal(first[slot], pool[slot])
+            assert torch.equal(first[slot], pool[slot]) == (philox_rounds == 0)
         assert torch.equal(backing[::2], original[::2])
         assert torch.equal(backing[:, heads], original[:, heads])
         last = pool[write[:2]].float()
