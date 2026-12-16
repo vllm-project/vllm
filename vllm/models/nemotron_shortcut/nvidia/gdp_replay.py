@@ -547,7 +547,7 @@ class GdpReplayTrackers:
     """The replay cursors of every request, in the first GDP layer's replay
     pages, and the step's stochastic-rounding seeds, one per GDP layer."""
 
-    def __init__(self) -> None:
+    def __init__(self, layers: Sequence[str] = ()) -> None:
         self.trackers = torch.empty(4, 0, dtype=torch.int32)
         """base, hist_len, ring_bank and prev_query_len of every block, one row
         each: a [4, blocks] view of the first GDP layer's cursor state."""
@@ -564,7 +564,7 @@ class GdpReplayTrackers:
         drawn."""
         self.base_modulus = 0
         """The banked layout wraps `base` at the conv ring's row count."""
-        self.layers: list[str] = []
+        self.layers = list(layers)
         """The GDP layers sharing these trackers, in model order."""
         self._group_layers: list[str] | None = None
         """One layer per KV-cache group, the first layer's group first."""
@@ -620,10 +620,11 @@ class GdpReplayTrackers:
 
     def bind(self, conv_state: torch.Tensor, cursors: torch.Tensor) -> None:
         """Bind the first GDP layer's replay page: its conv ring `[blocks,
-        rows, channels]` and its cursor state, int32 `[blocks, 4]`. It binds at
-        start-up, and again when an extensible cache remaps after CUDA graph
-        capture. The first bind allocates the step's buffers, which captured
-        graphs hold, so a later bind must fit them."""
+        rows, channels]` and its cursor state, int32 `[blocks, 4]`. The first
+        bind allocates the step's buffers, which captured graphs hold. A rebind
+        that keeps the cursors' address and fits them (an extensible cache's
+        remap after CUDA graph capture) keeps them; any other is a new cache
+        (the real one after the memory profiler's) and starts over."""
         num_blocks, rows = conv_state.shape[:2]
         if (
             cursors.shape != (num_blocks, 4)
@@ -636,19 +637,18 @@ class GdpReplayTrackers:
             )
         if self.capacity > 0:
             if (
-                self.capacity < num_blocks
-                or self.base_modulus != rows
-                or cursors.data_ptr() != self.trackers.data_ptr()
-                or cursors.stride(0) != self.trackers.stride(1)
+                self.capacity >= num_blocks
+                and self.base_modulus == rows
+                and cursors.data_ptr() == self.trackers.data_ptr()
+                and cursors.stride(0) == self.trackers.stride(1)
             ):
-                raise RuntimeError(
-                    f"GDP replay trackers hold {self.capacity} blocks of "
-                    f"{self.base_modulus} conv rows; a rebind to {num_blocks} "
-                    f"blocks of {rows} rows, or of cursors at another address, "
-                    "would drop the ones captured graphs and live requests hold"
-                )
-            self._bind_cursors(cursors)
-            return
+                self._bind_cursors(cursors)
+                return
+            # Layers may bind their pools before the first layer binds this;
+            # `bind_pools` drops what was built from pools that moved.
+            pools = self.pools
+            self.__init__(self.layers)  # type: ignore[misc]
+            self.pools = pools
 
         device = conv_state.device
         self._bind_cursors(cursors)
@@ -1095,7 +1095,7 @@ class GdpReplayTrackers:
         selection = [buffers[name] for name in ("src", "dst", "ring_start", "prefix")]
         options = dict(
             num_heads=state.size(1),
-            hist_slots=k_ring.size(2),
+            hist_slots=k_ring.size(3),
             conv_rows=conv_state.size(1),
             state_dtype=state.dtype,
             hist_layout="banked",

@@ -152,11 +152,11 @@ def gdp_replay_conv_rows(tokens: int) -> int:
 
 
 def gdp_replay_ring_slots(tokens: int) -> int:
-    """K / U / g ring slots for steps of up to `tokens` tokens in the banked
-    layout: two banks of 8 + T (FlashInfer's `gdp_conv_replay_decode.hist_slots`)."""
+    """K / U / g ring slots per bank for steps of up to `tokens` tokens: 8 + T
+    (FlashInfer's `gdp_conv_replay_decode.hist_slots`)."""
     if tokens not in _GDP_REPLAY_CONV_ROWS:
         raise ValueError(f"GDP replay runs 1..8 tokens per step; got {tokens}")
-    return 2 * (8 + tokens)
+    return 8 + tokens
 
 
 def gdp_replay_state_dtype(
@@ -199,9 +199,9 @@ def gdp_replay_state_shape(
 ) -> tuple[
     tuple[int, int],
     tuple[int, int, int],
-    tuple[int, int, int, int],
-    tuple[int, int, int, int],
-    tuple[int, int],
+    tuple[int, int, int, int, int],
+    tuple[int, int, int, int, int],
+    tuple[int, int, int],
     tuple[int],
 ]:
     """The page of FlashInfer's `gdp_conv_replay`, one block per request:
@@ -209,9 +209,10 @@ def gdp_replay_state_shape(
     0. conv ring `(R_c, conv_dim)`, token-major; the op indexes it itself.
     1. checkpoint `(heads, head_v_dim, head_k_dim)`: the state at the last
        flush, not the current state.
-    2. K ring `(heads, R, num_householder, head_k_dim)`.
-    3. U ring `(heads, R, num_householder, head_v_dim)`.
-    4. g ring `(heads, R)`.
+    2. K ring `(heads, 2, S, num_householder, head_k_dim)`: two banks of S
+       slots.
+    3. U ring `(heads, 2, S, num_householder, head_v_dim)`.
+    4. g ring `(heads, 2, S)`.
     5. cursors `(4,)`: the request's replay cursors (`GdpReplayTrackers`), read
        in the first GDP layer's page only, so that every copy of a block's
        page carries them.
@@ -236,9 +237,9 @@ def gdp_replay_state_shape(
     return (
         (gdp_replay_conv_rows(tokens), conv_shape[1]),
         temporal_shape,
-        (heads, ring, num_householder, head_k_dim),
-        (heads, ring, num_householder, head_v_dim),
-        (heads, ring),
+        (heads, 2, ring, num_householder, head_k_dim),
+        (heads, 2, ring, num_householder, head_v_dim),
+        (heads, 2, ring),
         (4,),
     )
 

@@ -50,6 +50,20 @@ def test_each_step_starts_without_the_last_steps_plans():
     assert trackers.step_of(group) is None
 
 
+def test_a_new_cache_binds_from_scratch():
+    """The memory profiler binds a small cache before the real one: a bind
+    elsewhere sizes the trackers for the new cache, and a rebind in place (an
+    extensible cache's remap) keeps the buffers captured graphs hold."""
+    trackers = _bound_trackers(4, 8)
+    cursors = page_cursors(NUM_BLOCKS)
+    trackers.bind(torch.zeros(NUM_BLOCKS, 8, 4), cursors)
+    assert trackers.capacity == trackers.step_slots.numel() == NUM_BLOCKS
+    step_slots = trackers.step_slots
+    trackers.bind(torch.zeros(NUM_BLOCKS - 2, 8, 4), cursors[:-2])
+    assert trackers.step_slots is step_slots
+    assert trackers.trackers.shape == (4, NUM_BLOCKS - 2)
+
+
 # --- The mixer -----------------------------------------------------------
 
 
