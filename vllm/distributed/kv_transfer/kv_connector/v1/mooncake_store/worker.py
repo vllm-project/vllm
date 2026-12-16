@@ -41,6 +41,7 @@ from vllm.distributed import (
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKey,
+    KVKeys,
     LookupResult,
     StoreLoadJob,
 )
@@ -1402,11 +1403,20 @@ class KVCacheStoreRecvingThread(KVTransferThread):
 
     def _load_request(self, job: StoreLoadJob):
         req_id = job.request_id
-        keys_by_group: dict[int, list[tuple[KVKey, int]]] = {}
-        for key, block_id in zip(job.keys, job.block_ids, strict=True):
-            keys_by_group.setdefault(self.store_group_ids[key.group_id], []).append(
-                (key, block_id)
+        keys = job.keys
+        # Store group -> (block size, key ends, their GPU blocks).
+        keys_by_group: dict[int, tuple[int, list[int], list[int]]] = {}
+        offset = 0
+        for group_id, key_block_size, ends in zip(
+            keys.group_ids, keys.block_sizes, keys.ends
+        ):
+            keys_by_group[self.store_group_ids[group_id]] = (
+                key_block_size,
+                ends,
+                job.block_ids[offset : offset + len(ends)],
             )
+            offset += len(ends)
+        assert offset == len(job.block_ids)
 
         addr_list: list[list[int]] = []
         size_list: list[list[int]] = []
@@ -1415,30 +1425,25 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         for g_idx in sorted(keys_by_group):
             db = self.token_databases[g_idx]
             layout = db.store_layout
-            group_keys = keys_by_group[g_idx]
-            block_ids = [NULL_BLOCK_ID] * (
-                max(key.start for key, _ in group_keys) // layout.block_size + 1
-            )
+            key_block_size, ends, group_block_ids = keys_by_group[g_idx]
+            block_ids = [NULL_BLOCK_ID] * ((ends[-1] - 1) // layout.block_size + 1)
             # The keys as token ranges, each walked once: a key continues the
             # range of the key before it if that one ends on a chunk boundary
             # where this one starts, so the range's chunks are the keys'.
             ranges: list[list[int]] = []
-            for key, block_id in group_keys:
-                block_ids[key.start // layout.block_size] = block_id
-                if (
-                    ranges
-                    and ranges[-1][1] == key.start
-                    and key.start % db.chunk_size == 0
-                ):
-                    ranges[-1][1] = key.end
+            for end, block_id in zip(ends, group_block_ids, strict=True):
+                start = (end - 1) // key_block_size * key_block_size
+                block_ids[start // layout.block_size] = block_id
+                if ranges and ranges[-1][1] == start and start % db.chunk_size == 0:
+                    ranges[-1][1] = end
                 else:
-                    ranges.append([key.start, key.end])
+                    ranges.append([start, end])
             # Each key's KV, as Store chunks keyed by the hash at the chunk's end.
             chunks: list[tuple[int, int]] = []
             shards: list[StoreShardId] = []
             for range_start, range_end in ranges:
                 for start, end, block_hash in db.process_tokens(
-                    range_end, job.block_hashes, range_start
+                    range_end, keys.block_hashes, range_start
                 ):
                     for store_shard_id in layout.local_shard_ids:
                         key_list.append(layout.key_for(store_shard_id, block_hash))
@@ -2829,7 +2834,7 @@ RESET_TIMEOUT_S = 60.0
 class LookupState(Generic[_T]):
     future: Future[list[_T]]
     # The keys asked, as `_query` identifies them.
-    signature: tuple[int, KVKey | None] | tuple[KVKey, ...]
+    signature: tuple[int, KVKey | None] | KVKeys
     deadline: float
     # Freshness runs from when the RPC returned, not when it was queued.
     completed_at: float | None = None
@@ -2848,7 +2853,7 @@ _LOOKUP_ANSWERS = (LookupResult.MISS, LookupResult.HIT)
 _LEASE_ANSWERS = (False, True)
 
 
-def _lookup_signature(keys: Sequence[KVKey]) -> tuple[int, KVKey | None]:
+def _lookup_signature(keys: KVKeys) -> tuple[int, KVKey | None]:
     # A lookup asks every candidate key of the request, in the order of its
     # chained hashes: the last one identifies them.
     return len(keys), keys[-1] if keys else None
@@ -2926,10 +2931,9 @@ class LookupKeyClient:
                 continue
 
     @staticmethod
-    def _frames(
-        keys: Sequence[KVKey], block_hashes: Sequence[BlockHash], mode: bytes
-    ) -> tuple[bytes, ...]:
+    def _frames(keys: KVKeys, mode: bytes) -> tuple[bytes, ...]:
         # Built on the caller's thread: the request's hashes may change later.
+        block_hashes = keys.block_hashes
         hash_len = len(block_hashes[0]) if block_hashes else 0
         return (
             PRESENCE_MSG,
@@ -2954,8 +2958,7 @@ class LookupKeyClient:
         self,
         states: dict[str, LookupState[_T]],
         req_id: str,
-        keys: Sequence[KVKey],
-        block_hashes: Sequence[BlockHash],
+        keys: KVKeys,
         mode: bytes,
         answers: tuple[_T, _T],
         non_block: bool,
@@ -2965,7 +2968,7 @@ class LookupKeyClient:
         lease = mode == LEASE_MODE
         # A lease asks for the keys of one planned load; two plans may share
         # their count and last key, so only all of them identify it.
-        signature = tuple(keys) if lease else _lookup_signature(keys)
+        signature = keys if lease else _lookup_signature(keys)
         breaker = self.lease_breaker if lease else self.circuit_breaker
         state = states.get(req_id)
         # A blocking call asks rank 0 again; an async answer is reused until
@@ -2989,7 +2992,7 @@ class LookupKeyClient:
             state = LookupState(
                 future=self.executor.submit(
                     self._lookup,
-                    self._frames(keys, block_hashes, mode),
+                    self._frames(keys, mode),
                     len(keys),
                     answers,
                     deadline,
@@ -3024,8 +3027,7 @@ class LookupKeyClient:
     def lookup(
         self,
         req_id: str,
-        keys: Sequence[KVKey],
-        block_hashes: Sequence[BlockHash],
+        keys: KVKeys,
         mode: bytes,
         non_block: bool = False,
     ) -> list[LookupResult] | None:
@@ -3035,21 +3037,11 @@ class LookupKeyClient:
         which is then returned again until it expires, the keys change, or
         `discard()`. A failed or expired lookup answers MISS for every key."""
         return self._query(
-            self._lookups,
-            req_id,
-            keys,
-            block_hashes,
-            mode,
-            _LOOKUP_ANSWERS,
-            non_block,
+            self._lookups, req_id, keys, mode, _LOOKUP_ANSWERS, non_block
         )
 
     def lease(
-        self,
-        req_id: str,
-        keys: Sequence[KVKey],
-        block_hashes: Sequence[BlockHash],
-        non_block: bool = False,
+        self, req_id: str, keys: KVKeys, non_block: bool = False
     ) -> list[bool] | None:
         """Lease `keys` for a load and answer which the store still holds, as
         `lookup` answers. Without `non_block`, it waits within the deadline of
@@ -3061,20 +3053,13 @@ class LookupKeyClient:
             self._leases,
             req_id,
             keys,
-            block_hashes,
             LEASE_MODE,
             _LEASE_ANSWERS,
             non_block,
             deadline,
         )
 
-    def prefetch(
-        self,
-        req_id: str,
-        keys: Callable[[], Sequence[KVKey]],
-        block_hashes: Sequence[BlockHash],
-        mode: bytes,
-    ) -> bool:
+    def prefetch(self, req_id: str, keys: Callable[[], KVKeys], mode: bytes) -> bool:
         """Start a lookup of `keys()` for a newly added request; a later
         lookup(req_id) reuses it. At most `lookup_prefetch_limit` prefetches are
         in flight, and none while a breaker is open; otherwise returns False
@@ -3097,7 +3082,7 @@ class LookupKeyClient:
             deadline = time.monotonic() + self._lookup_timeout_s
             future = self.executor.submit(
                 self._lookup,
-                self._frames(lookup_keys, block_hashes, mode),
+                self._frames(lookup_keys, mode),
                 len(lookup_keys),
                 _LOOKUP_ANSWERS,
                 deadline,

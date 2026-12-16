@@ -6,7 +6,7 @@ from math import lcm
 import pytest
 import torch
 
-from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
+from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKeys
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (  # noqa: E501
     MooncakeStoreCoordinator,
 )
@@ -68,7 +68,7 @@ def _make_coord(
 
 def _planned_load(
     groups, hash_block_size, store_masks, token_len
-) -> tuple[int, list[KVKey]]:
+) -> tuple[int, KVKeys]:
     """The hit core plans for a `token_len`-token prefix over the blocks the
     store masks saved, and the keys it loads."""
     saved = {

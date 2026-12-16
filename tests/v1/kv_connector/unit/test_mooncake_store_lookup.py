@@ -12,7 +12,7 @@ import zmq
 
 from vllm.config import DeviceConfig, KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
-    KVKey,
+    KVKeys,
     LookupResult,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import CircuitBreaker
@@ -27,7 +27,7 @@ pytestmark = pytest.mark.cpu_test
 
 LOOKUP_TIMEOUT_S = 0.5
 HASHES = [BlockHash(bytes([i]) * 32) for i in range(2)]
-KEYS = [KVKey(0, 16 * i, 16 * (i + 1), HASHES[i]) for i in range(2)]
+KEYS = KVKeys((0,), (16,), ([16, 32],), HASHES, 16)
 # Answers for a 32-token hit, a 16-token hit and a miss.
 HIT_32, HIT_16, MISS = [True, True], [True, False], [False, False]
 
@@ -72,7 +72,7 @@ def lookup_service(
 def _lookup(
     client: worker.LookupKeyClient, req_id: str, non_block: bool = False
 ) -> list[bool] | None:
-    results = client.lookup(req_id, KEYS, HASHES, LOOKUP_MODE, non_block=non_block)
+    results = client.lookup(req_id, KEYS, LOOKUP_MODE, non_block=non_block)
     return None if results is None else [r is LookupResult.HIT for r in results]
 
 
@@ -80,7 +80,7 @@ def _resolve_lookup(
     client: worker.LookupKeyClient, req_id: str, mode: str
 ) -> list[bool]:
     if mode == "prefetch":
-        assert client.prefetch(req_id, lambda: KEYS, HASHES, LOOKUP_MODE)
+        assert client.prefetch(req_id, lambda: KEYS, LOOKUP_MODE)
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         result = _lookup(client, req_id, non_block=mode != "blocking")

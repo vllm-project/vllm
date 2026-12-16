@@ -37,7 +37,7 @@ from typing import TypeVar
 
 import numpy as np
 
-from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
+from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKeys
 
 # Request message-type tags. Frame 0 of every request.
 PRESENCE_MSG: bytes = b"presence"
@@ -59,10 +59,16 @@ _KEY_DTYPE = np.dtype(">u4")
 _T = TypeVar("_T")
 
 
-def encode_keys(keys: Sequence[KVKey]) -> bytes:
-    return np.array(
-        [(key.group_id, key.start, key.end) for key in keys], dtype=_KEY_DTYPE
-    ).tobytes()
+def encode_keys(keys: KVKeys) -> bytes:
+    rows = np.empty((len(keys), 3), dtype=_KEY_DTYPE)
+    row = 0
+    for group_id, block_size, ends in zip(keys.group_ids, keys.block_sizes, keys.ends):
+        end = np.array(ends, dtype=np.int64)
+        rows[row : row + len(ends), 0] = group_id
+        rows[row : row + len(ends), 1] = (end - 1) // block_size * block_size
+        rows[row : row + len(ends), 2] = end
+        row += len(ends)
+    return rows.tobytes()
 
 
 def decode_keys(payload: bytes | memoryview) -> np.ndarray:

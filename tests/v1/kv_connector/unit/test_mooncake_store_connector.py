@@ -3,6 +3,7 @@
 
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -22,7 +23,7 @@ from vllm.config import KVEventsConfig, set_current_vllm_config
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
-    KVKey,
+    KVKeys,
     LookupResult,
 )
 from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
@@ -799,9 +800,16 @@ def test_scheduler_reset_store_handles_rpc_exception():
 _HASHES = [BlockHash(bytes([i]) * 32) for i in range(8)]
 
 
-def _keys(num_tokens: int = 48) -> list[KVKey]:
+def _keys(num_tokens: int = 48) -> KVKeys:
     """One key per 16-token block of a `num_tokens`-token prompt."""
-    return [KVKey(0, 16 * i, 16 * (i + 1), _HASHES[i]) for i in range(num_tokens // 16)]
+    num_blocks = num_tokens // 16
+    return KVKeys(
+        (0,),
+        (16,),
+        ([16 * (i + 1) for i in range(num_blocks)],),
+        _HASHES[:num_blocks],
+        16,
+    )
 
 
 # Rank 0's answer for three keys: the first two present.
@@ -834,7 +842,7 @@ def test_lookup_key_client_lookup_sends_tagged_keys():
 
     # Blocking lookup (non_block defaults to False) runs on the executor and
     # returns the answer per key.
-    assert client.lookup("req0", _keys(), _HASHES[:3], protocol.LOOKUP_MODE) == _FOUND
+    assert client.lookup("req0", _keys(), protocol.LOOKUP_MODE) == _FOUND
 
     sent_frames = fake_socket.send_multipart.call_args[0][0]
     assert sent_frames[0] == protocol.PRESENCE_MSG
@@ -872,11 +880,11 @@ def test_lookup_key_client_reset_uses_typed_protocol():
 def _lookup_non_block(client, req_id, keys=None):
     """One non-blocking lookup of `keys`, by default those of `_keys()`."""
     keys = _keys() if keys is None else keys
-    return client.lookup(req_id, keys, _HASHES, protocol.LOOKUP_MODE, non_block=True)
+    return client.lookup(req_id, keys, protocol.LOOKUP_MODE, non_block=True)
 
 
 def _prefetch(client, req_id, keys=_keys) -> bool:
-    return client.prefetch(req_id, keys, _HASHES, protocol.LOOKUP_MODE)
+    return client.prefetch(req_id, keys, protocol.LOOKUP_MODE)
 
 
 def _poll_lookup(client, req_id, timeout=5.0):
@@ -1063,7 +1071,7 @@ def test_lookup_waits_for_current_reply_after_stale_reply(reply_ready):
     sock.poll.side_effect = [zmq.POLLOUT, zmq.POLLIN, zmq.POLLIN if reply_ready else 0]
     sock.recv.side_effect = [zmq.Again(), _PRESENT]
     try:
-        assert client.lookup("req", _keys(), _HASHES[:3], protocol.LOOKUP_MODE) == (
+        assert client.lookup("req", _keys(), protocol.LOOKUP_MODE) == (
             _FOUND if reply_ready else [LookupResult.MISS] * 3
         )
         assert sock.send_multipart.call_count == 1
@@ -1071,7 +1079,7 @@ def test_lookup_waits_for_current_reply_after_stale_reply(reply_ready):
         client.close()
 
 
-def _unbuilt_keys() -> list[KVKey]:
+def _unbuilt_keys() -> KVKeys:
     raise AssertionError("keys built for a prefetch that cannot start")
 
 
@@ -1133,7 +1141,8 @@ def test_lookup_client_refreshes_changed_or_expired_query(monkeypatch, change):
             if change == "tokens":
                 keys = _keys(64)
             elif change == "hash":
-                keys = [*keys[:-1], KVKey(0, 32, 48, BlockHash(b"different-tail"))]
+                tail = BlockHash(b"different-tail")
+                keys = replace(keys, block_hashes=[*keys.block_hashes[:-1], tail])
             else:
                 clock[0] = 3.0
 
@@ -1276,21 +1285,21 @@ def _lookup_store(
     return MooncakeKVStore(vllm_config, client), client, mock_make_socket.return_value
 
 
-def _answered_lookup(store: MooncakeKVStore, keys: list[KVKey]) -> list[LookupResult]:
+def _answered_lookup(store: MooncakeKVStore, keys: KVKeys) -> list[LookupResult]:
     """Poll the store until rank 0 has answered the lookup."""
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
-        results = store.lookup("r1", keys, _HASHES[:3])
+        results = store.lookup("r1", keys)
         if results is not None:
             return list(results)
         time.sleep(0.005)
     raise AssertionError("lookup remained pending")
 
 
-def _answered_lease(store: MooncakeKVStore, keys: list[KVKey]) -> list[bool]:
+def _answered_lease(store: MooncakeKVStore, keys: KVKeys) -> list[bool]:
     """Poll the store until rank 0 has answered the lease of `keys`."""
     deadline = time.monotonic() + 5.0
-    while (kept := store.prepare_load("r1", keys, _HASHES[:4])) is None:
+    while (kept := store.prepare_load("r1", keys)) is None:
         assert time.monotonic() < deadline, "lease remained pending"
         time.sleep(0.005)
     return list(kept)
@@ -1309,17 +1318,17 @@ def test_store_answers_pending_until_the_lookup_arrives():
     gate = threading.Event()
     sock.recv.side_effect = _gated_recv(gate)
 
-    assert store.lookup("r1", _keys(), _HASHES[:3]) is None
+    assert store.lookup("r1", _keys()) is None
     gate.set()
     assert _answered_lookup(store, _keys()) == [
         LookupResult.HIT,
         LookupResult.HIT,
         LookupResult.MISS,
     ]
-    answer = store.lookup("r1", _keys(), _HASHES[:3])
-    assert store.lookup("r1", _keys(), _HASHES[:3]) is answer
+    answer = store.lookup("r1", _keys())
+    assert store.lookup("r1", _keys()) is answer
     assert _sent_mode_and_keys(sock)[0] == protocol.LOOKUP_MODE
-    assert store.prepare_load("r1", _keys(32), _HASHES[:3]) == [True, True]
+    assert store.prepare_load("r1", _keys(32)) == [True, True]
     assert sock.send_multipart.call_count == 1
     client.close()
 
@@ -1339,7 +1348,7 @@ def test_selective_lease_reports_which_planned_keys_it_kept(monkeypatch):
 
     gate = threading.Event()
     sock.recv.side_effect = _gated_recv(gate, protocol.encode_presence([True, False]))
-    assert store.prepare_load("r1", _keys(32), _HASHES[:3]) is None
+    assert store.prepare_load("r1", _keys(32)) is None
     gate.set()
     assert _answered_lease(store, _keys(32)) == [True, False]
     assert _sent_mode_and_keys(sock) == (protocol.LEASE_MODE, [[0, 0, 16], [0, 16, 32]])
@@ -1366,8 +1375,8 @@ def test_blocking_probe_and_lease_share_the_lookup_timeout(monkeypatch):
 
     sock.poll.side_effect = poll
     try:
-        assert store.lookup("r1", _keys(), _HASHES[:3]) == [LookupResult.HIT] * 3
-        assert store.prepare_load("r1", _keys(32), _HASHES[:3]) == [False, False]
+        assert store.lookup("r1", _keys()) == [LookupResult.HIT] * 3
+        assert store.prepare_load("r1", _keys(32)) == [False, False]
         assert clock[0] == pytest.approx(1.0)
     finally:
         client.close()
@@ -1389,10 +1398,10 @@ def test_failing_leases_skip_lookups_as_failing_lookups_do(monkeypatch):
     sock.recv.side_effect = recv
     try:
         for _ in range(worker.LOOKUP_BREAKER_FAILURE_THRESHOLD):
-            assert store.lookup("r1", _keys(), _HASHES[:3]) == [LookupResult.HIT] * 3
-            assert store.prepare_load("r1", _keys(32), _HASHES[:3]) == [False, False]
+            assert store.lookup("r1", _keys()) == [LookupResult.HIT] * 3
+            assert store.prepare_load("r1", _keys(32)) == [False, False]
         num_sent = sock.send_multipart.call_count
-        assert store.lookup("r1", _keys(), _HASHES[:3]) == [LookupResult.MISS] * 3
+        assert store.lookup("r1", _keys()) == [LookupResult.MISS] * 3
         assert sock.send_multipart.call_count == num_sent
     finally:
         client.close()
@@ -1408,7 +1417,7 @@ def test_async_lease_answer_is_reused_as_a_lookup_answer_is(monkeypatch):
     _answer_every_key(sock)
     try:
         assert _answered_lease(store, _keys(32)) == [True, True]
-        assert store.prepare_load("r1", _keys(32), _HASHES[:4]) == [True, True]
+        assert store.prepare_load("r1", _keys(32)) == [True, True]
         assert sock.send_multipart.call_count == 1
     finally:
         client.close()
@@ -1427,12 +1436,10 @@ def test_lease_answer_is_reused_only_for_the_same_keys(monkeypatch):
         return protocol.encode_presence([row != [0, 32, 48] for row in rows.tolist()])
 
     sock.recv.side_effect = recv
-    first = [
-        KVKey(0, 0, 32, _HASHES[1]),
-        KVKey(0, 32, 48, _HASHES[2]),
-        KVKey(1, 32, 48, _HASHES[2]),
-    ]
-    second = [first[0], KVKey(0, 32, 64, _HASHES[3]), first[2]]
+    # Keys (0, 0, 32), (0, 32, 48), (1, 32, 48), then (0, 32, 64) in place of
+    # the second.
+    first = KVKeys((0, 1), (32, 32), ([32, 48], [48]), _HASHES[:4], 16)
+    second = KVKeys((0, 1), (32, 32), ([32, 64], [48]), _HASHES[:4], 16)
     try:
         assert _answered_lease(store, first) == [True, False, True]
         assert _answered_lease(store, second) == [True, True, True]
@@ -1453,7 +1460,7 @@ def test_protocol_tags_are_distinct_and_non_empty():
 
 
 def test_presence_round_trip_keeps_keys_and_answers():
-    keys = [KVKey(1, 32, 40, _HASHES[4]), KVKey(0, 0, 16, _HASHES[0])]
+    keys = KVKeys((1, 0), (16, 16), ([40], [16]), _HASHES, 8)
     assert protocol.decode_keys(protocol.encode_keys(keys)).tolist() == [
         [1, 32, 40],
         [0, 0, 16],

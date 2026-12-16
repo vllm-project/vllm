@@ -244,20 +244,19 @@ class _WorkerLookupClient:
     def __init__(self, worker):
         self.worker = worker
 
-    def _presence(self, keys, block_hashes, mode, answers):
+    def _presence(self, keys, mode, answers):
         rows = [(key.group_id, key.start, key.end) for key in keys]
-        present = self.worker.key_presence(rows, block_hashes, mode)
+        present = self.worker.key_presence(rows, keys.block_hashes, mode)
         # The client answers a failed lookup as a miss for every key.
         if present is None:
             return [answers[0]] * len(keys)
         return [answers[held] for held in present]
 
-    def lookup(self, req_id, keys, block_hashes, mode, non_block=False):
-        answers = (LookupResult.MISS, LookupResult.HIT)
-        return self._presence(keys, block_hashes, mode, answers)
+    def lookup(self, req_id, keys, mode, non_block=False):
+        return self._presence(keys, mode, (LookupResult.MISS, LookupResult.HIT))
 
-    def lease(self, req_id, keys, block_hashes, non_block=False):
-        return self._presence(keys, block_hashes, LEASE_MODE, (False, True))
+    def lease(self, req_id, keys, non_block=False):
+        return self._presence(keys, LEASE_MODE, (False, True))
 
     def discard(self, req_id):
         pass

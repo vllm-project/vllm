@@ -40,7 +40,7 @@ from tests.v1.kv_connector.unit.utils import (
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
-    KVKey,
+    KVKeys,
     StoreLoadJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -331,9 +331,14 @@ def _make_load_req(
     num_blocks = token_len // 16
     return StoreLoadJob(
         req_id,
-        [KVKey(0, i * 16, (i + 1) * 16, hashes[i]) for i in range(num_blocks)],
+        KVKeys(
+            (0,),
+            (16,),
+            ([(i + 1) * 16 for i in range(num_blocks)],),
+            hashes[:num_blocks],
+            16,
+        ),
         list(range(num_blocks)),
-        hashes[:num_blocks],
     )
 
 
@@ -2624,12 +2629,15 @@ def test_recv_thread_reads_the_store_chunks_of_each_key():
     )
     thread.request_queue = _TestRequestQueue()
     hashes = [BlockHash(f"h{i}".encode()) for i in range(20)]
-    keys = [
-        KVKey(0, start, end, hashes[end // 4 - 1])
-        for start, end in [(0, 16), (16, 32), (32, 44), (64, 80)]
+    keys = KVKeys((0,), (16,), ([16, 32, 44, 80],), hashes, 4)
+    assert [(key.start, key.end) for key in keys] == [
+        (0, 16),
+        (16, 32),
+        (32, 44),
+        (64, 80),
     ]
 
-    thread._handle_request(StoreLoadJob("req", keys, [1, 2, 3, 5], hashes))
+    thread._handle_request(StoreLoadJob("req", keys, [1, 2, 3, 5]))
 
     assert store.batch_get_into_multi_buffers.call_args.args[0] == [
         db.store_layout.key_for(0, chunk_hash)

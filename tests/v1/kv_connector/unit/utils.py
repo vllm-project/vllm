@@ -797,12 +797,12 @@ class HeldKeysStore(KVStoreConnector):
         self.discarded: list[str] = []
         self._loads: list[StoreLoadJob] = []
 
-    def prefetch(self, request_id, keys, block_hashes):
+    def prefetch(self, request_id, keys):
         if self.prefetches:
             keys()
         return self.prefetches
 
-    def lookup(self, request_id, keys, block_hashes):
+    def lookup(self, request_id, keys):
         self.asked = [(key.group_id, key.start, key.end) for key in keys]
         if self.pending:
             return None
@@ -813,7 +813,7 @@ class HeldKeysStore(KVStoreConnector):
             for key in keys
         ]
 
-    def prepare_load(self, request_id, keys, block_hashes):
+    def prepare_load(self, request_id, keys):
         evicted = self.evictions.pop(0) if self.evictions else set()
         if evicted is None:
             return None

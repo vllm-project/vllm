@@ -7,7 +7,7 @@ from collections.abc import Callable, Sequence
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
-    KVKey,
+    KVKeys,
     KVStoreConnector,
     LookupResult,
     StoreLoadJob,
@@ -19,7 +19,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
 )
-from vllm.v1.core.kv_cache_utils import BlockHash
 
 
 class MooncakeKVStore(KVStoreConnector):
@@ -43,42 +42,21 @@ class MooncakeKVStore(KVStoreConnector):
         )
         self._loads: list[StoreLoadJob] = []
 
-    def prefetch(
-        self,
-        request_id: str,
-        keys: Callable[[], Sequence[KVKey]],
-        block_hashes: Sequence[BlockHash],
-    ) -> bool:
+    def prefetch(self, request_id: str, keys: Callable[[], KVKeys]) -> bool:
         return self._non_block and self._client.prefetch(
-            request_id, keys, block_hashes, self._lookup_mode
+            request_id, keys, self._lookup_mode
         )
 
-    def lookup(
-        self,
-        request_id: str,
-        keys: Sequence[KVKey],
-        block_hashes: Sequence[BlockHash],
-    ) -> Sequence[LookupResult] | None:
+    def lookup(self, request_id: str, keys: KVKeys) -> Sequence[LookupResult] | None:
         return self._client.lookup(
-            request_id,
-            keys,
-            block_hashes,
-            self._lookup_mode,
-            non_block=self._non_block,
+            request_id, keys, self._lookup_mode, non_block=self._non_block
         )
 
-    def prepare_load(
-        self,
-        request_id: str,
-        keys: Sequence[KVKey],
-        block_hashes: Sequence[BlockHash],
-    ) -> Sequence[bool] | None:
+    def prepare_load(self, request_id: str, keys: KVKeys) -> Sequence[bool] | None:
         if self._lookup_mode == LOOKUP_MODE:
             # The lookup already leased the keys.
             return [True] * len(keys)
-        return self._client.lease(
-            request_id, keys, block_hashes, non_block=self._non_block
-        )
+        return self._client.lease(request_id, keys, non_block=self._non_block)
 
     def load(self, job: StoreLoadJob) -> None:
         self._loads.append(job)

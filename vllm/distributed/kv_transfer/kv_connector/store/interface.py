@@ -10,10 +10,9 @@ never by the store.
 
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from functools import partial
-from typing import NamedTuple
+from typing import NamedTuple, overload
 
 from vllm.v1.core.kv_cache_utils import BlockHash
 
@@ -35,40 +34,66 @@ class KVKey(NamedTuple):
     block_hash: BlockHash
 
 
-@dataclass
-class StoreLoadJob:
-    """KV to copy from a store into a request's GPU blocks.
+@dataclass(frozen=True)
+class KVKeys(Sequence[KVKey]):
+    """Keys of one request, without an object per key.
 
-    `block_ids[i]` is the GPU block of `keys[i]` in its group. `block_hashes`
-    are the request's hashes for the loaded prefix, for stores that keep a
-    key's KV in several objects.
+    Group `group_ids[i]`'s keys end at the tokens `ends[i]`, in increasing
+    order; each holds the KV of the group's block, of `block_sizes[i]` tokens,
+    that holds its end. `block_hashes` are the request's chained hashes,
+    `hash_block_size` tokens each, at least up to the last key's end. Indexing
+    or iterating builds a `KVKey` per key.
     """
 
-    request_id: str
-    keys: list[KVKey]
-    block_ids: list[int]
-    block_hashes: list[BlockHash]
+    group_ids: tuple[int, ...]
+    block_sizes: tuple[int, ...]
+    ends: tuple[list[int], ...]
+    block_hashes: Sequence[BlockHash]
+    hash_block_size: int
 
-    def __reduce__(self):
-        # Pickled with every step's scheduler output: keys travel as plain
-        # tuples, which pickle without a Python call per key.
-        return _load_job, (
-            self.request_id,
-            list(map(tuple, self.keys)),
-            self.block_ids,
-            self.block_hashes,
+    def __len__(self) -> int:
+        return sum(map(len, self.ends))
+
+    @overload
+    def __getitem__(self, index: int) -> KVKey: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[KVKey]: ...
+
+    def __getitem__(self, index: int | slice) -> KVKey | list[KVKey]:
+        if isinstance(index, slice):
+            return list(self)[index]
+        if index < 0:
+            index += len(self)
+        for i, ends in enumerate(self.ends):
+            if 0 <= index < len(ends):
+                return self._key(i, ends[index])
+            index -= len(ends)
+        raise IndexError(index)
+
+    def __iter__(self) -> Iterator[KVKey]:
+        for i, ends in enumerate(self.ends):
+            for end in ends:
+                yield self._key(i, end)
+
+    def _key(self, i: int, end: int) -> KVKey:
+        block_size = self.block_sizes[i]
+        return KVKey(
+            self.group_ids[i],
+            (end - 1) // block_size * block_size,
+            end,
+            self.block_hashes[end // self.hash_block_size - 1],
         )
 
 
-def _load_job(
-    request_id: str,
-    keys: list[tuple[int, int, int, BlockHash]],
-    block_ids: list[int],
-    block_hashes: list[BlockHash],
-) -> StoreLoadJob:
-    # `KVKey._make` without a Python call per key.
-    kv_keys: list[KVKey] = list(map(partial(tuple.__new__, KVKey), keys))
-    return StoreLoadJob(request_id, kv_keys, block_ids, block_hashes)
+@dataclass
+class StoreLoadJob:
+    """KV to copy from a store into a request's GPU blocks: `block_ids[i]` is
+    the GPU block of `keys[i]` in its group."""
+
+    request_id: str
+    keys: KVKeys
+    block_ids: list[int]
 
 
 class LookupResult(enum.Enum):
@@ -82,18 +107,13 @@ class KVStoreConnector(ABC):
     """Scheduler side of a KV store.
 
     Core calls these methods on the engine thread, so scheduling waits while
-    one runs. `block_hashes` are the request's chained hashes, one per
-    `hash_block_size` tokens: a store that keeps a key's KV in several objects
+    one runs. Keys come with the request's chained hashes
+    (`KVKeys.block_hashes`): a store that keeps a key's KV in several objects
     names them by these.
     """
 
     @abstractmethod
-    def lookup(
-        self,
-        request_id: str,
-        keys: Sequence[KVKey],
-        block_hashes: Sequence[BlockHash],
-    ) -> Sequence[LookupResult] | None:
+    def lookup(self, request_id: str, keys: KVKeys) -> Sequence[LookupResult] | None:
         """Whether the store holds each of `keys`, or None while no answer is
         known yet. `keys` are those ending past the request's local hit, or all
         of the request's keys after a prefetch.
@@ -109,12 +129,7 @@ class KVStoreConnector(ABC):
         answer returned again as the same sequence lets core reuse its plan.
         """
 
-    def prefetch(
-        self,
-        request_id: str,
-        keys: Callable[[], Sequence[KVKey]],
-        block_hashes: Sequence[BlockHash],
-    ) -> bool:
+    def prefetch(self, request_id: str, keys: Callable[[], KVKeys]) -> bool:
         """Start finding the keys `keys()` builds for a request that has just
         arrived, so the answer can be ready when the request is first
         scheduled. Call `keys()` at most once, on the calling thread before
@@ -126,12 +141,7 @@ class KVStoreConnector(ABC):
         return False
 
     @abstractmethod
-    def prepare_load(
-        self,
-        request_id: str,
-        keys: Sequence[KVKey],
-        block_hashes: Sequence[BlockHash],
-    ) -> Sequence[bool] | None:
+    def prepare_load(self, request_id: str, keys: KVKeys) -> Sequence[bool] | None:
         """Keep `keys` from being evicted for their load, for as long as the store
         chooses: core does not report when the load ends.
 
