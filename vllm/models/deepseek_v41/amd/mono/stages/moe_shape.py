@@ -78,8 +78,18 @@ class RouteShape:
     tuned: bool = False  # ``MoeBuild.tuned``
 
     @property
+    def tp4_tuned(self) -> bool:
+        """The TP4 tuned build (`layer.MonoBuild.tp4_tuned`)."""
+        return self.tuned and self.tp == 4
+
+    @property
     def dims(self) -> Dims:
         return Dims(self.tp)
+
+    @property
+    def down_y(self) -> bool:
+        """Down by queue units (`mplan.down_y`, `moe.run_down_y`)."""
+        return mplan.down_y(self.tp, self.tokens, self.experts)
 
     @property
     def ug_parts(self) -> int:

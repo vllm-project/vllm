@@ -426,3 +426,22 @@ def test_events_skip_discarded_entry():
     cache.alloc("a", 1)
     cache.discard("a")
     assert cache.take_events() == []
+
+
+# ── reset ────────────────────────────────────────────────────────────────────
+
+
+def test_reset_pinned_entry_is_not_served_and_freed_on_last_unpin():
+    cache = _cache(num_blocks=2)
+    cache.alloc("a", 2)
+    cache.mark_ready("a")
+    cache.pin("a")
+    cache.reset()
+
+    entry = cache.pin_if_ready("a")
+    assert entry is not None and not entry.ready  # producer NACKs not-ready
+    cache.mark_ready("a")  # a late duplicate save report is ignored
+    assert cache.alloc("b", 1) is None  # blocks still held
+    cache.unpin("a")
+    assert cache.get("a") is None
+    assert cache.alloc("b", 2) is not None

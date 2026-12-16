@@ -34,7 +34,9 @@ def test_each_weather_call_has_a_matching_result(monkeypatch, locations):
             {
                 "id": "rs_weather",
                 "type": "reasoning",
-                "summary": [{"type": "summary_text", "text": "Compare both locations."}],
+                "summary": [
+                    {"type": "summary_text", "text": "Compare both locations."}
+                ],
             },
         )
     followup = []

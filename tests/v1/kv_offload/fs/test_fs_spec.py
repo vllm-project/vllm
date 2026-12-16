@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for FSOffloadingSpec's access_mode configuration."""
 
+import dataclasses
+
 import pytest
 
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import ReqContext, StoreTrigger, make_offload_key
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 
 
@@ -39,6 +42,25 @@ def test_access_mode_sets_direction(tmp_path, access_mode, can_read, can_write):
     assert spec.access_mode is OffloadAccessMode(access_mode or "readwrite")
     assert spec.access_mode.can_read is can_read
     assert spec.access_mode.can_write is can_write
+
+
+def test_rejects_canonical_layout(tmp_path):
+    """FS workers write local per-rank pages, so a canonical namespace shared
+    by all TP ranks would let ranks load each other's KV; fail at startup."""
+    config = dataclasses.replace(
+        make_offloading_config(
+            spec_name="FSOffloadingSpec",
+            cpu_bytes_to_use=None,
+            rank=1,
+            world_size=2,
+            canonical_layout=True,
+            is_parallelism_agnostic=True,
+            extra_config={"root_dir": str(tmp_path)},
+        ),
+        kv_cache_layout="LBHNC",
+    )
+    with pytest.raises(ValueError, match="canonical_layout is not supported"):
+        OffloadingSpecFactory.create_spec(config)
 
 
 @pytest.mark.parametrize("access_mode", ["both", "ro", ""])

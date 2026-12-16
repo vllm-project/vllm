@@ -16,6 +16,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
+    SparseSlidingWindowManager,
     create_single_type_manager,
 )
 from vllm.v1.kv_cache_interface import (
@@ -31,23 +32,32 @@ def _validate_prefix_cache_retention_interval(
     scheduler_block_size: int,
     kv_cache_config: KVCacheConfig,
 ) -> None:
-    if retention_interval is None:
+    if retention_interval is None or retention_interval == 0:
         return
 
-    # Retention sparsifies sliding-window and Mamba (linear-attention)
-    # checkpoints; full-attention and chunked-local groups cache densely and
-    # ignore it (their hit granularity must stay fine).
+    # Mamba models only support dense (None) or semantic-boundary (0)
+    # retention; positive periodic intervals apply only to sliding-window
+    # attention.
+    if any(
+        issubclass(g.manager_cls, MambaManager) for g in kv_cache_config.kv_cache_groups
+    ):
+        raise ValueError(
+            f"prefix_cache_retention_interval ({retention_interval}) "
+            "must be 0 or None for models with Mamba KV cache groups."
+        )
+
+    # Positive retention intervals sparsify sliding-window checkpoints;
+    # full-attention and chunked-local groups cache densely and ignore it
+    # (their hit granularity must stay fine).
     if not any(
-        issubclass(g.manager_cls, (SlidingWindowManager, MambaManager))
+        issubclass(g.manager_cls, SlidingWindowManager)
         for g in kv_cache_config.kv_cache_groups
     ):
-        if retention_interval == 0:
-            return
         raise ValueError(
             "prefix_cache_retention_interval is set but this model has "
-            "no sliding-window or Mamba KV cache group, so retention has no "
-            "effect. Set it to 0 (it only applies to sliding-window and Mamba "
-            "attention)."
+            "no sliding-window KV cache group, so retention has no "
+            "effect. Set it to 0 or None (positive values only apply to "
+            "sliding-window attention)."
         )
 
     if retention_interval < 0 or retention_interval % scheduler_block_size != 0:
@@ -107,6 +117,14 @@ class KVCacheCoordinator(ABC):
         )
         self.scheduler_block_size = scheduler_block_size
 
+        # 0 = keep only semantic boundaries (replay / shared-prefix); None = dense.
+        # Positive intervals apply only to sliding-window attention and must be a
+        # multiple of `scheduler_block_size`.
+        self.retention_interval = kv_cache_config.prefix_cache_retention_interval
+        _validate_prefix_cache_retention_interval(
+            self.retention_interval, self.scheduler_block_size, kv_cache_config
+        )
+
         self.block_pool = BlockPool(
             num_gpu_blocks=kv_cache_config.num_blocks,
             enable_caching=enable_caching,
@@ -127,20 +145,12 @@ class KVCacheCoordinator(ABC):
                 dcp_world_size=dcp_world_size,
                 scheduler_block_size=self.scheduler_block_size,
                 needs_kv_cache_zeroing=self.kv_cache_config.needs_kv_cache_zeroing,
-                retention_interval=kv_cache_config.prefix_cache_retention_interval,
+                retention_interval=self.retention_interval,
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
-        )
-
-        # A positive retention interval must be a multiple of the base hit granularity
-        # (``scheduler_block_size``) to land on real cache-hit boundaries.
-        # 0 = keep only the latest replay boundary; None = dense;
-        self.retention_interval = kv_cache_config.prefix_cache_retention_interval
-        _validate_prefix_cache_retention_interval(
-            self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
 
     def get_num_blocks_to_allocate(
@@ -154,6 +164,8 @@ class KVCacheCoordinator(ABC):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
+        num_prompt_tokens: int | None = None,
+        reachable_boundaries: Sequence[int] = (),
     ) -> int:
         """Get the number of device blocks needed to be allocated for the request.
 
@@ -176,18 +188,17 @@ class KVCacheCoordinator(ABC):
                 the full-sequence admission gate; per-step allocation must
                 leave it False so the predictor matches `allocate_new_blocks`.
             prefill_end: The token index the request's prefill ends at, the
-                same value the scheduler splits chunks against. Under sparse
-                retention Mamba reserves a prefill checkpoint only on the chunk
-                reaching it; under dense retention every chunk publishes a
-                state, so it is ignored (0).
+                same value the scheduler splits chunks against.
+            num_prompt_tokens: Prompt token count of the request, used by Mamba
+                to select reusable prefill checkpoints.
+            reachable_boundaries: Token positions a sparse sliding-window
+                manager's cached prefix can be hit at.
 
         Returns:
             The number of blocks to allocate.
 
         """
         num_blocks_to_allocate = 0
-        if self.retention_interval != 0:
-            prefill_end = 0
         for i, manager in enumerate(self.single_type_managers):
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
@@ -201,14 +212,7 @@ class KVCacheCoordinator(ABC):
                     num_encoder_tokens,
                     apply_admission_cap=apply_admission_cap,
                 )
-            else:
-                if apply_admission_cap:
-                    reservation = manager.get_num_blocks_to_reserve(
-                        request_id, num_tokens
-                    )
-                    if reservation is not None:
-                        num_blocks_to_allocate += reservation
-                        continue
+            elif isinstance(manager, MambaManager):
                 num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
@@ -218,6 +222,24 @@ class KVCacheCoordinator(ABC):
                     num_tokens_main_model,
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
+                    num_prompt_tokens=num_prompt_tokens,
+                    retention_interval=self.retention_interval,
+                )
+            else:
+                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks[i],
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
+                    **(
+                        {"reachable_boundaries": reachable_boundaries}
+                        if isinstance(manager, SparseSlidingWindowManager)
+                        else {}
+                    ),
                 )
         return num_blocks_to_allocate
 
@@ -280,6 +302,7 @@ class KVCacheCoordinator(ABC):
         num_tokens: int,
         num_tokens_main_model: int,
         num_encoder_tokens: int = 0,
+        reachable_boundaries: Sequence[int] = (),
     ) -> tuple[list[KVCacheBlock], ...]:
         """Allocate new blocks for the request to give it at least `num_tokens`
         token slots.
@@ -293,6 +316,8 @@ class KVCacheCoordinator(ABC):
                 with spec decode, it is num_tokens - num_lookahead_tokens.
             num_encoder_tokens: The number of encoder tokens for allocating
                 blocks for cross-attention.
+            reachable_boundaries: Token positions a sparse sliding-window
+                manager's cached prefix can be hit at.
 
         Returns:
             The new allocated blocks.
@@ -305,6 +330,11 @@ class KVCacheCoordinator(ABC):
                 if isinstance(manager, CrossAttentionManager)
                 else num_tokens,
                 num_tokens_main_model,
+                **(
+                    {"reachable_boundaries": reachable_boundaries}
+                    if isinstance(manager, SparseSlidingWindowManager)
+                    else {}
+                ),
             )
             for manager in self.single_type_managers
         )
@@ -441,10 +471,34 @@ class KVCacheCoordinator(ABC):
         """
         pass
 
+    def has_unmaterialized_hit(
+        self,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_local_computed_tokens: int,
+    ) -> bool:
+        """Whether adopting `new_computed_blocks` would read a block cached in
+        the current step before its contents are materialized on device."""
+        return any(
+            manager.has_unmaterialized_hit(blocks, num_local_computed_tokens)
+            for manager, blocks in zip(self.single_type_managers, new_computed_blocks)
+        )
+
     def new_step_starts(self) -> None:
-        """Notify each manager that a new step is starting."""
+        """Notify each pool and manager that a new step is starting."""
+        self.block_pool.new_step_starts()
         for manager in self.single_type_managers:
             manager.new_step_starts()
+
+    def defers_hit(
+        self, new_computed_blocks: tuple[Sequence[KVCacheBlock], ...]
+    ) -> bool:
+        """Whether any group must wait a step to take this hit."""
+        return any(
+            manager.defers_hit(blocks)
+            for manager, blocks in zip(
+                self.single_type_managers, new_computed_blocks, strict=True
+            )
+        )
 
 
 class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
@@ -777,9 +831,28 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 continue
             group_block_size = manager.block_size
             num_blocks = cdiv(hit_length, group_block_size)
+            partial_hash = (
+                block_hashes[hit_length // self.hash_block_size - 1]
+                if hit_length % group_block_size != 0
+                else None
+            )
+            block_pool = manager.block_pool
             for group_id in group.group_ids:
                 if (blks := hit_blocks_by_group[group_id]) is not None:
                     del blks[num_blocks:]
+                    if (
+                        partial_hash is not None
+                        and blks
+                        and block_pool.is_block_unmaterialized(blks[-1])
+                    ):
+                        # Full attention is downward-closed only for
+                        # materialized blocks: an unmaterialized block from
+                        # this step cannot back a pre-forward CoW. Fall back to
+                        # an already-materialized partial block at `hit_length`
+                        # if one is cached.
+                        cached = block_pool.get_cached_block(partial_hash, [group_id])
+                        if cached and not block_pool.is_block_unmaterialized(cached[0]):
+                            blks[-1] = cached[0]
 
         # Uncached shared prefix detection: if any attn. group cached a longer
         # prefix than the reconciled hit, it is an uncached common prefix across
