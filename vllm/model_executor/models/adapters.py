@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.config import (
+    ST_DENSE_WEIGHT_FILES,
     InvalidSentenceTransformersModulePath,
     get_sentence_transformers_module_file,
     try_get_dense_modules,
@@ -96,7 +97,7 @@ def _load_dense_weights(
     """Load weights using vLLM's weight_loader pattern."""
     from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
-    for filename in ["model.safetensors", "pytorch_model.bin"]:
+    for filename in ST_DENSE_WEIGHT_FILES:
         file_path = get_sentence_transformers_module_file(
             model_config.model, folder, filename
         )

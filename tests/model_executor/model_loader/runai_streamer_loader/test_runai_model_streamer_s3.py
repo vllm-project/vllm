@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from pathlib import Path
 
+import pytest
 import torch
 from runai_model_streamer.safetensors_streamer.streamer_mock import StreamerPatcher
 from safetensors.torch import load_file, save_file
@@ -121,3 +123,79 @@ def test_runai_reload_weights_path_from_mocked_s3(tmp_path: Path, monkeypatch):
     param.data.zero_()
     executor.driver_worker.reload_weights()
     torch.testing.assert_close(current(), modified, rtol=1e-2, atol=1e-2)
+
+
+@pytest.fixture
+def dense_checkpoint(tmp_path, monkeypatch):
+    from transformers import BertConfig, BertModel, BertTokenizer
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setattr(
+        "vllm.transformers_utils.runai_utils.get_cache_dir", lambda: tmp_path / "cache"
+    )
+    patcher = StreamerPatcher(str(tmp_path))
+    monkeypatch.setattr(
+        "vllm.transformers_utils.runai_utils.runai_pull_files", patcher.shim_pull_files
+    )
+    monkeypatch.setattr(
+        "vllm.transformers_utils.runai_utils.runai_list_safetensors",
+        patcher.shim_list_safetensors,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.weight_utils.SafetensorsStreamer",
+        patcher.create_mock_streamer,
+    )
+    root = tmp_path / "embed"
+    config = BertConfig(
+        hidden_size=64,
+        num_attention_heads=1,
+        num_hidden_layers=1,
+        intermediate_size=128,
+        vocab_size=6,
+    )
+    BertModel(config).save_pretrained(root)
+    BertTokenizer(
+        vocab={
+            token: i
+            for i, token in enumerate(
+                ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "hello"]
+            )
+        }
+    ).save_pretrained(root)
+    modules = [{"type": "sentence_transformers.models.Dense", "path": "2_Dense"}]
+    (root / "modules.json").write_text(json.dumps(modules))
+    folder = root / "2_Dense"
+    folder.mkdir()
+    (folder / "config.json").write_text(
+        json.dumps({"in_features": 64, "out_features": 2, "bias": True})
+    )
+    save_file(
+        {"linear.weight": torch.zeros(2, 64), "linear.bias": torch.tensor([1.0, 0.0])},
+        folder / "model.safetensors",
+    )
+    return "s3://my-mock-bucket/embed/"
+
+
+def test_runai_dense_embedding(dense_checkpoint, vllm_runner):
+    with vllm_runner(
+        dense_checkpoint,
+        runner="pooling",
+        convert="embed",
+        load_format=load_format,
+        enforce_eager=True,
+        dtype="float32",
+        max_model_len=128,
+    ) as model:
+        assert model.embed(["hello"]) == [[1.0, 0.0]]
+
+
+def test_runai_dense_files(dense_checkpoint):
+    config = EngineArgs(
+        model=dense_checkpoint,
+        runner="pooling",
+        convert="embed",
+        load_format=load_format,
+    ).create_model_config()
+    root = Path(config.model)
+    assert (root / "2_Dense/model.safetensors").is_file()
+    assert not (root / "model.safetensors").exists()
