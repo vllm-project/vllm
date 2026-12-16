@@ -324,7 +324,8 @@ class Worker(WorkerBase):
         if draft_names and not any(fnmatch_filter(draft_names, p) for p in patterns):
             logger.warning_once(
                 "Level 2 sleep discards draft model weights; reload_weights "
-                "restores only the target. Unless the draft is updated "
+                "restores only a draft stored in the target's checkpoint "
+                "(e.g. MTP). Unless the draft is updated "
                 "separately, set --sleep-preserve-parameter-names 'draft.*' "
                 "to keep them."
             )
@@ -1949,6 +1950,11 @@ class Worker(WorkerBase):
             unbind_model_loader(getattr(model_runner, "model", None))
             model_runner.shutdown()
 
+        # Finish communicator retirement before distributed shutdown. Release
+        # model-runner graphs first because live graphs can block NCCL abort.
+        if (worker_sentinel := getattr(self, "worker_sentinel", None)) is not None:
+            worker_sentinel.shutdown()
+
         # Release kept-alive cumem pools while the pluggable allocator wrappers
         # and callbacks are still alive, so MemPool teardown is not deferred to
         # interpreter finalization (pytorch/pytorch#145168).
@@ -1979,6 +1985,17 @@ def init_worker_distributed_environment(
         moe_backend=getattr(vllm_config.kernel_config, "moe_backend", None),
     )
     set_custom_all_reduce(not parallel_config.disable_custom_all_reduce)
+    if (
+        parallel_config.dcp_comm_backend == "flashinfer_a2a_fused"
+        and parallel_config.decode_context_parallel_size > 1
+    ):
+        # FlashInfer's DCP workspace needs this process-wide backend, which
+        # must be selected before any communicator allocates.
+        from vllm.distributed.device_communicators.symm_mem import (
+            select_nccl_symm_mem_backend,
+        )
+
+        select_nccl_symm_mem_backend()
 
     init_method = distributed_init_method or "env://"
 

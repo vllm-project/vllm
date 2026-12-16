@@ -111,7 +111,6 @@ pub(crate) fn register_builtin(registry: &mut ReasoningParserRegistry) {
         .auto_by_model_id("mm-m2", names::MINIMAX_M2)
         .auto_by_model_id("cohere", names::COHERE_CMD)
         .auto_by_model_id("command", names::COHERE_CMD)
-        .auto_by_model_id("nano", names::NEMOTRON_V3)
         .auto_by_model_id("nemotron", names::NEMOTRON_V3);
 }
 
