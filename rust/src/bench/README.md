@@ -433,6 +433,8 @@ to measure a concurrent serving-style workload.
 | `openai-chat` | `/v1/chat/completions` | OpenAI-compatible chat completions (streaming, multimodal) |
 | `openai-responses` | `/v1/responses` | OpenAI Responses API (streaming; reasoning deltas count toward TTFT and ITL) |
 
+A completions or chat stream that ends without `data: [DONE]`, or that carries an `error` object, counts as a failed request. A server that never sends `[DONE]` gets 0% success here, while Python `vllm bench serve` still counts its requests as successful.
+
 ### Embedding / Pooling
 
 | Backend | API Endpoint | Description |
