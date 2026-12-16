@@ -20,7 +20,7 @@ from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
 
 pytestmark = pytest.mark.skip_rust_frontend(
-    "`vllm launch render` does not start the Rust frontend yet"
+    "The Rust frontend does not implement /derender yet"
 )
 
 
@@ -101,10 +101,18 @@ async def test_derender_chat_roundtrip(client):
 
 
 def test_derender_xlam_single_tagged_call(tokenizer):
-    """Only the tagged call outside Markdown examples should reach tool_calls."""
-    tag = '<tool_call>{"name":"get_weather","arguments":{"city":"Dallas"}}</tool_call>'
+    """Only calls outside Markdown examples and reasoning can take precedence."""
+    weather = '{"name":"get_weather","arguments":{"city":"Dallas"}}'
+    tag = f"<tool_call>{weather}</tool_call>"
+    array = f"<tool_call>[{weather}]</tool_call>"
     real = tag.replace("Dallas", "Tokyo")
-    legacy = '[TOOL_CALLS][{"name":"get_weather","arguments":{"city":"London"}}]'
+    london = weather.replace("Dallas", "London")
+    legacy = f"[TOOL_CALLS][{london}]"
+    invalid = '{"name":"get_weather","arguments":null}'
+    reasoning = f"<think>\n{legacy}\n</think>"
+    mixed = f"<think>Plan</think>Checking.\n{tag}"
+    fenced = f"[TOOL_CALLS][]\n~~~text\n{legacy}\n~~~"
+    empty = "Checking.<tool_call>[]</tool_call>"
     heading = f"## Example\n    {tag}"
     indented = f"\n\n    {tag}"
     args = [
@@ -139,9 +147,13 @@ def test_derender_xlam_single_tagged_call(tokenizer):
             f"Here is an example:\n\n    {tag}",
             heading,
             f"```text\nDemo\n```\n    {tag}",
+            f"````markdown\n```xml\n{tag}\n```\n````",
             f"> ~~~xml\n> {tag}\n> ~~~",
             f"- ~~~xml\n  {tag}\n  ~~~",
             f"# The ` character\nUse `{tag}` here.",
+            f"Use \\``{tag}` here.",
+            f'See [guide](help "The ` character"). Use `{tag}` here.',
+            empty,
         ):
             literal = derender(server, example)
             assert literal["finish_reason"] == "stop", example
@@ -154,7 +166,14 @@ def test_derender_xlam_single_tagged_call(tokenizer):
             (f"{heading}\n\n{real}", heading, "Tokyo"),
             (f"{indented}\n\n{real}", indented, "Tokyo"),
             (f"\n    {tag}\n\n{real}", f"\n    {tag}", "Tokyo"),
+            (reasoning + tag, reasoning, "Dallas"),
+            (reasoning + array, reasoning, "Dallas"),
+            (f"{fenced}\n{tag}", fenced, "Dallas"),
+            (f"{mixed}\n{legacy}", mixed, "London"),
+            (legacy + tag, tag, "London"),
             (f"{legacy}\n{tag}", tag, "London"),
+            (f"{tag}\n[TOOL_CALLS][{london},{invalid}]", tag, "London"),
+            (empty + legacy, empty, "London"),
             (f"[TOOL_CALLS][]\n{tag}\n{legacy}", f"[TOOL_CALLS][]\n{tag}", "London"),
             (f"[TOOL_CALLS][]\n{real}", "[TOOL_CALLS][]", "Tokyo"),
         ):

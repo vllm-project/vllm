@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa
 import json
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from itertools import accumulate
 from typing import Any, Optional, Union
 
 import regex as re
 from markdown_it import MarkdownIt
+from markdown_it.rules_inline import StateInline
 
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
@@ -32,6 +33,82 @@ from vllm.utils import random_uuid
 logger = init_logger(__name__)
 
 
+_MARKER = re.compile(r"</?think>|<tool_call>|\[TOOL_CALLS\]")
+_MARKDOWN = MarkdownIt("commonmark", {"html": False}).disable("inline")
+
+
+def _mask_json_ticks(text: str) -> str:
+    decoder = json.JSONDecoder()
+    parts = []
+    pos = 0
+    for match in re.finditer(r"(?:<tool_call>|\[TOOL_CALLS\])\s*", text):
+        if match.start() < pos:
+            continue
+        try:
+            _, end = decoder.raw_decode(text, match.end())
+        except json.JSONDecodeError:
+            continue
+        parts.append(text[pos : match.end()])
+        parts.append(text[match.end() : end].replace("`", "x"))
+        pos = end
+    return "".join(parts) + text[pos:]
+
+
+def _record_marker(state: StateInline, silent: bool) -> bool:
+    # Record markers only when the inline parser reaches them as ordinary text.
+    if not silent and state.src is state.env["source"]:
+        if match := _MARKER.match(state.src, state.pos):
+            state.env["markers"].append(match)
+    return False
+
+
+_MARKDOWN.inline.ruler.before("text", "xlam_marker", _record_marker)
+
+
+def _markers(text: str) -> Iterator[tuple[int, int, str | None]]:
+    """Yield marker offsets or a top-level JSON fence with its payload."""
+    if "```" not in text and not _MARKER.search(text):
+        return
+    if not re.search(r"[\r\n`~\\]|\A[ \t]|\]\(", text):
+        for match in _MARKER.finditer(text):
+            yield match.start(), match.end(), None
+        return
+
+    # Reasoning and JSON strings can contain backticks unrelated to the reply.
+    # Keep the original offsets for slicing JSON, including CRLF and indentation.
+    offset = 0
+    if reasoning := re.match(r"(?:[ \t]*[\r\n])* {0,3}<think>.*?</think>", text, re.S):
+        offset = reasoning.end()
+        yield offset - len("</think>"), offset, None
+        text = text[offset:]
+    lines = re.split(r"(?<=\n)|(?<=\r)(?!\n)", text)
+    offsets = list(accumulate(map(len, lines), initial=offset))
+    for token in _MARKDOWN.parse(text):
+        if not token.map:
+            continue
+        first, last = token.map
+        start, end = offsets[first], offsets[last]
+        if token.type == "inline":
+            block = "".join(lines[first:last])
+            block = block.replace("\r\n", " \n").replace("\r", "\n")
+            if "`" in block:
+                block = _mask_json_ticks(block)
+            markers: list[re.Match] = []
+            _MARKDOWN.inline.parse(
+                block, _MARKDOWN, {"source": block, "markers": markers}, []
+            )
+            for match in markers:
+                yield start + match.start(), start + match.end(), None
+        elif (
+            token.type == "fence"
+            and token.level == 0
+            and token.markup == "```"
+            and token.info.strip() in ("", "json")
+            and re.fullmatch(r"`{3,}", lines[last - 1].strip())
+        ):
+            yield start, end, token.content
+
+
 class xLAMToolParser(ToolParser):
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
         super().__init__(tokenizer, tools)
@@ -52,9 +129,6 @@ class xLAMToolParser(ToolParser):
         self.json_code_block_patterns = [
             r"```(?:json)?\s*([\s\S]*?)```",
             r"\[TOOL_CALLS\]([\s\S]*?)(?=\n|$)",
-        ]
-        self.streaming_patterns = [
-            *self.json_code_block_patterns,
             r"<tool_call>([\s\S]*?)</tool_call>",
         ]
         self.thinking_tag_pattern = r"</think>([\s\S]*)"
@@ -67,29 +141,13 @@ class xLAMToolParser(ToolParser):
         }
 
     def preprocess_model_output(
-        self, model_output: str, *, streaming: bool = True
+        self, model_output: str
     ) -> tuple[Optional[str], Optional[str]]:
         """
         Preprocess the model output to extract content and potential tool calls.
         Returns:
             Tuple of (content, potential_tool_calls_json)
         """
-        patterns = (
-            self.streaming_patterns if streaming else self.json_code_block_patterns
-        )
-        mixed = not streaming and "<tool_call>" in model_output
-
-        def usable(payload: str) -> bool:
-            try:
-                data = json.loads(payload)
-            except json.JSONDecodeError:
-                return False
-            # Only an array containing a call can take priority over explicit tags.
-            return not mixed or (
-                isinstance(data, list)
-                and any(self._valid_tagged_call(call) for call in data)
-            )
-
         # Check for thinking tag
         thinking_match = re.search(self.thinking_tag_pattern, model_output)
         if thinking_match:
@@ -97,73 +155,53 @@ class xLAMToolParser(ToolParser):
             thinking_content = thinking_match.group(1).strip()
 
             # Try to parse the thinking content as JSON
-            if usable(thinking_content):
+            try:
+                json.loads(thinking_content)
                 return content, thinking_content
-            for json_pattern in patterns:
-                for match in re.finditer(json_pattern, thinking_content):
-                    if usable(match[1]):
-                        return content, match[1]
+            except json.JSONDecodeError:
+                # If can't parse as JSON, look for JSON code blocks
+                for json_pattern in self.json_code_block_patterns:
+                    json_matches = re.findall(json_pattern, thinking_content)
+                    if json_matches:
+                        for json_str in json_matches:
+                            try:
+                                json.loads(json_str)
+                                return content, json_str
+                            except json.JSONDecodeError:
+                                continue
 
         # Check for JSON code blocks in the entire output
-        for json_pattern in patterns:
-            for match in re.finditer(json_pattern, model_output):
-                if not usable(match[1]):
-                    continue
-                if mixed:
-                    # Remove just the selected array, leaving other examples intact.
-                    content = (
-                        model_output[: match.start()] + model_output[match.end() :]
-                    )
-                    if not match.start():
-                        content = content.removeprefix("\n")
-                    return content.rstrip(), match[1]
-                return re.sub(json_pattern, "", model_output).strip(), match[1]
+        for json_pattern in self.json_code_block_patterns:
+            json_matches = re.findall(json_pattern, model_output)
+            if json_matches:
+                for json_str in json_matches:
+                    try:
+                        json.loads(json_str)
+                        # Extract content by removing the JSON code block
+                        content = re.sub(json_pattern, "", model_output).strip()
+                        return content, json_str
+                    except json.JSONDecodeError:
+                        continue
 
         # If the entire output is a valid JSON array or looks like one, treat it as tool calls
         if model_output.strip().startswith("["):
-            if usable(model_output):
+            try:
+                json.loads(model_output)
                 return None, model_output
-            if streaming and all(k in model_output for k in ("{", "name", "arguments")):
-                return None, model_output
+            except json.JSONDecodeError:
+                # Even if it's not valid JSON yet, it might be a tool call in progress
+                if (
+                    "{" in model_output
+                    and "name" in model_output
+                    and "arguments" in model_output
+                ):
+                    return None, model_output
 
         # If no tool calls found, return the original output as content
         return model_output, None
 
-    _markdown = MarkdownIt("commonmark", {"html": False}).disable("inline")
-    _tagged_blocks = re.compile(
-        r"<think>.*?(?:</think>|\Z)|</think>"
-        r"|\\[\\`]|(?P<ticks>`+)|(?P<tag><tool_call>)",
-        re.DOTALL,
-    )
-    _ticks = re.compile(r"`+")
-
-    @classmethod
-    def _markdown_context(cls, text: str) -> tuple[str, dict[int, int]]:
-        if not re.search(r"[\r\n`~]|\A[ \t]", text):
-            return text, {}
-        # Keep character offsets for JSON decoding and slicing the original output.
-        lines = re.split(r"(?<=\n)|(?<=\r)(?!\n)", text)
-        offsets = list(accumulate(map(len, lines), initial=0))
-        ends: dict[int, int] = {}
-        for token in cls._markdown.parse(text):
-            if not token.map:
-                continue
-            start, end = token.map
-            if token.type in ("code_block", "fence"):
-                for i in range(start, end):
-                    lines[i] = "\n" * len(lines[i])
-            elif token.type == "inline":
-                # Equal-length backticks can pair only within one Markdown block.
-                previous: dict[int, int] = {}
-                for run in cls._ticks.finditer(text, offsets[start], offsets[end]):
-                    length = len(run[0])
-                    if length in previous:
-                        ends[previous[length]] = run.end()
-                    previous[length] = run.start()
-        return "".join(lines), ends
-
     @staticmethod
-    def _valid_tagged_call(call: object) -> bool:
+    def _valid_call(call: object) -> bool:
         if not isinstance(call, dict):
             return False
         name = call.get("name")
@@ -175,75 +213,103 @@ class xLAMToolParser(ToolParser):
                 return False
         return isinstance(name, str) and bool(name.strip()) and isinstance(args, dict)
 
-    def _parse_tagged_calls(self, model_output: str) -> tuple[str, list[dict]]:
-        calls: list[dict] = []
-        content: list[str] = []
+    def _parse_complete(self, text: str) -> tuple[str | None, list[dict]]:
         decoder = json.JSONDecoder()
-        visible, inline_ends = self._markdown_context(model_output)
-        start = pos = 0
-        while match := self._tagged_blocks.search(visible, pos):
-            pos = match.end()
-            if match["ticks"]:
-                pos = inline_ends.get(match.start(), pos)
-                continue
-            if match[0] == "</think>":
-                # The prompt may already contain the opening <think>.
-                calls.clear()
-                content.clear()
-                start = 0
-            if not match["tag"]:
-                continue
-            # Markdown indentation inside an open tag is JSON whitespace.
-            value = re.search(r"\S", model_output, pos=pos)
-            if not value:
-                break
+
+        def direct_array(start: int) -> list | None:
+            if not re.match(r"\s*\[", text, pos=start):
+                return None
             try:
-                data, pos = decoder.raw_decode(model_output, value.start())
+                return json.loads(text[start:])
+            except json.JSONDecodeError:
+                return None
+
+        if (array := direct_array(0)) is not None:
+            return None, [call for call in array if self._valid_call(call)]
+
+        tagged: list[tuple[int, int, list[dict]]] = []
+        legacy = None
+        priority = (False, False)
+        thinking = False
+        pos = 0
+        for start, end, fence in _markers(text):
+            if start < pos:
+                continue
+            marker = text[start:end]
+            if marker == "<think>":
+                thinking = True
+                continue
+            if marker == "</think>":
+                if not thinking:
+                    # The prompt can supply the opening <think>.
+                    tagged.clear()
+                    legacy = None
+                    priority = (False, False)
+                thinking = False
+                if (array := direct_array(end)) is not None:
+                    return text[:end], [c for c in array if self._valid_call(c)]
+                continue
+            if thinking:
+                continue
+
+            try:
+                if fence is not None:
+                    data = json.loads(fence)
+                    pos = end
+                else:
+                    value = re.search(r"\S", text, pos=end)
+                    if not value:
+                        break
+                    data, pos = decoder.raw_decode(text, value.start())
             except json.JSONDecodeError:
                 continue
-            end = re.match(r"\s*</tool_call>", model_output, pos=pos)
-            if not end:
-                continue
-            pos = end.end()
-            items = data if isinstance(data, list) else [data]
-            valid = [item for item in items if self._valid_tagged_call(item)]
-            if items and not valid:
-                continue
-            calls.extend(valid)
-            content.append(model_output[start : match.start()])
-            start = pos
-        if not content:
-            return model_output, calls
-        content.append(model_output[start:])
-        return "".join(content).rstrip(), calls
+            if marker == "<tool_call>":
+                closing = re.match(r"\s*</tool_call>", text, pos=pos)
+                if not closing:
+                    continue
+                pos = closing.end()
+                items = data if isinstance(data, list) else [data]
+                calls = [c for c in items if self._valid_call(c)]
+                if calls or not items:
+                    tagged.append((start, pos, calls))
+            elif isinstance(data, list):
+                calls = [c for c in data if self._valid_call(c)]
+                if fence is None and not re.match(
+                    r"[ \t]*(?:[\r\n]|\Z|<tool_call>)", text, pos=pos
+                ):
+                    continue
+                rank = (bool(calls), fence is not None)
+                if (calls or not data) and (legacy is None or rank > priority):
+                    legacy = (start, pos, calls)
+                    priority = rank
+
+        if legacy and (legacy[2] or not tagged):
+            start, end, calls = legacy
+            if start == 0 and text.startswith("[TOOL_CALLS]"):
+                newline = re.match(r"[ \t]*(?:\r\n?|\n)", text, pos=end)
+                if newline:
+                    end = newline.end()
+            return (text[:start] + text[end:]).rstrip(), calls
+        if not tagged:
+            return text, []
+
+        content_parts = []
+        calls = []
+        pos = 0
+        for start, end, items in tagged:
+            content_parts.append(text[pos:start])
+            calls.extend(items)
+            pos = end
+        content_parts.append(text[pos:])
+        return "".join(content_parts).rstrip(), calls
 
     def extract_tool_calls(
         self, model_output: str, request: ChatCompletionRequest
     ) -> ExtractedToolCallInformation:
-        """
-        Extract tool calls from a complete model output.
-        """
         try:
-            content, payload = self.preprocess_model_output(
-                model_output, streaming=False
-            )
-            tool_calls_data = json.loads(payload) if payload else None
-            if not isinstance(tool_calls_data, list):
-                content, tool_calls_data = model_output, []
-            if "<tool_call>" in model_output and not tool_calls_data:
-                content, tool_calls_data = self._parse_tagged_calls(model_output)
-
+            content, tool_calls_data = self._parse_complete(model_output)
             tool_calls: list[ToolCall] = []
-
             for idx, call in enumerate(tool_calls_data):
-                if (
-                    not isinstance(call, dict)
-                    or "name" not in call
-                    or "arguments" not in call
-                ):
-                    logger.debug("Invalid tool call format at index %d", idx)
-                    continue
-
                 tool_call = ToolCall(
                     id=f"call_{idx}_{random_uuid()}",
                     type="function",
