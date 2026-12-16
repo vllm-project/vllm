@@ -120,50 +120,47 @@ def _metric_to_json(m: MetricStats) -> dict[str, Any]:
 
 
 @contextmanager
-def _env_dir(name: str, path: str | None, prefix: str):
-    """Point env var `name` at `path`, or at a temporary dir removed on exit."""
-    original = os.environ.get(name)
-    value = tempfile.mkdtemp(prefix=prefix) if path is None else path
-    os.environ[name] = value
-    try:
-        yield value
-    finally:
-        if path is None:
-            shutil.rmtree(value, ignore_errors=True)
-        if original:
-            os.environ[name] = original
-        else:
-            os.environ.pop(name, None)
-
-
-@contextmanager
 def cold_startup():
     """Context manager to measure cold startup time:
-    1. Uses temporary directories for the vLLM and FlashInfer (JIT builds,
-       downloaded cubins, autotune results) caches to avoid any pollution
+    1. Uses a temporary directory for vLLM cache to avoid any pollution
        between cold startup iterations.
-    2. Uses inductor's fresh_cache to clear torch.compile and Triton caches.
+    2. Uses inductor's fresh_cache to clear torch.compile caches.
     """
     from torch._inductor.utils import fresh_cache
 
-    with (
-        _env_dir("VLLM_CACHE_ROOT", None, "vllm_startup_bench_cold_"),
-        _env_dir("FLASHINFER_WORKSPACE_BASE", None, "flashinfer_startup_bench_cold_"),
-        fresh_cache(),
-    ):
-        yield
+    # Use temporary directory for caching to avoid any pollution between cold startups
+    original_cache_root = os.environ.get("VLLM_CACHE_ROOT")
+    temp_cache_dir = tempfile.mkdtemp(prefix="vllm_startup_bench_cold_")
+    try:
+        os.environ["VLLM_CACHE_ROOT"] = temp_cache_dir
+        with fresh_cache():
+            yield
+    finally:
+        # Clean up temporary cache directory
+        shutil.rmtree(temp_cache_dir, ignore_errors=True)
+        if original_cache_root:
+            os.environ["VLLM_CACHE_ROOT"] = original_cache_root
+        else:
+            os.environ.pop("VLLM_CACHE_ROOT", None)
 
 
 @contextmanager
 def _record_startup_timing(row: dict[str, Any], path: str | None):
-    """Collect the started workers' timing summary into `row`."""
-    with _env_dir(
-        "VLLM_STARTUP_TIMING_DIR", path, "vllm_startup_timing_"
-    ) as timing_dir:
-        try:
-            yield
-        finally:
-            row["startup_timing"] = startup_timing.summarize(timing_dir)
+    """Collect the started workers' timing summary into `row`, using `path` or
+    a temporary directory as `VLLM_STARTUP_TIMING_DIR`."""
+    original = os.environ.get("VLLM_STARTUP_TIMING_DIR")
+    timing_dir = path or tempfile.mkdtemp(prefix="vllm_startup_timing_")
+    os.environ["VLLM_STARTUP_TIMING_DIR"] = timing_dir
+    try:
+        yield
+    finally:
+        row["startup_timing"] = startup_timing.summarize(timing_dir)
+        if path is None:
+            shutil.rmtree(timing_dir, ignore_errors=True)
+        if original:
+            os.environ["VLLM_STARTUP_TIMING_DIR"] = original
+        else:
+            os.environ.pop("VLLM_STARTUP_TIMING_DIR", None)
 
 
 def _print_startup_timing(phase: str, rows: list[dict[str, Any]]) -> dict:

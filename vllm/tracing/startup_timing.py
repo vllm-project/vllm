@@ -73,12 +73,11 @@ def _on_triton_autotune(*, fn, duration, cache_hit, **_) -> None:
 
 
 def _chain(ours: Callable, previous: Callable | None) -> Callable:
-    if previous is None:
-        return ours
-
     def both(**kwargs):
-        ours(**kwargs)
-        previous(**kwargs)
+        with contextlib.suppress(Exception):
+            ours(**kwargs)
+        if previous is not None:
+            previous(**kwargs)
 
     return both
 
@@ -88,20 +87,18 @@ def _set_recording(enable: bool) -> None:
     if _recording == enable:
         return
     _recording = enable
-    if enable and (directory := envs.VLLM_STARTUP_TIMING_DIR):
-        os.makedirs(directory, exist_ok=True)
-        os.environ.setdefault(
-            _FLASHINFER_JIT_LOG_ENV, os.path.join(directory, "flashinfer_jit.jsonl")
-        )
+    if enable and (log := _own_flashinfer_log()):
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        os.environ.setdefault(_FLASHINFER_JIT_LOG_ENV, log)
     from vllm.triton_utils import HAS_TRITON, triton
 
-    if not HAS_TRITON:
+    if not HAS_TRITON or not hasattr(triton, "knobs"):
         return
     knobs = triton.knobs
     if enable:
         _previous_triton_listeners = (
-            knobs.compilation.listener,
-            knobs.autotuning.listener,
+            getattr(knobs.compilation, "listener", None),
+            getattr(knobs.autotuning, "listener", None),
         )
         knobs.compilation.listener = _chain(
             _on_triton_compile, _previous_triton_listeners[0]
@@ -149,60 +146,81 @@ def wrap(func: Any, name: str) -> Callable:
     return phase(name)(func)
 
 
-def _read_flashinfer_builds() -> None:
+def _own_flashinfer_log() -> str | None:
+    if directory := envs.VLLM_STARTUP_TIMING_DIR:
+        name = f"{socket.gethostname()}-{os.getpid()}-flashinfer_jit.jsonl"
+        return os.path.join(directory, name)
+    return None
+
+
+def _read_flashinfer_builds(since: float) -> None:
     path = os.environ.get(_FLASHINFER_JIT_LOG_ENV)
-    if path and os.path.exists(path):
-        with open(path) as f:
-            for r in map(json.loads, filter(str.strip, f)):
-                if r["pid"] == os.getpid():
+    if not path or not os.path.exists(path):
+        return
+    # Our own log also holds builds from FlashInfer's compile subprocesses.
+    own = path == _own_flashinfer_log()
+    with open(path) as f:
+        for line in f:
+            with contextlib.suppress(ValueError, KeyError, TypeError):
+                r = json.loads(line)
+                if r["time"] >= since and (own or r["pid"] == os.getpid()):
                     _event("flashinfer_jit", r["name"], r["seconds"], r["time"])
 
 
-def dump(rank: int) -> dict[str, Any]:
+def dump(rank: int) -> dict[str, Any] | None:
     """Stop recording and report this process's phases and kernel events.
 
     Logs a summary on rank 0 and writes the JSON file when
-    `VLLM_STARTUP_TIMING_DIR` is set.
+    `VLLM_STARTUP_TIMING_DIR` is set. Does nothing if not recording.
     """
     import psutil
 
-    _read_flashinfer_builds()
+    if not _recording:
+        return None
     _set_recording(False)
-    for p in _phases:
-        for e in _events:
-            if p["start"] <= e["end"] <= p["start"] + p["seconds"]:
-                key = f"{e['kind']}_seconds"
-                p[key] = p.get(key, 0.0) + e["seconds"]
-    host, pid = socket.gethostname(), os.getpid()
-    out = {
-        "host": host,
-        "pid": pid,
-        "rank": rank,
-        "process_start": psutil.Process().create_time(),
-        "written_at": time.time(),
-        "phases": _phases.copy(),
-        "events": _events.copy(),
-    }
-    _phases.clear()
-    _events.clear()
-    if directory := envs.VLLM_STARTUP_TIMING_DIR:
-        path = Path(directory) / f"{host}-{pid}-rank{rank}.json"
-        path.write_text(json.dumps(out, indent=1))
-    if rank == 0:
-        logger.info("%s", summary_line(out))
-        logger.debug("Startup timing:\n%s", format_summary(_metrics(out)))
-    return out
+    try:
+        process_start = psutil.Process().create_time()
+        _read_flashinfer_builds(process_start)
+        for p in _phases:
+            for e in _events:
+                if p["start"] <= e["end"] <= p["start"] + p["seconds"]:
+                    key = f"{e['kind']}_seconds"
+                    p[key] = p.get(key, 0.0) + e["seconds"]
+        host, pid = socket.gethostname(), os.getpid()
+        out = {
+            "host": host,
+            "pid": pid,
+            "rank": rank,
+            "process_start": process_start,
+            "written_at": time.time(),
+            "phases": _phases.copy(),
+            "events": _events.copy(),
+        }
+        if directory := envs.VLLM_STARTUP_TIMING_DIR:
+            path = Path(directory) / f"{host}-{pid}-rank{rank}.json"
+            path.write_text(json.dumps(out, indent=1))
+        if rank == 0:
+            logger.info("%s", summary_line(out))
+            logger.debug("Startup timing:\n%s", format_summary(_metrics(out)))
+        return out
+    except Exception:
+        logger.warning("Failed to report startup timing", exc_info=True)
+        return None
+    finally:
+        _phases.clear()
+        _events.clear()
 
 
 def summary_line(data: dict[str, Any]) -> str:
     """Main phases with the kernel compilation inside them, then totals."""
     parts = []
     for leaf, label in _SUMMARY_PHASES.items():
-        matched = [
-            p
-            for p in data["phases"]
-            if p["name"].rsplit("/", 1)[-1].split("] ")[-1] == leaf
-        ]
+        matched = []
+        for p in data["phases"]:
+            leaves = [s.split("] ")[-1] for s in p["name"].split("/")]
+            # Skip spans nested in a same-named one (a loader wrapping another).
+            if leaves[-1] == leaf and leaf not in leaves[:-1]:
+                matched.append(p)
         if matched:
             inner = ", ".join(
                 f"{_KIND_NAMES[kind]} {seconds:.1f}s"

@@ -1704,9 +1704,8 @@ Shutdown sends SIGTERM to the root process. If it fails to exit within 30
 seconds, the benchmark marks the iteration failed and skips later starts.
 It sends SIGKILL to the process group to clear any remaining workers.
 
-Cold starts use empty `VLLM_CACHE_ROOT`, FlashInfer workspace
-(`FLASHINFER_WORKSPACE_BASE`), TorchInductor and Triton caches. Other
-libraries' caches follow the environment. Warmup and warm starts reuse
+Cold starts use empty `VLLM_CACHE_ROOT`, TorchInductor and Triton caches.
+Other libraries' caches follow the environment. Warmup and warm starts reuse
 the caller's caches. `--server-ready-timeout` defaults to 1800 seconds to
 allow for a large model's first start. With `--output-json`, each iteration
 records the path to its server log. Otherwise the server writes to the terminal.
