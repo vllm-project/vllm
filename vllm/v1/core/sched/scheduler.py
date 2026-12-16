@@ -3815,6 +3815,8 @@ class Scheduler(SchedulerInterface):
         for req in self._inflight_prefills:
             if req.status == RequestStatus.RUNNING and (
                 self.policy != SchedulingPolicy.PRIORITY
+                # A tie counts: on equal ranks the running loop's max() preempts
+                # the running prefill, which comes first in `running`.
                 or (req.priority, req.arrival_time) <= rank
             ):
                 if req not in memo:

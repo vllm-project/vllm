@@ -2319,17 +2319,23 @@ def test_reserve_running_prefills_counts_only_unallocated_blocks():
 
 
 @pytest.mark.parametrize(
-    ("priority", "admitted"),
-    [(0, True), (1, False), (2, False)],
-    ids=["higher", "equal", "lower"],
+    ("priority", "arrival_time", "admitted"),
+    [(0, 1.0, True), (1, 1.0, False), (1, 0.0, False), (2, 1.0, False)],
+    ids=["higher", "equal", "tie", "lower"],
 )
-def test_reserve_running_prefills_by_priority(priority: int, admitted: bool):
+def test_reserve_running_prefills_by_priority(
+    priority: int, arrival_time: float, admitted: bool
+):
     """Under the priority policy only the running prefills the new request would
     not preempt are counted: higher priority, or the same priority and an
-    earlier arrival. A higher-priority request still preempts as before."""
+    earlier or equal arrival. A higher-priority request still preempts as before."""
     scheduler = _reserving_scheduler(scheduling_policy="priority")
     running, new = create_requests_with_priority(
-        num_requests=2, priorities=[1, priority], num_tokens=960, max_tokens=2
+        num_requests=2,
+        priorities=[1, priority],
+        arrival_times=[0.0, arrival_time],
+        num_tokens=960,
+        max_tokens=2,
     )
     scheduler.add_request(running)
     _step(scheduler)
