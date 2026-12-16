@@ -24,6 +24,10 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
 )
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+from vllm.model_executor.layers.linear import (
+    is_fp16_partial_sum,
+    unscale_fp16_partial_sums,
+)
 from vllm.platforms import current_platform
 from vllm.v1.worker.ubatching import dbo_enabled
 
@@ -157,8 +161,9 @@ def fused_allreduce_gemma_rms_norm(
         # No all-reduce needed; identical to the unfused path.
         return norm(hidden_states, residual)
 
+    fp16 = is_fp16_partial_sum(hidden_states, residual)
     ok, max_token_num = _can_use_flashinfer(hidden_states, tp_size)
-    if ok:
+    if ok and not fp16:
         norm_out = torch.empty_like(hidden_states)
         # With norm_out provided, the kernel writes the new residual
         # (all_reduce(hidden_states) + residual) into the hidden_states buffer
@@ -194,6 +199,8 @@ def fused_allreduce_gemma_rms_norm(
 
     # Fallback: explicit all-reduce + GemmaRMSNorm (matches the unfused model).
     reduced = tensor_model_parallel_all_reduce(hidden_states)
+    if fp16:
+        reduced = unscale_fp16_partial_sums(reduced, residual.dtype)
     return norm(reduced, residual)
 
 
