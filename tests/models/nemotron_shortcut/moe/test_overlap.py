@@ -223,10 +223,11 @@ def test_split_finish_never_returns_its_input(group):
 def test_split_finish_sums_to_the_finish(group, compiled):
     moe = _moe(torch.bfloat16)
     routed, shared = _inputs(moe)
-    forward = (
-        torch.compile(_forward_split, fullgraph=True) if compiled else _forward_split
-    )
-    expected = _synchronous(moe, routed, shared)
+    wrap = torch.compile(fullgraph=True) if compiled else (lambda f: f)
+    # The same mode on both sides: inductor rounds the code around the stages
+    # its own way.
+    expected = _synchronous(moe, routed, shared, wrap(_forward))
+    forward = wrap(_forward_split)
 
     shared_output, routed_output = forward(moe, routed, shared)
 
