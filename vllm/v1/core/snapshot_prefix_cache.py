@@ -612,10 +612,14 @@ class SnapshotIndex:
         bs = self.block_sizes[gid]
         start = self.skipped[gid](position) // bs
         end = position // bs
-        if end > len(tables[gid]):
+        table = tables[gid]
+        if end > len(table):
             return None
-        window = list(tables[gid][start:end])
-        for i, block in enumerate(window, start):
+        copies = {}
+        # Last block first: a request hashes few windows and frees the blocks
+        # behind its own, so a probe usually misses there.
+        for i in range(end - 1, start - 1, -1):
+            block = table[i]
             key = make_block_hash_with_group_id(
                 self._key(request.block_hashes, (i + 1) * bs), gid
             )
@@ -623,8 +627,8 @@ class SnapshotIndex:
                 continue
             if block.block_hash is not None or (copy := self._owned_copy(key)) is None:
                 return None
-            window[i - start] = copy
-        return window
+            copies[i] = copy
+        return [copies.get(i, table[i]) for i in range(start, end)]
 
     def _windows_at(
         self,
