@@ -184,7 +184,7 @@ if TYPE_CHECKING:
     VLLM_DISABLE_COMPILE_CACHE: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
-    VLLM_USE_RUST_FRONTEND: bool | None = False
+    VLLM_USE_RUST_FRONTEND: bool | None = None
     VLLM_USE_RUST_BENCH: bool = False
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
     VLLM_SERVER_DEV_MODE: bool = False
@@ -595,7 +595,7 @@ logger = logging.getLogger(__name__)
 
 def _use_rust_frontend() -> bool | None:
     """VLLM_USE_RUST_FRONTEND: True or False when forced, None for "auto"."""
-    value = os.getenv("VLLM_USE_RUST_FRONTEND", "0")
+    value = os.getenv("VLLM_USE_RUST_FRONTEND", "auto")
     if value.strip().lower() == "auto":
         return None
     return bool(int(value))
@@ -1307,7 +1307,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # List of quantization kernels that should be disabled, used for testing
     # and performance comparisons. Currently only affects MPLinearKernel
     # selection
-    # (kernels: MacheteLinearKernel, MarlinLinearKernel, ExllamaLinearKernel)
+    # (kernels: MacheteLinearKernel, MarlinLinearKernel, HummingLinearKernel)
     "VLLM_DISABLED_KERNELS": lambda: (
         []
         if "VLLM_DISABLED_KERNELS" not in os.environ
@@ -1624,9 +1624,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # parameters in custom ops.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),
     # Which frontend `vllm serve` runs: "1" the Rust frontend binary, "0" the
-    # Python API server process(es), and "auto" the Rust frontend when it can
-    # serve the configuration and the Python frontend otherwise, with the choice
-    # and its reason logged.
+    # Python API server process(es), and "auto" (the default) the Rust frontend
+    # when it can serve the configuration and the Python frontend otherwise,
+    # with the choice and its reason logged.
     "VLLM_USE_RUST_FRONTEND": _use_rust_frontend,
     # If set, use the packaged Rust client for `vllm bench serve`.
     "VLLM_USE_RUST_BENCH": lambda: bool(int(os.getenv("VLLM_USE_RUST_BENCH", "0"))),
@@ -2351,7 +2351,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # cache those extra passes are HBM round trips. 0 (the default)
     # derives the cap from that cache size once at first use (256 MiB on
     # MI355X, 128 MiB on MI300X-class parts), with a 256 MiB fallback
-    # where the size cannot be read — see the guard for how it's read.
+    # where the size cannot be read. Hardware without a memory-side cache
+    # has no automatic cap — see the guard for how it's read.
     # The portable device-properties API cannot be used: it exposes only
     # the far smaller L2 (4 MiB on gfx950), which would disable the
     # fastpath on every real lm_head shard. Set a value explicitly to
