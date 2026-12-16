@@ -825,35 +825,41 @@ def test_video_jpeg_budget_charges_stacked_output(
 
 
 # ------------------ server-side video ceilings ------------------ #
-def test_video_ceiling_clamps_request_num_frames():
-    merged = VideoMediaIO.merge_kwargs(
-        {"num_frames": 128, "fps": 2, "max_num_frames": 128},
-        {"num_frames": 1024},
-    )
+CEILINGS = {"num_frames": 128, "fps": 2, "max_num_frames": 128, "max_fps": 2}
+
+
+@pytest.mark.parametrize(
+    "request_kwargs",
+    [{"num_frames": 1024}, {"num_frames": -1}, {"fps": 30}, {"fps": 0}],
+)
+def test_video_ceiling_rejects_requests_above_it(request_kwargs):
+    from vllm.exceptions import VLLMValidationError
+
+    with pytest.raises(VLLMValidationError, match="exceeds the maximum"):
+        VideoMediaIO.merge_kwargs(CEILINGS, request_kwargs)
+
+
+def test_video_ceiling_accepts_requests_within_it_unchanged():
+    merged = VideoMediaIO.merge_kwargs(CEILINGS, {"num_frames": 64})
     video_io = VideoMediaIO(ImageMediaIO(), **merged)
-    assert video_io.num_frames == 128
+    # Served exactly as asked: no clamping, and fps is not forced on it.
+    assert video_io.num_frames == 64
+    assert "fps" not in video_io.kwargs
     assert "max_num_frames" not in video_io.kwargs
-
-
-def test_video_ceiling_caps_all_frames_and_fps():
-    merged = VideoMediaIO.merge_kwargs(
-        {"num_frames": 128, "fps": 2, "max_num_frames": 128, "max_fps": 2},
-        {"fps": 30},
-    )
-    video_io = VideoMediaIO(ImageMediaIO(), **merged)
-    assert video_io.kwargs["fps"] == 2
-    all_frames = VideoMediaIO(ImageMediaIO(), num_frames=-1, max_num_frames=64)
-    assert all_frames.num_frames == 64
+    merged = VideoMediaIO.merge_kwargs(CEILINGS, {"fps": 1})
+    assert VideoMediaIO(ImageMediaIO(), **merged).kwargs["fps"] == 1
 
 
 def test_video_ceiling_cannot_be_raised_by_a_request():
     merged = VideoMediaIO.merge_kwargs(
-        {"num_frames": 32, "max_num_frames": 64, "max_fps": 2},
-        {"num_frames": 512, "max_num_frames": 4096, "max_fps": 60, "fps": 60},
+        CEILINGS, {"num_frames": 100, "max_num_frames": 4096, "max_fps": 60}
     )
-    assert merged["max_num_frames"] == 64 and merged["max_fps"] == 2
-    video_io = VideoMediaIO(ImageMediaIO(), **merged)
-    assert video_io.num_frames == 64 and video_io.kwargs["fps"] == 2
+    assert merged["max_num_frames"] == 128 and merged["max_fps"] == 2
+
+
+def test_video_server_defaults_must_respect_ceilings():
+    with pytest.raises(ValueError, match="max_num_frames"):
+        VideoMediaIO(ImageMediaIO(), num_frames=256, max_num_frames=128)
 
 
 def test_video_without_ceiling_is_unchanged():
