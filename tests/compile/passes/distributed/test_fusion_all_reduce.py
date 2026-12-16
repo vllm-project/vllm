@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import gc
 from importlib.util import find_spec
 from types import SimpleNamespace
 
@@ -35,6 +36,9 @@ from vllm.config import (
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.distributed.device_communicators.aiter_custom_all_reduce import (
     AiterCustomAllreduce,
+)
+from vllm.distributed.device_communicators.flashinfer_all_reduce import (
+    get_fi_ar_workspace,
 )
 from vllm.distributed.parallel_state import (
     init_distributed_environment,
@@ -710,6 +714,14 @@ def all_reduce_fusion_pass_on_test_model(
             fused_nodes = list(find_op_nodes(fused_op, backend.graph_post_pass))
             assert fused_nodes
             assert all(n.kwargs.get("weight_bias") == 1.0 for n in fused_nodes)
+        if test_model_cls is TestAllReduceRMSNormModel and not use_aiter:
+            # Dropping a pass must not free the shared workspace.
+            p = all_reduce_fusion_pass
+            args = (world_size, local_rank, p.max_token_num, p.workspace_hidden_dim)
+            workspace = get_fi_ar_workspace(*args, dtype, p.group)
+            AllReduceFusionPass(vllm_config)
+            gc.collect()
+            assert get_fi_ar_workspace(*args, dtype, p.group) is workspace
         del all_reduce_fusion_pass
 
 
