@@ -3152,7 +3152,7 @@ def test_stale_report_does_not_complete_replacement_store(policy, fail_replaceme
     spec_cls = TieringOffloadingSpec if policy == "tiered" else CPUOffloadingSpec
     spec = spec_cls(build_offloading_config(config, kv))
     scheduler = OffloadingConnectorScheduler(spec, config, kv)
-    manager = spec.get_manager()
+    manager = scheduler.manager
 
     def submit(block_id):
         request = create_request(num_tokens=16, common_prefix_len=16, block_size=16)
