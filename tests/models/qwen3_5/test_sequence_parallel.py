@@ -121,6 +121,7 @@ def _check_fp8_ag_gemm(
     for tokens_per_rank in (256, 640, 1024):
         x = torch.randn(tokens_per_rank, HIDDEN_SIZE, device=device).bfloat16()
         num_tokens = tokens_per_rank * tp_size - 3
+        assert ag_gemm._can_fuse(x, num_tokens) == (tokens_per_rank == 640)
         expected, _ = linear(sp_all_gather(x)[:num_tokens])
         if tokens_per_rank == 1024:
             params = FP8BlockParams.from_layer(linear)
@@ -185,11 +186,14 @@ MXFP8_CONFIG = {
 def _check_mxfp8_ag_gemm(
     rank: int, tp_size: int, distributed_init_port: str, mode: str
 ) -> None:
-    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+    from vllm.config import (
+        KernelConfig,
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
     from vllm.config.quantization import QuantizationConfigArgs
     from vllm.distributed import get_tp_group
-    from vllm.model_executor.kernels import linear as linear_kernels
-    from vllm.model_executor.kernels.linear.mxfp8.pytorch import TorchMxFp8LinearKernel
     from vllm.model_executor.layers.linear import MergedColumnParallelLinear
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
         CompressedTensorsConfig,
@@ -205,16 +209,17 @@ def _check_mxfp8_ag_gemm(
     init_test_distributed_environment(tp_size, 1, rank, distributed_init_port)
 
     torch.set_default_dtype(torch.bfloat16)
-    if mode == "torch":
-        linear_kernels._POSSIBLE_MXFP8_KERNELS[current_platform._enum] = [
-            TorchMxFp8LinearKernel
-        ]
     quant_config = (
         OnlineQuantizationConfig(QuantizationConfigArgs(linear="mxfp8"))
         if mode == "online"
         else CompressedTensorsConfig.from_config(MXFP8_CONFIG)
     )
-    vllm_config = VllmConfig(model_config=ModelConfig(dtype="bfloat16"))
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(dtype="bfloat16"),
+        kernel_config=KernelConfig(
+            linear_backend="torch" if mode == "torch" else "auto"
+        ),
+    )
     with set_current_vllm_config(vllm_config), device:
         linear = MergedColumnParallelLinear(
             HIDDEN_SIZE,
@@ -241,6 +246,10 @@ def _check_mxfp8_ag_gemm(
 
     ag_gemm = get_ag_gemm(linear)
     assert isinstance(ag_gemm, Mxfp8AgGemm)
+    # The XPU kernel keeps [N, K]; the Torch kernel stores [K, N].
+    n, k = linear.output_size_per_partition, HIDDEN_SIZE
+    assert ag_gemm._fp8_gemm_layout == (mode != "torch")
+    assert tuple(linear.weight.shape) == ((n, k) if mode != "torch" else (k, n))
     # Below the fused threshold and above it, with a ragged token count.
     for tokens_per_rank in (256, 640):
         x = torch.randn(tokens_per_rank, HIDDEN_SIZE, device=device).bfloat16()
