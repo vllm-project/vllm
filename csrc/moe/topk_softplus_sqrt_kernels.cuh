@@ -498,6 +498,8 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
 #endif
     return;
   } else {
+    // Adding the selection bias can round away the original routing weight.
+    float scores[VPT] = {};
     if (!is_pad_row) {
 #pragma unroll
       for (int ii = 0; ii < VPT; ++ii) {
@@ -513,6 +515,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
         if (isnan(val)) {
           val = 0.f;
         }
+        scores[ii] = val;
         if (row_bias) {
           const int group_id = ii / ELTS_PER_LDG;
           const int local_id = ii % ELTS_PER_LDG;
@@ -535,6 +538,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
     for (int k_idx = 0; k_idx < k; ++k_idx) {
       // First, each thread does the local argmax
       float max_val = row_chunk[0];
+      float local_weight = scores[0];
       int expert = start_col;
 #pragma unroll
       for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
@@ -547,6 +551,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
           // are processed first and only updated if > (not >=)
           if (val > max_val) {
             max_val = val;
+            local_weight = scores[ldg * ELTS_PER_LDG + ii];
             expert = col + ii;
           }
         }
@@ -572,6 +577,10 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
         }
       }
 
+      const int winning_thread = (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
+      const float weight =
+          VLLM_SHFL_SYNC_WIDTH(local_weight, winning_thread, THREADS_PER_ROW);
+
       // Write the max for this k iteration to global memory.
       if (thread_group_idx == 0) {
         // Add a guard to ignore experts not included by this node
@@ -585,7 +594,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
         // input/output matrices.
         const int idx = k * thread_row + k_idx;
         if (row_bias != nullptr && should_process_row) {
-          max_val -= row_bias[expert];
+          max_val = weight;
         }
         output[idx] = max_val;
         indices[idx] =
@@ -600,17 +609,13 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
       // is another iteration to run.
       if (k_idx + 1 < k) {
         const int ldg_group_for_expert = expert / COLS_PER_GROUP_LDG;
-        const int thread_to_clear_in_group =
-            (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
 
         // Only the thread in the group which produced the max will reset the
         // "winning" value to -inf.
-        if (thread_group_idx == thread_to_clear_in_group) {
+        if (thread_group_idx == winning_thread) {
           const int offset_for_expert = expert % ELTS_PER_LDG;
-          // Safe to set to any negative value since row_chunk values must be
-          // between 0 and 1.
           row_chunk[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] =
-              -10000.f;
+              -INFINITY;
         }
       }
     }
