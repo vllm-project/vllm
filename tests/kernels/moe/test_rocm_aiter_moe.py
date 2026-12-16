@@ -43,6 +43,59 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize(
+    ("rows", "graph_mode", "expected"),
+    [
+        (1, "FULL", 1),
+        (1024, "FULL", 1024),
+        (0, "FULL", None),
+        (1025, "FULL", None),
+        (8, "NONE", None),
+        (8, "PIECEWISE", None),
+    ],
+)
+def test_ergo_fused_ep_serves_full_decode_graphs(rows, graph_mode, expected):
+    from vllm.config import CUDAGraphMode
+    from vllm.models.ergo.amd.fused_ep import fused_ep_rows_hint
+
+    assert fused_ep_rows_hint(rows, CUDAGraphMode[graph_mode]) == expected
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="amd-kernels requires gfx950")
+def test_ergo_fused_ep_kernel_support():
+    from amd_kernels.moe import (
+        prepare_relu2_norm_expert_weights,
+        relu2_norm_expert_parallel_blocker,
+    )
+
+    from vllm.models.ergo.amd.fused_ep import MAX_ROWS
+
+    with torch.device("meta"):
+        weights = prepare_relu2_norm_expert_weights(
+            torch.empty(32, 4096, 4096, dtype=torch.uint8),
+            torch.empty(32 * 4096, 256, dtype=torch.uint8),
+            torch.empty(32, 8192, 2048, dtype=torch.uint8),
+            torch.empty(32 * 8192, 128, dtype=torch.uint8),
+            top_k=8,
+            shuffled=True,
+        )
+    assert not isinstance(weights, str), weights
+    assert (
+        relu2_norm_expert_parallel_blocker(
+            0,
+            8,
+            None,
+            torch.device("cuda"),
+            hidden=8192,
+            inter=4096,
+            top_k=8,
+            experts_per_rank=32,
+            max_tokens=MAX_ROWS,
+        )
+        is None
+    )
+
+
 # Helpers -----------------------------------------------------------------
 
 

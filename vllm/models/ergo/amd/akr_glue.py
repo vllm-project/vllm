@@ -108,6 +108,10 @@ _ENTRIES: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
     "attn_prefill_fp8kv": (
         (_ATT, ("fp8kv_prefill", "fp8kv_prefill_blocker", "fp8kv_prefill_warm_up")),
     ),
+    "ergo_fused_ep8": (
+        ("moe", ("prepare_relu2_norm_expert_weights", "relu2_norm_expert_parallel")),
+        ("moe", ("relu2_norm_expert_parallel_blocker",)),
+    ),
     "moe_experts": (
         ("moe", ("prepare_relu2_norm_expert_weights", "relu2_norm_experts")),
         ("moe", ("relu2_norm_experts_blocker",)),

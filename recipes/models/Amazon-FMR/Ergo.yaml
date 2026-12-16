@@ -915,6 +915,16 @@ notes:
       hardware: [mi350x, mi355x]
     body: |
       Both profiles use one eight-GPU node, EP8 experts, the Python frontend, and a configured context of 65,536 tokens. Tensor + Expert Parallel uses TP8 attention. Data + Expert Parallel uses eight data-parallel ranks, with the sequence limit applied per rank. Global-attention layers use FP8 KV cache, while sliding-window layers use BF16. Allow about 626 GB for the checkpoint and another 6 GB for the optional DSpark draft. The [ROCm build and test results](https://github.com/andyluo7/ergo) cover MI350X.
+
+      Data + Expert Parallel (TP1, DP8, EP8) with `--all2all-backend allgather_reducescatter`
+      can opt into the fused EP kernel in `amd-kernels` with
+      `--quantization-config.moe.activation mxfp8`. It fuses dispatch, expert
+      computation and combine in full decode graphs with 1–1,024 token rows
+      per rank, quantizing expert inputs to MXFP8 internally, which can affect
+      accuracy. With this option, startup fails if the configuration does not
+      support fused EP or the `ergo_fused_ep8` route is disabled or unavailable.
+      Prefill and steps outside these graphs still use staged BF16 AITER.
+      Omit the option to use BF16 for all expert activations.
   - title: "DSpark on MI350X and MI355X"
     when:
       hardware: [mi350x, mi355x]

@@ -4,13 +4,16 @@
 the per-expert RMSNorm hook, score prompts like its BF16 Triton experts on the
 same expert weights."""
 
+import json
 from pathlib import Path
 
 import pytest
+import regex as re
 import torch
 from safetensors.torch import load_file, save_file
 
 from tests.models.ergo.test_mega_moe import (
+    CONFIG,
     ENGINE_ARGS,
     SAMPLING_PARAMS,
     _assert_close,
@@ -19,10 +22,13 @@ from tests.models.ergo.test_mega_moe import (
     _spawned_multi_gpu_test,
     _write_checkpoint,
 )
-from tests.utils import multi_gpu_marks
+from tests.utils import multi_gpu_marks, multi_gpu_only
+from vllm import SamplingParams
+from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.inputs import TokensPrompt
 from vllm.platforms import current_platform
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import RequestOutputKind
+from vllm.v1.engine.async_llm import AsyncLLM
 
 
 def _on_gfx950() -> bool:
@@ -110,6 +116,152 @@ def test_aiter_mxfp4_matches_triton_experts(
                 llm.llm.generate(prompts, SAMPLING_PARAMS)
             )
     _assert_close(outputs["TritonExperts"], outputs["ErgoAiterMxfp4Experts"])
+
+
+@torch.no_grad()
+def _rescale_dummy_weights(model):
+    # Dummy gains and head weights near 1e-3 would leave logits nearly flat.
+    model.model.layers[0].ffn_norm.weight.fill_(1.0)
+    model.model.norm.weight.fill_(1.0)
+    model.lm_head.weight.mul_(20.0)
+
+
+def _fused_ep_args(tmp_path: Path, activation: str | None):
+    # The kernel requires the released expert geometry, but one layer suffices.
+    config = dict(
+        CONFIG,
+        num_hidden_layers=1,
+        num_dense_blocks=0,
+        hidden_size=8192,
+        moe_intermediate_size=4096,
+        num_experts=256,
+        num_experts_per_tok=8,
+        rms_norm_eps=1e-12,
+        head_dim=128,
+        global_attention_every_n_layers=1,
+        quantization_config={"quant_method": "mxfp4"},
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    return dict(
+        load_format="dummy",
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        max_model_len=128,
+        max_num_seqs=8,
+        max_num_batched_tokens=128,
+        enable_prefix_caching=False,
+        kv_cache_memory_bytes=64 << 20,
+        moe_backend="aiter",
+        attention_backend="ROCM_AITER_FA",
+        quantization_config={"moe": {"activation": activation}} if activation else None,
+    )
+
+
+@_spawned
+def test_mxfp8_requires_available_experts(vllm_runner, tmp_path, monkeypatch):
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    args = _fused_ep_args(tmp_path, "mxfp8")
+    with pytest.raises(ValueError, match="Ergo MXFP8 requires"):
+        vllm_runner(
+            str(tmp_path), kernel_config={"amd_kernels": {"enabled": False}}, **args
+        )
+
+
+@multi_gpu_only(num_gpus=8)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("activation", [None, "mxfp8"])
+async def test_fused_ep_decode_matches_staged_prefill(
+    tmp_path, monkeypatch, caplog_mp_spawn, caplog_vllm, activation
+):
+    """Compare DP8/EP8 decode with staged prefill, with and without MXFP8."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    # ROCm workers need time to release device memory between engines.
+    monkeypatch.setenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "60")
+    vocab_size = CONFIG["vocab_size"]
+    with caplog_mp_spawn("INFO") as logs:
+        args = AsyncEngineArgs(
+            model=str(tmp_path),
+            **_fused_ep_args(tmp_path, activation),
+            max_logprobs=vocab_size,
+            cudagraph_metrics=True,
+            data_parallel_size=8,
+            enable_expert_parallel=True,
+            all2all_backend="allgather_reducescatter",
+            compilation_config={
+                "mode": 0,
+                "cudagraph_mode": "FULL_DECODE_ONLY",
+                "cudagraph_capture_sizes": [1, 2, 4, 8],
+            },
+        )
+        engine = AsyncLLM.from_engine_args(args)
+    try:
+        await engine.collective_rpc("apply_model", args=(_rescale_dummy_weights,))
+        fused = "fused expert parallelism for Ergo decode" in logs.text
+        assert fused == (activation is not None)
+
+        async def generate(ids, params, request_id):
+            prompt = TokensPrompt(prompt_token_ids=ids)
+            (output,) = [o async for o in engine.generate(prompt, params, request_id)]
+            return output
+
+        prompt = [2, 3, 4, 5]
+        params = SamplingParams(
+            temperature=0,
+            max_tokens=8,
+            ignore_eos=True,
+            logprobs=vocab_size,
+            detokenize=False,
+            output_kind=RequestOutputKind.FINAL_ONLY,
+        )
+        sample = (await generate(prompt, params, "decode")).outputs[0]
+        tokens = list(sample.token_ids)
+        assert len(tokens) == params.max_tokens
+        teacher_params = SamplingParams(
+            max_tokens=1,
+            prompt_logprobs=vocab_size,
+            detokenize=False,
+            output_kind=RequestOutputKind.FINAL_ONLY,
+        )
+        reference = await generate(prompt + tokens, teacher_params, "prefill")
+        await engine.do_log_stats()
+        for mode in ("FULL", "NONE"):
+            assert re.search(rf"\|\s+{mode}\s+\|", caplog_vllm.text)
+
+        assert sample.logprobs is not None and reference.prompt_logprobs is not None
+        teacher = reference.prompt_logprobs[len(prompt) :]
+        assert len(teacher) == len(sample.logprobs) == len(tokens)
+
+        def scores(steps):
+            return torch.tensor(
+                [[row[i].logprob for i in range(vocab_size)] for row in steps]
+            )
+
+        actual, expected = scores(sample.logprobs), scores(teacher)
+        # Both requests use staged BF16 prefill for the first token.
+        first = tokens[0]
+        torch.testing.assert_close(
+            actual[0, first], expected[0, first], rtol=0, atol=1e-2
+        )
+        actual, expected = actual[1:], expected[1:]
+        kl = torch.nn.functional.kl_div(
+            actual, expected, reduction="none", log_target=True
+        ).sum(-1)
+        print(
+            f"Peak decode logprob gap: {(actual - expected).abs().max():.6f}, "
+            f"peak KL: {kl.max():.6f} nats"
+        )
+        # One-row decode vs 12-row prefill peaked at 0.0761 (MXFP8) and
+        # 0.0234 (BF16) on MI350X. Bound even the least likely tokens.
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0.1)
+        # Bound extra log loss from errors spread across the distribution.
+        # Per-step KL peaked at 0.000246 (MXFP8) and 0.000031 (BF16) nats.
+        max_kl = 1e-3 if fused else 1e-4
+        assert torch.all(kl < max_kl), kl
+    finally:
+        engine.shutdown()
 
 
 _reduce_scatters = [0]
