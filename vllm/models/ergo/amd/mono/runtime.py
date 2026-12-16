@@ -505,6 +505,10 @@ class ErgoMono:
                 for m, name, lin in zip(self.mx, ("w_su", "w_sd"), linears):
                     if m:
                         t[name] = pack_mxfp8(_bf16_weight(lin))
+        # the next MoE layer's wo, which a launch with a next layer touches
+        for i, t in self.tensors.items():
+            if i + 1 in self.tensors:
+                t["w_o_next"] = self.tensors[i + 1]["w_o"]
         self.tpx_tensors = {
             i: _tpx_tensors(t, self.tp_size) if tpx else {}
             for i, t in self.tensors.items()

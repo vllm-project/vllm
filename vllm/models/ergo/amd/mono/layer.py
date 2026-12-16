@@ -92,6 +92,7 @@ ABI = (
     "core",
     "residual",
     "w_o",
+    "w_o_next",
     "post_attn_w",
     "attn_bc",
     "attn_rc",
@@ -173,6 +174,8 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
         ("hs", s * si * 2),
         ("inter", picks * L.INTER),
         ("inters", picks * E.INTERS_WORDS * 4),
+        # a word a CTA that `touch_next_wo`'s loads feed (never written in practice)
+        ("wsink", BLOCKS * 8),
     ):
         lay |= pair_layout([(name, nbytes // 8)], 16, scratch_bytes(lay))
     # the ready flags, `common.copies` copies each
@@ -185,7 +188,7 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
 MAILBOXES = (
     "stat1", "stat2", "rpart", "rlog", "spart", "ssqe", "rstd", "fpart",
 )  # fmt: skip
-BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
+BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters", "wsink")
 
 
 def scratch_bytes(layout: dict) -> int:
@@ -343,6 +346,7 @@ def build_layer(key: LayerBuild):
         core: Int64,
         residual: Int64,
         w_o: Int64,
+        w_o_next: Int64,
         post_attn_w: Int64,
         attn_bc: Int64,
         attn_rc: Int64,
@@ -485,6 +489,7 @@ def build_layer(key: LayerBuild):
                     "k_scale": k_scale,
                     "v_scale": v_scale,
                     "kv": kv,
+                    "w_o_next": w_o_next,
                 },
             }
             for region in MAILBOXES:
@@ -561,6 +566,10 @@ def build_layer(key: LayerBuild):
                 B.stage_ffn_boundary(c, bid)
                 # OUTF: for the next layer's front and the INTER re-arm
                 CP.publish(c, "outf", bid)
+            # the next layer's wo into the L2 of the XCDs that stream it first
+            if const_expr(not tpx):  # noqa: SIM102
+                if (front != 0) & (bid >= BLOCKS - B.WO_TOUCH_CTAS):
+                    B.touch_next_wo(c)
             # ---- the next layer's attention front (`front` != 0)
             if front != 0:
                 if (bid >= F.F0) & (bid < F.N0):
@@ -585,6 +594,7 @@ def build_layer(key: LayerBuild):
         core: Int64,
         residual: Int64,
         w_o: Int64,
+        w_o_next: Int64,
         post_attn_w: Int64,
         attn_bc: Int64,
         attn_rc: Int64,
@@ -633,6 +643,7 @@ def build_layer(key: LayerBuild):
             core,
             residual,
             w_o,
+            w_o_next,
             post_attn_w,
             attn_bc,
             attn_rc,
@@ -691,6 +702,7 @@ def run_layer(
     next layer's `kv_cache` at `slot_mapping` (0: the attention does it)."""
     vals = {n: t.data_ptr() for n, t in tensors.items()}
     vals.setdefault("ring_tables", epoch.data_ptr())  # unread without the ring
+    vals.setdefault("w_o_next", vals["w_o"])  # read only with a next layer
     vals |= {
         "scratch": scratch.data_ptr(),
         "peers": peers.data_ptr(),
