@@ -89,16 +89,16 @@ def _flashinfer_gdp_conv_replay(
     ring_start,
     hist_len,
     valid_len,
-    seed,
+    rand_seed=None,
     *,
     scale,
     flush_min=9,
-    stochastic_rounding="shared_value",
+    stochastic_rounding=None,
     out=None,
     zero_inactive_out=False,
     fused=None,
     silu="tanh",
-    pdl=False,
+    enable_pdl=False,
     hist_layout="banked",
     hist_bank=None,
     null_block_id=-1,
@@ -106,7 +106,7 @@ def _flashinfer_gdp_conv_replay(
     gated_norm=None,
     gated_norm_placement=None,
     launch_dependents=False,
-    g_clamp=None,
+    lower_bound=None,
 ):
     """FlashInfer's `gdp_conv_replay` signature, so a call the real op would
     reject fails here too."""
@@ -114,14 +114,14 @@ def _flashinfer_gdp_conv_replay(
 
 class _FakeOp:
     """Records each call and returns a recognizable output. Its
-    `gated_rmsnorm` records its calls too and negates its input. Both take
+    `gdp_gated_rmsnorm` records its calls too and negates its input. Both take
     FlashInfer's signatures and defaults."""
 
     def __init__(self):
         self.calls = []
         self.norm_calls = []
 
-    def gated_rmsnorm(self, x, z, weight, eps, out=None, enable_pdl=False):
+    def gdp_gated_rmsnorm(self, x, z, weight, eps, out=None, enable_pdl=False):
         self.norm_calls.append((x, z, weight, eps, out, enable_pdl))
         assert out is not None
         return out.copy_(-x)
@@ -151,7 +151,7 @@ class _FakeOp:
 def _install(op: _FakeOp, monkeypatch) -> _FakeOp:
     module = types.ModuleType("flashinfer.gdp_conv_replay_decode")
     module.gdp_conv_replay = op
-    module.gated_rmsnorm = op.gated_rmsnorm
+    module.gdp_gated_rmsnorm = op.gdp_gated_rmsnorm
     if "flashinfer" not in sys.modules:
         monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
     monkeypatch.setitem(sys.modules, "flashinfer.gdp_conv_replay_decode", module)
@@ -163,20 +163,20 @@ def fake_op(monkeypatch):
     return _install(_FakeOp(), monkeypatch)
 
 
-def _op_without_hist_bank(*args, g_clamp=None):
-    """An op without the `hist_bank` keyword."""
+def _op_without_lower_bound(*args, hist_bank=None):
+    """An op without the `lower_bound` keyword."""
 
 
 @pytest.mark.parametrize(
     "op, missing",
-    [(_flashinfer_gdp_conv_replay, False), (_op_without_hist_bank, True)],
+    [(_flashinfer_gdp_conv_replay, False), (_op_without_lower_bound, True)],
 )
 def test_start_up_needs_flashinfers_gdp_conv_replay_api(monkeypatch, op, missing):
     """A FlashInfer build whose op lacks the keywords the layer passes fails
     at start-up, not at the first decode."""
     module = types.ModuleType("flashinfer.gdp_conv_replay_decode")
     module.gdp_conv_replay = op
-    module.gated_rmsnorm = _FakeOp().gated_rmsnorm
+    module.gdp_gated_rmsnorm = _FakeOp().gdp_gated_rmsnorm
     if "flashinfer" not in sys.modules:
         monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
     monkeypatch.setitem(sys.modules, "flashinfer.gdp_conv_replay_decode", module)

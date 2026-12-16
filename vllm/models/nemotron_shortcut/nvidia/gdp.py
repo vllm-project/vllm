@@ -11,7 +11,7 @@ gdp_recur.py instead.
 With `--use-replayssm`, decode and speculative verify run on
 `gdp_conv_replay_decode.gdp_conv_replay` instead (see `gdp_replay.py`), which
 also applies the layer's gated norm; prefill rows take the same norm from
-`gdp_conv_replay_decode.gated_rmsnorm`.
+`gdp_conv_replay_decode.gdp_gated_rmsnorm`.
 """
 
 import bisect
@@ -252,8 +252,8 @@ _GDP_KERNELS = (
     ("flashinfer.cake_gdp", "cake_gated_delta_product_mtp", ()),
 )
 _GDP_REPLAY_KERNELS = (
-    ("flashinfer.gdp_conv_replay_decode", "gdp_conv_replay", ("hist_bank", "g_clamp")),
-    ("flashinfer.gdp_conv_replay_decode", "gated_rmsnorm", ()),
+    ("flashinfer.gdp_conv_replay_decode", "gdp_conv_replay", ("lower_bound",)),
+    ("flashinfer.gdp_conv_replay_decode", "gdp_gated_rmsnorm", ()),
 )
 
 
@@ -825,7 +825,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         scale. The CAKE path's kernels (prefill, decode, spec-verify) compute
         `g = -exp(A_log) * softplus(a + dt_bias)` from `a` itself, so that path
         clamps `a` and the kernels stay unchanged. The replay path instead
-        clamps `g` in FP32: the replay op takes the clamp as `g_clamp`.
+        clamps `g` in FP32: the replay op takes `-c` as its `lower_bound`.
 
         `g` only falls as `a` rises, so with `c = gdp_g_clamp_value`, `g >= -c`
         is exactly the per-head bound `a <= softplus^-1(c * exp(-A_log)) - dt_bias
@@ -855,7 +855,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
 
         Replay rows take the op on whole in_proj rows (it slices the conv
         channels, gate logits and norm gate itself); the other rows take the
-        regular prefill and FlashInfer's `gated_rmsnorm`. A row with replay
+        regular prefill and FlashInfer's `gdp_gated_rmsnorm`. A row with replay
         history must not reach the prefill path, which starts from the
         checkpoint alone.
 
@@ -1109,7 +1109,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             # The gate is the leading columns of the rows the op reads.
             gated_norm=(rows[:, : self.value_dim], self.norm.weight, self.norm.eps),
             # g = max(g, -c) in FP32, the model's clamp as it defines it.
-            g_clamp=self.g_clamp_value,
+            lower_bound=None if self.g_clamp_value is None else -self.g_clamp_value,
             # The op's last kernel triggers its PDL dependents early, so out_proj
             # (cuBLAS launches with PDL) runs its prologue while the op finishes;
             # out_proj still waits for the op's output. No effect on a kernel
@@ -1118,7 +1118,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             # The op may start under in_proj's tail and reads its block ids,
             # trackers and seed before its PDL wait: the model writes them
             # ahead of the first in_proj (`plan_replay_step`).
-            pdl=True,
+            enable_pdl=True,
         )
         result = result.view(-1, self.num_heads, self.head_dim)[:live]
         if out is not None and op_out is None:
@@ -1137,10 +1137,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         """The regular prefill on whole in_proj rows and the gated norm, into
         `out` if given.
 
-        The norm is FlashInfer's `gated_rmsnorm`, the kernel and arithmetic of
+        The norm is FlashInfer's `gdp_gated_rmsnorm`, the kernel and arithmetic of
         the replay op's own norm, so prefill and decode rows take the same
         norm."""
-        from flashinfer.gdp_conv_replay_decode import gated_rmsnorm
+        from flashinfer.gdp_conv_replay_decode import gdp_gated_rmsnorm
 
         gate, mixed_vkq, b, a = rows.split(
             [
@@ -1167,7 +1167,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             out,
             g_clamp=self.g_clamp_value,
         )
-        gated_rmsnorm(
+        gdp_gated_rmsnorm(
             out, gate, self.norm.weight, self.norm.eps, out=out, enable_pdl=True
         )
         return out

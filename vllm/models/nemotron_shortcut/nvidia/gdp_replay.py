@@ -1102,7 +1102,7 @@ class GdpReplayTrackers:
             hist_bank=buffers["ring_bank"],
             null_block_id=NULL_BLOCK_ID,
             # The op's checkpoint rounding, with a seed fresh every step.
-            seed=self.seed(0),
+            rand_seed=self.seed(0),
         )
 
         def launch() -> None:
