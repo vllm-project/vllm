@@ -164,10 +164,14 @@ def test_timed_out_read_does_not_release_producer_blocks():
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
     worker.world_size = 4
     worker._has_mamba = False
+    worker._single_kv_cache_group = True
+    worker._unzeroed_read_block_ids = set()
+    worker._failed_read_block_ids_to_zero = set()
     worker._recving_local_blocks = {"req": [7]}
     worker._invalid_block_ids = set()
     worker.moriio_config = SimpleNamespace(recv_abort_timeout=120.0)
-    worker.moriio_wrapper = _FakeNotifyWrapper()
+    wrapper = _FakeNotifyWrapper()
+    worker.moriio_wrapper = wrapper
     worker._recving_transfers = {"req": {"layer0": [_PendingStatus()]}}
     worker._recving_transfers_callback_addr = {
         "req": ("127.0.0.1", [7000], "tx-timeout")
@@ -175,7 +179,7 @@ def test_timed_out_read_does_not_release_producer_blocks():
     worker._recving_transfers_start = {"req": time.monotonic() - 200.0}
 
     assert worker._pop_done_transfers() == set()
-    assert worker.moriio_wrapper.sent == []
+    assert wrapper.sent == []
     assert worker._invalid_block_ids == {7}
     assert worker._recving_transfers == {}
     assert worker._recving_transfers_callback_addr == {}
