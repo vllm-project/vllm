@@ -32,7 +32,7 @@ requests that changed blocks (`migrate`).
 """
 
 import inspect
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -117,10 +117,24 @@ def _jit_unspecialized(kernel: Callable) -> Any:
     return triton.jit(do_not_specialize=runtime)(kernel)
 
 
+def _odd_encoded(values: Iterable[int]) -> tuple[int, ...]:
+    """`values` (all positive) as tuple arguments in one specialization class.
+    Triton specializes a tuple's elements whatever `do_not_specialize` says,
+    on == 1 and on divisibility by 16, but 2 * v + 1 is odd and above 1. The
+    kernel recovers v as `encoded >> 1`."""
+    return tuple(2 * value + 1 for value in values)
+
+
+@triton.jit
+def _decoded_ptr(encoded):
+    """An int32 pointer passed through `_odd_encoded`."""
+    return (encoded >> 1).to(tl.pointer_type(tl.int32))
+
+
 @_jit_unspecialized
 def _plan_step_kernel(
-    slots,
-    strides,
+    slot_ptrs,
+    slot_strides,
     loc_ptr,
     cursors_ptr,
     cursor_stride,
@@ -145,14 +159,15 @@ def _plan_step_kernel(
     NULL_BLOCK_ID: tl.constexpr,
     BLOCK: tl.constexpr,
 ):  # fmt: skip
-    """The step's op inputs for every KV-cache group, whose slot columns are
-    the tuple `slots` (row strides `strides`; the first group's hold the
-    cursors): the shared plan rows (valid_len, base, hist_len, ring_bank) at
-    plan_ptr, group g's slots at slots_out_ptr + g * out_stride, the
-    ragged-window map if `write_dst`, and the step's NUM_SEEDS seeds. It
-    records the step's rows at step_slots_ptr / step_rows_ptr /
-    step_batch_ptr for the commit after sampling (`commit_sampled`): plan row
-    r is batch row r, or batch_rows_ptr[r] if `gather_rows`."""
+    """The step's op inputs for every KV-cache group, whose int32 slot columns
+    are at `slot_ptrs` with row strides `slot_strides` (tuples, `_odd_encoded`;
+    the first group's slots hold the cursors): the shared plan rows
+    (valid_len, base, hist_len, ring_bank) at plan_ptr, group g's slots at
+    slots_out_ptr + g * out_stride, the ragged-window map if `write_dst`,
+    and the step's NUM_SEEDS seeds. It records the step's rows at
+    step_slots_ptr / step_rows_ptr / step_batch_ptr for the commit after
+    sampling (`commit_sampled`): plan row r is batch row r, or
+    batch_rows_ptr[r] if `gather_rows`."""
     rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = rows < batch
     inside = rows < padded
@@ -168,7 +183,11 @@ def _plan_step_kernel(
         tl.store(seeds_ptr + 2 * i, seeds, mask=i < NUM_SEEDS)
     start = tl.load(loc_ptr + rows, mask=live, other=0)
     valid = tl.load(loc_ptr + rows + 1, mask=live, other=0) - start
-    slot = tl.load(slots[0] + rows * strides[0], mask=live, other=NULL_BLOCK_ID)
+    slot = tl.load(
+        _decoded_ptr(slot_ptrs[0]) + rows * (slot_strides[0] >> 1),
+        mask=live,
+        other=NULL_BLOCK_ID,
+    )
     slot = slot.to(tl.int64)
     cursors = cursors_ptr + slot * cursor_stride
     base = tl.load(cursors, mask=live, other=0)
@@ -191,10 +210,10 @@ def _plan_step_kernel(
     in_window = live[:, None] & (t < valid[:, None]) & (write_dst != 0)
     position = (rows[:, None] * TOKENS + t).to(tl.int64)
     tl.store(dst_ptr + start[:, None] + t, position, mask=in_window)
-    for g in tl.static_range(len(slots)):
+    for g in tl.static_range(len(slot_ptrs)):
         _copy_slots(
-            slots[g],
-            strides[g],
+            _decoded_ptr(slot_ptrs[g]),
+            slot_strides[g] >> 1,
             rows,
             live,
             inside,
@@ -799,8 +818,8 @@ class GdpReplayTrackers:
         block = 128
         num_seeds = self.seeds.size(0)
         args = (
-            tuple(slots),
-            tuple(group_slots.stride(0) for group_slots in slots),
+            _odd_encoded(group_slots.data_ptr() for group_slots in slots),
+            _odd_encoded(group_slots.stride(0) for group_slots in slots),
             loc,
             self.trackers,
             self.trackers.stride(1),
