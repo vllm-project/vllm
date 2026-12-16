@@ -34,6 +34,7 @@ from vllm.v1.engine.coordinator import DPCoordinator
 from vllm.v1.executor import Executor, UniProcExecutor
 from vllm.v1.executor.ray_utils import WORKER_SPECIFIC_ENV_VARS
 from vllm.v1.utils import _SubprocessWrapper, get_engine_client_zmq_addr, shutdown
+from vllm.v1.worker.gpu.cudagraph_persistence import init_cuda_graph_persistence
 
 if TYPE_CHECKING:
     from ray.util.placement_group import PlacementGroup
@@ -352,7 +353,10 @@ class CoreEngineProcManager:
                         dp_local_rank=local_dp_rank,
                         process_kind="EngineCore",
                     ):
-                        proc.start()
+                        # Persisted CUDA graphs: start with the backend's env.
+                        persistence = init_cuda_graph_persistence(vllm_config)
+                        with persistence.configure_subprocess():
+                            proc.start()
         finally:
             # Kill other procs if not all are running.
             if self.finished_procs():
