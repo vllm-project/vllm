@@ -23,7 +23,12 @@ PAGE = 0x100
         (
             PlatformEnum.CUDA,
             CudaRuntime,
-            RuntimeCapabilities(cpu_offload=True, shared_region=True, async_init=True),
+            RuntimeCapabilities(
+                cpu_offload=True,
+                shared_region=True,
+                async_init=True,
+                max_host_register_ranges=1 << 18,
+            ),
         ),
         (
             PlatformEnum.ROCM,

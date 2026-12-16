@@ -187,6 +187,12 @@ class CPUOffloadingSpec(OffloadingSpec):
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self._runtime = get_device_runtime()
+        max_ranges = self._runtime.capabilities.max_host_register_ranges
+        self._max_host_register_ranges = (
+            max(1, max_ranges // config.parallel.local_world_size)
+            if max_ranges is not None
+            else None
+        )
 
         # Pre-fault and pin the region in the background; the engine serves
         # without offloading until every worker is ready.
@@ -372,6 +378,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             defer_host_setup=self.async_init,
             prefault_shard=prefault_shard,
             pin_pace=self.async_init_pin_pace,
+            max_host_register_ranges=self._max_host_register_ranges,
             runtime=runtime,
         )
         try:

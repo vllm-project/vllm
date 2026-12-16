@@ -181,16 +181,23 @@ def test_canonical_block_sizes_take_max_per_tensor():
 
 
 @pytest.mark.parametrize("worker_slot_only", [False, True])
+@pytest.mark.parametrize(
+    "max_chunk_bytes,max_ranges", [(None, None), (3 * PAGE_SIZE, 3)]
+)
 def test_pin_mmap_region_registers_row_aligned_chunks(
-    iid, host_register, worker_slot_only
+    iid, host_register, worker_slot_only, max_chunk_bytes, max_ranges
 ):
-    """Chunks end on row boundaries: 3-page rows under a 7-page cap register
-    as 6 + 6 + 3 pages, where a raw byte cap would give 7 + 7 + 1. A slot
-    spanning the whole row registers the same way."""
+    """Five 3-page rows split into 6 + 6 + 3 pages under a 7-page cap.
+    A three-range budget forces the same split even with a 3-page target."""
     register, unregister = host_register
     with _region(iid, num_chunks=5, cpu_page_size=3 * PAGE_SIZE) as region:
-        pin_mmap_region(region, worker_slot_only=worker_slot_only)
-        base = region._base.data_ptr()
+        pin_mmap_region(
+            region,
+            worker_slot_only=worker_slot_only,
+            max_chunk_bytes=max_chunk_bytes,
+            max_ranges=max_ranges,
+        )
+        base = region.base_tensor.data_ptr()
         assert register.call_args_list == [
             call(base, 6 * PAGE_SIZE),
             call(base + 6 * PAGE_SIZE, 6 * PAGE_SIZE),
@@ -221,10 +228,13 @@ def test_pin_mmap_region_paces_and_caps_chunks(iid, host_register, monkeypatch):
         assert sleeps == pytest.approx([0.002] * 5)
 
 
-def test_pin_mmap_region_worker_slot_only_registers_own_slots(
-    iid, host_register, monkeypatch
+@pytest.mark.parametrize(
+    "max_ranges,pages", [(3, [(1, 2), (5, 2), (9, 2)]), (2, [(1, 6), (9, 2)])]
+)
+def test_pin_mmap_region_worker_slot_ranges(
+    iid, host_register, monkeypatch, max_ranges, pages
 ):
-    """Rank 1's 1.5-page slot in 4-page rows registers pages [1, 3) of each row."""
+    """Group rank 1's 1.5-page slots only when needed. Pre-fault just its pages."""
     register, _ = host_register
     populate = MagicMock()
     monkeypatch.setattr(region_module, "_get_populate_write_fn", lambda _: populate)
@@ -236,10 +246,10 @@ def test_pin_mmap_region_worker_slot_only_registers_own_slots(
         cpu_page_size=PAGE_SIZE + PAGE_SIZE // 2,
     )
     try:
-        pin_mmap_region(region, worker_slot_only=True)
-        base = region._base.data_ptr() + PAGE_SIZE
+        pin_mmap_region(region, worker_slot_only=True, max_ranges=max_ranges)
+        base = region.base_tensor.data_ptr()
         assert register.call_args_list == [
-            call(base + row * 4 * PAGE_SIZE, 2 * PAGE_SIZE) for row in range(3)
+            call(base + start * PAGE_SIZE, size * PAGE_SIZE) for start, size in pages
         ]
         assert populate.call_args_list == [
             call(region.mmap_obj, (1 + row * 4) * PAGE_SIZE, 2 * PAGE_SIZE)

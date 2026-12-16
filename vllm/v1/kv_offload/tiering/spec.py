@@ -646,6 +646,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             defer_host_setup=self.async_init,
             prefault_shard=prefault_shard,
             pin_pace=self.async_init_pin_pace,
+            max_host_register_ranges=self._max_host_register_ranges,
             runtime=runtime,
         )
         try:
