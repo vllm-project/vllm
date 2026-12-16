@@ -351,12 +351,36 @@ class AmdKernelsConfig:
     compress ratio; a layer whose bound exceeds the kernel's limit stays on the
     stock indexer."""
 
+    ergo_replicated_vocab_table: bool = False
+    """Ergo `ergo_vocab_embed` route: keep the whole fp32 vocabulary table on
+    every rank (+7.5 GiB per GPU at TP8) so that the embedding lookup and the
+    first input norm run in one launch, without the all-reduce."""
+
     prefill_warmup: bool = True
     """DeepSeek-V4.1: before CUDA graph capture, run every linear layer at each
     AITER tuned-GEMM token bucket above the captured sizes plus a few
     prefill-sized dummy steps, so that the kernel variants only prefill steps
     select are built at startup instead of stalling every DP rank while
     serving."""
+
+    ergo_attn_proj_dual_weights: bool = False
+    """Ergo `attn_qkv_fused` / `attn_wo_skinny` routes: keep the row-major
+    wqkv / wo weights next to the packed copies the `amd_kernels` kernels read
+    (+38 MiB per layer, ~2.4 GiB per GPU at TP8), so the rows those routes do
+    not serve run the stock GEMM directly. Off: the weights are packed in place
+    (no extra memory); wo rows above the skinny kernel's range run AITER's
+    preshuffled-weight GEMM on the packed weight, wqkv rows above 512 unpack
+    the layer's weight into a shared scratch before the stock GEMM; the
+    `--monokernel` decode kernel reads the packed layout."""
+
+    ergo_ffn_packed_weights: bool = False
+    """Ergo routes `shared_ffn` / `dense_ffn`: a copy of the shared-expert and
+    layer-0 dense FFN weights in the decode ReLU² MLP kernel's layout (the
+    stock weights stay for the rows the routes do not serve), in the linears'
+    own format: BF16 (+2.1 GiB per GPU at TP8), or the shared expert's online
+    MXFP8 weights with `--quantization-config` targets (W8A16 in the route and
+    the `--monokernel` decode kernel; the stock online MXFP8 linears are W8A8).
+    Off: no copy, both routes stay on the stock linears."""
 
     @field_validator("disabled_routes", mode="before")
     @classmethod
@@ -444,6 +468,14 @@ class KernelConfig:
     to `--additional-config '{"decode_backend": "latency_specialized"}'`. Which
     models, hardware and parallel layouts support it is model-specific; an
     unsupported deployment is refused at startup."""
+
+    monokernel_tp_experts: bool = False
+    """Ergo on ROCm with `monokernel`: run the routed experts tensor-parallel
+    inside the launch (every rank works every picked expert on its slice of the
+    weights) instead of expert-parallel, at the decode widths of at most 15
+    tokens. This evens out the ranks' expert work, at the cost of a second,
+    sliced copy of the routed experts on every rank, taken from the KV cache:
+    their size divided by the TP size, about 67 GiB a GPU for Ergo at TP8."""
 
     amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
     """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see
