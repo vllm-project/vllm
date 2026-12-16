@@ -19,16 +19,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{self};
 use thiserror::Error as ThisError;
 use vllm_text::backend::hf::HfSpecialTokens;
+use vllm_tokenizer::parse_checkpoint_json;
 
 use super::developer::DeveloperRole;
 use super::error::TemplateError;
 use super::format::{
     ChatTemplateContentFormat, ChatTemplateContentFormatOption, ContentCapabilities, ProbeContext,
+    renders_tool_references,
 };
 use super::generation::{render_generation, rewrite_generation_blocks};
 use super::tojson::hf_tojson_filter;
 use crate::renderer::hf::{TemplateMessage, TemplateTool};
-use crate::request::ChatMessage;
+use crate::request::{ChatDocument, ChatMessage};
 
 type Result<T> = std::result::Result<T, TemplateError>;
 
@@ -71,6 +73,8 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
 
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
     env.add_filter("tojson", hf_tojson_filter);
+    env.add_filter("length", length);
+    env.add_filter("count", length);
     env.add_function("__hf_generation", render_generation);
     env.add_function("strftime_now", |format: String| {
         chrono::Local::now().format(&format).to_string()
@@ -78,6 +82,16 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
     env.add_function("raise_exception", raise_exception);
 
     Ok(env)
+}
+
+/// Jinja2's `length` filter (alias `count`), which is Python's `len`: an
+/// undefined value has length 0, so templates may guard an absent `tools` with
+/// `tools | length > 0`. Other values keep MiniJinja's behavior.
+fn length(value: &Value) -> std::result::Result<usize, MinijinjaError> {
+    if value.is_undefined() {
+        return Ok(0);
+    }
+    minijinja::filters::length(value)
 }
 
 /// Error source attached by [`raise_exception`], so that an exception thrown
@@ -113,18 +127,21 @@ impl TemplateError {
     }
 }
 
+/// The variables a chat template renders with. A later field wins over an
+/// earlier one of the same name: template kwargs override special tokens, and
+/// the request's own fields override template kwargs, as in Python.
 #[serde_with::skip_serializing_none]
 #[derive(Default, Serialize)]
 pub(super) struct TemplateContext<'a> {
-    pub(super) messages: &'a [TemplateMessage<'a>],
-    pub(super) add_generation_prompt: bool,
-    pub(super) continue_final_message: bool,
-    pub(super) tools: Option<&'a [TemplateTool]>,
-    pub(super) documents: Option<&'a [serde_json::Value]>,
     #[serde(flatten)]
     pub(super) special_tokens: Option<&'a HfSpecialTokens>,
     #[serde(flatten)]
     pub(super) template_kwargs: Option<&'a HashMap<String, serde_json::Value>>,
+    pub(super) messages: &'a [TemplateMessage<'a>],
+    pub(super) add_generation_prompt: bool,
+    pub(super) continue_final_message: bool,
+    pub(super) tools: Option<&'a [TemplateTool]>,
+    pub(super) documents: Option<&'a [ChatDocument]>,
 }
 
 /// Load chat template from a file (`.jinja` or `.json` containing Jinja).
@@ -140,7 +157,7 @@ pub fn load_chat_template(template_path: &Path) -> Result<Option<String>> {
         }
 
         let json_value =
-            serde_json::from_str(&content).map_err(TemplateError::ParseTemplateJson)?;
+            parse_checkpoint_json(&content).map_err(TemplateError::ParseTemplateJson)?;
         let json_template =
             serde_json::from_value(json_value).map_err(|_| TemplateError::InvalidTemplateJson)?;
 
@@ -176,6 +193,8 @@ pub(super) struct CompiledChatTemplate {
     env: Environment<'static>,
     content_format: ContentFormatSelection,
     developer_role: DeveloperRole,
+    /// Whether the template renders `tool_reference` parts.
+    renders_tool_references: bool,
 }
 
 /// How a template's content format is chosen.
@@ -218,10 +237,12 @@ impl CompiledChatTemplate {
             &|ctx| render(&env, ctx),
             probe,
         );
+        let renders_tool_references = renders_tool_references(&|ctx| render(&env, ctx), probe);
         Ok(Self {
             env,
             content_format,
             developer_role,
+            renders_tool_references,
         })
     }
 
@@ -242,6 +263,12 @@ impl CompiledChatTemplate {
     /// How developer messages reach this template.
     pub fn developer_role(&self) -> DeveloperRole {
         self.developer_role
+    }
+
+    /// Whether this template renders `tool_reference` parts of messages in
+    /// `content_format`: they reach it only as parts, in the `openai` format.
+    pub fn renders_tool_references(&self, content_format: ChatTemplateContentFormat) -> bool {
+        self.renders_tool_references && content_format == ChatTemplateContentFormat::OpenAi
     }
 }
 
@@ -391,6 +418,31 @@ mod tests {
             None,
             "expected a jinja render error, got: {error:?}"
         );
+    }
+
+    #[test]
+    fn test_length_of_undefined_is_zero() {
+        // The tools guard of `examples/tool_chat_template_hermes.jinja`.
+        let template = compile(
+            "{% if tools is iterable and tools | length > 0 %}tools{% else %}none{% endif %} \
+             {{ missing | count }} {{ [1, 2] | length }}"
+                .to_string(),
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            template.apply(TemplateContext::default()).unwrap(),
+            "none 0 2"
+        );
+
+        // Like Python's `len(None)`, `none` still has no length.
+        let template = compile(
+            "{{ none | length }}".to_string(),
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        let error = template.apply(TemplateContext::default()).unwrap_err();
+        expect!["failed to render jinja template: invalid operation: cannot calculate length of value of type none (in chat:1)"].assert_eq(&error.to_report_string());
     }
 
     /// Each turn costs a fixed number of instructions, like a chat template's message loop.

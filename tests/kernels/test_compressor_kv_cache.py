@@ -11,6 +11,7 @@ These tests cover:
   F) Indexer fused two-stage Triton kernel: head=512 cr>=128 (no-overlap)
 """
 
+import importlib
 import math
 from types import SimpleNamespace
 
@@ -142,6 +143,18 @@ def test_pipeline_cache_relay_matches_direct_insert(
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only")
 @pytest.mark.parametrize(
+    "platform",
+    [
+        "nvidia",
+        pytest.param(
+            "amd",
+            marks=pytest.mark.skipif(
+                not current_platform.is_rocm(), reason="ROCm only"
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize(
     "cache_dtype,kv_mxfp8",
     [
         (torch.uint8, False),
@@ -153,10 +166,12 @@ def test_pipeline_cache_relay_matches_direct_insert(
 @pytest.mark.parametrize("num_tokens", [1, 17, 1023, 1024])
 @pytest.mark.parametrize("use_graph", [False, True])
 def test_dspark_context_kv_matches_query_insert(
-    cache_dtype, kv_mxfp8, num_tokens, use_graph
+    platform, cache_dtype, kv_mxfp8, num_tokens, use_graph
 ):
     """KV-only insertion must preserve every cache byte, including graph replay."""
-    from vllm.models.deepseek_v41.nvidia.dspark import _insert_context_kv
+    _insert_context_kv = importlib.import_module(
+        f"vllm.models.deepseek_v41.{platform}.dspark"
+    )._insert_context_kv
 
     torch.manual_seed(42)
     block_size = 256
@@ -329,6 +344,7 @@ def test_v41_pcp_swa_cache_matches_non_pcp_writer(kv_mxfp8, monkeypatch):
         block_size=block_size,
     )
     attention = SimpleNamespace(
+        akr=None,
         use_pcp=True,
         swa_cache_layer=SimpleNamespace(
             prefix="swa", kv_cache=cache, block_size=block_size
@@ -1300,6 +1316,168 @@ def test_v41_compressor_metadata_maps_tokens_to_their_ring():
     assert metadata.token_to_req_indices.tolist() == [0, 0, 0, 1, 1, 2, 2]
 
 
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton kernel")
+@pytest.mark.parametrize("compress_ratio", [1, 2])
+def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio):
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.models.deepseek_v41.compressor import (
+        CompressorMetadata,
+        DeepseekCompressor,
+    )
+
+    torch.manual_seed(0)
+    device = "cuda"
+    capacity = 8
+    lengths, starts = (7, 7, 33, 0, 1, 7), (4095, 4096, 0, 9, 71, 1001)
+    num_reqs, actual = len(lengths), sum(lengths)
+    cache_block = 256 // compress_ratio
+    positions = torch.zeros(actual + 3, dtype=torch.int64)
+    req_ids = torch.zeros(actual + 3, dtype=torch.int32)
+    ring_slots = torch.full_like(positions, -1)
+    cache_slots = torch.full_like(positions, -1)
+    cursor = 0
+    for req, (start, length) in enumerate(zip(starts, lengths)):
+        pos = torch.arange(start, start + length)
+        rows = slice(cursor, cursor + length)
+        positions[rows] = pos
+        req_ids[rows] = req
+        ring_slots[rows] = (req + 1) * capacity + pos % capacity
+        slots = 2 * req * cache_block + pos // compress_ratio - start // compress_ratio
+        closing = (pos + 1) % compress_ratio == 0
+        cache_slots[rows] = torch.where(closing & (req != 1), slots, -1)
+        cursor += length
+    positions, req_ids, ring_slots, cache_slots = (
+        x.to(device) for x in (positions, req_ids, ring_slots, cache_slots)
+    )
+    main_slots = cache_slots[: actual - 4]
+    query_start_loc = torch.tensor(
+        [0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32
+    ).to(device)
+    raw = torch.randn(actual + 3, 512 * compress_ratio, device=device)
+    raw[16:44:9, 100] = torch.tensor([float("nan"), float("inf"), -float("inf"), 3e38])
+    norm = torch.randn(512, dtype=torch.bfloat16, device=device)
+    angles = torch.randn(max(starts) + max(lengths), 32, device=device) * 3
+    rotary = SimpleNamespace(cos_sin_cache=torch.cat((angles.cos(), angles.sin()), -1))
+    cache_stride = math.ceil(cache_block * 584 / 576) * 576
+    state = torch.randn(num_reqs + 1, capacity, 1024, device=device)
+    cache = torch.randint(
+        256, (2 * num_reqs, cache_stride), dtype=torch.uint8, device=device
+    )
+    metadata = {
+        "k_cache": SimpleNamespace(slot_mapping=main_slots),
+        "state": CompressorMetadata(
+            slot_mapping=ring_slots,
+            query_start_loc=query_start_loc,
+            token_to_req_indices=req_ids,
+        ),
+    }
+
+    def make_compressor(state_cache, kv_cache):
+        return SimpleNamespace(
+            akr=None,
+            compress_ratio=compress_ratio,
+            head_dim=512,
+            rms_norm_eps=1e-6,
+            norm=SimpleNamespace(weight=norm),
+            pcp_size=1,
+            k_cache_prefix="k_cache",
+            state_cache=SimpleNamespace(prefix="state", kv_cache=state_cache)
+            if compress_ratio == 2
+            else None,
+            _static_forward_context={
+                "k_cache": SimpleNamespace(
+                    kv_cache=kv_cache.as_strided(
+                        (2 * num_reqs, cache_block, 584), (cache_stride, 584, 1)
+                    )
+                )
+            },
+        )
+
+    separate = (state.clone(), cache.clone())
+    fused = (state.clone(), cache.clone())
+    with override_forward_context(ForwardContext({}, metadata, {})):
+        reference = make_compressor(*separate)
+        expected = DeepseekCompressor.forward(reference, raw, positions)
+        DeepseekCompressor.insert_cache(reference, expected, positions, rotary)
+        latent = DeepseekCompressor.forward(
+            make_compressor(*fused), raw, positions, rotary
+        )
+    assert latent is not None and expected is not None
+
+    slot_mapping = ring_slots if compress_ratio == 2 else main_slots
+    written = (slot_mapping >= 0) & (
+        (positions[: slot_mapping.numel()] + 1) % compress_ratio == 0
+    )
+    assert not torch.equal(separate[1], cache)
+    assert torch.equal(fused[1], separate[1])
+    assert torch.equal(fused[0].view(torch.uint8), separate[0].view(torch.uint8))
+    assert torch.equal(
+        latent[: written.numel()][written].view(torch.uint8),
+        expected[: written.numel()][written].view(torch.uint8),
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton kernel")
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("compress_ratio", [1, 2])
+def test_v41_compressor_plain_row_cache_keeps_insert_cache(compress_ratio, cache_dtype):
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.models.deepseek_v41.compressor import (
+        CompressorMetadata,
+        DeepseekCompressor,
+    )
+
+    torch.manual_seed(0)
+    device = "cuda"
+    num_tokens = 9
+    positions = torch.arange(3, 3 + num_tokens, device=device)
+    main_slots = torch.where(
+        (positions + 1) % compress_ratio == 0, positions // compress_ratio, -1
+    )
+    main_cache = torch.zeros(1, 128, 512, dtype=cache_dtype, device=device)
+    calls = []
+    compressor = SimpleNamespace(
+        akr=None,
+        compress_ratio=compress_ratio,
+        head_dim=512,
+        rms_norm_eps=1e-6,
+        norm=SimpleNamespace(
+            weight=torch.ones(512, dtype=torch.bfloat16, device=device)
+        ),
+        pcp_size=1,
+        k_cache_prefix="k_cache",
+        state_cache=SimpleNamespace(
+            prefix="state", kv_cache=torch.randn(2, 8, 1024, device=device)
+        )
+        if compress_ratio == 2
+        else None,
+        _static_forward_context={"k_cache": SimpleNamespace(kv_cache=main_cache)},
+        insert_cache=lambda *args: calls.append(args),
+    )
+    metadata = {
+        "k_cache": SimpleNamespace(slot_mapping=main_slots),
+        "state": CompressorMetadata(
+            slot_mapping=8 + positions % 8,
+            query_start_loc=torch.tensor(
+                [0, num_tokens], dtype=torch.int32, device=device
+            ),
+            token_to_req_indices=torch.zeros(
+                num_tokens, dtype=torch.int32, device=device
+            ),
+        ),
+    }
+    rotary = SimpleNamespace(cos_sin_cache=torch.randn(64, 64, device=device))
+    raw = torch.randn(num_tokens, 512 * compress_ratio, device=device)
+    with override_forward_context(ForwardContext({}, metadata, {})):
+        latent = DeepseekCompressor.forward(compressor, raw, positions, rotary)
+
+    assert len(calls) == 1
+    assert calls[0][0] is latent
+    assert calls[0][1] is positions
+    assert calls[0][2] is rotary
+    assert not main_cache.view(torch.uint8).any()
+
+
 def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes(monkeypatch):
     """PCP compresses locally and publishes the gathered latent to both caches."""
     from vllm.forward_context import ForwardContext, override_forward_context
@@ -1776,6 +1954,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
         )
         for rank, local in enumerate(ranks):
             compressor = SimpleNamespace(
+                akr=None,
                 pcp_size=pcp_size,
                 head_dim=512,
                 compress_ratio=2,
@@ -1864,6 +2043,75 @@ def test_cp_gather_despecialized_kernel_is_gfx950_only(monkeypatch):
     assert legacy_grid == (5,)
     assert len(legacy_args) == 19
     assert legacy_args[-4:] == (5, 2, 7, 4)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only dispatch")
+@pytest.mark.parametrize("layout", ["NORMAL", "SHUFFLE"])
+@torch.inference_mode()
+def test_cp_gather_compiles_once_across_chunk_shapes(monkeypatch, layout):
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
+
+    # The gfx942 kernel is plain Triton, so it also runs on gfx950.
+    monkeypatch.setattr(mod, "_ON_GFX950", False)
+    kernel = mod._cp_gather_indexer_quant_cache_kernel
+    kernel_cache = kernel.device_caches[torch.accelerator.current_device_index()][0]
+    kernel_cache.clear()
+
+    torch.manual_seed(0)
+    head_dim, block_size, num_blocks, width = 128, 64, 64, 32
+    k_cache = torch.randint(
+        0, 256, (num_blocks, block_size, head_dim + 4), dtype=torch.uint8
+    ).cuda()
+    flat = k_cache.view(num_blocks, -1)
+    values = flat[:, : block_size * head_dim]
+    if layout == "SHUFFLE":
+        values = mod._unshuffle_indexer_k_values(values, block_size, head_dim)
+    values = values.reshape(num_blocks, block_size, head_dim)
+    scales = flat[:, block_size * head_dim :].reshape(num_blocks, block_size, 4)
+
+    # (num_tokens, num_batches) covering Triton's ==1 / %16 / other int classes.
+    for num_tokens, num_batches in [
+        (1, 1),
+        (16, 1),
+        (16, 16),
+        (17, 2),
+        (100, 17),
+        (257, 3),
+    ]:
+        lens = [num_tokens // num_batches] * num_batches
+        lens[-1] += num_tokens - sum(lens)
+        lens_t = torch.tensor(lens, device="cuda")
+        cu_seqlen = torch.zeros(num_batches + 1, dtype=torch.int32, device="cuda")
+        cu_seqlen[1:] = lens_t.cumsum(0)
+        token_to_seq = torch.repeat_interleave(
+            torch.arange(num_batches, dtype=torch.int32, device="cuda"), lens_t
+        )
+        block_table = torch.randint(
+            0, num_blocks, (num_batches, width), dtype=torch.int32, device="cuda"
+        )
+        k_fp8 = torch.empty(
+            num_tokens, head_dim, dtype=current_platform.fp8_dtype(), device="cuda"
+        )
+        k_scale = torch.empty(num_tokens, 4, dtype=torch.uint8, device="cuda")
+        mod.cp_gather_indexer_k_quant_cache_triton(
+            k_cache,
+            k_fp8,
+            k_scale,
+            block_table,
+            cu_seqlen,
+            token_to_seq,
+            cache_layout=layout,
+        )
+
+        pos = torch.cat([torch.arange(n, device="cuda") for n in lens])
+        blocks = block_table[token_to_seq.long(), pos // block_size].long()
+        torch.testing.assert_close(
+            k_fp8.view(torch.uint8), values[blocks, pos % block_size], rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            k_scale, scales[blocks, pos % block_size], rtol=0, atol=0
+        )
+        assert len(kernel_cache) == 1, f"recompiled at {num_tokens=} {num_batches=}"
 
 
 @pytest.mark.parametrize(
@@ -3133,18 +3381,14 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch):
         weight=torch.randn(1024, 1024, device="cuda")
     )
 
-    def compressor_forward(kv_score, positions_):
+    def compressor_forward(kv_score, positions_, rotary_emb):
         order.append("compressor")
         streams["compressor"] = torch.cuda.current_stream()
+        assert rotary_emb is rotary
+        main_cache.fill_(5)
         return latent
 
-    def compressor_insert(latent_, positions_, rotary_emb):
-        order.append("insert_cache")
-        streams["insert_cache"] = torch.cuda.current_stream()
-        main_cache.fill_(5)
-
     monkeypatch.setattr(compressor, "forward", compressor_forward)
-    monkeypatch.setattr(compressor, "insert_cache", compressor_insert)
 
     def weights_proj(hidden_states_):
         order.append("weights_proj")
@@ -3180,6 +3424,7 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch):
         return q_
 
     attention = SimpleNamespace(
+        akr=None,
         compressor=compressor,
         indexer=indexer,
         aux_stream_list=aux_streams,
@@ -3216,7 +3461,6 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch):
         "wq_b",
         "qnorm_insert",
         "compressor",
-        "insert_cache",
         "weights_proj",
         "produce_k",
         "forward_q",
@@ -3224,8 +3468,7 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch):
     current = torch.cuda.current_stream()
     for name in ("wq_b", "qnorm_insert", "produce_k", "forward_q"):
         assert streams[name] == current, name
-    for name in ("compressor", "insert_cache"):
-        assert streams[name] == aux_streams[0], name
+    assert streams["compressor"] == aux_streams[0]
     assert streams["weights_proj"] == aux_streams[1]
 
 

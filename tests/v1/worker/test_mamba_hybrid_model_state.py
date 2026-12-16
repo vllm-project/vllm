@@ -16,9 +16,12 @@ from tests.v1.attention.test_gdn_metadata_builder import (
 from tests.v1.attention.utils import (
     BatchSpec,
     create_vllm_config,
+    register_mamba_layers,
 )
+from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.mamba import MambaBackendEnum
+from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.attention.backends.mamba2_attn import (
@@ -29,6 +32,7 @@ from vllm.v1.attention.backends.recoverssm_metadata import (
     RecoverSSMMetadata,
     RecoverSSMPostprocessMetadata,
 )
+from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -37,6 +41,8 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridModelState,
 )
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
+from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
+from vllm.v1.worker.replayssm_utils import ReplaySSMModelContext
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -51,11 +57,221 @@ GPU_DEVICE = current_platform.device_type
 HAS_GPU = current_platform.is_cuda_alike() or current_platform.is_xpu()
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("num_speculative_tokens", [0, 2])
+@torch.inference_mode()
+def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
+    num_speculative_tokens: int,
+) -> None:
+    max_num_reqs = 4
+    num_active_reqs = 2
+    block_size = 16
+    layer_names = ["mamba.0", "mamba.1"]
+    config = create_vllm_config(
+        model_name="Qwen/Qwen3.5-0.8B",
+        block_size=block_size,
+        max_num_seqs=max_num_reqs,
+        max_num_batched_tokens=32,
+    )
+    config.cache_config.enable_prefix_caching = True
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    config.model_config.hf_text_config.mamba_chunk_size = block_size
+    if num_speculative_tokens:
+        config.speculative_config = SpeculativeConfig(
+            method="ngram",
+            num_speculative_tokens=num_speculative_tokens,
+        )
+    register_mamba_layers(config, layer_names, None)
+    spec = MambaSpec(
+        block_size=block_size,
+        shapes=((4, 8),),
+        dtypes=(torch.float16,),
+    )
+    builders = [
+        Mamba2AttentionMetadataBuilder(spec, [name], config, torch.device("cuda"))
+        for name in layer_names
+    ]
+    groups = [
+        AttentionGroup(
+            Mamba2AttentionBackend,  # type: ignore[type-abstract]
+            [name],
+            spec,
+            kv_cache_group_id=group_idx,
+            metadata_builders=[builders[group_idx]],
+        )
+        for group_idx, name in enumerate(layer_names)
+    ]
+    attn_groups = [[group] for group in groups]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {name: MambaManager.layer_config(group.kv_cache_spec)}
+            )
+            for name, group in zip(layer_names, groups)
+        ],
+    )
+
+    block_tables = tuple(
+        (
+            torch.arange(max_num_reqs * 8, dtype=torch.int32, device="cuda")
+            .reshape(max_num_reqs, 8)
+            .add_(100 * (group_idx + 1))
+        )
+        for group_idx in range(len(groups))
+    )
+    seq_lens = torch.tensor([35, 51, 0, 0], dtype=torch.int32, device="cuda")
+    num_state_slots = 1 + num_speculative_tokens
+    ctx = object.__new__(MambaSpecDecodeGPUContext)
+    ctx.block_size = block_size
+    ctx.mamba_group_ids = list(range(len(groups)))
+    ctx.num_groups = len(groups)
+    ctx.block_table_stride_req = block_tables[0].stride(0)
+    ctx.aligned_index_block_table_ptrs = torch.tensor(
+        [table.data_ptr() for table in block_tables],
+        dtype=torch.int64,
+        device="cuda",
+    )
+    ctx.aligned_state_indices = torch.empty(
+        (len(groups), max_num_reqs, num_state_slots),
+        dtype=torch.int32,
+        device="cuda",
+    )
+    ctx.is_initialized = True
+
+    state = object.__new__(MambaHybridModelState)
+    state.vllm_config = config
+    state.num_speculative_tokens = config.num_spec_tokens_for_verification
+    state.prefix_caching = True
+    state._use_replayssm_trackers = False
+    state.recoverssm = None
+    state._mamba_ctx = ctx
+    state.num_accepted_tokens_gpu = torch.tensor(
+        [2, 1, 1, 1], dtype=torch.int32, device="cuda"
+    )
+    state._mamba_num_accepted_tokens_batch = (
+        torch.ones(max_num_reqs, dtype=torch.int32, device="cuda")
+        if num_speculative_tokens
+        else None
+    )
+
+    query_len = 1 + num_speculative_tokens
+    num_tokens = num_active_reqs * query_len
+    buffers = InputBuffers(max_num_reqs, num_tokens, torch.device("cuda"))
+    batch = InputBatch.make_dummy(num_active_reqs, num_tokens, buffers)
+    batch.num_reqs_after_padding = max_num_reqs
+    batch.num_tokens_after_padding = num_tokens
+    batch.num_scheduled_tokens = np.full(num_active_reqs, query_len, dtype=np.int32)
+    batch.num_draft_tokens_per_req = (
+        np.full(num_active_reqs, num_speculative_tokens, dtype=np.int32)
+        if num_speculative_tokens
+        else None
+    )
+    batch.query_start_loc_np = np.array(
+        [0, query_len, num_tokens, num_tokens, num_tokens], dtype=np.int32
+    )
+    buffers.query_start_loc.copy_(torch.from_numpy(batch.query_start_loc_np))
+    batch.query_start_loc = buffers.query_start_loc
+    batch.idx_mapping = torch.arange(num_active_reqs, dtype=torch.int32, device="cuda")
+    batch.seq_lens_cpu_upper_bound = seq_lens.cpu()
+    batch.seq_lens = seq_lens
+    batch.is_prefilling_np = np.zeros(num_active_reqs, dtype=bool)
+    batch.prefill_runs_as_decode_np = None
+    batch.dcp_local_seq_lens = None
+    batch.positions = torch.zeros(num_tokens, dtype=torch.int64, device="cuda")
+    batch.prompt_lens = None
+
+    metadata = state.prepare_attn(
+        input_batch=batch,
+        cudagraph_mode=CUDAGraphMode.FULL,
+        block_tables=block_tables,
+        slot_mappings=torch.zeros(
+            len(groups), num_tokens, dtype=torch.int64, device="cuda"
+        ),
+        attn_groups=attn_groups,
+        kv_cache_config=kv_cache_config,
+    )
+
+    for group_idx, name in enumerate(layer_names):
+        expected = mamba_get_block_table_tensor(
+            block_tables[group_idx],
+            seq_lens,
+            spec,
+            True,
+            num_speculative_tokens,
+        )
+        torch.testing.assert_close(ctx.aligned_state_indices[group_idx], expected)
+        group_metadata = metadata[name]
+        torch.testing.assert_close(group_metadata.state_indices_tensor_d, expected)
+        assert (
+            group_metadata.state_indices_tensor_d.data_ptr()
+            == ctx.aligned_state_indices[group_idx].data_ptr()
+        )
+        if num_speculative_tokens:
+            assert group_metadata.num_accepted_tokens is not None
+            accepted_batch = state._mamba_num_accepted_tokens_batch
+            assert accepted_batch is not None
+            assert (
+                group_metadata.num_accepted_tokens.data_ptr()
+                == accepted_batch.data_ptr()
+            )
+            assert group_metadata.num_accepted_tokens.tolist() == [2, 1, 1, 1]
+
+    assert not torch.equal(
+        metadata[layer_names[0]].state_indices_tensor_d,
+        metadata[layer_names[1]].state_indices_tensor_d,
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@torch.inference_mode()
+def test_mrv2_graph_inputs_keep_state_staging_for_replayssm() -> None:
+    config = create_vllm_config(
+        model_name="Qwen/Qwen3.5-0.8B",
+        block_size=16,
+        max_num_seqs=4,
+    )
+    config.cache_config.enable_prefix_caching = True
+    config.cache_config.use_replayssm = True
+    config.speculative_config = SpeculativeConfig(
+        method="ngram",
+        num_speculative_tokens=2,
+    )
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    config.model_config.hf_text_config.mamba_chunk_size = 16
+    register_mamba_layers(config, ["mamba"], None)
+    builder = Mamba2AttentionMetadataBuilder(
+        MambaSpec(
+            block_size=16,
+            shapes=((4, 8),),
+            dtypes=(torch.float16,),
+        ),
+        ["mamba"],
+        config,
+        torch.device("cuda"),
+    )
+    original_state_indices = builder.state_indices_tensor_d
+    aligned = torch.arange(
+        builder.decode_cudagraph_max_bs, dtype=torch.int32, device="cuda"
+    ).unsqueeze(-1)
+    accepted = torch.ones(
+        builder.decode_cudagraph_max_bs, dtype=torch.int32, device="cuda"
+    )
+
+    builder.bind_mrv2_graph_inputs(aligned, accepted)
+
+    assert (
+        builder.state_indices_tensor_d.data_ptr() == original_state_indices.data_ptr()
+    )
+    assert builder.decode_num_accepted_tokens.data_ptr() == accepted.data_ptr()
+
+
 def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> None:
     state = object.__new__(MambaHybridModelState)
-    state.vllm_config = SimpleNamespace(num_speculative_tokens=0)
+    state.num_speculative_tokens = 0
     state.model_config = SimpleNamespace(max_model_len=8192)
-    state._align_mode = False
+    state.prefix_caching = False
     state._use_replayssm_trackers = False
     state.recoverssm = None
 
@@ -76,6 +292,7 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
         dcp_local_seq_lens=None,
         positions=positions,
         prompt_lens=torch.tensor([1024], dtype=torch.int32),
+        mamba_prefill_checkpoints=None,
     )
     expected_metadata = {"layer": object()}
     build_attn_metadata = Mock(return_value=expected_metadata)
@@ -99,7 +316,7 @@ def test_add_request_seeds_state_idx_in_mamba_blocks() -> None:
     block size; the seeded column must still be in mamba blocks."""
     state = object.__new__(MambaHybridModelState)
     state.cache_config = SimpleNamespace(block_size=16, mamba_block_size=880)
-    state._align_mode = True
+    state.prefix_caching = True
     state.mm_prefix_ranges = None
     state.rope_state = None
     state.prompt_embeds_state = None
@@ -121,11 +338,12 @@ def test_padded_prompt_tail_builds_as_spec_decode(
     """
     k = 3
     state = object.__new__(MambaHybridModelState)
-    state.vllm_config = SimpleNamespace(num_speculative_tokens=k)
+    state.num_speculative_tokens = k
     state.model_config = SimpleNamespace(max_model_len=8192)
-    state._align_mode = False
+    state.prefix_caching = False
     state._use_replayssm_trackers = False
     state.recoverssm = None
+    state._mamba_num_accepted_tokens_batch = None
     state.num_accepted_tokens_gpu = torch.ones(4, dtype=torch.int32)
 
     # A verify decode, a padded prompt tail (128 of 129 prompt tokens already
@@ -152,6 +370,7 @@ def test_padded_prompt_tail_builds_as_spec_decode(
         dcp_local_seq_lens=None,
         positions=torch.zeros(12, dtype=torch.int64),
         prompt_lens=None,
+        mamba_prefill_checkpoints=None,
     )
     build_attn_metadata = Mock(return_value={})
     monkeypatch.setattr(mamba_hybrid, "build_attn_metadata", build_attn_metadata)
@@ -186,11 +405,12 @@ def test_padded_prompt_tail_builds_as_spec_decode(
 
 def _mamba_hybrid_state(num_speculative_tokens: int) -> MambaHybridModelState:
     state = object.__new__(MambaHybridModelState)
-    state.vllm_config = SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
+    state.num_speculative_tokens = num_speculative_tokens
     state.model_config = SimpleNamespace(max_model_len=8192)
-    state._align_mode = False
+    state.prefix_caching = False
     state._use_replayssm_trackers = False
     state.recoverssm = None
+    state._mamba_num_accepted_tokens_batch = None
     # A request that accepted 3 drafts (plus the bonus token) on the previous
     # step; the others have never had a draft accepted.
     state.num_accepted_tokens_gpu = torch.tensor([4, 1, 1], dtype=torch.int32)
@@ -230,6 +450,7 @@ def _input_batch(
         dcp_local_seq_lens=None,
         positions=torch.zeros(num_tokens, dtype=torch.int64),
         prompt_lens=None,
+        mamba_prefill_checkpoints=None,
     )
 
 
@@ -269,8 +490,17 @@ def test_replayssm_uses_built_mamba_decode_split(
     state_config = create_vllm_config(max_num_seqs=4, max_num_batched_tokens=16)
     state_config.speculative_config = config.speculative_config
     state_config.cache_config.use_replayssm = True
+    state_config.cache_config.enable_prefix_caching = False
     state_config.mamba_config.backend = MambaBackendEnum.FLASHINFER
     state = MambaHybridModelState(state_config, torch.nn.Module(), None, DEVICE)
+    # FlashInfer ReplaySSM trackers cover the Mamba2 layer, whose metadata
+    # decides which rows prefilled.
+    mixer = MambaMixer2.__new__(MambaMixer2)
+    torch.nn.Module.__init__(mixer)
+    mixer.prefix = "mamba"
+    replayssm = object.__new__(ReplaySSMModelContext)
+    replayssm.mixers = [mixer]
+    state._mamba_ctx = Mock(replayssm=replayssm)
     # The groups use these backend types without instantiating them.
     groups = [
         AttentionGroup(
@@ -489,6 +719,211 @@ def test_chunked_prefill_tail_of_two_or_three_tokens_keeps_the_sentinel(
     assert metadata.num_decode_draft_tokens_cpu.tolist() == [-1, -1]
 
 
+@pytest.mark.parametrize("runner_kind", ["gpu", "cpu"])
+def test_build_attn_metadata_routes_mamba_prefill_checkpoints_per_group(
+    runner_kind: str,
+) -> None:
+    """Explicit prefill checkpoints route through build_attn_metadata to only
+    their owning Mamba groups, bypass cached_metadata reuse when present, and
+    still share batch-level metadata via update_block_table when absent."""
+    from vllm.model_executor.layers.mamba.checkpoint import (
+        align_mamba_prefill_checkpoints,
+    )
+    from vllm.v1.attention.backend import (
+        AttentionBackend,
+        AttentionMetadataBuilder,
+        CommonAttentionMetadata,
+    )
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec
+    from vllm.v1.worker.cpu import attn_utils as cpu_attn_utils
+    from vllm.v1.worker.gpu import attn_utils as gpu_attn_utils
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
+
+    class _RecordCommonBuilder(AttentionMetadataBuilder[CommonAttentionMetadata]):
+        def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+            super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+
+        def build(
+            self,
+            common_prefix_len: int,
+            common_attn_metadata: CommonAttentionMetadata,
+            fast_build: bool = False,
+        ) -> CommonAttentionMetadata:
+            return common_attn_metadata
+
+    block_size = 256
+    device = torch.device("cpu")
+    config = create_vllm_config(
+        model_name="Qwen/Qwen3.5-0.8B",
+        block_size=block_size,
+    )
+    config.cache_config.enable_prefix_caching = True
+    config.model_config.hf_text_config.mamba_chunk_size = block_size
+    register_mamba_layers(config, ["mamba.1", "mamba.2"], checkpoint_alignment=16)
+
+    attn_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    mamba_spec = MambaSpec(
+        block_size=block_size,
+        shapes=((16, 64),),
+        dtypes=(torch.float16,),
+    )
+    attn_builder = _RecordCommonBuilder(attn_spec, ["attn.0"], config, device)
+    mamba_builders = [
+        Mamba2AttentionMetadataBuilder(mamba_spec, [name], config, device)
+        for name in ("mamba.1", "mamba.2")
+    ]
+    attn_groups = [
+        [
+            AttentionGroup(
+                AttentionBackend,  # type: ignore[type-abstract]
+                ["attn.0"],
+                attn_spec,
+                kv_cache_group_id=0,
+                metadata_builders=[attn_builder],
+            )
+        ],
+        [
+            AttentionGroup(
+                Mamba2AttentionBackend,  # type: ignore[type-abstract]
+                ["mamba.1"],
+                mamba_spec,
+                kv_cache_group_id=1,
+                metadata_builders=[mamba_builders[0]],
+            )
+        ],
+        [
+            AttentionGroup(
+                Mamba2AttentionBackend,  # type: ignore[type-abstract]
+                ["mamba.2"],
+                mamba_spec,
+                kv_cache_group_id=2,
+                metadata_builders=[mamba_builders[1]],
+            )
+        ],
+    ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {"attn.0": FullAttentionManager.layer_config(attn_spec)}
+            ),
+            KVCacheGroup.from_layers(
+                {
+                    "mamba.1": MambaManager.layer_config(
+                        mamba_spec,
+                        enable_prefix_caching=True,
+                        num_prefill_checkpoint_blocks=1,
+                        prefill_checkpoint_alignment=16,
+                    )
+                }
+            ),
+            KVCacheGroup.from_layers(
+                {
+                    "mamba.2": MambaManager.layer_config(
+                        mamba_spec,
+                        enable_prefix_caching=True,
+                        num_prefill_checkpoint_blocks=1,
+                        prefill_checkpoint_alignment=16,
+                    )
+                }
+            ),
+        ],
+    )
+
+    qsl = torch.tensor([0, 900, 1000], dtype=torch.int32)
+    seq_lens = torch.tensor([900, 100], dtype=torch.int32)
+    is_prefilling = torch.tensor([True, True])
+    block_tables = [
+        torch.arange(16, dtype=torch.int32).reshape(2, 8) + 100 * (gid + 1)
+        for gid in range(3)
+    ]
+    slot_mappings = torch.zeros(3, 1000, dtype=torch.int64)
+
+    def _run(raw_ckpts: dict[int, dict[str, tuple[int, int]]] | None):
+        aligned = align_mamba_prefill_checkpoints(raw_ckpts, ["req_0", "req_1"])
+        if runner_kind == "gpu":
+            return gpu_attn_utils.build_attn_metadata(
+                attn_groups=attn_groups,
+                num_reqs=2,
+                num_tokens=1000,
+                query_start_loc_gpu=qsl,
+                query_start_loc_cpu=qsl,
+                max_query_len=900,
+                seq_lens=seq_lens,
+                max_seq_len=900,
+                block_tables=block_tables,
+                slot_mappings=slot_mappings,
+                kv_cache_config=kv_cache_config,
+                seq_lens_cpu_upper_bound=seq_lens,
+                is_prefilling=is_prefilling,
+                model_specific_attn_metadata=MambaHybridAttnMetadata(
+                    is_prefilling=is_prefilling,
+                    mamba_prefill_checkpoints=aligned,
+                ),
+            )
+        return cpu_attn_utils.build_attn_metadata(
+            attn_groups=attn_groups,
+            num_reqs=2,
+            num_tokens=1000,
+            query_start_loc=qsl,
+            max_query_len=900,
+            seq_lens=seq_lens,
+            max_seq_len=900,
+            block_tables=block_tables,
+            slot_mappings=slot_mappings,
+            kv_cache_config=kv_cache_config,
+            seq_lens_cpu_upper_bound=seq_lens,
+            is_prefilling=is_prefilling,
+            mamba_prefill_checkpoints=aligned,
+        )
+
+    # 1. Both Mamba groups receive their own detached checkpoint blocks;
+    #    full attention receives none; cached_metadata reuse is bypassed.
+    meta_both = _run({1: {"req_0": (768, 42)}, 2: {"req_0": (768, 1042)}})
+    assert meta_both["attn.0"].mamba_prefill_checkpoints is None
+    assert meta_both["mamba.1"].checkpoint_meta is not None
+    assert meta_both["mamba.2"].checkpoint_meta is not None
+    assert meta_both["mamba.1"].checkpoint_meta.checkpoint_offsets.tolist() == [768, 0]
+    assert meta_both["mamba.1"].checkpoint_meta.state_indices.tolist() == [
+        42,
+        NULL_BLOCK_ID,
+    ]
+    assert meta_both["mamba.2"].checkpoint_meta.checkpoint_offsets.tolist() == [768, 0]
+    assert meta_both["mamba.2"].checkpoint_meta.state_indices.tolist() == [
+        1042,
+        NULL_BLOCK_ID,
+    ]
+
+    # 2. Only group 1 has a checkpoint -> group 2 still gets checkpoint_meta=None.
+    meta_one = _run({1: {"req_0": (768, 42)}})
+    assert meta_one["mamba.1"].checkpoint_meta is not None
+    assert meta_one["mamba.1"].checkpoint_meta.state_indices.tolist() == [
+        42,
+        NULL_BLOCK_ID,
+    ]
+    assert meta_one["mamba.2"].checkpoint_meta is None
+
+    # 3. No checkpoints -> group 2 reuses group 1's metadata via update_block_table.
+    meta_none = _run(None)
+    assert meta_none["mamba.1"].checkpoint_meta is None
+    assert meta_none["mamba.2"].checkpoint_meta is None
+    assert (
+        meta_none["mamba.2"].cu_chunk_seqlen_p is meta_none["mamba.1"].cu_chunk_seqlen_p
+    )
+    assert not torch.equal(
+        meta_none["mamba.1"].state_indices_tensor_p,
+        meta_none["mamba.2"].state_indices_tensor_p,
+    )
+
+
 @pytest.mark.skipif(not HAS_GPU, reason="Requires CUDA or XPU")
 @pytest.mark.parametrize(("num_sampled", "expected_value"), [(0, 1), (3, 3)])
 def test_postprocess_state_scalar_with_int32_mapping(
@@ -498,7 +933,7 @@ def test_postprocess_state_scalar_with_int32_mapping(
     state.num_accepted_tokens_gpu = torch.full(
         (4,), 9, dtype=torch.int32, device=GPU_DEVICE
     )
-    state._align_mode = False
+    state.prefix_caching = False
     state._use_replayssm_trackers = False
     state.recoverssm = None
     state._mamba_ctx = None
@@ -515,7 +950,7 @@ def test_postprocess_state_scalar_with_int32_mapping(
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 def test_flashinfer_replayssm_prefix_uses_original_accepted_counts() -> None:
     state = object.__new__(MambaHybridModelState)
-    state._align_mode = True
+    state.prefix_caching = True
     state._use_replayssm_trackers = True
     state.recoverssm = None
     state.num_accepted_tokens_gpu = torch.ones(4, dtype=torch.int32, device="cuda")
@@ -587,7 +1022,7 @@ def test_recoverssm_align_tracks_mixed_batch_state_and_neutralizes_copy_bias(
     computed: int, sampled: int, expected_column: int
 ) -> None:
     state = object.__new__(MambaHybridModelState)
-    state._align_mode = True
+    state.prefix_caching = True
     state._use_replayssm_trackers = False
     state._mamba_ctx = None
     state._mamba_state_idx_gpu = torch.full(

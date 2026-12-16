@@ -6,6 +6,7 @@ from transformers import PreTrainedTokenizerBase
 
 from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
+from vllm.inputs import TextPrompt, TokensPrompt
 from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
@@ -13,13 +14,19 @@ from vllm.renderers.chat_utils import (
     parse_chat_messages,
     parse_chat_messages_async,
 )
+from vllm.renderers.chat_utils.chat_message import (
+    TEXT_PART_TYPES,
+    parse_chat_message_content_mm_part,
+)
 from vllm.tokenizers.hf import HfTokenizer, ThreadSafeHFTokenizerMixin
+from vllm.transformers_utils.processors.kimi_k3 import encode_k3_text_prompt
 from vllm.utils.async_utils import make_async
 
-from .base import BaseRenderer
+from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+from .hf import BaseHfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
-from .params import ChatParams
+from .params import ChatParams, TokenizeParams
 
 # Keep the original image mode (including the alpha channel) for K3 instead of
 # flattening images onto a background color. Server-level (--media-io-kwargs)
@@ -69,24 +76,75 @@ def _apply_k3_thinking_kwargs(
         )
 
 
-def _normalize_k3_tool_messages(
+def _k3_text_parts(content: list[Any]) -> list[dict[str, str]] | None:
+    """Text parts as parsing reads them, or None if `content` has others."""
+    parts = []
+    for part in content:
+        if isinstance(part, str):
+            parts.append({"type": "text", "text": part})
+            continue
+        part_type, text = parse_chat_message_content_mm_part(part)
+        if part_type not in TEXT_PART_TYPES:
+            return None
+        if text is not None:
+            parts.append({"type": "text", "text": cast(str, text)})
+    return parts
+
+
+def _prepare_k3_conversation(
+    messages: list[ChatCompletionMessageParam],
     conversation: list[ConversationMessage],
-) -> list[dict[str, Any]]:
-    """Reorder tool-result messages to match assistant tool_call order.
+    tool_attrs: dict[int, tuple[str, int]],
+) -> None:
+    """Restore K3's content parts and add the encoder's private tool attributes.
+
+    The encoder renders and tokenizes each part in order with no separator.
+    Parsing joins the text parts of a tool message with newlines, so those are
+    taken from the request instead.
+    """
+    for request_message, message in zip(messages, conversation, strict=True):
+        content = message.get("content")
+        request_content = request_message.get("content")
+        if (
+            message["role"] == "tool"
+            and isinstance(content, str)
+            and isinstance(request_content, list)
+        ):
+            message["content"] = _k3_text_parts(request_content) or content
+        elif isinstance(content, list):
+            message["content"] = [  # type: ignore[typeddict-item]
+                {"type": "text", "text": part["name"]}
+                if part["type"] == "tool_reference"
+                else part
+                for part in content
+            ]
+
+    for index, (name, call_index) in tool_attrs.items():
+        tool_message = cast(dict[str, Any], conversation[index])
+        tool_message["tool"] = name
+        tool_message["index"] = call_index
+
+
+def _order_k3_tool_messages(
+    messages: list[ChatCompletionMessageParam],
+) -> tuple[list[ChatCompletionMessageParam], dict[int, tuple[str, int]]]:
+    """Order messages before the media tracker binds images and UUIDs to slots.
 
     Supports matching by `tool_call_id` or by the synthetic
     `"{tool}:{zero_based_index}"` alias. When any tool message in a
     block cannot be resolved, the whole block is left in its original
     order (graceful fallback).
 
-    Returns a new list; caller-owned message dicts are not mutated.
+    Private XTML attributes are added to the parsed messages, so unresolved
+    calls cannot acquire them from arbitrary request fields.
     """
-    normalized: list[dict[str, Any]] = []
+    ordered: list[ChatCompletionMessageParam] = []
+    tool_attrs: dict[int, tuple[str, int]] = {}
     i = 0
 
-    while i < len(conversation):
-        message = conversation[i]
-        normalized.append(dict(message))
+    while i < len(messages):
+        message = messages[i]
+        ordered.append(message)
         i += 1
 
         if message.get("role") != "assistant":
@@ -96,9 +154,18 @@ def _normalize_k3_tool_messages(
         if not tool_calls:
             continue
 
+        # OpenAI permits an iterable here. Parsing must see the calls too.
+        if not isinstance(tool_calls, list):
+            tool_calls = list(tool_calls)
+            ordered[-1] = cast(
+                ChatCompletionMessageParam, {**message, "tool_calls": tool_calls}
+            )
+
         # Build the lookup table from the assistant's tool_calls.
         targets_by_id: dict[str, tuple[int, str]] = {}
         for position, tool_call in enumerate(tool_calls):
+            if not isinstance(tool_call, dict):
+                continue  # The common chat parser validates malformed calls.
             function = tool_call.get("function")
             if not isinstance(function, dict):
                 continue
@@ -115,14 +182,14 @@ def _normalize_k3_tool_messages(
 
         # Collect consecutive tool messages.
         block_start = i
-        while i < len(conversation) and conversation[i].get("role") == "tool":
+        while i < len(messages) and messages[i].get("role") == "tool":
             i += 1
         if i == block_start:
             continue
 
         # Try to resolve every tool message in the block.
-        resolved: list[tuple[int, int, dict[str, Any]]] = []
-        for order, tool_message in enumerate(conversation[block_start:i]):
+        resolved: list[tuple[int, str, ChatCompletionMessageParam]] = []
+        for tool_message in messages[block_start:i]:
             tool_call_id = tool_message.get("tool_call_id")
             resolved_target = (
                 targets_by_id.get(str(tool_call_id))
@@ -130,28 +197,28 @@ def _normalize_k3_tool_messages(
                 else None
             )
             if resolved_target is None:
-                normalized.extend(dict(item) for item in conversation[block_start:i])
+                ordered.extend(messages[block_start:i])
                 break
 
             position, name = resolved_target
-            enriched = dict(tool_message)
-            enriched["tool"] = name
-            enriched["index"] = position + 1
-            resolved.append((position, order, enriched))
+            resolved.append((position, name, tool_message))
         else:
-            resolved.sort(key=lambda item: (item[0], item[1]))
-            normalized.extend(item for _, _, item in resolved)
+            for position, name, item in sorted(resolved, key=lambda entry: entry[0]):
+                tool_attrs[len(ordered)] = (name, position + 1)
+                ordered.append(item)
 
-    return normalized
+    return ordered, tool_attrs
 
 
-class KimiK3Renderer(BaseRenderer[HfTokenizer]):
+class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
     """Render chat prompts with Kimi K3's Python XTML encoding.
 
     K3 ships no Jinja chat template; its tokenizer renders messages through
     `encoding_k3` instead. We tokenize eagerly so the structural markers keep
     their special-token ids while user- and tool-supplied text stays ordinary.
     """
+
+    _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 
     def __init__(self, config: VllmConfig, tokenizer: HfTokenizer | None) -> None:
         super().__init__(config, tokenizer)
@@ -167,7 +234,7 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
 
     def _apply_chat_template(
         self,
-        conversation: list[dict[str, Any]],
+        conversation: list[ConversationMessage],
         params: ChatParams,
     ) -> list[int]:
         tokenizer = self.get_tokenizer()
@@ -197,51 +264,72 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
         if params.response_format is not None:
             kwargs["response_format"] = _dump_k3_template_value(params.response_format)
         kwargs["tokenize"] = True
-        return tokenizer.apply_chat_template(conversation, **kwargs)
+        try:
+            return tokenizer.apply_chat_template(conversation, **kwargs)
+        except AssertionError as e:
+            # The checkpoint's encoder asserts on request values it rejects.
+            raise VLLMValidationError(str(e)) from e
+
+    def _tokenize_prompt(
+        self,
+        prompt: TextPrompt,
+        params: TokenizeParams,
+    ) -> TokensPrompt:
+        if not (prompt.get("multi_modal_data") or prompt.get("multi_modal_uuids")):
+            return super()._tokenize_prompt(prompt, params)
+
+        # Truncation is applied to the token ids after tokenization.
+        token_ids = encode_k3_text_prompt(
+            self.get_tokenizer(),
+            prompt["prompt"],
+            self.model_config.hf_config.image_placeholder,
+            add_special_tokens=params.add_special_tokens,
+        )
+        return self._build_tokens_prompt(token_ids, prompt)
 
     def render_messages(
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
+        messages, tool_attrs = _order_k3_tool_messages(messages)
         conversation, mm_data, mm_uuids = parse_chat_messages(
             messages,
             self.model_config,
-            content_format="string",
+            content_format="openai",
             media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs),
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
 
-        rendered_conversation = _normalize_k3_tool_messages(conversation)
-        prompt = parse_dec_only_prompt(
-            self._apply_chat_template(rendered_conversation, params)
-        )
+        _prepare_k3_conversation(messages, conversation, tool_attrs)
+        prompt = parse_dec_only_prompt(self._apply_chat_template(conversation, params))
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
         if mm_uuids is not None:
             prompt["multi_modal_uuids"] = mm_uuids
 
-        return cast(list[ConversationMessage], rendered_conversation), prompt
+        return conversation, prompt
 
     async def render_messages_async(
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
+        messages, tool_attrs = _order_k3_tool_messages(messages)
         conversation, mm_data, mm_uuids = await parse_chat_messages_async(
             messages,
             self.model_config,
-            content_format="string",
+            content_format="openai",
             media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs),
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
 
-        rendered_conversation = _normalize_k3_tool_messages(conversation)
-        token_ids = await self._apply_chat_template_async(rendered_conversation, params)
+        _prepare_k3_conversation(messages, conversation, tool_attrs)
+        token_ids = await self._apply_chat_template_async(conversation, params)
         prompt = parse_dec_only_prompt(token_ids)
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
         if mm_uuids is not None:
             prompt["multi_modal_uuids"] = mm_uuids
 
-        return cast(list[ConversationMessage], rendered_conversation), prompt
+        return conversation, prompt

@@ -11,9 +11,10 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/multimodal
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s models/multimodal/generation/test_common.py -m core_model -k "qwen2"
-    - pytest -v -s models/multimodal/generation/test_ultravox.py -m core_model
+    - pytest -v -s tests/models/multimodal/generation/test_common.py -m core_model -k "qwen2"
+    - pytest -v -s tests/models/multimodal/generation/test_ultravox.py -m core_model
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Multimodal Models (Standard) 1: qwen2"
@@ -33,10 +34,12 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/multimodal
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s models/multimodal/generation/test_common.py -m core_model -k "qwen3 or gemma"
-    - pytest -v -s models/multimodal/generation/test_mm_prefix_lm.py -m core_model
-    - pytest -v -s models/multimodal/generation/test_qwen2_5_vl.py -m core_model
+    - pytest -v -s tests/models/multimodal/generation/test_common.py -m core_model -k "qwen3 or gemma"
+    - pytest -v -s tests/models/multimodal/generation/test_mm_prefix_lm.py -m core_model
+    - pytest -v -s tests/models/multimodal/generation/test_qwen2_5_vl.py -m core_model
+    - pytest -v -s tests/models/multimodal/generation/test_qwen3_vl.py -m core_model
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Multimodal Models (Standard) 2: qwen3 + gemma"
@@ -56,9 +59,10 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/multimodal
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s models/multimodal/generation/test_common.py -m core_model -k "not qwen2 and not qwen3 and not gemma"
-    - pytest -v -s models/multimodal/generation/test_qwen2_vl.py -m core_model
+    - pytest -v -s tests/models/multimodal/generation/test_common.py -m core_model -k "not qwen2 and not qwen3 and not gemma"
+    - pytest -v -s tests/models/multimodal/generation/test_qwen2_vl.py -m core_model
   mirror:
     amd:
       automatic_shard: true
@@ -78,8 +82,25 @@ steps:
   - vllm/
   - examples/generate/multimodal/vision_language_multi_image_offline.py
   - tests/models/multimodal/generation/test_unlimited_ocr.py
+  - tests/models/multimodal/processing/test_unlimited_ocr.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s models/multimodal/generation/test_unlimited_ocr.py -m core_model
+    - pytest -v -s tests/models/multimodal/generation/test_unlimited_ocr.py -m core_model
+  mirror:
+    amd:
+      label: ":amd: (MI355 DPX) Unlimited-OCR-2"
+      automatic_shard: true
+      device: mi355_dpx
+      dind: false
+      timeout_in_minutes: 30
+      depends_on:
+      - image-build-amd
+      commands:
+      - >-
+        pytest -v -s tests/models/multimodal/generation/test_unlimited_ocr.py
+        -m core_model
+      - >-
+        pytest -v -s tests/models/multimodal/processing/test_unlimited_ocr.py
 
 - label: ":nvidia: (H200 MIG 35GB) Multimodal Models (Standard) 4: other + whisper"
   device: h200_35gb
@@ -90,24 +111,25 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/multimodal
+  working_dir: "/vllm-workspace/"
   commands:
     - >-
       pytest -v -s
-      models/multimodal
+      tests/models/multimodal
       -m core_model
-      --ignore models/multimodal/generation/test_common.py
-      --ignore models/multimodal/generation/test_ultravox.py
-      --ignore models/multimodal/generation/test_unlimited_ocr.py
-      --ignore models/multimodal/generation/test_qwen2_5_vl.py
-      --ignore models/multimodal/generation/test_qwen2_vl.py
-      --ignore models/multimodal/generation/test_whisper.py
-      --ignore models/multimodal/generation/test_mm_prefix_lm.py
-      --ignore models/multimodal/generation/test_memory_leak.py
-      --ignore models/multimodal/generation/test_vit_cudagraph.py
-      --ignore models/multimodal/processing
-    - pytest -v -s models/multimodal/generation/test_vit_cudagraph.py -m core_model
-    - pytest models/multimodal/generation/test_memory_leak.py -m core_model
-    - pytest -v -s models/multimodal/generation/test_whisper.py -m core_model
+      --ignore tests/models/multimodal/generation/test_common.py
+      --ignore tests/models/multimodal/generation/test_ultravox.py
+      --ignore tests/models/multimodal/generation/test_unlimited_ocr.py
+      --ignore tests/models/multimodal/generation/test_qwen2_5_vl.py
+      --ignore tests/models/multimodal/generation/test_qwen2_vl.py
+      --ignore tests/models/multimodal/generation/test_whisper.py
+      --ignore tests/models/multimodal/generation/test_mm_prefix_lm.py
+      --ignore tests/models/multimodal/generation/test_memory_leak.py
+      --ignore tests/models/multimodal/generation/test_vit_cudagraph.py
+      --ignore tests/models/multimodal/processing
+    - pytest -v -s tests/models/multimodal/generation/test_vit_cudagraph.py -m core_model
+    - pytest tests/models/multimodal/generation/test_memory_leak.py -m core_model
+    - pytest -v -s tests/models/multimodal/generation/test_whisper.py -m core_model
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Multimodal Models (Standard) 4: other + whisper"
@@ -118,8 +140,9 @@ steps:
       depends_on:
       - image-build-amd
 
-- label: ":computer: (CPU) Multimodal Processor Shard %N"
+- label: ":computer: (CPU) Multimodal Processor"
   key: multi-modal-processor-cpu
+  automatic_shard: true
   depends_on:
   - image-build-cpu
   timeout_in_minutes: 125
@@ -129,13 +152,12 @@ steps:
   - tests/models/multimodal
   - tests/models/registry.py
   device: cpu-medium
+  working_dir: "/vllm-workspace/"
   commands:
     - >-
       pytest -v -s
-      models/multimodal/processing
-      --ignore models/multimodal/processing/test_tensor_schema.py
-      --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
-  parallelism: 4
+      tests/models/multimodal/processing
+      --ignore tests/models/multimodal/processing/test_tensor_schema.py
 
 - label: ":nvidia: (H200 MIG 18GB) Multimodal Processor"
   key: multi-modal-processor
@@ -147,8 +169,9 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - tests/models/multimodal
   - tests/models/registry.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s models/multimodal/processing/test_tensor_schema.py
+    - pytest -v -s tests/models/multimodal/processing/test_tensor_schema.py
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Multimodal Processor"
@@ -159,8 +182,8 @@ steps:
       depends_on:
       - image-build-amd
       commands:
-      - pytest -v -s models/multimodal/processing/test_tensor_schema.py
-      - pytest -v -s models/multimodal/processing/test_mistral3.py::test_pixtral_patch_embed_preserves_image_order_and_strides models/multimodal/test_mimo_v2_omni.py
+      - pytest -v -s tests/models/multimodal/processing/test_tensor_schema.py
+      - pytest -v -s tests/models/multimodal/processing/test_mistral3.py::test_pixtral_patch_embed_preserves_image_order_and_strides tests/models/multimodal/test_mimo_v2_omni.py
 
 - label: ":nvidia: (H200 MIG 35GB) Multimodal Accuracy Eval (Small Models)"
   device: h200_35gb
@@ -190,6 +213,34 @@ steps:
       - vllm/platforms/rocm.py
       - vllm/model_executor/model_loader/
 
+- label: ":nvidia: (B200) [Nightly] Multimodal FlashInfer Autotuning"
+  key: multi-modal-flashinfer-autotuning
+  automatic_shard: true
+  device: b200-k8s
+  num_devices: 2
+  timeout_in_minutes: 30
+  optional: true
+  env:
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
+  source_file_dependencies:
+  - vllm/config/kernel.py
+  - vllm/config/multimodal.py
+  - vllm/model_executor/warmup/
+  - vllm/model_executor/kernels/linear/nvfp4/
+  - vllm/model_executor/kernels/linear/mxfp8/
+  - vllm/model_executor/layers/quantization/online/
+  - vllm/multimodal/encoder_budget.py
+  - vllm/model_executor/models/pixtral.py
+  - vllm/model_executor/models/qwen2_5_vl.py
+  - vllm/model_executor/models/vision.py
+  - vllm/utils/flashinfer.py
+  - vllm/v1/core/encoder_cache_manager.py
+  - vllm/v1/worker/gpu/
+  - tests/model_executor/test_flashinfer_encoder_autotune.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/model_executor/test_flashinfer_encoder_autotune.py
+
 - label: ":nvidia: (H200 MIG 35GB) [Nightly] Multimodal Models (Extended Generation 1)"
   device: h200_35gb
   key: multi-modal-models-extended-generation-1
@@ -203,14 +254,24 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/multimodal/generation
+  - tests/models/multimodal/test_cohere_asr.py
+  - tests/models/multimodal/test_conformer_encoder.py
   - tests/models/multimodal/test_mapping.py
+  - tests/models/multimodal/test_nano_nemotron_vl.py
+  working_dir: "/vllm-workspace/"
   commands:
     - >-
       pytest -v -s
-      models/multimodal/generation
+      tests/models/multimodal/generation
       -m 'not core_model'
-      --ignore models/multimodal/generation/test_common.py
-    - pytest -v -s models/multimodal/test_mapping.py
+      --ignore tests/models/multimodal/generation/test_common.py
+    - pytest -v -s tests/models/multimodal/test_mapping.py
+    - >-
+      pytest -v -s
+      tests/models/multimodal/test_cohere_asr.py
+      tests/models/multimodal/test_conformer_encoder.py
+      tests/models/multimodal/test_nano_nemotron_vl.py
+      -m 'not core_model'
   mirror:
     amd:
       automatic_shard: true
@@ -230,8 +291,9 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/multimodal/generation_ppl_test/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s models/multimodal/generation_ppl_test/
+    - pytest -v -s tests/models/multimodal/generation_ppl_test/
   mirror:
     amd:
       automatic_shard: true
@@ -251,8 +313,9 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/multimodal/generation
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s models/multimodal/generation/test_common.py -m 'split(group=0) and not core_model'
+    - pytest -v -s tests/models/multimodal/generation/test_common.py -m 'split(group=0) and not core_model'
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Multimodal Models (Extended Generation 2)"
@@ -272,8 +335,9 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/multimodal/generation
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s models/multimodal/generation/test_common.py -m 'split(group=1) and not core_model'
+    - pytest -v -s tests/models/multimodal/generation/test_common.py -m 'split(group=1) and not core_model'
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Multimodal Models (Extended Generation 3)"
@@ -293,8 +357,9 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/multimodal/pooling
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s models/multimodal/pooling -m 'not core_model'
+    - pytest -v -s tests/models/multimodal/pooling -m 'not core_model'
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Multimodal Models (Extended Pooling)"

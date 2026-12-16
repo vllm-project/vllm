@@ -3,6 +3,7 @@
 import math
 from dataclasses import dataclass
 from enum import StrEnum
+from fractions import Fraction
 from functools import lru_cache
 from typing import Literal
 
@@ -180,6 +181,34 @@ def normalize_audio(
 # Audio Resampling
 # ============================================================
 
+_MAX_TORCHAUDIO_KERNEL_ELEMS = 1 << 24
+
+
+def _polyphase_kernel_elems(orig_sr: int, target_sr: int) -> int:
+    gcd = math.gcd(orig_sr, target_sr)
+    return (orig_sr // gcd) * (target_sr // gcd)
+
+
+def _bounded_resample_rates(
+    orig_sr: int,
+    target_sr: int,
+    *,
+    max_kernel_elems: int = _MAX_TORCHAUDIO_KERNEL_ELEMS,
+) -> tuple[int, int]:
+    """Return rates whose reduced product fits `max_kernel_elems`."""
+    if orig_sr < 1 or target_sr < 1:
+        raise ValueError(
+            f"Sample rates must be positive integers, got orig_sr={orig_sr}, "
+            f"target_sr={target_sr}."
+        )
+    if _polyphase_kernel_elems(orig_sr, target_sr) <= max_kernel_elems:
+        return orig_sr, target_sr
+    gcd = math.gcd(orig_sr, target_sr)
+    orig_p, target_p = orig_sr // gcd, target_sr // gcd
+    den_cap = max(1, int(math.sqrt(max_kernel_elems * target_p / orig_p)))
+    approx = Fraction(orig_p, target_p).limit_denominator(den_cap)
+    return approx.numerator, approx.denominator
+
 
 def resample_audio_pyav(
     audio: npt.NDArray[np.floating],
@@ -320,6 +349,7 @@ def resample_audio_torchaudio(
     """
     orig_sr_int = int(round(orig_sr))
     target_sr_int = int(round(target_sr))
+    orig_sr_int, target_sr_int = _bounded_resample_rates(orig_sr_int, target_sr_int)
 
     if orig_sr_int == target_sr_int:
         return audio
@@ -510,15 +540,18 @@ def find_split_point(
     """
     segment = wav[start_idx:end_idx]
 
-    # Calculate RMS energy in small windows
-    min_energy = math.inf
-    quietest_idx = start_idx
-
-    for i in range(0, len(segment) - min_energy_window, min_energy_window):
-        window = segment[i : i + min_energy_window]
-        energy = (window**2).mean() ** 0.5
-        if not math.isnan(energy) and energy < min_energy:
-            quietest_idx = i + start_idx
-            min_energy = energy
-
-    return quietest_idx
+    # RMS energy of consecutive windows starting at multiples of
+    # `min_energy_window`, as many as fit before the last window's length.
+    num_windows = len(range(0, len(segment) - min_energy_window, min_energy_window))
+    if num_windows == 0:
+        return start_idx
+    windows = segment[: num_windows * min_energy_window].reshape(
+        num_windows, min_energy_window
+    )
+    energy = np.sqrt((windows**2).mean(axis=1))
+    valid = ~np.isnan(energy)
+    if not valid.any():
+        return start_idx
+    # The first window with the lowest energy, skipping NaN windows.
+    quietest = int(np.argmin(np.where(valid, energy, np.inf)))
+    return start_idx + quietest * min_energy_window
