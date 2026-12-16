@@ -1667,9 +1667,7 @@ class Scheduler(SchedulerInterface):
                     num_external_computed_tokens=num_external_computed_tokens,
                     delay_cache_blocks=load_kv_async,
                     skip_zeroing_group_ids=(
-                        self._kv_loader(
-                            request
-                        ).get_loaded_kv_cache_group_ids_for_prefix(
+                        self._loaded_kv_cache_group_ids_for_prefix(
                             request, num_computed_tokens
                         )
                         if load_kv_async and self.connector is not None
@@ -4068,9 +4066,7 @@ class Scheduler(SchedulerInterface):
         """Whether the KV connector's load for `request` restores every DSV41
         SWA bounded-replay group, as a P/D transfer of the request's own blocks
         does; a prefix-cache store holds no window."""
-        loaded_groups = self._kv_loader(
-            request
-        ).get_loaded_kv_cache_group_ids_for_prefix(request, end_token)
+        loaded_groups = self._loaded_kv_cache_group_ids_for_prefix(request, end_token)
         return bool(self.prefix_replay_group_ids) and set(
             self.prefix_replay_group_ids
         ).issubset(loaded_groups)
@@ -4109,6 +4105,13 @@ class Scheduler(SchedulerInterface):
         ):
             num_external_tokens = 0
         self.connector.update_state_after_alloc(request, blocks, num_external_tokens)
+
+    def _loaded_kv_cache_group_ids_for_prefix(
+        self, request: Request, end_token: int
+    ) -> tuple[int, ...]:
+        return self._kv_loader(request).get_loaded_kv_cache_group_ids_for_prefix(
+            request, end_token
+        )
 
     def _external_cache_hit_sources(
         self, request: Request, num_external_tokens: int
