@@ -9,8 +9,9 @@ intermediate (MXFP8 where the experts' activations resolve to MXFP8), then
 runs stage 2 at full depth on its hidden rows. The per-expert norm needs each
 route's sum of squares over the whole hidden dim: the ranks all-reduce their
 fp32 partial sums, normalize and weight their own columns, and all-gather the
-routed rows. No routed partial sum crosses ranks. The monokernel reads the
-same tensors (`mono.stages.tpx`).
+routed rows. No routed partial sum crosses ranks. The shared expert's partial
+is all-reduced beside the chain. The monokernel reads the same tensors
+(`mono.stages.tpx`).
 """
 
 import torch
@@ -37,6 +38,9 @@ MXFP8_BLOCK_M = 32
 # Fewest tokens whose routed rows are gathered along dim 0 and interleaved by
 # one copy; fewer take the last-dim all-gather.
 GATHER_DIM0_MIN_TOKENS = 512
+# Fewest rows whose shared all-reduce runs on the aux stream beside the chain;
+# fewer are reduced at the chain's end.
+AUX_SHARED_MIN_ROWS = 512
 BLOCK = 1024
 
 
@@ -165,10 +169,16 @@ class ErgoRoutedExperts(RoutedExperts):
 class HsplitExperts:
     """One layer's routed experts on the output-sharded w2: writes the
     finalized routed rows (each route normed with its expert's scale and
-    weighted, summed over the top-k) into `output`."""
+    weighted, summed over the top-k) into `output`, and all-reduces the
+    layer's shared expert partial (`moe._tp_shared`)."""
 
-    def __init__(self, routed: RoutedExperts, experts, eps: float, mxfp8: bool):
-        self.routed, self.experts, self.eps, self.mxfp8 = routed, experts, eps, mxfp8
+    def __init__(self, moe, experts, mxfp8: bool):
+        self.moe, self.experts, self.mxfp8 = moe, experts, mxfp8
+        self.routed: RoutedExperts = moe.experts.routed_experts
+        routed, self.eps = self.routed, moe.eps
+        # the aux stream of the shared all-reduce, from its fork to its join
+        self._aux: torch.cuda.Stream | None = None
+        self._forked = False
         tp = get_tp_group()
         self.tp_size, self.tp_rank = tp.world_size, tp.rank_in_group
         num_experts, hidden_slice, _ = routed.w2_weight.shape
@@ -180,6 +190,36 @@ class HsplitExperts:
         inter_slice = routed.w13_weight.shape[1]
         self._w2_like = like.expand(num_experts, self.hidden, inter_slice // 2)
         self._w1_like = like.expand(num_experts, 1, hidden_slice // 2)
+
+    def fork_shared_all_reduce(self, shared: torch.Tensor) -> None:
+        """Start the all-reduce of the shared partial `shared`, in place, on
+        the aux stream for an eager step of at least `AUX_SHARED_MIN_ROWS`
+        rows (an output allocated there would stay in that stream's pool).
+        The chain joins it before its first collective, so no two collectives
+        run at once; otherwise the chain reduces it at its end."""
+        from vllm.utils.torch_utils import aux_stream
+        from vllm.v1.worker.ubatching import dbo_enabled
+
+        pynccl = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
+        stream = aux_stream()
+        if (
+            shared.shape[0] < AUX_SHARED_MIN_ROWS
+            or stream is None
+            or pynccl is None
+            or pynccl.disabled
+            or dbo_enabled()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            pynccl.all_reduce(shared, out_tensor=shared)
+        self._aux, self._forked = stream, True
+
+    def _join_shared(self) -> None:
+        if self._aux is not None:
+            torch.cuda.current_stream().wait_stream(self._aux)
+            self._aux = None
 
     def __call__(
         self,
@@ -213,6 +253,7 @@ class HsplitExperts:
         )  # fmt: skip
         act = act.view(num_routes, -1)
         act_scale = None
+        self._join_shared()
         if self.mxfp8 and num_routes >= MXFP8_MIN_ROUTES:
             # A 32-wide block never crosses a rank's slice: the gathered
             # slices are the codes and scales of the whole intermediate.
@@ -266,3 +307,7 @@ class HsplitExperts:
             output.view(num_tokens, self.tp_size, -1).copy_(gathered.transpose(0, 1))
         else:
             output.copy_(tp.all_gather(mine, dim=-1))
+        if self._forked:
+            self._forked = False
+        else:
+            self.moe._tp_shared = tp.all_reduce(self.moe._tp_shared)

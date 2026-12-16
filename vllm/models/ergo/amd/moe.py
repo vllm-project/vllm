@@ -386,10 +386,11 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if getattr(quant_method, "experts_cls", None) is AiterMxfp4Experts:
             quant_method.experts_cls = ErgoAiterMxfp4Experts
         moe_parallel = routed_experts.moe_config.moe_parallel_config
-        # Without EP the experts are TP-sharded. With a row-parallel w2 their
-        # rows are partial: the hook all-reduces them with the shared expert's
-        # before the norm. With an output-sharded w2 (`hsplit`) the experts
-        # write whole rows.
+        # Without EP the experts are TP-sharded and the shared expert's output
+        # partial. With a row-parallel w2 the routes' rows are partial too:
+        # the hook all-reduces them with the shared row before the norm. With
+        # an output-sharded w2 (`hsplit`) the experts write whole rows, and
+        # their chain all-reduces the shared row beside them.
         self.tp_experts = moe_parallel.tp_size > 1
         self.hsplit = routed_experts.w2_output_sharded
         if self.tp_experts:
@@ -400,6 +401,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 )
             routed_experts.moe_config.skip_final_all_reduce = True
         self._tp_shared: torch.Tensor | None = None
+        self.hsplit_experts: HsplitExperts | None = None
         self.n_local_physical_experts = routed_experts.local_num_experts
         # Logical expert of each local slot in the initial EPLB arrangement.
         physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
@@ -446,7 +448,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             config.shared_intermediate_size,
             hidden_size,
             bias=False,
-            reduce_results=not self.tp_experts or self.hsplit,
+            reduce_results=not self.tp_experts,
             quant_config=linear_quant_config,
             prefix=f"{prefix}.shared_down_proj",
         )
@@ -516,8 +518,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             logger.info_once(
                 "Ergo routed experts: TP-sharded, down projection sharded by output"
             )
-            experts.hsplit_experts = HsplitExperts(
-                self.experts.routed_experts, experts, self.eps, self.mxfp8_activations
+            self.hsplit_experts = experts.hsplit_experts = HsplitExperts(
+                self, experts, self.mxfp8_activations
             )
         else:
             experts.post_gemm2_hook = self._finalize_routes
@@ -734,15 +736,17 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if self.akr_experts is not None and self.akr_experts.serves(x):
             return self._forward_amd_kernels(x)
         shared = self._shared_expert(x)
-        # The hook swaps the partial shared row for the reduced one.
-        packed = self.tp_experts and not self.hsplit
-        self._tp_shared = shared if packed else None
+        # The hook, or the output-sharded experts' chain, swaps the partial
+        # shared row for the reduced one.
+        self._tp_shared = shared if self.tp_experts else None
+        if self.hsplit_experts is not None:
+            self.hsplit_experts.fork_shared_all_reduce(shared)
         num_tokens = x.shape[0]
         routed_input = sequence_parallel_chunk(x) if self.is_sequence_parallel else x
         router_logits, _ = self.gate(routed_input)
         routed = self.experts(hidden_states=routed_input, router_logits=router_logits)
         if self.is_sequence_parallel:
             routed = tensor_model_parallel_all_gather(routed, 0)[:num_tokens]
-        if packed:
+        if self.tp_experts:
             shared, self._tp_shared = self._tp_shared, None
         return routed, shared

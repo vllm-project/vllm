@@ -14,9 +14,10 @@ them.
   MXFP8 intermediate, a last-dim or a dim-0 gather of the routed rows. A row
   whose top-8 sits at a near tie in the reference may route differently; at
   most a quarter of a step's rows (one at fewer) may be set aside for that.
-- The shared expert's output with the `shared_ffn` route on its packed
-  weights, at the rows it serves and past them (the stock linears), against
-  a float64 reference of the all-reduced TP shards.
+- The shared expert's output against a float64 reference of the all-reduced
+  TP shards: beside the routed chain (all-reduced at its end, or on the aux
+  stream from `AUX_SHARED_MIN_ROWS` rows), and with the `shared_ffn` route on
+  its packed weights at the rows it serves and past them.
 """
 
 import pytest
@@ -29,14 +30,18 @@ from tests.utils import multi_process_parallel
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.ops.moe import RELU2_MLP_MAX_ROWS
 from vllm.models.ergo.amd.tp_experts import (
+    AUX_SHARED_MIN_ROWS,
     GATHER_DIM0_MIN_TOKENS,
     MXFP8_MIN_ROUTES,
 )
 
 F64 = torch.float64
-# a decode step, a verify step, the fewest rows of an MXFP8 intermediate and
-# the fewest of a dim-0 gather of the routed rows
-ROWS = (1, 7, MXFP8_MIN_ROUTES // L.TOPK, GATHER_DIM0_MIN_TOKENS)
+# a decode step, a verify step, the fewest rows of an MXFP8 intermediate, the
+# fewest of a dim-0 gather of the routed rows and of an aux-stream shared
+# all-reduce
+ROWS = sorted(
+    {1, 7, MXFP8_MIN_ROUTES // L.TOPK, GATHER_DIM0_MIN_TOKENS, AUX_SHARED_MIN_ROWS}
+)
 # (cosine at least, relative L2 error below): fp32 accumulation order, and a
 # bf16 / MXFP8 rounding the reference may take on the other side
 BOUND = (0.9999, 6e-3)
@@ -84,6 +89,23 @@ def _reference(x, moe, experts, tp: int, rank: int, mxfp8: bool):
     terms = bf16_rne(y * rstd * scale[ids])
     mine = bf16_rne((terms * weights.unsqueeze(-1)).sum(1))
     return _gather_last(mine).to(torch.bfloat16), clear
+
+
+def _shared_reference(x, moe, tp: int) -> torch.Tensor:
+    """The shared expert's output (before its norm): every rank's bf16 partial
+    of its TP shard, summed and rounded to bf16 as the all-reduce stores it."""
+    from vllm.distributed import get_tp_group
+
+    up, down = (
+        lin.weight.to(F64) for lin in (moe.shared_up_proj, moe.shared_down_proj)
+    )
+    act = bf16_rne(torch.relu(bf16_rne(x.to(F64) @ up.T)).square())
+    part = bf16_rne(act @ down.T)
+    parts = part.new_empty(tp, *part.shape)
+    torch.distributed.all_gather_into_tensor(
+        parts, part, group=get_tp_group().device_group
+    )
+    return parts.sum(0).to(M.BF16)
 
 
 def _check_loader(tp: int, rank: int, device) -> None:
@@ -135,19 +157,22 @@ def _check_layer(tp: int, rank: int, device) -> None:
         g = torch.Generator(device=device).manual_seed(s)  # alike on every rank
         x = torch.randn(s, L.HIDDEN, generator=g, device=device).to(M.BF16)
         with set_current_vllm_config(vc), set_forward_context(None, vc):
-            routed, _ = moe(x)
+            routed, shared = moe(x)
         mxfp8 = moe.mxfp8_activations and s * L.TOPK >= MXFP8_MIN_ROUTES
         want, clear = _reference(x, moe, experts[i], tp, rank, mxfp8)
         assert M.same_on_every_rank(routed), s
         c, r = M.cos(routed[clear], want[clear]), M.rel(routed[clear], want[clear])
         if int((~clear).sum()) > max(1, s // 4) or not (c >= BOUND[0] and r < BOUND[1]):
             failures.append((s, int((~clear).sum()), c, r))
+        want = _shared_reference(x, moe, tp)
+        c, r = M.cos(shared, want), M.rel(shared, want)
+        if not (M.same_on_every_rank(shared) and c >= BOUND[0] and r < BOUND[1]):
+            failures.append((s, "shared", c, r))
     assert not failures, failures
 
 
 def _check_shared_ffn(tp: int, rank: int, device) -> None:
     from vllm.config import set_current_vllm_config
-    from vllm.distributed import get_tp_group
     from vllm.forward_context import set_forward_context
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
     from vllm.models.ergo.amd.moe import ErgoMoE
@@ -164,9 +189,6 @@ def _check_shared_ffn(tp: int, rank: int, device) -> None:
     with set_current_vllm_config(vc):
         process_weights_after_loading(moe, vc.model_config, device)
     assert moe.akr_shared is not None
-    up, down = (
-        lin.weight.to(F64) for lin in (moe.shared_up_proj, moe.shared_down_proj)
-    )
     max_rows = RELU2_MLP_MAX_ROWS[L.si(tp)]
     failures = []
     for s in (1, 7, max_rows, max_rows + 1):
@@ -174,13 +196,7 @@ def _check_shared_ffn(tp: int, rank: int, device) -> None:
         x = torch.randn(s, L.HIDDEN, generator=g, device=device).to(M.BF16)
         with set_current_vllm_config(vc), set_forward_context(None, vc):
             _, shared = moe(x)
-        act = bf16_rne(torch.relu(bf16_rne(x.to(F64) @ up.T)).square())
-        part = bf16_rne(act @ down.T)
-        parts = part.new_empty(tp, *part.shape)
-        torch.distributed.all_gather_into_tensor(
-            parts, part, group=get_tp_group().device_group
-        )
-        want = parts.sum(0).to(M.BF16)
+        want = _shared_reference(x, moe, tp)
         assert M.same_on_every_rank(shared), s
         c, r = M.cos(shared, want), M.rel(shared, want)
         if not (c >= BOUND[0] and r < BOUND[1]):
