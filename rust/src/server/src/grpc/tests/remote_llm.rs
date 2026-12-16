@@ -494,7 +494,8 @@ async fn post_matching_local(
         local_tx.send(request).unwrap()
     }))
     .await;
-    let mut local = post_json(app, uri, &body).await;
+    // Dropping the app drops the engine client, which can lose a pending abort.
+    let mut local = post_json(app.clone(), uri, &body).await;
     finish_engine(engine_task).await;
 
     let [remote_request, local_request] = [remote_request.await, local_request.await]
