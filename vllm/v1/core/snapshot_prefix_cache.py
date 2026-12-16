@@ -126,13 +126,16 @@ class SnapshotNode:
         # concatenated in group order (one block per Mamba group). Windows of
         # nearby snapshots may share blocks.
         self.state = state
-        self.children: list[SnapshotNode] = []
+        # The children's keys: a node refers only to its ancestors, so nodes
+        # form no reference cycle and are hidden from the cyclic GC too.
+        self.children: tuple[BlockHash, ...] = ()
         # Running requests whose tip is this node.
         self.pins = 0
         self.alive = True
         # Clock value of the last touch: a full-attention release through
         # it, or its unpin.
         self.last_use = 0
+        gc_untrack(self)
 
     def chain(self) -> list["SnapshotNode"]:
         """The nodes from the root to this one."""
@@ -469,7 +472,7 @@ class SnapshotIndex:
             self._set_state(new, window)
             self.nodes[key] = new
             if node is not None:
-                node.children.append(new)
+                node.children += (key,)
             self._insert_lru(new)
             return new
         return None
@@ -830,7 +833,7 @@ class SnapshotIndex:
         self.nodes[key] = node
         if parent is not None:
             # The parent is the committing request's pinned tip.
-            parent.children.append(node)
+            parent.children += (key,)
         return node
 
     def keep_tail(
@@ -1008,12 +1011,12 @@ class SnapshotIndex:
         stack = [node]
         while stack:
             n = stack.pop()
-            stack.extend(n.children)
+            stack.extend(self.nodes[key] for key in n.children)
             moved += self._delete(n)
-        node.children = []
+        node.children = ()
         parent = node.parent
         while parent is not None and parent.alive:
-            parent.children.remove(node)
+            parent.children = tuple(k for k in parent.children if k != node.key)
             if parent.children or parent.pins or parent.state is not None:
                 break
             if not self.hybrid:
@@ -1104,8 +1107,10 @@ class SnapshotIndex:
             parent = node.parent
             start = parent.position if parent is not None else 0
             if parent is not None:
-                assert parent.alive and node in parent.children
+                assert parent.alive and key in parent.children
                 assert parent.position < node.position
+            for child in node.children:
+                assert self.nodes[child].parent is node
             assert node.position % g == 0
             if not self.hybrid:
                 assert node.position - start == g, "full attention: dense chain"
