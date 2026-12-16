@@ -742,7 +742,7 @@ class TestWireTypes:
 
         reshard = Mock()
         monkeypatch.setattr(engine, "_reshard", reshard)
-        monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+        monkeypatch.setattr(torch.accelerator, "current_stream", Mock())
         monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
         engine.start_weight_update()
         update = M2NWeightTransferUpdateInfo(names=["w"])
@@ -870,7 +870,7 @@ class TestWireTypes:
 
         monkeypatch.setattr(engine, "_reshard", reshard)
         stream = Mock()
-        monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+        monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
         monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
         monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
         event = Mock()

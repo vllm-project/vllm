@@ -12,6 +12,7 @@ use thiserror_ext::AsReport as _;
 use tonic::{Request, Response, Status};
 use tracing::{Instrument as _, Span, info, info_span, warn};
 use uuid::Uuid;
+use vllm_chat::multimodal::MmCachePins;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_llm::current_unix_timestamp_secs;
 use vllm_text::{
@@ -39,6 +40,8 @@ struct PreparedGrpcRequest {
     /// `PromptInfo.media`, taken before the features move into the engine
     /// request.
     prompt_media: Vec<pb::MediaItem>,
+    /// Keeps the shm cache items of `text_request`'s media until it is submitted.
+    mm_cache: Option<MmCachePins>,
     request_span: Span,
     started_at: Instant,
 }
@@ -85,6 +88,7 @@ impl InferenceServiceImpl {
         );
         info!(parent: &request_span, "gRPC inference request received");
 
+        let mm_cache = self.state.chat.mm_cache_pins();
         let result = async {
             validate_n_limit(n.get(), self.state.api_server_options.max_n_sequences)
                 .map_err(Status::invalid_argument)?;
@@ -117,7 +121,7 @@ impl InferenceServiceImpl {
                 let mm_features = self
                     .state
                     .chat
-                    .prepare_media(media, &mut token_ids)
+                    .prepare_media(media, &mut token_ids, mm_cache.as_ref())
                     .await
                     .map_err(chat_error_to_status)?;
                 text_request.prompt = Prompt::TokenIds(token_ids);
@@ -153,6 +157,7 @@ impl InferenceServiceImpl {
             text_request,
             n,
             prompt_media,
+            mm_cache,
             request_span,
             started_at,
         })
@@ -190,6 +195,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             text_request,
             n,
             prompt_media,
+            mm_cache,
             request_span,
             started_at,
         } = self
@@ -210,6 +216,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .instrument(request_span.clone())
             .await
             .map_err(|error| log_text_error(&request_span, started_at, "submission", error))?;
+        drop(mm_cache);
 
         // Ordered collection can hold an error behind a pending earlier sequence.
         let mut responses = streams
@@ -265,6 +272,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             text_request,
             n,
             prompt_media,
+            mm_cache,
             request_span,
             started_at,
         } = self
@@ -285,6 +293,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .instrument(request_span.clone())
             .await
             .map_err(|error| log_text_error(&request_span, started_at, "submission", error))?;
+        drop(mm_cache);
 
         let response_stream = generate_stream_responses(
             streams,

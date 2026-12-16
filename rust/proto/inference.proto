@@ -73,6 +73,11 @@ message GenerateRequest {
   // server's stream interval. A positive value can raise that minimum, and
   // the final output flushes any remaining tokens.
   optional uint32 stream_interval = 20;
+
+  // Custom sampling arguments encoded as a JSON object. Transfer parameters set
+  // in the request's kv field override the corresponding kv_transfer_params or
+  // ec_transfer_params entry in this object.
+  optional string extra_args_json = 21;
 }
 
 // Inputs to the engine's reasoning gate, which keeps a structured-output
@@ -177,7 +182,7 @@ message StructuredOutput {
 }
 
 message StoppingCriteria {
-  // Default (0) is currently 20
+  // A value of 0 uses the server default or remaining context.
   uint32 max_new_tokens = 1;
   // Default (0) means no minimum
   uint32 min_new_tokens = 2;
