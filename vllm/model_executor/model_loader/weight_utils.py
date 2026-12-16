@@ -1126,7 +1126,7 @@ def safetensors_weights_iterator(
     sorted_files = sorted(hf_weights_files, key=_natural_sort_key)
 
     fs_type = _get_fs_type(sorted_files)
-    is_net_fs = fs_type in ("nfs", "nfs4", "lustre")
+    is_net_fs = fs_type in ("nfs", "nfs4", "lustre", "wekafs")
     total_bytes = _get_checkpoints_size_bytes(sorted_files)
     avail_bytes = get_available_memory()
     ram_threshold_pct = 90
@@ -1158,14 +1158,14 @@ def safetensors_weights_iterator(
         elif not is_net_fs and fits_in_ram:
             logger.info_once(
                 "Auto-prefetch is disabled because the filesystem (%s) is not a "
-                "recognized network FS (NFS/Lustre). If you want to force "
+                "recognized network FS (NFS/Lustre/WekaFS). If you want to force "
                 "prefetching, start vLLM with --safetensors-load-strategy=prefetch.",
                 fs_name,
             )
         elif not is_net_fs and not fits_in_ram:
             logger.info_once(
                 "Auto-prefetch is disabled because the filesystem (%s) is not a "
-                "recognized network FS (NFS/Lustre) and the checkpoint size "
+                "recognized network FS (NFS/Lustre/WekaFS) and the checkpoint size "
                 "(%.2f GiB) exceeds %d%% of available RAM (%.2f GiB).",
                 fs_name,
                 total_bytes / 1024**3,
@@ -1680,17 +1680,23 @@ def sharded_weight_loader(shard_axis: int) -> LoaderFunction:
     return loader
 
 
-def composed_weight_loader(
+def transformed_weight_loader(
     loader: LoaderFunction, fn: Callable[[torch.Tensor], torch.Tensor]
 ) -> LoaderFunction:
-    """Create a weight loader that post-processes the weights after loading"""
+    """Create a weight loader that applies `fn` to the incoming weight, then loads it.
 
-    def composed_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-        loader(param, loaded_weight)
-        param.data.copy_(fn(param))
-        return
+    `fn` must commute with `loader`'s sharding and keep NaN as NaN, so sparse
+    checkpoint patches keep their markers. It runs in the param's dtype and device.
+    """
+    # Sparse patches mark unchanged elements with NaN.
+    if not torch.isnan(fn(torch.full((1,), float("nan"), device="cpu"))).all():
+        raise ValueError("transformed_weight_loader: fn must keep NaN as NaN")
 
-    return composed_loader
+    def transformed_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+        loaded_weight = loaded_weight.to(param.device).to(param.dtype)
+        return loader(param, fn(loaded_weight))
+
+    return transformed_loader
 
 
 # E8M0 byte 120 encodes 2**-7: with packed FP4 (|x| <= 6) or full-range FP8

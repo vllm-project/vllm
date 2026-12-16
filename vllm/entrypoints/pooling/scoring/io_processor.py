@@ -1085,10 +1085,15 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
         queries = self.ensure_str(scoring_data.data_1)
         docs = self.ensure_str(scoring_data.data_2)
 
-        chat_template_kwargs = request.chat_template_kwargs
-        instruction = (
-            chat_template_kwargs.get("instruction") if chat_template_kwargs else None
-        )
+        # `instruction` is free text, so a literal "auto" from the request must
+        # not fall back to the server default as `merge_kwargs` would do.
+        request_kwargs = request.chat_template_kwargs or {}
+        if "instruction" in request_kwargs:
+            instruction = request_kwargs["instruction"]
+        else:
+            instruction = self.renderer.resolve_chat_params(
+                ChatParams(), template_config=self.chat_template_config
+            ).chat_template_kwargs.get("instruction")
 
         if len(queries) == 1:
             prompts = [

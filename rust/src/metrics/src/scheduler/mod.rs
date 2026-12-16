@@ -37,9 +37,9 @@ pub use kv_cache_residency::{
 pub use kv_connector::KvConnectorHandles;
 use kv_connector::KvConnectorMetrics;
 pub use kv_connector::{
-    HiSparseStats, KvConnectorStats, MooncakeRecord, MooncakeStats, MooncakeTransferStats,
-    MultiConnectorStats, NixlStats, OffloadingSample, OffloadingStats, SimpleCpuOffloadData,
-    SimpleCpuOffloadStats, UmbpOperationCounts, UmbpStats,
+    Hf3fsStats, HiSparseStats, KvConnectorStats, MooncakeRecord, MooncakeStats,
+    MooncakeTransferStats, MultiConnectorStats, NixlStats, OffloadingSample, OffloadingStats,
+    SimpleCpuOffloadData, SimpleCpuOffloadStats, UmbpOperationCounts, UmbpStats,
 };
 pub use log_stats::{
     CudagraphLogKey, CudagraphStats, SchedulerLogStatsAccumulator, SchedulerLogStatsInterval,
