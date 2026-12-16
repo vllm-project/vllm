@@ -32,7 +32,7 @@ import functools
 import json
 from typing import TYPE_CHECKING, Any
 
-from openai.types.responses import FunctionTool, ToolChoiceCustom, ToolChoiceFunction
+from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
 from xgrammar import StructuralTag
 from xgrammar.openai_tool_call_schema import BuiltinToolParam, FunctionToolParam
 from xgrammar.structural_tag import (
@@ -55,7 +55,6 @@ from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
-    ChatCompletionToolsParam,
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
@@ -75,6 +74,7 @@ from vllm.parser.engine.parser_engine_config import (
 from vllm.renderers.intellect4_encoding import RETURN, TAGS, close_tag, open_tag
 from vllm.sampling_params import StructuredOutputsParams
 from vllm.tool_parsers.abstract_tool_parser import Tool, ToolParser
+from vllm.tool_parsers.schema_types import ParameterTypesCache
 from vllm.tool_parsers.structural_tag_registry import (
     SimplifiedToolChoice,
     get_function_parameters,
@@ -83,6 +83,7 @@ from vllm.tool_parsers.structural_tag_registry import (
     register_vllm_structural_tag,
 )
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
+from vllm.tool_parsers.utils import coerce_to_schema_type
 
 if TYPE_CHECKING:
     from vllm.tokenizers import TokenizerLike
@@ -131,7 +132,8 @@ def _intellect4_arg_converter(raw_args: str, partial: bool) -> str:
     the next `<｜arg｜>` or the end of the body. The engine passes the body as
     text, so that sequence ends a value whether it is tokens or spelled out.
     An argument cut off is left out. One linear scan; values stay raw
-    strings, which the engine then types by the tool's parameter schema.
+    strings, which `Intellect4Parser._fix_arg_types` then types by the
+    tool's parameter schema.
     """
     arguments: dict[str, str] = {}
     start = raw_args.find(_ARG_START)
@@ -295,40 +297,6 @@ def _resolve_ref(schema: Any, root: dict[str, Any]) -> Any:
     return schema
 
 
-def _with_resolved_refs(tools: list[Tool] | None) -> list[Tool] | None:
-    """The tools with each argument's local `$ref` resolved, so the engine,
-    which types an argument by its schema's own `type`, finds the type."""
-    if not tools:
-        return tools
-    resolved: list[Tool] = []
-    for tool in tools:
-        function = tool.function if isinstance(tool, ChatCompletionToolsParam) else tool
-        parameters = getattr(function, "parameters", None)
-        properties = (
-            parameters.get("properties") if isinstance(parameters, dict) else None
-        )
-        if isinstance(parameters, dict) and isinstance(properties, dict):
-            parameters = {
-                **parameters,
-                "properties": {
-                    key: _resolve_ref(schema, parameters)
-                    for key, schema in properties.items()
-                },
-            }
-            if isinstance(tool, ChatCompletionToolsParam):
-                tool = tool.model_copy(
-                    update={
-                        "function": tool.function.model_copy(
-                            update={"parameters": parameters}
-                        )
-                    }
-                )
-            elif isinstance(tool, FunctionTool):
-                tool = tool.model_copy(update={"parameters": parameters})
-        resolved.append(tool)
-    return resolved
-
-
 def _raw_text() -> AnyTextFormat:
     return AnyTextFormat(excludes=_NO_TAGS)
 
@@ -472,19 +440,6 @@ class Intellect4Parser(ParserEngine):
     # The engine reads the tags in the output text, which only this keeps.
     always_adjust_request = True
 
-    # The tools last assigned, and the same with their `$ref`s resolved.
-    _resolved_tools: tuple[list[Tool] | None, list[Tool] | None] = (None, None)
-
-    @property
-    def _tools(self) -> list[Tool] | None:
-        return self._resolved_tools[1]
-
-    @_tools.setter
-    def _tools(self, tools: list[Tool] | None) -> None:
-        # The engine assigns the request's tools again on every delta.
-        if tools is not self._resolved_tools[0]:
-            self._resolved_tools = tools, _with_resolved_refs(tools)
-
     def __init__(
         self,
         tokenizer: TokenizerLike,
@@ -493,6 +448,7 @@ class Intellect4Parser(ParserEngine):
     ) -> None:
         kwargs.setdefault("parser_engine_config", intellect4_config())
         super().__init__(tokenizer, tools, **kwargs)
+        self._parameter_types = ParameterTypesCache()
         # A tag missing from the vocabulary would match as text instead.
         missing = sorted(set(_TERMINALS.values()) - self.vocab.keys())
         if missing:
@@ -575,6 +531,26 @@ class Intellect4Parser(ParserEngine):
         if calls is None:
             return StructuralTag(format=answer)
         return StructuralTag(format=OrFormat(elements=[calls.format, answer]))
+
+    def _fix_arg_types(self, args_json: str, func_name: str) -> str:
+        """Type each raw value by the types its schema admits, following
+        local `$ref`s and unions. A value with no type stays a string."""
+        try:
+            arguments = json.loads(args_json)
+        except ValueError:
+            return args_json
+        if not isinstance(arguments, dict):
+            return args_json
+        properties, extra = self._parameter_types.for_tools(self._tools).get(
+            func_name, ({}, None)
+        )
+        changed = False
+        for key, raw in arguments.items():
+            allowed = properties.get(key, extra)
+            if isinstance(raw, str) and allowed is not None:
+                arguments[key] = coerce_to_schema_type(raw, list(allowed))
+                changed |= arguments[key] is not raw
+        return json.dumps(arguments, ensure_ascii=False) if changed else args_json
 
     def _events_to_delta(
         self,

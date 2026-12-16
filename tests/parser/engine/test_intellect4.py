@@ -255,6 +255,31 @@ class TestArguments:
         assert parse(make_parser(tokenizer), token_ids, request)[2] == expected
         assert stream(make_parser(tokenizer), token_ids, request)[0][2] == expected
 
+    def test_an_optional_ref_argument_is_typed_by_its_definition(self, parser):
+        filter_ = {"type": "object", "properties": {"limit": {"type": "integer"}}}
+        optional = {"anyOf": [{"$ref": "#/$defs/Filter"}, {"type": "null"}]}
+        optional_level = {"anyOf": [{"$ref": "#/$defs/Level"}, {"type": "null"}]}
+        tool = ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="find",
+                parameters={
+                    "type": "object",
+                    "$defs": {"Filter": filter_, "Level": {"enum": [1, 2]}},
+                    "properties": {
+                        "where": optional,
+                        "level": optional_level,
+                        "since": optional_level,
+                    },
+                },
+            )
+        )
+        pieces = tool_call(
+            "find", where='{"field": "a", "limit": 3}', level="2", since="null"
+        )
+        _, _, calls = parse(parser, ids(*pieces), make_request(tools=[tool]))
+        where = {"field": "a", "limit": 3}
+        assert calls == [("find", {"where": where, "level": 2, "since": None})]
+
     def test_arguments_are_typed_by_the_tools_of_each_request(self, tokenizer):
         # The resolved tools are kept for one tools list, not for the parser.
         parser = make_parser(tokenizer)
