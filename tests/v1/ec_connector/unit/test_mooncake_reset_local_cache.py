@@ -302,6 +302,29 @@ def test_control_client_without_connections_does_not_spin() -> None:
         client.close()
 
 
+def test_control_client_wakes_warm_connection_and_closes_promptly(
+    mooncake_control_server: tuple[list[str], list[int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Warm-peer requests and close() must wake the poller immediately."""
+    monkeypatch.setattr(control, "_CONTROL_POLL_INTERVAL_MS", 5000)
+    addresses, _ = mooncake_control_server
+    client = control.ControlClient(timeout_ms=5000)
+    try:
+        assert client.request(addresses[0], {"op": "ping"}) == {"ports": [19020, 19021]}
+        # Let the I/O thread re-enter poller.poll() with the warm monitor socket.
+        time.sleep(0.02)
+        t0 = time.monotonic()
+        assert client.request(addresses[0], {"op": "ping"}) == {"ports": [19020, 19021]}
+        assert time.monotonic() - t0 < 1.0
+    finally:
+        t0 = time.monotonic()
+        client.close()
+        assert time.monotonic() - t0 < 1.0
+    assert client._wake_r.fileno() == -1
+    assert client._wake_w.fileno() == -1
+
+
 def test_control_client_reuses_one_monitored_connection_per_peer(
     mooncake_control_server: tuple[list[str], list[int]],
     monkeypatch: pytest.MonkeyPatch,
