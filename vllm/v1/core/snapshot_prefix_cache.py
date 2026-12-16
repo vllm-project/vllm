@@ -34,6 +34,7 @@ from math import lcm
 from typing import Literal
 
 from vllm.logger import init_logger
+from vllm.utils.gc_utils import gc_untrack
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
@@ -116,8 +117,11 @@ class SnapshotNode:
         # Per KV cache group, the blocks overlapping `[parent.position,
         # position)`; with hits finer than a block, the first one can also be
         # the parent's last. For a tail group, those of them it has cached.
-        # Empty for window and scratch groups.
-        self.blocks = blocks
+        # Empty for window and scratch groups. Like `owner`, hidden from the
+        # cyclic GC: they hold only blocks.
+        for group in blocks:
+            gc_untrack(group)
+        self.blocks = gc_untrack(blocks)
         # Hybrid: the window blocks ending at `position` of every window group,
         # concatenated in group order (one block per Mamba group). Windows of
         # nearby snapshots may share blocks.
@@ -219,7 +223,8 @@ class SnapshotIndex:
         self.nodes: dict[BlockHash, SnapshotNode] = {}
         # block_id -> [(node, group id)] for every block live nodes hold: one
         # entry for a prefix or state block, several for a shared window block
-        # or a composed snapshot's prefix block.
+        # or a composed snapshot's prefix block. The lists and entries are
+        # hidden from the cyclic GC: no node refers back to them.
         self.owner: dict[int, list[tuple[SnapshotNode, int]]] = {}
         # Eviction candidates, least recently used first (by `last_use`).
         self.lru: OrderedDict[SnapshotNode, None] = OrderedDict()
@@ -306,12 +311,16 @@ class SnapshotIndex:
         resumes from."""
         self.pool._retain_block_hashes(block, self._kept_keys(block))
 
-    def _own(self, node: SnapshotNode, gid: int, block: KVCacheBlock) -> None:
-        entries = self.owner.get(block.block_id)
-        if entries is None:
-            self.owner[block.block_id] = [(node, gid)]
-        else:
-            entries.append((node, gid))
+    def _own(
+        self, node: SnapshotNode, gid: int, blocks: Iterable[KVCacheBlock]
+    ) -> None:
+        entry = gc_untrack((node, gid))
+        for block in blocks:
+            entries = self.owner.get(block.block_id)
+            if entries is None:
+                self.owner[block.block_id] = gc_untrack([entry])
+            else:
+                entries.append(entry)
 
     def _disown(self, node: SnapshotNode, block: KVCacheBlock) -> bool:
         """Drop `node`'s claims on `block`; True if no node holds it now."""
@@ -456,8 +465,7 @@ class SnapshotIndex:
             )
             new = SnapshotNode(key, node, q, delta, None)
             for gid in self.kv_group_ids:
-                for block in delta[gid]:
-                    self._own(new, gid, block)
+                self._own(new, gid, delta[gid])
             self._set_state(new, window)
             self.nodes[key] = new
             if node is not None:
@@ -731,13 +739,12 @@ class SnapshotIndex:
                     and block.block_id not in self.owner
                 ):
                     node.blocks[gid].append(block)
-                    self._own(node, gid, block)
+                    self._own(node, gid, (block,))
 
     def _set_state(self, node: SnapshotNode, window: list[KVCacheBlock]) -> None:
-        node.state = window
+        node.state = gc_untrack(window)
         for gid, blocks in self.windows(node).items():
-            for block in blocks:
-                self._own(node, gid, block)
+            self._own(node, gid, blocks)
 
     def _cover(
         self,
@@ -815,8 +822,7 @@ class SnapshotIndex:
         assert window is None or self.hybrid
         node = SnapshotNode(key, parent, end, tuple(blocks), None)
         for gid in self.kv_group_ids:
-            for block in blocks[gid]:
-                self._own(node, gid, block)
+            self._own(node, gid, blocks[gid])
         if self.tail_reach:
             self._adopt_tails(node, tables)
         if window is not None:
@@ -1035,7 +1041,7 @@ class SnapshotIndex:
             blocks = node.state if gid in self.state_group_ids else node.blocks[gid]
             assert blocks is not None
             blocks[blocks.index(block)] = copy
-        self.owner.setdefault(copy.block_id, []).extend(entries)
+        self.owner.setdefault(copy.block_id, gc_untrack([])).extend(entries)
 
     def on_uncached(
         self,
@@ -1047,7 +1053,7 @@ class SnapshotIndex:
         entries = self.owner.pop(block.block_id)
         lost_entries = {(node, gid) for node, gid, _ in lost}
         if kept := [e for e in entries if e not in lost_entries]:
-            self.owner[block.block_id] = kept
+            self.owner[block.block_id] = gc_untrack(kept)
         by_key: dict[BlockHashWithGroupId, list[tuple[SnapshotNode, int]]] = {}
         for node, gid, key in lost:
             by_key.setdefault(key, []).append((node, gid))
