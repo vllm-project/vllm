@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
-from typing import Any, Generic, Literal, TypeVar, cast
+from typing import Any, Generic, Literal, NamedTuple, TypeVar, cast
 
 import torch
 import zmq
@@ -1609,6 +1609,62 @@ def _reused_transfer_engine() -> SharedMooncakeTransferEngine:
     return shared
 
 
+class _GroupChunks(NamedTuple):
+    """One KV cache group's Store chunks for `key_presence`, each by the token
+    it ends at: the full chunks (those `process_tokens` walks), then the keys'
+    partial last chunks."""
+
+    block_size: int
+    chunk_size: int
+    full_ends: list[int]
+    tail_ends: list[int]
+    # Per key, the index of its last full chunk and of its partial last chunk
+    # among them, -1 if none.
+    key_full: list[int]
+    key_tail: list[int]
+
+    @classmethod
+    def walk(
+        cls, block_size: int, chunk_size: int, ends: Sequence[int]
+    ) -> "_GroupChunks":
+        """The chunks of the keys ending at `ends`, in increasing order. A
+        block's keys are prefixes of each other, so its full chunks are walked
+        once."""
+        chunks = cls(block_size, chunk_size, [], [], [], [])
+        block_start = walked = full = -1
+        for end in ends:
+            start = (end - 1) // block_size * block_size
+            if start != block_start:
+                block_start, walked, full = start, start, -1
+            for chunk_end in range(walked + chunk_size, end + 1, chunk_size):
+                full = len(chunks.full_ends)
+                chunks.full_ends.append(chunk_end)
+                walked = chunk_end
+            chunks.key_full.append(full)
+            if end % chunk_size:
+                chunks.key_tail.append(len(chunks.tail_ends))
+                chunks.tail_ends.append(end)
+            else:
+                chunks.key_tail.append(-1)
+        return chunks
+
+    def presence(self, chunk_held: list[bool]) -> list[bool]:
+        """Per key, whether all its chunks are held, given per chunk whether
+        its objects are."""
+        # Per full chunk, whether it and every full chunk before it in its
+        # block are held.
+        chain: list[bool] = []
+        ok = True
+        for chunk_end, held in zip(self.full_ends, chunk_held):
+            ok = held and (ok or (chunk_end - self.chunk_size) % self.block_size == 0)
+            chain.append(ok)
+        tail_held = chunk_held[len(self.full_ends) :]
+        return [
+            (full < 0 or chain[full]) and (tail < 0 or tail_held[tail])
+            for full, tail in zip(self.key_full, self.key_tail)
+        ]
+
+
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
@@ -2587,48 +2643,22 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only:
             return [False] * len(keys)
-        block_hashes = keys.block_hashes
         names: list[str] = []
-        # Per group: its Store chunks, the full ones (those process_tokens
-        # walks) then the keys' partial last ones, by the token each ends at;
-        # and per key the index of its last full chunk and of its partial
-        # last chunk among them, -1 if none. A block's keys are prefixes of
-        # each other in token order, so its full chunks are walked once.
-        walks = []
+        # Per group, its chunks and the objects of each chunk.
+        walks: list[tuple[_GroupChunks, int]] = []
         for group_id, block_size, ends in zip(
             keys.group_ids, keys.block_sizes, keys.ends
         ):
             g_idx = self.store_group_ids[group_id]
             db = self.token_dbs[g_idx]
-            size = db.chunk_size
-            fulls: list[int] = []
-            tails: list[int] = []
-            key_full: list[int] = []
-            key_tail: list[int] = []
-            block_start = walked = full = -1
-            for end in ends:
-                start = (end - 1) // block_size * block_size
-                if start != block_start:
-                    block_start, walked, full = start, start, -1
-                for chunk_end in range(walked + size, end + 1, size):
-                    full = len(fulls)
-                    fulls.append(chunk_end)
-                    walked = chunk_end
-                key_full.append(full)
-                if end % size:
-                    key_tail.append(len(tails))
-                    tails.append(end)
-                else:
-                    key_tail.append(-1)
+            chunks = _GroupChunks.walk(block_size, db.chunk_size, ends)
             prefixes = self._lookup_key_prefixes[g_idx]
-            hash_block_size = db.hash_block_size
-            for chunk_end in itertools.chain(fulls, tails):
-                hash_hex = block_hashes[chunk_end // hash_block_size - 1].hex()
+            for chunk_end in itertools.chain(chunks.full_ends, chunks.tail_ends):
+                block_hash = keys.block_hashes[chunk_end // db.hash_block_size - 1]
+                hash_hex = block_hash.hex()
                 for key_prefix in prefixes:
                     names.append(PoolKey.build_key_string(key_prefix, hash_hex))
-            walks.append(
-                (len(prefixes), block_size, size, fulls, tails, key_full, key_tail)
-            )
+            walks.append((chunks, len(prefixes)))
         if not names:
             return [False] * len(keys)
 
@@ -2671,28 +2701,18 @@ class MooncakeStoreWorker:
         if num_errors:
             return None
 
-        held_objects = [value == 1 for value in res]
+        held = [value == 1 for value in res]
         present: list[bool] = []
         begin = 0
-        for walk in walks:
-            num_prefixes, block_size, size, fulls, tails, key_full, key_tail = walk
-            stop = begin + num_prefixes * (len(fulls) + len(tails))
-            # Per chunk, whether all its objects are held.
-            objects = iter(held_objects[begin:stop])
-            held = list(map(all, zip(*[objects] * num_prefixes)))
+        for chunks, num_objects in walks:
+            num_chunks = len(chunks.full_ends) + len(chunks.tail_ends)
+            stop = begin + num_objects * num_chunks
+            # A chunk is held if all its objects are.
+            chunk_held = [
+                all(held[i : i + num_objects]) for i in range(begin, stop, num_objects)
+            ]
+            present += chunks.presence(chunk_held)
             begin = stop
-            # Per full chunk, whether it and every full chunk before it in its
-            # block are held.
-            chain: list[bool] = []
-            ok = True
-            for chunk_end, chunk_held in zip(fulls, held):
-                ok = chunk_held and (ok or (chunk_end - size) % block_size == 0)
-                chain.append(ok)
-            tail_held = held[len(fulls) :]
-            present.extend(
-                (full < 0 or chain[full]) and (tail < 0 or tail_held[tail])
-                for full, tail in zip(key_full, key_tail)
-            )
         return present
 
     def get_kv_events(self) -> list[BlockStored]:
