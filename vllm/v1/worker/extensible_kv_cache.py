@@ -413,7 +413,10 @@ class ExtensibleKVCache:
         total = torch.accelerator.get_memory_info(self.buffer.device)[1]
         fraction = 1.0 if num_bytes is None else min(num_bytes / total, 1.0)
         # torch.accelerator has no per-process memory fraction.
-        torch.cuda.set_per_process_memory_fraction(fraction, self.buffer.device)
+        if current_platform.is_xpu():
+            torch.xpu.set_per_process_memory_fraction(fraction, self.buffer.device)
+        else:
+            torch.cuda.set_per_process_memory_fraction(fraction, self.buffer.device)
         if current_platform.is_rocm():
             self._set_expandable_segments(num_bytes is not None)
 
