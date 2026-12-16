@@ -70,7 +70,7 @@ from .ops.moe import (
     pack_routes,
     rocm_aiter_relu2_mxfp4_routes,
 )
-from .tp_experts import ErgoRoutedExperts, HsplitExperts, copy_engine_gathers
+from .tp_experts import CeGathers, ErgoRoutedExperts, HsplitExperts
 
 logger = init_logger(__name__)
 
@@ -371,10 +371,12 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             qat_activation_key=kMxfp8Dynamic if is_prequant_experts else None,
             # Pre-quantized experts are stored `[E, out, in]`, others `[E, in, out]`.
             is_fused_checkpoint_transposed=not is_prequant_experts,
-            routed_experts_cls=ErgoRoutedExperts,
+            # without EP the routed experts are TP-sharded (`ErgoRoutedExperts`)
+            routed_experts_cls=(
+                None if parallel_config.enable_expert_parallel else ErgoRoutedExperts
+            ),
         )
         routed_experts = self.experts.routed_experts
-        assert isinstance(routed_experts, ErgoRoutedExperts)
         # The amd_kernels MoE routes run MXFP8 activations.
         self.mxfp8_activations = (
             resolve_default_moe_activation_key(
@@ -392,7 +394,10 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         # an output-sharded w2 (`hsplit`) the experts write whole rows, and
         # their chain all-reduces the shared row beside them.
         self.tp_experts = moe_parallel.tp_size > 1
-        self.hsplit = routed_experts.w2_output_sharded
+        self.hsplit = (
+            isinstance(routed_experts, ErgoRoutedExperts)
+            and routed_experts.w2_output_sharded
+        )
         if self.tp_experts:
             if moe_parallel.dp_size > 1 or self.is_sequence_parallel:
                 raise NotImplementedError(
@@ -402,8 +407,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             routed_experts.moe_config.skip_final_all_reduce = True
         self._tp_shared: torch.Tensor | None = None
         self.hsplit_experts: HsplitExperts | None = None
-        # the H-split experts' copy-engine all-gathers, set at load
-        self.ce_gathers = None
+        # the H-split experts' copy-engine all-gathers, owned by the model
+        self.ce_gathers: CeGathers | None = None
         self.max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.n_local_physical_experts = routed_experts.local_num_experts
         # Logical expert of each local slot in the initial EPLB arrangement.
@@ -524,14 +529,6 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             self.hsplit_experts = experts.hsplit_experts = HsplitExperts(
                 self, experts, self.mxfp8_activations
             )
-            if self.mxfp8_activations:
-                routed = self.experts.routed_experts
-                self.ce_gathers = copy_engine_gathers(
-                    self.max_tokens,
-                    self.top_k,
-                    routed.w13_weight.shape[1],
-                    routed.w2_weight.shape[1],
-                )
         else:
             experts.post_gemm2_hook = self._finalize_routes
         self._prepare_amd_kernels(experts)

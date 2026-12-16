@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""`rocm_sdma.SdmaAllGather` (ROCm gfx950): over many exchanges of random row
-blocks, split into random chunks and pushed with the ranks out of step, every
-rank's gathered rows equal RCCL's all-gather of the same rows, bit for bit,
-in new tensors or in given row-strided ones.
+"""`SdmaAllGather` (ROCm gfx950): over many exchanges of random row blocks,
+split into random chunks and pushed with the ranks out of step, every rank's
+gathered rows equal RCCL's all-gather of the same rows, bit for bit, in new
+tensors or in given row-strided ones, with the signal ring reused many times
+over.
 Every exchange's RCCL all-gather also orders the next exchange's pushes after
 this one's gathers, as `SdmaAllGather` requires."""
 
@@ -26,6 +27,8 @@ WIDTHS = (512, 16, 2048, 24)
 MAX_ROWS = 4096
 MAX_CHUNKS = 4
 EXCHANGES = 40
+# exchanges in flight before `begin` re-arms the oldest: a tenth of them
+RING = 4
 
 
 def _rccl_gather(t: torch.Tensor) -> torch.Tensor:
@@ -40,9 +43,9 @@ def _rccl_gather(t: torch.Tensor) -> torch.Tensor:
 
 def _check(rank: int, device) -> None:
     from vllm.distributed import get_tp_group
-    from vllm.distributed.pp_transport.rocm_sdma import SdmaAllGather
+    from vllm.distributed.device_communicators.rocm_sdma_all_gather import SdmaAllGather
 
-    ag = SdmaAllGather(get_tp_group(), MAX_ROWS, WIDTHS, MAX_CHUNKS)
+    ag = SdmaAllGather(get_tp_group(), MAX_ROWS, WIDTHS, MAX_CHUNKS, RING)
     shapes = torch.Generator().manual_seed(0)  # alike on every rank
     data = torch.Generator(device=device).manual_seed(1 + rank)
     failures = []

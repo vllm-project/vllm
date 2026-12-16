@@ -10,9 +10,12 @@ them.
 - The MoE layer's routed output against a float64 reference of the same
   experts that rounds where the layer stores: stage 1's bf16 ReLU² rows, the
   intermediate in MXFP8 where the layer gathers it so, each route's bf16 row,
-  each pick's bf16 normed row. At row counts over each branch: a bf16 or an
-  MXFP8 intermediate, gathered by RCCL or on the copy engines in token chunks,
-  and a last-dim or a dim-0 gather of the routed rows. A row
+  each pick's bf16 normed row. At row counts on and around each branch's
+  threshold: a bf16 or an MXFP8 intermediate, gathered by RCCL or on the copy
+  engines in even and uneven token chunks (one exchange after another), and a
+  last-dim or a dim-0 gather of the routed rows. Also replayed from a CUDA
+  graph of a decode-sized step past the launch's widths, whose last rows are
+  graph padding (expert ids -1), on new rows. A row
   whose top-8 sits at a near tie in the reference may route differently; at
   most a quarter of a step's rows (one at fewer) may be set aside for that.
 - The shared expert's output against a float64 reference of the all-reduced
@@ -38,19 +41,19 @@ from vllm.models.ergo.amd.tp_experts import (
 )
 
 F64 = torch.float64
-# a decode step, a verify step, the fewest rows of an MXFP8 intermediate, of
-# a dim-0 gather of the routed rows, of an aux-stream shared all-reduce and of
-# a copy-engine intermediate gather
+# a decode step, a verify step, the fewest rows of an MXFP8 intermediate, and
+# around the fewest of a dim-0 gather of the routed rows, of an aux-stream
+# shared all-reduce and of the copy-engine gathers, and uneven chunks past them
 ROWS = sorted(
-    {
-        1,
-        7,
-        MXFP8_MIN_ROUTES // L.TOPK,
-        GATHER_DIM0_MIN_TOKENS,
-        AUX_SHARED_MIN_ROWS,
-        CE_MIN_TOKENS,
+    {1, 7, MXFP8_MIN_ROUTES // L.TOPK, 3 * CE_MIN_TOKENS // 2 + 1}
+    | {
+        n + d
+        for n in (GATHER_DIM0_MIN_TOKENS, AUX_SHARED_MIN_ROWS, CE_MIN_TOKENS)
+        for d in (-1, 0, 1)
     }
 )
+# a graph-captured step past the launch's widths, and its rows of padding
+GRAPH_ROWS, PADDING = 24, 5
 # (cosine at least, relative L2 error below): fp32 accumulation order, and a
 # bf16 / MXFP8 rounding the reference may take on the other side
 BOUND = (0.9999, 6e-3)
@@ -156,13 +159,16 @@ def _check_layer(tp: int, rank: int, device) -> None:
     from vllm.forward_context import set_forward_context
     from vllm.models.ergo.amd.tp_experts import HsplitExperts
 
-    vc, model, experts = M.build_model(tp, rank, device, ep=False)
+    # batched tokens up to the largest step, so every step from CE_MIN_TOKENS
+    # rows takes the copy engines
+    vc, model, experts = M.build_model(tp, rank, device, ep=False, max_tokens=ROWS[-1])
     i = M.MOE_LAYERS[0]
     moe = model.layers[i].feed_forward
     fused = moe.experts.routed_experts.quant_method.moe_kernel.fused_experts
     assert isinstance(fused.hsplit_experts, HsplitExperts)
     # the copy engines serve the CE_MIN_TOKENS rows (MXFP8 activations)
     assert moe.mxfp8_activations and moe.ce_gathers is not None
+    exchanges = moe.ce_gathers[0].exchanges
     failures = []
     for s in ROWS:
         g = torch.Generator(device=device).manual_seed(s)  # alike on every rank
@@ -180,6 +186,43 @@ def _check_layer(tp: int, rank: int, device) -> None:
         if not (M.same_on_every_rank(shared) and c >= BOUND[0] and r < BOUND[1]):
             failures.append((s, "shared", c, r))
     assert not failures, failures
+    assert moe.ce_gathers[0].exchanges - exchanges == sum(
+        s >= CE_MIN_TOKENS for s in ROWS
+    )
+    _check_graph(vc, moe, experts[i], tp, rank, device)
+
+
+def _check_graph(vc, moe, experts, tp: int, rank: int, device) -> None:
+    """A CUDA graph of a step past the launch's widths whose last rows are
+    padding, replayed on new rows."""
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.forward_context import set_forward_context
+
+    s, n = GRAPH_ROWS, GRAPH_ROWS - PADDING
+    x_in = torch.zeros(s, L.HIDDEN, dtype=M.BF16, device=device)
+    is_padding = torch.arange(s, device=device) >= n
+    graph = torch.cuda.CUDAGraph()
+    with (
+        set_current_vllm_config(vc),
+        set_forward_context(None, vc, is_padding=is_padding),
+    ):
+        moe(x_in)
+        with graph_capture(device) as ctx, torch.cuda.graph(graph, stream=ctx.stream):
+            routed, shared = moe(x_in)
+    g = torch.Generator(device=device).manual_seed(s)  # alike on every rank
+    x = torch.randn(n, L.HIDDEN, generator=g, device=device).to(M.BF16)
+    x_in[:n] = x
+    graph.replay()
+    want, clear = _reference(x, moe, experts, tp, rank, mxfp8=False)
+    got = routed[:n]
+    assert M.same_on_every_rank(got) and M.same_on_every_rank(shared[:n])
+    assert int((~clear).sum()) <= 1
+    c, r = M.cos(got[clear], want[clear]), M.rel(got[clear], want[clear])
+    assert c >= BOUND[0] and r < BOUND[1], (c, r)
+    want = _shared_reference(x, moe, tp)
+    c, r = M.cos(shared[:n], want), M.rel(shared[:n], want)
+    assert c >= BOUND[0] and r < BOUND[1], ("shared", c, r)
 
 
 def _check_shared_ffn(tp: int, rank: int, device) -> None:

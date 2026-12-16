@@ -280,7 +280,10 @@ steps:
   - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
   - vllm/model_executor/layers/fused_moe/post_expert_norm.py
   - vllm/model_executor/layers/quantization/mxfp4.py
+  - vllm/distributed/device_communicators/rocm_sdma_all_gather.py
   - vllm/distributed/pp_transport/rocm_sdma.py
+  - vllm/distributed/pp_transport/copy_engine.py
+  - vllm/model_executor/layers/fused_moe/routed_experts.py
   - vllm/model_executor/layers/attention/attention.py
   - vllm/config/kernel.py
   - vllm/config/quantization.py
