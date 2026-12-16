@@ -3,14 +3,14 @@
 """What the layer math in `specialized_decode/reference.py` is supposed to be,
 checked against properties rather than against a second implementation.
 
-A reference is only a yardstick if something holds it straight. Comparing it
-to a kernel would be circular -- the kernel is what it exists to measure -- and
+The reference needs checking too, but not against other code. Comparing it to
+a kernel is circular, since the kernel is what it exists to measure, and
 comparing it to another library's layer would make that library the real
-definition. So the assertions here are the properties the math has: a rotation
+definition. So the assertions here are properties the math has: a rotation
 preserves a pair's norm, a normalization is blind to its input's scale, a
 softmax's weights sum to one, a renormalized route sums to its scaling factor.
-Those are true of the function, not of any implementation of it, and a
-definition that fails one of them is wrong on its own terms.
+Those hold for the function itself, whoever implements it, so a definition
+that fails one of them is wrong.
 
 Where a property pins a value exactly -- a rotation by zero, a clamp past its
 limit, an inverse round trip -- it is asserted exactly. Everything else is
@@ -73,9 +73,8 @@ def test_ordered_sum_order_is_load_bearing_once_it_rounds():
 
 @pytest.mark.parametrize("order", [[0, 1], [0, 0, 1, 2], [0, 1, 2, 4]])
 def test_ordered_sum_rejects_an_order_that_is_not_a_permutation(order: list[int]):
-    """A reordering, not a selection. A dropped or repeated term still
-    returns a plausible total, which is the worst thing a yardstick can do,
-    so it is rejected rather than summed."""
+    """A reordering, not a selection. A dropped or repeated term still returns
+    a plausible-looking total, so it is rejected rather than summed."""
     with pytest.raises(AssertionError, match="permutation"):
         R.ordered_sum(torch.ones(1, 4, dtype=F64), order=order)
 
@@ -240,6 +239,40 @@ def test_mhc_delayed_seam_degenerates_to_rms_norm_of_one_stream():
     _close(layer_input, R.rms_norm(residual[:, 0], weight), scale=4.0)
 
 
+def test_mhc_delayed_seam_without_a_norm_weight_does_not_normalize():
+    """`_apply_mhc_norm` returns the collapsed residual untouched when it has
+    no weight -- the unfused path normalizes in a separate layer. An
+    unweighted RMSNorm here would fail a correct kernel, and it is not
+    something a test with a weight can notice."""
+    x, residual = _rand(3, 16, seed=96), _rand(3, 4, 16, seed=97)
+    fn, scale, base = _rand(24, 64, seed=98), _rand(3, seed=99), _rand(24, seed=100)
+    weight = _rand(16, seed=101)
+    args = (
+        torch.full((3, 4), 0.5, dtype=F64),
+        R.sinkhorn(_rand(3, 4, 4, seed=102), 0.0, 20),
+        torch.full((3, 4), 0.25, dtype=F64),
+        fn,
+        scale,
+        base,
+    )
+    kwargs = _seam_kwargs(norm_eps=1e-6)
+    folded, bare, *_ = R.mhc_delayed_seam(x, residual, *args, None, **kwargs)
+    assert torch.equal(bare, R.mhc_collapse(folded, args[2]))
+    # And a weight still normalizes, so the branch is a contract and not a
+    # way of skipping the RMSNorm.
+    _, normed, *_ = R.mhc_delayed_seam(x, residual, *args, weight, **kwargs)
+    _close(normed, R.rms_norm(bare, weight, 1e-6), scale=16.0)
+    assert not torch.allclose(normed, bare)
+
+
+def test_mhc_collapse_rejects_a_pre_mix_of_the_wrong_stream_count():
+    """A `pre_mix` of [T, 1] broadcasts over every stream and returns
+    `pre * sum_i r_i`, which is the right shape and not a mix."""
+    residual = _rand(3, 4, 16, seed=103)
+    with pytest.raises(AssertionError, match="streams"):
+        R.mhc_collapse(residual, torch.ones(3, 1, dtype=F64))
+
+
 def test_mhc_delayed_seam_mixes_come_from_the_folded_residual():
     """Delayed means the mixes a seam publishes are read off the residual
     *after* this sublayer's output went into it, not before -- so folding a
@@ -297,9 +330,8 @@ def test_mhc_seams_chain_into_each_other():
         y, folded, *mixes, fn, scale, base, **kwargs
     )
     _close(again, R.mhc_post(y, folded, want_post, want_comb), scale=16.0)
-    _close(
-        layer_input, R.rms_norm(R.mhc_collapse(again, want_pre), eps=1e-6), scale=16.0
-    )
+    # No `norm_weight` here, so the layer input is the collapse untouched.
+    assert torch.equal(layer_input, R.mhc_collapse(again, want_pre))
 
 
 def test_mhc_mixes_stay_in_their_ranges():
@@ -466,11 +498,10 @@ def test_mla_is_the_same_however_the_keys_are_split(chunks: list[int]):
 
 
 def test_mla_weights_sum_to_one_without_a_sink():
-    """Shifting every key by a constant shifts every logit of a head by the
-    same amount and every value by that constant: the output comes back
-    shifted by exactly the same constant only if the weights are a partition
-    of one. Softmax shift invariance and the weights' sum in one assertion.
-    """
+    """Adding a constant to every key adds a per-head constant to every logit,
+    which the softmax ignores, and adds that same constant to every value. So
+    the output shifts by exactly the constant only if the weights sum to one.
+    Shift invariance and the weights' sum, in one assertion."""
     q, keys = _rand(8, 32, seed=48), _rand(50, 32, seed=49)
     shift, scale = _rand(32, seed=50), 32.0**-0.5
     _close(
@@ -500,6 +531,34 @@ def test_a_sink_shrinks_the_output_toward_nothing():
         R.mla_decode(q, keys, scale, sink=sink),
         R.mla_decode(q, keys, scale) * kept.unsqueeze(-1),
         scale=64.0,
+    )
+
+
+def test_mla_combine_order_is_load_bearing_once_it_rounds():
+    """Without `round_to` the combine is associative and `order` is inert --
+    that is the point of the split-invariance test above. With one, the order
+    is part of what the kernel computes: a dominant chunk first swallows the
+    small ones, the small ones first survive. Same shape as
+    `test_ordered_sum_order_is_load_bearing_once_it_rounds`."""
+    d = 8
+    q = torch.zeros(1, d, dtype=F64)
+    q[0, 0] = 1.0
+    # One chunk at the maximum and three that rescale to 2^-9 of it, which is
+    # under half an ulp of a bf16 running total sitting at 1.0.
+    keys = torch.zeros(4, d, dtype=F64)
+    keys[:, 0] = torch.tensor([0.0, -9.0, -9.0, -9.0], dtype=F64) / R.LOG2E
+    keys[:, 1] = 1.0
+    chunks = [1, 1, 1, 1]
+    big_first = R.mla_decode(q, keys, 1.0, chunks=chunks, round_to=R.bf16_rne)
+    small_first = R.mla_decode(
+        q, keys, 1.0, chunks=chunks, order=[1, 2, 3, 0], round_to=R.bf16_rne
+    )
+    assert not torch.equal(big_first, small_first)
+    # The same two orders agree when nothing rounds between the adds.
+    _close(
+        R.mla_decode(q, keys, 1.0, chunks=chunks),
+        R.mla_decode(q, keys, 1.0, chunks=chunks, order=[1, 2, 3, 0]),
+        scale=16.0,
     )
 
 
@@ -586,6 +645,18 @@ def test_route_over_every_expert_reduces_to_the_dense_weights():
     ids, weights = R.moe_route(logits, topk=8, scale=1.5)
     dense = (scores / scores.sum(-1, keepdim=True) * 1.5).gather(-1, ids)
     _close(weights, dense, scale=16.0)
+
+
+def test_route_with_all_zero_scores_divides_by_one():
+    """`sqrt(softplus(logit))` underflows to exactly zero on a very negative
+    logit, which a padded or masked gating row reaches. The kernel divides by
+    1 there (`topk_softplus_sqrt_kernels.cuh:475`); dividing by the sum would
+    give NaN, and a NaN in the T2 report hides the routing difference that
+    actually caused it."""
+    logits = torch.full((2, 8), -1.0e6, dtype=F64)
+    assert torch.all(R.sqrt_softplus_score(logits) == 0.0)
+    _, weights = R.moe_route(logits, topk=3, scale=1.5)
+    assert torch.equal(weights, torch.zeros(2, 3, dtype=F64))
 
 
 def test_route_rejects_a_topk_past_the_experts():

@@ -1,34 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""What the formats and the layer math a specialized decode uses are defined
-to do, in float64.
+"""Float64 definitions of the formats and layer math a specialized decode uses.
 
-Any model's decode tests can use these: a test names the rule it expects
+Any model's decode tests can use these. A test names the rule it expects
 (`bf16_rne`, `to_e4m3_rne`, an E8M0 code rule, an RMSNorm, a softmax) and
-compares its kernel against it, rather than inheriting whatever rounding some
+compares its kernel against it, instead of inheriting whatever rounding some
 other implementation happens to do.
 
-A definition must not be derived from the implementation it checks, nor reach
-for a helper that implementation also reaches for, or a shared bug cancels and
-the test passes. That is about where a definition comes from, not about which
-library writes it down.
+The rule here: a definition is not derived from the implementation it checks,
+and does not call a helper that implementation also calls. Otherwise a shared
+bug cancels and the test passes.
 
-Two things the layer math takes as arguments rather than deciding here:
+One exception. A gate layout is an architecture spec, not mathematics, so
+there is nothing to derive it from: the mHC functions (`sinkhorn`, `mhc_post`,
+`mhc_mixes`, `mhc_delayed_seam`) transcribe
+`vllm/model_executor/kernels/mhc/torch.py`. `mhc_mixes` says what that costs.
+
+Two things the caller supplies rather than this file deciding:
 
 - **Summation order.** Float32 addition does not associate, so the order a
-  reduction runs in is part of what a kernel computes. `ordered_sum` takes it;
-  so do the definitions built on it. Hard-coding one kernel's order would make
-  this file that kernel's transcript.
+  reduction runs in is part of what a kernel computes, not a detail of how.
+  `ordered_sum` takes it as an argument, as do the definitions built on it.
 - **Where the rounding falls.** Everything below is float64 throughout. A
-  caller that wants a kernel's intermediate bf16 or MXFP8 rounding asks for it
-  (`bf16_rne`, `mx_quantize`) at the point its kernel rounds. How far from a
-  definition here a kernel may then land is a tolerance question, not a
-  definition question.
+  caller that wants its kernel's intermediate bf16 or MXFP8 rounding asks for
+  it (`bf16_rne`, `mx_quantize`) at the point that kernel rounds. How far a
+  kernel may then land from a definition here is a tolerance question; error
+  bounds live in `bounds.py`.
 
-Formats, reduction orders and error metrics are what the primitive tier (T1)
-of #68016 needs; the layer math is the yardstick the `DecodeNumerics` contract
-(T2) measures against, shared rather than written once per model so that it
-measures every model the same way. Error bounds are in `bounds.py`."""
+Formats, reduction orders and error metrics are the primitive tier (T1) of
+#68016. The layer math is the yardstick the `DecodeNumerics` contract (T2)
+measures against -- shared, so that it measures every model the same way."""
 
 import math
 from collections.abc import Callable, Sequence
@@ -210,17 +211,15 @@ def unshuffle_weight(
     """A weight held in AITER's `(rows, cols)` preshuffle, back in row-major
     [..., N, K] order so that a dequantizer can read it.
 
-    The preshuffle walks a group of `rows` rows one K block at a time --
-    `[N / rows][K / cols][row][col]`, the order an MFMA's operand loads want --
-    so undoing it is that transpose the other way round. `cols` counts stored
-    bytes, which for a packed fp4x2 weight is half its K.
+    The preshuffle stores `[N / rows][K / cols][row][col]`, the order an
+    MFMA's operand loads want, so undoing it is that transpose the other way
+    round. `cols` counts stored bytes, so for a packed fp4x2 weight it is half
+    that weight's K.
 
-    Written here rather than imported because AITER ships the forward
-    permutation and no inverse, and these tests run on a CPU where AITER is
-    not importable at all. The durable home for it is AITER's own
-    `shuffle_weight`; if one lands there, this should become its caller --
-    an inverse that only exists here is a third place the layout is written
-    down, and the one nobody updates.
+    Written here because AITER ships the forward permutation and no inverse,
+    and these tests run on CPU, where AITER does not import at all. If an
+    inverse ever lands in AITER, this should call it: a layout written down in
+    two places is a layout that drifts.
     """
     n, k = weight.shape[-2:]
     assert n % rows == 0 and k % cols == 0, (
@@ -235,10 +234,10 @@ def unshuffle_scale(scales: torch.Tensor) -> torch.Tensor:
     back in row-major order.
 
     `shuffle_scale` is `view(rows / 32, 2, 16, cols / 8, 2, 4).permute(0, 3,
-    5, 2, 4, 1)`: with `row = 32 r + 16 a + b` and `col = 8 c + 4 d + e`, the
-    codes are written out in `(r, c, e, b, d, a)` order, which puts a 32-row
-    block's scales -- both 16-row halves, all of K -- in one contiguous run.
-    This is that permutation inverted.
+    5, 2, 4, 1)`. Write `row = 32 r + 16 a + b` and `col = 8 c + 4 d + e`; the
+    codes then come out in `(r, c, e, b, d, a)` order. That puts one 32-row
+    block's scales -- both 16-row halves, all of K -- in a contiguous run.
+    This function is that permutation inverted.
     """
     rows, cols = scales.shape[-2:]
     assert rows % 32 == 0 and cols % 8 == 0, (
@@ -255,16 +254,16 @@ def mx_quantize(
     code `mx_code_vllm` gives each group of `group` values from that group's
     amax, then E4M3 round-to-nearest-even of the values divided by it.
 
-    Float64 in, float64 out: this is the operand a kernel's GEMM actually
+    Float64 in, float64 out: the result is the operand a kernel's GEMM
     multiplies, not the bytes it stores. A definition that needs to know what
-    an activation lost on its way into a kernel calls this at the point the
-    kernel quantizes, and stays in float64 either side of it.
+    an activation lost on its way in calls this where the kernel quantizes,
+    and stays in float64 either side.
 
-    `fmax` is what the scale code aims the group's amax at, and `fnuz` picks
-    the E4M3 the values then round onto. Aiming past the format's own maximum
-    saturates every group whose amax lands in the top of its range -- a clip
-    of up to 2x that produces numbers rather than an error -- so the two have
-    to agree. Below it is headroom, which is the caller's business.
+    `fmax` is what the scale code aims the group's amax at; `fnuz` picks the
+    E4M3 the values then round onto. The two have to agree. Aiming past the
+    format's own maximum saturates every group whose amax lands near the top
+    of its range -- a clip of up to 2x that returns numbers rather than
+    raising. Aiming below it is headroom, and the caller's business.
     """
     e4m3_max = 224.0 if fnuz else 448.0
     assert fmax <= e4m3_max, (
@@ -292,10 +291,10 @@ def ordered_sum(
     through `round_to` if given.
 
     Float32 addition does not associate, so the order is part of what a kernel
-    computes rather than a detail of how: a router's K parts summed in part
-    order, a token's experts in its top-k order, an all-reduce's partials in
-    rank order. It is an argument because it is the caller's kernel's choice,
-    not this file's.
+    computes, not a detail of how: a router sums its K parts in part order, a
+    token its experts in top-k order, an all-reduce its partials in rank
+    order. Which one applies is the caller's kernel's choice, hence the
+    argument.
     """
     terms = terms.double()
     count = terms.shape[dim]
@@ -326,10 +325,9 @@ def rms_norm(
     grow with H, which is why the same `eps` means the same thing at every
     hidden size.
 
-    Written out rather than deferred to `F.rms_norm`, which the layers under
-    test reach for themselves -- a yardstick that calls the same helper as
-    the thing it measures cancels that helper's bugs instead of catching
-    them. Four lines is the price of the definition being independent.
+    Written out rather than calling `F.rms_norm`, which the layers under test
+    call themselves: a yardstick that shares a helper with the thing it
+    measures cancels that helper's bugs instead of catching them.
     """
     x = x.double()
     normed = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
@@ -341,9 +339,9 @@ def sinkhorn(logits: torch.Tensor, eps: float, repeat: int) -> torch.Tensor:
     doubly stochastic: columns once, then rows and columns `repeat - 1` more
     times, `eps` added to the softmax output and to every denominator.
 
-    `eps` in the denominators is part of the definition, not a guard on it:
-    it leaves the result near doubly stochastic rather than exactly so, and
-    a kernel that dropped it would converge somewhere else.
+    `eps` in the denominators is part of the definition, not a guard: it
+    leaves the result near doubly stochastic rather than exactly so, and a
+    kernel that dropped it would converge somewhere else.
     """
     # `range(repeat - 1)` is empty for 0 and for every negative value, so
     # without this a caller asking for no passes at all silently gets one.
@@ -368,10 +366,10 @@ def mhc_post(
     residual streams `residual` [T, M, H], stream j becoming
     `sum_i comb[t, i, j] r[t, i] + post[t, j] x[t]`.
 
-    `post_mix` is [T, M] and `comb_mix` [T, M, M] -- the mixes the *previous*
-    seam handed out, which is what makes the seam a delayed one, and the
-    shapes `mhc_mixes` publishes them in, so a seam's output is the next
-    seam's input with nothing reshaped in between.
+    `post_mix` is [T, M] and `comb_mix` [T, M, M]: the mixes the *previous*
+    seam handed out, which is what makes the seam delayed. They are also the
+    shapes `mhc_mixes` publishes, so one seam's output feeds the next with
+    nothing reshaped in between.
     """
     residual, x = residual.double(), x.double()
     m = residual.shape[-2]
@@ -387,6 +385,14 @@ def mhc_post(
 def mhc_collapse(residual: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
     """The streams `residual` [T, M, H] collapsed to the one input a sublayer
     sees, [T, H], by the pre mix [T, M]: `sum_i pre[t, i] r[t, i]`."""
+    m = residual.shape[-2]
+    # A `pre_mix` of [..., 1] -- squeezed, or built for M = 1 -- broadcasts
+    # over every stream and returns `pre * sum_i r_i`: the right shape, the
+    # wrong function. Other wrong widths fail the broadcast on their own.
+    assert pre_mix.shape[-1] == m, (
+        f"`residual` carries {m} streams, so `pre_mix` is [..., {m}], got "
+        f"{tuple(pre_mix.shape)}"
+    )
     return (pre_mix.double().unsqueeze(-1) * residual.double()).sum(-2)
 
 
@@ -406,13 +412,25 @@ def mhc_mixes(
     `residual` [T, M, H] by the gate projection `fn` [M (M + 2), M H] of the
     flattened streams, scaled by their own RMS.
 
-    The projection's `M (M + 2)` rows split three ways -- pre, post, then the
-    M x M comb -- each row group taking its own entry of `hc_scale` and its
-    own slice of `hc_base`. -> pre [T, M], post [T, M], comb [T, M, M].
+    The projection's `M (M + 2)` rows split three ways: pre, post, then the
+    M x M comb. Each row group takes its own entry of `hc_scale` and its own
+    slice of `hc_base`. -> pre [T, M], post [T, M], comb [T, M, M].
 
     The pre mix has `pre_eps` added rather than multiplied, so no stream can
-    be switched off entirely; the post mix is a sigmoid times `post_mult`, so
-    it is bounded; the comb mix goes through `sinkhorn`.
+    be switched off entirely. The post mix is a sigmoid times `post_mult`, so
+    it is bounded. The comb mix goes through `sinkhorn`.
+
+    Provenance, the exception the module docstring names: this block is
+    transcribed from `mhc_pre_delayed_torch` in
+    `vllm/model_executor/kernels/mhc/torch.py`, because a row-group layout has
+    no independent derivation. The cost is that a misreading of the
+    architecture there is inherited here, and no test can see it. What it does
+    not cost: the kernel T2 measures (`deepseek_v41/amd/mono/stages/seam.py`)
+    is separate code, and the arithmetic -- `rms_norm`, the `mhc_post` einsum,
+    `sinkhorn` -- is checked on its own terms.
+
+    The RMS rescale comes after the projection, as in `torch.py`. The
+    projection is linear, so either order gives the same answer.
     """
     m = residual.shape[-2]
     rows = m * (m + 2)
@@ -455,23 +473,38 @@ def mhc_delayed_seam(
     post_mult: float,
     sinkhorn_repeat: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """One delayed mHC seam: fold `x` into the residual with the mixes the
-    previous seam left (`mhc_post`), collapse the folded streams with the pre
-    mix it also left (`mhc_collapse`), RMSNorm that into the next sublayer's
-    input, and read this seam's own mixes off the same folded residual.
+    """One delayed mHC seam, in four steps:
 
-    Delayed is the whole point: the mixes a seam computes are not the ones it
-    applies. It applies the previous seam's and publishes its own, so the
-    projection that reads the residual does not have to finish before the
-    sublayer input can leave. -> (residual [T, M, H], layer input [T, H],
-    post [T, M], comb [T, M, M], pre [T, M]).
+    1. fold `x` into the residual with the mixes the previous seam left
+       (`mhc_post`);
+    2. collapse the folded streams with the pre mix it also left
+       (`mhc_collapse`);
+    3. normalize that into the next sublayer's input, if `norm_weight` is
+       given;
+    4. read this seam's own mixes off the same folded residual.
+
+    -> (residual [T, M, H], layer input [T, H], post [T, M], comb [T, M, M],
+    pre [T, M]).
+
+    Delayed means a seam does not apply the mixes it computes. It applies the
+    previous seam's and publishes its own, so the projection reading the
+    residual need not finish before the sublayer input leaves.
+
+    `norm_weight` of None means no normalization, not an unweighted RMSNorm.
+    `_apply_mhc_norm` (`vllm/model_executor/layers/mhc.py`) returns the
+    collapsed residual untouched when it has no weight, because the unfused
+    path normalizes in a separate layer. Normalizing anyway would fail a
+    correct kernel.
 
     The three mixes come back in the order the next seam takes them, so
-    `seam(y, folded, *mixes, fn, ...)` is the chain. Returning them in any
-    other order would make the obvious forwarding silently misroute a mix.
+    `seam(y, folded, *mixes, fn, ...)` chains. Any other order would make that
+    forwarding silently misroute a mix.
     """
     folded = mhc_post(x, residual, post_mix, comb_mix)
-    layer_input = rms_norm(mhc_collapse(folded, pre_mix), norm_weight, norm_eps)
+    collapsed = mhc_collapse(folded, pre_mix)
+    layer_input = (
+        collapsed if norm_weight is None else rms_norm(collapsed, norm_weight, norm_eps)
+    )
     pre, post, comb = mhc_mixes(
         folded,
         fn,
@@ -498,9 +531,9 @@ def rope_pairs(
     rotates `(x[p], x[P + p])` instead and is a different function, not the
     same one in a different order.
 
-    Each pair is a plane rotation, so the inverse is the transpose and the
-    round trip is exact up to float64 round-off, and `cos ** 2 + sin ** 2`
-    being one is what makes a pair's norm survive -- neither is assumed here.
+    Each pair is a plane rotation. So the inverse is the transpose, the round
+    trip is exact to float64 round-off, and a pair's norm survives because
+    `cos ** 2 + sin ** 2` is one -- none of which is assumed here.
     """
     pairs = cos.shape[-1]
     assert x.shape[-1] == 2 * pairs, (
@@ -515,9 +548,9 @@ def rope_pairs(
     return torch.stack(rotated, -1).flatten(-2)
 
 
-# Base-two softmax is the same function as base-e -- the factor cancels
-# between numerator and denominator -- computed the way a kernel computes it,
-# where exp2 is one instruction and exp is a sequence ending in one.
+# A base-2 softmax is the same function as a base-e one, since the factor
+# cancels between numerator and denominator. Kernels take it that way because
+# exp2 is one instruction and exp is a sequence ending in one.
 LOG2E = math.log2(math.e)
 
 
@@ -528,24 +561,32 @@ def mla_decode(
     sink: torch.Tensor | None = None,
     chunks: Sequence[int] | None = None,
     order: Sequence[int] | None = None,
+    round_to: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """One token's MLA decode: queries `q` [H, D] against the latent KV
     records `keys` [K, D], which are their own values, scores `scale q . k`
     softmaxed over the keys. -> [H, D].
 
-    `scale` is in natural units (`D ** -0.5` as a rule); the log2(e) that
-    turns the exponential into an exp2 belongs to how the softmax is taken,
-    so it is applied here rather than asked of the caller.
+    `scale` is in natural units (`D ** -0.5` as a rule). The log2(e) that
+    turns the exponential into an exp2 is part of how the softmax is taken, so
+    it is applied here rather than asked of the caller.
 
-    `sink` [H] is a per-head logit, in those same natural units, that joins
-    the denominator with no value of its own: a head can put weight on
-    nothing, and its output shrinks instead of being forced to average
-    something. The weights over the keys then sum to less than one.
+    `sink` [H] is a per-head logit, in those same units, that joins the
+    denominator with no value of its own. A head can then put weight on
+    nothing and shrink its output, instead of being forced to average
+    something; the weights over the keys sum to less than one.
 
-    `chunks` gives the key counts of the flash-decoding partials, each taking
-    its own running maximum and rescaled against the final one as it is
-    combined -- in `order` (`ordered_sum`'s), after the sink term, which is
-    where the arithmetic depends on the split and so is an argument.
+    `chunks` gives the key counts of the flash-decoding partials. Each is
+    exponentiated against its own maximum, then rescaled to the final one as
+    it is combined, in `order`, after the sink term.
+
+    `order` changes the answer only when `round_to` is given. The float64
+    combine is associative, so every order agrees to round-off -- that is what
+    makes flash decoding sound, and the split-invariance test asserts it. A
+    kernel holding its partials in fp32 or bf16 is order-dependent, and
+    `round_to` describes that: it is applied to the running numerator and
+    denominator after the sink seed and after every chunk, which is
+    `ordered_sum`'s convention.
     """
     q, keys = q.double(), keys.double()
     sizes = [keys.shape[0]] if chunks is None else list(chunks)
@@ -567,6 +608,8 @@ def mla_decode(
     if sink is not None:
         top = torch.maximum(top, sink.double() * LOG2E)
         denominator = torch.exp2(sink.double() * LOG2E - top)
+        if round_to is not None:
+            denominator = round_to(denominator)
     else:
         denominator = torch.zeros_like(top)
     numerator = torch.zeros_like(q)
@@ -575,6 +618,8 @@ def mla_decode(
         rescale = torch.exp2(maxes[c] - top)
         denominator = denominator + weights.sum(-1) * rescale
         numerator = numerator + (weights @ values[c]) * rescale.unsqueeze(-1)
+        if round_to is not None:
+            denominator, numerator = round_to(denominator), round_to(numerator)
     return numerator / denominator.unsqueeze(-1)
 
 
@@ -591,11 +636,16 @@ def moe_route(
     renormalized to sum to one if `renormalize`, then times `scale`.
     -> (ids [T, topk] int64, weights [T, topk]).
 
-    The bias picks the experts and then steps out of the arithmetic, which is
-    what lets it be tuned for load balance without moving the output. Ties go
-    to the lower expert id: `bias` is shared across tokens, so two experts can
-    draw exactly, and a kernel that broke the tie the other way would route
-    the token somewhere else -- a definition, not a detail.
+    The bias picks the experts and then steps out of the arithmetic, so it can
+    be tuned for load balance without moving the output. Ties go to the lower
+    expert id. That has to be defined rather than left to a sort, because
+    `bias` is shared across tokens and two experts can draw exactly.
+
+    Not modelled here, so not defined here: the hash route
+    (`hash_indices_table`), the vision bias and sentinel (`bias_vl`,
+    `image_sentinel_lo`), padded rows (`is_padding`), and `division_eps` /
+    `multiplier`. A model that sets any of them needs its own definition --
+    this one would quietly measure a different function.
     """
     assert 1 <= topk <= logits.shape[-1], (
         f"`topk` is at most the {logits.shape[-1]} experts, got {topk}"
@@ -605,7 +655,13 @@ def moe_route(
     ids = torch.argsort(choice, dim=-1, descending=True, stable=True)[..., :topk]
     weights = scores.gather(-1, ids)
     if renormalize:
-        weights = weights / weights.sum(-1, keepdim=True)
+        # The kernel divides by 1 when the picked scores are all zero
+        # (topk_softplus_sqrt_kernels.cuh:475), which a padded row or a
+        # softplus underflow reaches. Dividing by the sum instead gives NaN,
+        # and the T2 comparison then reports a NaN rather than the routing
+        # difference it actually found.
+        total = weights.sum(-1, keepdim=True)
+        weights = weights / torch.where(total > 0, total, torch.ones_like(total))
     return ids, weights * scale
 
 
@@ -616,6 +672,10 @@ def swiglu_clamp(gate: torch.Tensor, up: torch.Tensor, limit: float) -> torch.Te
     One-sided on the gate and two-sided on the up: silu is bounded below
     already, so only the gate's upper tail needs capping, and the cap is on
     the gate before the silu rather than on the product after it.
+
+    Fixed at the op's `alpha = 1, beta = 0` (activation.py passes those), so
+    `silu` is `g sigmoid(g)` and the up projection is not offset. A model on
+    a different alpha -- gpt-oss uses 1.702 -- needs its own definition.
     """
     gate = gate.double().clamp(max=limit)
     return gate * torch.sigmoid(gate) * up.double().clamp(-limit, limit)
@@ -648,11 +708,11 @@ def moe_combine(
     round_to: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """A token's expert outputs [T, topk, H], each scaled by its routing
-    weight [T, topk] and summed in `order` -- by default the top-k order the
-    route returned, which is the order a kernel accumulates in and so part of
-    the answer rather than of the implementation. `round_to` is applied to
-    every running total (`ordered_sum`), which is how a kernel that keeps its
-    accumulator in bf16 is described.
+    weight [T, topk] and summed in `order`. The default is the top-k order the
+    route returned, which is the order a kernel accumulates in.
+
+    `round_to` is applied to every running total (`ordered_sum`), which is how
+    a kernel keeping its accumulator in bf16 is described.
     """
     terms = outputs.double() * weights.double().unsqueeze(-1)
     return ordered_sum(terms, dim=-2, order=order, round_to=round_to)
