@@ -33,6 +33,8 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from vllm.model_executor.layers.quantization.utils.gptq_utils import (
+    is_moe_layer_gptq_quantized,
+    match_dynamic_override,
     normalize_and_validate_gptq_desc_act,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -216,6 +218,14 @@ class MoeWNA16Config(QuantizationConfig):
             linear_config.packed_modules_mapping = self.packed_modules_mapping
             return linear_config.get_quant_method(layer, prefix)
         elif isinstance(layer, RoutedExperts):
+            # Honour the checkpoint's exclusions the way AutoGPTQ does.
+            dynamic = self.full_config.get("dynamic") or {}
+            if match_dynamic_override(dynamic, layer_name=prefix) is False or (
+                not is_moe_layer_gptq_quantized(
+                    prefix, self.full_config.get("modules_in_block_to_quantize") or []
+                )
+            ):
+                return UnquantizedFusedMoEMethod(layer.moe_config)
             return MoeWNA16Method(self, layer.moe_config)
         return None
 
@@ -229,6 +239,7 @@ class MoeWNA16Method(FusedMoEMethodBase):
 
     Args:
         quant_config: The MOE WNA16 (W8A16/W4A16) quantization config.
+
     """
 
     def __init__(self, quant_config: MoeWNA16Config, moe: "FusedMoEConfig") -> None:
@@ -388,7 +399,7 @@ class MoeWNA16Method(FusedMoEMethodBase):
         self, layer: RoutedExperts
     ) -> FusedMoEQuantConfig | None:
         if self.wna16_backend == WNA16MoEBackend.HUMMING:
-            from vllm.model_executor.layers.quantization.utils.humming_utils import (
+            from vllm.model_executor.layers.quantization.utils.humming import (
                 get_humming_moe_quant_config,
             )
 
@@ -420,6 +431,7 @@ class MoeWNA16Method(FusedMoEMethodBase):
             backend=self.wna16_backend,
             routing_tables=layer._expert_routing_tables(),
         )
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         has_zp = self.quant_config.has_zp
@@ -427,7 +439,6 @@ class MoeWNA16Method(FusedMoEMethodBase):
             backend=self.wna16_backend,
             layer=layer,
             quant_config=self.quant_config,
-            input_dtype=None,
             w13=layer.w13_qweight,
             w2=layer.w2_qweight,
             w13_scale=layer.w13_scales,
@@ -448,8 +459,6 @@ class MoeWNA16Method(FusedMoEMethodBase):
             w2_scales,
             w13_qzeros,
             w2_qzeros,
-            w13_input_global_scale,
-            w2_input_global_scale,
             _,  # w13_bias
             _,  # w2_bias
         ) = converted
@@ -466,20 +475,6 @@ class MoeWNA16Method(FusedMoEMethodBase):
             assert w13_qzeros is not None and w2_qzeros is not None
             replace_parameter(layer, "w13_qzeros", w13_qzeros)
             replace_parameter(layer, "w2_qzeros", w2_qzeros)
-
-        # Marlin-specific parameters (not needed for Flashinfer)
-        if self.wna16_backend != WNA16MoEBackend.FLASHINFER_TRTLLM:
-            # Register input global scales if present
-            if w13_input_global_scale is not None:
-                layer.register_parameter(
-                    "w13_input_global_scale",
-                    torch.nn.Parameter(w13_input_global_scale, requires_grad=False),
-                )
-            if w2_input_global_scale is not None:
-                layer.register_parameter(
-                    "w2_input_global_scale",
-                    torch.nn.Parameter(w2_input_global_scale, requires_grad=False),
-                )
 
         self._setup_kernel(layer)
 
@@ -530,6 +525,7 @@ class MoeWNA16Method(FusedMoEMethodBase):
             topk_group=layer.topk_group,
             e_score_correction_bias=layer.e_score_correction_bias,
             routed_scaling_factor=layer.routed_scaling_factor,
+            routing_sink=layer.routing_sink,
         )
 
     @staticmethod
@@ -634,10 +630,14 @@ class MoeWNA16Method(FusedMoEMethodBase):
                 tensor = loaded_weight.view(
                     layer.moe_config.tp_size, -1, loaded_weight.size(1)
                 )[tp_rank]
+                # qzeros are packed along the intermediate dim by
+                # bit8_pack_factor, so the w1/w3 boundary is in packed units
+                # (equals shard_size // 2 only for 4-bit).
+                shard_zp_size = shard_size // layer.quant_config.bit8_pack_factor
                 if shard_id == "w1":
-                    param.data[expert_id, : shard_size // 2] = tensor
+                    param.data[expert_id, :shard_zp_size] = tensor
                 else:
-                    param.data[expert_id, shard_size // 2 :] = tensor
+                    param.data[expert_id, shard_zp_size:] = tensor
                 return True if return_success else None
             elif "w2_qzeros" in weight_name:
                 param.data[expert_id] = loaded_weight.view(

@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
-from collections.abc import Iterable
+from collections.abc import Hashable, Iterable
+from typing import Any
 
 import torch
 import torch.nn as nn
-from transformers import AutoModel, PretrainedConfig
+from transformers import AutoModel, PreTrainedConfig
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+)
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.pooler import DispatchPooler
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -26,6 +31,8 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processor import cached_image_processor_from_config
 from vllm.transformers_utils.processors.nemotron_vl import (
+    SIGLIP_MEAN,
+    SIGLIP_STD,
     LlamaNemotronNanoVLImageProcessor,
     LlamaNemotronNanoVLProcessor,
     LlamaNemotronVLEmbedImageProcessor,
@@ -36,6 +43,7 @@ from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsCrossEncoding,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -64,6 +72,8 @@ class NemotronVLProcessingInfo(BaseInternVLProcessingInfo):
             max_dynamic_patch=orig_processor.max_num_tiles,
             dynamic_image_size=True,
             use_thumbnail=orig_processor.use_thumbnail,
+            do_rescale=kwargs.get("do_rescale", True),
+            do_normalize=kwargs.get("do_normalize", True),
         )
 
     def get_hf_processor(self, **kwargs: object) -> LlamaNemotronNanoVLProcessor:
@@ -88,7 +98,11 @@ class NemotronVLProcessingInfo(BaseInternVLProcessingInfo):
     info=NemotronVLProcessingInfo,
     dummy_inputs=BaseInternVLDummyInputsBuilder[NemotronVLProcessingInfo],
 )
-class LlamaNemotronVLChatModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
+class LlamaNemotronVLChatModel(
+    nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA, SupportsEncoderCudaGraph
+):
+    supports_mm_device_do_normalize = True
+
     # Ignore registered buffers, see
     # https://huggingface.co/nvidia/C-RADIOv2-H/blob/main/input_conditioner.py#L28
     hf_to_vllm_mapper = WeightsMapper(
@@ -102,12 +116,144 @@ class LlamaNemotronVLChatModel(nn.Module, SupportsMultiModal, SupportsPP, Suppor
 
         raise ValueError("Only image modality is supported")
 
+    def get_encoder_cudagraph_config(self):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+        return EncoderCudaGraphConfig(
+            modalities=["image"],
+            buffer_keys=["pixel_values_flat"],
+            out_hidden_size=self.config.get_text_config().hidden_size,
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        # Min: 1 tile → num_image_token output tokens.
+        min_budget = self.num_image_token
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return (min_budget, max_budget)
+
+    def _get_num_patches_list(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[int]:
+        """Return per-item tile counts as a plain list of ints."""
+        patches = mm_kwargs.get("image_num_patches", [])
+        if isinstance(patches, torch.Tensor):
+            return patches.tolist()
+        return [int(n) for n in patches]
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        return [
+            EncoderItemSpec(
+                input_size=n,
+                output_tokens=n * self.num_image_token,
+            )
+            for n in self._get_num_patches_list(mm_kwargs)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pv_key = "pixel_values_flat"
+        patches_key = "image_num_patches"
+
+        pixel_values = mm_kwargs[pv_key]
+        patches_list = self._get_num_patches_list(mm_kwargs)
+
+        if len(indices) == 0:
+            return {pv_key: pixel_values[:0], patches_key: []}
+
+        # Compute cumulative tile offsets for slicing pixel_values.
+        cum_patches = [0]
+        for n in patches_list:
+            cum_patches.append(cum_patches[-1] + n)
+
+        selected_pv = torch.cat(
+            [pixel_values[cum_patches[i] : cum_patches[i + 1]] for i in indices]
+        )
+        selected_patches = [patches_list[i] for i in indices]
+
+        return {pv_key: selected_pv, patches_key: selected_patches}
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphCaptureInputs,
+        )
+
+        # Size the buffer to hold the maximum possible tiles for this budget.
+        total_tiles = max(token_budget // self.num_image_token, 1)
+        image_size = self.config.force_image_size
+        input_norm = getattr(self, "input_norm", None)
+        dummy_pixel_values = torch.zeros(
+            total_tiles,
+            3,
+            image_size,
+            image_size,
+            device=device,
+            dtype=getattr(input_norm, "input_dtype", None) or torch.float32,
+        )
+
+        return EncoderCudaGraphCaptureInputs(
+            values={"pixel_values_flat": dummy_pixel_values},
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphReplayBuffers,
+        )
+
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values_flat": mm_kwargs["pixel_values_flat"]},
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        out = self.extract_feature(values["pixel_values_flat"])
+        return out.view(-1, self.config.get_text_config().hidden_size)
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        return self.encoder_cudagraph_forward(mm_kwargs, path)
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
 
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
-        multimodal_config = vllm_config.model_config.multimodal_config
+        multimodal_config = vllm_config.model_config.get_multimodal_config()
 
         self.config = config
         self.model_config = vllm_config.model_config
@@ -124,6 +270,16 @@ class LlamaNemotronVLChatModel(nn.Module, SupportsMultiModal, SupportsPP, Suppor
         self.ps_version = config.ps_version
 
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = (
+                FusedMMInputNorm(
+                    image_mean=[0.0, 0.0, 0.0],
+                    image_std=[1.0, 1.0, 1.0],
+                    rescale_factor=1 / 255,
+                    layout="bchw",
+                )
+                if multimodal_config.mm_device_do_normalize
+                else IdentityInputNorm()
+            )
             self.vision_model = self._init_vision_model(
                 config,
                 quant_config=quant_config,
@@ -138,7 +294,7 @@ class LlamaNemotronVLChatModel(nn.Module, SupportsMultiModal, SupportsPP, Suppor
                 prefix=maybe_prefix(prefix, "language_model"),
             )
 
-        self.img_context_token_id = None
+        self.img_context_token_id: int | None = None
 
         self.visual_token_mask = None
         self.make_empty_intermediate_tensors = (
@@ -146,7 +302,7 @@ class LlamaNemotronVLChatModel(nn.Module, SupportsMultiModal, SupportsPP, Suppor
         )
 
     def _patch_quant_config(
-        self, config: PretrainedConfig, quant_config: QuantizationConfig
+        self, config: PreTrainedConfig, quant_config: QuantizationConfig | None
     ):
         # the awq models from OpenGVLab missing `modules_to_not_convert`
         # patch the quant_config to add `modules_to_not_convert` back
@@ -160,7 +316,7 @@ class LlamaNemotronVLChatModel(nn.Module, SupportsMultiModal, SupportsPP, Suppor
 
     def _init_vision_model(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         quant_config: QuantizationConfig | None,
         *,
         prefix: str,
@@ -172,7 +328,7 @@ class LlamaNemotronVLChatModel(nn.Module, SupportsMultiModal, SupportsPP, Suppor
 
     def _init_mlp1(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         vit_hidden_size: int | None = None,
         vision_projection_hidden_size: int | None = None,
     ) -> nn.Module:
@@ -219,6 +375,7 @@ class LlamaNemotronVLChatModel(nn.Module, SupportsMultiModal, SupportsPP, Suppor
         Override this method in subclasses to handle different vision model
         interfaces (e.g., SigLIP vs C-RADIO).
         """
+        pixel_values = self.input_norm(pixel_values, self.vision_model.dtype)
         vit_embeds = self.vision_model(x=pixel_values).features
         return vit_embeds.to(dtype=torch.bfloat16)
 
@@ -387,9 +544,7 @@ class LlamaNemotronVLChatModel(nn.Module, SupportsMultiModal, SupportsPP, Suppor
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
     def get_mm_mapping(self) -> MultiModelKeys:
-        """
-        Get the module prefix in multimodal models
-        """
+        """Get the module prefix in multimodal models."""
         return MultiModelKeys.from_string_field(
             language_model="language_model",
             connector="mlp1",
@@ -467,8 +622,7 @@ class LlamaNemotronVLEmbedProcessingInfo(BaseInternVLProcessingInfo):
     dummy_inputs=BaseInternVLDummyInputsBuilder[LlamaNemotronVLEmbedProcessingInfo],
 )
 class LlamaNemotronVLForEmbedding(LlamaNemotronVLChatModel, VllmModelForPooling):
-    """
-    LlamaNemotronVL model for embeddings.
+    """LlamaNemotronVL model for embeddings.
 
     Inherits from LlamaNemotronVLChatModel and specializes it for embedding tasks:
     - Uses SigLIP vision encoder instead of C-RADIO
@@ -477,6 +631,7 @@ class LlamaNemotronVLForEmbedding(LlamaNemotronVLChatModel, VllmModelForPooling)
     """
 
     is_pooling_model = True
+    supports_mm_device_do_normalize = True
 
     # Weight mapping from checkpoint format to vLLM format
     # Different from parent class due to different vision model structure
@@ -501,6 +656,15 @@ class LlamaNemotronVLForEmbedding(LlamaNemotronVLChatModel, VllmModelForPooling)
         # Override: get img_context_token_id from config (parent sets None)
         self.img_context_token_id = getattr(config, "img_context_token_id", None)
 
+        if self.model_config.get_multimodal_config().mm_device_do_normalize:
+            self.input_norm = FusedMMInputNorm(
+                image_mean=list(SIGLIP_MEAN),
+                image_std=list(SIGLIP_STD),
+                rescale_factor=1 / 255,
+            )
+        else:
+            self.input_norm = IdentityInputNorm()
+
         # Initialize pooler for embedding output
         pooler_config = vllm_config.model_config.pooler_config
         assert pooler_config is not None
@@ -508,7 +672,7 @@ class LlamaNemotronVLForEmbedding(LlamaNemotronVLChatModel, VllmModelForPooling)
 
     def _init_vision_model(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         quant_config,
         *,
         prefix: str,
@@ -521,16 +685,29 @@ class LlamaNemotronVLForEmbedding(LlamaNemotronVLChatModel, VllmModelForPooling)
             use_head=False,
         )
 
-    def _init_mlp1(self, config: PretrainedConfig) -> nn.Module:
+    def _init_mlp1(
+        self,
+        config: PreTrainedConfig,
+        vit_hidden_size: int | None = None,
+        vision_projection_hidden_size: int | None = None,
+    ) -> nn.Module:
         """Override to use different MLP structure for embedding model."""
+        if vit_hidden_size is None:
+            vit_hidden_size = config.vision_config.hidden_size
+        if vision_projection_hidden_size is None:
+            vision_projection_hidden_size = config.get_text_config().hidden_size
         return super()._init_mlp1(
             config,
-            vit_hidden_size=config.vision_config.hidden_size,
-            vision_projection_hidden_size=config.get_text_config().hidden_size,
+            vit_hidden_size=vit_hidden_size,
+            vision_projection_hidden_size=vision_projection_hidden_size,
         )
 
     def _call_vision_model(self, pixel_values: torch.Tensor) -> torch.Tensor:
         """Override to handle SigLIP interface."""
+        original_shape = pixel_values.shape
+        pixel_values = self.input_norm(
+            pixel_values.flatten(start_dim=1), self.vision_model.dtype
+        ).view(original_shape)
         return self.vision_model(pixel_values)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

@@ -5,7 +5,7 @@ use vllm_tokenizer::{DecodedText, DynTokenizer};
 
 use super::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
-    Result,
+    ReasoningParserContext, Result,
 };
 
 /// Reasoning parser for SeedOSS models using `<seed:think>`/`</seed:think>`
@@ -23,16 +23,13 @@ impl SeedOssReasoningParser {
                 .build()?,
         })
     }
+
+    pub fn create(ctx: ReasoningParserContext) -> Result<Box<dyn ReasoningParser>> {
+        Ok(Box::new(Self::new(ctx.tokenizer)?))
+    }
 }
 
 impl ReasoningParser for SeedOssReasoningParser {
-    fn create(tokenizer: DynTokenizer) -> Result<Box<dyn ReasoningParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tokenizer)?))
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.inner.initialize(prompt_token_ids)
     }
@@ -53,7 +50,7 @@ mod tests {
     use super::SeedOssReasoningParser;
     use crate::reasoning::ReasoningParser;
     use crate::reasoning::tests::{
-        SEED_THINK_END_ID, SEED_THINK_START_ID, content_str, fake_tokenizer, push_str,
+        SEED_THINK_END_ID, SEED_THINK_START_ID, content_str, decode, fake_tokenizer, push_str,
         reasoning_str,
     };
 
@@ -142,11 +139,12 @@ mod tests {
         parser.initialize(&[SEED_THINK_START_ID]).unwrap();
 
         // Closing delimiter `</seed:think>` arrives in two halves.
-        let first = push_str(&mut parser, "reason</seed:");
+        let [first, second] = decode(["reason</seed:", "think>answer"]);
+        let first = parser.push(first).unwrap();
         assert_eq!(reasoning_str(&first), Some("reason"));
         assert_eq!(first.content, None);
 
-        let second = push_str(&mut parser, "think>answer");
+        let second = parser.push(second).unwrap();
         assert_eq!(second.reasoning, None);
         assert_eq!(content_str(&second), Some("answer"));
     }
