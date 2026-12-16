@@ -10,7 +10,7 @@ from prometheus_client import Counter, Gauge, Histogram
 
 import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphLogging
-from vllm.config import SupportsMetricsInfo, VllmConfig
+from vllm.config import CUDAGraphMode, SupportsMetricsInfo, VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.metrics import (
     ECConnectorLogging,
     ECConnectorProm,
@@ -911,8 +911,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         histogram_cudagraph_step_tokens = self._histogram_cls(
             name="vllm:cudagraph_step_tokens",
             documentation=(
-                "Histogram of unpadded tokens per engine step, by CUDA graph "
-                "runtime mode and batch kind (decode or prefill)."
+                "Histogram of tokens per target-model forward before padding, "
+                "spec decode tokens included, by CUDA graph runtime mode and "
+                "batch kind (decode or prefill)."
             ),
             buckets=iteration_tokens_buckets,
             labelnames=cudagraph_labelnames,
@@ -920,19 +921,19 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         counter_cudagraph_padding_tokens = self._counter_cls(
             name="vllm:cudagraph_padding_tokens",
             documentation=(
-                "Number of padding tokens added to engine steps, to fit CUDA graph "
-                "sizes or align DP ranks, by runtime mode and batch kind."
+                "Number of padding tokens added to target-model forwards, to fit "
+                "CUDA graph sizes or align DP ranks, by runtime mode and batch kind."
             ),
             labelnames=cudagraph_labelnames,
         )
         self.cudagraph_step_metrics = {
-            (idx, mode, is_decode): (
+            (idx, mode, batch): (
                 histogram_cudagraph_step_tokens.labels(*labelvalues, mode, batch),
                 counter_cudagraph_padding_tokens.labels(*labelvalues, mode, batch),
             )
             for idx, labelvalues in per_engine_labelvalues.items()
-            for mode in ("FULL", "PIECEWISE", "NONE")
-            for is_decode, batch in ((True, "decode"), (False, "prefill"))
+            for mode in map(str, CUDAGraphMode.valid_runtime_modes())
+            for batch in ("decode", "prefill")
         }
 
         histogram_max_num_generation_tokens_request = self._histogram_cls(
@@ -1251,12 +1252,13 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             if scheduler_stats.perf_stats is not None:
                 self.perf_metrics_prom.observe(scheduler_stats.perf_stats, engine_idx)
 
-            if (cg_stat := scheduler_stats.cudagraph_stats) is not None:
-                step_tokens, padding_tokens = self.cudagraph_step_metrics[
-                    engine_idx, cg_stat.runtime_mode, cg_stat.is_decode
-                ]
-                step_tokens.observe(cg_stat.num_unpadded_tokens)
-                padding_tokens.inc(cg_stat.num_paddings)
+            if (cg_stat := scheduler_stats.cudagraph_stats) is not None and (
+                cg_metrics := self.cudagraph_step_metrics.get(
+                    (engine_idx, cg_stat.runtime_mode, cg_stat.batch)
+                )
+            ):
+                cg_metrics[0].observe(cg_stat.num_unpadded_tokens)
+                cg_metrics[1].inc(cg_stat.num_paddings)
 
             if (
                 self.kv_cache_metrics_enabled

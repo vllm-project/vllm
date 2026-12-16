@@ -14,16 +14,16 @@ use crate::buckets::{BucketConfig, BucketFamily, FamilyHistogram};
 use crate::{EngineLabels, HistogramMetric, U64Counter};
 
 /// Original Python definition:
-/// <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/compilation/cuda_graph.py#L28-L33>
+/// <https://github.com/vllm-project/vllm/blob/0017e990a1307a05fdaa2b2e2e9d976c7d5f2bfd/vllm/compilation/cuda_graph.py#L31-L38>
+///
+/// `num_padded_tokens` is not read.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CudagraphStats {
-    /// Number of real tokens in the captured batch before padding.
+    /// Tokens the target model ran in the step, before padding.
     pub num_unpadded_tokens: u64,
-    /// Number of padded tokens in the captured batch.
-    pub num_padded_tokens: u64,
-    /// Number of padding positions added for capture/runtime shape alignment.
+    /// Padding tokens added to fit a captured size or align DP ranks.
     pub num_paddings: u64,
-    /// Runtime mode string associated with this CUDA graph sample.
+    /// `FULL`, `PIECEWISE` or `NONE`.
     pub runtime_mode: String,
     /// No prefill rows, apart from one-token prefills that run as decodes.
     pub is_decode: bool,
@@ -53,14 +53,14 @@ impl CudagraphMetrics {
         ));
         registry.register(
             "vllm:cudagraph_step_tokens",
-            "Histogram of unpadded tokens per engine step, by CUDA graph runtime mode and batch kind (decode or prefill).",
+            "Histogram of tokens per target-model forward before padding, spec decode tokens included, by CUDA graph runtime mode and batch kind (decode or prefill).",
             step_tokens.clone(),
         );
 
         let padding_tokens = Family::default();
         registry.register(
             "vllm:cudagraph_padding_tokens",
-            "Number of padding tokens added to engine steps, to fit CUDA graph sizes or align DP ranks, by runtime mode and batch kind.",
+            "Number of padding tokens added to target-model forwards, to fit CUDA graph sizes or align DP ranks, by runtime mode and batch kind.",
             padding_tokens.clone(),
         );
 
@@ -133,7 +133,6 @@ mod tests {
         {
             handles.cudagraph.record(&CudagraphStats {
                 num_unpadded_tokens,
-                num_padded_tokens: num_unpadded_tokens + num_paddings,
                 num_paddings,
                 runtime_mode: runtime_mode.to_string(),
                 is_decode,
