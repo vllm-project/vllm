@@ -34,6 +34,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_quant_config,
+    select_mxfp4_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.router.cpu_router import _softmax_topk
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
@@ -252,6 +253,11 @@ def test_zen_cpu_mxfp4_moe_forward(default_vllm_config, act: MoEActivation):
     layer = _StubMoELayer(w13_ref, w2_ref, act)
     moe_config = _make_moe_config(
         expert_num, hidden_size, intermediate_size, topk_num, dtype, act
+    )
+    # ZEN_CPU has no --moe-backend name, so auto has to land on it.
+    assert select_mxfp4_moe_backend(moe_config) == (
+        Mxfp4MoeBackend.ZEN_CPU,
+        ZentorchExpertsMxfp4,
     )
 
     w13, w2, w13_scale, w2_scale, _, _ = convert_weight_to_mxfp4_moe_kernel_format(

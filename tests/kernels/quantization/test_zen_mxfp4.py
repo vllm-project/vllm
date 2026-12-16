@@ -276,17 +276,14 @@ def test_zentorch_without_e2m1_is_declined(monkeypatch):
     ) == (False, "no E2M1")
 
 
-def test_zen_cpu_backends_are_selectable(monkeypatch):
+def test_auto_prefers_zen_cpu_over_cpu(monkeypatch):
+    """ZEN_CPU has no --moe-backend name, so auto's order is its only route."""
     monkeypatch.setattr(mxfp4_oracle.current_platform, "is_cpu", lambda: True)
     monkeypatch.setattr(mxfp4_oracle.current_platform, "is_xpu", lambda: False)
-    assert mxfp4_oracle._get_priority_backends()[:2] == [
-        mxfp4_oracle.Mxfp4MoeBackend.ZEN_CPU,
-        mxfp4_oracle.Mxfp4MoeBackend.CPU,
-    ]
-    assert mxfp4_oracle.map_mxfp4_backend("zen_cpu") == [
-        mxfp4_oracle.Mxfp4MoeBackend.ZEN_CPU
-    ]
-    assert mxfp4_oracle.map_mxfp4_backend("cpu") == [mxfp4_oracle.Mxfp4MoeBackend.CPU]
+    zen, cpu = mxfp4_oracle.Mxfp4MoeBackend.ZEN_CPU, mxfp4_oracle.Mxfp4MoeBackend.CPU
+    assert mxfp4_oracle._get_priority_backends()[:2] == [zen, cpu]
+    gpt_oss = mxfp4_oracle._get_priority_backends_for_gpt_oss()
+    assert gpt_oss.index(zen) < gpt_oss.index(cpu)
 
 
 def test_cpu_mxfp4_linear_keeps_both_kernels():
