@@ -10,7 +10,7 @@ from .ppl_utils import vqa_ppl_test
 MODELS = [
     GenerateModelInfo(
         "OpenGVLab/InternVL3-1B-hf",
-        hf_ppl=16.985136032104492,
+        hf_ppl=13.307713508605957,
     ),
 ]
 
