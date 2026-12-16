@@ -209,6 +209,37 @@ def test_gelu_tanh_fp8_respects_selected_activation(custom_ops, fused):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
+@pytest.mark.parametrize("num_tokens", [1, 7, 256])
+@pytest.mark.parametrize("d", [256, 17408])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_silu_and_mul_fp8_dynamic_128_rocm_scales_row_major(
+    default_vllm_config, num_tokens, d, dtype
+):
+    """On ROCm the SiluAndMul + group-128 FP8 producer writes the scales
+    row-major, as AITER's block-FP8 linear reads them, and quantizes the fp32
+    product to within half an FP8 step."""
+    x = torch.randn((num_tokens, 2 * d), dtype=dtype, device="cuda")
+    actual = maybe_fused_act_quant(SiluAndMul(), x, MockLinearFp8Dynamic128())
+
+    assert isinstance(actual, QuantizedActivation)
+    assert actual.quant_key == kFp8Dynamic128Sym
+    assert actual.data.shape == (num_tokens, d)
+    assert actual.scale.shape == (num_tokens, d // 128)
+    assert actual.scale.is_contiguous()
+
+    gate, up = x.float().chunk(2, dim=-1)
+    y = (F.silu(gate) * up).view(num_tokens, d // 128, 128)
+    amax = y.abs().amax(dim=-1)
+    fp8_max = torch.finfo(current_platform.fp8_dtype()).max
+    torch.testing.assert_close(actual.scale, amax / fp8_max, rtol=2**-7, atol=0)
+    deq = actual.data.float().view(y.shape) * actual.scale.unsqueeze(-1)
+    # e4m3 keeps 3 mantissa bits: rounding errs by at most 1/16 of a value,
+    # hence of the group's absolute maximum.
+    assert ((deq - y).abs() <= amax.unsqueeze(-1) / 16 * (1 + 2**-6)).all()
+
+
 @pytest.mark.skipif(
     not (current_platform.is_cuda() and current_platform.has_device_capability(100)),
     reason="Act + NVFP4 fusion requires SM100+",
