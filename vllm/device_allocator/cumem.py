@@ -148,6 +148,8 @@ class CuMemAllocator:
     @staticmethod
     @functools.cache
     def _uses_host_page_tables(device: int) -> bool:
+        if not current_platform.is_cuda():
+            return False
         # cudaDevAttrPageableMemoryAccessUsesHostPageTables
         value, error = libcudart.cudaDeviceGetAttribute(100, device)
         if error:
@@ -158,8 +160,6 @@ class CuMemAllocator:
     def _lock_cpu_backup(ptr: int, size_in_bytes: int) -> None:
         # Where the GPU uses the CPU page tables (Grace), reclaim can unmap
         # unlocked backup pages and make the next copy fault on every page.
-        if not current_platform.is_cuda():
-            return
         device = torch.accelerator.current_device_index()
         if not CuMemAllocator._uses_host_page_tables(device):
             return
