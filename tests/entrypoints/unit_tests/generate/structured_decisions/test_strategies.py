@@ -2122,7 +2122,10 @@ async def test_knowline_trusted_request_template(
     monkeypatch.setattr(
         renderer,
         "chat_template_config",
-        ChatTemplateConfig(trust_request_chat_template=True),
+        ChatTemplateConfig(
+            trust_request_chat_template=True,
+            default_chat_template_kwargs={"continue_final_message": True},
+        ),
     )
     engine = knowline_reader.context.engine_client
     request = StructuredDecisionRequest(
@@ -2130,6 +2133,7 @@ async def test_knowline_trusted_request_template(
         state="short",
         questions={"q": {"type": "noul"}},
         chat_template_kwargs={
+            "enable_thinking": "auto",
             "chat_template": "{{ 'MARKER-' ~ (6 * 7) ~ '-EVAL' }}"
             + knowline_tokenizer.chat_template
         },
@@ -2509,6 +2513,7 @@ async def test_nemotron_reads_the_checkpoint_prompt_on_both_apis(nemotron):
                 model="Qwen/Qwen3-0.6B",
                 state=state,
                 questions={name: NEMOTRON_QUESTIONS[name] for name in names},
+                chat_template_kwargs={"enable_thinking": "auto"},
             ),
             raw_request,
         )
