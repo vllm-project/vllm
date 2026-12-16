@@ -131,6 +131,7 @@ def benchmark_config(
     block_quant_shape: list[int] = None,
     use_deep_gemm: bool = False,
     per_act_token_quant: bool = False,
+    use_int8_w8a8: bool = False,
 ) -> float:
     init_dtype = torch.float16 if use_fp8_w8a8 else dtype
     x = torch.randn(num_tokens, hidden_size, dtype=dtype)
@@ -158,7 +159,7 @@ def benchmark_config(
             ),
             dtype=torch.uint8,
         )
-    elif use_int8_w8a16:
+    elif use_int8_w8a16 or use_int8_w8a8:
         w1 = torch.randint(
             -127,
             127,
@@ -209,11 +210,11 @@ def benchmark_config(
         w1_scale = torch.randn(
             (num_experts, 2 * shard_intermediate_size), dtype=torch.float32
         )
-        w2_scale = torch.randn((hidden_size, num_experts), dtype=torch.float32)
+        w2_scale = torch.randn((num_experts, hidden_size), dtype=torch.float32)
     if use_deep_gemm:
         # we use the default block shape for deepgemm
         block_quant_shape = [128, 128]
-    if use_fp8_w8a8:
+    if use_fp8_w8a8 or use_int8_w8a8:
         if block_quant_shape:
             block_n, block_k = block_quant_shape[0], block_quant_shape[1]
             E = num_experts
@@ -246,8 +247,9 @@ def benchmark_config(
             a1_scale = torch.randn(1, dtype=torch.float32)
             a2_scale = torch.randn(1, dtype=torch.float32)
 
-        w1 = w1.to(FP8_DTYPE)
-        w2 = w2.to(FP8_DTYPE)
+        if use_fp8_w8a8:
+            w1 = w1.to(FP8_DTYPE)
+            w2 = w2.to(FP8_DTYPE)
 
     input_gating = torch.empty(num_tokens, num_experts, dtype=torch.float32)
 
@@ -259,10 +261,16 @@ def benchmark_config(
 
         if use_fp8_w8a8:
             quant_dtype = torch.float8_e4m3fn
-        elif use_int8_w8a16:
+        elif use_int8_w8a8:
             quant_dtype = torch.int8
         else:
             quant_dtype = None
+        if use_int4_w4a16:
+            weight_dtype = "int4"
+        elif use_int8_w8a16:
+            weight_dtype = torch.int8
+        else:
+            weight_dtype = None
 
         quant_config = FusedMoEQuantConfig.make(
             quant_dtype=quant_dtype,
@@ -273,7 +281,7 @@ def benchmark_config(
             per_act_token_quant=per_act_token_quant,
             per_out_ch_quant=per_act_token_quant,
             block_shape=block_quant_shape,
-            weight_dtype="int4" if use_int4_w4a16 else None,
+            weight_dtype=weight_dtype,
         )
 
         deep_gemm_experts = None
@@ -624,12 +632,14 @@ class BenchmarkWorker:
         block_quant_shape: list[int] = None,
         use_deep_gemm: bool = False,
         per_act_token_quant: bool = False,
+        use_int8_w8a8: bool = False,
     ) -> tuple[dict[str, int], float]:
         # local import to allow serialization by ray
 
         set_random_seed(self.seed)
         dtype_str = _get_config_dtype_str(
             dtype,
+            use_int8_w8a8=use_int8_w8a8,
             use_int8_w8a16=use_int8_w8a16,
             use_fp8_w8a8=use_fp8_w8a8,
             use_int4_w4a16=use_int4_w4a16,
@@ -668,6 +678,7 @@ class BenchmarkWorker:
             block_quant_shape=block_quant_shape,
             use_deep_gemm=use_deep_gemm,
             per_act_token_quant=per_act_token_quant,
+            use_int8_w8a8=use_int8_w8a8,
         )
         return config, kernel_time
 
@@ -686,6 +697,7 @@ class BenchmarkWorker:
         block_quant_shape: list[int],
         use_deep_gemm: bool,
         per_act_token_quant: bool = False,
+        use_int8_w8a8: bool = False,
     ) -> dict[str, int]:
         # local import to allow serialization by ray
         from vllm.platforms import current_platform
@@ -693,7 +705,9 @@ class BenchmarkWorker:
         best_config = None
         best_time = float("inf")
         if current_platform.is_rocm():
-            is_fp16 = not (use_fp8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
+            is_fp16 = not (
+                use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16
+            )
             search_space = prune_rocm_search_space(
                 num_tokens,
                 shard_intermediate_size,
@@ -734,6 +748,7 @@ class BenchmarkWorker:
                         block_quant_shape=block_quant_shape,
                         use_deep_gemm=use_deep_gemm,
                         per_act_token_quant=per_act_token_quant,
+                        use_int8_w8a8=use_int8_w8a8,
                     )
                 except triton.runtime.autotuner.OutOfResources:
                     # Some configurations may be invalid and fail to compile.
@@ -798,9 +813,11 @@ def save_configs(
     use_int4_w4a16: bool,
     block_quant_shape: list[int],
     save_dir: str,
+    use_int8_w8a8: bool = False,
 ) -> None:
     dtype_str = _get_config_dtype_str(
         dtype,
+        use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
         use_fp8_w8a8=use_fp8_w8a8,
         use_int4_w4a16=use_int4_w4a16,
@@ -1036,14 +1053,17 @@ def main(args: argparse.Namespace):
         shard_intermediate_size = 2 * intermediate_size // args.tp_size
     dtype = resolve_dtype(config)
     use_fp8_w8a8 = args.dtype == "fp8_w8a8"
+    use_int8_w8a8 = args.dtype == "int8_w8a8"
     use_int8_w8a16 = args.dtype == "int8_w8a16"
     use_int4_w4a16 = args.dtype == "int4_w4a16"
     block_quant_shape = get_weight_block_size_safety(config)
     per_act_token_quant = (
-        use_fp8_w8a8 and block_quant_shape is None and uses_per_token_act_quant(config)
+        (use_fp8_w8a8 or use_int8_w8a8)
+        and block_quant_shape is None
+        and uses_per_token_act_quant(config)
     )
     if per_act_token_quant:
-        print("Benchmarking per-token activation and per-channel weight FP8.")
+        print(f"Benchmarking per-token activation and per-channel weight {args.dtype}.")
     if use_int4_w4a16:
         group_size = get_quantization_group_size(config)
         if group_size is None:
@@ -1107,7 +1127,9 @@ def main(args: argparse.Namespace):
     if args.tune:
         # int4_w4a16 weights are uint8-packed, not fp16; treat like fp8 for
         # search space generation (no matrix_instr_nonkdim/kpack exploration).
-        is_fp16 = not (use_fp8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
+        is_fp16 = not (
+            use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16
+        )
         # For int4_w4a16, the group_size constraint on BLOCK_SIZE_K does not
         # apply: the gptq_awq kernel handles arbitrary BLOCK_SIZE_K regardless
         # of group_size. Skip block_quant_shape filtering to keep the full
@@ -1143,6 +1165,7 @@ def main(args: argparse.Namespace):
                     block_quant_shape,
                     use_deep_gemm,
                     per_act_token_quant,
+                    use_int8_w8a8,
                 )
                 for batch_size in batch_sizes
             ],
@@ -1162,6 +1185,7 @@ def main(args: argparse.Namespace):
             use_int4_w4a16,
             block_quant_shape,
             args.save_dir,
+            use_int8_w8a8=use_int8_w8a8,
         )
         end = time.time()
         print(f"Tuning took {end - start:.2f} seconds")
@@ -1182,6 +1206,7 @@ def main(args: argparse.Namespace):
                     block_quant_shape,
                     use_deep_gemm,
                     per_act_token_quant,
+                    use_int8_w8a8,
                 )
                 for batch_size in batch_sizes
             ],
@@ -1204,7 +1229,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--dtype",
         type=str,
-        choices=["auto", "fp8_w8a8", "int8_w8a16", "int4_w4a16"],
+        choices=["auto", "fp8_w8a8", "int8_w8a8", "int8_w8a16", "int4_w4a16"],
         default="auto",
     )
     parser.add_argument("--use-deep-gemm", action="store_true")

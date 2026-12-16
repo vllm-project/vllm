@@ -6,6 +6,7 @@ Run `pytest tests/kernels/test_moe.py`.
 """
 
 import functools
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, NotRequired, TypedDict
@@ -29,6 +30,7 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import (
     MoEActivation,
     fused_topk,
+    get_config,
     override_config,
 )
 from vllm.model_executor.layers.fused_moe.activation import (
@@ -40,6 +42,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FUSED_MOE_UNQUANTIZED_CONFIG,
     FusedMoEQuantConfig,
     int4_w4a16_moe_quant_config,
+    int8_w8a8_moe_quant_config,
     int8_w8a16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
@@ -311,6 +314,50 @@ def test_triton_moe_launcher_rejects_noncontiguous_topk_weights() -> None:
             use_int4_w4a16=False,
             per_channel_quant=False,
         )
+
+
+def test_int8_w8a8_uses_int8_w8a8_tuned_config(tmp_path, monkeypatch) -> None:
+    """int8 W8A8 MoE must read `dtype=int8_w8a8` tuned files, not bf16 ones."""
+    e, n, k, topk, m = 8, 128, 256, 2, 64
+    tuned = {
+        "BLOCK_SIZE_M": 32,
+        "BLOCK_SIZE_N": 32,
+        "BLOCK_SIZE_K": 128,
+        "GROUP_SIZE_M": 1,
+        "num_warps": 4,
+        "num_stages": 2,
+    }
+    config_file = fused_moe_module.get_config_file_name(e, n, "int8_w8a8")
+    (tmp_path / config_file).write_text(json.dumps({m: tuned}))
+    quant_config = int8_w8a8_moe_quant_config(
+        w1_scale=torch.ones(e, 2 * n, 1),
+        w2_scale=torch.ones(e, k, 1),
+        a1_scale=None,
+        a2_scale=None,
+        per_act_token_quant=True,
+        per_out_ch_quant=True,
+    )
+    monkeypatch.setenv("VLLM_TUNED_CONFIG_FOLDER", str(tmp_path))
+    # The config cache is keyed by shape, not by the override directory.
+    fused_moe_module.get_moe_configs.cache_clear()
+    try:
+        config = fused_moe_module.try_get_optimal_moe_config(
+            (e, 2 * n, k),
+            (e, k, n),
+            topk,
+            quant_config.config_name(torch.bfloat16),
+            m,
+        )
+    finally:
+        fused_moe_module.get_moe_configs.cache_clear()
+    assert config == tuned
+
+
+def test_override_config_restored_after_exception() -> None:
+    """A config that fails inside override_config must not leak to later calls."""
+    with pytest.raises(RuntimeError), override_config({"BLOCK_SIZE_M": 16}):
+        raise RuntimeError("config failed to compile")
+    assert get_config() is None
 
 
 def iterative_moe(
