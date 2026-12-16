@@ -2426,3 +2426,193 @@ class TestQwen3OmniAudioEncoderCudaGraphReplay:
         for out, ref in zip(result, expected):
             torch.testing.assert_close(out, ref, rtol=0, atol=0)
             assert out.untyped_storage().nbytes() == out.numel() * out.element_size()
+
+
+# ---------------------------------------------------------------------------
+# Qwen2-Audio encoder
+# ---------------------------------------------------------------------------
+
+
+def _make_qwen2_audio_host(device: torch.device, dtype: torch.dtype):
+    from transformers.models.qwen2_audio import (
+        Qwen2AudioConfig,
+        Qwen2AudioEncoderConfig,
+    )
+
+    from vllm.model_executor.models.qwen2_audio import (
+        Qwen2AudioEncoder,
+        Qwen2AudioForConditionalGeneration,
+        Qwen2AudioMultiModalProjector,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    class _Qwen2AudioHost(Qwen2AudioForConditionalGeneration):
+        def __init__(self, audio_tower, multi_modal_projector, config):
+            torch.nn.Module.__init__(self)
+            self.audio_tower = audio_tower
+            self.multi_modal_projector = multi_modal_projector
+            self.config = config
+
+    audio_config = Qwen2AudioEncoderConfig(
+        num_mel_bins=128,
+        d_model=128,
+        encoder_layers=2,
+        encoder_attention_heads=2,
+        encoder_ffn_dim=256,
+        max_source_positions=1500,
+    )
+    text_config = {"hidden_size": 96}
+    torch.manual_seed(0)
+    with set_default_torch_dtype(dtype), torch.device(device):
+        audio_tower = Qwen2AudioEncoder(audio_config)
+        projector = Qwen2AudioMultiModalProjector(
+            audio_config.d_model, text_config["hidden_size"]
+        )
+    audio_tower.requires_grad_(False)
+    projector.requires_grad_(False)
+    for param in (*audio_tower.parameters(), *projector.parameters()):
+        param.normal_(0.0, 0.05)
+    config = Qwen2AudioConfig(
+        audio_config=audio_config.to_dict(),
+        text_config=text_config,
+    )
+    return _Qwen2AudioHost(audio_tower.eval(), projector.eval(), config)
+
+
+def _make_qwen2_audio_mm_kwargs(
+    feature_lens: list[int], device: torch.device, dtype: torch.dtype
+) -> dict[str, Any]:
+    num_audios = len(feature_lens)
+    input_features = torch.randn(num_audios, 128, 3000, device=device, dtype=dtype)
+    mask = torch.arange(3000)[None, :] < torch.tensor(feature_lens)[:, None]
+    return {
+        "input_features": input_features,
+        "feature_attention_mask": mask.to(dtype=torch.long),
+    }
+
+
+class TestQwen2AudioEncoderCudaGraph:
+    """Host-side logic of the Qwen2-Audio audio tower integration."""
+
+    @pytest.fixture(autouse=True)
+    def _host(self, dist_init):
+        self.host = _make_qwen2_audio_host(torch.device("cpu"), torch.float32)
+        self.tower = self.host.audio_tower
+
+    def test_metadata_pads_with_empty_sequences(self):
+        metadata = self.tower.prepare_encoder_metadata(
+            [250, 100], max_num_seqs=5, max_seqlen_override=1500
+        )
+        assert metadata["cu_seqlens"].tolist() == [0, 250, 350, 350, 350, 350]
+        assert metadata["max_seqlen"].item() == 1500
+
+    def test_item_specs_match_encoder_output_lengths(self):
+        from vllm.model_executor.models.qwen2_audio import (
+            _get_feat_extract_output_lengths,
+        )
+
+        feature_lens = [3000, 1001, 250, 37]
+        mm_kwargs = _make_qwen2_audio_mm_kwargs(
+            feature_lens, torch.device("cpu"), torch.float32
+        )
+        specs = self.host.get_encoder_cudagraph_item_specs(mm_kwargs)
+        _, expected = _get_feat_extract_output_lengths(torch.tensor(feature_lens))
+        assert [s.input_size for s in specs] == feature_lens
+        assert [s.output_tokens for s in specs] == expected.tolist()
+
+    def test_select_items_slices_features_per_item(self):
+        feature_lens = [3000, 250, 37]
+        mm_kwargs = _make_qwen2_audio_mm_kwargs(
+            feature_lens, torch.device("cpu"), torch.float32
+        )
+        selected = self.host.select_encoder_cudagraph_items(mm_kwargs, [2, 0])
+        assert selected["feature_attention_mask"].sum(-1).tolist() == [37, 3000]
+        torch.testing.assert_close(
+            selected["input_features"],
+            mm_kwargs["input_features"][[2, 0]],
+            rtol=0,
+            atol=0,
+        )
+
+    @pytest.mark.parametrize("token_budget", [64, 512, 2048])
+    def test_capture_buffers_cover_any_replay(self, token_budget):
+        max_batch_size = 8
+        capture = self.host.prepare_encoder_cudagraph_capture_inputs(
+            token_budget, max_batch_size, 0, torch.device("cpu"), torch.float32
+        )
+        max_items = min(max_batch_size, token_budget)
+        assert capture.values["hidden_states"].shape == (
+            2 * token_budget + max_items,
+            128,
+        )
+        # Worst case: max_items clips where every clip has an odd pre-pool length.
+        out_lens = [1] * (max_items - 1) + [token_budget - max_items + 1]
+        token_lens = [2 * o + 1 for o in out_lens]
+        assert sum(token_lens) <= capture.values["hidden_states"].shape[0]
+        replay = self.tower.prepare_encoder_metadata(token_lens)
+        assert replay["cu_seqlens"].numel() <= capture.values["cu_seqlens"].numel()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+class TestQwen2AudioEncoderCudaGraphReplay:
+    """Graph replay matches the eager Qwen2-Audio tower on the same inputs."""
+
+    @pytest.fixture(autouse=True)
+    def _host(self, dist_init, workspace_init):
+        self.device = torch.device("cuda", 0)
+        self.dtype = torch.bfloat16
+        self.host = _make_qwen2_audio_host(self.device, self.dtype)
+        self.mgr = _make_manager_for_gpu(
+            cast(Any, self.host), [64, 512, 1024], 8, self.device, self.dtype
+        )
+        self.mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+    def _eager(self, mm_kwargs: dict[str, Any]) -> list[torch.Tensor]:
+        audio_input = self.host._parse_and_validate_audio_input(**mm_kwargs)
+        assert audio_input is not None
+        out = self.host._process_audio_input(audio_input)
+        return list(out)
+
+    def test_audio_modality_is_graphed(self):
+        assert self.mgr.config.modalities == ["audio"]
+        assert self.mgr.supports_batch(
+            "audio", _make_qwen2_audio_mm_kwargs([100], self.device, self.dtype)
+        )
+
+    @pytest.mark.parametrize(
+        "feature_lens",
+        [[100], [37], [3000, 250, 37], [1600, 801, 100, 99, 51, 23, 15, 7]],
+    )
+    def test_replay_matches_eager(self, feature_lens):
+        mm_kwargs = _make_qwen2_audio_mm_kwargs(feature_lens, self.device, self.dtype)
+        expected = self._eager(mm_kwargs)
+        misses = self.mgr.graph_misses
+        result = self.mgr.execute(mm_kwargs)
+        assert self.mgr.graph_misses == misses
+        assert result is not None and len(result) == len(expected)
+        for out, ref in zip(result, expected):
+            torch.testing.assert_close(out, ref, atol=2e-3, rtol=1.6e-2)
+
+    def test_replay_does_not_read_stale_rows(self):
+        big = _make_qwen2_audio_mm_kwargs([3000, 1000], self.device, self.dtype)
+        small = _make_qwen2_audio_mm_kwargs([250], self.device, self.dtype)
+        self.mgr.execute(big)
+        result = self.mgr.execute(small)
+        assert result is not None
+        torch.testing.assert_close(
+            result[0], self._eager(small)[0], atol=2e-3, rtol=1.6e-2
+        )
+
+    @pytest.mark.parametrize("feature_lens", [[3000, 3000], [100, 250] * 5])
+    def test_oversized_batch_falls_back_to_eager(self, feature_lens):
+        """Overflow preserves clip order, independent storage, and output lifetime."""
+        mm_kwargs = _make_qwen2_audio_mm_kwargs(feature_lens, self.device, self.dtype)
+        expected = self._eager(mm_kwargs)
+        misses = self.mgr.graph_misses
+        result = self.mgr.execute(mm_kwargs)
+        assert self.mgr.graph_misses == misses + len(feature_lens)
+        assert result is not None and len(result) == len(expected)
+        self.mgr.execute(_make_qwen2_audio_mm_kwargs([100], self.device, self.dtype))
+        for out, ref in zip(result, expected):
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+            assert out.untyped_storage().nbytes() == out.numel() * out.element_size()
