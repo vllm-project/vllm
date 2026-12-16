@@ -10,10 +10,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.utils.host_memory import exclude_from_core_dump
 from vllm.utils.math_utils import round_up
-from vllm.v1.kv_offload.cpu.shared_offload_region import (
-    _get_populate_write_fn,
-    _madvise_populate_write,
-)
+from vllm.v1.kv_offload.cpu.shared_offload_region import _get_populate_write_fn
 
 logger = init_logger(__name__)
 
@@ -62,8 +59,12 @@ def alloc_host_buffer(nbytes: int, hugepage_size: int | None = None) -> torch.Te
             buf.madvise(mmap.MADV_HUGEPAGE)
         except OSError as e:
             logger.warning("MADV_HUGEPAGE failed: %s", e)
-    populate = _madvise_populate_write if hugepage_size else _get_populate_write_fn(buf)
     try:
+        # HugeTLB mappings get the same probe: MADV_POPULATE_WRITE only exists
+        # since Linux 5.14, and older kernels reject it with EINVAL. The probe
+        # stays inside this block so its OSError is reported like a failed
+        # population even when the errno is not EINVAL.
+        populate = _get_populate_write_fn(buf)
         # A pool or cgroup shortfall fails here instead of as SIGBUS or an
         # OOM kill while serving.
         populate(buf, 0, nbytes)
