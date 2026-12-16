@@ -58,8 +58,9 @@ class KVCacheAccess(enum.IntFlag):
     """Registers it with UCX or RDMA: one physical allocation per segment."""
 
     EXPORTS_FD = enum.auto()
-    """Another process imports it through POSIX file descriptors: one physical
-    allocation per segment, exportable (not yet implemented)."""
+    """Another process imports it through POSIX file descriptors, or FABRIC
+    handles alongside `EXPORTS_FABRIC`: the extensible KV cache, exportable,
+    with one physical allocation per segment."""
 
     EXPORTS_FABRIC = enum.auto()
     """Another process on the host imports it through FABRIC handles (UCX
@@ -117,6 +118,11 @@ class KVTransferConfig:
     """Policy for handling KV cache load failures.
     'recompute': reschedule the request to recompute failed blocks
     'fail': immediately fail the request with an error finish reason (default)"""
+
+    enable_kv_checksum: bool = False
+    """Checksum transferred KV blocks on the producer and verify them on the
+    consumer once loaded. Must be set on both sides; applies to requests with
+    do_remote_decode (producer) or do_remote_prefill (consumer) set."""
 
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.
@@ -186,6 +192,15 @@ class KVTransferConfig:
             return self.kv_connector_extra_config.get("connectors", [])
         return [{"kv_connector": self.kv_connector}]
 
+    def connector_names(self) -> list[str]:
+        """The `kv_connector` of each configured connector, with a
+        MultiConnector's children in its place."""
+        return [
+            name
+            for child in self._connector_children()
+            if (name := child.get("kv_connector")) is not None
+        ]
+
     def kv_cache_access(self) -> KVCacheAccess:
         """How the configured connectors reach the device KV cache, directly or
         in MultiConnector. Imports the connector class to ask it, through
@@ -206,9 +221,13 @@ class KVTransferConfig:
 
     def has_connector(self, connector_name: str) -> bool:
         """Whether `connector_name` is configured, directly or in MultiConnector."""
-        if self.kv_connector == connector_name:
+        nixl_pull_names = ("NixlConnector", "NixlPullConnector")
+        connector_names = (
+            nixl_pull_names if connector_name in nixl_pull_names else (connector_name,)
+        )
+        if self.kv_connector in connector_names:
             return True
         return self.kv_connector == "MultiConnector" and any(
-            child.get("kv_connector") == connector_name
+            child.get("kv_connector") in connector_names
             for child in self.kv_connector_extra_config.get("connectors", [])
         )
