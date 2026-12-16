@@ -270,13 +270,24 @@ def test_hisparse_appends_reference_slots_within_a_mirror_phase(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("mode", "expected_calls"),
-    [(CUDAGraphMode.PIECEWISE, 1), (CUDAGraphMode.FULL, 0)],
+    ("mode", "ubatch", "expected_calls"),
+    [
+        (CUDAGraphMode.PIECEWISE, None, 1),
+        (CUDAGraphMode.FULL, None, 0),
+        (CUDAGraphMode.NONE, SimpleNamespace(id=1), 0),
+    ],
 )
 def test_hisparse_submits_layer_mirror_at_replayed_attention_boundary(
-    monkeypatch, mode, expected_calls
+    monkeypatch, mode, ubatch, expected_calls
 ):
-    """Piecewise replay must pipeline DMA; FULL replay uses the batch fallback."""
+    """Piecewise replay must pipeline DMA; FULL replay uses the batch fallback.
+
+    So does a DBO microbatch: both microbatches pass every layer, and a layer
+    mirrors the whole step's rows once.
+    """
+    monkeypatch.setattr(
+        hisparse_runtime_module, "dbo_current_ubatch_context", lambda: ubatch
+    )
     handle = object.__new__(hisparse_runtime_module.HiSparseCacheHandle)
     handle._forward = hisparse_runtime_module._UBatchLocal(HiSparseForwardState)
     handle.submit_layer_mirror = MagicMock()

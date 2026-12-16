@@ -1282,10 +1282,13 @@ class HiSparseCacheHandle:
         forward = self.forward
         if forward.dummy_batch:
             return
+        # A microbatch leaves mirroring to the end of the step, which sees the
+        # other microbatch's rows too.
         if (
             self.submit_layer_mirror is not None
             and not forward.decode_batch
             and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
+            and dbo_current_ubatch_context() is None
         ):
             self.submit_layer_mirror()
 

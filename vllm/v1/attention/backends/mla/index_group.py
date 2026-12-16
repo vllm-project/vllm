@@ -120,7 +120,9 @@ class SparseMLAIndexGroup:
         idx_mapping: torch.Tensor | None = None,
         topk_start: int = 0,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        # ShardQ's offset past the decode rows is local to the microbatch.
+        # A mixed ShardQ step converts its token shard after the decode tokens,
+        # into the rows after theirs, so the group keeps both conversions. A
+        # DBO microbatch likewise converts into its own rows of the step.
         topk_start += dbo_current_ubatch_token_offset()
         rows = slice(topk_start, topk_start + logical_topk_indices.shape[0])
         if rows.stop > self.physical_topk_indices.shape[0]:

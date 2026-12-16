@@ -3334,6 +3334,67 @@ def test_hisparse_speculative_rows_resolve_host_misses_consistently(
 
 
 @requires_hisparse_ops
+def test_hisparse_microbatches_resolve_their_own_requests(monkeypatch):
+    """Each DBO microbatch numbers its requests from zero over tables and swap
+    rows the whole step shares.
+
+    The second microbatch read the first one's block tables and request state,
+    and resolved into its swap rows, so both attended to the wrong KV.
+    """
+    import threading
+
+    from vllm.v1.worker import ubatching
+
+    device = torch.device(DEVICE_TYPE)
+    block_size, row_width, top_k = 64, 64, 2
+    kv_pool = torch.randn((3, block_size, row_width), dtype=torch.float32).pin_memory()
+    flat_pool = kv_pool.reshape(-1, row_width)
+    runtime = _make_hisparse_runtime(
+        top_k=top_k,
+        device_buffer_size=2 * top_k,
+        max_num_reqs=2,
+        row_width=row_width,
+        block_size=block_size,
+        max_swap_rows=2,
+    )
+    runtime.bind_host_cache(kv_pool)
+    cache = HiSparseCacheHandle(runtime)
+    cache.all_context_pages_on_device = False
+    block_table = torch.tensor([[1], [2]], dtype=torch.int32, device=device)
+    topk = torch.tensor([[3, 7]], dtype=torch.int32, device=device)
+    monkeypatch.setattr(
+        ubatching,
+        "_CURRENT_CONTEXTS",
+        [SimpleNamespace(id=i, token_offset=i, request_offset=i) for i in range(2)],
+    )
+
+    hot_indices = []
+    for ubatch_id in range(2):
+        monkeypatch.setitem(
+            ubatching._THREAD_ID_TO_CONTEXT, threading.get_ident(), ubatch_id
+        )
+        runtime.begin_forward()
+        result = cache.resolve_residency(
+            req_id_per_token=torch.zeros(1, dtype=torch.int32, device=device),
+            block_table=block_table,
+            logical_topk_indices=topk.clone(),
+            block_size=block_size,
+            num_valid_rows=_valid_rows(1),
+        )
+        assert isinstance(result, torch.Tensor)
+        hot_indices.append(result)
+    torch.accelerator.synchronize()
+
+    hot_rows = runtime.hot.attention_cache.reshape(-1, row_width)
+    for request, indices in enumerate(hot_indices):
+        host_rows = block_table[request, 0].item() * block_size + topk[0].cpu()
+        torch.testing.assert_close(
+            hot_rows[indices[0].to(torch.long)].cpu(),
+            flat_pool[host_rows.to(torch.long)],
+        )
+
+
+@requires_hisparse_ops
 def test_hisparse_speculative_rows_count_a_shared_load_once():
     """A host row two verification rows select loads once; the reuse is a hit."""
     device = torch.device(DEVICE_TYPE)
