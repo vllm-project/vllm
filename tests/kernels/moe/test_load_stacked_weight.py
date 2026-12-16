@@ -21,7 +21,9 @@ def _make_experts(method, shapes):
     experts = torch.nn.Module()
     experts.layer_name = "model.layers.0.mlp.experts"
     experts.shared_expert_online_loader = None
-    experts.moe_config = SimpleNamespace(is_act_and_mul=True)
+    experts.moe_config = SimpleNamespace(
+        is_act_and_mul=True, num_experts=cc.E, num_logical_experts=cc.E
+    )
     experts.quant_method = method
     experts.is_fused_checkpoint_transposed = False
     experts._orient_fused_weight = RoutedExperts._orient_fused_weight
@@ -82,18 +84,19 @@ def test_normal_per_expert_unchanged():
     )
 
 
-def test_gpt_oss_loaded_whole_in_one_call_each(monkeypatch):
+def test_gpt_oss_loaded_whole_in_one_call_each():
     experts = _make_experts(_gpt_oss_method(), cc.GPT_OSS_PARAM_SHAPES)
-    calls = []
+    calls: list[tuple] = []
+
+    def record(param, weight, **kwargs):
+        calls.append((kwargs.get("shard_id"), kwargs.get("expert_id")))
+        cc.standin_loader(param, weight, **kwargs)
+
     for name in cc.GPT_OSS_PARAM_SHAPES:
-        param = getattr(experts, name)
-        param.weight_loader = lambda p, w, _n=name, **kw: (
-            calls.append((_n, kw.get("shard_id"), kw.get("expert_id"), tuple(w.shape))),
-            cc.standin_loader(p, w, **kw),
-        )[1]
+        getattr(experts, name).weight_loader = record
     loaded = list(RoutedExperts.load_weights(experts, iter(cc.GPT_OSS.items())))
     assert sorted(loaded) == sorted(cc.GPT_OSS_PARAM_SHAPES)
-    assert len(calls) == 6 and all(c[1:3] == (None, None) for c in calls)
+    assert calls == [(None, None)] * 6
     for name, expected in cc.GPT_OSS_EXPECTED.items():
         torch.testing.assert_close(
             getattr(experts, name).data, expected, rtol=0, atol=0

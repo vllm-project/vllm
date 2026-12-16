@@ -1,14 +1,11 @@
-"""Shared CPU cases for the four RoutedExperts.load_weights architectures.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CPU cases for `RoutedExperts.load_weights`, in tiny-random/gpt-oss-mxfp4 shapes
+(E=32, H=32, INTER=64).
 
-Each variant worktree copies this file next to its own `make_experts(...)` and
-runs the same assertions.  Shapes are tiny-random/gpt-oss-mxfp4: E=32, H=32, INTER=64.
-
-STAND-IN LOADER (what this CPU harness does NOT exercise): the real
-`RoutedExperts.weight_loader` is replaced by `standin_loader`, which mimics only
-(a) the existing gpt_oss_mxfp4 branch (whole tensor copied into
-param.data[:, :d1, :d2]) and (b) per-expert slot writes.  TP/EP slicing, Marlin
-padding/repacking, quant-method process_weights_after_loading and kernels are
-NOT run.
+`standin_loader` replaces `RoutedExperts.weight_loader`. It mimics only the
+`gpt_oss_mxfp4` whole-tensor branch and per-expert slot writes, so TP/EP slicing,
+Marlin padding and post-load processing are not exercised here.
 """
 
 import torch
