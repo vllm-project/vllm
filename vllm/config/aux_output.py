@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Configuration for execution auxiliary outputs."""
 
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from pydantic import Field, model_validator
 
@@ -19,6 +19,11 @@ class AuxOutputConfig:
     compact_layers: bool = False
     """Give the layer axis only the layer visits that route tokens (the MoE
     layers), in layer-visit order, instead of every decoder layer visit."""
+
+    routed_experts_encoding: Literal["ids", "elias_fano"] = "ids"
+    """`ids`: `[tokens, layer visits, topk]` expert ids. `elias_fano` (CUDA
+    only): one `uint8` record per token of the MoE layers' unordered expert
+    sets; see docs/training/rollout_artifacts/routed_experts.md."""
 
     max_bytes: int | None = Field(default=None, gt=0)
     """Initial capacity, or `None` to derive it from the KV cache capacity.
