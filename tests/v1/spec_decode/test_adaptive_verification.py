@@ -12,6 +12,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.parallel import ParallelConfig
 from vllm.distributed import parallel_state
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.worker.gpu.async_utils import StepTimingSample
@@ -41,7 +42,7 @@ def make_manager(
     )
     manager.cost_tables = (np.zeros(num_reqs + 1), verify_cost_ms)
     manager._max_total_logits = 1 << 30
-    manager._dp_graph_caps = ()
+    manager._dp_graph_sizes = ()
     manager.num_bonus_tokens = 1
     return manager
 
@@ -256,7 +257,9 @@ def test_manager_checks_target_varlen_cudagraph_bound(
             query_start_loc=object(),
             num_bonus_tokens=1,
             max_total_logits=1,
-            vllm_config=SimpleNamespace(max_concurrent_batches=2),
+            vllm_config=SimpleNamespace(
+                max_concurrent_batches=2, parallel_config=ParallelConfig()
+            ),
             target_layer_names={"target"},
             additional_attn_cg_support=additional,
         )
@@ -343,46 +346,49 @@ def test_budget_stops_where_marginal_drafts_stop_paying_for_themselves():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_dp_graph_cap_limits_vote_and_allows_refill():
+def test_dp_vote_prefers_smaller_efficient_graph_and_allows_refill():
     device = torch.device("cuda")
-    states = RequestState(24, 128, 192, 5, 1024, device)
+    states = RequestState(11, 128, 96, 5, 1024, device)
     manager = AdaptiveVerificationManager(
         states,
-        torch.zeros(25, dtype=torch.int32, device=device),
+        torch.zeros(12, dtype=torch.int32, device=device),
         num_bonus_tokens=1,
-        max_total_logits=192,
-        dp_graph_caps=((16, 40), (19, 48), (22, 64)),
+        max_total_logits=96,
+        prefer_smaller_dp_graphs=True,
     )
-    slots = np.empty(24, dtype=np.intp)
-    for i in range(24):
+    slots = np.empty(11, dtype=np.intp)
+    for i in range(11):
         req_id = str(i)
-        # The last request has a one-token prompt that has yet to be computed.
-        states.add_request(req_id, 1, [1], int(i < 23), 64)
+        states.add_request(req_id, 1, [1], int(i < 10), 64)
         slots[i] = states.req_id_to_index[req_id]
         manager.add_request(int(slots[i]))
 
-    scheduled = np.full(24, 6, dtype=np.int32)
-    drafts = scheduled - 1
-    list(manager.batches_to_profile([48, 64]))
-    manager.set_cost_curves([(1, 1.0)], [(40, 1.0), (192, 1.0)])
-    assert manager.get_num_tokens(scheduled[:10], drafts[:10], slots[:10]) == 60
+    # 41 / 2.04 beats 40 / 2 for total step efficiency, but 40 / 1
+    # beats 41 / 1.04 for target-forward efficiency.
+    drafts = np.array([4] + [3] * 9, dtype=np.int32)
+    list(manager.batches_to_profile([48]))
+    manager.set_cost_curves([(1, 1.0)], [(40, 1.0), (48, 1.04)])
+    assert manager.get_num_tokens(drafts + 1, drafts, slots[:10]) == 41
 
-    list(manager.batches_to_profile([40, 48, 64]))
-    for num_reqs, expected in ((10, 40), (17, 48), (20, 64), (23, 138)):
-        vote = manager.get_num_tokens(
-            scheduled[:num_reqs], drafts[:num_reqs], slots[:num_reqs]
-        )
-        assert vote == expected
-    vote = manager.get_num_tokens(scheduled[:10], drafts[:10], slots[:10])
-    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 64, 24, max_query_len=6)
-    sync = DPSyncState(torch.tensor([64, 64]), None, 6, False, 11)
+    list(manager.batches_to_profile([40, 48]))
+    vote = manager.get_num_tokens(drafts + 1, drafts, slots[:10])
+    assert vote == 40
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 48, 11, max_query_len=6)
+    sync = DPSyncState(torch.tensor([48, 48]), None, 6, False, 11)
     assert (
-        manager.refill_draft_budget(desc, sync, vote, decode_graph_eligible=True) == 60
+        manager.refill_draft_budget(desc, sync, vote, decode_graph_eligible=True) == 41
     )
 
-    scheduled[9], drafts[9] = 1, 0
+    # Keep the larger graph when the extra drafts repay the larger forward.
+    drafts[:3] = 4
+    assert manager.get_num_tokens(drafts + 1, drafts, slots[:10]) == 43
+    drafts[:] = 4
+    assert manager.get_num_tokens(drafts + 1, drafts, slots[:10]) == 50
+
+    # A one-token prefill has the same row width as decode without a draft.
+    drafts[:] = [4] * 4 + [3] * 5 + [0]
     slots[9] = slots[-1]
-    assert manager.get_num_tokens(scheduled[:10], drafts[:10], slots[:10]) == 55
+    assert manager.get_num_tokens(drafts + 1, drafts, slots[:10]) == 41
 
 
 def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
@@ -390,6 +396,7 @@ def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
     manager.req_states = SimpleNamespace(max_num_batched_tokens=4096, max_num_reqs=64)
     manager.num_speculative_steps = 7
     manager.num_bonus_tokens = 1
+    manager._prefer_smaller_dp_graphs = False
     curves: dict[str, list[tuple[int, float]]] = {}
     monkeypatch.setattr(
         manager,
