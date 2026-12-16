@@ -13,6 +13,7 @@ from vllm.model_executor.layers.fused_moe import (
     unquantized_fused_moe_method as unquantized_module,
 )
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
+from vllm.model_executor.layers.fused_moe.oracle import fp8 as fp8_oracle
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization import fp8 as fp8_module
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
@@ -30,6 +31,7 @@ def _make_fp8_tp_experts(
     intermediate_size=640,
     quant_config=None,
     config_overrides=None,
+    ep_size=1,
 ):
     # Exercise allocation and the public weight loader without selecting a GPU kernel.
     if mock_backend:
@@ -57,6 +59,7 @@ def _make_fp8_tp_experts(
     config.routing_method = RoutingMethodType.RenormalizeNaive
     config.moe_parallel_config.tp_size = tp_size
     config.moe_parallel_config.tp_rank = tp_rank
+    config.moe_parallel_config.ep_size = ep_size
     config.intermediate_size_per_partition = intermediate_size // tp_size
     config.intermediate_size_per_partition_unpadded = intermediate_size // tp_size
     config.moe_backend = backend
@@ -161,12 +164,136 @@ def test_fp8_block_aligned_tp_preserves_checkpoint(
         assert torch.equal(torch.cat(parts, dim=2 if name == "w2" else 1), expected)
 
 
+def _set_trtllm_runs_padded_shard(monkeypatch, runs: bool):
+    """Decide whether FlashInfer TRTLLM accepts the padded TP shard, so that
+    the layout choice of `auto` does not depend on the test GPU."""
+    original = fp8_oracle.Fp8MoEKernelOracle.try_backend
+
+    def try_backend(self, backend, *args, **kwargs):
+        if backend == fp8_oracle.Fp8MoeBackend.FLASHINFER_TRTLLM:
+            return (RoutedExperts if runs else None), []
+        return original(self, backend, *args, **kwargs)
+
+    monkeypatch.setattr(fp8_oracle.Fp8MoEKernelOracle, "try_backend", try_backend)
+    if runs:
+        # `auto` tries TRTLLM first, as on SM100-family GPUs.
+        original_priority = fp8_oracle._get_priority_backends
+
+        def priority(*args):
+            backends = original_priority(*args)
+            backends.remove(fp8_oracle.Fp8MoeBackend.FLASHINFER_TRTLLM)
+            return [fp8_oracle.Fp8MoeBackend.FLASHINFER_TRTLLM, *backends]
+
+        monkeypatch.setattr(fp8_oracle, "_get_priority_backends", priority)
+
+
 @pytest.mark.parametrize("backend", ["auto", "triton"])
 @pytest.mark.parametrize("tp_size,block", [(2, 64), (4, 32)])
 def test_fp8_tp_default_keeps_refined_layout(monkeypatch, backend, tp_size, block):
+    # Without a TRTLLM kernel for the padded shard, `auto` refines the scales.
+    _set_trtllm_runs_padded_shard(monkeypatch, runs=False)
     layer = _make_fp8_tp_experts(monkeypatch, tp_size, 0, backend)
     assert layer.moe_config.intermediate_size_per_partition == 640 // tp_size
     assert layer.quant_method.moe_block_shape == [block, block]
+
+
+@pytest.mark.parametrize("tp_size,padded", [(2, 384), (4, 256)])
+def test_fp8_tp_auto_pads_when_trtllm_runs_padded_shard(
+    monkeypatch, default_vllm_config, tp_size, padded
+):
+    # `auto` pads to whole checkpoint blocks when TRTLLM can run the padded
+    # shard, instead of refining the scales to a block only Triton accepts.
+    _set_trtllm_runs_padded_shard(monkeypatch, runs=True)
+    layer = _make_fp8_tp_experts(monkeypatch, tp_size, 0, "auto")
+    assert layer.moe_config.intermediate_size_per_partition == padded
+    assert layer.moe_config.tp_shard_with_padding
+    assert layer.quant_method.moe_block_shape == [128, 128]
+    assert layer.quant_method.weight_scale_refine is None
+
+
+@pytest.mark.parametrize("case", ["ep", "lora", "bias", "deep_gemm"])
+def test_fp8_tp_auto_keeps_refined_layout_outside_padding_rule(
+    monkeypatch, default_vllm_config, case
+):
+    # Even when TRTLLM can run the padded shard, `auto` keeps the refined layout
+    # for expert parallelism, LoRA, expert bias and a forced DeepGEMM.
+    _set_trtllm_runs_padded_shard(monkeypatch, runs=True)
+    if case == "deep_gemm":
+        monkeypatch.setenv("VLLM_USE_DEEP_GEMM", "1")
+    layer = _make_fp8_tp_experts(
+        monkeypatch,
+        2,
+        0,
+        "auto",
+        config_overrides={
+            "is_lora_enabled": case == "lora",
+            "has_bias": case == "bias",
+        },
+        ep_size=2 if case == "ep" else 1,
+    )
+    assert layer.moe_config.intermediate_size_per_partition == 320
+    assert not layer.moe_config.tp_shard_with_padding
+    assert layer.quant_method.moe_block_shape == [64, 64]
+
+
+def _requires_trtllm_fp8_moe():
+    from vllm.platforms import current_platform
+    from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
+
+    if not (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+        and has_flashinfer_trtllm_fused_moe()
+    ):
+        pytest.skip("Requires datacenter Blackwell and FlashInfer TRTLLM")
+
+
+@pytest.mark.parametrize("tp_size,padded", [(2, 384), (4, 256)])
+def test_fp8_tp_auto_selects_trtllm_on_padded_shard(
+    monkeypatch, default_vllm_config, tp_size, padded
+):
+    # Real support check and real `auto` selection, Qwen3.8-Flash-Next-FP8 shapes.
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_fp8_moe import (
+        TrtLlmFp8ExpertsMonolithic,
+    )
+
+    _requires_trtllm_fp8_moe()
+    layer = _make_fp8_tp_experts(
+        monkeypatch,
+        tp_size,
+        0,
+        "auto",
+        mock_backend=False,
+        num_experts=512,
+        hidden_dim=2560,
+    )
+    assert layer.moe_config.intermediate_size_per_partition == padded
+    assert layer.moe_config.tp_shard_with_padding
+    assert layer.quant_method.moe_block_shape == [128, 128]
+    assert layer.quant_method.weight_scale_refine is None
+    assert layer.quant_method.fp8_backend == fp8_oracle.Fp8MoeBackend.FLASHINFER_TRTLLM
+    assert layer.quant_method.experts_cls is TrtLlmFp8ExpertsMonolithic
+
+
+def test_fp8_tp_auto_forced_deep_gemm_still_rejects_refined_shard(
+    monkeypatch, default_vllm_config
+):
+    # The shard is not padded for a forced DeepGEMM: backend selection rejects
+    # the refined block, as it does without the `auto` padding rule.
+    _requires_trtllm_fp8_moe()
+    monkeypatch.setenv("VLLM_USE_DEEP_GEMM", "1")
+    with pytest.raises(ValueError):
+        _make_fp8_tp_experts(
+            monkeypatch, 2, 0, "auto", mock_backend=False, hidden_dim=2560
+        )
+
+
+def test_fp8_tp_pinned_triton_keeps_refined_layout_when_trtllm_runs(monkeypatch):
+    # Padding is only an `auto` decision: a pinned Triton backend still refines.
+    _set_trtllm_runs_padded_shard(monkeypatch, runs=True)
+    layer = _make_fp8_tp_experts(monkeypatch, 2, 0, "triton")
+    assert layer.moe_config.intermediate_size_per_partition == 320
+    assert layer.quant_method.moe_block_shape == [64, 64]
 
 
 @pytest.mark.parametrize(

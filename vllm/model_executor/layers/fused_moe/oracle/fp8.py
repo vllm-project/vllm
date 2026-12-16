@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 import math
 from enum import Enum
 
@@ -377,6 +378,52 @@ def pad_tp_shard_to_weight_blocks(
     return True
 
 
+def _auto_prefers_padded_tp_shard(
+    config: FusedMoEConfig,
+    weight_block_size: list[int],
+    activation_key: QuantKey,
+) -> bool:
+    """With an automatic backend, pad a sub-block TP shard to whole checkpoint
+    blocks when FlashInfer TRTLLM can then run it.
+
+    Refining the scales instead leaves only the Triton kernels, which are
+    much slower than TRTLLM on SM100-family GPUs for these shapes. Padding is
+    exact (the padded rows and columns are zero) and costs the padded weight
+    memory.
+    """
+    block_n, block_k = weight_block_size
+    if (
+        block_n != block_k
+        or config.tp_size == 1
+        or config.intermediate_size_per_partition % block_n == 0
+        or config.intermediate_size % block_n != 0
+        or config.hidden_dim % block_n != 0
+        or config.ep_size != 1
+        or config.is_lora_enabled
+        or config.has_bias
+    ):
+        return False
+    padded = copy.copy(config)
+    padded.intermediate_size_per_partition = round_up(
+        config.intermediate_size_per_partition, block_n
+    )
+    native_key = create_fp8_quant_key(
+        static=True, group_shape=GroupShape(block_n, block_k)
+    )
+    oracle = Fp8MoEKernelOracle(padded, native_key, activation_key)
+    kernel_cls, _ = oracle.try_backend(Fp8MoeBackend.FLASHINFER_TRTLLM)
+    if kernel_cls is None:
+        return False
+    # Pad only when the real selection then ends on TRTLLM. Anything else, such
+    # as a forced DeepGEMM (`VLLM_USE_DEEP_GEMM`) or an out-of-tree backend,
+    # keeps the refined layout.
+    try:
+        backend, _ = select_fp8_moe_backend(padded, native_key, activation_key)
+    except (ValueError, NotImplementedError):
+        return False
+    return backend == Fp8MoeBackend.FLASHINFER_TRTLLM
+
+
 def resolve_fp8_moe_weight_block_shape(
     config: FusedMoEConfig,
     weight_block_size: list[int],
@@ -418,6 +465,20 @@ def resolve_fp8_moe_weight_block_shape(
                 config.intermediate_size_per_partition,
             )
             return weight_block_size, None
+    if (
+        refined_shape is not None
+        and is_checkpoint_fp8_serialized
+        and config.moe_backend == "auto"
+        and Fp8MoEKernelOracle.maybe_skip_for_requantization_source() is None
+        and _auto_prefers_padded_tp_shard(config, weight_block_size, activation_key)
+        and pad_tp_shard_to_weight_blocks(config, weight_block_size)
+    ):
+        logger.info_once(
+            "FP8 MoE TP shard padded to complete checkpoint blocks "
+            "(local allocation %d) so that FlashInfer TRTLLM can run it.",
+            config.intermediate_size_per_partition,
+        )
+        return weight_block_size, None
     if refined_shape is None:
         return weight_block_size, None
     logger.info_once(
