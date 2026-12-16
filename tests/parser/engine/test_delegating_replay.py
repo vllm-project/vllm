@@ -23,7 +23,6 @@ from tests.parser.engine.replay_harness import (
     DUMMY_TOOLS,
     MockTokenizer,
     _test_request,
-    assert_no_terminal_leakage,
     assert_parse_output,
     collect_output,
     make_mock_tokenizer,
@@ -40,6 +39,7 @@ from vllm.parser.engine.adapters import (
     ParserEngineReasoningAdapter,
     ParserEngineToolAdapter,
 )
+from vllm.parser.engine.parser_engine_config import ParserState
 from vllm.parser.mistral import MistralParser
 
 _TOOLS_VALIDATOR = TypeAdapter(list[ChatCompletionToolsParam])
@@ -160,7 +160,11 @@ def test_delegating_replay(parser_cls, sample, chunk_size):
         sample.tokens,
         chunk_size=chunk_size,
         finished_on_last=True,
-        tools=sample.tools,
+        # Samples without tools would normalize to tool_choice="none", which
+        # now keeps tool-call markup in content; these replay tests exercise
+        # extraction, so give tool-less samples a dummy tools block to run
+        # in "auto" like the samples' expectations assume.
+        tools=sample.tools or DUMMY_TOOLS,
         prompt_token_ids=sample.prompt_token_ids,
     )
     output = collect_output(deltas)
@@ -182,7 +186,8 @@ _TOOL_CALL_SAMPLES = [
 )
 def test_delegating_parse_tool_choice_none(parser_cls, parser_name, sample):
     """Non-streaming parse() with tool_choice='none' via DelegatingParser
-    must not leak special tokens into content."""
+    suppresses tool calls but keeps the generated text — tool-call markup
+    included — as content, so no generated text is silently dropped."""
     tokenizer = make_mock_tokenizer(sample)
     validated_tools = (
         _TOOLS_VALIDATOR.validate_python(sample.tools) if sample.tools else None
@@ -202,14 +207,25 @@ def test_delegating_parse_tool_choice_none(parser_cls, parser_name, sample):
         f"Expected no tool calls but got {output.tool_calls}"
     )
 
+    # Reasoning is still extracted; the tool-call span itself is preserved
+    # verbatim in content (from the tool-start marker to the end of the
+    # output), so no generated text is dropped.
     cfg = parser._tool_parser._parser_engine.parser_engine_config
-    terminals = sorted(
-        v
-        for v in cfg.terminal_literals | set(cfg.token_id_terminals.values())
-        if len(v) > 1
+    full_text = "".join(text for _, text in sample.tokens)
+    tool_start = (
+        cfg.terminal_literal("TOOL_SECTION_START")
+        if (ParserState.CONTENT, "TOOL_SECTION_START") in cfg.transitions
+        else cfg.terminal_literal("TOOL_START")
+    ) or ""
+    pos = full_text.find(tool_start) if tool_start else -1
+
+    assert output.reasoning == (sample.expected_reasoning or ""), (
+        f"Reasoning mismatch (parser={parser_name}):\n"
+        f"  expected: {sample.expected_reasoning!r}\n"
+        f"  actual:   {output.reasoning!r}"
     )
-    assert_no_terminal_leakage(
-        output,
-        terminals,
-        context=f"parser={parser_name}",
+    assert pos < 0 or full_text[pos:] in output.content, (
+        f"Tool-call text missing from content (parser={parser_name}):\n"
+        f"  expected to contain: {full_text[pos:]!r}\n"
+        f"  actual content:       {output.content!r}"
     )
