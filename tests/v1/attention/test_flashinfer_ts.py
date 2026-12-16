@@ -126,6 +126,59 @@ def test_impl_accepts_the_arguments_the_attention_layer_passes():
         )
 
 
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+def test_q_scale_applies_only_to_an_fp8_query(kv_cache_dtype):
+    """A checkpoint q_scale is loaded whatever the KV cache dtype, but only an
+    FP8 query was divided by it; a model-dtype query must keep the plain scale.
+    """
+    from vllm.model_executor.layers.attention.attention import (
+        set_default_quant_scales,
+    )
+    from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+    from vllm.v1.attention.backends.flashinfer_ts import (
+        FlashInferTSImpl,
+        FlashInferTSMetadata,
+    )
+
+    class RecordingWrapper:  # the prims_ts kernel runs on SM100 only
+        def run(self, **kwargs):
+            self.kwargs = kwargs
+
+    q_scale, num_heads = 0.5, 16
+    layer = torch.nn.Module()
+    set_default_quant_scales(layer, register_buffer=True)
+    layer.kv_cache_dtype = kv_cache_dtype
+    method = BaseKVCacheMethod(quant_config=None)
+    method.create_weights(layer)
+    layer.q_scale.weight_loader(layer.q_scale, torch.tensor(q_scale))
+    method.process_weights_after_loading(layer)
+
+    fp8 = kv_cache_dtype == "fp8"
+    impl = FlashInferTSImpl(
+        num_heads, HEAD_DIM, HEAD_DIM**-0.5, 1, kv_cache_dtype=kv_cache_dtype
+    )
+    query = torch.zeros(
+        1, num_heads * HEAD_DIM, dtype=torch.float8_e4m3fn if fp8 else torch.bfloat16
+    )
+    kv_cache = torch.zeros(
+        1, 1, PAGE, 2 * HEAD_DIM, dtype=torch.uint8 if fp8 else torch.bfloat16
+    )
+    metadata = FlashInferTSMetadata(
+        seq_lens=torch.ones(1, dtype=torch.int32),
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+        num_reqs=1,
+        num_actual_tokens=1,
+        query_len=1,
+        wrapper=RecordingWrapper(),
+    )
+    output = torch.empty(1, num_heads * HEAD_DIM, dtype=torch.bfloat16)
+    impl.forward(layer, query, query, query, kv_cache, metadata, output)
+
+    # No checkpoint k_scale, so k_scale stays 1.0.
+    expected = impl.scale * (layer._q_scale_float if fp8 else 1.0)
+    assert metadata.wrapper.kwargs["softmax_scale"] == expected
+
+
 @requires_kernel
 def test_dense_plan_matches_flash_attention_non_causal():
     """A dense prims_ts plan is the non-causal draft block FA4 produces."""
