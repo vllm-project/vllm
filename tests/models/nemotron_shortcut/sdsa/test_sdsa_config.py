@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from vllm.config import CompilationConfig, CompilationMode
-from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.models.nemotron_shortcut.nvidia.sdsa import (
     SdsaAttention,
     SdsaConfig,
@@ -42,6 +42,19 @@ def test_sdsa_config_comes_from_the_model_config() -> None:
     assert get_sdsa_config(config, QUANTIZED).indexer_dtype == "bf16"
 
 
+@pytest.mark.parametrize("include_drafts", [None, False, True])
+def test_mtp_draft_token_inclusion_comes_from_text_config(include_drafts) -> None:
+    config = TextConfig(index_topk=512)
+    if include_drafts is not None:
+        config.sdsa_mtp_include_draft_tokens = include_drafts
+    projection = LinearBase(
+        16, 128, bias=False, params_dtype=torch.bfloat16, disable_tp=True
+    )
+    resolved = get_sdsa_config(config, projection)
+    assert resolved.mtp_include_draft_tokens is (include_drafts is not False)
+    assert resolved.top_k == 512
+
+
 def test_sdsa_config_refuses_what_sdsa_does_not_have() -> None:
     """A K other than 512 or 2048, a core that SDSA does not have, and a BF16 k
     cache for a model that is not BF16."""
@@ -71,6 +84,7 @@ def test_torch_compile_splits_at_the_indexer() -> None:
     torch.compile."""
     defaults = CompilationConfig(mode=CompilationMode.VLLM_COMPILE)
     defaults.set_splitting_ops_for_v1(all2all_backend="naive")
+    assert defaults.splitting_ops is not None
     assert SDSA_INDEXER_OP in defaults.splitting_ops
     _split_at_indexer(SimpleNamespace(compilation_config=defaults))
     _split_at_indexer(compilation(CompilationMode.NONE, None))

@@ -21,6 +21,7 @@ from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseBackend,
 )
+from vllm.v1.attention.ops.pcp import sync_replicated_decode_rows
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 
@@ -42,13 +43,21 @@ class DeepseekV32ROCmIndexer(DeepseekV32Indexer):
 class DeepseekV32MLAAttention(DeepseekV32Attention):
     indexer_cls = DeepseekV32ROCmIndexer
 
-    def __init__(self, vllm_config, config, prefix, topk_indices_buffer=None):
+    def __init__(
+        self,
+        vllm_config,
+        config,
+        prefix,
+        topk_indices_buffer=None,
+        index_group_builder=None,
+    ):
         super().__init__(
             vllm_config,
             config,
             prefix,
             topk_indices_buffer,
             attn_backend=ROCMAiterMLASparseBackend,
+            index_group_builder=index_group_builder,
         )
 
         self.indexer_op: SparseAttnIndexer | None = None
@@ -187,10 +196,29 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             attn_metadata = attn_metadata_raw
 
         attn_metadata = cast(MLACommonMetadata | None, attn_metadata)
+        if (
+            attn_metadata is not None
+            and self.use_pcp
+            and not self.pcp_shard_decode_requests
+            and attn_metadata.num_decode_tokens > 0
+        ):
+            sync_replicated_decode_rows(
+                (q_c, kv_c, k_pe, index_k, index_weights),
+                attn_metadata.num_decode_tokens,
+            )
 
         slot_mapping = forward_context.slot_mapping
         assert isinstance(slot_mapping, dict)
         mla_slot = slot_mapping.get(self.layer_name)
+        # HiSparse puts the MLA source and the indexer in different KV cache
+        # groups, so their slot mappings differ.
+        indexer_slot = (
+            slot_mapping.get(self.indexer.k_cache.prefix)
+            if self.indexer is not None
+            else None
+        )
+        hisparse_cache = self.hisparse_cache
+        self.impl.prepare_for_batch(attn_metadata)
 
         if self.indexer is not None and not self.skip_topk:
             has_indexer = True
@@ -221,8 +249,10 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             mla_k_scale = None
             indexer_k_cache = None
             mla_slot = None
+            indexer_slot = None
         else:
-            mla_kv_cache = self.kv_cache
+            # HiSparse writes the latent through its cache's write target.
+            mla_kv_cache = None if hisparse_cache is not None else self.kv_cache
             mla_k_scale = self._k_scale
 
         use_mha = attn_metadata is not None and self._use_sparse_mha(attn_metadata)
@@ -235,8 +265,9 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
                 attn_metadata, forward_context.cudagraph_runtime_mode
             )
         )
-        kv_c_out = torch.empty_like(kv_c) if use_mha or self.use_pcp else None
-        k_pe_out = torch.empty_like(k_pe) if use_mha or self.use_pcp else None
+        need_kv_out = use_mha or self.use_pcp or hisparse_cache is not None
+        kv_c_out = torch.empty_like(kv_c) if need_kv_out else None
+        k_pe_out = torch.empty_like(k_pe) if need_kv_out else None
 
         q_c = fused_norm_rope(
             positions,
@@ -255,6 +286,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             indexer_k_rope_cos_sin_cache,
             self.topk_indices_buffer,
             slot_mapping=mla_slot,
+            indexer_slot_mapping=indexer_slot,
             indexer_k_cache=indexer_k_cache,
             indexer_cache_shuffled=indexer_cache_shuffled,
             mla_kv_cache=mla_kv_cache,
@@ -267,6 +299,18 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             k_pe_out=k_pe_out,
             index_k_out=index_k_out,
         )
+
+        if hisparse_cache is not None and mla_slot is not None:
+            assert kv_c_out is not None and k_pe_out is not None
+            self.update_kv_cache(
+                kv_c_out,
+                k_pe_out,
+                self.kv_cache,
+                mla_slot,
+                attn_metadata,
+                self.kv_cache_dtype,
+                self._k_scale,
+            )
 
         if use_mha:
             q = self.q_b_proj(q_c)[0].view(-1, self.num_local_heads, self.qk_head_dim)
@@ -301,6 +345,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
 
         if index_q is not None:
             self._run_indexer(q_c, index_q_fp8, index_k_out, index_weights_out)
+        self.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
 
         if attn_metadata is None:
             output.zero_()
@@ -340,9 +385,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
         q_for_attn = self._build_q_for_attn(ql_nope, mqa_q, num_actual)
-        attn_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
-            q_for_attn, kv_cache, attn_metadata, self
-        )
+        attn_out = self._forward_sparse_mqa(q_for_attn, kv_cache, attn_metadata)
 
         self._compute_uv_out(attn_out, output, num_actual)
         if self.use_pcp and num_actual < output.shape[0]:
