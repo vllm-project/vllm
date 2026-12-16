@@ -48,7 +48,8 @@ variants:
   nvfp4:
     model_id: "RecursiveSI/flint-nvfp4-gguf"
     precision: nvfp4
-    supported_hardware: [gb200, mi355x]
+    precision_hardware: {}
+    supported_hardware: ["arch:sm100", "arch:sm103", vr200, mi355x]
     vram_minimum_gb: 29
     description: "NVFP4 GGUF served weight-only (W4A16) on GB200 (23.5 GB resident) or online-requantized to MXFP8 on MI355X (38.9 GB resident). Config and tokenizer come from the BF16 repo."
     extra_args: ["--hf-config-path", "RecursiveSI/flint", "--tokenizer", "RecursiveSI/flint"]
@@ -61,11 +62,10 @@ compatible_strategies:
   - single_node_tp
 
 hardware_overrides:
-  mi355x: &rocm_flint
+  amd:
     extra_args: ["--kv-cache-dtype", "fp8"]
     extra_env:
       VLLM_ROCM_USE_AITER: "1"
-  mi300x: *rocm_flint
 
 strategy_overrides:
   single_node_tp:
