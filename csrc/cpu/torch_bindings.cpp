@@ -220,6 +220,12 @@ void qsa_sparse_attention_cpu(
 void qsa_store_cache_rows_cpu(at::Tensor& cache, const at::Tensor& slot_mapping,
                               const at::Tensor& rows);
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_gated_residual_mix_cpu(
+    const at::Tensor& hidden, const std::optional<at::Tensor>& block_output,
+    const std::optional<at::Tensor>& injection, const at::Tensor& norm_weight,
+    const at::Tensor& packed_down_weight, const at::Tensor& packed_up_weight,
+    int64_t hc_count, int64_t lowrank, double eps, int64_t num_injection);
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> qsa_compress_groups_cpu(
     const at::Tensor& raw_keys, const std::optional<at::Tensor>& raw_positions,
     const at::Tensor& compressor_state_cache,
@@ -955,6 +961,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "qsa_store_cache_rows_cpu(Tensor(a!) cache, Tensor slot_mapping, "
       "Tensor rows) -> ()");
   ops.impl("qsa_store_cache_rows_cpu", torch::kCPU, &qsa_store_cache_rows_cpu);
+
+  ops.def(
+      "hc_gated_residual_mix_cpu(Tensor hidden, Tensor? block_output, "
+      "Tensor? injection, Tensor norm_weight, Tensor packed_down_weight, "
+      "Tensor packed_up_weight, int hc_count, int lowrank, float eps, "
+      "int num_injection) -> "
+      "(Tensor, Tensor, Tensor)");
+  ops.impl("hc_gated_residual_mix_cpu", torch::kCPU,
+           &hc_gated_residual_mix_cpu);
 
   ops.def(
       "qsa_compress_groups_cpu(Tensor raw_keys, Tensor? raw_positions, "

@@ -96,19 +96,16 @@ def _ref_combine_and_mix(
     return comb, block_in, new_inj
 
 
-@pytest.mark.parametrize(
-    ("num_tokens", "unit_injection", "per_branch_norm"),
-    [(1, False, True), (16, True, False)],
-)
-def test_gated_residual_eager_and_compiled_parity(
-    dist_init: None,
-    num_tokens: int,
-    unit_injection: bool,
+def _make_gated_residual(
     per_branch_norm: bool,
-) -> None:
-    del dist_init
-    torch.manual_seed(3)
-    hc, hs, lowrank = 4, 256, 32
+    use_combine: bool,
+    fused: bool,
+    hs: int = 256,
+    lowrank: int = 32,
+) -> GatedResidual:
+    """Same weights for every call with the same arguments; fused modules pack
+    their projections for the C++ kernel and free the plain weights."""
+    hc = 4
     cfg = HyperConnectionConfig(
         hidden_size=hs,
         hc_count=hc,
@@ -117,22 +114,59 @@ def test_gated_residual_eager_and_compiled_parity(
         rms_norm_eps=EPS,
         params_dtype=torch.bfloat16,
     )
-    gr = GatedResidual(cfg, use_combine=True)
+    gr = GatedResidual(cfg, use_combine=use_combine)
+    generator = torch.Generator().manual_seed(0)
     with torch.no_grad():
-        gr.hc_norm.weight.copy_(torch.randn_like(gr.hc_norm.weight))
         for p in gr.parameters():
-            if p is not gr.hc_norm.weight:
-                p.normal_(0.0, 0.02)
+            std = 1.0 if p is gr.hc_norm.weight else 0.02
+            p.copy_(torch.randn(p.shape, generator=generator) * std)
     for mod in gr.modules():
         qm = getattr(mod, "quant_method", None)
         if qm is not None:
             qm.process_weights_after_loading(mod)
+    if fused:
+        gr.process_weights_after_loading()
+        assert gr._packed_down_weight is not None
+    return gr
+
+
+requires_fused_hc = pytest.mark.skipif(
+    not hasattr(torch.ops._C, "hc_gated_residual_mix_cpu")
+    or not torch.cpu._is_amx_tile_supported(),
+    reason="fused HyperConnection CPU kernel needs an AMX build and host",
+)
+
+
+@pytest.mark.parametrize(
+    "fused",
+    [False, pytest.param(True, marks=requires_fused_hc)],
+    ids=["torch", "fused"],
+)
+@pytest.mark.parametrize(
+    ("num_tokens", "unit_injection", "per_branch_norm"),
+    [(1, False, True), (4, False, True), (16, True, False), (40, False, True)],
+)
+def test_gated_residual_eager_and_compiled_parity(
+    dist_init: None,
+    fused: bool,
+    num_tokens: int,
+    unit_injection: bool,
+    per_branch_norm: bool,
+) -> None:
+    """The fused CPU kernel (decode-sized batches on the VNNI GEMV path, larger
+    ones on AMX brgemm tiles) and the Inductor-compiled PyTorch path must both
+    match the reference HC combine + mix."""
+    del dist_init
+    torch.manual_seed(3)
+    plain = _make_gated_residual(per_branch_norm, use_combine=True, fused=False)
+    gr = _make_gated_residual(per_branch_norm, use_combine=True, fused=fused)
+    hc, hs = gr.hc_count, gr.hidden_size
 
     residual = torch.randn(num_tokens, hc * hs, dtype=torch.bfloat16)
     block_out = torch.randn(num_tokens, hs, dtype=torch.bfloat16)
     inj = None if unit_injection else torch.randn(num_tokens, hc, dtype=torch.bfloat16)
 
-    ref_out = _ref_combine_and_mix(gr, residual, block_out, inj)
+    ref_out = _ref_combine_and_mix(plain, residual, block_out, inj)
     eager_out = gr.combine_and_mix(residual, block_out, inj)
     compiled_out = torch.compile(gr.combine_and_mix)(residual, block_out, inj)
 
@@ -142,6 +176,74 @@ def test_gated_residual_eager_and_compiled_parity(
     for compiled, eager in zip(compiled_out, eager_out):
         assert compiled is not None and eager is not None
         torch.testing.assert_close(compiled, eager, rtol=1e-2, atol=1e-2)
+
+
+@requires_fused_hc
+@pytest.mark.parametrize("use_combine", [True, False], ids=["layer", "final-mixer"])
+def test_fused_gated_residual_mix_matches_torch(dist_init: None, use_combine: bool):
+    """`mix` without a pending block output (first layer, final mixer) keeps the
+    input state and only produces the next block input."""
+    del dist_init
+    torch.manual_seed(5)
+    plain = _make_gated_residual(True, use_combine=use_combine, fused=False)
+    fused = _make_gated_residual(True, use_combine=use_combine, fused=True)
+    hidden = torch.randn(3, fused.hc_count * fused.hidden_size, dtype=torch.bfloat16)
+
+    out_hidden, block_input, injection = fused.mix(hidden)
+    ref_hidden, ref_block_input, ref_injection = plain.mix(hidden)
+
+    assert out_hidden is hidden
+    torch.testing.assert_close(block_input, ref_block_input, rtol=1e-2, atol=1e-2)
+    if use_combine:
+        assert injection is not None and ref_injection is not None
+        torch.testing.assert_close(injection, ref_injection, rtol=1e-2, atol=1e-2)
+    else:
+        assert injection is None and ref_injection is None
+
+
+@requires_fused_hc
+@pytest.mark.parametrize("num_tokens", [1, 4, 64])
+def test_fused_gated_residual_model_shape(dist_init: None, num_tokens: int):
+    """Qwen4-35B-A3B shapes: the 272 x 8192 down projection splits K across
+    threads for both the decode GEMV and the AMX GEMM path."""
+    del dist_init
+    torch.manual_seed(7)
+    kwargs = dict(per_branch_norm=True, use_combine=True, hs=2048, lowrank=256)
+    plain = _make_gated_residual(fused=False, **kwargs)
+    fused = _make_gated_residual(fused=True, **kwargs)
+    residual = torch.randn(num_tokens, 4 * 2048, dtype=torch.bfloat16)
+    block_out = torch.randn(num_tokens, 2048, dtype=torch.bfloat16)
+    inj = torch.randn(num_tokens, 4, dtype=torch.bfloat16)
+
+    out = fused.combine_and_mix(residual, block_out, inj)
+    ref = plain.combine_and_mix(residual, block_out, inj)
+    for actual, expected in zip(out, ref):
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@requires_fused_hc
+def test_fused_gated_residual_uneven_k_splits(dist_init: None):
+    """K = 10304 is 322 tiles of 32: with 16 threads the split size rounds up to
+    17 tiles, so 20 splits would leave the last one empty. Repeated calls must
+    not pick up partial sums left in the split scratch by an earlier call."""
+    del dist_init
+    kwargs = dict(per_branch_norm=True, use_combine=True, hs=2576, lowrank=32)
+    plain = _make_gated_residual(fused=False, **kwargs)
+    fused = _make_gated_residual(fused=True, **kwargs)
+    num_threads = torch.get_num_threads()
+    torch.set_num_threads(16)
+    try:
+        for seed in range(2):
+            torch.manual_seed(seed)
+            residual = torch.randn(4, 4 * 2576, dtype=torch.bfloat16)
+            block_out = torch.randn(4, 2576, dtype=torch.bfloat16)
+            inj = torch.randn(4, 4, dtype=torch.bfloat16)
+            out = fused.combine_and_mix(residual, block_out, inj)
+            ref = plain.combine_and_mix(residual, block_out, inj)
+            for actual, expected in zip(out, ref):
+                torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+    finally:
+        torch.set_num_threads(num_threads)
 
 
 @requires_triton_cpu
@@ -745,6 +847,7 @@ def test_topk_raw_mode_skips_non_finite_scores(seq_len: int) -> None:
     finite = [i for i in range(seq_len) if i not in (1, 3, 5)]
     expected = finite[-4:] + [-1] * (4 - len(finite[-4:]))
     assert out_raw[0].tolist() == expected
+
 
 @requires_amx_qsa
 @pytest.mark.parametrize(

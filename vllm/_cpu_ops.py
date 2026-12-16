@@ -1429,6 +1429,57 @@ def compress_norm_rope_store_indexer_cpu(
     )
 
 
+if hasattr(torch.ops._C, "hc_gated_residual_mix_cpu"):
+
+    @register_fake("_C::hc_gated_residual_mix_cpu")
+    def hc_gated_residual_mix_cpu_fake(
+        hidden: torch.Tensor,
+        block_output: torch.Tensor | None,
+        injection: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        packed_down_weight: torch.Tensor,
+        packed_up_weight: torch.Tensor,
+        hc_count: int,
+        lowrank: int,
+        eps: float,
+        num_injection: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        rows = hidden.size(0)
+        combined = (
+            hidden.new_empty(hidden.shape)
+            if block_output is not None
+            else hidden.new_empty((0,))
+        )
+        block_input = hidden.new_empty((rows, hidden.size(1) // hc_count))
+        return combined, block_input, hidden.new_empty((rows, num_injection))
+
+
+def hc_gated_residual_mix_cpu(
+    hidden: torch.Tensor,
+    block_output: torch.Tensor | None,
+    injection: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    packed_down_weight: torch.Tensor,
+    packed_up_weight: torch.Tensor,
+    hc_count: int,
+    lowrank: int,
+    eps: float,
+    num_injection: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return torch.ops._C.hc_gated_residual_mix_cpu(
+        hidden,
+        block_output,
+        injection,
+        norm_weight,
+        packed_down_weight,
+        packed_up_weight,
+        hc_count,
+        lowrank,
+        eps,
+        num_injection,
+    )
+
+
 if hasattr(torch.ops._C, "paged_mqa_logits_cpu"):
 
     @register_fake("_C::paged_mqa_logits_cpu")
