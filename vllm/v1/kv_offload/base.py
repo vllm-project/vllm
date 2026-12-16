@@ -170,6 +170,29 @@ class OffloadingParent(ABC):
         lookup are skipped.
         """
 
+    @abstractmethod
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> Sequence[LookupResult]:
+        """Whether the device holds each of `keys`, one result per key.
+
+        HIT if every block of the chunk is prefix-cached, MISS if not, RETRY
+        if the answer is not available yet; ask again later. v1 answers HIT or
+        MISS; RETRY is for an asynchronous parent. Advisory: blocks may be
+        evicted at any time. Callable from any thread under the manager lock;
+        it never waits on the scheduler. Discovery only: no pins.
+        """
+
+    @abstractmethod
+    def claim_hits(self, keys: Sequence[OffloadKey], req_context: ReqContext) -> None:
+        """Store the device copies of `keys` into the manager.
+
+        Each key must be a HIT of `lookup()` at this safe point. At the next
+        `build_connector_meta()`, the parent calls
+        `prepare_store(keys, req_context, trigger=StoreTrigger.ON_DEMAND)` and
+        runs the store. Does not call the manager. Scheduler thread only.
+        """
+
 
 class StoreTrigger(Enum):
     """Why the connector asks the manager to store the keys."""
@@ -181,6 +204,8 @@ class StoreTrigger(Enum):
     ON_HANDOFF = "on_handoff"
     # The request is preempted and its GPU blocks are about to be freed.
     ON_PREEMPTION = "on_preemption"
+    # A consumer demanded keys that only the device holds.
+    ON_DEMAND = "on_demand"
 
 
 class OffloadPolicy(Enum):

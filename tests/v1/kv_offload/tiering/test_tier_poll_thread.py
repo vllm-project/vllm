@@ -799,6 +799,14 @@ class _RecordingParent(OffloadingParent):
     def refresh_request(self, req_id: str) -> None:
         self.requests.append(req_id)
 
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> Sequence[LookupResult]:
+        return [LookupResult.MISS] * len(keys)
+
+    def claim_hits(self, keys: Sequence[OffloadKey], req_context: ReqContext) -> None:
+        raise AssertionError("the device holds no keys")
+
 
 def test_tier_request_lookup_reaches_offloading_parent():
     """A tier's signal is issued once and stays issued for later flushes."""

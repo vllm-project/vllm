@@ -53,7 +53,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boun
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
@@ -75,6 +77,8 @@ from vllm.v1.kv_offload.base import (
     StepResult,
     StoreTrigger,
     TierFilter,
+    get_offload_block_hash,
+    get_offload_group_idx,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -82,6 +86,9 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
+
+# Request-ID prefix of a device claim's store job, which has no local request.
+_DEVICE_JOB_PREFIX = "device:"
 
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
@@ -272,6 +279,15 @@ class _StoreJobSink:
         )
 
 
+@dataclass(slots=True)
+class _DeviceClaim:
+    """Device keys a peer claimed, queued for a store into the primary."""
+
+    keys: list[OffloadKey]
+    block_ids: list[int]
+    req_context: ReqContext
+
+
 class OffloadingConnectorScheduler(OffloadingParent):
     """Implementation of Scheduler side methods"""
 
@@ -341,6 +357,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._sliding_window_groups: tuple[int, ...] = tuple(sliding_window_groups)
         # Bound by the connector once the scheduler's KV cache manager exists.
         self._core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None = None
+        # The device a peer can claim chunks from, the groups it may serve,
+        # and the chunks claimed but not stored yet.
+        self._gpu_block_pool: BlockPool | None = None
+        self._device_lookup_group_ids: frozenset[int] = frozenset()
+        self._device_claims: list[_DeviceClaim] = []
         self._lookup_groups = self._full_attention_groups + self._sliding_window_groups
         self._mamba_align_size: int | None = resolve_mamba_align_size(
             spec, kv_cache_config
@@ -1392,6 +1413,137 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if num_hit_tokens == 0:
             self._release_plan(req_status)
 
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> Sequence[LookupResult]:
+        """Whether this engine's device holds each key cached, as advice."""
+        return [
+            LookupResult.MISS if self._device_block(key) is None else LookupResult.HIT
+            for key in keys
+        ]
+
+    def claim_hits(self, keys: Sequence[OffloadKey], req_context: ReqContext) -> None:
+        """Stage the device copies of `keys` to store into the primary.
+
+        A block cached this step is claimed, but its store waits: the copy
+        must run after the forward that writes its bytes.
+        """
+        keys = list(dict.fromkeys(keys))
+        block_ids: list[int] = []
+        for key in keys:
+            block = self._device_block(key)
+            if block is None:
+                block_hash = get_offload_block_hash(key)[:8].hex()
+                raise ValueError(
+                    "Device claim of a key the device does not cache: "
+                    f"block {block_hash} group {get_offload_group_idx(key)}, "
+                    f"request {req_context.req_id}"
+                )
+            block_ids.append(block.block_id)
+        if block_ids:
+            self._device_claims.append(_DeviceClaim(keys, block_ids, req_context))
+
+    def _device_block(self, key: OffloadKey) -> KVCacheBlock | None:
+        """The pool's cached block of `key`, or None if this engine cannot
+        serve it: offloading off, a one-way connector, an unsupported group,
+        or no cached block. `lookup` and `claim_hits` share this gate."""
+        pool = self._gpu_block_pool
+        group_idx = get_offload_group_idx(key)
+        if (
+            pool is None
+            or not self._offloading_enabled
+            or not self.access_mode.can_read
+            or not self.access_mode.can_write
+            or group_idx not in self._device_lookup_group_ids
+        ):
+            return None
+        blocks = pool.get_cached_block(
+            BlockHash(get_offload_block_hash(key)), [group_idx]
+        )
+        return None if blocks is None else blocks[0]
+
+    def _submit_device_claims(self) -> dict[int, TransferJob]:
+        """Turn the claims staged by claim_hits() into store jobs."""
+        claims, self._device_claims = self._device_claims, []
+        jobs: dict[int, TransferJob] = {}
+        if not claims:
+            return jobs
+        # claim_hits only stages while this engine can read and store, and
+        # _offloading_enabled never turns off again.
+        assert self._offloading_enabled and self.access_mode.can_write
+        pool = self._gpu_block_pool
+        assert pool is not None
+        config_group_idx_by_group = {
+            group.group_idx: config_group_idx
+            for config_group_idx, group in enumerate(self.config.kv_group_configs)
+        }
+        num_groups = len(self.config.kv_group_configs)
+        for claim in claims:
+            # The pool changed since the claim: keep only keys whose block
+            # still caches them, so a reallocated block never stores another
+            # request's bytes under this key.
+            keys: list[OffloadKey] = []
+            block_ids: list[int] = []
+            for key, block_id in zip(claim.keys, claim.block_ids):
+                block = self._device_block(key)
+                if block is None or block.block_id != block_id:
+                    logger.debug(
+                        "KV offloading: dropping a device claim whose block "
+                        "no longer holds request %s's key",
+                        claim.req_context.req_id,
+                    )
+                    continue
+                keys.append(key)
+                block_ids.append(block_id)
+            if not keys:
+                continue
+            if any(
+                pool.is_block_unmaterialized(pool.blocks[block_id])
+                for block_id in block_ids
+            ):
+                # These bytes come from a forward that has not run yet, and a
+                # flush of this step's job would copy them before it. Hold the
+                # claim one step; by then its blocks are materialized or gone.
+                self._device_claims.append(
+                    _DeviceClaim(keys, block_ids, claim.req_context)
+                )
+                continue
+            block_id_by_key = dict(zip(keys, block_ids))
+            keys_by_group: dict[int, list[OffloadKey]] = {}
+            for key in keys:
+                keys_by_group.setdefault(get_offload_group_idx(key), []).append(key)
+            # One offer per group: a job's blocks are ordered by group.
+            for group_idx, group_keys in keys_by_group.items():
+                store_output = self.manager.prepare_store(
+                    group_keys, claim.req_context, trigger=StoreTrigger.ON_DEMAND
+                )
+                if store_output is None or not store_output.keys_to_store:
+                    logger.debug(
+                        "KV offloading: %d device-claimed chunk(s) of request "
+                        "%s were not stored",
+                        len(group_keys),
+                        claim.req_context.req_id,
+                    )
+                    continue
+                src_block_ids = [
+                    block_id_by_key[key] for key in store_output.keys_to_store
+                ]
+                group_sizes = [0] * num_groups
+                group_sizes[config_group_idx_by_group[group_idx]] = len(src_block_ids)
+                job_id, job_req_id = self._track_device_store_job(
+                    store_output.keys_to_store, claim.req_context, src_block_ids
+                )
+                jobs[job_id] = TransferJob(
+                    req_id=job_req_id,
+                    src_spec=GPULoadStoreSpec(
+                        src_block_ids,
+                        group_sizes=group_sizes,
+                        block_indices=[0] * num_groups,
+                    ),
+                    dst_spec=store_output.store_spec,
+                )
+        return jobs
+
     def get_num_new_matched_tokens(
         self,
         request: Request,
@@ -2130,6 +2282,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
                             if group_state.block_ids[j] in write_candidates:
                                 group_state.block_ids[j] = 0
 
+    def _register_store_job(self, job_status: TransferJobStatus) -> int:
+        """Give a store job an ID, track it, and return the ID."""
+        job_id = self._generate_job_id()
+        self._job_statuses[job_id] = job_status
+        logger.debug(
+            "Request %s offloading %d chunks (job %d)",
+            job_status.req_id,
+            len(job_status.keys),
+            job_id,
+        )
+        return job_id
+
     def _track_store_job(
         self,
         req_id: ReqId,
@@ -2149,7 +2313,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             fenced_block_ids=fenced_block_ids,
             trigger=trigger,
         )
-        job_id = self._generate_job_id()
+        job_id = self._register_store_job(job_status)
         req_status = self._req_status[req_id]
         # a store can only be issued when no load is pending.
         if req_status.transfer_jobs:
@@ -2163,14 +2327,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for bid in job_status.fenced_block_ids or ():
             self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
 
-        self._job_statuses[job_id] = job_status
-        logger.debug(
-            "Request %s offloading %d chunks (job %d)",
-            job_status.req_id,
-            len(job_status.keys),
-            job_id,
-        )
-
         if trigger is StoreTrigger.ON_PREEMPTION:
             # Flush before this step's forward can overwrite the freed GPU blocks.
             self._current_batch_jobs_to_flush.add(job_id)
@@ -2182,6 +2338,32 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 if bid in self._current_batch_write_candidate_block_ids:
                     self._current_batch_jobs_to_flush.add(job_id)
         return job_id
+
+    def _track_device_store_job(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        src_block_ids: list[int],
+    ) -> tuple[int, ReqId]:
+        """Track the store job of a device claim, which has no scheduler-side
+        request, and return its ID and namespaced request ID.
+
+        Every source block is fenced until the transfer reports, so a block
+        reused in a later step flushes the copy.
+        """
+        job_status = TransferJobStatus(
+            req_id=_DEVICE_JOB_PREFIX + req_context.req_id,
+            pending_count=self.config.num_workers,
+            keys=tuple(dict.fromkeys(keys)),
+            is_store=True,
+            deferred_fence_block_ids=src_block_ids,
+            trigger=StoreTrigger.ON_DEMAND,
+            req_context=req_context,
+        )
+        job_id = self._register_store_job(job_status)
+        for bid in src_block_ids:
+            self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
+        return job_id, job_status.req_id
 
     def _live_plan_req_ids(self, scheduler_output: SchedulerOutput) -> set[str]:
         """Requests whose committed plan must keep its pins this step.
@@ -2250,6 +2432,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             assert any_job.is_store or any_job.is_sync_load
             self._current_batch_jobs_to_flush.update(jobs_to_flush)
 
+        # Device claims staged at the previous step's end become store jobs
+        # before the fence pass, so a source block reused this step flushes
+        # them.
+        store_jobs = self._submit_device_claims()
+
         # Fence stores whose source blocks may be written in this step.
         if (
             self._block_id_to_pending_jobs
@@ -2264,7 +2451,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 for jid in self._block_id_to_pending_jobs[bid]
             )
 
-        store_jobs: dict[int, TransferJob] = {}
         if self._offloading_enabled and self.access_mode.can_write:
             # Chunks skipped while offloading was off are still offered:
             # stored indices have not moved. A manager that cannot write is
@@ -2341,10 +2527,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         A drain keeps it stepping when a transfer completed while it was
         pending, since a completion can free room for it.
+
+        A staged device claim needs one more step to become a store job.
         """
         return (
             bool(self._job_statuses)
             or bool(self._reset_fence)
+            or bool(self._device_claims)
             or self._retry_drains
             or self._manager_results.pending
         )
@@ -2435,7 +2624,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 continue
             assert job_status.pending_count == 0
 
-            req_status = self._req_status[job_status.req_id]
+            req_status = (
+                None
+                if job_status.req_context is not None
+                else self._req_status[job_status.req_id]
+            )
             if job_status.is_store:
                 if job_status.failed:
                     logger.warning(
@@ -2444,17 +2637,22 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         job_id,
                         len(job_status.keys),
                     )
+                req_context = job_status.req_context
+                if req_context is None:
+                    assert req_status is not None
+                    req_context = req_status.make_req_context()
                 assert job_status.trigger is not None
                 transfers.append(
                     CompletedTransfer(
                         keys=job_status.keys,
-                        req_context=req_status.make_req_context(),
+                        req_context=req_context,
                         trigger=job_status.trigger,
                         success=not job_status.failed,
                         fatal=job_status.fatal,
                     )
                 )
             else:
+                assert req_status is not None
                 if job_status.failed:
                     logger.warning(
                         "KV offload load job %d failed; request %s will not "
@@ -2480,15 +2678,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 self._remove_pending_job(job_id, job_status.fenced_block_ids)
                 # Non-sliding-window blocks are only tracked after
                 # request_finished, so only clean up for finished requests.
-                if req_status.req.is_finished():
+                # A device claim's store job tracks them from creation.
+                if req_status is None or req_status.req.is_finished():
                     self._remove_pending_job(
                         job_id, job_status.deferred_fence_block_ids
                     )
 
             del self._job_statuses[job_id]
-            req_status.transfer_jobs.remove(job_id)
-            if req_status.finished_signaled and not req_status.transfer_jobs:
-                done_req_ids.append(job_status.req_id)
+            if req_status is not None:
+                req_status.transfer_jobs.remove(job_id)
+                if req_status.finished_signaled and not req_status.transfer_jobs:
+                    done_req_ids.append(job_status.req_id)
 
         if transfers and self._draining_req_ids:
             # A completion can free tier room for a drain a pass declined.
@@ -2616,6 +2816,31 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """
         self._core_block_ids = core_block_ids
 
+    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
+        """Bind the GPU block pool, the device source a peer claims from."""
+        self._gpu_block_pool = gpu_block_pool
+        tokens_per_hash = self.config.tokens_per_hash
+        supported = self.config.blocks_per_chunk == 1 and (
+            gpu_block_pool.hash_block_size == tokens_per_hash
+        )
+        # One key names one complete GPU block, and only for groups the prefix
+        # cache holds whole: not a windowed or recurrent state.
+        self._device_lookup_group_ids = frozenset(
+            group.group_idx
+            for group in self.config.kv_group_configs
+            if supported
+            and group.tokens_per_block == tokens_per_hash
+            and group.sliding_window_size_in_chunks is None
+            and not group.requires_cow_source
+        )
+        if not self._device_lookup_group_ids:
+            logger.info(
+                "KV offloading: peer device lookup is off for this layout "
+                "(blocks_per_chunk=%d, tokens_per_hash=%d)",
+                self.config.blocks_per_chunk,
+                tokens_per_hash,
+            )
+
     def reset_cache(self) -> None:
         """Reset the offloading manager cache, evicting all stored chunks."""
         # reset_cache cannot be called in the middle of a schedule step.
@@ -2629,6 +2854,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         core_block_ids = self._core_block_ids
         if self._sliding_window_groups:
             assert core_block_ids is not None, "bind_core_block_ids was not called"
+        # Staged claims would store into a manager that no longer holds them.
+        self._device_claims.clear()
 
         # Held for the whole reset. manager.reset_cache() drains tiers by
         # polling them itself, so a tier-poll thread locked out here loses
