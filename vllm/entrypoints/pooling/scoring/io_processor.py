@@ -285,14 +285,10 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
             getattr(self.model_config.multimodal_config, "media_io_kwargs", None),
             (ctx.prompt_extras or {}).get("media_io_kwargs"),
         )
-        data_1 = await score_data_to_prompts_async(
-            scoring_data.data_1, "query", self.model_config, media_io_kwargs
+        prompts = await score_data_to_prompts_async(
+            scoring_data, self.model_config, media_io_kwargs
         )
-        data_2 = await score_data_to_prompts_async(
-            scoring_data.data_2, "document", self.model_config, media_io_kwargs
-        )
-        prompts = data_1 + data_2
-        ctx.n_queries = len(data_1)
+        ctx.n_queries = len(scoring_data.data_1)
 
         prompts_seq = prompt_to_seq(prompts)
         parsed_prompts = [

@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import asyncio
 from collections.abc import Iterable
 from itertools import groupby
 from typing import Any, cast
 
 import torch
 
-from vllm import PromptType, TextPrompt
+from vllm import PromptType, TextPrompt, envs
 from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
@@ -20,6 +21,7 @@ from vllm.renderers.chat_utils import (
     MultiModalItemTracker,
     parse_chat_message_content_parts,
 )
+from vllm.utils.collection_utils import chunk_list
 from vllm.utils.mistral import is_mistral_tokenizer
 
 from .types import (
@@ -199,19 +201,36 @@ def score_data_to_prompts(
 
 
 async def score_data_to_prompts_async(
-    data_list: list[ScoreData],
-    role: str,
+    scoring_data: ScoringData,
     model_config: ModelConfig,
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
 ) -> list[PromptType]:
     prompts: list[PromptType] = []
-    for data in data_list:
-        if isinstance(data, str):
-            prompts.append(data)
-        else:
-            tracker = AsyncMultiModalItemTracker(model_config, media_io_kwargs)
-            text = _ensure_str(_parse_score_content(role, data, tracker))
-            prompts.append(_score_prompt(text, *await tracker.resolve_items()))
+    pending = []
+    for role, items in (
+        ("query", scoring_data.data_1),
+        ("document", scoring_data.data_2),
+    ):
+        for data in items:
+            if isinstance(data, str):
+                prompts.append(data)
+            else:
+                pending.append((len(prompts), role, data))
+                prompts.append("")
+
+    async def resolve(index: int, role: str, data: ScoreData) -> None:
+        tracker = AsyncMultiModalItemTracker(model_config, media_io_kwargs)
+        text = _ensure_str(_parse_score_content(role, data, tracker))
+        prompts[index] = _score_prompt(text, *await tracker.resolve_items())
+
+    # Bound concurrent prompts and drain each batch before propagating errors.
+    for batch in chunk_list(pending, envs.VLLM_MEDIA_LOADING_THREAD_COUNT):
+        results = await asyncio.gather(
+            *(resolve(*item) for item in batch), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
     return prompts
 
 

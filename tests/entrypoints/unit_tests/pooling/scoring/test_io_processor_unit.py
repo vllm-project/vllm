@@ -824,23 +824,21 @@ class TestScoreDataMediaIoKwargs:
     async def test_online_mixed_prompts_match_offline(
         self, multimodal_reranker_processor
     ):
-        data = _make_rgba_score_data()
-        data[0]["uuid"] = "document-image"
+        query = _make_rgba_score_data()
+        query[0]["uuid"] = "query-image"
+        doc = _make_rgba_score_data()
+        doc[0]["uuid"] = "document-image"
         media_kwargs = {"image": {"image_mode": None}}
-        expected = _call_score_data_to_prompts(
-            multimodal_reranker_processor, data, "document", media_kwargs
-        )
+        config = multimodal_reranker_processor.model_config
+        data = ScoringData(data_1=[query], data_2=["a", doc])
+        expected = score_data_to_prompts(data.data_1, "query", config, media_kwargs)
+        expected += score_data_to_prompts(data.data_2, "document", config, media_kwargs)
         budgets = MediaRequestBudgets()
         with use_media_request_budgets(budgets):
-            prompts = await score_data_to_prompts_async(
-                ["a", data],
-                "document",
-                multimodal_reranker_processor.model_config,
-                media_kwargs,
-            )
+            prompts = await score_data_to_prompts_async(data, config, media_kwargs)
 
-        assert prompts == ["a", *expected]
-        assert budgets.decoded.used == 2 * 2 * 4
+        assert prompts == expected
+        assert budgets.decoded.used == 2 * (2 * 2 * 4)
 
     def test_default_image_mode_converts_rgba_to_rgb(
         self, multimodal_reranker_processor
