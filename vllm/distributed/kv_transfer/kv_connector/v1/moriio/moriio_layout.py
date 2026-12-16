@@ -3,7 +3,7 @@
 
 from collections.abc import Callable, Mapping
 from functools import cache
-from typing import NamedTuple, cast
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -395,10 +395,7 @@ def iter_layer_registration_regions(
         conv, ssm = kda_conv_ssm(kv_cache, spec)
         geom = get_mamba_transfer_geometry(conv, ssm)
         return [(conv, geom.conv_region_len), (ssm, geom.ssm_region_len)]
-    geometry = cast(
-        LayerTransferGeometry,
-        get_layer_transfer_geometry(layer_name, kv_cache, layer_to_spec),
-    )
+    geometry = get_layer_transfer_geometry(layer_name, kv_cache, layer_to_spec)
     region_len = geometry.num_blocks * geometry.regions_per_block * geometry.block_len
     if geometry.regions_per_block == 1:
         # Padded/interleaved pages stride past block_len: register the strided
@@ -478,11 +475,8 @@ def compute_block_transfer_offsets(
         [list[int], list[int], list[int]], tuple[list[int], list[int], list[int]]
     ] = merge_contiguous_offsets,
 ) -> tuple[list[int], list[int], list[int]]:
-    geometry = cast(
-        LayerTransferGeometry,
-        get_layer_transfer_geometry(
-            layer_name, kv_cache, layer_to_spec, remote_num_blocks
-        ),
+    geometry = get_layer_transfer_geometry(
+        layer_name, kv_cache, layer_to_spec, remote_num_blocks
     )
     validate_transfer_block_ids(
         local_block_ids, remote_block_ids, geometry.num_blocks, remote_num_blocks
@@ -553,10 +547,7 @@ def get_token_run_table(
         or spec.state_content_bytes is not None
     ):
         return None
-    geometry = cast(
-        LayerTransferGeometry,
-        get_layer_transfer_geometry(layer_name, kv_cache, layer_to_spec),
-    )
+    geometry = get_layer_transfer_geometry(layer_name, kv_cache, layer_to_spec)
     if geometry.block_len != geometry.block_size * geometry.slot_size_bytes:
         return None
     if spec.head_size != latent_size:
@@ -590,11 +581,8 @@ def compute_token_run_offsets(
             f"MoRIIO cannot copy layer {layer_name} in runs of {run_tokens} tokens"
         )
     offsets, sizes = table
-    geometry = cast(
-        LayerTransferGeometry,
-        get_layer_transfer_geometry(
-            layer_name, kv_cache, layer_to_spec, remote_num_blocks
-        ),
+    geometry = get_layer_transfer_geometry(
+        layer_name, kv_cache, layer_to_spec, remote_num_blocks
     )
     local_blocks, local_slots, remote_blocks, remote_slots = runs
     for side, blocks, num_blocks in (

@@ -66,7 +66,20 @@ vllm serve Qwen/Qwen3.6-35B-A3B --quantization lut_b_moe
 | `mxfp4` | fp4_e2m1 data, e8m0 per-1x32-block scale ([OCP MX specs](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)) | - linear: fp4_e2m1 data, e8m0 per-1x32-block scale in some backends, or BF16. <br> - MOE: fp4_e2m1 data, e8m0 per-1x32-block scale. | Linear MXFP4 backend is auto-selected per platform, not enforcing activation dtype. Some use BF16 activation. Use `--linear-backend` to pin one (e.g. `--linear-backend flashinfer`). |
 | `lut_b_moe` | MoE only: 3-bit indices into an E4M3 codebook per 8x64 tile, with an e8m0 scale per 1x32 block | MoE only: fp8_e4m3 data, e8m0 per-1x32-block scale | Native on Rubin (SM 10.7) via the tensor core LUT decode. Other GPUs emulate the same numerics for accuracy checks with dequantized weights. Dense layers stay unquantized. |
 | `mxfp4_hadamard32` | `mxfp4`, with the weight rotated along its input dimension by a 32-wide block Hadamard matrix before quantization | `mxfp4`, with activations rotated by the same matrix before quantization | Linear only. The rotation is orthogonal, so the GEMM is unchanged up to quantization error, which it shrinks by spreading outliers across each 32-element block. The activation rotation runs in PyTorch before the selected MXFP4 linear backend. |
+| `nvfp4_per_token` | MoE only: FP4 E2M1 values, E4M3 scales per 16 values, and one FP32 scale per expert weight matrix | Dynamic FP32 outer scale per input token at FC1 and per routed row at FC2, with E4M3 scales per 16 values | Native on Blackwell. On ROCm, the default backend selection uses Triton emulation: activations are quantized and dequantized as NVFP4, and GEMMs run in the model dtype. Dense layers stay unquantized. |
 | `nvfp4_weight_only` | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, fp32 per-tensor global scale | None (activations stay in the model dtype) | Linear only; MoE stays unquantized. The W4A16 linear backend is auto-selected per platform (e.g. FlashInfer CuTe-DSL on SM 10.0/10.3, Marlin on SM 12.x); pin one with `--kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"marlin"}}'`. Also accepted as `quantization` in `--speculative-config` to quantize a BF16 drafter at load time. |
+
+## ROCm Gemma 4 GELU + FP8 fusion
+
+On ROCm, Gemma 4 MLPs can fuse tanh-GELU × Mul with dynamic per-token FP8 activation quantization for `down_proj` when using per-channel FP8 weight scales. The optimized path requires BF16 inputs, AITER, and a compatible per-token consumer. Enable the activation and quantization custom ops explicitly:
+
+```bash
+VLLM_ROCM_USE_AITER=1 vllm serve google/gemma-4-E4B \
+    --quantization fp8_per_channel \
+    --compilation-config '{"custom_ops":["none","+gelu_and_mul","+quant_fp8"]}'
+```
+
+The AITER FP8-linear defaults already enable `+quant_fp8`, but `+gelu_and_mul` remains opt-in. Unsupported activation or consumer combinations use the unfused path.
 
 ## RL Weight Updates with Direct Reload
 
@@ -83,6 +96,12 @@ for the refused schemes and the NVFP4 delivery rule.
 ## Advanced Configuration
 
 For fine-grained control, use a `quantization_config` dictionary.
+
+!!! info
+    For an unquantized checkpoint, a `quantization_config` that quantizes weights
+    (in `linear`, `moe` or `targets`) selects online quantization without
+    `--quantization online`. One that quantizes no weights (only activations or
+    `ignore`) is rejected.
 
 ### Schema
 
@@ -177,7 +196,7 @@ Currently supported combinations are:
 | Serialized ModelOpt NVFP4 MoE | any online MoE method | Target-specific hardware requirements |
 | Serialized Quark NVFP4 MoE | any online MoE method | Target-specific hardware requirements |
 | Serialized FP8 MoE with dynamic activation quantization (`fp8`, compressed-tensors, Quark; per-tensor, per-channel or block weight scales) | any online MoE method | Target-specific hardware requirements |
-| Serialized MXFP4 MoE (`mxfp4` such as Kimi-K3's, and compressed-tensors W4A8 MXFP4; not GPT-OSS) | any online MoE method | Target-specific hardware requirements |
+| Serialized MXFP4 MoE (`mxfp4` such as DeepSeek-V4.1-Flash or Kimi-K3, and compressed-tensors W4A8 MXFP4; not GPT-OSS) | any online MoE method | Target-specific hardware requirements |
 
 For example, serialized ModelOpt MXFP8 linears can be converted to
 per-channel-weight/per-token-activation FP8 at load time:
@@ -209,6 +228,10 @@ vllm serve ricursiveAI/Ripple-65B-Preview-NVFP4 \
 Unconverted checkpoint-quantized layers require native support for their
 checkpoint format. NVFP4-to-MXFP4 conversion can reduce accuracy; validate it
 per model or consider MXFP8 for dense and attention linears.
+
+For MoE experts stored with power-of-two (E8M0) scales, such as MXFP4, `fp8_per_block`
+uses power-of-two block scales. MXFP4 converts exactly when its scales within each
+128×128 block span at most 2^14 and the block's largest value is at least 1e-4.
 
 The MoE weight `int4_per_group_32` (ROCm only) quantizes routed experts to
 symmetric int4 with one scale per 32 input channels and BF16 activations. It
@@ -412,6 +435,9 @@ vllm serve Qwen/Qwen3.5-35B-A3B \
     - A layer that matches no `targets` pattern is left unchanged from its checkpoint dtype.
     - A layer name may not match both `targets` and `ignore`, raising an error.
     - A layer may not match more than one `targets` pattern, raising an error.
+    - A `targets` pattern that matches no layer has no effect, and a warning
+      lists it after the model is built. The check is skipped with pipeline
+      parallelism or speculative decoding.
     - The lm_head (`ParallelLMHead`) is neither a linear nor an MoE layer. It is
       quantized only when the text of a `targets` pattern contains its module name
       (`lm_head`), so `"re:.*"` and `"*"` do not select it, for example

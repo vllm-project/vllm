@@ -2,12 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Host memory registration for CUDA/HIP DMA transfers, and core dump exclusion."""
 
+import ctypes
+import functools
 import math
 import mmap
+from typing import TYPE_CHECKING
 
 import torch
 
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 
 logger = init_logger(__name__)
 
@@ -31,20 +37,48 @@ def exclude_from_core_dump(mmap_obj: mmap.mmap) -> None:
         )
 
 
+@functools.cache
+def _cudart() -> "CudaRTLibrary":
+    # torch.cuda.cudart() has no cudaGetLastError to drain a failure with.
+    from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+
+    return CudaRTLibrary()
+
+
+def register_host_range(ptr: int, nbytes: int) -> int:
+    """Register a host range; return the error code, clearing it on failure
+    so the next kernel launch check does not raise it."""
+    cudart = _cudart()
+    err = cudart.cudaHostRegister(ptr, nbytes, 0)
+    if err != 0:
+        cudart.cudaGetLastError()
+    return err
+
+
+def unregister_host_range(ptr: int) -> int:
+    """Unregister a range from register_host_range; return the error code."""
+    cudart = _cudart()
+    err = cudart.cudaHostUnregister(ptr)
+    if err != 0:
+        cudart.cudaGetLastError()
+    return err
+
+
+def host_error_text(err: int) -> str:
+    """Describe an error code returned by the (un)register helpers."""
+    return f"{_cudart().cudaGetErrorString(ctypes.c_int(err))} (code={err})"
+
+
 def pin_tensor(tensor: torch.Tensor) -> None:
     """Register one CPU range, bypassing the caching host allocator's rounding."""
-    err = torch.cuda.cudart().cudaHostRegister(tensor.data_ptr(), tensor.nbytes, 0)
-    if err.value != 0:
-        raise RuntimeError(f"cudaHostRegister failed: {err}")
+    if (err := register_host_range(tensor.data_ptr(), tensor.nbytes)) != 0:
+        raise RuntimeError(f"cudaHostRegister failed: {host_error_text(err)}.")
 
 
 def unpin_tensor(tensor: torch.Tensor) -> None:
     """Unregister exactly the range passed to pin_tensor."""
-    cudart = torch.cuda.cudart()
-    err = cudart.cudaHostUnregister(tensor.data_ptr())
-    if err.value != 0:
-        cudart.cudaGetLastError()
-        raise RuntimeError(f"cudaHostUnregister failed (code={err.value}).")
+    if (err := unregister_host_range(tensor.data_ptr())) != 0:
+        raise RuntimeError(f"cudaHostUnregister failed: {host_error_text(err)}.")
 
 
 def host_registration_ranges(
