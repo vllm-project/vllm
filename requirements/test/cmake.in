@@ -1,0 +1,12 @@
+# Hash-locked cmake for the CPU test image (docker/Dockerfile.cpu).
+#
+# tests/test_cmake_utils.py invokes `cmake -P`, and the vllm-test-deps / vllm-test
+# stages do not inherit cmake from vllm-src (requirements/build/cpu.txt).
+# Baking cmake into the CPU test image with --require-hashes removes the unpinned
+# runtime `pip install cmake` that caused #63609 to disable
+# cpu-params-env-tokenizers-parser.
+#
+# Pinned to 3.31.10 (latest 3.x release; CMakeLists.txt declares
+# cmake_minimum_required(VERSION 3.26) and requirements/build/cpu.txt requires
+# cmake>=3.26.1).
+cmake==3.31.10
