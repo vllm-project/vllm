@@ -45,6 +45,7 @@ from vllm.v1.attention.ops.rocm_mixed_kv.restore import (
     Tile,
     flash_restored_attention,
     plan_restoration,
+    restore_descriptor_bytes,
 )
 from vllm.v1.attention.ops.triton_turboquant_store import triton_turboquant_store
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, KVQuantMode
@@ -424,17 +425,26 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
         )
 
     def _restore_fits_uncaptured(self, md: TurboQuantMetadata) -> bool:
+        prefill_rows = md.seq_lens.numel() - md.num_decodes
         if (
-            md.seq_lens.numel() - md.num_decodes != 1
+            prefill_rows not in (1, 2)
             or get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
         ):
             return False
         tile = self.mixed_config.restore_tile_tokens or 1024
+        prefill_tokens = md.num_actual_tokens - md.num_decode_tokens
+        metadata_bytes = RESTORE_PLAN_BYTES
+        if prefill_rows > 1:
+            metadata_bytes = restore_descriptor_bytes(
+                prefill_rows, tile, prefill_tokens, md.max_seq_len
+            )
+            # The single-row worker tile remains resident during ragged restore.
+            metadata_bytes += 4 * tile * self.num_kv_heads * self.head_size
         bytes_needed = (
             flash_restore_workspace_bytes(
-                1,
+                prefill_rows,
                 tile,
-                md.num_actual_tokens - md.num_decode_tokens,
+                prefill_tokens,
                 self.num_heads,
                 self.num_kv_heads,
                 self.head_size,
@@ -445,7 +455,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
                 self.head_size,
                 self.max_num_kv_splits,
             )
-            + RESTORE_PLAN_BYTES
+            + metadata_bytes
         )
         return bytes_needed <= self.attention_workspace_budget
 
@@ -485,20 +495,24 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
                 # One request uses slice indices. At most 64 offset tensors
                 # occupy this reservation at the allocator's 512-byte granularity.
                 if (
-                    seq_lens.numel() == 1
-                    and tile >= 1024
-                    and md.max_seq_len <= 16 * tile
-                    and (
-                        tokens == 0
-                        or RESTORE_PLAN_BYTES
-                        + fused_workspace_bytes(
-                            tokens,
-                            self.num_heads,
-                            self.head_size,
-                            self.max_num_kv_splits,
+                    self.graph_enabled
+                    and seq_lens.numel() == 2
+                    or (
+                        seq_lens.numel() == 1
+                        and tile >= 1024
+                        and md.max_seq_len <= 16 * tile
+                        and (
+                            tokens == 0
+                            or RESTORE_PLAN_BYTES
+                            + fused_workspace_bytes(
+                                tokens,
+                                self.num_heads,
+                                self.head_size,
+                                self.max_num_kv_splits,
+                            )
+                            <= self.restore_tile_budget
+                            * (48 * self.num_kv_heads * self.head_size + 32)
                         )
-                        <= self.restore_tile_budget
-                        * (48 * self.num_kv_heads * self.head_size + 32)
                     )
                 ):
                     md.restore_tiles = tuple(tiles)
@@ -506,7 +520,11 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
             else:
                 tiles = md.restore_tiles
             buffers = None
-            if self.graph_enabled and is_workspace_manager_initialized():
+            if (
+                self.graph_enabled
+                and seq_lens.numel() == 1
+                and is_workspace_manager_initialized()
+            ):
                 shape = (1, tile, self.num_kv_heads, self.head_size)
                 keys, values = current_workspace_manager().get_simultaneous(
                     (shape, query.dtype), (shape, query.dtype)

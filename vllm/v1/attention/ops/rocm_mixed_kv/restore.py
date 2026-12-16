@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backends import fa_utils
 from vllm.v1.attention.ops.triton_turboquant_decode import _tq_full_dequant_kv
 
@@ -44,6 +45,21 @@ def _indices(indices: list[int], device: torch.device) -> slice | torch.Tensor:
     if indices[-1] - indices[0] + 1 == len(indices):
         return slice(indices[0], indices[-1] + 1)
     return _restore_descriptor(indices, torch.long, device)
+
+
+def restore_descriptor_bytes(
+    requests: int, tile_tokens: int, query_tokens: int, max_seq_len: int
+) -> int:
+    """Bound device metadata for one reusable multi-request restore plan."""
+    # Each tile has at most two partitions. Each partition may need two
+    # gathered index vectors and always has two cumulative length vectors.
+    allocation_granularity = 512
+    partition_bytes = (
+        round_up(8 * query_tokens, allocation_granularity)
+        + round_up(8 * requests * tile_tokens, allocation_granularity)
+        + 2 * round_up(4 * (requests + 1), allocation_granularity)
+    )
+    return 2 * cdiv(max_seq_len, tile_tokens) * partition_bytes
 
 
 def plan_restoration(

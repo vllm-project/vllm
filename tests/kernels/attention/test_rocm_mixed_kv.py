@@ -21,6 +21,7 @@ from vllm.v1.attention.ops.rocm_mixed_kv.integration import (
 from vllm.v1.attention.ops.rocm_mixed_kv.restore import (
     flash_restored_attention,
     plan_restoration,
+    restore_descriptor_bytes,
 )
 from vllm.v1.attention.ops.rocm_mixed_kv.storage import (
     MixedKVCapacity,
@@ -56,6 +57,22 @@ def test_graph_restore_reservation_covers_single_prefill_and_decode():
             )
             split = fused_workspace_bytes(decodes, heads, 128, 32)
             assert restore + split + RESTORE_PLAN_BYTES <= budget
+
+
+def test_ragged_restore_descriptor_budget():
+    tile = 1024
+    offsets = [0, 349, 2033]
+    lengths = [4096, 1684]
+    plan = tuple(plan_restoration(offsets, lengths, tile, torch.device("cpu")))
+    descriptors = (
+        tensor
+        for step in plan
+        for part in step.partitions
+        for tensor in (part.query_indices, part.kv_indices, part.cu_query, part.cu_kv)
+        if isinstance(tensor, torch.Tensor)
+    )
+    allocated = sum((tensor.nbytes + 511) // 512 * 512 for tensor in descriptors)
+    assert 0 < allocated <= restore_descriptor_bytes(2, tile, offsets[-1], max(lengths))
 
 
 def test_sidecar_eviction_and_reuse():
