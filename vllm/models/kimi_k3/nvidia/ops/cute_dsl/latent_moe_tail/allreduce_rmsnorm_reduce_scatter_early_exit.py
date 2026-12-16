@@ -290,7 +290,6 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
             min(max_m, max_token_ctas) if include_reduce_scatter else max_m
         )
         self.fp32_internal = fp32_internal
-        self.include_reduce_scatter = include_reduce_scatter
         self.include_routed = include_routed
         self.top_k = top_k
 
@@ -1412,10 +1411,6 @@ class CollectiveKernel:
             self._latent_output[:m],
             self._shared_shard,
         )
-
-    @property
-    def latent_output(self) -> torch.Tensor:
-        return self._latent_output
 
     @property
     def shared_output(self) -> torch.Tensor:
