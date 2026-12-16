@@ -39,8 +39,6 @@ def _make_transport(process_group=None) -> TorchDistTransport:
         process_group if process_group is not None else MagicMock(),
         torch.device("cpu"),
         rank=0,
-        world_size=2,
-        backend="gloo",
     )
     atexit.unregister(comm.destroy)
     return comm
@@ -51,18 +49,16 @@ def fake_create(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
     """Record the `TorchDistTransport.create` arguments instead of joining."""
     seen: dict[str, object] = {}
 
-    def create(master_address, master_port, rank, world_size, device):
+    def create(master_address, master_port, rank, world_size):
         seen.update(
             master_address=master_address,
             master_port=master_port,
             rank=rank,
             world_size=world_size,
-            device=device,
         )
         return MagicMock()
 
     monkeypatch.setattr(TorchDistTransport, "create", create)
-    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     return seen
 
 
@@ -88,7 +84,6 @@ class TestBackend:
             "master_port": 12345,
             "rank": 1,
             "world_size": 3,
-            "device": 0,
         }
 
     def test_worker_joins_at_its_group_rank(self, fake_create):
@@ -141,7 +136,8 @@ class TestCreate:
             fake_init,
         )
 
-        comm = TorchDistTransport.create("127.0.0.1", 12345, 1, 2, device=0)
+        monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+        comm = TorchDistTransport.create("127.0.0.1", 12345, 1, 2)
         atexit.unregister(comm.destroy)
 
         assert seen == {
@@ -151,15 +147,10 @@ class TestCreate:
             "world_size": 2,
             "backend": current_platform.dist_backend,
         }
-        # An integer device index becomes a device on the platform's own type,
-        # so the caller does not have to know which that is.
+        # The current device, on the platform's own device type.
         assert comm.device == torch.device(current_platform.device_type, 0)
         assert comm.rank == 1
-        assert comm.world_size == 2
-        # Never the no-op state that is the reason this transport exists:
-        # `PyNcclCommunicator` sets `disabled = True` off CUDA and every
-        # collective on it silently does nothing.
-        assert comm.available
+        # Never the no-op state `PyNcclCommunicator` falls back to off CUDA.
         assert not comm.disabled
 
 

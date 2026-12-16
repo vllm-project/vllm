@@ -11,8 +11,6 @@ including accelerators that have no NCCL (XPU uses `xccl`).
 from dataclasses import dataclass
 from typing import ClassVar
 
-import torch
-
 from vllm.distributed.weight_transfer.nccl_common import (
     NCCLRendezvous,
     NCCLWeightTransferInitInfo,
@@ -61,9 +59,7 @@ def trainer_init(init_info: NCCLRendezvous | dict, rank: int = 0) -> TorchDistTr
         address = init_info.master_address
         port = init_info.master_port
         world_size = init_info.world_size
-    return TorchDistTransport.create(
-        address, port, rank, world_size, torch.accelerator.current_device_index()
-    )
+    return TorchDistTransport.create(address, port, rank, world_size)
 
 
 class TorchDistWeightTransferEngine(NCCLWeightTransferEngine):
@@ -81,7 +77,6 @@ class TorchDistWeightTransferEngine(NCCLWeightTransferEngine):
             init_info.master_port,
             _worker_group_rank(init_info.rank_offset, self.parallel_config),
             init_info.world_size,
-            torch.accelerator.current_device_index(),
         )
 
 

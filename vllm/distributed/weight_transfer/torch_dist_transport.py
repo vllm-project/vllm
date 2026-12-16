@@ -2,17 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """`torch.distributed` transport for the `torch_dist` weight-transfer backend.
 
-`PyNcclCommunicator` loads `libnccl` itself, so the `nccl` backend only runs on
-CUDA and ROCm. The NCCL engines only ever ask their communicator to `broadcast`,
-though, and every accelerator torch supports has a collective library behind
-`torch.distributed` (`xccl` on XPU, `nccl` on CUDA). This transport gives the
-NCCL engines' protocol that wire, so `torch_dist` runs wherever torch does.
-
-The group is stateless
-(`stateless_init_torch_distributed_process_group`), as in the NCCL engine: the
-trainer is a separate process and not a member of the workers' tensor- or
-pipeline-parallel groups. Broadcasts therefore address the sender by its rank
-*within the transfer group* (`group_src`), not by a global rank.
+Runs the NCCL engines' broadcasts over the platform's own collective backend
+(`xccl` on XPU, `nccl` on CUDA), so it works where `libnccl` is missing.
 """
 
 import atexit
@@ -69,21 +60,13 @@ def _reap_process_group(pending: list["ProcessGroup"]) -> threading.Thread:
 
 
 class TorchDistTransport:
-    """`PyNcclCommunicator`-shaped broadcast over `torch.distributed`.
+    """Broadcast over a `torch.distributed` group, shaped like `PyNcclCommunicator`.
 
-    Implements the surface the weight-transfer engines and
-    `packed_nccl_broadcast_*` use -- `broadcast`, `rank`, `world_size`,
-    `available`/`disabled` -- so both sides of the transfer keep
-    running the NCCL engine's code with no branch of their own.
-
-    Deliberately *not* a `DeviceCommunicatorBase`, despite `XpuCommunicator` and
-    friends issuing much the same `dist.broadcast`. That family wraps the groups
-    vLLM's own world owns (`cpu_group`/`device_group`), whereas a transfer group
-    is an ad-hoc rendezvous with a trainer process that is not in that world; its
-    `broadcast` takes no stream to order against; and it has no
-    `available`/`disabled`, which the callers here read. Hence `Transport` rather
-    than `Communicator`: this is weight transfer's wire, not a device's
-    collective layer.
+    The group joins the trainer and the vLLM workers, outside vLLM's own world,
+    so it is a separate stateless group and the sender is addressed by its rank
+    in this group (`group_src`), not by a global rank. Not a
+    `DeviceCommunicatorBase`: those wrap vLLM's own groups, and their
+    `broadcast` takes no stream.
     """
 
     def __init__(
@@ -91,18 +74,11 @@ class TorchDistTransport:
         process_group: "ProcessGroup",
         device: torch.device,
         rank: int,
-        world_size: int,
-        backend: str,
     ) -> None:
         self.process_group = process_group
         self.device = device
         self.rank = rank
-        self.world_size = world_size
-        self.backend = backend
         self._reaper: threading.Thread | None = None
-        # This transport either transfers or raises; it never degrades to the
-        # no-op state `PyNcclCommunicator` falls back to.
-        self.available = True
         self.disabled = False
         # Leave the group before the interpreter tears torch down. Nothing in
         # the weight-transfer control plane is required to close a communicator
@@ -117,9 +93,8 @@ class TorchDistTransport:
         master_port: int,
         rank: int,
         world_size: int,
-        device: torch.device | int,
     ) -> "TorchDistTransport":
-        """Join the trainer<->worker transfer group.
+        """Join the trainer<->worker transfer group on the current device.
 
         The caller must already have selected this process's accelerator: the
         backend binds its communicator to the current device on first use.
@@ -128,8 +103,9 @@ class TorchDistTransport:
             stateless_init_torch_distributed_process_group,
         )
 
-        if isinstance(device, int):
-            device = torch.device(current_platform.device_type, device)
+        device = torch.device(
+            current_platform.device_type, torch.accelerator.current_device_index()
+        )
         backend = current_platform.dist_backend
         logger.info(
             "Joining weight transfer group %s:%s as rank %d/%d over %s",
@@ -147,7 +123,7 @@ class TorchDistTransport:
             backend=backend,
         )
         assert not isinstance(process_group, tuple)  # return_store=False
-        return cls(process_group, device, rank, world_size, backend)
+        return cls(process_group, device, rank)
 
     def broadcast(
         self,
