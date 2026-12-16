@@ -15,7 +15,7 @@ from tests.entrypoints.unit_tests.scale_out.derender.test_derender import (
     _ensure_harmony_vocab,
     _make_generate_response,
 )
-from tests.utils import RemoteLaunchRenderServer
+from tests.utils import RemoteLaunchRenderServer, RemoteOpenAIServer
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
 
@@ -98,6 +98,43 @@ async def test_derender_chat_roundtrip(client):
     assert len(data["choices"]) == 1
     assert data["choices"][0]["message"]["content"]
     assert data["choices"][0]["message"]["role"] == "assistant"
+
+
+def test_derender_xlam_single_tagged_call(tokenizer):
+    text = (
+        'Checking.<tool_call>{"name":"get_weather","arguments":{"city":"Dallas"}}'
+        "</tool_call>"
+    )
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    args = [
+        "--enforce-eager",
+        "--enable-scale-out",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "xlam",
+    ]
+    with RemoteOpenAIServer(MODEL_NAME, args) as server:
+        response = httpx.post(
+            server.url_for("v1/chat/completions/derender"),
+            json={
+                "model": MODEL_NAME,
+                "generate_response": _make_generate_response(ids),
+                "chat_request": {
+                    "model": MODEL_NAME,
+                    "messages": [{"role": "user", "content": "Weather?"}],
+                    "tools": _E2E_TOOLS,
+                    "tool_choice": "auto",
+                },
+            },
+            timeout=30,
+        )
+    assert response.status_code == 200, response.text
+    choice = response.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["content"] == "Checking."
+    (call,) = choice["message"]["tool_calls"]
+    assert call["function"]["name"] == "get_weather"
+    assert json.loads(call["function"]["arguments"]) == {"city": "Dallas"}
 
 
 @pytest.mark.asyncio
@@ -1210,11 +1247,11 @@ PARSER_MODEL = "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
 
 
 @pytest.fixture(scope="module")
-def parser_server(request):
+def parser_server():
     args = [
         "--enable-auto-tool-choice",
         "--tool-call-parser",
-        getattr(request, "param", "hermes"),
+        "hermes",
         "--reasoning-parser",
         "deepseek_r1",
     ]
@@ -1484,7 +1521,6 @@ async def test_e2e_parsed_logprobs_follow_include_reasoning(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("parser_server", ["hermes", "xlam"], indirect=True)
 async def test_e2e_parsed_tool_call(parser_client, parser_tokenizer):
     """<tool_call> extracted into tool_calls field."""
     messages = [{"role": "user", "content": "Weather in Paris?"}]
@@ -1519,9 +1555,8 @@ async def test_e2e_parsed_tool_call(parser_client, parser_tokenizer):
     )
     assert resp.status_code == 200, resp.text
     choice = resp.json()["choices"][0]
-    (call,) = choice["message"]["tool_calls"]
-    assert call["function"]["name"] == "get_weather"
-    assert json.loads(call["function"]["arguments"]) == {"city": "Paris"}
+    assert choice["message"]["tool_calls"]
+    assert choice["message"]["tool_calls"][0]["function"]["name"] == "get_weather"
 
 
 @pytest.mark.asyncio

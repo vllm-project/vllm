@@ -6,19 +6,21 @@ from collections.abc import Generator
 
 import pytest
 
-from tests.tool_parsers.utils import get_function_delta
+from tests.tool_parsers.utils import StreamingToolReconstructor, get_function_delta
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
     FunctionCall,
     ToolCall,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.parser import ParserManager
 from vllm.tokenizers import TokenizerLike, get_tokenizer
 from vllm.tokenizers.detokenizer_utils import detokenize_incrementally
 from vllm.tool_parsers.xlam_tool_parser import xLAMToolParser
 
 # Use a common model that is likely to be available
 MODEL = "Salesforce/Llama-xLAM-2-8B-fc-r"
+TAGGED_CALL = '<tool_call>{"name":"weather","arguments":{}}</tool_call>'
 
 
 @pytest.fixture(scope="module")
@@ -102,8 +104,16 @@ def stream_delta_message_generator(
     [
         "This is a test",
         '```json\n{"name":"weather","arguments":{}}\n```',
-        '<tool_call>{"name":"weather"}</tool_call>',
-        '<think><tool_call>{"name":"weather","arguments":{}}</tool_call></think>Done.',
+        f"<think>{TAGGED_CALL}</think>Done.",
+        f"Maybe {TAGGED_CALL}</think>Done.",
+        f"<think>Maybe {TAGGED_CALL}",
+        f"<think>First</think><think>{TAGGED_CALL}</think>Done.",
+        f"Example:\n```xml\n{TAGGED_CALL}\n```",
+        f"Use `{TAGGED_CALL}` as an example.",
+        'Before<tool_call>{"name":"weather"}</tool_call>After',
+        'Before<tool_call>{"name":"weather","arguments":null}</tool_call>After',
+        '<tool_call>{"name":"weather","arguments":"invalid"}</tool_call>',
+        f"<think>{TAGGED_CALL}</think>" + '{"name":"weather","arguments":{}}',
     ],
 )
 def test_extract_tool_calls_no_tools(xlam_tool_parser, model_output):
@@ -115,11 +125,66 @@ def test_extract_tool_calls_no_tools(xlam_tool_parser, model_output):
     assert extracted_tool_calls.content == model_output
 
 
-def test_untagged_object_after_thinking(xlam_tool_parser):
-    obj = '{"name":"weather","arguments":{}}'
-    output = f"<think><tool_call>{obj}</tool_call></think>{obj}"
+def test_array_after_reasoning_example(xlam_tool_parser):
+    prefix = f"<think>{TAGGED_CALL}</think>"
+    output = prefix + '[{"name":"time","arguments":{"text":"<tool_call>"}}]'
     result = xlam_tool_parser.extract_tool_calls(output, request=None)
-    assert not result.tools_called
+    assert result.content == prefix
+    (call,) = result.tool_calls
+    assert call.function.name == "time"
+
+
+def test_tagged_calls_preserve_surrounding_text(xlam_tool_parser):
+    prefix = f"<think>{TAGGED_CALL}</think>Checking."
+    second = '<tool_call>[{"name":"time","arguments":{"text":"</think>"}}]</tool_call>'
+    malformed = "<tool_call>invalid</tool_call>"
+    output = f"{prefix}{TAGGED_CALL}{second}Done.{malformed}"
+    result = xlam_tool_parser.extract_tool_calls(output, request=None)
+    assert result.content == f"{prefix}Done.{malformed}"
+    first, last = result.tool_calls
+    assert first.function.name == "weather"
+    assert last.function.name == "time"
+    assert json.loads(last.function.arguments) == {"text": "</think>"}
+
+
+def test_tagged_array_with_literal_closing_tag(xlam_tool_parser):
+    obj = {"name": "weather", "arguments": {"text": "</tool_call>"}}
+    output = f"<tool_call>{json.dumps([obj, None])}</tool_call>"
+    result = xlam_tool_parser.extract_tool_calls(output, request=None)
+    (call,) = result.tool_calls
+    assert json.loads(call.function.arguments) == obj["arguments"]
+
+
+@pytest.mark.parametrize("arguments", [{}, {"city": "Paris"}])
+def test_tagged_call_stream_final_arguments(xlam_tokenizer, arguments):
+    request = ChatCompletionRequest(
+        messages=[],
+        tools=[{"type": "function", "function": {"name": "weather"}}],
+        stream=True,
+        tool_choice="auto",
+    )
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="xlam", enable_auto_tools=True
+    )
+    assert parser_cls is not None
+    parser = parser_cls(xlam_tokenizer, request.tools)
+    output = TAGGED_CALL.replace("{}", json.dumps(arguments, separators=(",", ":")))
+    tokens = xlam_tokenizer.encode(output, add_special_tokens=False)
+    result = StreamingToolReconstructor()
+    for start in range(0, len(tokens), 8):
+        chunk = tokens[start : start + 8]
+        delta = parser.parse_delta(
+            xlam_tokenizer.decode(chunk),
+            chunk,
+            request,
+            prompt_token_ids=[],
+            finished=start + 8 >= len(tokens),
+        )
+        if delta:
+            result.append_delta(delta)
+    (call,) = result.tool_calls
+    assert call.function.name == "weather"
+    assert json.loads(call.function.arguments) == arguments
 
 
 @pytest.mark.parametrize(

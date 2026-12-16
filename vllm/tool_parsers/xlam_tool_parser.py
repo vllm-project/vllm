@@ -50,6 +50,9 @@ class xLAMToolParser(ToolParser):
         self.json_code_block_patterns = [
             r"```(?:json)?\s*([\s\S]*?)```",
             r"\[TOOL_CALLS\]([\s\S]*?)(?=\n|$)",
+        ]
+        self.streaming_patterns = [
+            *self.json_code_block_patterns,
             r"<tool_call>([\s\S]*?)</tool_call>",
         ]
         self.thinking_tag_pattern = r"</think>([\s\S]*)"
@@ -62,42 +65,50 @@ class xLAMToolParser(ToolParser):
         }
 
     def preprocess_model_output(
-        self, model_output: str
+        self, model_output: str, *, include_xml: bool = True
     ) -> tuple[Optional[str], Optional[str]]:
         """
         Preprocess the model output to extract content and potential tool calls.
         Returns:
             Tuple of (content, potential_tool_calls_json)
         """
+        patterns = (
+            self.streaming_patterns if include_xml else self.json_code_block_patterns
+        )
+        # Check for thinking tag
         thinking_match = re.search(self.thinking_tag_pattern, model_output)
-        search_text = model_output
-        content = None
         if thinking_match:
-            content = model_output[: thinking_match.start(1)].strip()
-            search_text = thinking_match.group(1).strip()
-            try:
-                json.loads(search_text)
-                return content, search_text
-            except json.JSONDecodeError:
-                pass
+            content = model_output[: thinking_match.start() + len("</think>")].strip()
+            thinking_content = thinking_match.group(1).strip()
 
-        for pattern in self.json_code_block_patterns:
-            for match in re.finditer(pattern, search_text):
-                json_str = match.group(1)
-                try:
-                    value = json.loads(json_str)
-                except json.JSONDecodeError:
-                    continue
-                if (
-                    search_text.startswith("<tool_call>", match.start())
-                    and isinstance(value, dict)
-                    and "name" in value
-                    and "arguments" in value
-                ):
-                    json_str = f"[{json_str}]"
-                if content is None:
-                    content = re.sub(pattern, "", model_output).strip()
-                return content, json_str
+            # Try to parse the thinking content as JSON
+            try:
+                json.loads(thinking_content)
+                return content, thinking_content
+            except json.JSONDecodeError:
+                # If can't parse as JSON, look for JSON code blocks
+                for json_pattern in patterns:
+                    json_matches = re.findall(json_pattern, thinking_content)
+                    if json_matches:
+                        for json_str in json_matches:
+                            try:
+                                json.loads(json_str)
+                                return content, json_str
+                            except json.JSONDecodeError:
+                                continue
+
+        # Check for JSON code blocks in the entire output
+        for json_pattern in patterns:
+            json_matches = re.findall(json_pattern, model_output)
+            if json_matches:
+                for json_str in json_matches:
+                    try:
+                        json.loads(json_str)
+                        # Extract content by removing the JSON code block
+                        content = re.sub(json_pattern, "", model_output).strip()
+                        return content, json_str
+                    except json.JSONDecodeError:
+                        continue
 
         # If the entire output is a valid JSON array or looks like one, treat it as tool calls
         if model_output.strip().startswith("["):
@@ -116,6 +127,59 @@ class xLAMToolParser(ToolParser):
         # If no tool calls found, return the original output as content
         return model_output, None
 
+    # Treat each reasoning block, code fence and XML payload as an opaque span.
+    _tagged_blocks = re.compile(
+        r"<think>.*?(?:</think>|\Z)|</think>"
+        r"|(?P<fence>```|~~~|``|`).*?(?:(?P=fence)|\Z)"
+        r"|(?P<tag><tool_call>)\s*",
+        re.DOTALL,
+    )
+
+    @staticmethod
+    def _valid_tagged_call(call: object) -> bool:
+        if not isinstance(call, dict):
+            return False
+        name = call.get("name")
+        args = call.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                return False
+        return isinstance(name, str) and bool(name.strip()) and isinstance(args, dict)
+
+    def _parse_tagged_calls(self, model_output: str) -> tuple[str, list[dict]]:
+        calls: list[dict] = []
+        content: list[str] = []
+        decoder = json.JSONDecoder()
+        start = pos = 0
+        while match := self._tagged_blocks.search(model_output, pos):
+            pos = match.end()
+            if match[0] == "</think>":
+                # The prompt may already contain the opening <think>.
+                calls.clear()
+                content.clear()
+                start = 0
+            if not match["tag"]:
+                continue
+            try:
+                data, pos = decoder.raw_decode(model_output, pos)
+            except json.JSONDecodeError:
+                continue
+            end = re.match(r"\s*</tool_call>", model_output, pos=pos)
+            if not end:
+                continue
+            pos = end.end()
+            items = data if isinstance(data, list) else [data]
+            valid = [item for item in items if self._valid_tagged_call(item)]
+            if not valid:
+                continue
+            calls.extend(valid)
+            content.append(model_output[start : match.start()])
+            start = pos
+        content.append(model_output[start:])
+        return "".join(content).strip(), calls
+
     def extract_tool_calls(
         self, model_output: str, request: ChatCompletionRequest
     ) -> ExtractedToolCallInformation:
@@ -123,25 +187,16 @@ class xLAMToolParser(ToolParser):
         Extract tool calls from a complete model output.
         """
         try:
-            # Preprocess the model output
-            content, potential_tool_calls = self.preprocess_model_output(model_output)
-
-            if not potential_tool_calls:
-                return ExtractedToolCallInformation(
-                    tools_called=False, tool_calls=[], content=content
+            tool_calls_data = []
+            if "<tool_call>" in model_output:
+                content, tool_calls_data = self._parse_tagged_calls(model_output)
+            if not tool_calls_data:
+                content, payload = self.preprocess_model_output(
+                    model_output, include_xml=False
                 )
-
-            # Parse the potential tool calls as JSON
-            tool_calls_data = json.loads(potential_tool_calls)
-
-            # Ensure it's an array
-            if not isinstance(tool_calls_data, list):
-                logger.debug("Tool calls data is not an array")
-                return ExtractedToolCallInformation(
-                    tools_called=False,
-                    tool_calls=[],
-                    content=content or model_output,
-                )
+                tool_calls_data = json.loads(payload) if payload else []
+                if not isinstance(tool_calls_data, list):
+                    tool_calls_data = []
 
             tool_calls: list[ToolCall] = []
 
@@ -171,7 +226,7 @@ class xLAMToolParser(ToolParser):
             return ExtractedToolCallInformation(
                 tools_called=len(tool_calls) > 0,
                 tool_calls=tool_calls,
-                content=content,
+                content=content if tool_calls else model_output,
             )
 
         except Exception as e:
