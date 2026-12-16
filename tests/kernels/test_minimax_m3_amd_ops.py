@@ -382,6 +382,17 @@ def test_swiglu_oai_split(m, inter, limit, dtype):
 
 
 @torch.inference_mode()
+def test_swiglu_oai_split_large_row_offset():
+    # Regression test for int32 overflow of row * stride_gm at this shape.
+    m, inter = 87383, 12288
+    gate_up = torch.ones((m, 2 * inter), device=DEVICE, dtype=torch.bfloat16)
+    got = swiglu_oai_split(gate_up, alpha=1.702, beta=1.0, limit=7.0)
+    expected = _ref_swiglu(gate_up[-1:], 1.702, 1.0, 7.0)
+    assert got.shape == (m, inter)
+    assert _relerr(got[-1:], expected) < 5e-3
+
+
+@torch.inference_mode()
 def test_swiglu_oai_quantize_mxfp8_uses_e4m3_range_for_scale():
     # Keep a small value in two MX blocks next to their maxima. The scale must
     # use E4M3's finite range (448), otherwise that value underflows to zero.

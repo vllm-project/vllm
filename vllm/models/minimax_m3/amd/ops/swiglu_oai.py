@@ -42,7 +42,7 @@ def _swiglu_oai_kernel(
     HAS_LIMIT: tl.constexpr,
     BLOCK_I: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     pid_i = tl.program_id(1)
     cols = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
     mask = cols < n_inter
