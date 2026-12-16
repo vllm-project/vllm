@@ -118,6 +118,8 @@ SpeculativeMethod = Literal[
     EagleModelTypes,
     NgramGPUTypes,
     DSparkModelTypes,
+    "single_forward",
+    "double_forward",
 ]
 RejectionSampleMethod = Literal["standard", "synthetic", "block", "fly"]
 DraftSampleMethod = Literal["greedy", "probabilistic"]
@@ -127,6 +129,7 @@ _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 _METHOD_SPECIFIC_OPTIONS = (
     "draft_temperature_scale",
     "dspark_draft_topk",
+    "use_confidence_head",
     "draft_lm_head_quantization",
     "index_share_for_mtp_iteration",
     "xpress_topc",
@@ -533,8 +536,9 @@ class SpeculativeConfig:
     draft_lm_head_quantization: Literal["fp8", "nvfp4"] | None = None
     """Quantize the drafter's copy of a target lm_head it shares (EAGLE, MTP
     and DeepSeek-V4/V4.1 DSpark), or, with "fp8", the Muse Spark DSpark
-    drafter's own lm_head and Markov head on ROCm. "fp8" uses per-row weight
-    and per-token activation scales on the platform's FP8 linear kernel; "nvfp4" is
+    drafter's own lm_head and Markov head on ROCm or the single_forward and
+    double_forward draft heads. "fp8" uses per-row weight and per-token
+    activation scales on the platform's FP8 linear kernel; "nvfp4" is
     weight-only on the platform's W4A16 kernel. The target verifies with its
     own head, so only the acceptance length can change."""
     use_local_argmax_reduction: bool = False
@@ -629,6 +633,12 @@ class SpeculativeConfig:
     enable_adaptive_verification: bool = False
     """Whether to adaptively size the draft-verification budget from per-request
     confidence. Currently only supported for method="dspark"."""
+
+    use_confidence_head: bool | None = None
+    """Set to False to not build the draft checkpoint's confidence head, so
+    adaptive verification uses the online acceptance estimator instead. By
+    default, the head is used when the checkpoint has one. Currently, the only
+    method with confidence heads is method="dspark"."""
 
     prefill_skip_draft_verification: bool = False
     """On a P/D prefill instance, schedule no draft tokens for the target.
@@ -775,6 +785,7 @@ class SpeculativeConfig:
             "draft_sample_method",
             "draft_temperature_scale",
             "dspark_draft_topk",
+            "use_confidence_head",
             "xpress_topc",
             "fly_window_size",
             "fly_entropy_threshold",

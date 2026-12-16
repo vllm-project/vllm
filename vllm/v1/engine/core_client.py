@@ -353,7 +353,9 @@ class EngineCoreClient(ABC):
     async def is_sleeping_async(self) -> bool:
         raise NotImplementedError
 
-    async def checkpoint_prepare_async(self, mode: PauseMode) -> str | None:
+    async def checkpoint_prepare_async(
+        self, mode: PauseMode, release_weights: bool = False
+    ) -> str | None:
         raise NotImplementedError
 
     async def checkpoint_restore_async(self) -> None:
@@ -799,17 +801,22 @@ class MPClient(EngineCoreClient):
             ]
 
             # Wait for ready messages from each engine on the input socket.
+            # There is no deadline unless one is set explicitly: the launcher
+            # already aborts startup if a local engine exits.
+            ready_timeout_ms = (
+                envs.VLLM_ENGINE_READY_TIMEOUT_S * 1000
+                if envs.is_set("VLLM_ENGINE_READY_TIMEOUT_S")
+                else None
+            )
             identities = set(self.core_engines)
             sync_input_socket = zmq.Socket.shadow(self.input_socket)
             while identities:
-                if not sync_input_socket.poll(
-                    timeout=VLLM_ENGINE_READY_TIMEOUT_S * 1000  # convert to ms
-                ):
+                if not sync_input_socket.poll(timeout=ready_timeout_ms):
                     raise TimeoutError(
                         f"Timed out waiting for engine core processes to "
                         f"start. This is often caused by slow weight loading "
                         f"for large models. Waited "
-                        f"{VLLM_ENGINE_READY_TIMEOUT_S}s (configured by "
+                        f"{envs.VLLM_ENGINE_READY_TIMEOUT_S}s (configured by "
                         f"VLLM_ENGINE_READY_TIMEOUT_S). To increase the "
                         f"timeout, set the environment variable: "
                         f"VLLM_ENGINE_READY_TIMEOUT_S=<seconds>"
@@ -1464,8 +1471,12 @@ class AsyncMPClient(MPClient):
     async def is_sleeping_async(self) -> bool:
         return await self.call_utility_consensus_async("is_sleeping")
 
-    async def checkpoint_prepare_async(self, mode: PauseMode) -> str | None:
-        return await self.call_utility_async("checkpoint_prepare", mode)
+    async def checkpoint_prepare_async(
+        self, mode: PauseMode, release_weights: bool = False
+    ) -> str | None:
+        return await self.call_utility_async(
+            "checkpoint_prepare", mode, release_weights
+        )
 
     async def checkpoint_restore_async(self) -> None:
         await self.call_utility_async("checkpoint_restore")

@@ -274,14 +274,21 @@ pub trait UnifiedParser: Send {
     }
 
     /// Build the request output grammar after prompt-based initialization.
+    ///
+    /// The default builds none, so the request's own constraint applies
+    /// unchanged, and refuses an answer constraint that would have to be
+    /// composed with tool calls.
     fn build_output_grammar(
         &self,
-        _ctx: &OutputGrammarContext<'_>,
+        ctx: &OutputGrammarContext<'_>,
     ) -> output_grammar::Result<Option<BuiltOutputGrammar>> {
+        output_grammar::refuse_answer_without_tool_grammar(ctx)?;
         Ok(None)
     }
 
-    /// Return the parser-provided ID for a tool call by index, if the model emitted one.
+    /// Return the ID a tool call must carry, by index: one the model emitted,
+    /// or one the parser assigned because its chat format accepts no other
+    /// form. `None` leaves the ID to the caller.
     fn tool_call_id(&self, _tool_index: usize) -> Option<&str> {
         None
     }

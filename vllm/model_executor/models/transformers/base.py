@@ -87,6 +87,7 @@ from vllm.model_executor.models.transformers.utils import (
     can_enable_torch_compile,
     decoder_mutates_inputs_embeds,
     get_feature_request_tip,
+    get_tp_style,
     has_bidirectional_attention,
     infer_dynamic_arg_dims,
     init_on_device_without_buffers,
@@ -470,7 +471,7 @@ class Base(
         unexpected_bmp_pattern = re.compile(rf"^(model\.)((?!{model_children}).+)")
         orig_to_new_regex[unexpected_bmp_pattern] = r"\2"
         # Handle lm_head which was saved inside the base model
-        nested_lm_head_pattern = re.compile(r"^model\.(.+\.)*(lm_head.+)")
+        nested_lm_head_pattern = re.compile(r"^model\.(.+\.)?(lm_head.+)")
         orig_to_new_regex[nested_lm_head_pattern] = r"\2"
 
         # Before the other transforms, which expect Transformers' names
@@ -775,14 +776,11 @@ class Base(
             qual_name = maybe_prefix(prefix, child_name)
             # Replace modules as needed
             if isinstance(child_module, nn.Linear):
-                generator = (p for p in tp_plan if re.match(p, qual_name))
-                pattern = next(generator, None)
-                # Some weight loaders expect all linear layers to inherit
-                # LinearBase, so we set a default style which causes any
-                # unspecified layers to be replaced with ReplicatedLinear
-                style = tp_plan.get(pattern, "replicate")
                 new_module = replace_linear_class(
-                    child_module, style, self.quant_config, prefix=qual_name
+                    child_module,
+                    get_tp_style(tp_plan, qual_name),
+                    self.quant_config,
+                    prefix=qual_name,
                 )
             elif isinstance(child_module, (nn.Conv2d, nn.Conv3d)):
                 new_module = replace_conv_class(child_module)
@@ -795,7 +793,9 @@ class Base(
             elif child_module_fusers := fusers[child_module]:
                 for fuser in child_module_fusers:
                     register_fusion(fuser, qual_name, child_module)
-                    new_module = fuser.fuse(new_module, qual_name, self.vllm_config)
+                    new_module = fuser.fuse(
+                        new_module, qual_name, self.vllm_config, tp_plan=tp_plan
+                    )
                     logger.info_once(fuser.info(child_name))
                 _recursive_replace(new_module, prefix=qual_name)
             elif not isinstance(child_module, MoERunner):
@@ -1271,7 +1271,8 @@ class Base(
 
     def _record_layer_output(self, module, args, output) -> None:
         hidden_states = output[0] if isinstance(output, tuple) else output
-        self._aux_hidden_states.append(hidden_states)
+        # Later fused layers can update the same storage in place.
+        self._aux_hidden_states.append(hidden_states.clone())
 
     def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
         num_layers = self.text_config.num_hidden_layers
