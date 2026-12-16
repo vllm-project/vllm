@@ -19,12 +19,12 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.model_executor.kernels.linear import (
-    CutlassFp8BlockScaledMMKernel,
-    CutlassFP8ScaledMMLinearKernel,
-    FlashInferFP8ScaledMMLinearKernel,
-    FP8ScaledMMLinearKernel,
-    PerTensorTorchFP8ScaledMMLinearKernel,
-    ROCmFP8ScaledMMLinearKernel,
+    CutlassFp8BlockLinearKernel,
+    CutlassFp8LinearKernel,
+    FlashInferFp8LinearKernel,
+    Fp8LinearKernel,
+    PerTensorTorchFp8LinearKernel,
+    ROCmFp8LinearKernel,
 )
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fusion.fused_act_quant import (
@@ -66,11 +66,11 @@ class MockLinearForFusion(torch.nn.Module):
             self.input_global_scale_inv = input_global_scale_inv
 
 
-ROCM_KERNELS = [ROCmFP8ScaledMMLinearKernel, PerTensorTorchFP8ScaledMMLinearKernel]
+ROCM_KERNELS = [ROCmFp8LinearKernel, PerTensorTorchFp8LinearKernel]
 CUDA_KERNELS = [
-    FlashInferFP8ScaledMMLinearKernel,
-    CutlassFP8ScaledMMLinearKernel,
-    PerTensorTorchFP8ScaledMMLinearKernel,
+    FlashInferFp8LinearKernel,
+    CutlassFp8LinearKernel,
+    PerTensorTorchFp8LinearKernel,
 ]
 TEST_KERNELS = ROCM_KERNELS if current_platform.is_rocm() else CUDA_KERNELS
 
@@ -86,7 +86,7 @@ def test_manual_fusion_fp8_static_with_linear(
     num_tokens: int,
     hidden_size: int,
     dtype: torch.dtype,
-    force_kernel: type[FP8ScaledMMLinearKernel],
+    force_kernel: type[Fp8LinearKernel],
 ):
     """Test manual fusion with real FP8 linear layer (kFp8StaticTensorSym).
 
@@ -224,7 +224,7 @@ def test_manual_fusion_fp8_dynamic_128_with_cutlass_block_linear(
     num_tokens: int, hidden_size: int
 ):
     """End to end kFp8Dynamic128Sym fusion into the CUTLASS block-FP8 linear."""
-    supported, reason = CutlassFp8BlockScaledMMKernel.is_supported()
+    supported, reason = CutlassFp8BlockLinearKernel.is_supported()
     if not supported:
         pytest.skip(reason)
     if (SiluAndMul, kFp8Dynamic128Sym) not in _FUSED_ACT_QUANT:
@@ -245,7 +245,7 @@ def test_manual_fusion_fp8_dynamic_128_with_cutlass_block_linear(
             weight_shape=(hidden_size, hidden_size),
             activation_quant_key=kFp8Dynamic128Sym,
             weight_quant_key=kFp8Static128BlockSym,
-            force_kernel=CutlassFp8BlockScaledMMKernel,
+            force_kernel=CutlassFp8BlockLinearKernel,
             input_dtype=dtype,
             out_dtype=dtype,
             device="cuda",

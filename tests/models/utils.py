@@ -583,6 +583,10 @@ class GenerateModelInfo(ModelInfo):
     pixel_factor: int = 0
     extra_kwargs: dict | None = None
     image_token_id: int | None = None
+    # Prompt tokens left out of the PPL besides the image token.
+    ignore_token_ids: list[int] | None = None
+    # Build the prompt with the tokenizer, using this image placeholder.
+    image_placeholder: str | None = None
 
 
 def get_vllm_extra_kwargs(model_info: ModelInfo, vllm_extra_kwargs):
@@ -666,6 +670,7 @@ def dummy_hf_overrides(
                 "Gemma3nForConditionalGeneration",
                 "Gemma4ForCausalLM",
                 "Gemma4ForConditionalGeneration",
+                "Gemma4ForSlotDecision",
                 "Gemma4MTPModel",
                 "Gemma4UnifiedForConditionalGeneration",
                 "DiffusionGemmaForBlockDiffusion",
