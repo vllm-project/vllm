@@ -785,7 +785,11 @@ class ECCPUScheduler:
         )
         self._check_remote_failure(request.request_id, mm_hash, since, now)
         if mm_hash in self._in_flight:
-            self._in_flight_readers.setdefault(mm_hash, set()).add(request.request_id)
+            # Do not attach newly arriving readers to an abandoned read whose
+            # original readers all aborted; let the transfer settle and allow
+            # new waiters to try their own announced producer if it fails.
+            if self._in_flight_readers.get(mm_hash):
+                self._in_flight_readers[mm_hash].add(request.request_id)
             return False
         if mm_hash in self._step_completed:
             return False
