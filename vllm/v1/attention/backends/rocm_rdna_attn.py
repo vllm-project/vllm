@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Attention for gfx1151 (opt-in).
+"""Attention for gfx1150..gfx1153, and RDNA4 (opt-in there).
 
 Decodes of up to MAX_M query tokens per sequence run
 csrc/rocm/rdna_decode_attn.cu, other batches
@@ -36,6 +36,7 @@ from vllm.v1.attention.ops.rocm_rdna_hip import (
     PREFILL_MIN_M,
     SUPPORTED_HEAD_SIZES,
     KernelVariant,
+    KVLayout,
     expected_kv_cache_strides,
     load,
     load_prefill,
@@ -57,12 +58,13 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def _on_gfx1151() -> bool:
+def _on_supported_gpu() -> bool:
+    """gfx1150..gfx1153, or RDNA4 (opt-in only there)."""
     if not current_platform.is_rocm():
         return False
-    from vllm.platforms.rocm import on_gfx1151
+    from vllm.platforms.rocm import on_gfx115x, on_rdna4
 
-    return on_gfx1151()
+    return on_gfx115x() or on_rdna4()
 
 
 # A kernel and its scratch buffers.
@@ -242,7 +244,7 @@ class RocmRdnaMetadataBuilder(TritonAttentionMetadataBuilder):
 
 
 class RocmRdnaAttentionBackend(TritonAttentionBackend):
-    """TRITON_ATTN with the RDNA3.5 kernels."""
+    """TRITON_ATTN with the RDNA kernels."""
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -313,7 +315,7 @@ class RocmRdnaAttentionBackend(TritonAttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: "DeviceCapability") -> bool:
-        return _on_gfx1151()
+        return _on_supported_gpu()
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
@@ -322,7 +324,11 @@ class RocmRdnaAttentionBackend(TritonAttentionBackend):
 
 
 class RocmRdnaAttentionImpl(TritonAttentionImpl):
-    """Runs the RDNA3.5 kernels when they support the call, else Triton."""
+    """Runs the RDNA kernels when they support the call, else Triton."""
+
+    # The sliding window covers max_model_len: without the window's builds,
+    # full attention's serve it.
+    _window_covers_seqs = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -339,6 +345,13 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
         )
         # Sequences the batched scratch holds.
         self._cap = 0
+        # A causal window no shorter than the longest sequence is full attention.
+        model_config = getattr(vllm_config, "model_config", None)
+        self._window_covers_seqs = (
+            model_config is not None
+            and self.sliding_window[1] == 0
+            and self.sliding_window[0] + 1 >= model_config.max_model_len
+        )
 
     def _reject(self, reason: str) -> None:
         """Log why this call falls back to Triton."""
@@ -438,17 +451,17 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
 
         # Logical KV cache order is (num_blocks, num_kv_heads, block_size, 2*hs).
         q = kwargs["q"]
-        variant = variant_for(
+        shape = (
             self.num_heads,
             self.num_kv_heads,
             self.head_size,
             max_query_len,
             kv_cache.shape[2],
-            0 if kv_cache.stride(1) < kv_cache.stride(2) else 1,
-            win,
-            q.dtype,
-            nseq > 1,
+            KVLayout.NHD if kv_cache.stride(1) < kv_cache.stride(2) else KVLayout.HND,
         )
+        variant = variant_for(*shape, win, q.dtype, nseq > 1)
+        if variant is None and win and self._window_covers_seqs:
+            variant = variant_for(*shape, 0, q.dtype, nseq > 1)
         if variant is None:
             self._reject("no build in _rocm_C for this shape and layout")
             return None
@@ -620,6 +633,16 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
             self._reject("prefill: KV cache is not the packed HND layout")
             return None
         q, out = kwargs["q"], kwargs["out"]
+        hq, hkv, d = self.num_heads, self.num_kv_heads, self.head_size
+        if (
+            win
+            and self._window_covers_seqs
+            and prefill_variant_for(
+                hq, hkv, d, block_size, KVLayout.HND, win, q.dtype, PREFILL_MIN_M
+            )
+            is None
+        ):
+            win = 0
         m = q.shape[0]
         nseq = kwargs["seqused_k"].shape[0]
         # A batch, or fewer tokens than the first build serves: a plan.
@@ -638,13 +661,14 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
             ):
                 self._reject("prefill batch without the host's query starts")
                 return None
-        hq, hkv, d = self.num_heads, self.num_kv_heads, self.head_size
         if planned:
             variant, plan, head_group, starts = self._plan(
                 cast(RocmRdnaMetadata, md), block_size, win, first, q
             )
         else:
-            variant = prefill_variant_for(hq, hkv, d, block_size, 1, win, q.dtype, m)
+            variant = prefill_variant_for(
+                hq, hkv, d, block_size, KVLayout.HND, win, q.dtype, m
+            )
         module = load_prefill(variant) if variant is not None else None
         if variant is None or module is None:
             self._reject(
@@ -714,7 +738,7 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
                 self.num_kv_heads,
                 self.head_size,
                 block_size,
-                1,
+                KVLayout.HND,
                 win,
                 q.dtype,
                 starts,
