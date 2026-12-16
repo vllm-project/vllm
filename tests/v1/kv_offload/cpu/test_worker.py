@@ -25,8 +25,9 @@ from vllm.v1.kv_offload.base import (
     TransferResult,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
-from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine
+from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchEngineConfig
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
@@ -57,6 +58,7 @@ class FakeCopyStream(CopyStream):
         self.synchronized = 0
         self.elapsed_called = False
         self.waited_compute = 0
+        self.compute_waited = 0
         self.waited_for: list[FakeCopyStream] = []
         self.aborted = 0
         self.abort_error: Exception | None = None
@@ -65,6 +67,9 @@ class FakeCopyStream(CopyStream):
 
     def wait_for_compute(self) -> None:
         self.waited_compute += 1
+
+    def make_compute_wait(self) -> None:
+        self.compute_waited += 1
 
     def wait_for(self, previous: CopyStream) -> None:
         assert isinstance(previous, FakeCopyStream)
@@ -144,8 +149,58 @@ def test_unpinned_cpu_to_device_uses_dma() -> None:
     assert engine.config.copy_fn is ops.swap_blocks_batch
 
 
-def test_worker_shutdown_releases_region_and_runs_both_handlers() -> None:
-    """Both directions drain before the worker releases its shared region."""
+@pytest.mark.parametrize("confidential", [False, True])
+def test_cuda_runtime_disables_transfer_timing_under_cc(
+    monkeypatch: pytest.MonkeyPatch, confidential: bool
+) -> None:
+    """Event timing fails under NVIDIA Confidential Computing, so transfers are
+    not timed there."""
+    platform = MagicMock()
+    platform.is_confidential_compute.return_value = confidential
+    monkeypatch.setattr(cuda_module, "current_platform", platform)
+
+    engine = CudaRuntime().create_copy_engine(
+        device_to_cpu=True,
+        host_memory_is_pinned=True,
+        page_sizes=(512,),
+    )
+
+    assert isinstance(engine, TorchCopyEngine)
+    assert engine.config.enable_timing is not confidential
+
+
+@pytest.mark.parametrize("enable_timing", [False, True])
+def test_torch_stream_times_transfers_only_when_enabled(
+    monkeypatch: pytest.MonkeyPatch, enable_timing: bool
+) -> None:
+    """With timing disabled, the stream's events are created without timing and
+    elapsed_seconds() returns None without touching them."""
+    created: list[dict] = []
+
+    class FakeEvent:
+        def __init__(self, **kwargs) -> None:
+            created.append(kwargs)
+
+        def elapsed_time(self, other) -> float:
+            if not enable_timing:
+                raise AssertionError("elapsed_time called with timing disabled")
+            return 4.0
+
+    monkeypatch.setattr(torch, "Event", FakeEvent)
+    config = TorchEngineConfig(
+        device_module=MagicMock(),
+        copy_fn=MagicMock(),
+        enable_timing=enable_timing,
+    )
+    stream = TorchCopyEngine(config, device_to_cpu=True).new_stream()
+
+    assert created == [{"enable_timing": enable_timing}] * 2
+    expected = pytest.approx(0.004) if enable_timing else None
+    assert stream.elapsed_seconds() == expected
+
+
+def test_worker_shutdown_stops_setup_and_runs_both_handlers() -> None:
+    """Host setup stops, both directions drain, then the endpoint is released."""
     worker = CPUOffloadingWorker.__new__(CPUOffloadingWorker)
     calls: list[str] = []
 
@@ -168,24 +223,26 @@ def test_worker_shutdown_releases_region_and_runs_both_handlers() -> None:
     load_handler.shutdown.side_effect = record_load_shutdown
     expedited_load_handler.shutdown.side_effect = record_expedited_load_shutdown
 
-    def record_region_cleanup(**_: bool) -> bool:
-        calls.append("region")
-        return True
+    def record_endpoint_stop() -> None:
+        calls.append("stop")
 
-    mmap_region = MagicMock()
-    mmap_region.cleanup.side_effect = record_region_cleanup
+    def record_endpoint_cleanup() -> None:
+        calls.append("region")
+
+    endpoint = MagicMock()
+    endpoint.stop.side_effect = record_endpoint_stop
+    endpoint.cleanup.side_effect = record_endpoint_cleanup
     worker._store_handler = store_handler
     worker._load_handler = load_handler
     worker._expedited_load_handler = expedited_load_handler
-    worker._mmap_region = mmap_region
+    worker._endpoint = endpoint
 
     worker.shutdown()
 
-    assert calls == ["store", "load", "expedited_load", "region"]
+    assert calls == ["stop", "store", "load", "expedited_load", "region"]
     store_handler.shutdown.assert_called_once_with()
     load_handler.shutdown.assert_called_once_with()
-    mmap_region.cleanup.assert_called_once_with()
-    assert worker._mmap_region is None
+    endpoint.cleanup.assert_called_once_with()
 
 
 @pytest.mark.parametrize("failing_handler", ["store", "load"])
@@ -228,20 +285,19 @@ def test_worker_logs_handler_error_and_cleans_region(
     def record_region_cleanup() -> None:
         calls.append("region")
 
-    mmap_region = MagicMock()
-    mmap_region.cleanup.side_effect = record_region_cleanup
+    endpoint = MagicMock()
+    endpoint.cleanup.side_effect = record_region_cleanup
     worker._store_handler = store_handler
     worker._load_handler = load_handler
     worker._expedited_load_handler = MagicMock()
-    worker._mmap_region = mmap_region
+    worker._endpoint = endpoint
 
     with caplog_vllm.at_level(logging.ERROR, logger="vllm.v1.kv_offload.cpu.worker"):
         worker.shutdown()
 
     other = "load" if failing_handler == "store" else "store"
     getattr(worker, f"_{other}_handler").shutdown.assert_called_once_with()
-    mmap_region.cleanup.assert_called_once_with()
-    assert worker._mmap_region is None
+    endpoint.cleanup.assert_called_once_with()
     assert (
         f"Failed to shut down {failing_handler} offloading handler" in caplog_vllm.text
     )
@@ -262,7 +318,7 @@ def test_handler_shutdown_skips_transfers_after_event_sync_failure() -> None:
     handler._job_transfers = {1: MagicMock(), 2: MagicMock()}
     handler._stream_pool = [MagicMock()]
     handler._buffer_pool = [MagicMock()]
-    handler.cpu_tensors = [MagicMock()]
+    handler._fatal = None
 
     with pytest.raises(RuntimeError, match="device lost"):
         handler.shutdown()
@@ -272,7 +328,6 @@ def test_handler_shutdown_skips_transfers_after_event_sync_failure() -> None:
     assert not handler._job_transfers
     assert not handler._stream_pool
     assert not handler._buffer_pool
-    assert not handler.cpu_tensors
 
 
 def _bare_handler(device_to_cpu: bool = True):
@@ -284,6 +339,8 @@ def _bare_handler(device_to_cpu: bool = True):
     handler._stream_pool = []
     handler._buffer_pool = []
     handler._engine = FakeCopyEngine()
+    handler._fatal = None
+    handler._quarantined = []
     return handler
 
 
@@ -308,6 +365,113 @@ def _submit(handler, job_id: int) -> bool:
     )
     cpu_spec = CPULoadStoreSpec(block_ids=[0])
     return handler.transfer_async(job_id, device_ptrs, cpu_spec)
+
+
+def test_fatal_submit_error_disables_the_direction() -> None:
+    """A stalled peer is fatal, but it must not escape the worker step."""
+
+    def fail_submit(batch, num_ops):
+        raise TimeoutError("peer stalled")
+
+    handler = _submittable_handler(fail_submit)
+    stream = FakeCopyStream(fail_submit)
+    handler._stream_pool = [stream]
+
+    assert _submit(handler, 7) is True
+    assert handler.get_finished() == [
+        TransferResult(job_id=7, success=False, fatal=True)
+    ]
+    assert not handler._transfers
+    assert len(handler._quarantined) == 1
+
+    # The direction refuses new work; the memory stays alive until shutdown.
+    assert _submit(handler, 8) is False
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.shutdown()
+    assert len(handler._quarantined) == 1
+
+
+def test_fatal_poll_error_reports_fatal_and_quarantines() -> None:
+    handler = _bare_handler(device_to_cpu=False)
+    failing = MagicMock()
+    failing.job_id = 7
+    failing.failed = False
+    failing.stream.done.side_effect = TimeoutError("peer stalled")
+    queued = MagicMock()
+    queued.job_id = 8
+    queued.failed = False
+    handler._transfers = deque([failing, queued])
+    handler._job_transfers = {7: failing, 8: queued}
+
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.get_finished()
+    assert len(handler._transfers) == 2
+    assert _submit(handler, 9) is False
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.shutdown()
+    assert len(handler._transfers) == 2
+
+
+def test_fatal_wait_error_disables_the_direction() -> None:
+    handler = _bare_handler(device_to_cpu=False)
+    transfer = MagicMock()
+    transfer.failed = False
+    transfer.num_bytes = 8
+    transfer.stream.synchronize.side_effect = TimeoutError("peer stalled")
+    handler._job_transfers = {7: transfer}
+
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.wait({7})
+
+    assert transfer.failed
+    assert transfer.num_bytes == 0
+    assert _submit(handler, 8) is False
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.shutdown()
+    assert handler._job_transfers == {7: transfer}
+
+
+def test_fatal_store_direction_reports_its_jobs_failed() -> None:
+    """A store's late bytes only reach CPU memory, so its jobs can be drained."""
+    handler = _bare_handler()
+    handler._fatal = TimeoutError("peer stalled")
+    stuck = MagicMock()
+    stuck.job_id = 7
+    stuck.failed = True
+    handler._transfers = deque([stuck])
+    handler._job_transfers = {7: stuck}
+
+    assert handler.get_finished() == [
+        TransferResult(job_id=7, success=False, fatal=True)
+    ]
+    assert not handler._transfers
+    assert not handler._job_transfers
+    assert len(handler._quarantined) == 1
+
+
+def test_wait_does_not_raise_a_fatal_store() -> None:
+    handler = _bare_handler()
+    handler._fatal = TimeoutError("peer stalled")
+    transfer = MagicMock()
+    transfer.failed = False
+    transfer.num_bytes = 8
+    handler._job_transfers = {7: transfer}
+
+    handler.wait({7})
+
+    assert transfer.failed
+    assert transfer.num_bytes == 0
+
+
+def test_wait_ignores_a_fatal_for_other_handlers_jobs() -> None:
+    """The worker broadcasts wait() ids to every handler; only the one that
+    owns a matching job may raise its fatal."""
+    handler = _bare_handler()
+    handler._fatal = TimeoutError("peer stalled")
+
+    handler.wait({99})
+
+    assert handler._job_transfers == {}
 
 
 def test_submit_failure_is_not_reported_until_stream_drains() -> None:
@@ -417,33 +581,74 @@ def test_get_finished_reports_failure_when_poll_raises() -> None:
     assert handler._buffer_pool == [ready.batch]
 
 
-def test_get_finished_propagates_non_runtime_errors() -> None:
-    """Only RuntimeError, which device faults raise, becomes a failed transfer.
+def test_get_finished_succeeds_when_transfer_timing_is_unavailable() -> None:
+    """A completed transfer stays successful when only its timing fails.
 
-    Anything else, such as a missing op, must stay loud rather than silently
-    degrade the cache.
+    The elapsed time only feeds metrics. Under NVIDIA Confidential Computing,
+    vLLM replaces torch.Event (conf_compute_utils.install) and elapsed_time
+    raises, which used to mark every completed transfer as failed and drop the
+    offloaded blocks.
     """
     handler = _bare_handler()
+    ready = MagicMock()
+    ready.job_id = 4
+    ready.failed = False
+    ready.stream.done.return_value = True
+    ready.stream.elapsed_seconds.side_effect = RuntimeError(
+        "expected other to be a torch.Event object"
+    )
+    ready.num_bytes = 512
+    handler._transfers.append(ready)
+    handler._job_transfers = {4: ready}
+
+    results = handler.get_finished()
+
+    assert [(r.job_id, r.success, r.transfer_time) for r in results] == [
+        (4, True, None)
+    ]
+    assert not handler._transfers
+    assert not handler._job_transfers
+    assert handler._stream_pool == [ready.stream]
+    assert handler._buffer_pool == [ready.batch]
+
+
+def test_get_finished_contains_non_runtime_errors() -> None:
+    """A fatal mechanism error disables the direction instead of escaping the step.
+
+    It is re-raised on shutdown with the memory kept alive.
+    """
+    handler = _bare_handler(device_to_cpu=False)
     broken = MagicMock()
     broken.job_id = 5
+    broken.failed = False
     broken.stream.done.side_effect = AttributeError("no such op")
     handler._transfers.append(broken)
 
     with pytest.raises(AttributeError, match="no such op"):
         handler.get_finished()
+    assert handler._transfers
+    assert _submit(handler, 6) is False
+    with pytest.raises(AttributeError, match="no such op"):
+        handler.shutdown()
+    assert handler._transfers
 
 
-def test_submit_propagates_non_runtime_errors() -> None:
+def test_submit_contains_non_runtime_errors() -> None:
     def bad_submit(batch, num_ops):
         raise AttributeError("no such op")
 
-    handler = _submittable_handler(bad_submit)
+    handler = _submittable_handler(bad_submit, device_to_cpu=False)
     stream = FakeCopyStream(bad_submit)
     handler._stream_pool = [stream]
 
-    with pytest.raises(AttributeError, match="no such op"):
-        _submit(handler, 7)
+    assert _submit(handler, 7) is True
     assert stream.aborted == 0
+    with pytest.raises(AttributeError, match="no such op"):
+        handler.get_finished()
+    assert _submit(handler, 8) is False
+    with pytest.raises(AttributeError, match="no such op"):
+        handler.shutdown()
+    assert handler._transfers
 
 
 def test_wait_failure_is_reported_by_the_next_poll() -> None:
@@ -493,23 +698,23 @@ def test_worker_syncs_before_cleanup_after_handler_failure(
         calls.append("region")
 
     monkeypatch.setattr(torch.accelerator, "synchronize", record_device_sync)
-    mmap_region = MagicMock()
-    mmap_region.cleanup.side_effect = record_region_cleanup
+    endpoint = MagicMock()
+    endpoint.cleanup.side_effect = record_region_cleanup
     worker._store_handler = store_handler
     worker._load_handler = load_handler
     worker._expedited_load_handler = MagicMock()
-    worker._mmap_region = mmap_region
+    worker._endpoint = endpoint
 
     with caplog_vllm.at_level(logging.WARNING, logger="vllm.v1.kv_offload.cpu.worker"):
         worker.shutdown()
 
     assert calls == ["sync", "region"]
-    mmap_region.cleanup.assert_called_once_with()
+    endpoint.cleanup.assert_called_once_with()
     if device_sync_fails:
-        assert "Device sync before mmap cleanup failed" in caplog_vllm.text
+        assert "Device sync before CPU offload cleanup failed" in caplog_vllm.text
 
 
-def test_worker_keeps_region_mapped_when_shutdown_is_fatal(
+def test_worker_keeps_endpoint_alive_when_shutdown_is_fatal(
     caplog_vllm, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A mechanism that gave up on a transfer may still touch host memory."""
@@ -519,8 +724,8 @@ def test_worker_keeps_region_mapped_when_shutdown_is_fatal(
     worker._store_handler = store_handler
     worker._load_handler = MagicMock()
     worker._expedited_load_handler = MagicMock()
-    mmap_region = MagicMock()
-    worker._mmap_region = mmap_region
+    endpoint = MagicMock()
+    worker._endpoint = endpoint
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
     with (
@@ -529,8 +734,7 @@ def test_worker_keeps_region_mapped_when_shutdown_is_fatal(
     ):
         worker.shutdown()
 
-    mmap_region.cleanup.assert_not_called()
-    assert worker._mmap_region is mmap_region
+    endpoint.cleanup.assert_not_called()
     assert "could not quiesce a transfer" in caplog_vllm.text
 
 
@@ -614,12 +818,13 @@ def test_transfer(
             registrar=get_device_runtime(),
         )
 
-    worker = CPUOffloadingWorker(
+    endpoint = LocalCPUEndpoint(
         kv_caches=kv_caches,
         blocks_per_chunk=blocks_per_chunk,
         num_cpu_chunks=num_cpu_chunks,
         mmap_region=mmap_region,
     )
+    worker = CPUOffloadingWorker(endpoint=endpoint)
     if mmap_region is not None:
         assert mmap_region.is_pinned
 
@@ -657,7 +862,7 @@ def test_transfer(
 
     # collect gpu and cpu tensor lists for verification
     gpu_tensors = [t.tensor for t in kv_caches.tensors]
-    cpu_tensors = handler.cpu_tensors
+    cpu_tensors = endpoint._cpu_tensors
 
     # randomize all tensors before transfer
     for tensor in gpu_tensors:
@@ -688,11 +893,15 @@ def test_transfer(
                 len(gpu_blocks)
                 * sum([x.page_size_bytes for x in handler.layer_refs_per_group[0]])
             )
-            # a successful CPU transfer always reports its duration
             transfer_time = finished[0].transfer_time
-            assert transfer_time is not None
-            assert transfer_time > 0
-            assert transfer_time < (time.time() - start_time)
+            if current_platform.is_confidential_compute():
+                # transfers are not timed under Confidential Computing
+                assert transfer_time is None
+            else:
+                # a successful CPU transfer always reports its duration
+                assert transfer_time is not None
+                assert transfer_time > 0
+                assert transfer_time < (time.time() - start_time)
             break
         time.sleep(0.1)
 
@@ -793,11 +1002,12 @@ def test_transfer_multi_group(
         tensors=kv_cache_tensors, group_data_refs=kv_cache_groups_data_refs
     )
 
-    worker = CPUOffloadingWorker(
+    endpoint = LocalCPUEndpoint(
         kv_caches=canonical_kv_caches,
         blocks_per_chunk=blocks_per_chunk,
         num_cpu_chunks=num_cpu_chunks,
     )
+    worker = CPUOffloadingWorker(endpoint=endpoint)
 
     # group 0: aligned, group 1: empty, group 2: unaligned on CPU->GPU
     group_sizes_in_cpu_chunks = [num_mappings_per_group, 0, num_mappings_per_group]
@@ -883,7 +1093,7 @@ def test_transfer_multi_group(
 
     # collect gpu and cpu tensor lists for verification
     gpu_tensors = [t.tensor for t in canonical_kv_caches.tensors]
-    cpu_tensors = handler.cpu_tensors
+    cpu_tensors = endpoint._cpu_tensors
 
     # randomize all tensors before transfer
     for tensor in gpu_tensors:
@@ -976,12 +1186,13 @@ def test_load_waits_for_pending_compute_stream_writes(default_vllm_config) -> No
             [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_size_bytes)]
         ],
     )
-    worker = CPUOffloadingWorker(
+    endpoint = LocalCPUEndpoint(
         kv_caches=kv_caches,
         blocks_per_chunk=1,
         num_cpu_chunks=num_blocks,
     )
-    worker._load_handler.cpu_tensors[0].fill_(sentinel)
+    worker = CPUOffloadingWorker(endpoint=endpoint)
+    endpoint._cpu_tensors[0].fill_(sentinel)
     expected = torch.full((page_size_bytes,), sentinel, dtype=torch.int8)
 
     try:
@@ -1050,11 +1261,12 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
             [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_size_bytes)]
         ],
     )
-    worker = CPUOffloadingWorker(
+    endpoint = LocalCPUEndpoint(
         kv_caches=kv_caches,
         blocks_per_chunk=1,
         num_cpu_chunks=num_blocks,
     )
+    worker = CPUOffloadingWorker(endpoint=endpoint)
     handler = worker._store_handler if device_to_cpu else worker._load_handler
     engine = handler._engine
     assert isinstance(engine, TorchCopyEngine)

@@ -29,9 +29,11 @@ from vllm.model_executor.kernels.linear.fp8.cutlass import (
 )
 from vllm.model_executor.kernels.linear.fp8.flashinfer import (
     FlashInferFp8LinearKernel,
+    FlashInferTrtllmFp8BlockLinearKernel,
 )
 from vllm.model_executor.kernels.linear.fp8.pytorch import (
     PerTensorTorchFp8LinearKernel,
+    RowWiseTorchFp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.int8.base import (
     Int8LinearKernel,
@@ -70,7 +72,9 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
@@ -80,6 +84,7 @@ from vllm.platforms import current_platform
 SUPPORTING = {
     CutlassFp8LinearKernel,
     CutlassFp8BlockLinearKernel,
+    FlashInferTrtllmFp8BlockLinearKernel,
     FlashInferFp8LinearKernel,
     FlashInferCuteDslNvFp4LinearKernel,
     FlashInferCutlassNvFp4LinearKernel,
@@ -143,6 +148,23 @@ def _probe(cls: type):
             out_dtype=torch.bfloat16,
         )
     return obj
+
+
+def test_rowwise_torch_fp8_dynamic_token_contract_is_aiter_independent():
+    kernel = RowWiseTorchFp8LinearKernel.__new__(RowWiseTorchFp8LinearKernel)
+    kernel.config = Fp8LinearLayerConfig(
+        weight_quant_key=kFp8StaticChannelSym,
+        activation_quant_key=kFp8DynamicTokenSym,
+        weight_shape=(16, 16),
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+    )
+
+    assert not hasattr(kernel, "quant_fp8")
+    assert kernel.input_quant_key() == kFp8DynamicTokenSym
+
+    kernel.config.activation_quant_key = kFp8StaticTensorSym
+    assert kernel.input_quant_key() is None
 
 
 def _resolved_apply_weights(cls: type):
