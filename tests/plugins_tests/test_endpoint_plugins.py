@@ -28,6 +28,7 @@ import httpx
 import pytest
 import uvicorn
 from fastapi import APIRouter, FastAPI, Request
+from fastapi.routing import APIRoute
 from packaging.version import Version
 from starlette.datastructures import State
 from vllm_add_dummy_endpoint_plugin import DummyAdminEndpointPlugin
@@ -37,6 +38,11 @@ from vllm.config import VllmConfig
 from vllm.entrypoints.common.cli_args import (
     make_arg_parser,
     validate_parsed_serve_args,
+)
+from vllm.entrypoints.launchers.api_server.route_audience import (
+    RouteAudience,
+    get_route_audience,
+    validate_route_audiences,
 )
 from vllm.entrypoints.launchers.app import build_app
 from vllm.entrypoints.launchers.launcher import (
@@ -270,6 +276,10 @@ async def test_endpoint_plugin_override_preserves_hook_and_schema(
     )
     app = build_app(args, supported_tasks=())
 
+    # A replacement without a declaration must not inherit the original audience.
+    with pytest.raises(ValueError, match=path):
+        validate_route_audiences(app)
+
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get(path, params={"plugin_arg": "plugin"})
@@ -309,7 +319,7 @@ async def test_endpoint_plugin_override_preserves_other_methods(
         return {"served_by": "plugin"}
 
     app = FastAPI()
-    app.include_router(core)
+    RouteAudience.PUBLIC.include_router(app, core)
     original_route = app.routes[-1]
     monkeypatch.setattr(
         "vllm.plugins.load_endpoint_plugins",
@@ -328,6 +338,14 @@ async def test_endpoint_plugin_override_preserves_other_methods(
     assert post_response.status_code == 201
     assert post_response.json() == {"value": 7}
     assert invalid_response.status_code == 422
+    assert {
+        method: get_route_audience(route)
+        for route in app.routes
+        if isinstance(route, APIRoute) and route.path == "/shared"
+        for method in route.methods
+    } == {"GET": RouteAudience.OPERATOR, "POST": RouteAudience.PUBLIC}
+    assert isinstance(original_route, APIRoute)
+    assert isinstance(core.routes[0], APIRoute)
     assert original_route.methods == {"GET", "POST"}
     assert core.routes[0].methods == {"GET", "POST"}
     operations = app.openapi()["paths"]["/shared"]
@@ -431,9 +449,11 @@ async def test_endpoint_plugin_end_to_end(monkeypatch: pytest.MonkeyPatch):
     args = _build_args()
     app = build_app(args, supported_tasks=())
 
+    validate_route_audiences(app)
     assert len(app.state.endpoint_plugins) == 1
     assert any(
-        getattr(route, "path", None) == "/v1/admin/scheduler_config"
+        get_route_audience(route) == RouteAudience.OPERATOR
+        and getattr(route, "path", None) == "/v1/admin/scheduler_config"
         for route in app.routes
     )
 

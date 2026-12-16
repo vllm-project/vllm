@@ -27,6 +27,10 @@ class EndpointPlugin(Protocol):
 - `attach_router`: registers routes on `app`
 - `init_state`: initializes per app state the routes read at request time
 
+Declare who should call each route. Set `route_audience` on the plugin for a single audience. For a plugin with several audiences, wrap each group of registrations in a block such as `with RouteAudience.SERVICE.register(app):`. Use `PUBLIC` for client requests, `HEALTH` for probes, `SERVICE` for trusted services, `OPERATOR` for administrative or training controls and `DEV` for development tools.
+
+In plugin tests, call `validate_route_audiences(app)` from `vllm.entrypoints.launchers.api_server.route_audience` after `build_app`. It rejects missing or invalid declarations, including on routes that override existing operations. Existing plugins still load without a declaration. Audiences describe intended callers and do not enforce access control.
+
 ## The two phase lifecycle
 
 Routes are registered before the engine exists. This means the interface has to expose two hooks that run at two different points in server startup:
@@ -57,9 +61,11 @@ This minimal example omits the `None` check from the previous section for brevit
 
 ```python
 from fastapi import FastAPI, Request
+from vllm.entrypoints.launchers.api_server.route_audience import RouteAudience
 
 
 class MyAdminEndpointPlugin:
+    route_audience = RouteAudience.OPERATOR
     name = "my_admin_endpoint_plugin"
     required_tasks: tuple[str, ...] | None = None
 
