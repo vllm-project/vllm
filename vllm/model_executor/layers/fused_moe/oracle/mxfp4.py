@@ -571,6 +571,10 @@ def _aiter_deferred_activation_key(
     elif config.use_mxfp4_w4a4_dsv4:
         computed_key = kMxfp4Dynamic
     elif config.activation == MoEActivation.RELU2_NO_MUL:
+        # BF16 only: the higher-precision fallback of a requested MXFP8, which
+        # VLLM_STRICT_QUANT_SCHEME forbids
+        if activation_key == kMxfp8Dynamic and not envs.VLLM_STRICT_QUANT_SCHEME:
+            return None
         computed_key = None
     elif (
         activation_key == kMxfp8Dynamic
