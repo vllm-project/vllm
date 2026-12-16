@@ -946,12 +946,21 @@ def test_flashinfer_dcp_fp8_kv_cache(vllm_runner, num_gpus_available):
                 "hf_overrides": {"num_key_value_heads": 1},
             },
         ),
+        # Hits half of a block, which is copied: the original must be evicted too.
+        (
+            "Qwen/Qwen3.5-0.8B",
+            {
+                "tensor_parallel_size": 2,
+                "decode_context_parallel_size": 2,
+                "hf_overrides": {"text_config": {"num_key_value_heads": 1}},
+            },
+        ),
         (
             "vllm-project/tiny-random-DeepseekV2ForCausalLM",
             {"prefill_context_parallel_size": 2},
         ),
     ],
-    ids=["dcp", "pcp"],
+    ids=["dcp", "dcp_hybrid", "pcp"],
 )
 def test_kv_integrity_check(monkeypatch, model: str, kwargs: dict):
     from tests.v1.e2e.general.test_kv_integrity_check import (

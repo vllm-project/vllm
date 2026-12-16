@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -66,7 +67,7 @@ class KVLoadTracker:
 
 def discard_corrupted_kv(
     kv_cache_manager: KVCacheManager,
-    request_ids: Collection[str],
+    requests: Mapping[str, Request],
     corrupted_kv: dict[str, int],
 ) -> set[str]:
     """Evict KV that changed after it was written, or was computed from such
@@ -76,10 +77,12 @@ def discard_corrupted_kv(
     (see `vllm/v1/worker/gpu/kv_integrity.py`). From there on, the request's KV
     is bad: changed, or computed from changed KV. So is the KV of any request
     holding one of those blocks, from that block on.
+
+    Cached blocks that these requests do not hold can be bad too: those that a
+    partial prefix cache hit copied, and Mamba states. So everything cached for
+    the requests' tokens from there on is evicted.
     """
-    if not (
-        corrupted_kv := {r: p for r, p in corrupted_kv.items() if r in request_ids}
-    ):
+    if not (corrupted_kv := {r: p for r, p in corrupted_kv.items() if r in requests}):
         # Only from steps in flight when the requests were failed.
         return set()
     # HiSparse host groups have their own block pool.
@@ -89,9 +92,7 @@ def discard_corrupted_kv(
         for i, block_size in enumerate(kv_cache_manager.group_block_sizes)
         if not kv_cache_groups[i].host_resident
     ]
-    blocks = {
-        req_id: kv_cache_manager.get_blocks(req_id).blocks for req_id in request_ids
-    }
+    blocks = {req_id: kv_cache_manager.get_blocks(req_id).blocks for req_id in requests}
     # Block ID -> (request, first token position of the block) holding it.
     holders: defaultdict[int, list[tuple[str, int]]] = defaultdict(list)
     for req_id, req_blocks in blocks.items():
@@ -114,6 +115,15 @@ def discard_corrupted_kv(
                     bad_block_ids.add(block.block_id)
                     pending.extend(holders[block.block_id])
 
+    block_pool = kv_cache_manager.block_pool
+    for req_id, pos in first_bad_pos.items():
+        # Each hash covers all tokens up to the end of its hash block.
+        first_bad_hash = pos // block_pool.hash_block_size
+        for block_hash in requests[req_id].block_hashes[first_bad_hash:]:
+            for i, _ in groups:
+                while cached := block_pool.get_cached_block(block_hash, [i]):
+                    bad_block_ids.add(cached[0].block_id)
+                    kv_cache_manager.evict_blocks({cached[0].block_id})
     kv_cache_manager.evict_blocks(bad_block_ids)
     logger.error(
         "KV cache integrity check: failing %d request(s) that read KV which "
