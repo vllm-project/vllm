@@ -69,7 +69,10 @@ RUN sed -i '/mamba_ssm/d'                  requirements/test/zen.in && \
     sed -i 's/^sentence-transformers.*/sentence-transformers==5.3.0/g' requirements/test/zen.in && \
     uv pip compile requirements/test/zen.in \
        -o requirements/test/zen.txt \
-       --index-strategy unsafe-best-match --torch-backend cpu
+       --index-strategy unsafe-best-match --torch-backend cpu && \
+    # Drop the generic PyPI triton pulled in transitively (via xgrammar), so it
+    # doesn't clobber the triton-cpu wheel the base image installed.
+    sed -i '/^triton==/d' requirements/test/zen.txt
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install -r requirements/test/zen.txt --torch-backend cpu

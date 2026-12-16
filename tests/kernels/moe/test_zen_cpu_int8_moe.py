@@ -10,6 +10,7 @@ from tests.kernels.moe.test_cpu_fused_moe import (
     quantize_per_channel,
     ref_fused_moe_int8,
 )
+from tests.kernels.zentorch_utils import flush_zentorch_weight_caches
 from vllm.model_executor.kernels.linear.zentorch_utils import (
     _ZENTORCH_MOE_ACTIVATIONS,
 )
@@ -40,6 +41,11 @@ INTERMEDIATE_SIZE = 128
 BATCH_SIZE = 32
 # zentorch names its activations as strings; the experts API is enum-typed.
 ZENTORCH_ACT = [act for act in MoEActivation if act.value in _ZENTORCH_MOE_ACTIVATIONS]
+
+
+@pytest.fixture(autouse=True)
+def _fresh_zentorch_weight_caches():
+    flush_zentorch_weight_caches()
 
 
 @pytest.fixture
