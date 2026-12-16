@@ -47,9 +47,8 @@ def test_image_patcher_square_pad_still_runs_for_skinny_clamped_images():
     assert out_img.size == (MAX_IMAGE_SIZE, MAX_IMAGE_SIZE)
 
 
-def test_get_num_patches_handles_extreme_aspect_ratio():
-    """Token budgeting must remain finite for extreme-aspect inputs."""
+@pytest.mark.parametrize("size", [(60000, 30), (2 * MAX_IMAGE_SIZE, 48)])
+def test_get_num_patches_matches_output_after_resize(size):
     patcher = ImagePatcher()
-    num_patches, num_newlines = patcher.get_num_patches(60000, 30)
-    assert num_patches >= 0
-    assert num_newlines >= 0
+    _, patches, newlines = patcher(Image.new("RGB", size))
+    assert patcher.get_num_patches(*size) == (len(patches), sum(newlines))
