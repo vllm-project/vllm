@@ -16,12 +16,17 @@ from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
+    MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
 from vllm.multimodal.parse import (
@@ -105,10 +110,11 @@ class Mistral3PatchMerger(nn.Module):
         self.vision_hidden_size = vision_hidden_size
         self.spatial_merge_size = spatial_merge_size
         self.patch_size = patch_size
-        self.merging_layer = nn.Linear(
+        self.merging_layer = ReplicatedLinear(
             vision_hidden_size * self.spatial_merge_size**2,
             vision_hidden_size,
             bias=False,
+            return_bias=False,
         )
 
     def forward(
@@ -210,13 +216,6 @@ class Mistral3MultiModalProjector(nn.Module):
 
 
 class Mistral3HFEncoderInfo(PixtralHFEncoderInfo):
-    def __init__(self, hf_config: Mistral3Config, image_size: int) -> None:
-        super().__init__(hf_config)
-        self.image_size = image_size
-
-    def get_image_size(self) -> int:
-        return self.image_size
-
     def get_patch_grid_size(
         self,
         *,
@@ -449,6 +448,7 @@ class Mistral3ForConditionalGeneration(
     PixtralEncoderCudaGraphMixin,
 ):
     supports_mm_device_do_normalize = True
+    supports_tower_connector_lora = True
 
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -674,3 +674,12 @@ class Mistral3ForConditionalGeneration(
             connector="multi_modal_projector",
             tower_model="vision_tower",
         )
+
+    def get_mm_lora_token_counts(
+        self,
+        *,
+        modality: str,
+        mm_kwargs: MultiModalKwargsItem | None,
+        num_mm_embeds: int,
+    ) -> tuple[int, int]:
+        return num_mm_embeds * self.config.spatial_merge_size**2, num_mm_embeds

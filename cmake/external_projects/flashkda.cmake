@@ -13,7 +13,7 @@ else()
   FetchContent_Declare(
     flashkda
     GIT_REPOSITORY https://github.com/vllm-project/FlashKDA.git
-    GIT_TAG 9d9e928edc42475a67a523dd37814540d105f51c
+    GIT_TAG a32181e2efebb75d500912a53a98b8b2a6866e03
     GIT_PROGRESS TRUE
     GIT_SUBMODULES cutlass
   )
@@ -22,18 +22,11 @@ endif()
 FetchContent_MakeAvailable(flashkda)
 message(STATUS "FlashKDA is available at ${flashkda_SOURCE_DIR}")
 
-set(FLASH_KDA_SUPPORT_ARCHS)
-if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.0)
-  list(APPEND FLASH_KDA_SUPPORT_ARCHS "9.0a")
-endif()
-if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-  list(APPEND FLASH_KDA_SUPPORT_ARCHS "10.0f" "12.0f")
-elseif(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
-  list(APPEND FLASH_KDA_SUPPORT_ARCHS "10.0a" "10.3a" "12.0a")
-endif()
-
-cuda_archs_loose_intersection(
-  FLASH_KDA_ARCHS "${FLASH_KDA_SUPPORT_ARCHS}" "${CUDA_ARCHS}")
+cuda_archs_for_compiler(FLASH_KDA_ARCHS "${CUDA_ARCHS}"
+  12.0: 9.0a
+  12.9: 10.0a 10.3a 12.0a
+  13.0: 10.0f 12.0f # overrides 10.0a 10.3a 12.0a
+)
 
 if(FLASH_KDA_ARCHS)
   message(STATUS "FlashKDA CUDA architectures: ${FLASH_KDA_ARCHS}")
