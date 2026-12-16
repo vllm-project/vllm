@@ -2105,17 +2105,6 @@ class VllmConfig:
             )
             self.compilation_config.mode = CompilationMode.NONE
 
-        disagg = (
-            self.model_config is not None
-            and self.model_config.enable_disaggregated_quantization
-        )
-        if disagg and self.compilation_config.cudagraph_mode == CUDAGraphMode.FULL:
-            logger.warning_once(
-                "Mixed batches need piecewise graphs for disaggregated quantization. "
-                "Using FULL_AND_PIECEWISE."
-            )
-            self.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
-
         breakable_cudagraph_enabled = self._maybe_enable_breakable_cudagraph()
 
         if not breakable_cudagraph_enabled and (
@@ -2495,12 +2484,6 @@ class VllmConfig:
             all2all_backend=self.parallel_config.all2all_backend,
             data_parallel_size=effective_dp_size,
         )
-
-        # Empty split lists or attention fusion can restore FULL during setup.
-        if disagg and self.compilation_config.cudagraph_mode == CUDAGraphMode.FULL:
-            raise ValueError(
-                "Disaggregated quantization cannot replay FULL mixed batches"
-            )
 
         # final check of cudagraph mode after all possible updates
         if (

@@ -2444,7 +2444,7 @@ def test_modelopt_w8a16_fp8_keeps_fused_shard_scales(
         assert layer.weight_scale.item() == 2.0
 
 
-def test_routed_prefill_rejection():
+def test_routed_activation_rejection():
     prefix = "model.layers.0.mlp.experts"
     recipe = {"quant_algo": "W4A16_NVFP4"}
     config = _mixed_precision_config(
@@ -2458,10 +2458,10 @@ def test_routed_prefill_rejection():
         config.get_quant_method(MagicMock(spec=RoutedExperts), prefix)
 
 
-@pytest.mark.parametrize("prefill_fp4", [True, False])
+@pytest.mark.parametrize("weight_only", [True, False])
 @torch.inference_mode()
-def test_modelopt_disaggregated_prefill(prefill_fp4, dist_init, workspace_init):
-    """Interleaved prompt rows use the requested precision on the same weights."""
+def test_modelopt_disaggregated_quantization(weight_only, dist_init, workspace_init):
+    """The kernel selects one precision for the entire input on shared weights."""
     from tests.kernels.quantization.nvfp4_utils import dequantize_nvfp4_to_dtype
     from vllm._custom_ops import scaled_fp4_quant
     from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -2473,14 +2473,13 @@ def test_modelopt_disaggregated_prefill(prefill_fp4, dist_init, workspace_init):
         pytest.skip("Requires a Blackwell NVFP4 kernel")
 
     recipe = {
-        "quant_algo": "W4A16_NVFP4" if prefill_fp4 else "NVFP4",
+        "quant_algo": "W4A16_NVFP4" if weight_only else "NVFP4",
         "group_size": 16,
-        "input_quant_algo": "NVFP4" if prefill_fp4 else "BF16",
+        "input_quant_algo": "NVFP4" if weight_only else "BF16",
     }
     quant = _mixed_precision_config({"proj": recipe})
     quant.enable_disaggregated_quantization = True
     config = VllmConfig()
-    config.compilation_config.splitting_ops = []
     with set_current_vllm_config(config), torch.device("cuda"):
         layer = ReplicatedLinear(
             512,
@@ -2490,7 +2489,6 @@ def test_modelopt_disaggregated_prefill(prefill_fp4, dist_init, workspace_init):
             quant_config=quant,
             prefix="proj",
         )
-        assert "vllm::moe_forward_out" in config.compilation_config.splitting_ops
         layer.weight.random_(0, 256)
         layer.weight_scale.copy_(torch.rand(256, 32) + 0.5)
         layer.weight_scale_2.fill_(0.125)
@@ -2504,16 +2502,14 @@ def test_modelopt_disaggregated_prefill(prefill_fp4, dist_init, workspace_init):
             is_sf_linear_layout=True,
         )
         layer.quant_method.process_weights_after_loading(layer)
-        x = torch.randn(8, 512, dtype=torch.bfloat16)
-        order = torch.tensor([1, 3, 5, 7, 0, 2, 4, 6])
-        with set_forward_context(None, config, phase_order=order, num_prefill_rows=4):
+        for rows in (1, 32):
+            x = torch.randn(rows, 512, dtype=torch.bfloat16)
             result, _ = layer(x)
-        ref = x.float()
-        fp4 = slice(int(prefill_fp4), None, 2)
-        packed, scales = scaled_fp4_quant(x[fp4].contiguous(), torch.tensor(448.0))
-        ref[fp4] = dequantize_nvfp4_to_dtype(packed, scales, 448, torch.float32, "cuda")
-        expected = ref @ weight.T
-        for rows in (slice(1, None, 2), slice(None, None, 2)):
-            assert (result[rows].float() - expected[rows]).norm() < 0.01 * expected[
-                rows
-            ].norm()
+            ref = x.float()
+            if rows == 32:
+                packed, scales = scaled_fp4_quant(x, torch.tensor(448.0))
+                ref = dequantize_nvfp4_to_dtype(
+                    packed, scales, 448, torch.float32, "cuda"
+                )
+            expected = ref @ weight.T
+            assert (result.float() - expected).norm() < 0.01 * expected.norm()

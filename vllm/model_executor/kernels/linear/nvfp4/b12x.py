@@ -58,8 +58,6 @@ def _apply_b12x_nvfp4_linear(
 class B12xNvFp4LinearKernel(NvFp4LinearKernel):
     """ModelOpt NVFP4 linear through the native B12X SM120 dense GEMM."""
 
-    shared_weight_layout = "b12x_nvfp4"
-
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -180,7 +178,8 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
             in_features=packed.in_features,
             padded_in_features=packed.padded_in_features,
             out_features=packed.out_features,
-            activation_mode="a16",
+            activation_mode="auto" if self.config.shared else "a16",
+            activation_scale_available=self.config.shared,
             global_scale_kind=packed.global_scale_kind,
         )
         # A weight reload keeps the prepared plan when the shapes are unchanged.
@@ -189,7 +188,10 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
             getattr(planned, name) != value for name, value in query_fields.items()
         ):
             query, plan = plan_b12x_blockscaled(
-                blockscaled, get_current_vllm_config(), query_fields
+                blockscaled,
+                get_current_vllm_config(),
+                query_fields,
+                **({"a16_max_tokens": 8} if self.config.shared else {}),
             )
             layer.b12x_nvfp4_plan = plan
             layer.b12x_nvfp4_plan_query = query
@@ -246,7 +248,10 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
             x_2d,
             layer.b12x_nvfp4_packed_weight,
             plan=layer.b12x_nvfp4_plan,
-            required_mode="a16",
+            required_mode="any" if self.config.shared else "a16",
+            activation_global_scale=layer.input_global_scale_inv
+            if self.config.shared
+            else None,
         )
         if bias is not None:
             output = output + bias

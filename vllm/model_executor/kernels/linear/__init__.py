@@ -429,13 +429,10 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
 }
 
 
-_BackendKernel = TypeVar("_BackendKernel", bound=type)
-
-
 def _filter_kernels_by_backend(
     backend: str,
-    kernels: list[_BackendKernel],
-) -> list[_BackendKernel]:
+    kernels: list[type],
+) -> list[type]:
     """Prefer matching kernels, falling back to auto by layer type."""
     backend_kernels = _LINEAR_BACKEND_KERNEL_MAP.get(backend, set())
     filtered = [kernel for kernel in kernels if kernel in backend_kernels]
@@ -450,12 +447,12 @@ def _filter_kernels_by_backend(
 
 
 def _resolve_backend_kernels(
-    kernels: list[_BackendKernel],
+    kernels: list[type],
     layer_desc: str,
     *,
     quantization: str,
     compute_capability: int | None = None,
-) -> list[_BackendKernel]:
+) -> list[type]:
     """Apply device priorities and --linear-backend filtering to a kernel list.
 
     When the requested backend has no kernel for this layer type, fall back
@@ -1347,7 +1344,7 @@ def init_nvfp4_linear_kernel(
     current platform.
 
     Args:
-        shared: Require a shareable layout and exact activation precision.
+        shared: Let the kernel select A16 or A4 over one weight layout.
         use_a16: Weight-only (W4A16) instead of W4A4.
         act_dtype: Activation dtype of a W4A16 layer, so that BF16-only
             kernels are skipped for FP16 models. None if unknown.
@@ -1361,6 +1358,7 @@ def init_nvfp4_linear_kernel(
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeNvFp4LinearKernel()
 
+    use_a16 = use_a16 or shared
     config = NvFp4LinearLayerConfig(act_dtype=act_dtype, shared=shared)
     a16_kernels = (
         B12xNvFp4W4A16LinearKernel,
@@ -1433,25 +1431,15 @@ def init_nvfp4_linear_kernel(
     # Auto-select from registry (or --linear-backend filtered).
     platform = current_platform._enum
     possible = list(_POSSIBLE_NVFP4_KERNELS.get(platform, []))
-    if use_a16:
-        possible = [kernel for kernel in possible if kernel in a16_kernels]
-
-    activation = None if use_a16 else kNvfp4Dynamic
     if shared:
-        possible = [
-            kernel
-            for kernel in possible
-            if kernel.shared_weight_layout is not None
-            and kernel.executed_activation_key(activation) == activation
-            and (
-                linear_backend == "auto"
-                or kernel in _LINEAR_BACKEND_KERNEL_MAP[linear_backend]
-            )
-        ]
-        if not possible:
-            raise ValueError(
-                f"No shared-weight {quantization} kernel for {linear_backend}"
-            )
+        hybrid = (B12xNvFp4W4A16LinearKernel, FlashInferCuteDslNvFp4W4A16LinearKernel)
+        possible = [kernel for kernel in possible if kernel in hybrid]
+        if linear_backend != "auto":
+            allowed = _LINEAR_BACKEND_KERNEL_MAP[linear_backend]
+            if not any(kernel in allowed for kernel in possible):
+                raise ValueError(f"No shared-weight NVFP4 kernel for {linear_backend}")
+    elif use_a16:
+        possible = [kernel for kernel in possible if kernel in a16_kernels]
 
     # Apply --linear-backend filtering when set.
     possible = _resolve_backend_kernels(
@@ -1460,7 +1448,9 @@ def init_nvfp4_linear_kernel(
         quantization=quantization,
     )
 
-    kernel_cls, failure_reasons = _first_usable_kernel(possible, config, activation)
+    kernel_cls, failure_reasons = _first_usable_kernel(
+        possible, config, None if use_a16 else kNvfp4Dynamic
+    )
     if kernel_cls is not None:
         if kernel_cls is EmulationNvFp4LinearKernel and failure_reasons:
             logger.warning_once(

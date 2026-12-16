@@ -18,30 +18,11 @@ from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
     get_num_sampled_and_rejected,
-    prepare_pos_seq_lens,
     set_dummy_context,
 )
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 DEVICE = current_platform.device_type
-
-
-def test_phase_order():
-    # Decode, one-token prefill tail, speculative decode, chunked prefill, padding.
-    buffers = InputBuffers(4, 8, torch.device(DEVICE))
-    order = torch.empty(8, dtype=torch.long, device=DEVICE)
-    prepare_pos_seq_lens(
-        idx_mapping=torch.tensor([1, 0, 3, 2], device=DEVICE),
-        query_start_loc=torch.tensor([0, 1, 2, 5, 7], dtype=torch.int32, device=DEVICE),
-        num_computed_tokens=torch.tensor(
-            [4, 7, 1, 6], dtype=torch.int32, device=DEVICE
-        ),
-        pos=buffers.positions,
-        seq_lens=buffers.seq_lens,
-        prefill_offsets=torch.tensor([0, 0, 1, 1, 3], dtype=torch.int32, device=DEVICE),
-        phase_order=order,
-    )
-    assert order.tolist() == [1, 5, 6, 0, 2, 3, 4, 7]
 
 
 def test_dummy_profile_context_preserves_padded_rows():

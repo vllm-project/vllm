@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable, Hashable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import Enum
 from fnmatch import fnmatch
 from typing import Any, cast
@@ -2492,7 +2492,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             return None
 
         quant_algo = self._resolve_quant_algo(prefix)
-        prefill = None
+        input_algo = None
         if self.enable_disaggregated_quantization:
             if isinstance(layer, RoutedExperts):
                 candidates = self._quantized_layer_prefix_candidates(prefix)
@@ -2508,8 +2508,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                         f"{prefix}: experts do not support disaggregated quantization"
                     )
             elif isinstance(layer, (LinearBase, ParallelLMHead)):
-                prefill = self._resolve_layer_field(prefix, "input_quant_algo")
-        if prefill is not None and (
+                input_algo = self._resolve_layer_field(prefix, "input_quant_algo")
+        if input_algo is not None and (
             not isinstance(layer, LinearBase) or quant_algo not in LINEAR_ALGOS
         ):
             raise ValueError(
@@ -2560,7 +2560,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 return UnquantizedLinearMethod()
             _, subcfg_attr = LINEAR_ALGOS[quant_algo]
             return build_linear_method(
-                getattr(self, subcfg_attr), quant_algo, prefix, prefill
+                getattr(self, subcfg_attr), quant_algo, prefix, input_algo
             )
 
         if isinstance(layer, RoutedExperts):
@@ -3405,16 +3405,11 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.out_dtype = dtype
         self.input_dtype = dtype
         self.kernel: Any = None
-        self.prefill_spec: QuantSpec | None = None
-        self.prefill_kernel: Any = None
-
-    @property
-    def uses_disaggregated_quantization(self) -> bool:
-        return self.prefill_spec is not None
+        self.dynamic_nvfp4 = False
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        if self.prefill_spec is not None:
+        if self.dynamic_nvfp4:
             return False
         w = self.spec.weight
         return isinstance(w, QuantKey) and (
@@ -3464,33 +3459,17 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.fmt.extra_weights(layer, shapes, self.ctx, weight_loader)
 
         rt = RuntimeDtypes(
-            params_dtype if self.prefill_spec is not None else self.input_dtype,
+            params_dtype if self.dynamic_nvfp4 else self.input_dtype,
             self.out_dtype,
         )
-
-        def select(spec):
-            return select_linear_kernel(
-                spec,
-                layer,
-                rt,
-                weight_shape=self.fmt.kernel_weight_shape(layer),
-                ctx=self.ctx,
-                shared=self.prefill_spec is not None,
-            )
-
-        self.kernel = select(self.spec)
-        if self.prefill_spec is not None:
-            from .utils.phase_split import register_phase_linear
-
-            layout = self.kernel.shared_weight_layout
-            if layout is None:
-                raise ValueError(f"{layer.prefix}: no shared weight layout")
-            self.prefill_kernel = select(self.prefill_spec)
-            if self.prefill_kernel.shared_weight_layout != layout:
-                raise ValueError(
-                    f"{layer.prefix}: incompatible prefill and decode layouts"
-                )
-            register_phase_linear(layer)
+        self.kernel = select_linear_kernel(
+            self.spec,
+            layer,
+            rt,
+            weight_shape=self.fmt.kernel_weight_shape(layer),
+            ctx=self.ctx,
+            shared=self.dynamic_nvfp4,
+        )
         if self.spec.weight == kInt8Static and isinstance(
             self.kernel, MarlinLinearKernel
         ):
@@ -3498,7 +3477,9 @@ class ModelOptLinearMethod(LinearMethodBase):
             # Register it before processed tensors are attached so the daemon's
             # runtime handle has a destination in the meta model as well.
             layer.register_parameter("w_zp", marlin_make_empty(layer.weight.device))
-        if self.prefill_spec is None:
+        if self.dynamic_nvfp4:
+            layer.requires_unquantized_input = True
+        else:
             expose_input_quant_key(layer, self.kernel)
         layer.fp8_weight_only = (
             self.spec.weight == kFp8StaticTensorSym and self.spec.activation is None
@@ -3529,7 +3510,7 @@ class ModelOptLinearMethod(LinearMethodBase):
                 assert isinstance(self.kernel, MarlinLinearKernel)
                 self.kernel.w_zp_name = "w_zp"
             return
-        if self.prefill_spec is not None and self.akey is SCHEME_FOR[kNvfp4Dynamic]:
+        if self.dynamic_nvfp4:
             scale = layer.input_scale
             if not (torch.isfinite(scale) & (scale > 0)).all():
                 raise ValueError(f"{layer.prefix}: NVFP4 requires input_scale")
@@ -3557,11 +3538,7 @@ class ModelOptLinearMethod(LinearMethodBase):
             ):
                 refill_derived(layer, name, src.detach().clone())
             layer._nvfp4_group_size_for_gather = self.ctx.group_size
-        # The weight-only kernel also prepares its execution plan.
-        owner = self.kernel
-        if self.prefill_spec is not None and self.prefill_spec.activation is None:
-            owner = self.prefill_kernel
-        owner.process_weights_after_loading(layer)
+        self.kernel.process_weights_after_loading(layer)
 
     def dequantize_weight(self, layer: torch.nn.Module) -> torch.Tensor:
         """Reconstruct serialized weights for online requantization."""
@@ -3593,10 +3570,6 @@ class ModelOptLinearMethod(LinearMethodBase):
         )
 
     def apply(self, layer, x, bias=None):
-        if self.prefill_kernel is not None:
-            from .utils.phase_split import apply_phase_linear
-
-            return apply_phase_linear(layer, x, bias)
         return self.fmt.apply(
             layer,
             x,
@@ -3687,7 +3660,7 @@ def resolve(algo: str, subcfg, prefix: str):
 LINEAR_METHOD_BUILDERS: dict[str, Callable[..., LinearMethodBase]] = {}
 
 
-def prefill_quant_key(name: str) -> QuantKey | None:
+def input_quant_key(name: str) -> QuantKey | None:
     """Map ModelOpt activation aliases and vLLM activation names."""
     if name.upper() in ("BF16", "A16"):
         return None
@@ -3700,7 +3673,7 @@ def prefill_quant_key(name: str) -> QuantKey | None:
 
 
 def build_linear_method(
-    config, algo: str, prefix: str, prefill: str | None = None
+    config, algo: str, prefix: str, input_algo: str | None = None
 ) -> LinearMethodBase:
     """Construct the linear method for `algo`.
 
@@ -3715,12 +3688,17 @@ def build_linear_method(
         return builder(config, prefix)
     spec, ctx, format_scheme = resolve(algo, config, prefix)
     method = ModelOptLinearMethod(spec, ctx, format_scheme)
-    if prefill is not None:
-        key = prefill_quant_key(prefill)
+    if input_algo is not None:
+        key = input_quant_key(input_algo)
         if key != spec.activation:
-            method.prefill_spec = replace(spec, activation=key)
-            if key is not None:
-                method.akey = SCHEME_FOR[key]
-            if key == kNvfp4Dynamic and method.fmt is _DROP_INPUT_SCALE:
-                method.fmt = FormatScheme()
+            if spec.weight != kNvfp4Static or {key, spec.activation} != {
+                None,
+                kNvfp4Dynamic,
+            }:
+                raise ValueError(
+                    f"{prefix}: unsupported input_quant_algo {input_algo!r} for {algo}"
+                )
+            method.dynamic_nvfp4 = True
+            method.akey = SCHEME_FOR[kNvfp4Dynamic]
+            method.fmt = FormatScheme()
     return method

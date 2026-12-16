@@ -26,13 +26,40 @@ from vllm.utils.flashinfer import (
     has_flashinfer_bf16_fp4,
 )
 
-from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
+from .base import NVFP4_A16_MAX_TOKENS, NvFp4LinearKernel, NvFp4LinearLayerConfig
+
+
+# Keep the row-count decision opaque to torch.compile for dynamic M.
+@torch.library.custom_op("vllm::cutedsl_dynamic_nvfp4", mutates_args=())
+def _cutedsl_dynamic_nvfp4(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    global_scale: torch.Tensor,
+    input_scale_inv: torch.Tensor,
+    alpha: torch.Tensor,
+) -> torch.Tensor:
+    if x.shape[0] <= NVFP4_A16_MAX_TOKENS:
+        from vllm.utils.flashinfer import flashinfer_mm_bf16_fp4
+
+        return flashinfer_mm_bf16_fp4(x, weight, scale, global_scale)
+
+    packed, scales = scaled_fp4_quant(x, input_scale_inv, is_sf_swizzled_layout=True)
+    # View the SM100 W4A16 descriptor as swizzled E4M3 rows.
+    cols = weight.shape[1] // 8
+    scale = scale.as_strided((scale.numel() // cols, cols), (cols, 1))
+    return flashinfer_scaled_fp4_mm(
+        packed, weight, scales, scale, alpha, x.dtype, backend="cute-dsl"
+    )
+
+
+@_cutedsl_dynamic_nvfp4.register_fake
+def _cutedsl_dynamic_nvfp4_fake(x, weight, scale, global_scale, input_scale_inv, alpha):
+    return x.new_empty((x.shape[0], weight.shape[0]))
 
 
 class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
     """BF16 x NVFP4 GEMM via FlashInfer's CuTe-DSL backend."""
-
-    shared_weight_layout = "cutedsl_nvfp4"
 
     @classmethod
     def is_supported(
@@ -112,12 +139,22 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 
         from vllm.utils.flashinfer import flashinfer_mm_bf16_fp4
 
-        out = flashinfer_mm_bf16_fp4(
-            x_2d,
-            layer.weight,
-            layer.weight_scale,
-            layer.weight_global_scale,
-        )
+        if self.config.shared:
+            out = _cutedsl_dynamic_nvfp4(
+                x_2d,
+                layer.weight,
+                layer.weight_scale,
+                layer.weight_global_scale,
+                layer.input_global_scale_inv,
+                layer.alpha,
+            )
+        else:
+            out = flashinfer_mm_bf16_fp4(
+                x_2d,
+                layer.weight,
+                layer.weight_scale,
+                layer.weight_global_scale,
+            )
         out = slice_nvfp4_output(out, output_size)
         if bias is not None:
             out = out + bias
@@ -126,8 +163,6 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 
 class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's cutedsl backend."""
-
-    shared_weight_layout = "cutedsl_nvfp4"
 
     def input_quant_key(self) -> QuantKey | None:
         return kNvfp4Dynamic
@@ -165,16 +200,11 @@ class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
         output_size = layer.output_size_per_partition
         qa = self.prepare_input(layer, x)
 
-        scale = layer.weight_scale
-        if scale.ndim == 6:
-            # Undo the SM100 decode descriptor view without copying its storage.
-            cols = layer.weight.shape[1] // 8
-            scale = scale.as_strided((scale.numel() // cols, cols), (cols, 1))
         out = flashinfer_scaled_fp4_mm(
             qa.data,
             layer.weight,
             qa.scale,
-            scale,
+            layer.weight_scale,
             layer.alpha,
             qa.orig_dtype,
             backend="cute-dsl",

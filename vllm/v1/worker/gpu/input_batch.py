@@ -107,9 +107,6 @@ class InputBatch:
     # [num_reqs] per-request prompt length, only populated for R-SWA.
     prompt_lens: torch.Tensor | None
 
-    phase_order: torch.Tensor | None = None
-    num_prefill_rows: int = 0
-
     # [num_reqs] only populated for non-dummy pipeline-parallel batches.
     max_seq_len_np: np.ndarray | None = None
 
@@ -390,9 +387,6 @@ def _prepare_pos_seq_lens_kernel(
     query_start_loc_ptr,
     num_computed_tokens_ptr,
     max_num_reqs,
-    prefill_offsets_ptr,
-    phase_order_ptr,
-    num_tokens_padded,
     BLOCK_SIZE: tl.constexpr,
 ):
     req_id = tl.program_id(0)
@@ -403,11 +397,6 @@ def _prepare_pos_seq_lens_kernel(
             block = i + tl.arange(0, BLOCK_SIZE)
             mask = block < max_num_reqs
             tl.store(seq_lens_ptr + block, 0, mask=mask)
-        if phase_order_ptr is not None:
-            end = tl.load(query_start_loc_ptr + num_reqs)
-            for i in tl.range(end, num_tokens_padded, BLOCK_SIZE):
-                block = i + tl.arange(0, BLOCK_SIZE)
-                tl.store(phase_order_ptr + block, block, mask=block < num_tokens_padded)
         return
 
     req_state_idx = tl.load(idx_mapping_ptr + req_id)
@@ -420,22 +409,11 @@ def _prepare_pos_seq_lens_kernel(
     seq_len = num_computed_tokens + query_len
     tl.store(seq_lens_ptr + req_id, seq_len)
 
-    if phase_order_ptr is not None:
-        prefix = tl.load(prefill_offsets_ptr + req_id)
-        next_prefix = tl.load(prefill_offsets_ptr + req_id + 1)
-        total = tl.load(prefill_offsets_ptr + num_reqs)
     for i in tl.range(0, query_len, BLOCK_SIZE):
         block = i + tl.arange(0, BLOCK_SIZE)
         mask = block < query_len
         pos = num_computed_tokens + block
         tl.store(pos_ptr + start + block, pos, mask=mask)
-        if phase_order_ptr is not None:
-            # Decode rows follow all prefills. Use actual GPU query starts
-            # because adaptive verification can redistribute draft rows.
-            target = tl.where(
-                block < next_prefix - prefix, prefix, total + start - next_prefix
-            )
-            tl.store(phase_order_ptr + target + block, start + block, mask=mask)
 
 
 def prepare_pos_seq_lens(
@@ -444,8 +422,6 @@ def prepare_pos_seq_lens(
     num_computed_tokens: torch.Tensor,
     pos: torch.Tensor,
     seq_lens: torch.Tensor,
-    prefill_offsets: torch.Tensor | None = None,
-    phase_order: torch.Tensor | None = None,
 ) -> None:
     num_reqs = idx_mapping.shape[0]
     # NOTE(woosuk): We do +1 because the last thread block is used
@@ -457,9 +433,6 @@ def prepare_pos_seq_lens(
         query_start_loc,
         num_computed_tokens,
         seq_lens.shape[0],
-        prefill_offsets,
-        phase_order,
-        phase_order.shape[0] if phase_order is not None else 0,
         BLOCK_SIZE=1024,
     )
 

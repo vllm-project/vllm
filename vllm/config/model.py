@@ -305,9 +305,8 @@ class ModelConfig:
     Auto-populated from the matching online shorthand when `quantization` is
     one of the values in `ONLINE_QUANT_SHORTHAND_NAMES`."""
     enable_disaggregated_quantization: bool = False
-    """Allow supported layers to use the checkpoint's input_quant_algo for
-    prefill rows only. Decode keeps the quant_algo format. This can reduce
-    accuracy. Checkpoint metadata cannot enable this option."""
+    """Allow kernels to select activation precision by input size when the
+    checkpoint specifies input_quant_algo. This can reduce accuracy."""
     allow_deprecated_quantization: bool = False
     """Whether to allow deprecated quantization methods."""
     enforce_eager: bool = False
@@ -1505,19 +1504,13 @@ class ModelConfig:
         if self.quantization is not None:
             self.quantization = cast(me_quant.QuantizationMethods, self.quantization)
 
-        # Parse quantization method from the HF model config, if available.
         if self.enable_disaggregated_quantization:
-            if (
-                self.runner_type != "generate"
-                or current_platform.uses_standalone_cpu_model_runner()
-            ):
-                raise ValueError(
-                    "Disaggregated quantization requires the GPU generation runner"
-                )
             logger.warning(
-                "Disaggregated quantization can reduce accuracy. Supported layers "
-                "use the model provider's input_quant_algo for prefill only."
+                "Disaggregated quantization can reduce accuracy. Kernels may use "
+                "the model provider's input_quant_algo depending on input size."
             )
+
+        # Parse quantization method from the HF model config, if available.
         quant_cfg = self.model_arch_config.quantization_config
 
         if quant_cfg is not None:
@@ -1751,10 +1744,6 @@ class ModelConfig:
             )
 
         prefill_context_parallel_size = parallel_config.prefill_context_parallel_size
-        if prefill_context_parallel_size > 1 and self.enable_disaggregated_quantization:
-            raise ValueError(
-                "Prefill context parallelism precludes disaggregated quantization"
-            )
         decode_context_parallel_size = parallel_config.decode_context_parallel_size
         if (
             decode_context_parallel_size > prefill_context_parallel_size

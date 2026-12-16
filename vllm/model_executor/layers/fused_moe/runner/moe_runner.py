@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, cast
 import torch
 import torch.nn.functional as F
 
-from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.parallel import ExpertPlacementStrategy
 from vllm.distributed import (
@@ -235,37 +234,6 @@ def _unpack(
         return (None, result)
 
 
-@eager_break_during_capture
-def _moe_forward_out(
-    hidden_states: torch.Tensor,
-    router_logits: torch.Tensor,
-    shared_experts_input: torch.Tensor | None,
-    input_ids: torch.Tensor | None,
-    layer_name: _layer_name_type,
-    out: torch.Tensor,
-    shared_out: torch.Tensor | None,
-) -> None:
-    layer = get_layer_from_name(_resolve_layer_name(layer_name))
-    shared, routed = _unpack(
-        layer._forward_impl(
-            hidden_states, router_logits, shared_experts_input, input_ids
-        )
-    )
-    out.copy_(cast(torch.Tensor, routed))
-    if shared_out is not None:
-        assert shared is not None
-        shared_out.copy_(shared)
-
-
-direct_register_custom_op(
-    op_name="moe_forward_out",
-    op_func=_moe_forward_out,
-    mutates_args=["out", "shared_out"],
-    fake_impl=lambda *args: None,
-    tags=(torch.Tag.needs_exact_strides,),
-)
-
-
 class MoERunner(MoERunnerInterface):
     """Standard MoE runner implementation for executing Mixture of Experts layers.
 
@@ -349,27 +317,7 @@ class MoERunner(MoERunnerInterface):
         for name in self.routed_experts.load_weights(weights):
             yield f"routed_experts.{name}"
 
-    def _forward_with_out(self, *args):
-        # Allocate in traced code so subsequent graph segments read stable addresses.
-        if self._shared_experts is not None:
-            shared, routed = _moe_forward_shared_fake(*args)
-            torch.ops.vllm.moe_forward_out(*args[:-1], routed, shared)
-            return shared, routed
-        routed = _moe_forward_fake(*args)
-        torch.ops.vllm.moe_forward_out(*args[:-1], routed, None)
-        return routed
-
     def _select_forward(self) -> Callable:
-        if any(
-            getattr(
-                getattr(module, "quant_method", None),
-                "uses_disaggregated_quantization",
-                False,
-            )
-            for module in self.modules()
-        ):
-            return self._forward_with_out
-
         if current_platform.is_tpu():
             # TODO: Once the OOM issue for the TPU backend is resolved, we
             # will switch to using the moe_forward custom op.
