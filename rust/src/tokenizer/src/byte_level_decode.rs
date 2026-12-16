@@ -49,19 +49,7 @@ pub fn decode_byte_level<'a, I: IntoIterator<Item = &'a str>>(tokens: I) -> Vec<
     let (lower, _) = iter.size_hint();
     let mut bytes: Vec<u8> = Vec::with_capacity(lower.saturating_mul(4));
     for token in iter {
-        let start = bytes.len();
-        for c in token.chars() {
-            if let Some(&Some(b)) = CHAR_TO_BYTE.get(c as usize) {
-                bytes.push(b);
-            } else {
-                // As in HF, a token with any non-GPT2 codepoint is raw text and
-                // passes through whole: DeepSeek's U+FF5C and U+2581, or raw
-                // characters in added tokens (e.g. `\n</parameter>`).
-                bytes.truncate(start);
-                bytes.extend_from_slice(token.as_bytes());
-                break;
-            }
-        }
+        push_token_bytes(token, &mut bytes);
     }
     bytes
 }
@@ -99,6 +87,30 @@ impl ByteLevelTable {
             return None;
         };
         Some(&self.bytes[start as usize..end as usize])
+    }
+}
+
+/// Return the raw bytes of one byte-level encoded token string.
+pub fn byte_level_token_bytes(token: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(token.len());
+    push_token_bytes(token, &mut bytes);
+    bytes
+}
+
+/// Append the raw bytes of one byte-level encoded token string to `bytes`.
+fn push_token_bytes(token: &str, bytes: &mut Vec<u8>) {
+    let start = bytes.len();
+    for c in token.chars() {
+        if let Some(&Some(b)) = CHAR_TO_BYTE.get(c as usize) {
+            bytes.push(b);
+        } else {
+            // As in HF, a token with any non-GPT2 codepoint is raw text and
+            // passes through whole: DeepSeek's U+FF5C and U+2581, or raw
+            // characters in added tokens (e.g. `\n</parameter>`).
+            bytes.truncate(start);
+            bytes.extend_from_slice(token.as_bytes());
+            break;
+        }
     }
 }
 
