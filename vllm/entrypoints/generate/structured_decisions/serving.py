@@ -53,13 +53,16 @@ def parse_questions(
         if spec.type == "box":
             questions.append(BoxQuestion.parse(qid, spec.instructions, spec.criteria))
             continue
+        max_options = limits.max_options
+        if spec.type == "score" and limits.max_score_levels is not None:
+            max_options = min(max_options, limits.max_score_levels)
         questions.append(
             build_question(
                 qid,
                 spec.type,
                 spec.instructions,
                 spec.criteria,
-                limits.max_options,
+                max_options,
                 labeled=limits.labeled,
                 question_types=question_types,
             )

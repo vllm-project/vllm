@@ -445,6 +445,14 @@ class KernelConfig:
     models, hardware and parallel layouts support it is model-specific; an
     unsupported deployment is refused at startup."""
 
+    monokernel_tp_experts: bool = False
+    """Ergo on ROCm with `monokernel`: run the routed experts tensor-parallel
+    inside the launch (every rank works every picked expert on its slice of the
+    weights) instead of expert-parallel, at the decode widths of at most 15
+    tokens. This evens out the ranks' expert work, at the cost of a second,
+    sliced copy of the routed experts on every rank, taken from the KV cache:
+    their size divided by the TP size, about 67 GiB a GPU for Ergo at TP8."""
+
     amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
     """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see
     `AmdKernelsConfig`."""
