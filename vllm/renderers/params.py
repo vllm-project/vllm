@@ -47,7 +47,7 @@ def merge_kwargs(
     *,
     unset_values: tuple[object, ...] = (None, "auto"),
 ) -> dict[str, Any]:
-    """Merge overrides into defaults, ignoring unset values."""
+    """Merge overrides into defaults, ignoring unset values in overrides only."""
     if defaults is None:
         defaults = {}
     if overrides is None:

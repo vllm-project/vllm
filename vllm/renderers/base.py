@@ -624,7 +624,7 @@ class BaseRenderer(ABC, Generic[_T]):
         template_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> ChatParams:
-        """Resolve request reasoning effort and apply startup defaults."""
+        """Filter unset request kwargs, resolve reasoning effort, and apply defaults."""
         config = template_config or self.chat_template_config
         # Entrypoints pass request kwargs through. The renderer filters out
         # None and "auto" before merging defaults. Even without defaults,
