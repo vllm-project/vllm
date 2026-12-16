@@ -407,11 +407,14 @@ Connections that fail (ZMQ socket errors, handshake failures) are handled gracef
 A consumer transfer ID from `remote_prefiller` or `remote_kv_source` identifies
 one live engine request per peer per engine. The P2P tier rejects a second live
 request that reuses the same `(peer, kv_request_id)` pair in that engine.
-Non-streaming API callers receive an HTTP 400 validation error; streaming
-callers receive an error event. The ID may be reused after its owning request
-finishes or is aborted. Callers, routers, and proxies must assign a distinct
-`kv_request_id` to every concurrent engine request, including requests produced
-by prompt or sampling fan-out.
+If session creation fails, the request does not reserve the ID. Otherwise,
+the ID is available again after its owner finishes or is aborted.
+
+Multi-prompt `/v1/completions`, `/v1/chat/completions/batch`, and `n > 1` on
+`/v1/completions` or `/v1/chat/completions` share the ID across child requests.
+A conflict now fails the whole API request (HTTP 400 for non-streaming
+requests or an error event for an open stream). Send separate requests with
+`n=1` and [distinct transfer IDs](../features/kv_offloading_usage.md#orchestration-layer-protocol).
 
 **Recommendations:**
 

@@ -43,6 +43,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
     collect_finished_decode_states,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -2088,7 +2089,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 # Untracked request (offloading never started): no in-flight
                 # jobs, nothing was deferred, so finalize immediately.
                 req_context = _create_req_context(request)
-                self.manager.on_new_request(req_context)
+                try:
+                    self.manager.on_new_request(req_context)
+                except VLLMValidationError:
+                    # Rejected admission leaves no manager state to finalize.
+                    return False, None
                 self.manager.on_request_finished(req_context)
                 return False, None
 

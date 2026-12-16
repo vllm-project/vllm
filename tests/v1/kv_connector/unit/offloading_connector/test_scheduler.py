@@ -545,6 +545,8 @@ def test_duplicate_p2p_source_rejected_through_offloading_scheduler():
     with pytest.raises(VLLMValidationError, match="already in use"):
         scheduler.on_new_request(second)
 
+    # Finishing an untracked request must not re-raise or finish the owner.
+    assert scheduler.request_finished(second, ()) == (False, None)
     assert first.request_id in scheduler._req_status
     assert second.request_id not in scheduler._req_status
     assert p2p._source_owners == {(peer_id, "shared"): first.request_id}

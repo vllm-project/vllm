@@ -501,34 +501,24 @@ class TestSourceOwnership:
             ("peer-b:2", "shared"): "second",
         }
 
-    def test_session_admission_failure_preserves_owner(self, monkeypatch):
-        monkeypatch.setenv("VLLM_P2P_MAX_PEERS", "1")
-        import vllm.envs
-
-        vllm.envs.__dict__.pop("VLLM_P2P_MAX_PEERS", None)
-        mgr = _make_manager()
-        mgr._sessions["existing:1"] = _FakeSession(peer_id="existing:1")
-        params = _remote_kv_source_kv_params(
-            remote_host="other", remote_port=2, kv_request_id="shared"
-        )
-
+    def test_session_finish_error_does_not_block_reuse(self, monkeypatch):
+        mgr, session = self._manager_with_session()
+        params = _remote_kv_source_kv_params(kv_request_id="shared")
         owner = _req_context(params, req_id="owner")
         mgr.on_new_request(owner)
 
-        assert mgr._source_owners == {("other:2", "shared"): "owner"}
-        assert mgr._failed_req_ids == {owner.req_id}
+        def fail_finish(kv_request_id, *, notify_peer):
+            raise RuntimeError("finish failed")
 
-        conflict = _req_context(params, req_id="conflict")
-        with pytest.raises(VLLMValidationError, match="already in use"):
-            mgr.on_new_request(conflict)
+        with monkeypatch.context() as patch:
+            patch.setattr(session, "finish_request", fail_finish)
+            with pytest.raises(RuntimeError, match="finish failed"):
+                mgr.on_request_finished(owner)
 
-        mgr.on_request_finished(conflict)
-        assert mgr._source_owners == {("other:2", "shared"): "owner"}
-        assert mgr._failed_req_ids == {owner.req_id}
-
-        mgr.on_request_finished(owner)
-        assert mgr._source_owners == {}
-        assert not mgr._failed_req_ids
+        successor = _req_context(params, req_id="successor")
+        mgr.on_new_request(successor)
+        mgr.on_request_finished(successor)
+        assert session.finishes == ["shared"]
 
     def test_source_operations_require_live_owner(self):
         mgr, session = self._manager_with_session()
@@ -3237,6 +3227,7 @@ class TestSessionCapLimit:
         )
         mgr.on_new_request(ctx)
         assert "req-cap" in mgr._failed_req_ids
+        assert not mgr._source_owners
         assert mgr.lookup(OffloadKey(b"key"), ctx) is LookupResult.MISS
 
     def test_inbound_rejected_at_capacity(self, monkeypatch):
@@ -4614,7 +4605,13 @@ class TestFailedRequestIsolation:
     def test_admission_failure_does_not_revive_or_collide_after_peer_recovery(
         self, monkeypatch
     ):
-        """Peer recovery cannot revive A or allow reuse until A finishes."""
+        """5-step repro from #72478:
+        1. Request A fails session admission while peer P is unreachable.
+        2. Peer P recovers; Request B with the same kv_request_id is admitted.
+        3. Request B finishes.
+        4. Live Request A must still MISS and fail submit_load without touching P.
+        5. Request C with the same kv_request_id probes and fetches cleanly,
+           unaffected when A later finishes."""
         from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
             FetchMsg,
             LookupRespMsg,
@@ -4628,31 +4625,33 @@ class TestFailedRequestIsolation:
         )
         key = OffloadKey(b"k1")
 
-        # Peer P is unreachable when A is admitted.
+        # Step 1: Peer P unreachable when A is admitted.
         monkeypatch.setattr(mgr, "_get_or_create_session", lambda pid: None)
         ctx_a = _req_context(params, req_id="req-A")
         mgr.on_new_request(ctx_a)
         assert mgr.lookup(key, ctx_a) is LookupResult.MISS
 
-        # Peer P recovers, but A still owns the transfer ID.
+        # Step 2: Peer P recovers; Request B with same kv_request_id is admitted.
         session, conn = self._ready_session(mgr, peer)
         mgr._sessions[peer] = session
         monkeypatch.setattr(
             mgr, "_get_or_create_session", lambda pid: mgr._sessions.get(pid)
         )
         ctx_b = _req_context(params, req_id="req-B")
-        with pytest.raises(VLLMValidationError, match="already in use"):
-            mgr.on_new_request(ctx_b)
+        mgr.on_new_request(ctx_b)
+        assert mgr.lookup(key, ctx_b) is LookupResult.RETRY
+
+        # Step 3: Request B finishes.
         mgr.on_request_finished(ctx_b)
 
-        # The failed request cannot use the recovered session.
+        # Step 4: Request A is still live — must NOT revive or touch session.
         assert mgr.lookup(key, ctx_a) is LookupResult.MISS
         assert "shared" not in session._client._requests
         job_a = _job_metadata(job_id=10, keys=[key], kv_params=params, req_id="req-A")
         mgr.submit_load(job_a)
         assert list(mgr.get_finished_jobs()) == [JobResult(job_id=10, success=False)]
 
-        mgr.on_request_finished(ctx_a)
+        # Step 5: Request C is admitted, probes -> HIT, A finishes, C fetches cleanly.
         ctx_c = _req_context(params, req_id="req-C")
         mgr.on_new_request(ctx_c)
         assert mgr.lookup(key, ctx_c) is LookupResult.RETRY
@@ -4672,7 +4671,7 @@ class TestFailedRequestIsolation:
         list(mgr.get_finished_jobs())
         assert mgr.lookup(key, ctx_c) is LookupResult.HIT
 
-        # A late finish for A must not wipe C's probes.
+        # A finishing must not wipe C's probes on peer P's session.
         mgr.on_request_finished(ctx_a)
         assert mgr.lookup(key, ctx_c) is LookupResult.HIT
 

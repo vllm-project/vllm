@@ -546,7 +546,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     "by another live request for this peer.",
                     parameter=f"kv_transfer_params.{source_param}",
                 )
-            self._source_owners[owner_key] = req_context.req_id
             session = self._get_or_create_session(source.peer_id)
             if session is not None:
                 self._kv_to_req_ids.setdefault(source.kv_request_id, set()).add(
@@ -557,6 +556,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             )
             if session is None:
                 self._failed_req_ids.add(req_context.req_id)
+            else:
+                self._source_owners[owner_key] = req_context.req_id
         dest = _parse_dest(req_context.kv_transfer_params)
         if dest is not None and dest.kv_request_id:
             return SecondaryTierRequestContext(policy=OffloadPolicy.REQUEST_LEVEL)
@@ -591,7 +592,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             return
         self._failed_req_ids.discard(req_context.req_id)
         request = self._fetching.pop(req_context.req_id, None)
-        source = request.source if request is not None else None
         if req_context.abort_immediately:
             marker_source = _parse_source(req_context.kv_transfer_params)
             if marker_source is not None and not marker_source.do_probe:
@@ -603,7 +603,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                             marker_source.kv_request_id, notify_peer=True
                         )
         dest = _parse_dest(req_context.kv_transfer_params)
-        source_id = source.kv_request_id if source is not None else None
+        source_id = request.source.kv_request_id if request is not None else None
         dest_id = dest.kv_request_id if dest is not None else None
         if source_id is not None:
             source_req_ids = self._kv_to_req_ids.get(source_id)
@@ -615,27 +615,22 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             return
 
         source_session = None
-        if source is not None:
+        if request is not None:
+            source = request.source
             owner_key = (source.peer_id, source.kv_request_id)
-            source_owned = self._source_owners.get(owner_key) == req_context.req_id
-            if source_owned:
+            if self._source_owners.get(owner_key) == req_context.req_id:
+                del self._source_owners[owner_key]
                 candidate = self._sessions.get(source.peer_id)
-                if (
-                    candidate is not None
-                    and (request is None or request.session is candidate)
-                    and not self._has_active_sibling(candidate, source.kv_request_id)
-                ):
+                if candidate is not None and request.session is candidate:
                     source_session = candidate
                     # A submitted PD fetch closes its own round; symmetric
                     # consumers send their terminal via ClientRole.finish.
                     source_session.finish_request(
                         source.kv_request_id,
                         notify_peer=(
-                            not source.do_probe
-                            and not (request is not None and request.pd_fetch_submitted)
+                            not source.do_probe and not request.pd_fetch_submitted
                         ),
                     )
-                self._source_owners.pop(owner_key, None)
 
         if dest_id is not None:
             # Prefiller-side finish: identify the session via kv_request_id.
@@ -1121,19 +1116,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 session.death_reason,
                 fault_info,
             )
-
-    def _has_active_sibling(
-        self,
-        session: P2PSession,
-        kv_request_id: str,
-    ) -> bool:
-        """True if another non-failed live request uses *(session, kv_request_id)*."""
-        return any(
-            req.session is session
-            and req.source.kv_request_id == kv_request_id
-            and req_id not in self._failed_req_ids
-            for req_id, req in self._fetching.items()
-        )
 
     def _fail_requests_for_session(
         self,
