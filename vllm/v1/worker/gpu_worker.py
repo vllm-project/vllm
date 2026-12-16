@@ -1947,8 +1947,20 @@ class Worker(WorkerBase):
         # Release GPU resources held by the model runner so that memory
         # can be reclaimed when running in-process
         if model_runner := getattr(self, "model_runner", None):
-            unbind_model_loader(getattr(model_runner, "model", None))
-            model_runner.shutdown()
+            model = getattr(model_runner, "model", None)
+            unbind_model_loader(model)
+            from vllm.model_executor.layers.mooncake_engram import (
+                close_mooncake_engram_storages,
+                collect_mooncake_engram_storages,
+            )
+
+            mooncake_storages = (
+                collect_mooncake_engram_storages(model) if model is not None else ()
+            )
+            try:
+                model_runner.shutdown()
+            finally:
+                close_mooncake_engram_storages(mooncake_storages)
 
         # Finish communicator retirement before distributed shutdown. Release
         # model-runner graphs first because live graphs can block NCCL abort.
