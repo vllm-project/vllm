@@ -7,7 +7,6 @@ import numpy as np
 from fastapi.responses import JSONResponse
 
 from vllm.entrypoints.serve.engine.protocol import UsageInfo
-from vllm.logger import init_logger
 from vllm.outputs import ClassificationOutput
 
 from ..base.serving import PoolingServing
@@ -18,9 +17,6 @@ from .protocol import (
     ClassificationRequest,
     ClassificationResponse,
 )
-
-logger = init_logger(__name__)
-
 
 ClassificationServeContext: TypeAlias = PoolingServeContext[ClassificationRequest]
 
