@@ -26,14 +26,14 @@ from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
 )
 
 from .gdp_replay_reference import ReferenceTrackers
-from .utils import make_config, run_replay
+from .utils import make_config, page_cursors, run_replay
 
 HEADS, NUM_BLOCKS = 2, 12
 
 
 def _bound_trackers(num_blocks: int, conv_rows: int) -> GdpReplayTrackers:
     trackers = ReferenceTrackers()
-    trackers.bind(torch.zeros(num_blocks, conv_rows, 4))
+    trackers.bind(torch.zeros(num_blocks, conv_rows, 4), page_cursors(num_blocks))
     return trackers
 
 
@@ -214,14 +214,19 @@ def _mixer(
     )
     assert mixer.gdp_replay_trackers is not None
     if bind:
-        mixer.gdp_replay_trackers.bind(mixer.kv_cache[0])
+        mixer.gdp_replay_trackers.bind(mixer.kv_cache[0], mixer.kv_cache[5])
     return mixer
 
 
 def _bind(mixers: list[NemotronShortcutGDPMixer]) -> None:
+    """Bind as `bind_kv_cache` does: the first GDP layer's page holds the
+    cursors."""
     for mixer in mixers:
-        assert mixer.gdp_replay_trackers is not None
-        mixer.gdp_replay_trackers.bind(mixer.kv_cache[0])
+        trackers = mixer.gdp_replay_trackers
+        assert trackers is not None
+        if mixer.gdp_replay_layer == 0:
+            trackers.bind(mixer.kv_cache[0], mixer.kv_cache[5])
+        trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache[:5])
 
 
 def _replay_group(num_spec: int):

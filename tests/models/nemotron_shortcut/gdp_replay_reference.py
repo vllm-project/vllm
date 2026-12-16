@@ -59,7 +59,7 @@ class ReferenceTrackers(GdpReplayTrackers):
         num_rows: int,
         publish: PrefixCachePublish | None = None,
     ) -> None:
-        if self.base.numel() == 0 or num_rows == 0:
+        if self.capacity == 0 or num_rows == 0:
             return
         batch = min(num_rows, int(self.step_batch[0]))
         index = self.step_slots[:batch].long()
@@ -118,7 +118,7 @@ class ReferenceTrackers(GdpReplayTrackers):
         block_tables: Sequence[torch.Tensor],
         num_rows: int,
     ) -> None:
-        if self.base.numel() == 0 or num_rows == 0:
+        if self.capacity == 0 or num_rows == 0:
             return
         tables = self._group_tables(block_tables)
         for row in range(num_rows):

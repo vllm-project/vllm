@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any, cast
 
 import torch
@@ -53,19 +53,6 @@ class PrefixCachePublish:
     block_size: int
     """Tokens per mamba block: the state after (c + 1) * block_size tokens
     lives in column c."""
-
-
-def get_state_manager_block_copy_tensors(
-    forward_context: Mapping[str, Any],
-) -> list[torch.Tensor]:
-    """The per-block tensors of the model's state managers, which scheduler block
-    copies move with the KV cache pages."""
-    managers = {
-        id(layer.state_manager): layer.state_manager
-        for layer in forward_context.values()
-        if isinstance(layer, MambaBase) and layer.state_manager is not None
-    }
-    return [t for manager in managers.values() for t in manager.block_copy_tensors()]
 
 
 # 16 saturates HBM on H100/GB200 across the reqs=8..128 range in

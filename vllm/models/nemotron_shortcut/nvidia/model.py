@@ -942,7 +942,7 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SupportsRepla
             config.gdp_num_householder,
             vllm_config.num_speculative_tokens,
         )
-        # The replay page has five states, more than the shared alias lists.
+        # The replay page has six states, more than the shared alias lists.
         return cast(MambaStateShapes, shapes)
 
     @classmethod
