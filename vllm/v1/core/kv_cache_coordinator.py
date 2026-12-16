@@ -103,8 +103,6 @@ def replay_boundaries(
 class KVCacheCoordinator:
     """Coordinate the KV cache of different KV cache groups."""
 
-    enable_partial_hash_hits = False
-
     def __init__(
         self,
         kv_cache_config: KVCacheConfig,
@@ -130,6 +128,7 @@ class KVCacheCoordinator:
         )
         self.scheduler_block_size = scheduler_block_size
         self.hash_block_size = hash_block_size
+        self.enable_partial_hash_hits = False
         self._cache_hit_alignment_tokens = scheduler_block_size
 
         # 0 = keep only semantic boundaries (replay / shared-prefix); None = dense.
@@ -183,14 +182,44 @@ class KVCacheCoordinator:
             self.attention_groups
         )
 
-        self._configure_cache_hits(dcp_world_size, allow_partial_hash_hits)
+        if not enable_caching:
+            return
+
+        managers = self.single_type_managers
+        if len(managers) == 1:
+            assert hash_block_size == self.group_block_sizes[0], (
+                "UnitaryKVCacheCoordinator assumes hash_block_size == block_size"
+            )
+        else:
+            assert self.attention_groups
+            # Only cacheable groups constrain hashing. Scratch groups such as
+            # the GLM-5.3-Flash indexer tail may use a different block size.
+            for group in self.attention_groups:
+                assert group.block_size % hash_block_size == 0, (
+                    f"Group block size {group.block_size} must be divisible by "
+                    f"hash_block_size={hash_block_size}"
+                )
+            # TP needs finer hashes than the Mamba block. DCP can use equal
+            # sizes because it scales the full-attention block instead.
+            self.enable_partial_hash_hits = (
+                allow_partial_hash_hits
+                and partial_hash_hits_enabled(
+                    kv_cache_config.kv_cache_groups,
+                    hash_block_size,
+                    dcp_world_size,
+                    [type(manager) for manager in managers],
+                )
+            )
+            if self.enable_partial_hash_hits:
+                self._cache_hit_alignment_tokens = hash_block_size
+                for manager in managers:
+                    manager.cache_hit_alignment_tokens = hash_block_size
 
         # External stores use block hashes directly.
         if not enable_checkpoint_cache:
             return
 
         limited = self.limited_context_groups
-        managers = self.single_type_managers
         if len(managers) == 1 and (
             self.full_context_groups or isinstance(managers[0], SlidingWindowManager)
         ):
@@ -227,11 +256,6 @@ class KVCacheCoordinator:
             for g in (*limited, *self.full_context_groups)
             for i in g.group_ids
         )
-
-    def _configure_cache_hits(
-        self, dcp_world_size: int, allow_partial_hash_hits: bool
-    ) -> None:
-        """Set the alignment for prefix hits when prefix caching is enabled."""
 
     def get_num_blocks_to_allocate(
         self,
@@ -811,60 +835,11 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
     full attention or all attention layers use sliding window attention.
     """
 
-    def _configure_cache_hits(
-        self, dcp_world_size: int, allow_partial_hash_hits: bool
-    ) -> None:
-        (block_size,) = self.group_block_sizes
-        assert self.hash_block_size == block_size, (
-            "UnitaryKVCacheCoordinator assumes hash_block_size == block_size"
-        )
-
 
 class HybridKVCacheCoordinator(KVCacheCoordinator):
     """KV cache coordinator for hybrid models with multiple KV cache types, and
     thus multiple kv cache groups.
     """
-
-    def _configure_cache_hits(
-        self, dcp_world_size: int, allow_partial_hash_hits: bool
-    ) -> None:
-        kv_cache_config = self.kv_cache_config
-        hash_block_size = self.hash_block_size
-        # Only groups that participate in prefix caching must satisfy the
-        # divisibility constraint; groups that opt out (e.g. circular buffers
-        # such as the GLM-5.3-Flash indexer tail) are scratch and excluded.
-        cacheable_block_sizes = [
-            manager.block_size
-            for manager, group in zip(
-                self.single_type_managers, kv_cache_config.kv_cache_groups
-            )
-            if group.prefix_cacheable
-        ]
-        assert all(
-            block_size % hash_block_size == 0 for block_size in cacheable_block_sizes
-        ), (
-            "Each KV cache group's real block_size must be divisible by "
-            f"hash_block_size. block_sizes={cacheable_block_sizes}, "
-            f"hash_block_size={hash_block_size}"
-        )
-        # Fine-grained hash hits require compatible cache managers in every
-        # group. TP needs hashing finer than the Mamba block;
-        # DCP accepts equality because it scales the effective full-attention
-        # block instead.
-        self.enable_partial_hash_hits = (
-            allow_partial_hash_hits
-            and partial_hash_hits_enabled(
-                kv_cache_config.kv_cache_groups,
-                hash_block_size,
-                dcp_world_size,
-                [type(manager) for manager in self.single_type_managers],
-            )
-        )
-        if self.enable_partial_hash_hits:
-            self._cache_hit_alignment_tokens = hash_block_size
-        for manager in self.single_type_managers:
-            manager.cache_hit_alignment_tokens = self._cache_hit_alignment_tokens
-        assert self.attention_groups
 
     def get_num_cacheable_tokens(self, num_computed_tokens: int) -> int:
         """Largest finalized prefix a future cache hit could match."""
