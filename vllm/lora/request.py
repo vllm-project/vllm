@@ -41,7 +41,8 @@ class LoRARequest(
             raise ValueError(f"id must be > 0, got {self.lora_int_id}")
 
         # Ensure lora_path is not empty
-        assert self.lora_path, "lora_path cannot be empty"
+        if not self.lora_path:
+            raise ValueError("lora_path cannot be empty")
 
     @property
     def adapter_id(self):
