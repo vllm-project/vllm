@@ -66,6 +66,42 @@ pub fn decode_byte_level<'a, I: IntoIterator<Item = &'a str>>(tokens: I) -> Vec<
     bytes
 }
 
+/// The bytes each token ID decodes to, computed once so that decoding
+/// concatenates slices instead of mapping every character back to a byte.
+#[derive(Debug, Default)]
+pub(crate) struct ByteLevelTable {
+    /// Token `id` decodes to `bytes[starts[id]..starts[id + 1]]`.
+    bytes: Box<[u8]>,
+    starts: Box<[u32]>,
+}
+
+impl ByteLevelTable {
+    /// Build the table from the token string of each ID in order, `None` for
+    /// an undefined ID, which decodes to nothing.
+    pub(crate) fn new<'a>(tokens: impl IntoIterator<Item = Option<&'a str>>) -> Self {
+        let mut bytes = Vec::new();
+        let starts = std::iter::once(0)
+            .chain(tokens.into_iter().map(|token| {
+                bytes.extend(decode_byte_level(token));
+                u32::try_from(bytes.len()).expect("vocabulary bytes fit in u32")
+            }))
+            .collect();
+        Self {
+            bytes: bytes.into(),
+            starts,
+        }
+    }
+
+    /// The bytes `id` decodes to, or `None` for an ID past the table.
+    pub(crate) fn get(&self, id: u32) -> Option<&[u8]> {
+        let id = id as usize;
+        let &[start, end] = self.starts.get(id..id + 2)? else {
+            return None;
+        };
+        Some(&self.bytes[start as usize..end as usize])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

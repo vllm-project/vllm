@@ -13,7 +13,7 @@ use tokenizers::{
 };
 use tracing::{info, warn};
 
-use crate::byte_level_decode::decode_byte_level;
+use crate::byte_level_decode::{ByteLevelTable, decode_byte_level};
 use crate::hf::added_tokens::load_tokenizer_json_with_extra_tokens;
 use crate::{AddedTokens, Result, Tokenizer};
 
@@ -34,9 +34,7 @@ enum Backend {
     /// from the bytes of each token ID, computed once at load.
     FastokensByteLevel {
         tokenizer: Box<FastokensTokenizer>,
-        /// Token `id` decodes to `token_bytes[token_starts[id]..token_starts[id + 1]]`.
-        token_bytes: Box<[u8]>,
-        token_starts: Box<[u32]>,
+        table: ByteLevelTable,
     },
 }
 
@@ -58,8 +56,7 @@ fn is_byte_level_only(dec: &FastokensDecoder) -> bool {
 
 fn decode_fastokens_byte_level(
     t: &FastokensTokenizer,
-    token_bytes: &[u8],
-    token_starts: &[u32],
+    table: &ByteLevelTable,
     token_ids: &[u32],
     skip_special_tokens: bool,
 ) -> Result<String> {
@@ -68,11 +65,9 @@ fn decode_fastokens_byte_level(
         if skip_special_tokens && t.is_special_token(id) {
             continue;
         }
-        match token_starts.get(id as usize..id as usize + 2) {
-            Some(&[start, end]) => {
-                bytes.extend_from_slice(&token_bytes[start as usize..end as usize]);
-            }
-            _ => bytes.extend(decode_byte_level(t.id_to_token(id))),
+        match table.get(id) {
+            Some(token) => bytes.extend_from_slice(token),
+            None => bytes.extend(decode_byte_level(t.id_to_token(id))),
         }
     }
     Ok(String::from_utf8(bytes)
@@ -218,17 +213,10 @@ impl HuggingFaceTokenizer {
             // every defined ID; decoding looks up any ID past it in the vocabulary.
             let id_bound = (tokenizer.model().vocab_size() as u32)
                 .max(added_vocab.last().map_or(0, |(_, id)| id + 1));
-            let mut token_bytes = Vec::new();
-            let token_starts = std::iter::once(0)
-                .chain((0..id_bound).map(|id| {
-                    token_bytes.extend(decode_byte_level(tokenizer.id_to_token(id)));
-                    u32::try_from(token_bytes.len()).expect("vocabulary bytes fit in u32")
-                }))
-                .collect();
+            let table = ByteLevelTable::new((0..id_bound).map(|id| tokenizer.id_to_token(id)));
             Backend::FastokensByteLevel {
                 tokenizer: Box::new(tokenizer),
-                token_bytes: token_bytes.into(),
-                token_starts,
+                table,
             }
         } else {
             Backend::Fastokens(Box::new(tokenizer))
@@ -337,17 +325,9 @@ impl Tokenizer for HuggingFaceTokenizer {
             Backend::Fastokens(t) => t
                 .decode(token_ids, skip_special_tokens)
                 .map_err(|error| backend!("decoding failed: {}", error.as_report())),
-            Backend::FastokensByteLevel {
-                tokenizer,
-                token_bytes,
-                token_starts,
-            } => decode_fastokens_byte_level(
-                tokenizer,
-                token_bytes,
-                token_starts,
-                token_ids,
-                skip_special_tokens,
-            ),
+            Backend::FastokensByteLevel { tokenizer, table } => {
+                decode_fastokens_byte_level(tokenizer, table, token_ids, skip_special_tokens)
+            }
         }
     }
 
@@ -404,6 +384,7 @@ mod tests {
     use tokenizers::{AddedToken, Tokenizer as HfTokenizer};
 
     use super::{HuggingFaceTokenizer, Tokenizer};
+    use crate::byte_level_decode::ByteLevelTable;
     use crate::{AddedTokens, TokenAnchor, TokenAttribution};
 
     const REGULAR_TOKEN: &str = "<|regular|>";
@@ -958,10 +939,10 @@ mod tests {
     fn fast_byte_level_decodes_ids_past_the_byte_table() {
         let t = tiny_byte_level_bpe();
         let mut wrapper = HuggingFaceTokenizer::from_fastokens_backend(tiny_byte_level_bpe());
-        let super::Backend::FastokensByteLevel { token_starts, .. } = &mut wrapper.backend else {
+        let super::Backend::FastokensByteLevel { table, .. } = &mut wrapper.backend else {
             panic!("expected the byte-level backend");
         };
-        *token_starts = Box::default();
+        *table = ByteLevelTable::default();
         let ids = [0, 1, 2, 3, 3, 4, 10, 999];
         for skip in [false, true] {
             assert_eq!(
