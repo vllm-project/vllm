@@ -229,6 +229,7 @@ fn classified_error(
         vllm_text::ErrorKind::Unavailable => ApiError::ServiceUnavailable {
             message: error.to_report_string(),
         },
+        vllm_text::ErrorKind::RemoteInternal => server_error!("Internal server error"),
         vllm_text::ErrorKind::Internal => {
             server_error!("{}: {}", context, error.to_report_string())
         }
@@ -619,5 +620,26 @@ mod tests {
         assert_eq!(api_error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
         let response = api_error.to_error_response();
         assert!(response.error.message.starts_with("failed to submit completion request:"));
+    }
+
+    #[test]
+    fn internal_worker_errors_use_a_generic_message() {
+        let errors = [
+            text_request_error(
+                "failed to submit completion request",
+                vllm_llm::Error::RemoteInternal.into(),
+            ),
+            chat_request_error(
+                "chat stream failed",
+                vllm_text::Error::from(vllm_llm::Error::RemoteInternal).into(),
+            ),
+        ];
+        for error in errors {
+            assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+            let response = error.to_error_response();
+            assert_eq!(response.error.message, "Internal server error");
+            assert_eq!(response.error.error_type, "InternalServerError");
+            assert_eq!(response.error.param, None);
+        }
     }
 }

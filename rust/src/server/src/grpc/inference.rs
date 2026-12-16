@@ -390,6 +390,7 @@ fn kind_to_status(kind: vllm_text::ErrorKind, message: String) -> Status {
             Status::invalid_argument(message)
         }
         vllm_text::ErrorKind::Unavailable => Status::unavailable(message),
+        vllm_text::ErrorKind::RemoteInternal => Status::internal("Internal server error"),
         vllm_text::ErrorKind::Internal => Status::internal(message),
     }
 }
@@ -433,6 +434,9 @@ mod tests {
             code(vllm_llm::Error::RemoteInvalidRequest { message }),
             tonic::Code::InvalidArgument
         );
+        let status = text_error_to_status(vllm_llm::Error::RemoteInternal.into());
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), "Internal server error");
     }
 
     /// The terminal output carries the sampling-mask rows of every update, and

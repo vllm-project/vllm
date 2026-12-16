@@ -103,6 +103,8 @@ pub enum ErrorKind {
     Unavailable,
     /// Server-side or internal failure (HTTP 500 / gRPC `INTERNAL`).
     Internal,
+    /// Internal worker failure whose details must not reach the client.
+    RemoteInternal,
 }
 
 impl ErrorKind {
@@ -172,6 +174,7 @@ impl Error {
                 LlmError::Unavailable { .. }
                 | LlmError::QueueFull
                 | LlmError::PrefillBacklogFull => ErrorKind::Unavailable,
+                LlmError::RemoteInternal => ErrorKind::RemoteInternal,
                 LlmError::SamplingMaskTokenCountMismatch { .. }
                 | LlmError::AuxOutputRows(_)
                 | LlmError::Remote { .. } => ErrorKind::Internal,
