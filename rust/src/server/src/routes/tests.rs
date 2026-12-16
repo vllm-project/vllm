@@ -3774,6 +3774,32 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn render_chat_handles_strftime_formats() {
+    let backend = hf_chat_backend("{{ strftime_now(date_format) }}").await;
+    let mut app = build_render_router(Arc::new(RenderState {
+        chat: ChatRequestProcessor::new(backend, None, None),
+        ..test_render_state(Some(128))
+    }));
+    let request = |format: &str| {
+        json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "chat_template_kwargs": {"date_format": format},
+        })
+    };
+    let uri = "/v1/chat/completions/render";
+    // Chrono accepts %#z for parsing only.
+    let (status, body) = post_json(&mut app, uri, request("%#z")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("invalid strftime format"));
+
+    let (status, body) = post_json(&mut app, uri, request("%Q %% %")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["token_ids"], json!(token_ids("%Q % %")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn render_chat_response_can_be_submitted_to_generate_unchanged() {
     let mut render_app = test_render_app();
     let render_response = render_app
@@ -8227,6 +8253,7 @@ async fn render_chat_bypasses_shm_processor_cache() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400() {
+    let metrics = vllm_metrics::Metrics::new();
     let (mut app, cache, engine_task) = test_shm_chat_app(|dealer, push| {
         boxed_test_future(async move {
             let mut first_data = None;
@@ -8256,6 +8283,7 @@ async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400
         })
     })
     .await;
+    cache.set_metrics(metrics.mm_cache.resolve("model", 0));
 
     let chat_req = |url: &str, uuid: &str| {
         json!({
@@ -8293,6 +8321,21 @@ async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400
             .unwrap_or_default()
             .contains("Cache miss for image at index 0 but data is not provided."),
         "{body}"
+    );
+    // One query per prepared image: the probe that lets a UUID-only request
+    // skip the fetch is not another one, nor is the rejected reference.
+    let rendered = metrics.render().unwrap();
+    assert_eq!(
+        metric_value(
+            &rendered,
+            "vllm:mm_cache_queries_total",
+            Some("engine=\"0\"")
+        ),
+        Some(2.0)
+    );
+    assert_eq!(
+        metric_value(&rendered, "vllm:mm_cache_hits_total", Some("engine=\"0\"")),
+        Some(1.0)
     );
 
     engine_task.await.expect("mock engine task");
