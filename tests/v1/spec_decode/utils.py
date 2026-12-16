@@ -79,6 +79,7 @@ def mock_draft_configs(
             block_size=16,
             user_specified_block_size=False,
             kv_cache_dtype_skip_layers=[],
+            sliding_window_cache_dtype=None,
             cache_dtype="auto",
             sliding_window=None,
             enable_prefix_caching=False,

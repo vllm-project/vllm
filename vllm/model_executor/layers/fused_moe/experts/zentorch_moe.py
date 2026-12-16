@@ -76,6 +76,10 @@ class ZentorchExpertsWNA16(mk.FusedMoEExpertsMonolithic):
         return mk.FusedMoEActivationFormat.Standard
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def _supports_current_device() -> bool:
         return has_zentorch_op(["zentorch_fused_moe", "zentorch_woq_repack_weight"])
 
