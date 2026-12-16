@@ -5,7 +5,7 @@
 Every expert backend stops after GEMM2 and hands its rows to the finalizer.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -621,6 +621,13 @@ class MuseSparkModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
         quant_config: ModelOptNvFp4Config,
         moe_config: FusedMoEConfig,
     ) -> None:
+        # Humming cannot apply the LoRA delta before Muse expert normalization.
+        if (
+            moe_config.moe_backend == "auto"
+            and moe_config.is_lora_enabled
+            and current_platform.is_device_capability_family(90)
+        ):
+            moe_config = replace(moe_config, moe_backend="marlin")
         super().__init__(quant_config, moe_config)
         self.use_route_major = (
             self.nvfp4_backend == NvFp4MoeBackend.MARLIN
