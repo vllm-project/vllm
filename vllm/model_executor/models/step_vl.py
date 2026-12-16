@@ -15,6 +15,10 @@ from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -23,7 +27,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
 from .interfaces import supports_pp
-from .step3_vl import Step3VLForConditionalGeneration
+from .step3_vl import Step3VLForConditionalGeneration, build_step3_input_norm
 from .utils import WeightsMapper, init_vllm_registered_model, maybe_prefix
 from .vision import is_vit_use_data_parallel, run_dp_sharded_vision_model
 
@@ -350,8 +354,10 @@ class PerceptionEncoder(nn.Module):
         norm_layer: Callable = _DEFAULT_NORM_LAYER,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        input_norm: FusedMMInputNorm | IdentityInputNorm | None = None,
     ):
         super().__init__()
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
         self.patch_size = config.patch_size
 
         self.output_dim = config.output_dim or config.width
@@ -438,6 +444,7 @@ class PerceptionEncoder(nn.Module):
         return pos_embed[None, ...]
 
     def forward_features(self, x: torch.Tensor):
+        x = self.input_norm(x, self.conv1.weight.dtype)
         batch, _, h, w = x.shape
         grid_h, grid_w = h // self.patch_size, w // self.patch_size
 
@@ -507,6 +514,7 @@ class StepVLForConditionalGeneration(Step3VLForConditionalGeneration):
                 get_act_fn(config.vision_config.hidden_act),
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "vision_model"),
+                input_norm=build_step3_input_norm(multimodal_config),
             )
             self.vit_large_projector = ColumnParallelLinear(
                 config.vision_config.width * 4,
