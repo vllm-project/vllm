@@ -19,7 +19,11 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceContiguous,
     TopKWeightAndReduceDelegate,
 )
-from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
+from vllm.model_executor.layers.fused_moe.utils import (
+    moe_kernel_quantize_input,
+    restore_dispatched_scale_layout,
+)
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import MXFP8_BLOCK_SIZE
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import (
@@ -63,9 +67,12 @@ class _HandleState:
     done: torch.cuda.Event | None = None
 
 
-def _validate_fp8_transport(
-    quant_config: FusedMoEQuantConfig, hidden_size: int
-) -> None:
+def _fp8_scale_count(quant_config: FusedMoEQuantConfig, hidden_size: int) -> int:
+    if quant_config.quant_dtype == "mxfp8":
+        if hidden_size % MXFP8_BLOCK_SIZE:
+            raise ValueError("NCCL-EP MXFP8 requires a hidden size divisible by 32.")
+        return hidden_size // MXFP8_BLOCK_SIZE
+
     block_shape = quant_config.block_shape
     if (
         quant_config.quant_dtype != current_platform.fp8_dtype()
@@ -74,9 +81,10 @@ def _validate_fp8_transport(
         or hidden_size % 128
     ):
         raise ValueError(
-            "NCCL-EP quantized dispatch requires group-128 FP8 activations "
-            "and a hidden size divisible by 128."
+            "NCCL-EP quantized dispatch requires MXFP8 or group-128 FP8 "
+            "activations with a hidden size divisible by the group size."
         )
+    return hidden_size // block_shape[1]
 
 
 def _transport_input(
@@ -88,31 +96,29 @@ def _transport_input(
     if not quant_config.is_quantized or defer_input_quant:
         return tokens.contiguous(), None, 0
 
-    block_shape = quant_config.block_shape
-    hidden_size = tokens.size(1)
-    _validate_fp8_transport(quant_config, hidden_size)
-    assert block_shape is not None
-
-    num_scales = hidden_size // block_shape[1]
+    num_scales = _fp8_scale_count(quant_config, tokens.size(1))
     if use_native_fp8:
         return tokens.contiguous(), None, num_scales
+    scale_dtype = torch.uint8 if quant_config.quant_dtype == "mxfp8" else torch.float32
     if tokens.size(0) == 0:
         quantized = torch.empty_like(tokens, dtype=torch.float8_e4m3fn)
-        scales = tokens.new_empty((0, num_scales), dtype=torch.float32)
+        scales = tokens.new_empty((0, num_scales), dtype=scale_dtype)
     else:
         quantized, scales = moe_kernel_quantize_input(
             tokens,
             quant_config.a1_scale,
             quant_dtype=quant_config.quant_dtype,
             per_act_token_quant=quant_config.per_act_token_quant,
-            block_shape=block_shape,
+            block_shape=quant_config.block_shape,
             is_scale_swizzled=False,
+            mx_alignment=quant_config.mx_alignment,
         )
-        assert scales is not None and scales.dtype == torch.float32
+        assert scales is not None and scales.dtype == scale_dtype
         scales = scales.reshape(tokens.size(0), num_scales)
     # NCCL EP forwards scale rows padded to 16 bytes.
-    if num_scales % 4:
-        scales = F.pad(scales, (0, -num_scales % 4))
+    alignment = 16 // scales.element_size()
+    if num_scales % alignment:
+        scales = F.pad(scales, (0, -num_scales % alignment))
     return quantized.contiguous(), scales.contiguous(), num_scales
 
 
@@ -298,7 +304,7 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             fused_experts.quant_config.is_quantized
             and not fused_experts.expects_unquantized_inputs
         ):
-            _validate_fp8_transport(
+            _fp8_scale_count(
                 fused_experts.quant_config, fused_experts.moe_config.hidden_dim
             )
         if self.activation_format.is_batched:
@@ -456,13 +462,16 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         expert_major = layout == "expert_major"
         rank_major = layout == "rank_major"
         combine_applies_router_weights = group.combine_applies_router_weights
+        if self.activation_format.is_batched and quant_config.quant_dtype == "mxfp8":
+            # Batched CuTeDSL experts quantize only the valid rows after dispatch.
+            defer_input_quant = True
         use_native_fp8 = (
             envs.VLLM_NCCL_EP_USE_NATIVE_FP8_DISPATCH
             and not is_ht
             and a1.dtype == torch.bfloat16
             and hidden_size % 512 == 0
             and not defer_input_quant
-            and quant_config.is_quantized
+            and quant_config.quant_dtype == torch.float8_e4m3fn
         )
         tokens, scales, num_scales = _transport_input(
             a1, quant_config, defer_input_quant, use_native_fp8
@@ -512,12 +521,13 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         recv_scales = None
         if num_scales:
             scale_width = scales.size(-1) if scales is not None else num_scales
+            scale_dtype = scales.dtype if scales is not None else torch.float32
             scale_shape = (*leading_shape, scale_width)
             # Batched DeepGEMM's UE8M0 packing checks even unused scale rows.
             recv_scales = (
                 tokens.new_ones(scale_shape, dtype=torch.float32)
                 if combine_applies_router_weights
-                else tokens.new_empty(scale_shape, dtype=torch.float32)
+                else tokens.new_empty(scale_shape, dtype=scale_dtype)
             )
 
         compute_stream = torch.cuda.current_stream(a1.device)
@@ -596,12 +606,17 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 return recv_tokens, expert_scales, metadata, None, None
 
             assert recv_weights is not None
+            if rank_major and expert_scales is not None:
+                expert_scales = expert_scales.flatten(0, 1)
+            expert_scales = restore_dispatched_scale_layout(
+                expert_scales, quant_config.quant_dtype, quant_config.is_scale_swizzled
+            )
             if rank_major:
                 assert recv_ids is not None
                 # NCCL-EP marks nonlocal routes and unwritten rows with -1.
                 return (
                     recv_tokens.flatten(0, 1),
-                    expert_scales.flatten(0, 1) if expert_scales is not None else None,
+                    expert_scales,
                     None,
                     recv_ids.flatten(0, 1),
                     recv_weights.flatten(0, 1),

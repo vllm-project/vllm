@@ -187,6 +187,7 @@ HT to the prefill instance and LL to the decode instance. See
 
 - **Precision.** All four layouts support BF16, FP16 and FP32 transport with compatible expert backends. For FlashInfer block FP8 with BF16 activations, the HT layout can affect greedy outputs.
 - **FP8 dispatch.** LL can quantize BF16 activations during dispatch for group-128 FP8 when the hidden size is divisible by 512. Set `VLLM_NCCL_EP_USE_NATIVE_FP8_DISPATCH=0` to send vLLM-quantized activations and scales. Combine uses the activation dtype.
+- **MXFP8 dispatch.** LL rank-major and both HT layouts support pre-quantized MXFP8 dispatch. LL expert-major dispatches unquantized activations and performs quantization in the expert kernel.
 - **LL configuration.** Use a hidden size divisible by 16 and a top-k of at most 32. LL with expert-major layout uses the batched DP token budget. For batched DeepGEMM on SM100, align `max_tokens_per_rank × EP size` to the kernel's token tile size.
 - **Parallelism.** With TP alone (DP = PCP = 1), each rank computes its local experts and vLLM reduces their outputs across TP ranks. With both DP and TP, vLLM sequence-shards MoE inputs. Grouped routing supports round-robin placement, and EPLB supports redundant experts.
 - **Dual batch overlap.** Use `--enable-dbo` with the `dispatch-combine-overlap` schedule. With multiple DP ranks, uniform decode steps support full CUDA graph replay with two microbatches.

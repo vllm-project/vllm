@@ -49,6 +49,9 @@ from vllm.model_executor.layers.fused_moe.experts.fused_batched_moe import (
 from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import (
     TrtLlmBf16ExpertsModular,
 )
+from vllm.model_executor.layers.fused_moe.experts.trtllm_fp8_moe import (
+    TrtLlmFp8ExpertsModular,
+)
 from vllm.model_executor.layers.fused_moe.modular_kernel import (
     FusedMoEActivationFormat,
     FusedMoEKernel,
@@ -57,6 +60,7 @@ from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     Fp8MoeBackend,
     select_fp8_moe_backend,
 )
+from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import select_mxfp8_moe_backend
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     UnquantizedMoeBackend,
     convert_to_unquantized_kernel_format,
@@ -69,6 +73,10 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.nccl_ep import (
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
     TopKWeightAndReduceNoOP,
+)
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    MXFP8_BLOCK_SIZE,
+    dequant_mxfp8_to_bf16,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
@@ -131,7 +139,16 @@ def _execute(
         quant_config,
     )
 
-    if quant_config.block_shape is not None:
+    if quant_config.quant_dtype == "mxfp8":
+        if adapter.activation_format.is_batched:
+            # CuTeDSL quantizes only the valid rows of each expert.
+            assert recv.dtype == activations.dtype and recv_scales is None
+        else:
+            assert recv.dtype == torch.float8_e4m3fn
+            assert recv_scales is not None and recv_scales.dtype == torch.uint8
+            assert recv_scales.shape == (recv.size(0), recv.size(1) // MXFP8_BLOCK_SIZE)
+            recv = dequant_mxfp8_to_bf16(recv, recv_scales)
+    elif quant_config.block_shape is not None:
         block_size = quant_config.block_shape[1]
         assert recv.dtype == quant_config.quant_dtype
         assert recv_scales is not None and recv_scales.dtype == torch.float32
@@ -175,19 +192,17 @@ def _run_dispatch_combine(
     hidden: int = 1024,
     block_rows: int = 128,
     check_deepgemm_stride: bool = False,
+    quant_config: FusedMoEQuantConfig = FUSED_MOE_UNQUANTIZED_CONFIG,
 ):
     num_experts = 8
     num_local_experts = num_experts // pgi.world_size
     first_local_expert = pgi.rank * num_local_experts
     capacity = 64 if fill_capacity is None else fill_capacity
-    block_size = 128
-    quant_config = (
-        FusedMoEQuantConfig.make(
-            current_platform.fp8_dtype(), block_shape=[block_rows, block_size]
+    if block_fp8:
+        quant_config = FusedMoEQuantConfig.make(
+            current_platform.fp8_dtype(), block_shape=[block_rows, 128]
         )
-        if block_fp8
-        else FUSED_MOE_UNQUANTIZED_CONFIG
-    )
+    block_size = MXFP8_BLOCK_SIZE if quant_config.quant_dtype == "mxfp8" else 128
     nccl_ep_config: dict[str, object] | None = None
     if mode is not None:
         mode_config: dict[str, object] = {
@@ -299,7 +314,7 @@ def _run_dispatch_combine(
                 tokens = torch.arange(ids.shape[0], device=pgi.device) % 4
                 tokens = tokens + 1 + 4 * pgi.rank
                 features = torch.arange(hidden, device=pgi.device)
-                if block_fp8:
+                if quant_config.is_quantized:
                     # Vary the scale by block and the FP8 payload by token.
                     magnitude = tokens[:, None] * (1 << (features // block_size % 4))
                     negative = (features + tokens[:, None]) % 8 < 4
@@ -535,7 +550,7 @@ def _run_dispatch_combine(
                         changed_routes[pgi.rank], dtype=ids.dtype, device=ids.device
                     )
                 )
-                if block_fp8:
+                if quant_config.is_quantized:
                     acts.mul_(2)
                 graph.replay()
                 check(acts, weights, ids, output)
@@ -866,6 +881,37 @@ def test_nccl_ep_block_fp8_dispatch(
     not current_platform.is_cuda() or not has_nccl_ep(),
     reason="Requires NCCL-EP on CUDA",
 )
+@pytest.mark.parametrize(
+    "algorithm, layout, hidden, replay",
+    [
+        pytest.param("ll", "rank_major", 1024, True, id="ll-rm-replay"),
+        pytest.param("ht", "flat", 768, False, id="ht-flat-padded"),
+        pytest.param("ht", "expert_major", 1024, True, id="ht-em-replay"),
+        pytest.param("ll", "expert_major", 1024, False, id="ll-em-deferred"),
+    ],
+)
+def test_nccl_ep_mxfp8_dispatch(algorithm, layout, hidden, replay):
+    """Check per-token MXFP8 scales after routing and BF16 combine."""
+    quant_config = FusedMoEQuantConfig.make(
+        "mxfp8", block_shape=[1, MXFP8_BLOCK_SIZE], is_scale_swizzled=False
+    )
+    parallel_launch(
+        2,
+        partial(
+            _run_dispatch_combine,
+            mode=NcclEPAlgorithmLayout(algorithm=algorithm, layout=layout),
+            hidden=hidden,
+            graph_replay=replay,
+            quant_config=quant_config,
+        ),
+    )
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_nccl_ep(),
+    reason="Requires NCCL-EP on CUDA",
+)
 @pytest.mark.parametrize("input_dtype", [torch.float16, torch.float32])
 @pytest.mark.parametrize(
     "algorithm, layout",
@@ -1119,6 +1165,20 @@ def _nccl_ep_fp8_config(num_experts, activation, *, batched):
         nccl_ep_config=get_default_nccl_ep_config(use_expert_major_for_ll=batched),
     )
     return config
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability_family(100)
+    or not has_flashinfer_trtllm_fused_moe(),
+    reason="Requires FlashInfer TRTLLM FP8 fused MoE on SM100",
+)
+def test_nccl_ep_trtllm_mxfp8():
+    config = _nccl_ep_fp8_config(128, MoEActivation.SILU, batched=False)
+    config.moe_backend = "flashinfer_trtllm"
+    _, kernel = select_mxfp8_moe_backend(config)
+    assert kernel is TrtLlmFp8ExpertsModular
 
 
 @pytest.mark.usefixtures("default_vllm_config")
