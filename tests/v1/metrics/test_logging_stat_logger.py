@@ -186,3 +186,43 @@ def test_quiet_intervals_drop_to_debug(manager, caplog_vllm):
     record = _log_and_capture(manager, caplog_vllm)
     assert record.levelno == logging.INFO
     assert _throughput(record.getMessage(), "Avg generation") > 0
+
+
+def test_quiet_intervals_stay_info_while_requests_in_flight(manager, caplog_vllm):
+    caplog_vllm.set_level(logging.DEBUG, logger=LOGGER_NAME)
+
+    # Requests still running/waiting with a KV fetch in progress: the stats
+    # line must stay at INFO even with no tokens produced for two intervals.
+    manager.record(
+        SchedulerStats(
+            num_running_reqs=4,
+            num_waiting_reqs=50,
+            num_kv_fetch_reqs_by_stage={"in_progress": 8},
+        ),
+        _iteration(gen_tokens=1000),
+    )
+    assert _log_and_capture(manager, caplog_vllm).levelno == logging.INFO
+    assert _log_and_capture(manager, caplog_vllm).levelno == logging.INFO
+    assert _log_and_capture(manager, caplog_vllm).levelno == logging.INFO
+
+    # Once the engine fully drains, the line drops back to DEBUG.
+    manager.record(SchedulerStats(), _iteration())
+    assert _log_and_capture(manager, caplog_vllm).levelno == logging.DEBUG
+
+
+def test_aggregated_quiet_intervals_stay_info_while_requests_in_flight(
+    aggregated_manager, caplog_vllm
+):
+    caplog_vllm.set_level(logging.DEBUG, logger=LOGGER_NAME)
+
+    aggregated_manager.record(
+        SchedulerStats(num_running_reqs=2, num_waiting_reqs=1),
+        _iteration(gen_tokens=1000),
+        engine_idx=0,
+    )
+    assert _log_and_capture(aggregated_manager, caplog_vllm).levelno == logging.INFO
+    assert _log_and_capture(aggregated_manager, caplog_vllm).levelno == logging.INFO
+    assert _log_and_capture(aggregated_manager, caplog_vllm).levelno == logging.INFO
+
+    aggregated_manager.record(SchedulerStats(), _iteration(), engine_idx=0)
+    assert _log_and_capture(aggregated_manager, caplog_vllm).levelno == logging.DEBUG
