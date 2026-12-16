@@ -2,8 +2,8 @@
 
 Direct reload updates a running model's weights in place, and is the default
 (`VLLM_RELOAD_MODE=auto`) with runtime weight updates (`--weight-transfer-config`):
-their weight-transfer updates and disk `reload_weights` calls reload directly,
-and each must load every weight. Anything listed under
+their weight-transfer updates and disk `reload_weights` calls reload directly.
+Each update must cover the model's own checkpoint weights. Anything listed under
 [Refused Configurations](#refused-configurations) reloads layerwise instead
 (see [Layerwise (Re)loading](layerwise.md)) with a log saying why.
 `VLLM_RELOAD_MODE=direct` enables direct reload also without
@@ -21,7 +21,14 @@ those refusals; `VLLM_RELOAD_MODE=layerwise` turns it off.
 - **Finish** reruns the cold-start post-load processing.
 
 No layer is buffered and no tensor changes address, so captured CUDA graphs
-stay valid. Each update must send every weight.
+stay valid. A draft-only update can omit embeddings and output weights shared
+from the target. It must still send every checkpoint weight the drafter owns,
+except weights explicitly preserved during sleep.
+
+The [sharded RDT](engines/sharded_rdt.md) backend requires direct
+reload: it writes each worker's slices straight into the tensors the load plan
+names. With `VLLM_RELOAD_MODE=layerwise`, or a configuration direct reload
+refuses, the server refuses to start.
 
 ## Online Quantization
 
@@ -49,8 +56,7 @@ arrives, and an update that delivers only one of them fails at finish.
 
 ## Refused Configurations
 
-- Weight offloading, `torchao` quantization, `draft_lm_head_quantization`, and
-  the `sharded_rdt` weight transfer backend.
+- Weight offloading, `torchao` quantization, and `draft_lm_head_quantization`.
 - LoRA, in `auto` mode only.
 - Online quantization. With `VLLM_RELOAD_MODE=direct` the schemes in the table
   above reload directly, except `mxfp4` and `mxfp4_hadamard32` linear layers,
@@ -62,5 +68,5 @@ arrives, and an update that delivers only one of them fails at finish.
 - Pre-processed weights (weight cache), with a log even under
   `VLLM_RELOAD_MODE=direct`.
 
-The NCCL weight transfer load plan (`use_load_plan`) requires direct reload and
-refuses online quantization.
+The NCCL weight transfer load plan (`use_load_plan`) and the `sharded_rdt`
+weight transfer backend require direct reload and refuse online quantization.
