@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_offload.base import (
     ConfigInfoMapping,
     LoadStoreSpec,
@@ -51,7 +52,12 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.tiering.admission import (
+    StoreAdmissionPolicy,
+    StoreCapacity,
+)
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
     ClaimResult,
@@ -73,6 +79,10 @@ logger = init_logger(__name__)
 # magnitude below the model step it hides, and matches the pause the p2p tier's
 # own drain loops and EngineCoreProc's GIL-yield sleep already use.
 DEFAULT_TIER_POLL_INTERVAL_S = 0.001
+# Steps, counting the one that saw it, in which a refused promotion makes stores
+# keep room for loads.
+_READ_STARVED_STEPS = 2
+
 # How long a round waits for the manager lock before giving up and retrying.
 # Bounded so the thread stays responsive to shutdown even if a caller holds the
 # lock for a long time, or leaked it.
@@ -376,6 +386,25 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     def num_deferred_release_chunks(self) -> int:
         return len(self._deferred_release_chunk_ids)
 
+    @property
+    def num_chunks(self) -> int:
+        return self._num_chunks
+
+    @property
+    def num_write_pending_chunks(self) -> int:
+        return self._num_write_pending_chunks
+
+    @property
+    def num_evictable_chunks(self) -> int:
+        return self._num_evictable_cache_chunks
+
+    def num_free_chunks(self) -> int:
+        return self._get_num_free_chunks()
+
+    def get_chunk(self, key: OffloadKey) -> ChunkStatus | None:
+        """Return the resident chunk for `key` without touching recency."""
+        return self._policy.get(key)
+
     @override
     def reset_cache(self) -> None:
         assert not self._deferred_release_chunk_ids, (
@@ -463,6 +492,9 @@ class TieringOffloadingManager(OffloadingManager):
         primary_tier: CPUPrimaryTierOffloadingManager,
         secondary_tiers: list[SecondaryTierManager] | None = None,
         tier_poll_interval_s: float = DEFAULT_TIER_POLL_INTERVAL_S,
+        store_admission: StoreAdmissionPolicy | None = None,
+        store_unit_tokens: int = 1,
+        store_unit_chunks: int = 1,
     ):
         """Initialize the TieringOffloadingManager.
 
@@ -476,6 +508,11 @@ class TieringOffloadingManager(OffloadingManager):
                 tiers that set tolerates_off_thread_polling. Zero or negative
                 disables the thread, leaving those tiers serviced once per
                 engine step as before.
+            store_admission: Bounds how many new chunks a store may take from
+                the primary tier. None leaves it to the allocator.
+            store_unit_tokens: Stores admit whole units of this many tokens, so
+                that every group's chunks stay aligned for loads.
+            store_unit_chunks: The fewest new chunks one such unit can need.
 
         """
         # Guards this manager and every tier it composes, the primary tier
@@ -486,6 +523,15 @@ class TieringOffloadingManager(OffloadingManager):
         self.secondary_tiers = secondary_tiers or []
 
         self._job_id_counter: int = 0
+        self._store_admission = store_admission
+        self._store_unit_tokens = store_unit_tokens
+        self._store_unit_chunks = store_unit_chunks
+        # Chunks that stores charged against the admission policy, with the
+        # request that charged them. A charge lasts until the D2H write, the
+        # cascade readers and the parked request-level cascades are all done.
+        self._staging_keys: dict[OffloadKey, str] = {}
+        # Steps left in which a store keeps room for loads. See StoreCapacity.
+        self._read_starved_steps = 0
         # Job tracking: maps job_id to metadata for all in-flight transfers.
         # TransferJob.is_promotion distinguishes direction:
         #   True:  secondary → primary (promotion)
@@ -1163,6 +1209,7 @@ class TieringOffloadingManager(OffloadingManager):
         if primary_write_result is None:
             # Primary tier is full
             self._metrics.on_promotion_allocation_failure()
+            self._read_starved_steps = _READ_STARVED_STEPS
             return None
 
         store_spec = primary_write_result.store_spec
@@ -1224,6 +1271,7 @@ class TieringOffloadingManager(OffloadingManager):
         if any(self._promotion_cannot_hit(key) for key in keys):
             return False
         if not state.has_promotion_budget(self.primary_tier, len(keys)):
+            self._read_starved_steps = _READ_STARVED_STEPS
             return False
         state.on_initiate_promotions(keys)
         return True
@@ -1428,7 +1476,8 @@ class TieringOffloadingManager(OffloadingManager):
 
         Returns:
             PrepareStoreOutput describing where to store chunks and what was
-            evicted, or None if store cannot proceed.
+            evicted, or None if store cannot proceed. With a store admission
+            policy, the keys it holds back are in keys_to_retry.
 
         """
         # Step 1: Poll for completed async jobs FIRST
@@ -1449,6 +1498,16 @@ class TieringOffloadingManager(OffloadingManager):
         self._process_finished_jobs()
         state = self._get_req_state(req_context)
 
+        # Step 1b: The admission policy bounds the new chunks of this store.
+        keys, held_back = self._admit_store_keys(keys, req_context, drain)
+        if held_back and not keys:
+            return PrepareStoreOutput(
+                keys_to_store=[],
+                store_spec=self.primary_tier._get_load_store_spec([], []),
+                evicted_keys=[],
+                keys_to_retry=held_back,
+            )
+
         # Step 2: Store to primary tier (new chunks only).
         # Cascading of these newly-stored chunks to participating tiers
         # happens later in complete_store(), after the GPU→Primary transfer
@@ -1461,6 +1520,7 @@ class TieringOffloadingManager(OffloadingManager):
             return None
 
         if primary_result.keys_to_store:
+            self._charge_staging(primary_result.keys_to_store, req_context)
             state.pending_primary_stores += 1
 
         # Step 3: For request-level tiers, cascade chunks already in primary
@@ -1472,11 +1532,127 @@ class TieringOffloadingManager(OffloadingManager):
             deferred_keys.update(primary_result.keys_to_retry)
             keys_already_in_primary = tuple(k for k in keys if k not in deferred_keys)
             if keys_already_in_primary:
+                self._charge_staging(keys_already_in_primary, req_context)
                 self._cascade_existing_chunks_to_request_level_tiers(
                     keys_already_in_primary, req_context, request_level_tiers
                 )
 
+        primary_result.keys_to_retry.extend(held_back)
         return primary_result
+
+    def _charge_staging(
+        self, keys: Iterable[OffloadKey], req_context: ReqContext
+    ) -> None:
+        if self._store_admission is not None:
+            # A key another request already charged stays that request's.
+            for key in keys:
+                self._staging_keys.setdefault(key, req_context.req_id)
+
+    def _keys_needing_charge(
+        self, keys: Iterable[OffloadKey], req_context: ReqContext
+    ) -> set[OffloadKey]:
+        """Keys a store would newly charge: absent from the primary tier, or
+        resident but about to be pinned by a request-level cascade."""
+        state = self._req_state.get(req_context.req_id)
+        request_level = state is not None and bool(state.request_level_tiers)
+        primary = self.primary_tier
+        return {
+            key
+            for key in keys
+            if key not in self._staging_keys
+            and (request_level or primary.get_chunk(key) is None)
+        }
+
+    def _release_done_charges(self) -> None:
+        """Release the charges whose chunks are no longer staging.
+
+        A D2H write has ref_cnt=-1. Cascade and load readers have ref_cnt>0.
+        A charge stays until ALL such references are gone, including after
+        request finalization, and never ends at GPU->primary completion alone.
+        """
+        if not self._staging_keys:
+            return
+        primary = self.primary_tier
+        parked_keys: set[OffloadKey] | None = None
+        released = []
+        for key in self._staging_keys:
+            chunk = primary.get_chunk(key)
+            if chunk is not None and chunk.ref_cnt != 0:
+                continue
+            if chunk is not None:
+                # Only an idle chunk can still be parked, so look it up lazily.
+                if parked_keys is None:
+                    parked_keys = {
+                        k
+                        for state in self._req_state.values()
+                        for k in state.pending_cascade_keys
+                    }
+                if key in parked_keys:
+                    continue
+            released.append(key)
+        for key in released:
+            del self._staging_keys[key]
+
+    def _store_capacity(self, req_context: ReqContext) -> StoreCapacity:
+        """Snapshot the primary tier. Release the done charges first."""
+        primary = self.primary_tier
+        return StoreCapacity(
+            total=primary.num_chunks,
+            free=primary.num_free_chunks(),
+            evictable=primary.num_evictable_chunks,
+            write_pending=primary.num_write_pending_chunks,
+            staging_held=len(self._staging_keys),
+            request_staged=sum(
+                req_id == req_context.req_id for req_id in self._staging_keys.values()
+            ),
+            unit_chunks=self._store_unit_chunks,
+            reads_starved=self._read_starved_steps > 0,
+        )
+
+    def _admit_store_keys(
+        self, keys: Collection[OffloadKey], req_context: ReqContext, drain: bool
+    ) -> tuple[list[OffloadKey], list[OffloadKey]]:
+        """Split an offer into the keys to store now and the keys to retry.
+
+        Whole aligned units are admitted, lowest positions first, so that every
+        group's keys to retry are its offered keys from one cut on. Resident
+        keys allocate nothing and so never count against the policy.
+        """
+        keys = list(keys)
+        policy = self._store_admission
+        if policy is None:
+            return keys, []
+        positions = [req_context.get_offload_key_position(key) for key in keys]
+        if any(pos is None for pos in positions):
+            # Without positions there is no prefix order to cut along.
+            return keys, []
+        # Release the done charges first, so that their keys count as new.
+        self._release_done_charges()
+        needs_charge = self._keys_needing_charge(keys, req_context)
+        if not needs_charge:
+            return keys, []
+        limit = policy.limit(
+            self._store_capacity(req_context), len(needs_charge), drain=drain
+        )
+        if limit >= len(needs_charge):
+            return keys, []
+        unit = self._store_unit_tokens
+        unit_ends = [cdiv(pos, unit) * unit for pos in positions if pos is not None]
+        # A key has one position, so the units' new keys are disjoint.
+        new_per_unit: dict[int, set[OffloadKey]] = {}
+        for key, end in zip(keys, unit_ends):
+            if key in needs_charge:
+                new_per_unit.setdefault(end, set()).add(key)
+        charged = 0
+        frontier = 0
+        for end in sorted(set(unit_ends)):
+            if charged + len(new_per_unit.get(end, ())) > limit:
+                break
+            charged += len(new_per_unit.get(end, ()))
+            frontier = end
+        admitted = [k for k, end in zip(keys, unit_ends) if end <= frontier]
+        held_back = [k for k, end in zip(keys, unit_ends) if end > frontier]
+        return admitted, held_back
 
     def _cascade_existing_chunks_to_request_level_tiers(
         self,
@@ -1837,7 +2013,7 @@ class TieringOffloadingManager(OffloadingManager):
         # from the primary tier's availability at that time.
         for req_state in self._req_state.values():
             req_state.reset_promotion_budget()
-
+        self._read_starved_steps = max(0, self._read_starved_steps - 1)
         # Keys parked by this step's prepare_store cannot have completed yet, so
         # they are simply re-parked here and retried on the next step. That is
         # safe: _maybe_finalize_request() holds off while pending_cascade_keys is
@@ -1956,6 +2132,8 @@ class TieringOffloadingManager(OffloadingManager):
             finished_req_ids.append(req_id)
 
         self.primary_tier.reset_cache()
+        self._staging_keys.clear()
+        self._read_starved_steps = 0
 
         for req_id in finished_req_ids:
             del self._req_state[req_id]
