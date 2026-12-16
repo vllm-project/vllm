@@ -1476,9 +1476,18 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     "using the default sparse MLA path instead.",
                     reason,
                 )
+        from vllm.platforms.rocm import on_gfx942
+
         # ShardQ queries carry every rank's heads; only Triton takes any count.
         self.use_shardq = self.use_shardq and (
-            kv_cache_dtype == "fp8_ds_mla" or self.use_aiter_sparse_mla
+            kv_cache_dtype == "fp8_ds_mla"
+            or self.use_aiter_sparse_mla
+            or (
+                on_gfx942()
+                and kv_cache_dtype in ("auto", "bfloat16")
+                and head_size == self.kv_lora_rank
+                and self.sinks is None
+            )
         )
         # Below this tile, ShardQ's all-head query covers more heads per KV
         # read; at or above it, ShardQ only adds the exchange. Per-tensor fp8
@@ -1642,7 +1651,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             row_width = mxfp4_row_bytes(self.kv_lora_rank) if is_mxfp4 else q.shape[-1]
             kv = kv_c_and_k_pe_cache.view(-1, 1, row_width)
             if kv_indptr is None:
-                kv_indptr = attn_metadata.paged_kv_indptr
+                kv_indptr = attn_metadata.paged_kv_indptr[: num_tokens + 1]
                 kv_indices = attn_metadata.paged_kv_indices
             decode_num_splits = (
                 rocm_sparse_decode_bf16_num_splits(
@@ -1684,7 +1693,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     ragged_indptr=kv_indptr,
                     kv_cache_dtype=self.kv_cache_dtype,
                 )
-            output = AiterMLAHelper.get_mla_unpadded_o(self.num_heads, output)
+            output = AiterMLAHelper.get_mla_unpadded_o(num_heads, output)
             return output, None
 
         # AITER's nonpersistent dispatch (LSE or DCP ragged rows) has discrete
@@ -2074,9 +2083,15 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 layer, q, kv_c_and_k_pe_cache, attn_metadata
             )
             return output, None
-        mla_padded_q = AiterMLAHelper.get_mla_padded_q(self.num_heads, q)
+        # ShardQ queries carry every rank's heads.
+        num_heads = q.shape[1]
+        mla_padded_q = AiterMLAHelper.get_mla_padded_q(num_heads, q)
         return self._forward_mla(
-            layer, mla_padded_q, kv_c_and_k_pe_cache.unsqueeze(1), attn_metadata
+            layer,
+            mla_padded_q,
+            kv_c_and_k_pe_cache.unsqueeze(1),
+            attn_metadata,
+            num_heads=num_heads,
         )
 
     def _attend_selected(
