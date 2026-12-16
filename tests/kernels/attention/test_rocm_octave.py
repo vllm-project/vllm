@@ -167,9 +167,9 @@ def test_kernels_have_no_scratch():
     up per target and compiler, so check the Octave kernels of every built
     target that ROCM_OCTAVE runs on. Other targets of a multi-arch build carry
     them unused."""
-    import vllm._C
+    import vllm._C_stable_libtorch
 
-    data = Path(vllm._C.__file__).read_bytes()
+    data = Path(vllm._C_stable_libtorch.__file__).read_bytes()
     magic = b"__CLANG_OFFLOAD_BUNDLE__"
     scratch: dict[str, int] = {}
     pos = data.find(magic)
@@ -193,8 +193,8 @@ def test_kernels_have_no_scratch():
             scratch.update(_kernel_scratch(elf, target, keep))
         pos = data.find(magic, pos + 1)
     assert scratch, (
-        "no Octave kernels found in vllm/_C; compressed offload bundles "
-        "(--offload-compress) are not supported by this check"
+        "no Octave kernels found in vllm/_C_stable_libtorch; compressed "
+        "offload bundles (--offload-compress) are not supported by this check"
     )
     spills = {k: v for k, v in scratch.items() if v}
     assert not spills, f"Octave kernels with scratch (bytes/lane): {spills}"
