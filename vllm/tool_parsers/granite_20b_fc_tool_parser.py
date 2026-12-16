@@ -32,6 +32,7 @@ from vllm.tool_parsers.utils import (
     find_common_prefix,
     is_complete_json,
     partial_json_loads,
+    partial_tag_overlap,
 )
 
 logger = init_logger(__name__)
@@ -46,10 +47,13 @@ class Granite20bFCToolParser(ToolParser):
     are all set
     """
 
+    engine_based_streaming = True
+
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
         super().__init__(tokenizer, tools)
 
         self.bot_token = "<function_call>"
+        self._buffer = ""
         self.tool_start_token = self.bot_token
         self.tool_call_regex = re.compile(r"<function_call>\s*")
 
@@ -111,6 +115,12 @@ class Granite20bFCToolParser(ToolParser):
                 tools_called=False, tool_calls=[], content=model_output
             )
 
+    def finish_streaming(self) -> DeltaMessage | None:
+        remaining, self._buffer = self._buffer, ""
+        if remaining and self.current_tool_id < 0:
+            return DeltaMessage(content=remaining)
+        return None
+
     def extract_tool_calls_streaming(
         self,
         previous_text: str,
@@ -121,13 +131,22 @@ class Granite20bFCToolParser(ToolParser):
         delta_token_ids: Sequence[int],
         request: ChatCompletionRequest,
     ) -> DeltaMessage | None:
-        if len(current_text) < len(self.bot_token) and self.bot_token.startswith(
-            current_text
-        ):
-            return None
-
-        if not current_text.startswith(self.bot_token):
+        if request is not None and request.tool_choice == "none":
             return DeltaMessage(content=delta_text)
+
+        self._buffer += delta_text
+        content_delta = None
+        if self.current_tool_id < 0:
+            marker = re.search(r"<function_call>\s*(?=\{|\Z)", self._buffer)
+            if marker is None:
+                overlap = partial_tag_overlap(self._buffer, self.bot_token)
+                end = len(self._buffer) - overlap
+                content, self._buffer = self._buffer[:end], self._buffer[end:]
+                return DeltaMessage(content=content) if content else None
+            if marker.start():
+                content_delta = DeltaMessage(content=self._buffer[: marker.start()])
+                self._buffer = self._buffer[marker.start() :]
+        current_text = self._buffer
 
         # bit mask flags for partial JSON parsing. If the name hasn't been
         # sent yet, don't allow sending
@@ -153,7 +172,7 @@ class Granite20bFCToolParser(ToolParser):
                     tool_call_arr.append(obj)
             except partial_json_parser.core.exceptions.MalformedJSON:
                 logger.debug("not enough tokens to parse into JSON yet")
-                return None
+                return content_delta
 
             # select as the current tool call the one we're on the state at
             current_tool_call: dict = (
@@ -163,7 +182,7 @@ class Granite20bFCToolParser(ToolParser):
             # case -- if no tokens have been streamed for the tool, e.g.
             #   only the array brackets, stream nothing
             if len(tool_call_arr) == 0:
-                return None
+                return content_delta
 
             # case: we are starting a new tool in the array
             #   -> array has > 0 length AND length has moved past cursor
@@ -198,7 +217,7 @@ class Granite20bFCToolParser(ToolParser):
                     else:
                         delta = None
                 else:
-                    delta = None
+                    delta = content_delta
                 # re-set stuff pertaining to progress in the current tool
                 self.current_tool_id = len(tool_call_arr) - 1
                 self.current_tool_name_sent = False

@@ -166,7 +166,9 @@ def run_tool_extraction_streaming(
             tool_parser.model_tokenizer, model_deltas
         )
 
-    request = request or ChatCompletionRequest(messages=[], model="test-model")
+    request = request or ChatCompletionRequest(
+        messages=[], model="test-model", tools=tool_parser.tools or None
+    )
     reconstructor = StreamingToolReconstructor(
         assert_one_tool_per_delta=assert_one_tool_per_delta
     )

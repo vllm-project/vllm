@@ -7,9 +7,25 @@ from tests.tool_parsers.common_tests import (
     ToolParserTestConfig,
     ToolParserTests,
 )
+from tests.tool_parsers.utils import run_tool_extraction_streaming
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionRequest,
+    ChatCompletionToolsParam,
+)
+from vllm.parser import ParserManager
+from vllm.tool_parsers.granite_20b_fc_tool_parser import Granite20bFCToolParser
+
+TOOLS = [
+    ChatCompletionToolsParam(type="function", function={"name": name})
+    for name in ("get_weather", "get_time", "test_function", "refresh")
+]
 
 
 class TestGranite20bFcToolParser(ToolParserTests):
+    @pytest.fixture
+    def tool_parser(self, tokenizer):
+        return Granite20bFCToolParser(tokenizer, TOOLS)
+
     @pytest.fixture
     def test_config(self) -> ToolParserTestConfig:
         return ToolParserTestConfig(
@@ -66,11 +82,39 @@ class TestGranite20bFcToolParser(ToolParserTests):
             single_tool_call_expected_content=None,
             parallel_tool_calls_count=2,
             parallel_tool_calls_names=["get_weather", "get_time"],
-            # xfail markers
-            xfail_streaming={
-                "test_surrounding_text": (
-                    "Granite 20B FC streaming requires <function_call> at start"
-                ),
-            },
-            xfail_nonstreaming={},
         )
+
+    def test_streaming_marker_after_partial_match(self, tool_parser):
+        result = run_tool_extraction_streaming(
+            tool_parser,
+            [
+                "Use <fun",
+                "ctions>\n<function_call> {",
+                '"name": "get_weather", ',
+                '"arguments": {"city": "Tokyo"}}',
+            ],
+        )
+        assert result.other_content == "Use <functions>\n"
+        (call,) = result.tool_calls
+        assert call.function.name == "get_weather"
+        assert call.function.arguments == '{"city": "Tokyo"}'
+
+    @pytest.mark.parametrize(
+        ("text", "choice"),
+        [
+            ("Type <fun", "auto"),
+            ("Use <function_call> as a marker.", "auto"),
+            ('<function_call> {"name": "refresh", "arguments": {}}', "none"),
+        ],
+    )
+    def test_literal_text(self, tokenizer, text, choice):
+        cls = ParserManager.get_parser(
+            tool_parser_name="granite-20b-fc", enable_auto_tools=True
+        )
+        assert cls is not None
+        parser = cls(tokenizer, TOOLS)
+        request = ChatCompletionRequest(messages=[], tools=TOOLS, tool_choice=choice)
+        delta = parser.parse_delta(
+            text, [], request, prompt_token_ids=[], finished=True
+        )
+        assert delta and delta.content == text and not delta.tool_calls
