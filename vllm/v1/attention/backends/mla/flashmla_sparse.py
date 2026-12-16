@@ -867,7 +867,6 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         self.softmax_scale = scale
         # Keep padded workspaces for kernels without small-head support.
         self.prefill_padding = 64
-        self._sm_count = num_compute_units(torch.accelerator.current_device_index())
         # The SM90 sparse decode kernel asserts `topk_length == nullptr` for the
         # V3.2 cache layout ("V3.2 does not support dynamic topk length").
         self.fp8_supports_topk_length = current_platform.is_device_capability_family(
@@ -1625,19 +1624,11 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         )
         return reshape_attn_output_for_spec_decode(output)
 
-    def _should_use_bf16_small_head_kernel(
-        self, num_tokens: int, actual_num_heads: int
-    ) -> bool:
+    def _should_use_bf16_small_head_kernel(self, actual_num_heads: int) -> bool:
         if not current_platform.is_device_capability_family(90):
             return False
-        if actual_num_heads not in (8, 16, 32):
-            return False
-
-        # Each query launches one CTA. These empirical token-per-SM cutoffs
-        # favor padding for small batches; 32 heads use a higher cutoff.
-        # They are performance heuristics, not correctness requirements.
-        min_tokens_per_sm = 2 if actual_num_heads == 32 else 1
-        return num_tokens > self._sm_count * min_tokens_per_sm
+        # The padded kernel does 4x-8x the per-head work, at every batch size.
+        return actual_num_heads in (8, 16, 32)
 
     def _bf16_flash_mla_kernel(
         self,
@@ -1665,7 +1656,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             // self.prefill_padding
             * self.prefill_padding
         )
-        if self._should_use_bf16_small_head_kernel(num_tokens, actual_num_heads):
+        if self._should_use_bf16_small_head_kernel(actual_num_heads):
             q = q[:, :actual_num_heads]
             if out is not None:
                 out = out[:, :actual_num_heads]

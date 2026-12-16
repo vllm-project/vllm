@@ -276,6 +276,35 @@ fn serve_render_and_args_json_read_media_access_flags() {
     assert_eq!(args.media.media_access(), media_access);
 }
 
+/// `serve`, `render` and the `--args-json` Python passes read
+/// `--renderer-num-workers` into one media concurrency, Python's 4 by default.
+#[test]
+fn serve_render_and_args_json_read_renderer_num_workers() {
+    let parse = |subcommand: &str, flags: &[&str]| {
+        let args = ["vllm-rs", subcommand, "Qwen/Qwen3-0.6B"].into_iter();
+        Cli::try_parse_from(args.chain(flags.iter().copied())).map(|cli| cli.command)
+    };
+    let media_concurrency = |command| match command {
+        Command::Serve(serve) => serve.to_server_config().media_concurrency.get(),
+        Command::Render(render) => render.into_config().media_concurrency.get(),
+        _ => panic!("expected serve or render args"),
+    };
+    for subcommand in ["serve", "render"] {
+        assert_eq!(media_concurrency(parse(subcommand, &[]).unwrap()), 4);
+        let flags = ["--renderer-num-workers", "2"];
+        assert_eq!(media_concurrency(parse(subcommand, &flags).unwrap()), 2);
+        assert!(parse(subcommand, &["--renderer-num-workers", "0"]).is_err());
+    }
+    let json = |workers| {
+        format!(r#"{{"model_tag": "Qwen/Qwen3-0.6B", "renderer_num_workers": {workers}}}"#)
+    };
+    let args = parse_runtime_args_json(&json("2")).unwrap();
+    assert_eq!(args.media.media_concurrency().get(), 2);
+    let args = parse_runtime_args_json(&json("null")).unwrap();
+    assert_eq!(args.media.media_concurrency().get(), 4);
+    assert!(parse_runtime_args_json(&json("0")).is_err());
+}
+
 #[test]
 fn render_args_build_config_with_tls() {
     let cli = Cli::try_parse_from([
@@ -421,6 +450,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         media: MediaArgs {
                             allowed_local_media_path: None,
                             allowed_media_domains: None,
+                            renderer_num_workers: None,
                             media_cache: None,
                             media_fetch_max_retries: None,
                             media_url_allow_redirects: None,
@@ -4394,6 +4424,7 @@ fn serve_args_accept_handshake_aliases() {
                         media: MediaArgs {
                             allowed_local_media_path: None,
                             allowed_media_domains: None,
+                            renderer_num_workers: None,
                             media_cache: None,
                             media_fetch_max_retries: None,
                             media_url_allow_redirects: None,
@@ -4720,6 +4751,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     allowed_domains: None,
                     allowed_local_media_path: None,
                 },
+                media_concurrency: 4,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -4886,6 +4918,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     allowed_domains: None,
                     allowed_local_media_path: None,
                 },
+                media_concurrency: 4,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -5158,6 +5191,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     allowed_domains: None,
                     allowed_local_media_path: None,
                 },
+                media_concurrency: 4,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
