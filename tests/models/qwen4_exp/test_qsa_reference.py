@@ -765,6 +765,9 @@ def _make_nvfp4_mtp(tmp_path, share_topk):
     from vllm.engine.arg_utils import EngineArgs
     from vllm.models.qwen4_exp.nvidia.mtp import Qwen4ExpMultiTokenPredictor
 
+    # Keep the production indexer_budget (2048 -> block_topk 512) so the config
+    # passes the CUDA top-k width validator. The micro-tests still feed tiny
+    # 4-column selections, padding the rest of the top-k buffer with -1.
     Qwen4ExpConfig(
         architectures=["Qwen4MoeForConditionalGeneration"],
         text_config={
@@ -772,7 +775,6 @@ def _make_nvfp4_mtp(tmp_path, share_topk):
             "vocab_size": 128,
             "num_attention_heads": 4,
             "head_dim": 256,
-            "indexer_budget": 16,
             "num_hidden_layers": 1,
             "layer_types": ["indexed_attention"],
             "moe_intermediate_size": 64,
@@ -1090,7 +1092,8 @@ def test_qsa_primts_mtp_reuses_compacted_selection(
         if not was_init:
             reset_workspace_manager()
     assert metadata.nvfp4_primts is not None
-    owner.topk_indices_buffer[:8].copy_(data["blocks"])
+    owner.topk_indices_buffer[:8].fill_(-1)
+    owner.topk_indices_buffer[:8, : data["blocks"].shape[1]].copy_(data["blocks"])
     owner.topk_positions_buffer[:8].copy_(data["positions"])
     out = torch.empty_like(data["q"])
     owner.impl.forward(
@@ -1111,7 +1114,9 @@ def test_qsa_primts_mtp_reuses_compacted_selection(
     keep = torch.tensor([7, 2, 5], device="cuda")
     mtp.compact_topk_indices(keep)
     mtp.set_skip_topk(True)
-    torch.testing.assert_close(owner.topk_indices_buffer[:3], data["blocks"][keep])
+    torch.testing.assert_close(
+        owner.topk_indices_buffer[:3, : data["blocks"].shape[1]], data["blocks"][keep]
+    )
     torch.testing.assert_close(owner.topk_positions_buffer[:3], data["positions"][keep])
     metadata = Qwen4ExpQSANvidiaMetadata(
         num_actual_tokens=3,
@@ -1148,7 +1153,7 @@ def test_qsa_primts_mtp_reuses_compacted_selection(
         token_to_req=data["token_to_req"][keep],
         use_prefill_config=False,
         output_gate=data["gate"][keep],
-        block_indices=owner.topk_indices_buffer[:3],
+        block_indices=owner.topk_indices_buffer[:3, : data["blocks"].shape[1]],
         positions=owner.topk_positions_buffer[:3],
     )
     torch.testing.assert_close(
