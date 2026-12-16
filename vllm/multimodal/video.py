@@ -288,7 +288,7 @@ class VideoBackend(VideoLoader):
                   which a device-side HF video processor can consume without
                   a host round-trip.
                 - `hw_decoders` (PyNvVideoCodec): maximum number of
-                  concurrent decoder slots in each API server. Defaults to
+                  concurrent hardware decoders in each API server. Defaults to
                   the GPU's NVDEC engine count divided among the API servers
                   (at least 1); set a positive integer to override it.
                 - `max_width` / `max_height` (PyNvVideoCodec): optional

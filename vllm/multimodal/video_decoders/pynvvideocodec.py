@@ -102,7 +102,7 @@ def validate_pynvvideocodec_hw_decoders(hw_decoders: object) -> int:
 
 
 def get_pynvvideocodec_hw_decoders(hw_decoders: object, api_process_count: int) -> int:
-    """Decoder slots for each API process: `hw_decoders` when set, otherwise
+    """Hardware decoders for each API process: `hw_decoders` when set, otherwise
     the current GPU's NVDEC engines divided among the API processes."""
     if hw_decoders is not None:
         return validate_pynvvideocodec_hw_decoders(hw_decoders)
@@ -113,7 +113,7 @@ def get_pynvvideocodec_hw_decoders(hw_decoders: object, api_process_count: int) 
     engines = nvc.GetDecoderCaps(device_index)["num_decoder_engines"]
     hw_decoders = max(1, cdiv(engines, api_process_count))
     logger.info_once(
-        "PyNvVideoCodec: %d NVDEC engines, %d decoder slots in each of %d API "
+        "PyNvVideoCodec: %d NVDEC engines, %d hardware decoders in each of %d API "
         "process(es).",
         engines,
         hw_decoders,

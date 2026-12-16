@@ -933,12 +933,12 @@ vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
 
 **PyNvVideoCodec-specific parameters:**
 
-- `hw_decoders`: Maximum number of concurrent hardware decoder slots retained
-  by each API server process. By default, vLLM queries the GPU's NVDEC engine
+- `hw_decoders`: Maximum number of concurrent hardware decoders retained by
+  each API server process. By default, vLLM queries the GPU's NVDEC engine
   count at startup and divides it among the API servers, rounded up and at
   least 1 per server; for example, 4 per server on an H100 (7 engines) with 2
   API servers. Set a positive integer to override it. Because vLLM reserves GPU
-  memory for these slots at startup, this value cannot be overridden per
+  memory for these decoders at startup, this value cannot be overridden per
   request.
 - `keyframe_sampling`: Unset by default, which keeps uniform sampling. Set it
   to `"nearest"` to replace each uniform frame position with the closest
