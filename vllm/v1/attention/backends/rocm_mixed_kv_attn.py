@@ -43,14 +43,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, KVQuantMode
 
 
 @dataclass
-class RocmMixedKVMetadata(TurboQuantMetadata):
-    fresh: bool = False
-    native_block_table: torch.Tensor | None = None
-    native_unit_scale: torch.Tensor | None = None
-
-
-@dataclass
-class RocmMixedKVCaptureMetadata(RocmMixedKVMetadata):
+class RocmMixedKVCaptureMetadata(TurboQuantMetadata):
     """Metadata for the fixed single-token decode capture."""
 
 
@@ -58,19 +51,6 @@ class RocmMixedKVMetadataBuilder(TurboQuantMetadataBuilder):
     _cudagraph_support: ClassVar[AttentionCGSupport] = (
         AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )
-
-    def build(
-        self, common_prefix_len, common_attn_metadata, fast_build=False
-    ) -> RocmMixedKVMetadata:
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        starts = metadata.query_start_loc_cpu
-        lengths = metadata.seq_lens_cpu
-        fresh = (
-            starts is not None
-            and lengths is not None
-            and torch.equal(starts.diff(), lengths[: starts.numel() - 1])
-        )
-        return RocmMixedKVMetadata(**vars(metadata), fresh=fresh)
 
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
@@ -226,7 +206,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
         key: torch.Tensor,
         value: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: RocmMixedKVMetadata,
+        attn_metadata: TurboQuantMetadata,
         output: torch.Tensor | None = None,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
@@ -253,7 +233,13 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
             )
             return output
 
-        if md.fresh:
+        q_starts = md.query_start_loc_cpu
+        fresh = (
+            q_starts is not None
+            and md.seq_lens_cpu is not None
+            and torch.equal(q_starts.diff(), md.seq_lens_cpu[: q_starts.numel() - 1])
+        )
+        if fresh:
             output[:n].view_as(q).copy_(
                 self._prefill_attention(
                     q,
@@ -278,23 +264,15 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
         ):
             assert self.native_kv is not None
             assert self.native_slot_by_block is not None
-            if md.native_block_table is None:
-                md.native_block_table = self.native_slot_by_block[
-                    md.block_table.clamp_min(0)
-                ].clamp_min_(0)
-                md.native_unit_scale = torch.ones(
-                    (), dtype=torch.float32, device=q.device
-                )
-            assert md.native_unit_scale is not None
             native_decode(
                 q,
                 self.native_kv,
-                md.native_block_table,
+                self.native_slot_by_block,
+                md.block_table,
                 md.seq_lens,
                 self.scale,
                 self.max_num_kv_splits,
                 output[:n].view_as(q),
-                md.native_unit_scale,
             )
             return output
 
@@ -319,7 +297,6 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
                     md.seq_lens[:r],
                     md.max_seq_len,
                     layer,
-                    uniform_decode=t == r,
                 )
             self._restore(q[t:], cache, out[t:], md, layer, r, t)
         elif mode == "restore":
@@ -334,7 +311,6 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
                 md.seq_lens,
                 md.max_seq_len,
                 layer,
-                uniform_decode=md.max_query_len == 1 and n == md.seq_lens.numel(),
             )
         return output
 
@@ -348,8 +324,6 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
         seq_lens,
         max_seq_len,
         layer,
-        *,
-        uniform_decode: bool = False,
     ) -> None:
         fused_attention(
             query,
@@ -366,7 +340,6 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
             output=out,
             block_kv=4 if max_seq_len <= 1024 else 8,
             query_tile_tokens=FUSED_QUERY_TILE,
-            uniform_decode=uniform_decode,
         )
 
     def _restore(self, query, cache, out, md, layer, requests, tokens) -> None:

@@ -94,13 +94,9 @@ def fused_attention(
     lse: torch.Tensor | None = None,
     block_kv: int = 4,
     query_tile_tokens: int | None = None,
-    uniform_decode: bool = False,
 ) -> torch.Tensor:
     """Attend in original positions to ragged suffixes of batched sequences."""
-    if uniform_decode:
-        rows, causal_lengths = None, seq_lens
-    else:
-        rows, causal_lengths = _query_rows(query, query_start_loc, seq_lens)
+    rows, causal_lengths = _query_rows(query, query_start_loc, seq_lens)
     if output is None:
         output = torch.empty_like(query)
     tile_tokens = query_tile_tokens or query.shape[0]
@@ -111,7 +107,7 @@ def fused_attention(
         triton_turboquant_decode_attention(
             query[tile],
             packed_cache,
-            block_table[tile] if uniform_decode else block_table,
+            block_table,
             causal_lengths[tile],
             rotation.T,
             centroids,
@@ -124,14 +120,12 @@ def fused_attention(
             max_num_kv_splits=num_splits,
             native_kv=native_kv,
             native_slot_by_block=native_slot_by_block,
-            block_table_rows=rows[tile] if rows is not None else None,
+            block_table_rows=rows[tile],
             output_buf=output[tile],
             mid_o_buf=mid_o,
             lse_buf=lse,
             block_kv=block_kv,
         )
-    if uniform_decode:
-        return output
     # The shared reducer only expects nonempty decode rows. Mask graph padding.
     return output.masked_fill_(causal_lengths[:, None, None] == 0, 0)
 
@@ -139,12 +133,12 @@ def fused_attention(
 def native_decode(
     query: torch.Tensor,
     native_kv: tuple[torch.Tensor, torch.Tensor],
+    native_slot_by_block: torch.Tensor,
     block_table: torch.Tensor,
     seq_lens: torch.Tensor,
     scale: float,
     num_splits: int,
     output: torch.Tensor,
-    unit_scale: torch.Tensor,
 ) -> None:
     """Use the usual native paged decode kernel for entirely native requests."""
     key, value = native_kv
@@ -153,20 +147,19 @@ def native_decode(
         (batch, heads, num_splits, dim + 1), dtype=torch.float32, device=query.device
     )
     lse = torch.empty((batch, heads), dtype=torch.float32, device=query.device)
+    native_table = native_slot_by_block[block_table.clamp_min(0)].clamp_min_(0)
     decode_attention_fwd(
         query,
         key.flatten(0, 1),
         value.flatten(0, 1),
         output,
         lse,
-        block_table,
+        native_table,
         seq_lens,
         partials,
         num_splits,
         scale,
         page_size=key.shape[1],
-        k_scale=unit_scale,
-        v_scale=unit_scale,
     )
 
 
