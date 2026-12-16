@@ -4,6 +4,9 @@
 
 from unittest.mock import MagicMock
 
+import pytest
+
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.kv_offload.base import OffloadingSpec, make_offload_key
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
@@ -26,8 +29,11 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
             OffloadingGroupConfig(
                 tokens_per_block=tokens_per_block,
                 layer_names=(layer_name,),
+                group_id=group_id,
             )
-            for tokens_per_block, layer_name in kwargs.get("groups", ())
+            for group_id, (tokens_per_block, layer_name) in enumerate(
+                kwargs.get("groups", ())
+            )
         ),
         worker_kv_bytes_per_block=0,
         enable_kv_cache_events=False,
@@ -44,6 +50,7 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
         parallel=OffloadingParallelConfig(
             rank=kwargs.get("rank", 0),
             world_size=kwargs.get("world_size", 1),
+            local_world_size=kwargs.get("world_size", 1),
             tp_size=kwargs.get("tp_size", 1),
             pp_size=kwargs.get("pp_size", 1),
             pcp_size=kwargs.get("pcp_size", 1),
@@ -73,8 +80,7 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
 
 
 def test_get_file_name_full_structure():
-    """
-    Path must match: <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
+    """Path must match: <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin.
 
     Concretely:
       - The segment immediately after base_path must end with `_r3`
@@ -90,7 +96,7 @@ def test_get_file_name_full_structure():
     path = fm.get_file_name(key)
 
     expected_path = (
-        "/tmp/cache/test-model_de3bba26cf36_r3/000/10_g2/0001020304050607.bin"
+        "/tmp/cache/test-model_7009c7b2fce1_r3/000/10_g2/0001020304050607.bin"
     )
     assert path == expected_path
 
@@ -117,6 +123,7 @@ def test_get_run_config_fields():
         "pcp_size": 2,
         "dcp_size": 2,
         "dtype": "bfloat16",
+        "kv_cache_layout": "LBNHC",
         "kv_cache_groups": [
             {
                 "tokens_per_block": 64,
@@ -218,8 +225,35 @@ def test_canonical_layout_changes_storage_namespace():
     direct = make_mapper_from_offloading_spec()
     canonical = make_mapper_from_offloading_spec(canonical_layout=True)
     assert "canonical_format" not in direct.fields
-    assert canonical.fields["canonical_format"] == "v1-nhd"
-    assert direct.base_path != canonical.base_path
+    assert canonical.fields["canonical_format"] == "v2-nhd"
+    hnd = make_mapper_from_offloading_spec(
+        canonical_layout=True, kv_cache_layout="LBHNC"
+    )
+    assert hnd.fields["canonical_format"] == "v2-hnd"
+    assert len({direct.base_path, canonical.base_path, hnd.base_path}) == 3
+
+
+def test_direct_layout_separates_persistent_namespaces():
+    mappers = {
+        layout: make_mapper_from_offloading_spec(kv_cache_layout=layout.name)
+        for layout in KVCacheLayout
+    }
+    assert len({fm.base_path for fm in mappers.values()}) == len(KVCacheLayout)
+    for layout, fm in mappers.items():
+        assert fm.fields["kv_cache_layout"] == layout.name
+
+
+def test_direct_layout_requires_resolved_layout():
+    with pytest.raises(ValueError, match="KV cache layout has not been resolved"):
+        make_mapper_from_offloading_spec(kv_cache_layout=None)
+
+
+def test_canonical_namespace_does_not_repeat_the_layout():
+    fm = make_mapper_from_offloading_spec(
+        canonical_layout=True, kv_cache_layout="LBNHC"
+    )
+    assert fm.fields["canonical_format"] == "v2-nhd"
+    assert "kv_cache_layout" not in fm.fields
 
 
 # ---------------------------------------------------------------------------

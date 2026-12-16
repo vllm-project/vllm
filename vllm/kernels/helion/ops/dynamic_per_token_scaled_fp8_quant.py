@@ -8,7 +8,6 @@ import torch
 
 from vllm.kernels.helion.case_key import CaseKey
 from vllm.kernels.helion.register import register_kernel
-from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_fp8_min_max,
 )
@@ -23,8 +22,6 @@ if not has_helion():
 
 import helion
 import helion.language as hl
-
-logger = init_logger(__name__)
 
 
 def generate_inputs() -> dict[CaseKey, tuple[Any, ...]]:
@@ -68,7 +65,6 @@ def pick_config(args: tuple[Any, ...], config_keys: list[CaseKey]) -> CaseKey | 
          the smallest num_tokens >= the input's num_tokens. If the input is
          larger than all available num_tokens, fall back to the largest.
     """
-
     if not config_keys:
         return None
 
