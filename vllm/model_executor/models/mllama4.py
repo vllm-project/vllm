@@ -42,6 +42,7 @@ from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -816,6 +817,7 @@ class Llama4ForConditionalGeneration(
 
     supports_encoder_tp_data = True
     supports_tower_connector_lora = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -838,6 +840,9 @@ class Llama4ForConditionalGeneration(
         self.multimodal_config = multimodal_config
 
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             with set_current_vllm_config(vllm_config):
                 self.vision_model = Llama4VisionModel(
                     config=config.vision_config,
@@ -903,6 +908,9 @@ class Llama4ForConditionalGeneration(
         *,
         use_data_parallel: bool,
     ) -> torch.Tensor:
+        pixel_values = self.input_norm(
+            pixel_values, self.vllm_config.model_config.dtype
+        )
         if use_data_parallel:
             vision_embeddings = run_dp_sharded_vision_model(
                 pixel_values, self.vision_model
@@ -1002,13 +1010,13 @@ class Llama4ForConditionalGeneration(
         chunks_per_capture = max(
             1, (token_budget + patches_per_chunk - 1) // patches_per_chunk
         )
-        dummy_pixel_values = torch.randn(
+        dummy_pixel_values = torch.zeros(
             chunks_per_capture,
             vision_config.num_channels,
             vision_config.image_size,
             vision_config.image_size,
             device=device,
-            dtype=dtype,
+            dtype=self.input_norm.input_dtype or dtype,
         )
 
         return EncoderCudaGraphCaptureInputs(
