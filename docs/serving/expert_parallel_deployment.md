@@ -373,6 +373,21 @@ model keeps its default placement (16 experts per rank for the DeepSeek-V4.1
 DSpark draft on EP8). With `rebalance: true` the plan is the starting placement
 of dynamic EPLB.
 
+### Covariance policy across NVLink-connected nodes
+
+With `"policy":"covariance"`, one expert group can span several nodes if the
+`symm_mem` communicator has verified that all ranks share one NVLink domain.
+Use `"num_redundant_experts":0` and an expert count divisible by the EP size.
+Other multi-node layouts use the default policy.
+
+During asynchronous planning, each rank sends its per-layer counts to the
+assigned ranks over Gloo, even when it owns no layers. Each owner builds a
+Gram matrix and plans placement for its layers. Ranks sum the total number
+of routed assignments and active layer-steps to estimate the benefit of a
+move over the next interval. They then gather the placement maps. Elastic EP
+and fault-tolerant deployments retain replicated planning. The first plan
+can include CPU compilation time for the Numba solver.
+
 ### Expert Distribution Formula
 
 - **Default**: Each EP rank has `NUM_TOTAL_EXPERTS ÷ NUM_EP_RANKS` experts

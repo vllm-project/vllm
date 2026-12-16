@@ -52,7 +52,11 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
 from .async_worker import start_async_worker
-from .eplb_communicator import EplbCommunicator, create_eplb_communicator
+from .eplb_communicator import (
+    EplbCommunicator,
+    SymmMemEplbCommunicator,
+    create_eplb_communicator,
+)
 from .eplb_utils import CpuGpuEvent
 from .policy import (
     EPLB_POLICIES,
@@ -60,7 +64,11 @@ from .policy import (
     CovarianceEplbStats,
     EplbStats,
 )
-from .policy.covariance import compute_load_gram_from_window, infer_moe_tile_m
+from .policy.covariance import (
+    compute_load_gram_from_window,
+    infer_load_duplication,
+    infer_moe_tile_m,
+)
 from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
     AsyncEplbLayerResult,
@@ -1449,21 +1457,19 @@ class EplbState:
                 tile_m=ms.moe_tile_m,
             )
             ms.last_expert_load = load_sum.to(ms.last_expert_load.device)
-            load_duplication = (
-                1
-                if self.parallel_config.use_sequence_parallel_moe
-                else self.parallel_config.tensor_parallel_size
-            )
             stats = CovarianceEplbStats(
                 global_expert_load_window=load_sum,
                 expert_load_gram=load_gram,
                 active_steps=act_steps,
+                single_nvlink_domain=isinstance(
+                    ms.communicator, SymmMemEplbCommunicator
+                ),
                 num_replicas=ms.model.num_physical_experts,
                 num_groups=ms.model.num_expert_groups,
                 num_nodes=num_nodes,
                 num_gpus=num_gpus,
                 step_interval=self.expert_rearrangement_step_interval,
-                load_duplication=load_duplication,
+                load_duplication=infer_load_duplication(ms.model, self.parallel_config),
             )
             new_p2l = self.policy.rebalance_experts(stats, old_p2l)
             assert ms.communicator is not None

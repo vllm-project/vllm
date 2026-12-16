@@ -23,6 +23,7 @@ from .rebalance_execute import (
 
 if TYPE_CHECKING:
     from .eplb_state import EplbModelState, EplbState
+    from .policy import AbstractEplbPolicy, CovarianceEplbStats
 
 logger = init_logger(__name__)
 
@@ -187,6 +188,31 @@ def start_async_worker(
     return thread
 
 
+def _rebalance_covariance_shard(
+    policy: "AbstractEplbPolicy | EplbPolicyProcess",
+    stats: "CovarianceEplbStats",
+    old_map: torch.Tensor,
+    group: torch.distributed.ProcessGroup,
+) -> torch.Tensor:
+    """Solve a strided layer shard and exchange only the resulting slot maps."""
+    from .policy.covariance import gather_layer_shards
+
+    old = old_map[group.rank() :: group.size()].contiguous()
+    error = None
+    try:
+        local = policy.rebalance_experts(stats, old) if len(old) else old.long()
+    except Exception as exc:
+        # All peers must enter the gather even if one child died.
+        error = exc
+        local = torch.full_like(old, -1, dtype=torch.long)
+    plan = gather_layer_shards(local, len(old_map), group)
+    if (plan[: group.size(), 0] < 0).any():
+        raise EplbPolicyProcessError(
+            "Covariance planning failed on at least one rank"
+        ) from error
+    return plan
+
+
 def run_rebalance_experts(
     model_state: "EplbModelState",
     eplb_state: "EplbState",
@@ -195,8 +221,14 @@ def run_rebalance_experts(
 ) -> torch.Tensor:
     pending_meta = getattr(model_state, "_pending_window_meta", None)
     if pending_meta is not None:
+        from .eplb_communicator import SymmMemEplbCommunicator
         from .policy.abstract import CovarianceEplbStats
-        from .policy.covariance import compute_load_gram_from_window
+        from .policy.covariance import (
+            CovarianceEplbPolicy,
+            compute_load_gram_from_window,
+            infer_load_duplication,
+            reduce_window_totals,
+        )
 
         num_replicas, num_groups, num_nodes, num_gpus = pending_meta
         model_state._pending_window_meta = None
@@ -217,31 +249,58 @@ def run_rebalance_experts(
             else:
                 win_cpu = model_state._window_snapshot.cpu()
 
+        group = get_eplb_group().cpu_group
+        single_domain = isinstance(model_state.communicator, SymmMemEplbCommunicator)
+        # Built-in covariance solves layers independently. Keep arbitrary policies
+        # and fault-tolerant deployments on the original collective sequence.
+        shard = (
+            type(eplb_state.policy) is CovarianceEplbPolicy
+            and single_domain
+            and not eplb_state.parallel_config.enable_fault_tolerance
+            and not eplb_state.parallel_config.enable_elastic_ep
+            and num_groups == 1
+            and num_replicas == model_state.model.num_logical_experts
+            and num_replicas % num_gpus == 0
+            and num_gpus > 1
+        )
         load_sum, load_gram, act_steps = compute_load_gram_from_window(
             expert_load_window_cpu=win_cpu,
             physical_to_logical_cpu=physical_to_logical_map_cpu,
             num_logical_experts=model_state.model.num_logical_experts,
             num_gpus=num_gpus,
-            cpu_group=get_eplb_group().cpu_group,
+            cpu_group=group,
             tile_m=model_state.moe_tile_m,
+            shard_layers=shard,
         )
-        parallel_config = eplb_state.parallel_config
-        load_duplication = (
-            1
-            if parallel_config.use_sequence_parallel_moe
-            else parallel_config.tensor_parallel_size
-        )
-        model_state.eplb_stats = CovarianceEplbStats(
+        stats = CovarianceEplbStats(
             global_expert_load_window=load_sum,
             expert_load_gram=load_gram,
             active_steps=act_steps,
+            single_nvlink_domain=single_domain,
             num_replicas=num_replicas,
             num_groups=num_groups,
             num_nodes=num_nodes,
             num_gpus=num_gpus,
             step_interval=eplb_state.expert_rearrangement_step_interval,
-            load_duplication=load_duplication,
+            load_duplication=infer_load_duplication(
+                model_state.model, eplb_state.parallel_config
+            ),
         )
+        if shard:
+            stats.global_window_totals = reduce_window_totals(
+                load_sum, act_steps, group
+            )
+            if group.rank() == 0:
+                logger.info_once(
+                    "Sharding covariance EPLB across %d NVLink ranks", num_gpus
+                )
+            return _rebalance_covariance_shard(
+                eplb_state.policy_process or eplb_state.policy,
+                stats,
+                physical_to_logical_map_cpu,
+                group,
+            )
+        model_state.eplb_stats = stats
 
     assert model_state.eplb_stats is not None
     eplb_stats = model_state.eplb_stats

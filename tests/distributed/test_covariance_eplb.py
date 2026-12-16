@@ -3,19 +3,26 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from vllm.distributed.eplb.eplb_communicator import EplbCommunicator, ce_copy_d2d
 from vllm.distributed.eplb.policy import (
     EPLB_POLICIES,
     CovarianceEplbPolicy,
     CovarianceEplbStats,
+    DefaultEplbPolicy,
 )
 from vllm.distributed.eplb.policy.covariance import (
     _placement_variance,
     compute_load_gram_from_window,
+    gather_layer_shards,
+    reduce_window_totals,
 )
 from vllm.distributed.eplb.rebalance_execute import (
     copy_rows,
@@ -54,6 +61,78 @@ def test_gram_matches_exact_step_variance():
         assert _placement_variance(
             load_gram[l_idx].numpy(), rank_of, R
         ) == pytest.approx(expected, abs=1e-4)
+
+
+def _check_layer_shards(rank: int, init_method: str) -> None:
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=2)
+    try:
+        win = torch.eye(2, dtype=torch.int32).repeat_interleave(4, dim=1)
+        win = win[:, None].repeat(16, 3, 1) * (rank + 1)
+        win[:, ::2] *= 1000
+        old = torch.arange(8).expand(3, -1).contiguous()
+        args = (win, old, 8, 2, dist.group.WORLD, 1)
+        full = compute_load_gram_from_window(*args)
+        shard = compute_load_gram_from_window(*args, shard_layers=True)
+        for actual, expected in zip(shard, full):
+            assert torch.equal(actual, expected[rank::2])
+
+        def stats(values):
+            total, gram, steps = values
+            return CovarianceEplbStats(
+                total, 8, 1, 1, 2, gram, steps, step_interval=10, load_duplication=2
+            )
+
+        policy = CovarianceEplbPolicy()
+        expected = policy.rebalance_experts(stats(full), old)[rank::2]
+        local = stats(shard)
+        if rank == 1:
+            # The lighter layer alone cannot amortize a move.
+            assert not torch.equal(
+                policy.rebalance_experts(local, old[rank::2]), expected
+            )
+        local.global_window_totals = reduce_window_totals(
+            shard[0], shard[2], dist.group.WORLD
+        )
+        assert local.global_window_totals == (int(full[0].sum()), int(full[2].sum()))
+        assert torch.equal(policy.rebalance_experts(local, old[rank::2]), expected)
+
+        # A spike above the FP32 integer range exposes a different reduction order.
+        spike = torch.randint(
+            0,
+            4,
+            win.shape,
+            dtype=win.dtype,
+            generator=torch.Generator().manual_seed(32),
+        )
+        spike[0, :, 0] = 2**26
+        _, gram, _ = compute_load_gram_from_window(spike, *args[1:])
+        _, part, _ = compute_load_gram_from_window(spike, *args[1:], shard_layers=True)
+        gathered = gather_layer_shards(part.flatten(1), len(old), dist.group.WORLD)
+        assert torch.equal(gathered, gram.flatten(1))
+
+        # With fewer layers than ranks, empty owners still contribute tokens.
+        one = compute_load_gram_from_window(
+            win[:, :1], old[:1], 8, 2, dist.group.WORLD, 1, shard_layers=True
+        )
+        for actual, entire in zip(one, full):
+            assert torch.equal(actual, entire[rank:1:2])
+        local = stats(one)
+        local.global_window_totals = reduce_window_totals(
+            one[0], one[2], dist.group.WORLD
+        )
+        plan = policy.rebalance_experts(local, old[rank:1:2])
+        assert torch.equal(
+            gather_layer_shards(plan, 1, dist.group.WORLD),
+            policy.rebalance_experts(stats([x[:1] for x in full]), old[:1]),
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_layer_shards_use_one_model_wide_payback_estimate(tmp_path):
+    """An uneven shard must use the same payback threshold as the full model."""
+    init_method = f"file://{tmp_path / 'eplb_gloo_init'}"
+    mp.spawn(_check_layer_shards, args=(init_method,), nprocs=2)
 
 
 def test_covariance_policy_disperses_coactivated_experts_and_gates_churn():
@@ -136,7 +215,7 @@ def test_covariance_policy_disperses_coactivated_experts_and_gates_churn():
     # Stateless A/B/A check: calling on another window leaves no hidden state.
     assert torch.equal(policy.rebalance_experts(high_stats, old_p2l), high_p2l)
 
-    # Redundant-replica (kK > 0) and multi-node configurations fall back cleanly.
+    # Redundant and hierarchical layouts fall back to the default policy.
     for num_replicas, num_nodes in ((E + R, 1), (E, 2)):
         fb_stats = CovarianceEplbStats(
             global_expert_load_window=load_sum,
@@ -150,6 +229,59 @@ def test_covariance_policy_disperses_coactivated_experts_and_gates_churn():
         out = policy.rebalance_experts(fb_stats)
         assert out.shape == (L, num_replicas)
         assert all(set(out[l_idx].tolist()) == set(range(E)) for l_idx in range(L))
+
+
+def test_covariance_swaps_match_exhaustive_search_with_ties():
+    """Every swap must retain the row-major choice even with a cached candidate."""
+    ranks, experts = 6, 24
+    features = np.random.default_rng(17).integers(0, 3, (experts, 6))
+    gram = features @ features.T
+    old = torch.arange(experts).view(1, -1)
+    stats = CovarianceEplbStats(
+        torch.ones_like(old), experts, 1, 1, ranks, torch.tensor(gram)[None]
+    )
+    new = CovarianceEplbPolicy().rebalance_experts(stats, old)
+
+    # Integer costs make every nonzero improvement exceed the noise threshold.
+    expected = np.arange(experts) // (experts // ranks)
+    for _ in range(experts // 2):
+        best = _placement_variance(gram, expected, ranks)
+        pair = None
+        for i in range(experts):
+            for j in range(i + 1, experts):
+                candidate = expected.copy()
+                candidate[i], candidate[j] = candidate[j], candidate[i]
+                value = _placement_variance(gram, candidate, ranks)
+                if value < best:
+                    best, pair = value, (i, j)
+        if pair is None:
+            break
+        i, j = pair
+        expected[i], expected[j] = expected[j], expected[i]
+    slots = DefaultEplbPolicy.preserve_intragpu_slots(
+        np.argsort(expected, kind="stable")[None], ranks, old.numpy()
+    )
+    np.testing.assert_array_equal(new.numpy(), slots)
+
+
+def test_multinode_covariance_requires_a_shared_nvlink_domain():
+    """Only flatten a single expert group after SymmMem confirms connectivity."""
+    load = torch.eye(4).repeat_interleave(4, dim=1)[:, None].repeat(32, 1, 1)
+    old = torch.arange(16).view(1, 16)
+    total, gram, steps = compute_load_gram_from_window(load, old, 16, 4, None)
+    stats = CovarianceEplbStats(total, 16, 1, 2, 4, gram, steps)
+    policy = CovarianceEplbPolicy()
+    expected = policy.rebalance_experts(replace(stats, num_nodes=1), old)
+    default = DefaultEplbPolicy().rebalance_experts(stats, old)
+    assert not torch.equal(expected, default)
+    assert torch.equal(policy.rebalance_experts(stats, old), default)
+    flat = replace(stats, single_nvlink_domain=True)
+    assert torch.equal(policy.rebalance_experts(flat, old), expected)
+    grouped = replace(flat, num_groups=2)
+    assert torch.equal(
+        policy.rebalance_experts(grouped, old),
+        DefaultEplbPolicy().rebalance_experts(grouped, old),
+    )
 
 
 class _FakeEpGroup:

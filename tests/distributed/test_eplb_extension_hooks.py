@@ -555,7 +555,9 @@ def test_ft_reset_skips_subsequent_model_planning_and_retired_group(
     class Policy(DefaultEplbPolicy):
         def rebalance_experts(self, stats, old_global_expert_indices=None):
             calls.append(int(stats.global_expert_load_window.sum().item()))
-            return super().rebalance_experts(stats, old_global_expert_indices)
+            # An unchanged single-rank plan skips the transfer that triggers reset.
+            assert old_global_expert_indices is not None
+            return old_global_expert_indices.roll(1, dims=1)
 
     state = _State(Policy())
     state.is_async = True
@@ -579,6 +581,7 @@ def test_ft_reset_skips_subsequent_model_planning_and_retired_group(
 
     draft.communicator.execute = reset_mid_transfer
     _transfer_cycle(state, None, False)
+    assert state.ft_reset_epoch == 1
     assert calls == [8]
     assert draft.pending_result is None
     assert target.pending_result is None

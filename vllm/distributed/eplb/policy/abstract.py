@@ -43,6 +43,8 @@ class CovarianceEplbStats(EplbStats):
     active_steps: torch.Tensor | None = None
     step_interval: int | None = None
     load_duplication: int = 1
+    single_nvlink_domain: bool = False
+    global_window_totals: tuple[int, int] | None = None
 
 
 class AbstractEplbPolicy(ABC):
