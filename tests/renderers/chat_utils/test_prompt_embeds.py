@@ -232,7 +232,9 @@ def test_argument_embeds_are_chat_completions_only(
 @pytest.mark.parametrize(
     "arguments, prompt_embeds",
     [
+        ("not json", {"a": "x"}),
         ('{"a": ""}', {}),
+        ('{"a": ""}', {"a": ""}),
         ('{"a": ""}', "invalid"),
         ('{"a": ""}', {"b": "x"}),
         ('{"a": "secret"}', {"a": "x"}),
@@ -240,7 +242,9 @@ def test_argument_embeds_are_chat_completions_only(
         ('["a"]', {"a": "x"}),
     ],
     ids=[
+        "invalid-json",
         "empty",
+        "empty-data",
         "invalid-type",
         "unknown-key",
         "non-empty",
