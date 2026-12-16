@@ -1887,7 +1887,7 @@ class Scheduler(SchedulerInterface):
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
-                req_to_new_blocks[req.request_id].get_block_ids(),
+                req_to_new_blocks[req.request_id].get_packed_block_ids(),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
                 # Recomputing a failed KV load can roll a request back below them.
@@ -1942,6 +1942,7 @@ class Scheduler(SchedulerInterface):
                 req_ids=block_state_req_ids,
                 resolve_block_ids=self.kv_cache_manager.get_block_ids,
                 boundary_state_offloads=boundary_state_offloads,
+                resolve_packed_block_ids=self.kv_cache_manager.get_packed_block_ids,
             )
 
         kv_cache_block_copies, cow_retained_blocks = (

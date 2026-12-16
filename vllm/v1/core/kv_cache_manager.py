@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+from array import array
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
@@ -112,6 +113,12 @@ class KVCacheBlocks:
         if allow_none and all(len(group) == 0 for group in groups):
             return None
         return tuple([blk.block_id for blk in group] for group in groups)
+
+    def get_packed_block_ids(self) -> "tuple[array[int], ...]":
+        """Like `get_block_ids`, with an int32 array per KV cache group."""
+        return tuple(
+            array("i", [blk.block_id for blk in group]) for group in self.blocks
+        )
 
     def get_unhashed_block_ids(self) -> list[int]:
         """Get block_ids of unhashed blocks from KVCacheBlocks instance."""
@@ -916,6 +923,10 @@ class KVCacheManager:
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""
         return self.get_blocks(request_id).get_block_ids()
+
+    def get_packed_block_ids(self, request_id: str) -> "tuple[array[int], ...]":
+        """Get the block ids of a request as int32 arrays."""
+        return self.get_blocks(request_id).get_packed_block_ids()
 
     def get_block_ids_for_computed_tokens(
         self,
