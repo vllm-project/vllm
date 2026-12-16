@@ -1653,6 +1653,32 @@ def get_default_config(
         # batches, so prefer N=64 through low batch sizes. CUDA only (validated
         # on NVIDIA); ROCm keeps its prior tile/pipeline sizes.
         if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_rdna4
+
+            if (
+                on_rdna4()
+                and M > 8
+                and block_shape[0] % 64 == 0
+                and block_shape[1] == 128
+            ):
+                # RDNA 4 (gfx1200/gfx1201, wave32): 64-wide N tiles expose 2x
+                # threadblocks across 32 WGPs at medium M, while 256-wide K tiles
+                # with 8 warps maximize prefill bandwidth at M >= 1024.
+                if M <= 96:
+                    bm, bn, bk, gm, nw = 32, 64, 128, 4, 4
+                elif M <= 512:
+                    bm, bn, bk, gm, nw = 64, 64, 128, 1, 8
+                else:
+                    bm, bn, bk, gm, nw = 64, 128, 256, 4, 8
+                return {
+                    "BLOCK_SIZE_M": bm,
+                    "BLOCK_SIZE_N": bn,
+                    "BLOCK_SIZE_K": bk,
+                    "GROUP_SIZE_M": gm,
+                    "SPLIT_K": 1,
+                    "num_warps": nw,
+                    "num_stages": num_stages_rocm,
+                }
             block_n = block_shape[0]
             num_stages = num_stages_rocm
         elif M <= 8 and block_shape[0] % 64 == 0:
