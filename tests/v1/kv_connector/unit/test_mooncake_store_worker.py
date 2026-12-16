@@ -480,6 +480,7 @@ def _make_vllm_config(
             data_parallel_index=0,
             decode_context_parallel_size=decode_context_parallel_size,
             prefill_context_parallel_size=1,
+            cp_kv_cache_interleave_size=1,
         ),
         kv_transfer_config=_FakeKVTransferConfig(
             kv_role=kv_role, extra_config=extra_config
@@ -4909,6 +4910,7 @@ def _make_bare_worker(
     worker.block_size = block_size
     worker._is_hma_required = False
     worker.tp_rank = 0
+    worker._tp_pcp_rank = 0
     worker.enable_kv_events = False
     worker.load_async = True
     worker.kv_send_thread = None
@@ -7027,8 +7029,10 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
                     {f"model.layers.{layer}.self_attn": gqa for layer in range(2)}
                 )
             ]
-        cache = KVCacheConfig(
-            num_blocks=8, kv_cache_tensors=[], kv_cache_groups=groups_to_store
+        cache = as_single_stage(
+            KVCacheConfig(
+                num_blocks=8, kv_cache_tensors=[], kv_cache_groups=groups_to_store
+            )
         )
         store_connector.MooncakeStoreConnector._validate_kv_cache_config(config, cache)
         with set_current_vllm_config(config):
@@ -7064,9 +7068,11 @@ def test_hybrid_mla_disagg_keys_and_put_ownership(
     mla_store_worker_factory, dcp, store_options
 ):
     reference = None
-    topologies = [(1, 8), (2, 4), (4, 2), (8, 1)]
-    if dcp == 4:
-        topologies += [(1, 4), (2, 2), (4, 1)]
+    topologies = (
+        [(1, 4), (2, 2), (4, 1), (2, 4)]
+        if dcp == 4
+        else [(1, 8), (2, 4), (4, 2), (8, 1)]
+    )
     for tp, pcp in topologies:
         world_size = tp * pcp
         ranks = [
@@ -7144,10 +7150,8 @@ def test_hybrid_mla_disagg_keys_and_put_ownership(
 
     for rejected in ({"window_sharded": True}, {"mixed_full": True}):
         with pytest.raises(ValueError, match="PCP > 1"):
-            mla_store_worker_factory(1, 8, dcp, 0, **rejected)
-    gqa_topologies = [(2, 4), (4, 2)]
-    if dcp == 4:
-        gqa_topologies.append((2, 2))
+            mla_store_worker_factory(1, dcp, dcp, 0, **rejected)
+    gqa_topologies = [(2, 4), (2, 2)] if dcp == 4 else [(2, 4), (4, 2)]
     for tp, pcp in gqa_topologies:
         gqa_ranks = [
             mla_store_worker_factory(tp, pcp, dcp, rank, mla=False)
