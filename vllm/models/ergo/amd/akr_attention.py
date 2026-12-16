@@ -94,11 +94,22 @@ class ErgoAttentionKernels:
 
     def load(self, layer: "ErgoAttention") -> None:
         """Pack the projection weights and bind the attention routes."""
+        impl = layer.attn.impl
+        if not hasattr(impl, "akr_decode"):
+            # the fused front, verify and prefill routes are hooks of the AITER
+            # FA backend's impl
+            for route in (
+                "attn_qkv_fused",
+                "attn_verify_fp8kv",
+                "attn_swa_verify",
+                "attn_prefill_fp8kv",
+            ):
+                ROUTES.fail(route, f"attention backend {type(impl).__name__}")
+            self.qkv = self.verify = self.prefill = False
         if self.qkv:
             self.wqkv_packed = self._pack(layer.wqkv.weight, "attn_qkv_fused")
         if self.wo:
             self.wo_packed = self._pack(layer.wo.weight, "attn_wo_skinny")
-        impl = layer.attn.impl
         if self.verify and self.is_local:
             from amd_kernels.attention import swa_decode_bf16kv_layer_blocker
 
