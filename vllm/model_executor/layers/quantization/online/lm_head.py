@@ -26,7 +26,7 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
     OnlineLinearBase,
 )
 from vllm.model_executor.layers.quantization.online.nvfp4 import (
-    Nvfp4WeightOnlyOnlineLinearMethod,
+    Nvfp4OnlineLinearMethod,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -258,7 +258,7 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
 
 _LM_HEAD_METHODS: dict[str, type[OnlineLinearBase]] = {
     "fp8": Fp8PtpcOnlineLinearMethod,
-    "nvfp4": Nvfp4WeightOnlyOnlineLinearMethod,
+    "nvfp4": Nvfp4OnlineLinearMethod,
 }
 
 
