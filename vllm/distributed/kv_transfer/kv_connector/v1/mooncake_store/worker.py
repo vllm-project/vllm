@@ -1416,7 +1416,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 job.block_ids[offset : offset + len(ends)],
             )
             offset += len(ends)
-        assert offset == len(job.block_ids)
 
         addr_list: list[list[int]] = []
         size_list: list[list[int]] = []
@@ -2659,8 +2658,6 @@ class MooncakeStoreWorker:
                 for key_prefix in prefixes:
                     names.append(PoolKey.build_key_string(key_prefix, hash_hex))
             walks.append((chunks, len(prefixes)))
-        if not names:
-            return [False] * len(keys)
 
         store = self.store
         assert store is not None

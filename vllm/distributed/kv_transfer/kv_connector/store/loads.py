@@ -99,7 +99,6 @@ class _Answers:
         gone: set[tuple[int, int]],
         downward_closed_group_ids: frozenset[int],
     ):
-        assert len(results) == len(keys)
         self.results = results
         self._groups: dict[int, _GroupAnswers] = {}
         offset = 0
@@ -130,9 +129,7 @@ class _Answers:
         `end`: that prefix's own key if the store holds it, else in a
         downward-closed group the shortest held key past it in its block,
         which holds the prefix too."""
-        group = self._groups.get(group_id)
-        if group is None:
-            return None
+        group = self._groups[group_id]
         if end in group.held:
             return end
         ends = group.ends
@@ -148,9 +145,7 @@ class _Answers:
     def held_blocks(self, group_id: int, first_block: int, max_blocks: int) -> int:
         """How many of group `group_id`'s blocks in a row from block
         `first_block` on the store holds the key of, at most `max_blocks`."""
-        group = self._groups.get(group_id)
-        if group is None:
-            return 0
+        group = self._groups[group_id]
         num_blocks = 0
         end = (first_block + 1) * group.block_size
         while num_blocks < max_blocks and end in group.held:
@@ -197,9 +192,7 @@ class _StoreView(CachedBlockLookup):
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
     ) -> list[KVCacheBlock] | None:
-        end = self._ends.get(block_hash)
-        if end is None:
-            return None
+        end = self._ends[block_hash]
         if end <= self._num_local_tokens:
             return [_LOCAL_BLOCK] * len(kv_cache_group_ids)
         for group_id in kv_cache_group_ids:
