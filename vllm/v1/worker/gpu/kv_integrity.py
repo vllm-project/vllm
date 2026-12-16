@@ -17,11 +17,12 @@ the block's slots rotate over the group's layers, so a block with
 `block_size * K >= num_layers` samples every layer.
 
 Covers append-only attention groups (full, sink and sliding-window attention).
-Groups whose state is updated in place (Mamba, ring buffers), HiSparse groups
-and drafter layers are not checked. KV loaded by a KV connector is recorded once
-its load finishes, before any request's reads of it are verified. Whether it was
-loaded intact is for KV checksums to verify (`enable_kv_checksum`), which read it
-right after it is recorded, so that no later change is missed by both.
+Groups whose state is updated in place (Mamba, ring buffers), HiSparse groups,
+sparse attention indexers and drafter layers are not checked. KV loaded by a KV
+connector is recorded once its load finishes, before any request's reads of it
+are verified. Whether it was loaded intact is for KV checksums to verify
+(`enable_kv_checksum`), which read it right after it is recorded, so that no
+later change is missed by both.
 """
 
 from collections import deque
@@ -44,7 +45,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SinkFullAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, SparseCacheRole
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -374,6 +375,8 @@ def maybe_create_kv_integrity_checker(
             if isinstance(spec, AttentionSpec)
             and spec.has_layer_views
             and spec.tokens_per_state == 1
+            # Their layouts can interleave the tokens of a block.
+            and spec.cache_role is not SparseCacheRole.INDEXER
             and name in kv_caches
             and name in forward_context
             and name not in shared_layers
