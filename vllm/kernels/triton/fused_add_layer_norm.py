@@ -41,7 +41,8 @@ def _fused_add_layer_norm_kernel(
             s += tl.load(res_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         # Round back to storage dtype before normalizing to match eager numerics.
         x = s.to(x_ptr.dtype.element_ty)
-        tl.store(res_out_ptr + offs, x, mask=mask)
+        if res_out_ptr is not None:
+            tl.store(res_out_ptr + offs, x, mask=mask)
 
     xf = x.to(tl.float32)
     mean = tl.sum(xf, axis=0) / N
@@ -63,7 +64,7 @@ def fused_add_layer_norm(
     bias: torch.Tensor | None,
     eps: float,
     scale: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Fused optional LayerScale + residual-add + LayerNorm over the last dim."""
     orig_shape = x.shape
     N = orig_shape[-1]
@@ -76,8 +77,7 @@ def fused_add_layer_norm(
     res_2d = residual.contiguous().view(-1, N) if residual is not None else None
 
     normed = torch.empty_like(x_2d)
-    write_res_out = residual is not None or scale is not None
-    res_out = torch.empty_like(x_2d) if write_res_out else None
+    res_out = torch.empty_like(x_2d) if residual is not None else None
 
     if num_rows > 0:
         num_warps = 8 if N >= 3072 else (4 if N >= 512 else 2)
@@ -96,5 +96,5 @@ def fused_add_layer_norm(
         )
     return (
         normed.view(orig_shape),
-        res_out.view(orig_shape) if res_out is not None else x,
+        res_out.view(orig_shape) if res_out is not None else None,
     )

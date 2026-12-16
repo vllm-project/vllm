@@ -122,35 +122,18 @@ class RMSNorm(CustomOp):
                 residual=residual,
             )
 
-        if self._enforce_enable and x.is_cuda:
+        if self._enforce_enable and self.variance_size_override is None:
             if residual is None:
+                op = ir.ops.rms_norm
                 weight = self.weight.data if self.pass_weight else None
-                impl = ir.ops.rms_norm.impls.get("vllm_c")
-                if (
-                    impl is not None
-                    and impl.supported
-                    and impl.supports_args(
-                        x, weight, self.variance_epsilon, self.variance_size_override
-                    )
-                ):
-                    return impl.impl_fn(x, weight, self.variance_epsilon)
+                args: tuple = (x, weight, self.variance_epsilon)
             else:
+                op = ir.ops.fused_add_rms_norm
                 weight = self.weight.data if self.pass_weight_add else None
-                impl = ir.ops.fused_add_rms_norm.impls.get("vllm_c")
-                if (
-                    impl is not None
-                    and impl.supported
-                    and x.is_contiguous()
-                    and residual.is_contiguous()
-                    and impl.supports_args(
-                        x,
-                        residual,
-                        weight,
-                        self.variance_epsilon,
-                        self.variance_size_override,
-                    )
-                ):
-                    return impl.impl_fn(x, residual, weight, self.variance_epsilon)
+                args = (x, residual, weight, self.variance_epsilon)
+            impl = op.impls.get("vllm_c")
+            if impl is not None and impl.supports_args(*args):
+                return impl.impl_fn(*args)
 
         return self.forward_native(x, residual)
 
@@ -328,26 +311,16 @@ class LayerNorm(CustomOp):
         scale: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if (
-            (residual is not None or scale is not None)
-            and HAS_TRITON
-            and not envs.VLLM_BATCH_INVARIANT
-            and x.is_cuda
-            and self.normalized_shape[0] <= MAX_FUSED_LAYER_NORM_SIZE
-            and self._compute_dtype(x) == x.dtype
-            and (scale is None or scale.dtype == x.dtype)
+            (residual is None and scale is None)
+            or not HAS_TRITON
+            or envs.VLLM_BATCH_INVARIANT
+            or self.normalized_shape[0] > MAX_FUSED_LAYER_NORM_SIZE
         ):
-            normed, new_residual = fused_add_layer_norm(
-                x,
-                residual,
-                self.weight,
-                self.bias,
-                self.eps,
-                scale=scale,
-            )
-            if residual is None:
-                return normed
-            return normed, new_residual
-        return self.forward_native(x, residual, scale)
+            return self.forward_native(x, residual, scale)
+        normed, new_residual = fused_add_layer_norm(
+            x, residual, self.weight, self.bias, self.eps, scale=scale
+        )
+        return normed if new_residual is None else (normed, new_residual)
 
     def forward_xpu(
         self,

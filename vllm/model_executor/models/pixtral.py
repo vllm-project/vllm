@@ -42,10 +42,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.triton_utils import HAS_TRITON
 
 if HAS_TRITON:
-    from vllm.kernels.triton.fused_vit_rope import (
-        MAX_FUSED_VIT_ROPE_DIM,
-        fused_vit_complex_rope,
-    )
+    from vllm.kernels.triton.fused_vit_rope import fused_vit_complex_rope
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalKwargsItems
@@ -1019,13 +1016,7 @@ def apply_rotary_emb_vit(
         freqs_cis.shape,
         xq.shape,
     )
-    if (
-        HAS_TRITON
-        and xq.is_cuda
-        and xq.stride(-1) == 1
-        and xk.stride(-1) == 1
-        and xq.shape[-1] <= MAX_FUSED_VIT_ROPE_DIM
-    ):
+    if HAS_TRITON and xq.is_cuda:
         return fused_vit_complex_rope(xq, xk, freqs_cis)
     return _apply_rotary_emb_vit_complex(xq, xk, freqs_cis)
 

@@ -136,12 +136,14 @@ def test_fused_add_layer_norm_triton(
     normed, new_res = fused_add_layer_norm(x, residual, weight, bias, 1e-6, scale=scale)
     atol, rtol = _TOLS[dtype]
     torch.testing.assert_close(normed, ref_norm, atol=atol, rtol=rtol)
-    if has_residual and has_scale:
-        torch.testing.assert_close(new_res, ref_res, atol=atol, rtol=rtol)
-    elif has_residual or has_scale:
-        torch.testing.assert_close(new_res, ref_res, atol=0, rtol=0)
+    if has_residual:
+        assert new_res is not None
+        if has_scale:
+            torch.testing.assert_close(new_res, ref_res, atol=atol, rtol=rtol)
+        else:
+            torch.testing.assert_close(new_res, ref_res, atol=0, rtol=0)
     else:
-        assert new_res is x
+        assert new_res is None
 
     # Also exercise LayerNorm.forward_cuda dispatch when residual is present.
     if has_residual and shape[0] > 0:

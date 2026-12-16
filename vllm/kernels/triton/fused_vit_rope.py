@@ -7,21 +7,8 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
-MAX_FUSED_VIT_ROPE_DIM = 256
 
-
-@triton.jit(
-    do_not_specialize=[
-        "S",
-        "q_stride_b",
-        "q_stride_s",
-        "q_stride_h",
-        "k_stride_b",
-        "k_stride_s",
-        "k_stride_h",
-    ],
-    do_not_specialize_on_alignment=["q_ptr", "k_ptr"],
-)
+@triton.jit
 def _fused_vit_complex_rope_kernel(
     q_ptr,
     k_ptr,
@@ -88,9 +75,12 @@ def fused_vit_complex_rope(
     B, S, H_Q, D = xq.shape
     H_K = xk.shape[2]
     assert xk.shape == (B, S, H_K, D)
-    assert D % 2 == 0 and D <= MAX_FUSED_VIT_ROPE_DIM
-    assert xq.stride(-1) == 1 and xk.stride(-1) == 1
+    assert D % 2 == 0
     assert freqs_cis.dtype == torch.float32 and freqs_cis.shape == (S, D // 2, 2)
+    if xq.stride(-1) != 1:
+        xq = xq.contiguous()
+    if xk.stride(-1) != 1:
+        xk = xk.contiguous()
 
     q_out = torch.empty((B, S, H_Q, D), dtype=xq.dtype, device=xq.device)
     k_out = torch.empty((B, S, H_K, D), dtype=xk.dtype, device=xk.device)
