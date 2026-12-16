@@ -58,6 +58,7 @@ _open: ContextVar[tuple[tuple[str, float, float], ...]] = ContextVar(
 _phases: list[dict[str, Any]] = []
 _events: list[dict[str, Any]] = []
 _recording = False
+_rank = 0
 _started_at = 0.0
 _owns_flashinfer_log = False
 _previous_triton_listeners: tuple[Any, Any] = (None, None)
@@ -125,11 +126,13 @@ def _set_recording(enable: bool) -> None:
         )
 
 
-def start() -> None:
-    """Record phases and kernel compile/tune events until `dump`, dropping a
-    previous recording that was never dumped (e.g. a failed startup)."""
-    global _started_at
+def start(rank: int) -> None:
+    """Record phases and kernel compile/tune events of the worker with `rank`
+    until `dump`, dropping a previous recording that was never dumped (e.g. a
+    failed startup)."""
+    global _rank, _started_at
     _set_recording(False)
+    _rank = rank
     _phases.clear()
     _events.clear()
     _started_at = time.time()
@@ -202,7 +205,7 @@ def _process_start() -> float:
     return psutil.Process().create_time()
 
 
-def dump(rank: int) -> dict[str, Any] | None:
+def dump() -> dict[str, Any] | None:
     """Stop recording and report this process's phases and kernel events.
 
     Logs a summary on rank 0 and writes the JSON file when
@@ -218,7 +221,7 @@ def dump(rank: int) -> dict[str, Any] | None:
         out = {
             "host": host,
             "pid": pid,
-            "rank": rank,
+            "rank": _rank,
             "process_start": _process_start(),
             "written_at": time.time(),
             "flashinfer_log": flashinfer_log,
@@ -226,9 +229,9 @@ def dump(rank: int) -> dict[str, Any] | None:
             "events": _events.copy(),
         }
         if directory := envs.VLLM_STARTUP_TIMING_DIR:
-            path = Path(directory) / f"{host}-{pid}-rank{rank}.json"
+            path = Path(directory) / f"{host}-{pid}-rank{_rank}.json"
             path.write_text(json.dumps(out, indent=1))
-        if rank == 0:
+        if _rank == 0:
             logger.info("%s", summary_line(out))
             logger.debug("Startup timing:\n%s", format_summary(_metrics(out)))
         return out

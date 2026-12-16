@@ -283,7 +283,7 @@ class CPUWorker(Worker):
         set_random_seed(
             self.model_config.seed, self.parallel_config.data_parallel_index
         )
-        startup_timing.dump(self.rank)
+        startup_timing.dump()
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,

@@ -33,9 +33,9 @@ def test_dump_reports_flashinfer_builds_and_open_phases(tmp_path, monkeypatch):
         with startup_timing.phase("FlashInfer autotune"):
             _flashinfer_build(2.0)
             _flashinfer_build(3.0, pid=os.getpid() + 1)
-        return startup_timing.dump(rank=0)
+        return startup_timing.dump()
 
-    startup_timing.start()
+    startup_timing.start(rank=0)
     _flashinfer_build(50.0, at=1.0)
     with open(os.environ["FLASHINFER_JIT_BUILD_LOG"], "a") as f:
         f.write('{"name": "trunc\n')
@@ -46,7 +46,7 @@ def test_dump_reports_flashinfer_builds_and_open_phases(tmp_path, monkeypatch):
     names = [p["name"] for p in data["phases"]]
     assert names == ["Warmup (GPU)/FlashInfer autotune", "Warmup (GPU)"]
     assert "FLASHINFER_JIT_BUILD_LOG" not in os.environ
-    assert startup_timing.dump(rank=0) is None
+    assert startup_timing.dump() is None
     assert len(list(tmp_path.glob("*-rank0.json"))) == 1
 
 
@@ -58,32 +58,32 @@ def test_default_recording_and_restart(tmp_path, monkeypatch):
     recorded."""
     monkeypatch.delenv("VLLM_STARTUP_TIMING_DIR", raising=False)
     monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
-    startup_timing.start()
+    startup_timing.start(rank=0)
     with startup_timing.phase("Load model"):
         pass
-    startup_timing.start()
+    startup_timing.start(rank=0)
     with startup_timing.phase("torch.compile"):
         pass
     assert "FLASHINFER_JIT_BUILD_LOG" not in os.environ
-    data = startup_timing.dump(rank=1)
+    data = startup_timing.dump()
     assert data is not None
     assert [p["name"] for p in data["phases"]] == ["torch.compile"]
     assert "FlashInfer JIT not recorded" in startup_timing.summary_line(data)
 
     user_log = tmp_path / "builds.jsonl"
     monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(user_log))
-    startup_timing.start()
+    startup_timing.start(rank=0)
     with startup_timing.phase("torch.compile"):
         _flashinfer_build(58.0)
         _flashinfer_build(7.0, pid=os.getpid() + 1)
-    data = startup_timing.dump(rank=1)
+    data = startup_timing.dump()
     assert data is not None and [e["seconds"] for e in data["events"]] == [58.0]
     assert os.environ["FLASHINFER_JIT_BUILD_LOG"] == str(user_log)
 
     with startup_timing.phase("Load weights"):
         pass
-    startup_timing.start()
-    data = startup_timing.dump(rank=1)
+    startup_timing.start(rank=0)
+    data = startup_timing.dump()
     assert data is not None and data["phases"] == []
 
 
@@ -133,7 +133,7 @@ def test_triton_listener_chained_and_restored(monkeypatch):
     times = triton.knobs.CompileTimes(
         ir_initialization=1_000, lowering_stages=[("ttir", 2_000)], store_results=0
     )
-    startup_timing.start()
+    startup_timing.start(rank=0)
     triton.knobs.compilation.listener(
         src=None,
         metadata={"name": "my_kernel"},
@@ -142,7 +142,7 @@ def test_triton_listener_chained_and_restored(monkeypatch):
         cache_hit=False,
         added_in_a_later_triton=True,
     )
-    data = startup_timing.dump(rank=1)
+    data = startup_timing.dump()
 
     assert data is not None
     assert seen == ["my_kernel"]

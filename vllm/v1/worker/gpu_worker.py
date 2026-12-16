@@ -224,7 +224,7 @@ class Worker(WorkerBase):
         distributed_init_method: str,
         is_driver_worker: bool = False,
     ):
-        startup_timing.start()
+        startup_timing.start(rank)
         self._validate_triton()
 
         super().__init__(
@@ -1327,7 +1327,7 @@ class Worker(WorkerBase):
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
-        startup_timing.dump(self.rank)
+        startup_timing.dump()
         self._maybe_activate_jit_monitor()
 
         # Unfreeze and run GC (also frees cyclic garbage objects since init_device),
