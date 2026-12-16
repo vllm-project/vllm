@@ -22,6 +22,7 @@ from tests.v1.kv_connector.unit.utils import (
 )
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
+from vllm.config.kv_transfer import KVConnectorInfo, KVHintSource
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -2190,6 +2191,22 @@ Options:
   1. Add delegation in MultiConnector (preferred)
   2. Add to INHERITED_OK if the base implementation works correctly
 """)
+
+
+def test_multi_connector_reports_each_child(mc: MultiConnector):
+    nixl = KVConnectorInfo("NixlConnector")
+    offloading = KVConnectorInfo("OffloadingConnector", True)
+    source = KVHintSource("tcp://worker-0:7001", ["router_hint"])
+    first = MagicMock(spec_set=KVConnectorBase_V1)
+    first.kv_connector_info.return_value = [nixl]
+    first.kv_hint_sources.return_value = []
+    second = MagicMock(spec_set=KVConnectorBase_V1)
+    second.kv_connector_info.return_value = [offloading]
+    second.kv_hint_sources.return_value = [source]
+    mc._connectors = [first, second]
+
+    assert mc.kv_connector_info() == [nixl, offloading]
+    assert mc.kv_hint_sources() == [source]
 
 
 @pytest.mark.cpu_test

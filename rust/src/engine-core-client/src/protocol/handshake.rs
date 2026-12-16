@@ -183,6 +183,50 @@ pub struct EngineCoreReadyResponse {
     /// metrics.
     #[serde(default)]
     pub kv_cache_metrics: bool,
+    /// The scheduler-side KV connectors, a `MultiConnector`'s children in its
+    /// place.
+    #[serde(default)]
+    pub kv_connector_info: Vec<KvConnectorInfo>,
+    /// Control endpoints on which the KV connectors accept requests from a
+    /// KV-aware router.
+    #[serde(default)]
+    pub kv_hint_sources: Vec<KvHintSource>,
+}
+
+/// A KV connector as the engine reports it.
+///
+/// Original Python definition (`KVConnectorInfo`):
+/// <https://github.com/vllm-project/vllm/blob/main/vllm/config/kv_transfer.py>
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvConnectorInfo {
+    /// The connector class name, e.g. `OffloadingConnector`.
+    pub name: String,
+    /// The connector's `self_describing_kv_events` setting while KV cache
+    /// events are enabled; `None` when it has no such setting or publishes no
+    /// events.
+    #[serde(default)]
+    pub self_describing_kv_events: Option<bool>,
+}
+
+/// A control endpoint on which a KV connector accepts requests from a KV-aware
+/// router.
+///
+/// Original Python definition (`KVHintSource`):
+/// <https://github.com/vllm-project/vllm/blob/main/vllm/config/kv_transfer.py>
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvHintSource {
+    /// `tcp://host:port` that peers and routers use to reach this source.
+    pub source_control_endpoint: String,
+    /// Requests the endpoint accepts, e.g. `router_hint`.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Tokens the source's tier can hold, or `None` when unknown.
+    #[serde(default)]
+    pub capacity_tokens: Option<u64>,
+    /// Whether the blocks the source serves die with the engine process, or
+    /// `None` when unknown.
+    #[serde(default)]
+    pub process_local_inventory: Option<bool>,
 }
 
 impl EngineCoreReadyResponse {

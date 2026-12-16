@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from vllm.config.kv_events import KVEventsConfig
+from vllm.config.kv_transfer import KVConnectorInfo, KVHintSource
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.outputs import RequestError
@@ -205,6 +206,11 @@ class EngineCoreReadyResponse:
     # a VllmConfig (the Rust frontend) creates at startup, as Python does.
     kv_connectors: list[str] = field(default_factory=list)
     kv_cache_metrics: bool = False
+    # The scheduler-side KV connectors and the control endpoints they accept
+    # KV-aware router requests on, which frontends without a VllmConfig (the
+    # Rust frontend) report in `GetServerInfo`.
+    kv_connector_info: list[KVConnectorInfo] = field(default_factory=list)
+    kv_hint_sources: list[KVHintSource] = field(default_factory=list)
     # Empty for models without a KV cache.
     kv_cache_groups: list[KVCacheGroupMetadata] = field(default_factory=list)
 

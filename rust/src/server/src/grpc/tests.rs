@@ -40,7 +40,7 @@ use vllm_engine_core_client::mock_engine::{
 use vllm_engine_core_client::protocol::decode_value;
 use vllm_engine_core_client::protocol::dtype::TensorDtype;
 use vllm_engine_core_client::protocol::handshake::{
-    EngineCoreReadyResponse, KvEventsConfig, PrefixHashConfig,
+    EngineCoreReadyResponse, KvConnectorInfo, KvEventsConfig, KvHintSource, PrefixHashConfig,
 };
 use vllm_engine_core_client::protocol::kv_events::{
     BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent, KvEventBatch,
@@ -2949,6 +2949,16 @@ async fn control_reports_server_and_model_info() {
         none_hash: BlockHash(vec![0; 32]),
         num_lookahead_tokens: 1,
     });
+    ready.kv_connector_info = vec![
+        KvConnectorInfo {
+            name: "OffloadingConnector".to_string(),
+            self_describing_kv_events: Some(false),
+        },
+        KvConnectorInfo {
+            name: "NixlConnector".to_string(),
+            self_describing_kv_events: None,
+        },
+    ];
     let (generate_service, control_service, engine_health, _engine_task) =
         setup_grpc_service_with_engine_script(
             b"engine-grpc-info".to_vec(),
@@ -2975,6 +2985,19 @@ async fn control_reports_server_and_model_info() {
     assert_eq!(server.engine_version, "test-vllm-version");
     assert_eq!(server.effective_attention_block_size, Some(64));
     assert_eq!(server.num_hash_lookahead_tokens, Some(1));
+    assert_eq!(
+        server.kv_connectors,
+        [
+            pb::KvConnectorInfo {
+                name: "OffloadingConnector".to_string(),
+                self_describing_kv_events: Some(false),
+            },
+            pb::KvConnectorInfo {
+                name: "NixlConnector".to_string(),
+                self_describing_kv_events: None,
+            },
+        ]
+    );
     assert_eq!(server.api_version, "vllm");
     assert_eq!(server.proto_version, pb::VERSION);
     assert_eq!(server.instance_id, "test-instance");
@@ -3498,6 +3521,13 @@ async fn control_aggregates_multi_engine_capacity() {
             none_hash: BlockHash(vec![0; 32]),
             num_lookahead_tokens: 1,
         });
+        let hint_source = |port: u16| KvHintSource {
+            source_control_endpoint: format!("tcp://worker-0:{port}"),
+            capabilities: vec!["router_hint".to_string()],
+            capacity_tokens: Some(4_096),
+            process_local_inventory: Some(true),
+        };
+        ready_0.kv_hint_sources = vec![hint_source(7001)];
 
         let mut ready_1 = default_ready_response();
         ready_1.max_model_len = 4_096;
@@ -3512,6 +3542,7 @@ async fn control_aggregates_multi_engine_capacity() {
             num_lookahead_tokens: 2,
             ..ready_0.prefix_hash_config.clone().expect("prefix hash config")
         });
+        ready_1.kv_hint_sources = vec![hint_source(7002)];
 
         let listener_fd = |address: &str| {
             let path = address.strip_prefix("ipc://").expect("IPC test endpoint");
@@ -3571,6 +3602,18 @@ async fn control_aggregates_multi_engine_capacity() {
         assert_eq!(server.total_kv_blocks, 30);
         assert!(server.effective_attention_block_size.is_none());
         assert!(server.num_hash_lookahead_tokens.is_none());
+        assert_eq!(
+            server.kv_hint_sources,
+            [(start_rank, 7001), (start_rank + 1, 7002)].map(|(rank, port)| {
+                pb::KvHintSource {
+                    data_parallel_rank: rank,
+                    source_control_endpoint: format!("tcp://worker-0:{port}"),
+                    capabilities: vec!["router_hint".to_string()],
+                    capacity_tokens: Some(4_096),
+                    process_local_inventory: Some(true),
+                }
+            })
+        );
         let rl = server.rl_capabilities.expect("RL capabilities");
         assert!(!rl.weight_transfer_enabled);
         assert!(rl.weight_transfer_backend.is_empty());

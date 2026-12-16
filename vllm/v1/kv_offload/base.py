@@ -25,6 +25,7 @@ if TYPE_CHECKING:
         OffloadingConnectorStats,
     )
 
+from vllm.config.kv_transfer import KVHintSource
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.config import OffloadAccessMode, OffloadingConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -569,6 +570,11 @@ class OffloadingManager(ABC):
         The scheduler reads this once. See ConfigInfo.
         """
         return [{}]
+
+    def kv_hint_sources(self) -> list[KVHintSource]:
+        """Control endpoints on which this manager accepts requests from a
+        KV-aware router."""
+        return []
 
     def shutdown(self) -> None:
         """Shutdown the manager and release any resources.

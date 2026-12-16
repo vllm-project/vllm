@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import numpy as np
 
+from vllm.config.kv_transfer import KVHintSource
 from vllm.v1.kv_offload.base import (
     ConfigInfoMapping,
     Locality,
@@ -544,6 +545,11 @@ class SecondaryTierManager(ABC):
         release.
         """
         pass
+
+    def kv_hint_sources(self) -> list[KVHintSource]:
+        """Control endpoints on which this tier accepts requests from a
+        KV-aware router."""
+        return []
 
     def shutdown(self) -> None:
         """Release resources held by this tier (threads, connections, etc.)."""

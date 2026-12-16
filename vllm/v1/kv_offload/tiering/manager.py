@@ -29,6 +29,7 @@ from typing import Any, NamedTuple
 import numpy as np
 from typing_extensions import override
 
+from vllm.config.kv_transfer import KVHintSource
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
@@ -2014,6 +2015,12 @@ class TieringOffloadingManager(OffloadingManager):
             tier_infos.append(tier_info)
 
         return tier_infos
+
+    @override
+    def kv_hint_sources(self) -> list[KVHintSource]:
+        return [
+            source for tier in self.secondary_tiers for source in tier.kv_hint_sources()
+        ]
 
     @override
     def shutdown(self) -> None:

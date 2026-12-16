@@ -2215,6 +2215,7 @@ class EngineCoreProc(EngineCore):
         parallel_config = self.vllm_config.parallel_config
         scheduler_config = self.vllm_config.scheduler_config
         mm_config = self.vllm_config.model_config.multimodal_config
+        kv_connector = self.scheduler.get_kv_connector()
         return EngineCoreReadyResponse(
             max_model_len=self.vllm_config.model_config.max_model_len,
             num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
@@ -2298,6 +2299,12 @@ class EngineCoreProc(EngineCore):
             ),
             kv_cache_metrics=self.vllm_config.observability_config.kv_cache_metrics,
             kv_cache_groups=self._kv_cache_group_metadata(),
+            kv_connector_info=(
+                kv_connector.kv_connector_info() if kv_connector is not None else []
+            ),
+            kv_hint_sources=(
+                kv_connector.kv_hint_sources() if kv_connector is not None else []
+            ),
         )
 
     def process_input_sockets(

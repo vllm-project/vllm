@@ -51,12 +51,14 @@ from kvcr.types import (
 )
 from typing_extensions import override
 
+from vllm.config.kv_transfer import KVHintSource
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
 from vllm.logger import init_logger
 from vllm.utils.host_memory import exclude_from_core_dump
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     maybe_convert_block_hash,
@@ -337,7 +339,8 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 "kvcr_service_socket_path and compatibility_digest must be "
                 "configured together"
             )
-        missing = _REQUIRED_ROUTER_CAPABILITIES - set(router_capabilities or ())
+        capabilities = sorted(set(router_capabilities or ()))
+        missing = _REQUIRED_ROUTER_CAPABILITIES - set(capabilities)
         if missing:
             raise ValueError(
                 f"KVCR secondary tier requires router capabilities: {sorted(missing)}"
@@ -386,6 +389,25 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             _nixl_listen_port = _s.getsockname()[1]
         if secondary_g2_slots < 0:
             raise ValueError("secondary_g2_slots must be non-negative")
+        # A KVCR memory service owns the pool, ignores secondary_g2_slots, and
+        # keeps the pool across engine restarts.
+        process_local = kvcr_service_socket_path is None
+        # One slot holds one offload chunk; groups with different block sizes
+        # have no single token count per chunk.
+        tokens_per_block = set(offloading_spec.tokens_per_block)
+        capacity_tokens = (
+            secondary_g2_slots
+            * offloading_spec.blocks_per_chunk
+            * next(iter(tokens_per_block))
+            if process_local and secondary_g2_slots and len(tokens_per_block) == 1
+            else None
+        )
+        self._kv_hint_source = KVHintSource(
+            make_zmq_path("tcp", advertise_host, control_ports[dp_local_rank]),
+            capabilities,
+            capacity_tokens=capacity_tokens,
+            process_local_inventory=process_local,
+        )
         if (
             secondary_g2_slots or kvcr_service_socket_path is not None
         ) and not events_enabled:
@@ -718,6 +740,10 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 self._finished_jobs.extend(drained)
             else:
                 time.sleep(0.001)
+
+    @override
+    def kv_hint_sources(self) -> list[KVHintSource]:
+        return [self._kv_hint_source]
 
     @override
     def shutdown(self) -> None:

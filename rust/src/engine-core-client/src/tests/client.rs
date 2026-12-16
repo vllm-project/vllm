@@ -25,8 +25,8 @@ use zeromq::{DealerSocket, PushSocket, SocketOptions, SubSocket, XPubSocket, Zmq
 use crate::metrics::SchedulerStatsRecorder;
 use crate::mock_engine::{MockEngineConfig, default_ready_response, wait_for_endpoint};
 use crate::protocol::handshake::{
-    EngineCoreReadyResponse, HandshakeInitMessage, HandshakeParallelConfig, PrefixHashConfig,
-    ReadyMessage,
+    EngineCoreReadyResponse, HandshakeInitMessage, HandshakeParallelConfig, KvConnectorInfo,
+    KvHintSource, PrefixHashConfig, ReadyMessage,
 };
 use crate::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
 use crate::protocol::logprobs::{Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob};
@@ -4581,6 +4581,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     legacy_ready.as_object_mut().unwrap().remove("device_type");
     legacy_ready.as_object_mut().unwrap().remove("kv_connectors");
     legacy_ready.as_object_mut().unwrap().remove("kv_cache_metrics");
+    legacy_ready.as_object_mut().unwrap().remove("kv_connector_info");
+    legacy_ready.as_object_mut().unwrap().remove("kv_hint_sources");
     let legacy_ready: EngineCoreReadyResponse =
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_ready).unwrap()).unwrap();
     assert!(legacy_ready.effective_attention_block_size.is_none());
@@ -4592,6 +4594,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(legacy_ready.device_type.is_none());
     assert!(legacy_ready.kv_connectors.is_empty());
     assert!(!legacy_ready.kv_cache_metrics);
+    assert!(legacy_ready.kv_connector_info.is_empty());
+    assert!(legacy_ready.kv_hint_sources.is_empty());
     assert_eq!(legacy_ready.kv_cache_device(), "GPU");
     assert!(ready_response.supports_lora);
     assert_eq!(ready_response.max_loras, 8);
@@ -4615,6 +4619,28 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         ["NixlConnector", "OffloadingConnector"]
     );
     assert!(ready_response.kv_cache_metrics);
+    assert_eq!(
+        ready_response.kv_connector_info,
+        [
+            KvConnectorInfo {
+                name: "NixlConnector".to_string(),
+                self_describing_kv_events: None,
+            },
+            KvConnectorInfo {
+                name: "OffloadingConnector".to_string(),
+                self_describing_kv_events: Some(true),
+            },
+        ]
+    );
+    assert_eq!(
+        ready_response.kv_hint_sources,
+        [KvHintSource {
+            source_control_endpoint: "tcp://worker-0:7001".to_string(),
+            capabilities: vec!["router_hint".to_string()],
+            capacity_tokens: Some(4096),
+            process_local_inventory: Some(false),
+        }]
+    );
     assert_eq!(ready_response.kv_cache_device(), "CPU");
     let cuda_ready = EngineCoreReadyResponse {
         device_type: Some("cuda".to_string()),

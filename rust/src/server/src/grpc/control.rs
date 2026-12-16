@@ -8,7 +8,7 @@ use thiserror_ext::AsReport as _;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Response, Status};
-use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
+use vllm_engine_core_client::protocol::handshake::{EngineCoreReadyResponse, KvConnectorInfo};
 use vllm_engine_core_client::protocol::utility::{PauseMode as EnginePauseMode, SleepLevel};
 use vllm_engine_core_client::{EngineCoreClient, Error as EngineCoreClientError};
 
@@ -227,6 +227,13 @@ impl pb::control_server::Control for ControlServiceImpl {
             proto_version: pb::VERSION.to_string(),
             effective_attention_block_size: self.client().effective_attention_block_size(),
             num_hash_lookahead_tokens: self.client().num_hash_lookahead_tokens(),
+            kv_connectors: ready.kv_connector_info.iter().map(kv_connector_info).collect(),
+            kv_hint_sources: self
+                .client()
+                .ready_responses()
+                .into_iter()
+                .flat_map(kv_hint_sources)
+                .collect(),
         }))
     }
 
@@ -586,6 +593,23 @@ impl pb::control_server::Control for ControlServiceImpl {
             .map_err(|error| utility_status("stop_profile", error))?;
         Ok(Response::new(pb::StopProfileResponse {}))
     }
+}
+
+fn kv_connector_info(info: &KvConnectorInfo) -> pb::KvConnectorInfo {
+    pb::KvConnectorInfo {
+        name: info.name.clone(),
+        self_describing_kv_events: info.self_describing_kv_events,
+    }
+}
+
+fn kv_hint_sources(response: &EngineCoreReadyResponse) -> impl Iterator<Item = pb::KvHintSource> {
+    response.kv_hint_sources.iter().map(|source| pb::KvHintSource {
+        data_parallel_rank: response.data_parallel_rank,
+        source_control_endpoint: source.source_control_endpoint.clone(),
+        capabilities: source.capabilities.clone(),
+        capacity_tokens: source.capacity_tokens,
+        process_local_inventory: source.process_local_inventory,
+    })
 }
 
 /// The engine's ZMQ publisher, and the `KvEvents` stream of this server when
