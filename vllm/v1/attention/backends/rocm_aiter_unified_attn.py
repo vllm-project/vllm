@@ -79,6 +79,7 @@ def _kv_connector_enabled() -> bool:
 class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
     # Step-dependent fields reference persistent input buffers directly.
     supports_draft_decode_metadata_update = True
+    _in_cudagraph_capture: bool = False
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
@@ -92,15 +93,13 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
-        *,
-        _allow_mixed_split: bool = True,
     ) -> RocmAiterUnifiedAttentionMetadata:
         base = super().build(common_prefix_len, common_attn_metadata, fast_build)
         metadata = RocmAiterUnifiedAttentionMetadata(
             **{f.name: getattr(base, f.name) for f in fields(RocmAttentionMetadata)}
         )
         if (
-            _allow_mixed_split
+            not self._in_cudagraph_capture
             and not fast_build
             and not self._adaptive_verification
             and _MIXED_DECODE_MAX_Q_LEN > 0
@@ -139,7 +138,12 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
     ) -> RocmAiterUnifiedAttentionMetadata:
-        attn_metadata = self.build(0, common_attn_metadata, _allow_mixed_split=False)
+        prev = self._in_cudagraph_capture
+        self._in_cudagraph_capture = True
+        try:
+            attn_metadata = self.build(0, common_attn_metadata)
+        finally:
+            self._in_cudagraph_capture = prev
         # Avoid capturing the real maximum sequence length while preserving
         # query_start_loc, which unified attention consumes during replay.
         attn_metadata.seq_lens.fill_(1)
