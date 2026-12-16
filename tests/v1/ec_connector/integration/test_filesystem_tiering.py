@@ -195,8 +195,9 @@ def _stop(process: multiprocessing.process.BaseProcess) -> None:
             ]
     os.kill(process.pid, signal.SIGINT)
     process.join(timeout=60)
-    kill_process_tree(process.pid)
-    process.join()
+    if process.is_alive():
+        kill_process_tree(process.pid)
+        process.join()
     for child in children:
         with suppress(psutil.Error):
             child.kill()
