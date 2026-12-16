@@ -360,8 +360,11 @@ def test_single_rank_collinear_batches_keep_2d_fit():
     assert cost.f > 0 and cost.a / cost.f == pytest.approx(a0 / f0, rel=0.15)
 
 
+@pytest.mark.timeout(120, method="thread")
 def test_rejects_dp_in_an_in_process_engine():
-    """Nothing syncs the hold across DP ranks without `DPEngineCoreProc`."""
+    """Nothing syncs the hold across DP ranks without `DPEngineCoreProc`. Past
+    a missing check, init blocks in C++ waiting for the other DP rank, which only
+    a thread timeout interrupts."""
     vllm_config = create_scheduler(
         enable_prefill_hold=True, data_parallel_size=2
     ).vllm_config
