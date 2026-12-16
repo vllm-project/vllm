@@ -157,10 +157,11 @@ int64_t qwen3_dense_create(const torch::Tensor& matrix_ptrs,
   }
 
   char err[512] = {0};
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   mk_vllm_dense* raw = mk_vllm_dense_create(
       static_cast<int>(n_layers), layers.data(), embed.data_ptr(),
       out_norm.data_ptr<float>(), rope_cache.data_ptr(),
-      static_cast<int>(max_pos), err, sizeof(err));
+      static_cast<int>(max_pos), err, sizeof(err), stream);
   TORCH_CHECK(raw != nullptr,
               "Qwen3 RDNA dense specialized decode create failed: ", err);
 

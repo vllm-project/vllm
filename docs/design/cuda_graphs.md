@@ -183,6 +183,12 @@ tensor, pipeline, and data parallel sizes of one. The optimized graph captures
 one decode token for one active request. Prompts below 33 tokens stay on the
 stock path for the request.
 
+The MonoKernel packs the decoder projection weights into symmetric INT8 with
+one scale per output row during initialization and accumulates in FP32. The
+original BF16 weights serve prefill and stock fallback. The packed copy adds
+about 1.31 GiB of GPU memory for Qwen3-1.7B, and quantization can change model
+outputs.
+
 * For decode-only capture, use `--max-num-seqs 1` and
   `--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1]}'`.
 * For piecewise prompt processing and the same decode graph, use

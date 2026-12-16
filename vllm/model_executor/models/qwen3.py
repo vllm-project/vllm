@@ -30,8 +30,9 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig, Qwen3Config
 
+from vllm import ir
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config_or_none
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention.encoder_only_attention import (
@@ -46,13 +47,14 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
 from vllm.models.qwen3.amd.specialized_decode import specialized_decode_config
 from vllm.models.qwen3.amd.specialized_decode.hooks import SpecializedDecodeMixin
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import set_default_rope_theta
 from vllm.v1.attention.backend import AttentionType
@@ -207,6 +209,29 @@ class Qwen3Attention(nn.Module):
             prefix=f"{prefix}.attn",
             attn_type=attn_type,
         )
+        config = get_current_vllm_config_or_none()
+        self.use_grouped_qk_norm_rope = (
+            current_platform.is_rocm()
+            and config is not None
+            and config.kernel_config.monokernel
+            # Grouped RMSNorm uses a weight matrix indexed by attention head.
+            and config.kernel_config.ir_op_priority.rms_norm == ["native"]
+            and config.model_config is not None
+            and config.model_config.dtype == torch.bfloat16
+            and quant_config is None
+            and attn_type == AttentionType.DECODER
+            and tp_size == 1
+            and hidden_size == 2048
+            and (self.num_heads, self.num_kv_heads, self.head_dim) == (16, 8, 128)
+            and qk_norm
+            and type(self.rotary_emb) is RotaryEmbedding
+            and self.rotary_emb.rotary_dim == 128
+            and self.rotary_emb.is_neox_style
+        )
+        if self.use_grouped_qk_norm_rope:
+            from vllm.platforms.rocm import on_gfx1151
+
+            self.use_grouped_qk_norm_rope = on_gfx1151()
         self.qk_norm = qk_norm
         if qk_norm:
             self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
@@ -218,13 +243,29 @@ class Qwen3Attention(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        if self.qk_norm:
-            q_by_head = self.q_norm(q.view(*q.shape[:-1], -1, self.head_dim))
-            q = q_by_head.view(q.shape)
-            k_by_head = self.k_norm(k.view(*k.shape[:-1], -1, self.head_dim))
-            k = k_by_head.view(k.shape)
-        q, k = self.rotary_emb(positions, q, k)
+        if self.use_grouped_qk_norm_rope:
+            qk, v = qkv.split((self.q_size + self.kv_size, self.kv_size), dim=-1)
+            weights = torch.cat(
+                (
+                    self.q_norm.weight.expand(self.num_heads, self.head_dim),
+                    self.k_norm.weight.expand(self.num_kv_heads, self.head_dim),
+                )
+            )
+            qk = ir.ops.rms_norm(
+                qk.view(*qk.shape[:-1], -1, self.head_dim),
+                weights,
+                self.q_norm.variance_epsilon,
+            ).view(qk.shape)
+            qk, _ = self.rotary_emb(positions, qk, None)
+            q, k = qk.split((self.q_size, self.kv_size), dim=-1)
+        else:
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            if self.qk_norm:
+                q_by_head = self.q_norm(q.view(*q.shape[:-1], -1, self.head_dim))
+                q = q_by_head.view(q.shape)
+                k_by_head = self.k_norm(k.view(*k.shape[:-1], -1, self.head_dim))
+                k = k_by_head.view(k.shape)
+            q, k = self.rotary_emb(positions, q, k)
         attn_output = self.attn(q, k, v)
         output, _ = self.o_proj(attn_output)
         return output

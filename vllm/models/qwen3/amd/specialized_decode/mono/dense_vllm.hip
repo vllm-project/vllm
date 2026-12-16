@@ -35,21 +35,27 @@ constexpr int kGrid = 40;
 // The host queries the actual value from the device kernel.
 constexpr int kGrid = 64;
 #endif
+// On gfx1151, 32 workgroups evenly divide the projection row blocks.
+// Attention and grid synchronization use all 40 resident workgroups.
+constexpr int kProjectionGrid = kGrid == 40 ? 32 : kGrid;
 constexpr int kMaxChunk = 1024;
 constexpr int kMaxSplits = 64;
-// Row blocks of 32 rows per stage, and how many each block takes (row block b0 + kGrid * k).
+// Row blocks of 32 rows per stage, and how many each block takes (row block b0 + kProjectionGrid * k).
 constexpr int kRbQ = kHeads * kDim / 32, kRbK = kKV * kDim / 32;
 constexpr int kRbQKV = kRbQ + 2 * kRbK, kRbH = kHidden / 32, kRbF = kFF / 32;
-constexpr int per_block(int n) { return (n + kGrid - 1) / kGrid; }
+constexpr int per_block(int n) { return (n + kProjectionGrid - 1) / kProjectionGrid; }
 constexpr int kKQKV = per_block(kRbQKV), kKO = per_block(kRbH), kKGU = per_block(kRbF), kKD = per_block(kRbH);
 constexpr int cmax(int a, int b) { return a > b ? a : b; }
-// Row block rb of a stage with n row blocks exists (always, when kGrid divides n).
-__device__ __forceinline__ constexpr bool has_rb(int rb, int n) { return n % kGrid == 0 || rb < n; }
+// Row block rb of a stage with n row blocks exists (always, when kProjectionGrid divides n).
+__device__ __forceinline__ constexpr bool has_rb(int rb, int n) { return n % kProjectionGrid == 0 || rb < n; }
+
+using PackedInt8 = signed char __attribute__((ext_vector_type(8)));
 
 struct Layer {
   struct MatrixView {
-    const u4v* data;
+    const PackedInt8* data;
     uint32_t row_stride_vec;
+    const float* scale;
   };
   MatrixView q;
   MatrixView k;
@@ -176,27 +182,23 @@ __device__ void groups_rmsnorm(Smem& sm, float (&v)[G][8], const float (&wg)[G][
     for (int e = 0; e < 8; e++) v[g][e] = v[g][e] * inv * wg[g][e];
 }
 
-// Weight pointers come from the layer table in memory, so the compiler cannot tell they are
-// global and would emit flat loads, which also count in DScnt: every LDS wait would then wait
-// for the weights in flight. Loads through these are global loads.
+// Each projection streams weights that this workgroup uses once. Keep the
+// global address space explicit so LDS waits do not wait for weight loads.
 template <typename T>
-__device__ __forceinline__ T ldg(const T* p) {
-  return *(const T __attribute__((address_space(1)))*)p;
+__device__ __forceinline__ T load_projection_weight(const T* p) {
+  return __builtin_nontemporal_load((const T __attribute__((address_space(1)))*)p);
 }
 
 // ------------------------------------------------------------------- GEMV
-// W is row-major [M][K] BF16 (GGUF / ggml layout, K / 8 16-byte chunks per row), x = fp32
-// activations in LDS. Returns row 32 * rb + lane over chunks [c0, c1), a multiple of 32 chunks.
-// Rows go 4 at a time: the wave reads 512 contiguous bytes of each (lane l: chunk c0 + l + 32 j),
-// then a transpose-reduce leaves row r's sum in lanes 8 (r % 4) .. + 7 and lane l picks row l.
-__device__ __forceinline__ float bf16_dot(const Layer::MatrixView& W, int rb, int KC, int c0, int c1,
-                                          const float* x) {
-  constexpr int RG = 4, LPR = 32 / RG;
+// Each wave streams 8 INT8 weights per lane and accumulates against FP32
+// activations. It reduces two rows at a time, then applies the row scale.
+__device__ __forceinline__ float projection_dot(const Layer::MatrixView& W, int rb, int c0, int c1,
+                                                const float* x) {
+  constexpr int RG = 2, LPR = 32 / RG;
   const int lane = threadIdx.x & 31;
   float res = 0.f;
 #pragma unroll 1
   for (int g = 0; g < 32 / RG; g++) {
-    const u4v* p = W.data + (unsigned)(rb * 32 + RG * g) * W.row_stride_vec;
     float acc[RG];
 #pragma unroll
     for (int r = 0; r < RG; r++) acc[r] = 0.f;
@@ -205,15 +207,16 @@ __device__ __forceinline__ float bf16_dot(const Layer::MatrixView& W, int rb, in
       const float4 xa = *(const float4*)(x + 8 * c), xb = *(const float4*)(x + 8 * c + 4);
 #pragma unroll
       for (int r = 0; r < RG; r++) {
-        const u4v w = ldg(p + (unsigned)r * W.row_stride_vec + c);
-        float s = bf16_lo(w.x) * xa.x;
-        s = __builtin_fmaf(bf16_hi(w.x), xa.y, s);
-        s = __builtin_fmaf(bf16_lo(w.y), xa.z, s);
-        s = __builtin_fmaf(bf16_hi(w.y), xa.w, s);
-        s = __builtin_fmaf(bf16_lo(w.z), xb.x, s);
-        s = __builtin_fmaf(bf16_hi(w.z), xb.y, s);
-        s = __builtin_fmaf(bf16_lo(w.w), xb.z, s);
-        s = __builtin_fmaf(bf16_hi(w.w), xb.w, s);
+        const auto row = (unsigned)(rb * 32 + RG * g + r);
+        const PackedInt8 w = load_projection_weight(W.data + row * W.row_stride_vec + c);
+        float s = float(w[0]) * xa.x;
+        s = __builtin_fmaf(float(w[1]), xa.y, s);
+        s = __builtin_fmaf(float(w[2]), xa.z, s);
+        s = __builtin_fmaf(float(w[3]), xa.w, s);
+        s = __builtin_fmaf(float(w[4]), xb.x, s);
+        s = __builtin_fmaf(float(w[5]), xb.y, s);
+        s = __builtin_fmaf(float(w[6]), xb.z, s);
+        s = __builtin_fmaf(float(w[7]), xb.w, s);
         acc[r] += s;
       }
     }
@@ -232,7 +235,7 @@ __device__ __forceinline__ float bf16_dot(const Layer::MatrixView& W, int rb, in
     const float mine = __shfl(acc[0], LPR * (lane % RG));
     if (lane / RG == g) res = mine;
   }
-  return res;
+  return res * W.scale[rb * 32 + lane];
 }
 
 // Row block r of a stage is blockIdx.x + kGrid * r. Partials from the 8 waves are
@@ -541,7 +544,7 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
     mk_keepalive(a.keepalive, layer);
     const Layer L = a.layers[layer];
 
-    {  // qkv: Q kRbQ row blocks, K and V kRbK each -> kKQKV per block
+    if (b0 < kProjectionGrid) {  // qkv: Q kRbQ row blocks, K and V kRbK each -> kKQKV per block
       float v[kG][8], w[kG][8];
       load_groups(a.x, v);
       load_groups(L.attn_norm, w);
@@ -551,15 +554,15 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
       float p[kKQKV][1];
 #pragma unroll
       for (int r = 0; r < kKQKV; r++) {
-        const int rb = b0 + kGrid * r;
+        const int rb = b0 + kProjectionGrid * r;
         const Layer::MatrixView& W = rb < kRbQ ? L.q : rb < kRbQ + kRbK ? L.k : L.v;
         const int lr = rb < kRbQ ? rb : rb < kRbQ + kRbK ? rb - kRbQ : rb - kRbQ - kRbK;
-        p[r][0] = has_rb(rb, kRbQKV) ? bf16_dot(W, lr, kHidden / 8, wv * KCH, wv * KCH + KCH, sm.u.h.x) : 0.f;
+        p[r][0] = has_rb(rb, kRbQKV) ? projection_dot(W, lr, wv * KCH, wv * KCH + KCH, sm.u.h.x) : 0.f;
       }
       float tot[1];
       int r;
-      if (reduce_partials(sm.u.h.part, p, tot, r) && has_rb(b0 + kGrid * r, kRbQKV)) {
-        const int rb = b0 + kGrid * r;
+      if (reduce_partials(sm.u.h.part, p, tot, r) && has_rb(b0 + kProjectionGrid * r, kRbQKV)) {
+        const int rb = b0 + kProjectionGrid * r;
         if (rb < kRbQ) a.q[rb * 32 + lane] = tot[0];
         else if (rb < kRbQ + kRbK) a.k[(rb - kRbQ) * 32 + lane] = tot[0];
         else a.v[(rb - kRbQ - kRbK) * 32 + lane] = tot[0];
@@ -570,7 +573,7 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
     attention(a, sm, layer, pos, context_len, current_slot, nchunk, chunk);
     grid_barrier(a.bar_count, my_gen);
 
-    {  // o: kRbH row blocks -> kKO per block; x += o
+    if (b0 < kProjectionGrid) {  // o: kRbH row blocks -> kKO per block; x += o
       float v[kG][8];
       attention_merge(a, v, nchunk);
       store_groups(sm.u.h.x, v);
@@ -578,16 +581,16 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
       float p[kKO][1];
 #pragma unroll
       for (int r = 0; r < kKO; r++)
-        p[r][0] = has_rb(b0 + kGrid * r, kRbH)
-                      ? bf16_dot(L.o, b0 + kGrid * r, kHidden / 8, wv * KCH, wv * KCH + KCH, sm.u.h.x) : 0.f;
+        p[r][0] = has_rb(b0 + kProjectionGrid * r, kRbH)
+                      ? projection_dot(L.o, b0 + kProjectionGrid * r, wv * KCH, wv * KCH + KCH, sm.u.h.x) : 0.f;
       float tot[1];
       int r;
-      if (reduce_partials(sm.u.h.part, p, tot, r) && has_rb(b0 + kGrid * r, kRbH))
-        a.x[(b0 + kGrid * r) * 32 + lane] += tot[0];
+      if (reduce_partials(sm.u.h.part, p, tot, r) && has_rb(b0 + kProjectionGrid * r, kRbH))
+        a.x[(b0 + kProjectionGrid * r) * 32 + lane] += tot[0];
     }
     grid_barrier(a.bar_count, my_gen);
 
-    {  // gate, up: kRbF row blocks each -> kKGU per block
+    if (b0 < kProjectionGrid) {  // gate, up: kRbF row blocks each -> kKGU per block
       float v[kG][8], w[kG][8];
       load_groups(a.x, v);
       load_groups(L.ffn_norm, w);
@@ -598,36 +601,36 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
       // indexed by the rolled loop would live in scratch.
 #pragma unroll 1
       for (int r = 0; r < kKGU; r++) {
-        if constexpr (kRbF % kGrid != 0)
-          if (b0 + kGrid * r >= kRbF) break;
+        if constexpr (kRbF % kProjectionGrid != 0)
+          if (b0 + kProjectionGrid * r >= kRbF) break;
         // separate streams for gate and up stream faster than one interleaved loop
         sm.u.h.part[(wv * kKGU + r) * 2][lane] =
-            bf16_dot(L.gate, b0 + kGrid * r, kHidden / 8, wv * KCH, wv * KCH + KCH, sm.u.h.x);
+            projection_dot(L.gate, b0 + kProjectionGrid * r, wv * KCH, wv * KCH + KCH, sm.u.h.x);
         sm.u.h.part[(wv * kKGU + r) * 2 + 1][lane] =
-            bf16_dot(L.up, b0 + kGrid * r, kHidden / 8, wv * KCH, wv * KCH + KCH, sm.u.h.x);
+            projection_dot(L.up, b0 + kProjectionGrid * r, wv * KCH, wv * KCH + KCH, sm.u.h.x);
       }
       if constexpr (kKGU <= kWaves) {
         float tot[2];
         int r;
-        if (reduce_stored<kKGU, 2>(sm.u.h.part, tot, r) && has_rb(b0 + kGrid * r, kRbF)) {
+        if (reduce_stored<kKGU, 2>(sm.u.h.part, tot, r) && has_rb(b0 + kProjectionGrid * r, kRbF)) {
           const float g = tot[0], u = tot[1];
-          a.ffn[(b0 + kGrid * r) * 32 + lane] = (g / (1.f + expf(-g))) * u;
+          a.ffn[(b0 + kProjectionGrid * r) * 32 + lane] = (g / (1.f + expf(-g))) * u;
         }
       } else {
 #pragma unroll
         for (int first = 0; first < kKGU; first += kWaves) {
           float tot[2];
           int r;
-          if (reduce_stored_from<kKGU, 2>(sm.u.h.part, tot, r, first) && has_rb(b0 + kGrid * r, kRbF)) {
+          if (reduce_stored_from<kKGU, 2>(sm.u.h.part, tot, r, first) && has_rb(b0 + kProjectionGrid * r, kRbF)) {
             const float g = tot[0], u = tot[1];
-            a.ffn[(b0 + kGrid * r) * 32 + lane] = (g / (1.f + expf(-g))) * u;
+            a.ffn[(b0 + kProjectionGrid * r) * 32 + lane] = (g / (1.f + expf(-g))) * u;
           }
         }
       }
     }
     grid_barrier(a.bar_count, my_gen);
 
-    {  // down: kRbH row blocks over K = kFF -> kKD per block; x += down
+    if (b0 < kProjectionGrid) {  // down: kRbH row blocks over K = kFF -> kKD per block; x += down
       const float4* src = (const float4*)a.ffn;
       float4* dst = (float4*)sm.u.f.x;
       for (int e = t; e < kFF / 4; e += kBlock) dst[e] = src[e];
@@ -635,12 +638,12 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
       float p[kKD][1];
 #pragma unroll
       for (int r = 0; r < kKD; r++)
-        p[r][0] = has_rb(b0 + kGrid * r, kRbH)
-                      ? bf16_dot(L.down, b0 + kGrid * r, kFF / 8, wv * KCF, wv * KCF + KCF, sm.u.f.x) : 0.f;
+        p[r][0] = has_rb(b0 + kProjectionGrid * r, kRbH)
+                      ? projection_dot(L.down, b0 + kProjectionGrid * r, wv * KCF, wv * KCF + KCF, sm.u.f.x) : 0.f;
       float tot[1];
       int r;
-      if (reduce_partials(sm.u.f.part, p, tot, r) && has_rb(b0 + kGrid * r, kRbH))
-        a.x[(b0 + kGrid * r) * 32 + lane] += tot[0];
+      if (reduce_partials(sm.u.f.part, p, tot, r) && has_rb(b0 + kProjectionGrid * r, kRbH))
+        a.x[(b0 + kProjectionGrid * r) * 32 + lane] += tot[0];
     }
     grid_barrier(a.bar_count, my_gen);
   }
@@ -724,7 +727,8 @@ __global__ void check_decode_health(const unsigned* error) {
 
 // ------------------------------------------------------------------ vLLM entry
 // Plain C ABI, wrapped by vLLM's ROCm extension. create() and bind() run once
-// (outside any graph capture); launch() only enqueues the kernel on the
+// (outside any graph capture). The projection copy is prepared on the caller's
+// stream. launch() only enqueues the kernel on the
 // caller's stream, so vLLM can capture it in its batch-1 decode graph.
 
 using namespace mk_dense_impl;
@@ -759,6 +763,8 @@ struct mk_vllm_dense {
   int grid = 0, n_layers = 0, device = -1;
   Args a{};
   Layer* d_layers = nullptr;
+  signed char* projection_bytes = nullptr;
+  float* projection_scales = nullptr;
   float *x = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *ffn = nullptr;
   float *part_acc = nullptr, *part_m = nullptr, *part_l = nullptr;
   uint16_t **kcache = nullptr, **vcache = nullptr;
@@ -768,6 +774,30 @@ struct mk_vllm_dense {
 };
 
 void mk_vllm_dense_free(mk_vllm_dense* mk);
+
+// Quantize one complete output row per workgroup at context creation.
+__global__ void mk_vllm_quantize_rows(const uint16_t* source, uint32_t stride,
+                                      signed char* output, float* scales, int width) {
+  const int row = blockIdx.x;
+  const int thread = threadIdx.x;
+  const uint16_t* input = source + (size_t)row * stride;
+  float maximum = 0.f;
+  for (int i = thread; i < width; i += kBlock)
+    maximum = fmaxf(maximum, fabsf(bf16_to_f32(input[i])));
+  maximum = wave_max(maximum);
+  __shared__ float maxima[kWaves];
+  if ((thread & 31) == 0) maxima[thread / 32] = maximum;
+  lds_sync();
+  maximum = 0.f;
+  for (int wave = 0; wave < kWaves; ++wave) maximum = fmaxf(maximum, maxima[wave]);
+  const float scale = maximum > 0.f ? maximum / 127.f : 1.f;
+  const float inverse = 1.f / scale;
+  if (thread == 0) scales[row] = scale;
+  for (int i = thread; i < width; i += kBlock) {
+    const int q = __float2int_rn(bf16_to_f32(input[i]) * inverse);
+    output[(size_t)row * width + i] = static_cast<signed char>(max(-127, min(127, q)));
+  }
+}
 
 __global__ void mk_vllm_layout_grid(int* out) { *out = kGrid; }
 
@@ -784,7 +814,7 @@ __global__ void mk_vllm_layout_grid(int* out) { *out = kGrid; }
 // NULL, with the reason in err, when this GPU cannot run the kernel.
 mk_vllm_dense* mk_vllm_dense_create(int n_layers, const mk_vllm_dense_layer* layers, const void* tok_embd,
                                     const float* out_norm, const void* cos_sin, int max_pos, char* err,
-                                    int err_len) {
+                                    int err_len, hipStream_t weight_stream) {
   mk_vllm_dense* mk = new mk_vllm_dense();
   int* d_grid = nullptr;
   MK_TRY(hipMalloc(&d_grid, 4), "alloc");
@@ -814,22 +844,40 @@ mk_vllm_dense* mk_vllm_dense_create(int n_layers, const mk_vllm_dense_layer* lay
   }
   mk->device = device;
   mk->n_layers = n_layers;
+  constexpr size_t kHiddenInputRows = 2 * kHidden + 2 * kKV * kDim + 2 * kFF;
+  const size_t weight_count =
+      (size_t)n_layers * (kHiddenInputRows * kHidden + (size_t)kHidden * kFF);
+  const size_t scale_count = (size_t)n_layers * (kHiddenInputRows + kHidden);
+  MK_TRY(hipMalloc(&mk->projection_bytes, weight_count), "allocate INT8 weights");
+  MK_TRY(hipMalloc(&mk->projection_scales, scale_count * sizeof(float)), "allocate INT8 scales");
+  signed char* weights_out = mk->projection_bytes;
+  float* scales_out = mk->projection_scales;
   std::vector<Layer> hl(n_layers);
   for (int l = 0; l < n_layers; l++) {
     const mk_vllm_dense_layer& s = layers[l];
-    Layer layer = {
-        {(const u4v*)s.q.data, s.q.row_stride_vec},
-        {(const u4v*)s.k.data, s.k.row_stride_vec},
-        {(const u4v*)s.v.data, s.v.row_stride_vec},
-        {(const u4v*)s.o.data, s.o.row_stride_vec},
-        {(const u4v*)s.gate.data, s.gate.row_stride_vec},
-        {(const u4v*)s.up.data, s.up.row_stride_vec},
-        {(const u4v*)s.down.data, s.down.row_stride_vec},
-        s.attn_norm,
-        s.ffn_norm,
-        s.q_norm,
-        s.k_norm,
+    Layer layer{};
+    layer.attn_norm = s.attn_norm;
+    layer.ffn_norm = s.ffn_norm;
+    layer.q_norm = s.q_norm;
+    layer.k_norm = s.k_norm;
+    auto quantize = [&](const mk_vllm_dense_matrix_view& source,
+                        Layer::MatrixView& packed, int rows, int width) {
+      hipLaunchKernelGGL(mk_vllm_quantize_rows, rows, kBlock, 0, weight_stream,
+                         static_cast<const uint16_t*>(source.data),
+                         source.row_stride_vec * 8, weights_out, scales_out, width);
+      packed = {reinterpret_cast<const PackedInt8*>(weights_out),
+                static_cast<uint32_t>(width / 8), scales_out};
+      weights_out += (size_t)rows * width;
+      scales_out += rows;
+      return hipGetLastError();
     };
+    MK_TRY(quantize(s.q, layer.q, kHidden, kHidden), "quantize q weights");
+    MK_TRY(quantize(s.k, layer.k, kKV * kDim, kHidden), "quantize k weights");
+    MK_TRY(quantize(s.v, layer.v, kKV * kDim, kHidden), "quantize v weights");
+    MK_TRY(quantize(s.o, layer.o, kHidden, kHidden), "quantize o weights");
+    MK_TRY(quantize(s.gate, layer.gate, kFF, kHidden), "quantize gate weights");
+    MK_TRY(quantize(s.up, layer.up, kFF, kHidden), "quantize up weights");
+    MK_TRY(quantize(s.down, layer.down, kHidden, kFF), "quantize down weights");
     hl[l] = layer;
     if (kQKNorm && (!s.q_norm || !s.k_norm)) {
       snprintf(err, err_len, "layer %d: this model needs the per-head Q/K norm weights", l);
@@ -837,6 +885,7 @@ mk_vllm_dense* mk_vllm_dense_create(int n_layers, const mk_vllm_dense_layer* lay
       return nullptr;
     }
   }
+  MK_TRY(hipStreamSynchronize(weight_stream), "prepare INT8 projections");
   MK_TRY(hipMalloc(&mk->d_layers, hl.size() * sizeof(Layer)), "alloc");
   MK_TRY(hipMemcpy(mk->d_layers, hl.data(), hl.size() * sizeof(Layer), hipMemcpyHostToDevice), "upload");
   MK_TRY(hipMalloc(&mk->x, kHidden * 4), "alloc");
@@ -925,7 +974,8 @@ int mk_vllm_dense_max_ctx() { return kMaxChunk * kMaxSplits; }
 
 void mk_vllm_dense_free(mk_vllm_dense* mk) {
   if (!mk) return;
-  for (void* p : {(void*)mk->d_layers, (void*)mk->x, (void*)mk->q, (void*)mk->k, (void*)mk->v, (void*)mk->ffn,
+  for (void* p : {(void*)mk->projection_bytes, (void*)mk->projection_scales,
+                  (void*)mk->d_layers, (void*)mk->x, (void*)mk->q, (void*)mk->k, (void*)mk->v, (void*)mk->ffn,
                   (void*)mk->part_acc, (void*)mk->part_m, (void*)mk->part_l, (void*)mk->kcache, (void*)mk->vcache,
                   (void*)mk->bar_count})
     if (p) (void)hipFree(p);
