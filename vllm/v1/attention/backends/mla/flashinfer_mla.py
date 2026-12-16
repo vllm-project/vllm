@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
+from flashinfer.autotuner import AutoTuner
 from flashinfer.decode import trtllm_batch_decode_with_kv_cache_mla
 from flashinfer.utils import (
     get_device_sm_count,
@@ -441,6 +442,14 @@ class FlashInferMLAImpl(MLACommonImpl[FlashInferMLAMetadata]):
             extra_kwargs["multi_ctas_kv_counter_buffer"] = (
                 _get_multi_ctas_kv_counter_buffer(self._mla_counter_bytes, q.device)
             )
+            # Auto selection costs more host time per call than the kernel. Skip
+            # it in eager calls (e.g. mixed batches); graph capture and autotuning
+            # keep it so they pick up the tuned kernel.
+            if not (
+                torch.cuda.is_current_stream_capturing()
+                or AutoTuner.get().is_tuning_mode
+            ):
+                extra_kwargs["backend"] = "trtllm-gen"
         kernel_out = trtllm_batch_decode_with_kv_cache_mla(
             query=q,
             kv_cache=kv_c_and_k_pe_cache.unsqueeze(1),

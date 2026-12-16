@@ -80,9 +80,13 @@ from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
     zero_weights,
 )
+from vllm.model_executor.model_loader.weight_utils import (
+    release_checkpoint_page_cache,
+)
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
+from vllm.preload.model_share import ModelShareEngine
 from vllm.preload.utils import ExternalWeightCharges
 from vllm.profiler.wrapper import (
     create_graph_capture_profiler,
@@ -101,10 +105,16 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import (
     MemoryProfilingResult,
     MemorySnapshot,
+    PeakTracker,
+    active_peak_tracker,
     format_gib,
     memory_profiling,
 )
-from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
+from vllm.utils.torch_utils import (
+    current_stream,
+    set_random_seed,
+    set_torch_threads_for_runtime,
+)
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -257,6 +267,7 @@ class Worker(WorkerBase):
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
+        self.model_share_engine: ModelShareEngine | None = None
 
     def _validate_triton(self) -> None:
         """Validate Triton availability for the runner used by this worker."""
@@ -313,7 +324,8 @@ class Worker(WorkerBase):
         if draft_names and not any(fnmatch_filter(draft_names, p) for p in patterns):
             logger.warning_once(
                 "Level 2 sleep discards draft model weights; reload_weights "
-                "restores only the target. Unless the draft is updated "
+                "restores only a draft stored in the target's checkpoint "
+                "(e.g. MTP). Unless the draft is updated "
                 "separately, set --sleep-preserve-parameter-names 'draft.*' "
                 "to keep them."
             )
@@ -512,6 +524,9 @@ class Worker(WorkerBase):
             )
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
+            # Move to the dedicated per-process stream before any work, so streams
+            # cached later (e.g. main_stream) are the one the model runs on.
+            current_stream()
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
@@ -620,13 +635,33 @@ class Worker(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
-        with (
-            self._maybe_get_memory_pool_context(tag="weights"),
-            set_current_vllm_config(self.vllm_config),
-            self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
-            self._external_weight_charges.track(),
+        @contextmanager
+        def weights_allocation_context():
+            with (
+                self._maybe_get_memory_pool_context(tag="weights"),
+                self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
+                self._external_weight_charges.track(),
+            ):
+                yield
+
+        with set_current_vllm_config(self.vllm_config):
+            self.model_runner.load_model(
+                load_dummy_weights=load_dummy_weights,
+                weights_allocation_context=weights_allocation_context(),
+                runtime_allocation_context=self._maybe_get_memory_pool_context(
+                    tag="runtime"
+                ),
+            )
+
+        if (
+            self.vllm_config.load_config.release_weight_page_cache
+            and not load_dummy_weights
         ):
-            self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+            # After the drafter too, which may read the same checkpoint files,
+            # and after every rank, so that a rank still loading keeps the
+            # pages it prefetched.
+            get_world_group().barrier()
+            release_checkpoint_page_cache()
 
         if self._external_weight_charges.fallback_bytes:
             self.requested_memory = self._resolve_requested_memory()
@@ -655,6 +690,16 @@ class Worker(WorkerBase):
                 self.device,
                 self.model_runner.get_model(),
             )
+
+        if (
+            not load_dummy_weights
+            and self.vllm_config.model_share_config is not None
+            and self.vllm_config.model_share_config.export
+        ):
+            self.model_share_engine = ModelShareEngine.from_config(
+                self.vllm_config, export=True
+            )
+            self.model_share_engine.share(self.model_runner.get_model())
 
         # Preserve parallel weight loading, then use serving's thread count
         # for profiling and compilation so Dynamo's global-state guards remain
@@ -699,6 +744,10 @@ class Worker(WorkerBase):
             self.model_runner.reload_weights(
                 weights_iterator, weights_path, is_checkpoint_format
             )
+        if self.vllm_config.load_config.release_weight_page_cache:
+            # No barrier: a reload need not run on every rank of the world
+            # group, which spans engines under MoE data parallelism.
+            release_checkpoint_page_cache()
 
     def set_kv_cache_reclaimable(self, reclaimable: bool) -> None:
         """Whether the KV cache holds nothing to keep, so that a weight update
@@ -810,6 +859,20 @@ class Worker(WorkerBase):
                 profile_result.total_consumed + profile_result.transient_peak_headroom
             )
 
+        if not self.cache_config.enable_extensible_kv_cache:
+            # The extensible KV cache measures the serving growth after warmup.
+            floor = current_platform.kv_cache_transient_reserve_bytes(self.vllm_config)
+            shortfall = floor - profile_result.transient_peak_headroom
+            if shortfall > 0:
+                logger.info_once(
+                    "KV cache sizing keeps %s GiB free for serving transients "
+                    "(platform floor; the profile run peaked at %s GiB)",
+                    format_gib(floor),
+                    format_gib(profile_result.transient_peak_headroom),
+                )
+                profile_result.transient_peak_headroom += shortfall
+                profile_result.non_kv_cache_memory += shortfall
+
         self.total_consumed = profile_result.total_consumed
         self.peak_activation_memory = (
             profile_result.transient_peak_headroom + cudagraph_memory_estimate
@@ -888,7 +951,9 @@ class Worker(WorkerBase):
     ) -> dict[tuple[int, int], KVConnectorHandshakeMetadata] | None:
         """Get KV connector metadata from this worker if available.
 
-        Returned dict is keyed by `(pp_rank, tp_rank)`.
+        Returned dict is keyed by `(pp_rank, tp_rank)`. Under PCP without DCP,
+        the other PCP ranks hold copies of PCP rank 0's KV cache, so only PCP
+        rank 0 reports.
         """
         if not has_kv_transfer_group():
             return None
@@ -902,13 +967,12 @@ class Worker(WorkerBase):
         pp_rank = get_pp_group().rank_in_group
         tp_rank = get_tp_group().rank_in_group
         parallel_config = self.vllm_config.parallel_config
-        if (
-            parallel_config.prefill_context_parallel_size > 1
-            and parallel_config.decode_context_parallel_size > 1
-        ):
-            tp_rank += (
-                get_pcp_group().rank_in_group * parallel_config.tensor_parallel_size
-            )
+        if parallel_config.prefill_context_parallel_size > 1:
+            pcp_rank = get_pcp_group().rank_in_group
+            if parallel_config.decode_context_parallel_size > 1:
+                tp_rank += pcp_rank * parallel_config.tensor_parallel_size
+            elif pcp_rank > 0:
+                return None
         return {(pp_rank, tp_rank): metadata}
 
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
@@ -1055,8 +1119,9 @@ class Worker(WorkerBase):
             # Track the transient peak of the warmup steps themselves; they
             # reach shapes (spec-decode drafts, encoder batches) profiling
             # does not, and `measure_kv_cache_blocks` keeps that peak free.
-            # One-off autotuning is excluded by kernel_warmup.
-            torch.accelerator.reset_peak_memory_stats(self.device)
+            # One-off autotuning is excluded by kernel_warmup, and a compile
+            # by the tracker.
+            peak_tracker_token = active_peak_tracker.set(PeakTracker(self.device))
         warmup_sizes: list[int] = []
 
         if (
@@ -1115,15 +1180,13 @@ class Worker(WorkerBase):
             # nearly all the memory warmup may commit: release them, so the
             # sizing steps run beside only the blocks they address.
             kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
-            # Null stale ids past each row's last block, which the shrink unmapped:
-            # some kernels load whole KV tiles (e.g. AITER on gfx950, ROCm/aiter#8033).
-            self.model_runner.block_tables.clear_input_block_tables()
             run_kv_cache_sizing_warmup(
                 self.model_runner, self.execute_model, self.sample_tokens
             )
             # Measure before capture, whose persistent allocations would
             # hide part of the peak from a later peak - current.
             kv_cache.record_transient_peak()
+            active_peak_tracker.reset(peak_tracker_token)
             if not self.model_config.enforce_eager:
                 # Warmup's blocks hold garbage and capture addresses only the
                 # null block: release them so the graphs fit (encoder graphs
@@ -1619,6 +1682,7 @@ class Worker(WorkerBase):
             uniform_decode=True,
             randomize_inputs=self.randomize_dummy_inputs,
             num_active_loras=0,
+            allow_skip_drafts=True,
         )
 
     def probe_forward(self) -> str | None:
@@ -1874,6 +1938,10 @@ class Worker(WorkerBase):
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
 
+        if model_share_engine := getattr(self, "model_share_engine", None):
+            model_share_engine.shutdown()
+            self.model_share_engine = None
+
         self.elastic_ep_executor.shutdown()
 
         # Release GPU resources held by the model runner so that memory
@@ -1881,6 +1949,11 @@ class Worker(WorkerBase):
         if model_runner := getattr(self, "model_runner", None):
             unbind_model_loader(getattr(model_runner, "model", None))
             model_runner.shutdown()
+
+        # Finish communicator retirement before distributed shutdown. Release
+        # model-runner graphs first because live graphs can block NCCL abort.
+        if (worker_sentinel := getattr(self, "worker_sentinel", None)) is not None:
+            worker_sentinel.shutdown()
 
         # Release kept-alive cumem pools while the pluggable allocator wrappers
         # and callbacks are still alive, so MemPool teardown is not deferred to
@@ -1912,6 +1985,17 @@ def init_worker_distributed_environment(
         moe_backend=getattr(vllm_config.kernel_config, "moe_backend", None),
     )
     set_custom_all_reduce(not parallel_config.disable_custom_all_reduce)
+    if (
+        parallel_config.dcp_comm_backend == "flashinfer_a2a_fused"
+        and parallel_config.decode_context_parallel_size > 1
+    ):
+        # FlashInfer's DCP workspace needs this process-wide backend, which
+        # must be selected before any communicator allocates.
+        from vllm.distributed.device_communicators.symm_mem import (
+            select_nccl_symm_mem_backend,
+        )
+
+        select_nccl_symm_mem_backend()
 
     init_method = distributed_init_method or "env://"
 
