@@ -949,25 +949,15 @@ def test_sub_block_multi_turn_trace(
 
 def _hits(scheduler: Scheduler, prompts: list[list[int]]) -> list[int]:
     """Run `prompts`, two at a time; the local hit of each at admission."""
-    hits: list[int] = []
-    manager = scheduler.kv_cache_manager
-    record = manager.record_prefix_cache_stats
-
-    def record_hit(request: Request, num_hits: int) -> None:
-        hits.append(num_hits)
-        record(request, num_hits)
-
-    manager.record_prefix_cache_stats = record_hit  # type: ignore[method-assign]
     hbs = _hash_block_size(scheduler)
+    stats = []
     for i in range(0, len(prompts), 2):
-        _run(
-            scheduler,
-            *(
-                _request(p, max_tokens=4, hash_block_size=hbs)
-                for p in prompts[i : i + 2]
-            ),
-        )
-    return hits
+        requests = [
+            _request(p, max_tokens=4, hash_block_size=hbs) for p in prompts[i : i + 2]
+        ]
+        stats += [r.prefill_stats for r in requests]
+        _run(scheduler, *requests)
+    return [s.num_local_cached_tokens for s in stats if s is not None]
 
 
 @pytest.mark.parametrize("dcp", [4, 8])
@@ -1500,8 +1490,10 @@ def test_in_step_preemption_rolls_back_unwritten_blocks(mode: str):
 
 
 def test_foreign_state_is_not_attached():
-    """A state hashed under another prompt's id is uncached at the next
-    commit; the committing request attaches its own state."""
+    """A state block hashed under another prompt's key and let go of before
+    the next commit: the pool uncaches it at once (no snapshot holds it), so
+    the commit skips its stale pending entry and the committing request
+    attaches its own state."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=32)
     pool = scheduler.kv_cache_manager.block_pool
     index = _index(scheduler)

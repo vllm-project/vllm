@@ -3,9 +3,13 @@
 """`--prefix-caching-mode snapshot` through `LLM` on multi-turn sessions of a
 hybrid model (full attention is covered by the CPU tests).
 
-Without memory pressure, snapshot mode must hit and generate exactly like
-block mode. Under pressure, its evictions must never return wrong KV, and no
-cached block may be left that no request can resume from."""
+Without memory pressure, snapshot mode must hit exactly like block mode, and
+then generate exactly like it: the sessions share no prefix and nothing is
+evicted, so every hit has one cached copy to read in both modes, and equal
+hits keep both runs' batches the same. (Where a hit can read another copy of
+a block, greedy outputs can differ in rare tokens.) Under pressure, its
+evictions must never return wrong KV, and no cached block may be left that no
+request can resume from."""
 
 from tests.models.utils import check_logprobs_close
 from vllm import LLM, SamplingParams
