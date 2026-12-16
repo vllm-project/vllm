@@ -1099,7 +1099,7 @@ class RoutedExperts(PluggableLayer):
                 # Stacked MoNE checkpoints use gate_up_proj.weight_packed.
                 # Mapping gate_up_proj to w13_weight leaves an extra "weight.":
                 # w13_weight.weight_packed must become w13_weight_packed.
-                # Fused biases still require the model's weight mapper.
+                # `<proj>.bias` fused biases still require the model's weight mapper.
                 if not weight_name.endswith(".bias"):
                     weight_name = (
                         weight_name.replace(".w13_weight.", ".w13_")

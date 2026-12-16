@@ -528,23 +528,26 @@ class TestLoadWeightsExpertBias:
         with pytest.raises(AttributeError, match="w2_new_scale"):
             list(RoutedExperts.load_weights(experts, weights))
 
+    def test_fused_dotted_bias_names_are_not_skipped(self):
+        # Pre-fused quark checkpoints name biases `<proj>.bias`, which does not
+        # rewrite to a real param. Skipping it would silently drop a bias the
+        # layer does have, so it must raise; models rename it via WeightsMapper.
+        experts = self._make_experts(has_bias=True)
+        weights = [("down_proj.bias", torch.zeros(self.NUM_EXPERTS, 1))]
+        with pytest.raises(AttributeError, match=r"w2_weight\.bias"):
+            list(RoutedExperts.load_weights(experts, weights))
+
     @pytest.mark.parametrize(
         "expert_name,param_name",
-        [
-            # Pre-fused checkpoints name biases `<proj>_bias` (gpt-oss) or
-            # `<proj>.bias` (quark), neither of which rewrites to a real param.
-            # Skipping them would silently drop a bias the layer does have, so
-            # they must raise; models rename them via WeightsMapper instead.
-            ("down_proj_bias", "w2_weight_bias"),
-            ("gate_up_proj_bias", "w13_weight_bias"),
-            ("down_proj.bias", "w2_weight.bias"),
-        ],
+        [("down_proj_bias", "w2_bias"), ("gate_up_proj_bias", "w13_bias")],
     )
-    def test_fused_bias_names_are_not_skipped(self, expert_name, param_name):
+    def test_fused_underscore_biases_load(self, expert_name, param_name):
+        # Pre-fused gpt-oss checkpoints name biases `<proj>_bias`
         experts = self._make_experts(has_bias=True)
-        weights = [(expert_name, torch.zeros(self.NUM_EXPERTS, 1))]
-        with pytest.raises(AttributeError, match=param_name.replace(".", r"\.")):
-            list(RoutedExperts.load_weights(experts, weights))
+        experts.is_fused_checkpoint_transposed = False
+        experts._orient_fused_weight = RoutedExperts._orient_fused_weight
+        weights = [(expert_name, torch.zeros(self.NUM_EXPERTS, 2))]
+        assert param_name in RoutedExperts.load_weights(experts, weights)
 
 
 class TestLoadWeightsExpertMapping:
