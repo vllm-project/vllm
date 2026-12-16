@@ -25,10 +25,10 @@ Two things the layer math takes as arguments rather than deciding here:
   definition here a kernel may then land is a tolerance question, not a
   definition question.
 
-Formats are all that the primitive tier (T1) of #68016 needs; the layer math
-is the yardstick the `DecodeNumerics` contract (T2) measures against, shared
-rather than written once per model so that it measures every model the same
-way. The error metrics land here next."""
+Formats, reduction orders and error metrics are what the primitive tier (T1)
+of #68016 needs; the layer math is the yardstick the `DecodeNumerics` contract
+(T2) measures against, shared rather than written once per model so that it
+measures every model the same way. Error bounds are in `bounds.py`."""
 
 import math
 from collections.abc import Callable, Sequence
@@ -85,12 +85,6 @@ def dequant_fp8(
 def dequant_mxfp4(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     """fp4x2 bytes [..., K / 2] (the low nibble the lower K) with E8M0 codes
     [..., K / 32] -> float64 [..., K]."""
-    # uint8 only, not the wider byte set `quantize_e4m3` accepts: the nibble
-    # split below is `& 15` and `>> 4`, and a float8 dtype has neither, so it
-    # would raise out of torch rather than here. int8 would quietly work --
-    # its arithmetic shift lands on a negative index that wraps to the same
-    # table entry -- but it is nobody's layout for packed fp4 pairs, and
-    # accepting it would leave that coincidence load-bearing.
     assert codes.dtype == torch.uint8, f"`codes` holds fp4x2 bytes, got {codes.dtype}"
     assert not scales.is_floating_point(), (
         f"`scales` holds E8M0 codes, got {scales.dtype}"
@@ -166,15 +160,47 @@ def mx_code_vllm(amax: torch.Tensor, fmax: float) -> torch.Tensor:
 
 # ---------------------------------------------------------------- route
 def sqrt_softplus_score(logits: torch.Tensor) -> torch.Tensor:
-    """The sqrt-softplus router score of `logits`, which is what DeepSeek-V4.1
-    routes on. `F.softplus` returns the logit itself past 20, which is the
-    same shortcut the kernels take, so the two agree there by construction
-    rather than inside a tolerance.
-
-    Named after the formula rather than the model: a router that scores some
-    other way belongs next to this one, not behind a flag on it.
-    """
+    """`sqrt(softplus(logits))`, the DeepSeek-V4.1 router score. Like the
+    kernels, `F.softplus` returns the logit itself above 20."""
     return torch.sqrt(F.softplus(logits.double()))
+
+
+# ---------------------------------------------------------------- reductions
+# Lanes per wave on CDNA.
+WAVE = 64
+
+
+def wave_butterfly(
+    values: torch.Tensor, offsets: tuple[int, ...], op: str
+) -> torch.Tensor:
+    """Lane-xor butterfly reduction of `values` (float32, whole waves) with
+    `op` ('add' or 'max'): for each offset in order, lane l combines with lane
+    `l ^ offset`. The order matters because float32 addition is not
+    associative."""
+    assert op in ("add", "max"), f"unknown butterfly op {op!r}"
+    assert values.numel() % WAVE == 0, (
+        f"the butterfly folds whole waves, got {values.numel()} values"
+    )
+    combine = torch.maximum if op == "max" else torch.add
+    folded = values.view(-1, WAVE)
+    lane = torch.arange(WAVE, device=values.device)
+    for offset in offsets:
+        folded = combine(folded, folded[:, lane ^ offset])
+    return folded.flatten()
+
+
+# ---------------------------------------------------------------- metrics
+# (mantissa bits, minimum normal exponent) per dtype, as `round_float` takes.
+_FORMATS = {torch.float32: (23, -126)}
+
+
+def ulp(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """The ulp of `dtype` at `|x|` (the denormal spacing below its smallest
+    normal). `x` is usually a float64 reference, hence the explicit `dtype`."""
+    assert dtype in _FORMATS, f"no ulp for {dtype}"
+    mantissa_bits, min_exponent = _FORMATS[dtype]
+    exponent = torch.floor(torch.log2(x.double().abs())).clamp(min=min_exponent)
+    return torch.exp2(exponent - mantissa_bits)
 
 
 # ---------------------------------------------------------------- operands

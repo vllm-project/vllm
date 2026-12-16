@@ -38,6 +38,8 @@ from vllm.v1.attention.ops.metadata import _token_request
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     _apply_candidate_mask_strided,
     _max_decode_logits_rows,
+    exchange_shardq_topk,
+    reserve_shardq_exchange,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -409,6 +411,139 @@ def rocm_mxfp4_consumer_rows(num_candidate_cols: int) -> int:
     return max(1, budget // (4 * num_candidate_cols))
 
 
+def _warmup_row_counts(
+    num_heads: int, head_dim: int, page_entries: int, max_rows: int
+) -> list[int]:
+    """The smallest row count of each launch config aiter plans, up to
+    `max_rows` rows a sequence."""
+    first: dict[tuple, int] = {}
+    for rows in range(1, max_rows + 1):
+        cfg = _aiter().select_config(num_heads, head_dim, rows, page_entries, 1, False)
+        # The kernel only sees whether row_blocks exceeds one.
+        cfg["row_blocks"] = min(cfg["row_blocks"], 2)
+        first.setdefault(tuple(sorted(cfg.items())), rows)
+    return sorted(first.values())
+
+
+def warmup_rocm_mxfp4_indexer_logits(
+    kv_cache: torch.Tensor,
+    num_heads: int,
+    head_dim: int,
+    block_table_width: int,
+    max_rows: int,
+    logits_width: int,
+    candidate_block_size: int = 0,
+    candidate_write: bool = False,
+    num_candidate_cols: int = 0,
+) -> None:
+    """Compile the MQA-logits launches one indexer layer's prefill can make:
+    each launch config's smallest row count on a short and a long context,
+    plus the candidate gathers of a consumer (`num_candidate_cols`). Reads
+    page 0 of `kv_cache`; writes only its own outputs.
+    """
+    pa = _aiter()
+    kv = _kv_view(kv_cache, head_dim)
+    page_entries = kv.shape[1]
+    device = kv.device
+    budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+    row_counts = _warmup_row_counts(num_heads, head_dim, page_entries, max_rows)
+    # The kernel specializes on the block table pointer's 16-byte alignment,
+    # which a launch starting at an odd row may lack.
+    rows_table = torch.zeros((2, block_table_width), dtype=torch.int32, device=device)
+    block_tables = [rows_table[:1]]
+    if block_table_width % 4:
+        block_tables.append(rows_table[1:])
+
+    def inputs(rows: int, width: int):
+        q = torch.zeros(
+            (rows, num_heads, head_dim // 2), dtype=torch.uint8, device=device
+        )
+        q_scale = torch.full(
+            (rows, num_heads, head_dim // MXFP4_BLOCK_SIZE),
+            127,
+            dtype=torch.uint8,
+            device=device,
+        )
+        weights = torch.zeros((rows, num_heads), dtype=torch.float32, device=device)
+        context = torch.full((1,), width, dtype=torch.int32, device=device)
+        row_ends = torch.full((rows,), width, dtype=torch.int32, device=device)
+        return q, q_scale, weights, context, row_ends
+
+    dense = []
+    for rows in row_counts:
+        cfg = pa.select_config(num_heads, head_dim, rows, page_entries, 1, False)
+        # Long enough that the walk splits.
+        split = 2 * cfg["max_tiles_per_split"] * cfg["block_kv"]
+        long = min(logits_width, split, budget // (4 * rows))
+        dense += [(rows, page_entries), (rows, long)]
+    gathers = []
+    if num_candidate_cols:
+        most = min(max_rows, rocm_mxfp4_consumer_rows(num_candidate_cols))
+        # Past the machine's workgroups a gather stops splitting.
+        cfg = pa.select_config(num_heads, head_dim, most, page_entries, 1, False)
+        most = min(most, cfg["target_wgs"])
+        gathers = sorted({n for n in row_counts if n < most} | {most})
+
+    for block_table in block_tables:
+        for rows, width in dense:
+            q, q_scale, weights, context, row_ends = inputs(rows, width)
+            scores = {}
+            if candidate_write:
+                scores = dict(
+                    calc_block_scores=True,
+                    block_scores=q.new_empty(
+                        (rows, triton.cdiv(width, candidate_block_size)),
+                        dtype=torch.float32,
+                    ),
+                    candidate_block_size=candidate_block_size,
+                )
+            pa.paged_mxfp4_mqa_logits(
+                q,
+                q_scale,
+                kv,
+                weights,
+                context,
+                block_table,
+                width,
+                out_logits=q.new_empty((rows, width), dtype=torch.float32),
+                clean_logits=False,
+                row_ends=row_ends,
+                query_start_loc=torch.tensor(
+                    [0, rows], dtype=torch.int32, device=device
+                ),
+                **scores,
+            )
+        for rows in gathers:
+            q, q_scale, weights, context, row_ends = inputs(rows, num_candidate_cols)
+            gather, slot_ends = pa.build_candidate_gather(
+                torch.zeros(
+                    (rows, num_candidate_cols // candidate_block_size),
+                    dtype=torch.int32,
+                    device=device,
+                ),
+                row_ends,
+                block_table.expand(rows, -1),
+                kv,
+                num_heads,
+                head_dim,
+                candidate_block_size,
+            )
+            pa.paged_mxfp4_mqa_logits(
+                q.view(1, rows, *q.shape[1:]),
+                q_scale.view(1, rows, *q_scale.shape[1:]),
+                kv,
+                weights,
+                context,
+                block_table,
+                num_candidate_cols,
+                out_logits=q.new_empty((rows, num_candidate_cols), dtype=torch.float32),
+                clean_logits=False,
+                row_ends=slot_ends,
+                use_gather=True,
+                candidates=gather,
+            )
+
+
 def reserve_rocm_mxfp4_indexer_workspace(
     hidden_states: torch.Tensor,
     logits_width: int,
@@ -596,6 +731,11 @@ def _layer(
     )
     kv = _kv_view(kv_cache, head_dim)
     num_heads = q_values.shape[1]
+    # Under ShardQ the prefill chunks index the shardq_gather_indices tokens,
+    # which begin with the decode rows.
+    prefill = metadata.prefill
+    if prefill is not None and (indices := prefill.shardq_gather_indices) is not None:
+        q_values, q_scale, weights = (t[indices] for t in (q_values, q_scale, weights))
     return _Layer(
         metadata=metadata,
         kv=kv,
@@ -613,12 +753,12 @@ def _layer(
     )
 
 
-def _fill_topk_rows(layer: _Layer, num_tokens: int) -> None:
+def _fill_topk_rows(layer: _Layer, num_tokens: int, skip_decode: bool = False) -> None:
     lengths = layer.metadata.decode_row_lens
     start = 0
     if layer.metadata.decode is not None and lengths is not None:
         rows = _decode_step_rows(layer.metadata, lengths.shape[0])
-        if _vllm_topk(rows, layer.topk_tokens):
+        if skip_decode or _vllm_topk(rows, layer.topk_tokens):
             start = rows
     if start < num_tokens:
         layer.topk_buffer[start:num_tokens] = -1
@@ -859,6 +999,7 @@ def rocm_mxfp4_sparse_attn_indexer(
     candidate_blocks: torch.Tensor | None = None,
     candidate_block_size: int = 0,
     candidate_write: bool = False,
+    skip_decode: bool = False,
 ) -> torch.Tensor:
     """Dense indexer: every layer that scores the whole context, the
     candidate source included. With `candidate_blocks` and not
@@ -876,6 +1017,9 @@ def rocm_mxfp4_sparse_attn_indexer(
             max_model_len,
             candidate_block_size if candidate_write else 0,
         )
+        reserve_shardq_exchange(
+            k_cache_prefix, q_values, q_scale, weights, topk_indices_buffer
+        )
         return topk_indices_buffer
     layer = _layer(
         k_cache_prefix,
@@ -891,11 +1035,14 @@ def rocm_mxfp4_sparse_attn_indexer(
         candidate_block_size,
     )
     metadata = layer.metadata
-    _fill_topk_rows(layer, hidden_states.shape[0])
+    _fill_topk_rows(layer, hidden_states.shape[0], skip_decode)
     if metadata.prefill is not None:
         for chunk, plan in zip(metadata.prefill.chunks, metadata.prefill_plans):
             _dense_prefill(layer, chunk, plan, candidate_write)
-    if metadata.decode is not None:
+        exchange_shardq_topk(
+            k_cache_prefix, metadata.prefill, topk_indices_buffer, topk_tokens
+        )
+    if metadata.decode is not None and not skip_decode:
         _dense_decode(_decode_rank_rows(layer), max_model_len, candidate_write)
         _exchange_decode_rows(layer)
     return topk_indices_buffer
@@ -917,6 +1064,7 @@ def rocm_mxfp4_sparse_mqa_indexer(
     candidate_blocks: torch.Tensor,
     candidate_block_size: int,
     num_candidate_cols: int,
+    skip_decode: bool = False,
 ) -> torch.Tensor:
     """Candidate consumer: score only the source's pool where the builder's
     length gate says it pays, else the dense walk masked to the pool."""
@@ -926,6 +1074,9 @@ def rocm_mxfp4_sparse_mqa_indexer(
             max(max_model_len, num_candidate_cols),
             gather_block_size=candidate_block_size,
             num_candidate_cols=num_candidate_cols,
+        )
+        reserve_shardq_exchange(
+            k_cache_prefix, q_values, q_scale, weights, topk_indices_buffer
         )
         return topk_indices_buffer
     layer = _layer(
@@ -942,14 +1093,17 @@ def rocm_mxfp4_sparse_mqa_indexer(
         candidate_block_size,
     )
     metadata = layer.metadata
-    _fill_topk_rows(layer, hidden_states.shape[0])
+    _fill_topk_rows(layer, hidden_states.shape[0], skip_decode)
     if metadata.prefill is not None:
         for chunk, plan in zip(metadata.prefill.chunks, metadata.prefill_plans):
             if not plan.use_gather:
                 _dense_prefill(layer, chunk, plan, candidate_write=False)
         for launch in metadata.gather_launches:
             _gather_prefill(layer, launch, num_candidate_cols)
-    if metadata.decode is not None:
+        exchange_shardq_topk(
+            k_cache_prefix, metadata.prefill, topk_indices_buffer, topk_tokens
+        )
+    if metadata.decode is not None and not skip_decode:
         decode = _decode_rank_rows(layer)
         # A FULL graph cannot follow the per-step gate; the gather is the side
         # that stays flat in the context length.

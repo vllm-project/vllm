@@ -14,7 +14,10 @@
       "default": "false"
     },
     "NCCL_VERSION": {
-      "default": "2.31.2"
+      "default": "2.32.3"
+    },
+    "CUBLAS_VERSION": {
+      "default": "13.8.2.12"
     },
     "EFA_INSTALLER_VERSION": {
       "default": "1.51.0"

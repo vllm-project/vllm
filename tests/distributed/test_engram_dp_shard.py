@@ -13,6 +13,7 @@ prefetch only their own tokens without DP gathers.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -60,6 +61,7 @@ from vllm.models.deepseek_v41.common.engram import (
 )
 from vllm.models.qwen4_exp.common import ngram_embedding as ple_ops
 from vllm.platforms import current_platform
+from vllm.utils import host_memory
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.system_utils import update_environment_variables
 from vllm.utils.vmm_driver import imex_channel_available
@@ -236,7 +238,9 @@ def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:
         with set_current_vllm_config(vllm_config):
             initialize_model_parallel(tensor_model_parallel_size=tp_size)
         assert get_engram_dp_size() == dp_size
-        assert get_engram_dp_group().ranks == [
+        engram_dp_group = get_engram_dp_group()
+        assert engram_dp_group is not None
+        assert engram_dp_group.ranks == [
             tp_rank + replica * tp_size for replica in range(dp_size)
         ]
         assert engram_head_shard_rank() == tp_rank * dp_size + dp_rank
@@ -297,7 +301,21 @@ def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:
 def _check_pool_tables(store_dir: str):
     """GPUs of independent engines split one table in an Engram pool and read
     each other's rows, over every transport this machine has."""
-    modes = [("nvlink", False, 4)] if imex_channel_available() else []
+    modes = []
+    if current_platform.is_cuda() and imex_channel_available():
+        from cuda.bindings import driver as cu
+
+        modes.append(("nvlink", False, 4))
+        # Every rank must take the same collective path in a mixed GPU group.
+        attrs = cu.CUdevice_attribute
+        host_vmm = (
+            attrs.CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED
+        )
+        if all(
+            cu.cuDeviceGetAttribute(host_vmm, device) == (cu.CUresult.CUDA_SUCCESS, 1)
+            for device in range(WORLD_SIZE)
+        ):
+            modes.append(("nvlink", True, 4))
     if current_platform.is_cuda() and verbs.active_devices():
         # GPUs of a node map each other's host shards; nodes of one use RDMA.
         modes += [("rdma", False, 4), ("rdma", True, 4), ("rdma", True, 1)]
@@ -312,11 +330,36 @@ def _check_pool_tables(store_dir: str):
         machine = str(group.rank_in_group) if node == 1 else rdma.node_id()
         with patch.object(rdma, "node_id", lambda machine=machine: machine):
             pool = EngramPool(group, transport, host, max_items, 72)
-        with torch.device("cuda"):
+        # Independent engines can own one GPU at a nonzero CUDA ordinal.
+        device = torch.accelerator.current_device_index()
+        assigned = [current_platform.visible_device_id_to_physical_device_id(device)]
+        with (
+            torch.device("cuda"),
+            patch(
+                "vllm.platforms.interface._assigned_physical_gpu_ids",
+                assigned if transport == "nvlink" else None,
+            ),
+        ):
             table = PoolEngramEmbedding(
                 sum(HEAD_SIZES), DIM, HEAD_SIZES, False, pool, "table"
             )
         assert table.dp_size == 1
+        if transport == "nvlink" and host:
+            error, handle = cu.cuMemRetainAllocationHandle(table.weight.data_ptr())
+            assert error == cu.CUresult.CUDA_SUCCESS
+            try:
+                error, prop = cu.cuMemGetAllocationPropertiesFromHandle(handle)
+                assert error == cu.CUresult.CUDA_SUCCESS
+                assert (
+                    prop.location.type
+                    == cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
+                )
+                assert prop.location.id == current_platform.get_device_numa_node(
+                    torch.accelerator.current_device_index()
+                )
+            finally:
+                cu.cuMemRelease(handle)
+            _check_nvlink_startup_rollback(pool)
         table.weight.weight_loader(table.weight, weight)
         table.weight_scale_inv.weight_loader(table.weight_scale_inv, scale)
         table.process_weights_after_loading()
@@ -346,6 +389,64 @@ def _check_pool_tables(store_dir: str):
         del graph
         group.barrier()
         pool.close()
+
+
+def _check_nvlink_startup_rollback(pool: EngramPool):
+    """A failed rank must leave no allocation handles or address reservations."""
+    from cuda.bindings import driver as cu
+
+    for failure in (
+        "cuDeviceGetAttribute",
+        "cuMemCreate",
+        "cuMemExportToShareableHandle",
+        "cuMemImportFromShareableHandle",
+        "cuMemMap",
+        "cuMemSetAccess",
+    ):
+        with ExitStack() as stack:
+            calls = {
+                name: stack.enter_context(
+                    patch.object(cu, name, wraps=getattr(cu, name))
+                )
+                for name in (
+                    "cuMemCreate",
+                    "cuMemImportFromShareableHandle",
+                    "cuMemRelease",
+                    "cuMemAddressReserve",
+                    "cuMemAddressFree",
+                )
+            }
+            if pool.group.rank_in_group == 0:
+                stack.enter_context(
+                    patch.object(cu, failure, side_effect=MemoryError(failure))
+                )
+            with pytest.raises(RuntimeError, match=f"rank 0: MemoryError: {failure}"):
+                pool.table(32, 8, "rollback")
+
+        assert (
+            calls["cuMemAddressFree"].call_count
+            == calls["cuMemAddressReserve"].call_count
+        )
+        assert calls["cuMemRelease"].call_count == (
+            calls["cuMemCreate"].call_count
+            + calls["cuMemImportFromShareableHandle"].call_count
+        )
+
+
+def test_engram_peer_group_propagates_startup_failure(tmp_path):
+    path = str(tmp_path / "peers")
+    groups = [PeerGroup(2, path) for _ in range(2)]
+
+    def run(group):
+        with (
+            pytest.raises(RuntimeError, match="rank 1: IndexError: device"),
+            group.startup_stage("Allocating table"),
+        ):
+            if group.rank_in_group == 1:
+                raise IndexError("device")
+
+    with ThreadPoolExecutor(2) as executor:
+        list(executor.map(run, groups))
 
 
 def test_engram_peer_group_assigns_ranks_and_gathers(tmp_path):
@@ -467,7 +568,8 @@ def _check_shared_storage_lifetime_and_failures(failure):
     import weakref
 
     group = get_engram_dp_group()
-    runtime = torch.cuda.cudart()
+    assert group is not None
+    runtime = host_memory._cudart()
     make_file = engram_ops.tempfile.NamedTemporaryFile
     map_file = engram_ops.mmap.mmap
     paths, mappings, registrations, unregistrations = [], [], [], []
@@ -497,16 +599,16 @@ def _check_shared_storage_lifetime_and_failures(failure):
 
     def register(pointer, size, flags):
         if failure == "register" and group.rank_in_group == failed_rank:
-            return SimpleNamespace(value=1)
+            return 1
         result = runtime.cudaHostRegister(pointer, size, flags)
-        assert result.value == 0
+        assert result == 0
         registrations.append(pointer)
         return result
 
     def unregister(pointer):
         unregistrations.append(pointer)
         result = runtime.cudaHostUnregister(pointer)
-        assert result.value == 0
+        assert result == 0
         return result
 
     engram_host_table = _engram_host_table()
@@ -526,11 +628,13 @@ def _check_shared_storage_lifetime_and_failures(failure):
             SimpleNamespace(mmap=mapping, MAP_SHARED=engram_ops.mmap.MAP_SHARED),
         )
         patch.setattr(
-            torch.cuda,
-            "cudart",
+            host_memory,
+            "_cudart",
             lambda: SimpleNamespace(
                 cudaHostRegister=register,
                 cudaHostUnregister=unregister,
+                cudaGetLastError=runtime.cudaGetLastError,
+                cudaGetErrorString=runtime.cudaGetErrorString,
             ),
         )
         if failure == "pinned" and group.rank_in_group == failed_rank:
@@ -566,7 +670,7 @@ def _engram_host_table():
     if current_platform.is_rocm():
         from vllm.models.deepseek_v41.amd.ops import engram_host_table
     else:
-        from vllm.models.deepseek_v41.nvidia.ops import (
+        from vllm.models.deepseek_v41.nvidia.ops import (  # type: ignore[no-redef]
             engram_fabric_table as engram_host_table,
         )
     return engram_host_table
@@ -576,6 +680,7 @@ def _check_ple_shared_table(shm_fits):
     """Qwen4Exp's PLE table is one /dev/shm mapping per EDP group, loaded by its
     leader; without room in /dev/shm, every rank loads its own table."""
     group = get_engram_dp_group()
+    assert group is not None
     with pytest.MonkeyPatch.context() as patch:
         if not shm_fits:
             patch.setattr(engram_ops, "_shm_shortfall", lambda num_bytes: "too small")
@@ -608,6 +713,7 @@ def _check_cumem_host_table(failure, packed_fp4):
         return
 
     group = get_engram_dp_group()
+    assert group is not None
     # Three 2 MiB chunks, the last one partial.
     row_bytes = DIM // 2 if packed_fp4 else DIM
     rows = 5 * (1 << 20) // row_bytes
@@ -756,7 +862,9 @@ def _check_table(
                 assert layer.dp_size == 1
                 assert layer.head_start == tp_rank * layer.part_n_hash_cols
                 # A dmabuf CPU mapping cannot be pinned; lookups use the GPU views.
-                if not (current_platform.is_rocm() and layer._shared_memory.huge_pages):
+                shared = layer._shared_memory
+                huge_pages = shared is not None and shared.huge_pages
+                if not (current_platform.is_rocm() and huge_pages):
                     assert layer.weight.is_pinned()
                     assert layer.weight_scale_inv.is_pinned()
             if local:
@@ -852,7 +960,9 @@ def _check_dummy_hash_model_forward(
     if current_platform.is_rocm():
         from vllm.models.deepseek_v41.amd import model as model_ops
     else:
-        from vllm.models.deepseek_v41.nvidia import model as model_ops
+        from vllm.models.deepseek_v41.nvidia import (  # type: ignore[no-redef]
+            model as model_ops,
+        )
 
     dp_rank = vllm_config.parallel_config.data_parallel_rank
     if dp_shared_memory and dp_rank != 1:
@@ -863,10 +973,10 @@ def _check_dummy_hash_model_forward(
     torch.nn.Module.__init__(state)
     state.multipliers = torch.empty(1, 2, dtype=torch.int64, device="cuda")
     state.primes = torch.empty(1, 1, len(head_sizes), dtype=torch.int64, device="cuda")
-    state.ensure_cache = lambda: True
+    state.ensure_cache = lambda: True  # type: ignore[method-assign]
     # Hash arithmetic is covered separately; keep the real model's branch and
     # NgramHashState.dummy_hashes, plus real preparation/lookup collectives.
-    state.forward = lambda *args: ids.unsqueeze(1)
+    state.forward = lambda *args: ids.unsqueeze(1)  # type: ignore[method-assign]
 
     class Decoder(SimpleNamespace):
         # Engram hashes and the mask stay the last positional arguments;
@@ -958,7 +1068,9 @@ def _load_shared_multithread(layer, weight, scale_inv, load_config):
         "weight_scale_inv": scale_inv.view(torch.float8_e8m0fnu),
     }
     order = list(tensors)
-    if get_engram_dp_group().rank_in_group % 2:
+    engram_dp_group = get_engram_dp_group()
+    assert engram_dp_group is not None
+    if engram_dp_group.rank_in_group % 2:
         order.reverse()
     first_loaded = Event()
     original_load = weight_utils.load_file
