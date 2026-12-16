@@ -48,7 +48,6 @@ from vllm.distributed import get_pp_group, get_tp_group
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import set_forward_context
 from vllm.logger import init_logger
-from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.attention import (
     Attention,
     EncoderOnlyAttention,
@@ -1088,9 +1087,6 @@ class Base(
                 module = self.get_submodule(fused.rpartition(".")[0])
             except AttributeError:
                 return None
-            # A LoRA layer wraps it after the first load (e.g. reloading weights)
-            if isinstance(module, BaseLayerWithLoRA):
-                module = module.base_layer
             return module, shard_id
 
         def get_parameter(name: str) -> torch.Tensor:

@@ -3774,6 +3774,32 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn render_chat_handles_strftime_formats() {
+    let backend = hf_chat_backend("{{ strftime_now(date_format) }}").await;
+    let mut app = build_render_router(Arc::new(RenderState {
+        chat: ChatRequestProcessor::new(backend, None, None),
+        ..test_render_state(Some(128))
+    }));
+    let request = |format: &str| {
+        json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "chat_template_kwargs": {"date_format": format},
+        })
+    };
+    let uri = "/v1/chat/completions/render";
+    // Chrono accepts %#z for parsing only.
+    let (status, body) = post_json(&mut app, uri, request("%#z")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("invalid strftime format"));
+
+    let (status, body) = post_json(&mut app, uri, request("%Q %% %")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["token_ids"], json!(token_ids("%Q % %")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn render_chat_response_can_be_submitted_to_generate_unchanged() {
     let mut render_app = test_render_app();
     let render_response = render_app
