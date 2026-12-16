@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use tekken::Tekkenizer;
@@ -11,9 +12,19 @@ use crate::{AddedTokens, Result, Tokenizer};
 /// Mistral Tekken tokenizer from a `tekken.json` file.
 pub struct TekkenTokenizer {
     inner: Tekkenizer,
+    max_token_len: Option<NonZeroUsize>,
 }
 
 impl TekkenTokenizer {
+    fn from_inner(inner: Tekkenizer) -> Self {
+        let max_token_len =
+            NonZeroUsize::new(inner.vocab().iter().map(|token| token.len()).max().unwrap_or(0));
+        Self {
+            inner,
+            max_token_len,
+        }
+    }
+
     /// Load a Mistral Tekken tokenizer from a `tekken.json` file.
     pub fn new(path: &Path) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with Mistral Tekken");
@@ -24,7 +35,7 @@ impl TekkenTokenizer {
                 path.display()
             )
         })?;
-        Ok(Self { inner })
+        Ok(Self::from_inner(inner))
     }
 }
 
@@ -70,6 +81,10 @@ impl Tokenizer for TekkenTokenizer {
         self.inner.vocab_size()
     }
 
+    fn max_token_len(&self) -> Option<NonZeroUsize> {
+        self.max_token_len
+    }
+
     fn is_special_id(&self, token_id: u32) -> bool {
         self.inner.is_special_token(token_id)
     }
@@ -77,6 +92,8 @@ impl Tokenizer for TekkenTokenizer {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use base64::Engine as _;
     use tekken::config::TokenizerVersion;
     use tekken::{SpecialTokenInfo, TokenInfo};
@@ -106,7 +123,16 @@ mod tests {
             None,
         )
         .expect("build Tekken tokenizer");
-        TekkenTokenizer { inner }
+        TekkenTokenizer::from_inner(inner)
+    }
+
+    #[test]
+    fn max_token_len_covers_special_tokens() {
+        let tokenizer = test_tokenizer();
+        assert_eq!(
+            tokenizer.max_token_len(),
+            NonZeroUsize::new("<control>".len())
+        );
     }
 
     #[test]
