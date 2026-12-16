@@ -48,6 +48,7 @@ from vllm.distributed.nixl_utils import NixlWrapper as _NixlAgent
 from vllm.distributed.nixl_utils import nixl_agent_config as _NixlAgentConfig
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.tiering.nixl_params import to_nixl_param
+from vllm.v1.kv_offload.tiering.p2p import MAX_PEER_BLOCKS
 from vllm.v1.kv_offload.tiering.p2p.data.base import (
     CancelMode,
     ConnectCompatField,
@@ -339,6 +340,12 @@ class NixlTransport(DataTransport):
             params.update(self._ucx_backend_params)
             self._agent.create_backend("UCX", params)
 
+        if self._num_blocks > MAX_PEER_BLOCKS:
+            raise ValueError(
+                f"num_blocks: got {self._num_blocks!r}, "
+                f"maximum is {MAX_PEER_BLOCKS}"
+            )
+
         total_size = self._num_blocks * self._block_len
         reg_descs = [(self._base_addr, total_size, 0, "")]
         self._reg = self._agent.register_memory(reg_descs, mem_type="DRAM")
@@ -381,6 +388,16 @@ class NixlTransport(DataTransport):
         num_blocks: int,
         block_len: int,
     ) -> Future[None]:
+        if type(num_blocks) is not int or not 1 <= num_blocks <= MAX_PEER_BLOCKS:
+            future: Future[None] = Future()
+            future.set_exception(
+                ValueError(
+                    f"num_blocks: got {num_blocks!r}, "
+                    f"expected integer in [1, {MAX_PEER_BLOCKS}]"
+                )
+            )
+            return future
+
         gen = self._begin_registration(peer_id)
 
         def register() -> None:
@@ -399,7 +416,8 @@ class NixlTransport(DataTransport):
         with self._peer_lock:
             # Invalidate any registration still being built for this peer so
             # its worker releases the handles instead of publishing them.
-            self._peer_gen[peer_id] = self._peer_gen.get(peer_id, 0) + 1
+            if (gen := self._peer_gen.get(peer_id)) is not None:
+                self._peer_gen[peer_id] = gen + 1
             nixl_name = self._peer_nixl_names.pop(peer_id, None)
             dlist = self._remote_dlists.pop(peer_id, None)
         self._peer_strikes.pop(peer_id, None)
