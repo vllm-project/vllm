@@ -1262,8 +1262,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self._mamba_align_size or 1,
             *(group.tokens_per_chunk for group in self.config.kv_group_configs),
         )
-        # Boundary indices: `lo` commits, `hi` is refused.
-        lo = (local_tokens + floor) // unit
+        # Boundary indices: `lo` commits; `hi` is refused or past the hit.
+        lo = floor_idx = (local_tokens + floor) // unit
         hi = cdiv(local_tokens + refused_hit_tokens, unit)
         if hi - lo <= 1:
             return floor
@@ -1271,7 +1271,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         floor_tail = req_status.partial_tail_boundary
         req_status.partial_tail_boundary = None
         req_context = req_status.make_req_context()
-        raised_floor = False
         sources = None
         while hi - lo > 1:
             mid = (lo + hi) // 2
@@ -1280,9 +1279,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if sources is None:
                 hi = mid
             else:
-                lo, raised_floor = mid, True
+                lo = mid
 
-        if raised_floor:
+        if lo > floor_idx:
             num_cached_tokens = lo * unit
         else:
             req_status.partial_tail_boundary = floor_tail
@@ -1296,7 +1295,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.load_sources = {}
                 return 0
         req_status.load_sources = dict(sources or {})
-        if not raised_floor:
+        if lo == floor_idx:
             return floor
         if not self._confirm_readable(req_status, num_cached_tokens, probe):
             return None

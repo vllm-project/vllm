@@ -2319,7 +2319,9 @@ def test_refused_commit_loads_the_primary_tier_hit():
     commit.side_effect = commit_hits
 
     assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 28
-    refused, floor, *_, final = commit.call_args_list
+    calls = commit.call_args_list
+    assert len(calls) >= 3, "expected a refusal, the floor and a bisection probe"
+    refused, floor, final = calls[0], calls[1], calls[-1]
     assert refused.args[1].load_tier_filter is TierFilter.ALL
     assert floor.args[1].load_tier_filter == TierFilter(matchers=())
     assert final.args[0] == floor.args[0]
