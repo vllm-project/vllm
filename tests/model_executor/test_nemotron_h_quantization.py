@@ -5,21 +5,24 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
 
 def test_nemotron_h_lm_head_receives_quant_config():
     from vllm.models.nemotron_h.common.model import NemotronHForCausalLM
 
-    mock_quant_config = Mock()
+    quant_config = Fp8Config()
 
     mock_hf_config = Mock()
     mock_hf_config.vocab_size = 128
     mock_hf_config.hidden_size = 64
+    mock_hf_config.n_groups = 8
 
     mock_vllm_config = Mock()
     mock_vllm_config.model_config.hf_config = mock_hf_config
     mock_vllm_config.model_config.dtype = None
     mock_vllm_config.scheduler_config = Mock()
-    mock_vllm_config.quant_config = mock_quant_config
+    mock_vllm_config.quant_config = quant_config
 
     mock_pp_group = Mock()
     mock_pp_group.is_last_rank = True
@@ -32,6 +35,10 @@ def test_nemotron_h_lm_head_receives_quant_config():
             "vllm.models.nemotron_h.common.model.get_pp_group",
             return_value=mock_pp_group,
         ),
+        patch(
+            "vllm.models.nemotron_h.common.model.get_tensor_model_parallel_world_size",
+            return_value=1,
+        ),
     ):
         MockModel.return_value.make_empty_intermediate_tensors = Mock()
         MockModel.return_value.has_moe = False
@@ -40,7 +47,7 @@ def test_nemotron_h_lm_head_receives_quant_config():
 
         MockLMHead.assert_called_once()
         call_kwargs = MockLMHead.call_args.kwargs
-        assert call_kwargs["quant_config"] is mock_quant_config
+        assert call_kwargs["quant_config"] is quant_config
 
 
 def test_relu2_fp8_fusion_uses_registry():

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from argparse import Namespace
+from unittest.mock import AsyncMock
 
 import pytest
 from starlette.datastructures import State
@@ -55,6 +56,9 @@ async def test_render_app_state_uses_config_resolved_reasoning_parser(monkeypatc
         def set_mm_request_policy(self, policy):
             pass
 
+        def set_fingerprint_settings(self, settings):
+            pass
+
     async def _noop_async(*args, **kwargs):
         return None
 
@@ -65,6 +69,9 @@ async def test_render_app_state_uses_config_resolved_reasoning_parser(monkeypatc
     monkeypatch.setattr(app_state_mod, "OnlineDerenderer", _Derenderer)
     monkeypatch.setattr(app_state_mod, "ServingTokenization", lambda *a, **kw: object())
     monkeypatch.setattr(app_state_mod, "init_render_state", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        app_state_mod, "render_fingerprint_settings", AsyncMock(return_value=None)
+    )
     monkeypatch.setattr(app_state_mod, "init_endpoint_plugins_state", _noop_async)
 
     args = _render_cli_args("openai/gpt-oss-20b")

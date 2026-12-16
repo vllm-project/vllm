@@ -33,12 +33,8 @@ NEG_BIG = -1e30
 NEG_INF = float("-inf")
 
 
-def padded_tokens(query_rows: int) -> int:
-    return query_rows + (query_rows & 1)
-
-
 def query_groups(query_rows: int) -> int:
-    return padded_tokens(query_rows) // 2
+    return (query_rows + 1) // 2
 
 
 def unsupported(
@@ -76,7 +72,6 @@ class ErgoSwaKernel:
         self.window = window
         self.page_slots = page_slots
         self.query_rows = query_rows
-        self.padded = padded_tokens(query_rows)
         self.head_dim = HEAD_DIM
         self.halves = HEAD_DIM // 64  # 64-dim halves of a head row
         self.heads = HEADS
@@ -98,7 +93,7 @@ class ErgoSwaKernel:
         scale_log2: Float32,
         stream: cuda.CUstream,
     ) -> None:
-        num_reqs = q.shape[0] // self.padded
+        num_reqs = seq_lens.shape[0]
         self.kernel(q, kv, bt, seq_lens, out, scale_log2).launch(
             grid=(num_reqs * (self.cluster * self.groups), 1, 1),
             block=(32 * WARPS, 1, 1),
@@ -240,19 +235,20 @@ class ErgoSwaKernel:
         rows = [rg * self.rows + g, rg * self.rows + g + 8]
         q_frag = cute.make_rmem_tensor(cute.make_layout((CHUNK, halves, 2)), BFloat16)
         # [element, t, half, head, token] -> [element, half, token]; this
-        # CTA's two tokens are b * padded + 2 rg and the next.
+        # CTA's two tokens are b * query_rows + 2 rg and the next.
+        token = b * self.query_rows + 2 * rg
         q_src = cute.make_tensor(
-            q.iterator,
+            q.iterator + token * q.stride[0],
             cute.make_layout(
-                (CHUNK, 4, halves, self.heads, q.shape[0]),
+                (CHUNK, 4, halves, self.heads, 2),
                 stride=(1, CHUNK, 64, d, q.stride[0]),
             ),
         )[None, t, None, g, None]
-        cute.copy(
-            g2r,
-            cute.local_tile(q_src, (CHUNK, halves, 2), (0, 0, b * self.groups + rg)),
-            q_frag,
-        )
+        if 2 * rg + 1 < self.query_rows:
+            cute.copy(g2r, q_src, q_frag)
+        else:
+            cute.copy(g2r, q_src[None, None, 0], q_frag[None, None, 0])
+            q_frag[None, None, 1].fill(0.0)
 
         lims = [
             cutlass.min(seq_len - 1, seq_len - self.query_rows + rows[i] // 8)
@@ -446,12 +442,16 @@ class ErgoSwaKernel:
                 )[None, lane, None]
                 row_acc.store(sc * part_k.load() + row_acc.load())
             owned = rg * self.rows + warp * self.cluster + rank
-            token = b * self.padded + owned // 8
-            out_row = cute.make_tensor(
-                out[token, None].iterator,
-                cute.make_layout((2, 32, 2, self.heads), stride=(1, 2, 64, d)),
-            )[None, lane, None, owned % 8]
-            out_row.store((row_acc.load() * cute.arch.rcp_approx(ls)).to(BFloat16))
+            if owned // 8 < self.query_rows:
+                token = b * self.query_rows + owned // 8
+                out_row = cute.make_tensor(
+                    out[token, None].iterator,
+                    cute.make_layout((2, 32, 2, self.heads), stride=(1, 2, 64, d)),
+                )[None, lane, None, owned % 8]
+                inv_ls = cutlass.select_(
+                    ls > Float32(0.0), cute.arch.rcp_approx(ls), Float32(0.0)
+                )
+                out_row.store((row_acc.load() * inv_ls).to(BFloat16))
 
 
 @cache
@@ -497,21 +497,21 @@ def compile_swa(window: int, page_slots: int, query_rows: int):
 
 
 def ergo_swa(
-    q_pad: torch.Tensor,
+    q: torch.Tensor,
     kv_cache: torch.Tensor,
     block_table: torch.Tensor,
     seq_lens: torch.Tensor,
-    out_pad: torch.Tensor,
+    out: torch.Tensor,
     scale: float,
     window: int,
     query_rows: int,
 ) -> torch.Tensor:
     compile_swa(window, kv_cache.shape[2], query_rows)(
-        q_pad,
+        q,
         kv_cache,
         block_table,
         seq_lens,
-        out_pad,
+        out,
         float(scale * LOG2E),
     )
-    return out_pad[:query_rows]
+    return out
