@@ -250,6 +250,10 @@ _EMBEDDING_MODELS = {
         "llava_next",
         "LlavaNextForConditionalGeneration",
     ),
+    "MistralContrastiveModel": (
+        "vllm.models.mistral.clipstral",
+        "MistralContrastiveEmbeddingModel",
+    ),
     "Phi3VForCausalLM": ("phi3v", "Phi3VForCausalLM"),
     "Qwen2VLForConditionalGeneration": ("qwen2_vl", "Qwen2VLForConditionalGeneration"),
     "SiglipModel": ("siglip", "SiglipEmbeddingModel"),
@@ -1659,14 +1663,6 @@ class _ModelRegistry:
     ) -> bool:
         model_info, _ = self.inspect_model_cls(architectures, model_config)
         return model_info.supports_multimodal
-
-    def is_multimodal_raw_input_only_model(
-        self,
-        architectures: str | list[str],
-        model_config: ModelConfig,
-    ) -> bool:
-        model_info, _ = self.inspect_model_cls(architectures, model_config)
-        return model_info.supports_multimodal_raw_input_only
 
     def is_pp_supported_model(
         self,
