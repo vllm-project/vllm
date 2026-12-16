@@ -476,6 +476,19 @@ class TestResolveChatParamsTemplateKwargs:
         )
         assert resolved.chat_template_kwargs["enable_thinking"] is expected
 
+    @pytest.mark.parametrize("value", [None, "auto"])
+    def test_unset_request_kwarg_dropped_without_defaults(
+        self, make_renderer, value: str | None
+    ) -> None:
+        renderer = make_renderer()
+        resolved = _call_resolve(
+            renderer,
+            _make_chat_params(
+                chat_template_kwargs={"mode": value, "enable_thinking": value}
+            ),
+        )
+        assert resolved.chat_template_kwargs == {}
+
 
 class TestResolveChatParamsMMProcessorKwargs:
     """`mm_processor_kwargs` is forwarded to `ChatParams.with_defaults`."""
@@ -496,61 +509,3 @@ class TestResolveChatParamsMMProcessorKwargs:
         )
         assert resolved.mm_processor_kwargs is not None
         assert resolved.mm_processor_kwargs.get("bar") == 2
-
-
-# ============================================================================
-# resolve_responses_chat_params
-# ============================================================================
-
-
-class TestResolveResponsesChatParamsTemplateKwargs:
-    """Explicit null and auto pass through without server defaults."""
-
-    @pytest.mark.parametrize("value", [None, "auto"])
-    def test_explicit_value_preserved_without_defaults(
-        self, make_renderer, value: str | None
-    ) -> None:
-        renderer = make_renderer()
-        resolved = renderer.resolve_responses_chat_params(
-            _make_chat_params(
-                chat_template_kwargs={"mode": value, "enable_thinking": value}
-            )
-        )
-
-        assert resolved.chat_template_kwargs == {
-            "mode": value,
-            "enable_thinking": value,
-        }
-
-    def test_explicit_values_defer_to_server_defaults(self, make_renderer) -> None:
-        renderer = make_renderer(
-            chat_template_config=_make_config(
-                default_chat_template_kwargs={"mode": "strict", "enable_thinking": True}
-            )
-        )
-        resolved = renderer.resolve_responses_chat_params(
-            _make_chat_params(
-                chat_template_kwargs={"mode": "auto", "enable_thinking": None}
-            )
-        )
-
-        assert resolved.chat_template_kwargs == {
-            "mode": "strict",
-            "enable_thinking": True,
-        }
-
-    def test_resolved_values_take_precedence(self, make_renderer) -> None:
-        renderer = make_renderer()
-        resolved = renderer.resolve_responses_chat_params(
-            _make_chat_params(
-                reasoning_effort="high",
-                chat_template_kwargs={"reasoning_effort": "auto", "mode": None},
-            ),
-            template_kwargs={"mode": "strict"},
-        )
-
-        assert resolved.chat_template_kwargs == {
-            "reasoning_effort": "high",
-            "enable_thinking": True,
-            "mode": "strict",
-        }
