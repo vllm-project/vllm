@@ -7,6 +7,7 @@ Mooncake MambaSpec path with mamba_type=GDN_ATTN. Mamba2 is intentionally not
 validated by this test module.
 """
 
+import ast
 import asyncio
 from collections import OrderedDict
 from types import SimpleNamespace
@@ -16,7 +17,6 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from vllm import SamplingParams
@@ -45,7 +45,6 @@ from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
-    KVCacheLayout,
     MambaSpec,
 )
 from vllm.v1.request import Request
@@ -62,6 +61,14 @@ from .utils import (
 
 def noop_shutdown():
     pass
+
+
+def _hybrid_ssm_registration_lines(caplog) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("Hybrid SSM registration:")
+    ]
 
 
 def make_hybrid_gdn_kv_cache_config(
@@ -334,11 +341,12 @@ def test_lookahead_hashes_follow_truncated_prefill(
         scheduler.shutdown()
 
 
-def test_register_kv_caches_emits_fa_and_gdn_regions(monkeypatch):
+@pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer"])
+def test_register_kv_caches_emits_fa_and_gdn_regions(monkeypatch, caplog_vllm, kv_role):
     monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
     vllm_config = create_vllm_config(
         kv_connector="MooncakeConnector",
-        kv_role="kv_consumer",
+        kv_role=kv_role,
         block_size=maybe_update_block_size(16),
     )
     kv_cache_config = make_hybrid_gdn_kv_cache_config(
@@ -353,43 +361,64 @@ def test_register_kv_caches_emits_fa_and_gdn_regions(monkeypatch):
         )
         worker = connector.connector_worker
         assert worker is not None
+        try:
+            # ratio > 1 so physical num_blocks differs from the logical count.
+            factor = 4
+            worker._physical_blocks_per_logical_kv_block = factor
+            num_blocks = kv_cache_config.num_blocks
+            fa_spec = uniform_spec(kv_cache_config.kv_cache_groups[0])
+            gdn_spec = uniform_spec(kv_cache_config.kv_cache_groups[1])
+            fa_cache = torch.empty(
+                num_blocks * factor,
+                fa_spec.page_size_bytes // factor,
+                dtype=torch.uint8,
+            )
+            gdn_block_stride = gdn_spec.page_size_bytes + 64
+            gdn_raw = torch.empty(num_blocks, gdn_block_stride, dtype=torch.int8)
+            gdn_cache = gdn_raw[:, : gdn_spec.page_size_bytes]
 
-        num_blocks = kv_cache_config.num_blocks
-        fa_spec = uniform_spec(kv_cache_config.kv_cache_groups[0])
-        gdn_spec = uniform_spec(kv_cache_config.kv_cache_groups[1])
-        fa_raw = torch.empty(num_blocks * fa_spec.page_size_bytes, dtype=torch.int8)
-        gdn_block_stride = gdn_spec.page_size_bytes + 64
-        gdn_raw = torch.empty(num_blocks, gdn_block_stride, dtype=torch.int8)
-        (fa_cache,) = dense_kv_cache_views(
-            fa_raw, fa_spec, num_blocks, 1, KVCacheLayout.LBHNC
-        )
-        gdn_cache = gdn_raw[:, : gdn_spec.page_size_bytes]
+            caplog_vllm.clear()
+            worker.register_kv_caches(
+                {
+                    "model.layers.0.self_attn": fa_cache,
+                    "model.layers.1.linear_attn": gdn_cache,
+                }
+            )
 
-        worker.register_kv_caches(
-            {
-                "model.layers.0.self_attn": fa_cache,
-                "model.layers.1.linear_attn": gdn_cache,
+            assert worker.transfer_topo.is_mamba is True
+            assert worker.registered_layer_names == [
+                "model.layers.0.self_attn",
+                "model.layers.1.linear_attn",
+            ]
+            assert worker.block_len_per_layer == [
+                fa_spec.page_size_bytes // factor,
+                gdn_block_stride,
+            ]
+            assert worker.kv_block_len_per_layer == [
+                fa_spec.page_size_bytes // factor,
+                gdn_spec.page_size_bytes,
+            ]
+            assert worker.registered_group_indices == [0, 1]
+            assert worker.kv_caches_base_addr == [
+                fa_cache.data_ptr(),
+                gdn_cache.data_ptr(),
+            ]
+
+            [line] = _hybrid_ssm_registration_lines(caplog_vllm)
+            prefix, _, block_lens = line.partition("block_len_per_layer=")
+            assert prefix == (
+                f"Hybrid SSM registration: num_blocks={num_blocks * factor}, "
+                f"logical_num_blocks={num_blocks}, ratio={factor}, "
+                "num_layer_regions=2, num_memory_regions=2, "
+            )
+            assert ast.literal_eval(block_lens) == {
+                fa_spec.page_size_bytes // factor,
+                gdn_spec.page_size_bytes,
             }
-        )
-
-        assert worker.transfer_topo.is_mamba is True
-        assert worker.registered_layer_names == [
-            "model.layers.0.self_attn",
-            "model.layers.1.linear_attn",
-        ]
-        assert worker.kv_block_len_per_layer == [
-            fa_spec.page_size_bytes,
-            gdn_spec.page_size_bytes,
-        ]
-        assert worker.registered_group_indices == [0, 1]
-        assert worker.kv_caches_base_addr == [
-            fa_cache.data_ptr(),
-            gdn_cache.data_ptr(),
-        ]
-
-        worker.shutdown()
-        _stub_worker_shutdown(worker, noop_shutdown)
-        connector.connector_worker = None
+        finally:
+            worker.shutdown()
+            _stub_worker_shutdown(worker, noop_shutdown)
+            connector.connector_worker = None
 
 
 def test_register_kv_caches_scales_attention_len_to_kernel_block(monkeypatch):
@@ -592,7 +621,9 @@ async def test_build_transfer_params_uses_non_overlapping_physical_pages(block_o
     )
 
 
-def test_register_kv_caches_deduplicates_shared_backing_memory(monkeypatch):
+def test_register_kv_caches_deduplicates_shared_backing_memory(
+    monkeypatch, caplog_vllm
+):
     monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
     vllm_config = create_vllm_config(
         kv_connector="MooncakeConnector",
@@ -611,39 +642,96 @@ def test_register_kv_caches_deduplicates_shared_backing_memory(monkeypatch):
         )
         worker = connector.connector_worker
         assert worker is not None
-
-        fa_spec = uniform_spec(kv_cache_config.kv_cache_groups[0])
-        fa_cache_width = (
-            fa_spec.page_size_bytes
-            // torch.tensor([], dtype=torch.float16).element_size()
-        )
-        backing = torch.empty((4, fa_cache_width), dtype=torch.float16)
-        fa_cache = backing[:2]
-        gdn_cache = backing[:3]
-
-        with patch.object(
-            worker.transfer_backend, "register_regions", return_value=None
-        ) as register_regions:
-            worker.register_kv_caches(
-                {
-                    "model.layers.0.self_attn": fa_cache,
-                    "model.layers.1.linear_attn": gdn_cache,
-                }
+        try:
+            fa_spec = uniform_spec(kv_cache_config.kv_cache_groups[0])
+            gdn_spec = uniform_spec(kv_cache_config.kv_cache_groups[1])
+            fa_cache_width = (
+                fa_spec.page_size_bytes
+                // torch.tensor([], dtype=torch.float16).element_size()
             )
+            backing = torch.empty((4, fa_cache_width), dtype=torch.float16)
+            fa_cache = backing[:2]
+            gdn_cache = backing[:3]
 
-        assert worker.kv_caches_base_addr == [
-            fa_cache.data_ptr(),
-            gdn_cache.data_ptr(),
-        ]
-        register_regions.assert_called_once()
-        regions = register_regions.call_args.args[0]
-        assert [(region.base_addr, region.length) for region in regions] == [
-            (backing.data_ptr(), backing.untyped_storage().nbytes())
-        ]
+            caplog_vllm.clear()
+            with patch.object(
+                worker.transfer_backend, "register_regions", return_value=None
+            ) as register_regions:
+                worker.register_kv_caches(
+                    {
+                        "model.layers.0.self_attn": fa_cache,
+                        "model.layers.1.linear_attn": gdn_cache,
+                    }
+                )
 
-        worker.shutdown()
-        _stub_worker_shutdown(worker, noop_shutdown)
-        connector.connector_worker = None
+            assert worker.kv_caches_base_addr == [
+                fa_cache.data_ptr(),
+                gdn_cache.data_ptr(),
+            ]
+            register_regions.assert_called_once()
+            regions = register_regions.call_args.args[0]
+            assert [(region.base_addr, region.length) for region in regions] == [
+                (backing.data_ptr(), backing.untyped_storage().nbytes())
+            ]
+
+            # Two layer view anchors share one registered memory region.
+            [line] = _hybrid_ssm_registration_lines(caplog_vllm)
+            prefix, _, block_lens = line.partition("block_len_per_layer=")
+            assert prefix == (
+                "Hybrid SSM registration: num_blocks=16, logical_num_blocks=16, "
+                "ratio=1, num_layer_regions=2, num_memory_regions=1, "
+            )
+            assert ast.literal_eval(block_lens) == {
+                fa_spec.page_size_bytes,
+                gdn_spec.page_size_bytes,
+            }
+        finally:
+            worker.shutdown()
+            _stub_worker_shutdown(worker, noop_shutdown)
+            connector.connector_worker = None
+
+
+def test_register_kv_caches_no_hybrid_log_without_transferable_mamba(
+    monkeypatch, caplog_vllm
+):
+    """A Mamba group outside the transfer (e.g. HiSparse) must not trigger the
+    hybrid summary, mirroring NIXL's transfer-only predicate."""
+    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_consumer",
+        block_size=maybe_update_block_size(16),
+    )
+    kv_cache_config = make_hybrid_gdn_kv_cache_config(
+        vllm_config.cache_config.block_size
+    )
+    kv_cache_config.kv_cache_groups[1].enable_kv_transfer = False
+    assert kv_cache_config.has_mamba_layers
+    assert kv_cache_config.transfer_group_ids == (0,)
+
+    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
+        connector = MooncakeConnector(
+            vllm_config,
+            KVConnectorRole.WORKER,
+            kv_cache_config,
+        )
+        worker = connector.connector_worker
+        assert worker is not None
+        try:
+            fa_spec = uniform_spec(kv_cache_config.kv_cache_groups[0])
+            fa_cache = torch.empty(
+                kv_cache_config.num_blocks,
+                fa_spec.page_size_bytes,
+                dtype=torch.uint8,
+            )
+            caplog_vllm.clear()
+            worker.register_kv_caches({"model.layers.0.self_attn": fa_cache})
+            assert worker.registered_layer_names == ["model.layers.0.self_attn"]
+            assert _hybrid_ssm_registration_lines(caplog_vllm) == []
+        finally:
+            worker.shutdown()
+            _stub_worker_shutdown(worker, noop_shutdown)
+            connector.connector_worker = None
 
 
 def test_hybrid_gdn_transfer_params_preserve_group_identity(monkeypatch):

@@ -3822,6 +3822,19 @@ class MooncakeConnectorWorker:
             self.kv_block_len_per_layer,
         )
 
+        if any(isinstance(spec, MambaSpec) for spec in self._layer_specs.values()):
+            logger.info(
+                "Hybrid SSM registration: num_blocks=%s, "
+                "logical_num_blocks=%s, ratio=%s, num_layer_regions=%s, "
+                "num_memory_regions=%s, block_len_per_layer=%s",
+                num_blocks,
+                self.kv_cache_config.num_blocks,
+                self._physical_blocks_per_logical_kv_block,
+                len(region_base_addresses),
+                len(kv_data_ptrs),
+                set(self.kv_block_len_per_layer),
+            )
+
         if self._layerwise and self.pcp_rank != 0:
             return
 

@@ -2757,7 +2757,9 @@ def test_worker_publishes_and_clears_shared_engine():
         (KVCacheLayout.LHBNC, True),
     ],
 )
-def test_register_kv_caches(layout: KVCacheLayout, separate_kv_head_groups: bool):
+def test_register_kv_caches(
+    layout: KVCacheLayout, separate_kv_head_groups: bool, caplog_vllm
+):
     """Tests the memory registration logic with the underlying Mooncake engine."""
     spec = AttentionSpec(
         block_size=maybe_update_block_size(16),
@@ -2777,8 +2779,14 @@ def test_register_kv_caches(layout: KVCacheLayout, separate_kv_head_groups: bool
         raw = torch.zeros(2 * 2 * spec.page_size_bytes, dtype=torch.int8)
         tensor1, tensor2 = dense_kv_cache_views(raw, spec, 2, 2, layout)
         kv_caches = dict(zip(layer_names, (tensor1, tensor2)))
+        caplog_vllm.clear()
         worker.register_kv_caches(kv_caches)
 
+        # Attention-only models keep logging exactly what they log today.
+        assert not any(
+            r.getMessage().startswith("Hybrid SSM registration:")
+            for r in caplog_vllm.records
+        )
         reg.assert_called_once()
         registered_ptrs, registered_lens = reg.call_args[0]
         assert registered_ptrs == [raw.data_ptr()]
