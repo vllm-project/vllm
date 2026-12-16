@@ -1540,6 +1540,7 @@ presets:
       - **Mono decode** (`--monokernel`, from the MI355X TP profile) runs two persistent launches a layer on all 40 backbone layers and the three DSpark draft layers for decode steps of up to 48 rows. The TP8 server log shows it active for both.
       - **amd_kernels off.** vLLM turns every amd_kernels route on by default where the package is installed, as in the pinned image, so the preset passes `--kernel-config '{"amd_kernels":{"enabled":false}}'` and the server log's `amd_kernels routes` line reads `none`. These points serve the stock vLLM kernels they were tuned on.
       - **Spec decoding** uses the DSpark draft with 5 tokens, probabilistic drafting and block rejection, with adaptive verification off.
+      - **Rust frontend** (`VLLM_USE_RUST_FRONTEND=1`; vLLM's default is the Python frontend), as InferenceX runs every point.
 
       **Precision.** BF16 all-reduce (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE`, overriding the INT4 of the MI355X TP profile) on every point, and the model's default `fp8_ds_mla` KV cache with an MXFP4 indexer cache.
 
@@ -1614,6 +1615,20 @@ presets:
     # The lane verifies every DSpark block (no adaptive verification).
     json_args:
       "--speculative-config": { enable_adaptive_verification: false }
+    # The lane's router: long agentic requests outlive the 1800 s default
+    # timeout, and a failed request is not replayed.
+    companion_overrides:
+      strategy:single_node_dep:
+        command: |
+          vllm-router \
+            --host 0.0.0.0 \
+            --port 8000 \
+            --policy consistent_hash \
+            --intra-node-data-parallel-size 8 \
+            --worker-urls http://localhost:8100 \
+            --worker-startup-timeout-secs 1800 \
+            --request-timeout-secs 14400 \
+            --disable-retries
     # Per point: the sequence cap and the prefill hold's TTFT weight and
     # longest wait (seconds).
     points:
@@ -1640,8 +1655,8 @@ presets:
       **Serving config.**
       - **amd_kernels.** vLLM turns every amd_kernels route on by default where the package is installed, as in the pinned image; the preset passes `--kernel-config '{"amd_kernels":{"enabled":true}}'` explicitly.
       - **Static expert placement.** `--enable-eplb --eplb-config '{"initial_placement":"expert_plan_S49.npz","rebalance":false,"num_redundant_experts":8}'` starts from the S49 plan vLLM ships ([vllm-project/vllm#72383](https://github.com/vllm-project/vllm/pull/72383)), 49 expert slots on each of the eight ranks, and never rebalances. The plan's slot count already sets the 8 redundant experts; an explicit `num_redundant_experts` must match it.
-      - **DEP8 environment**, as InferenceX runs it: `MORI_SHMEM_HEAP_SIZE=64G`, `VLLM_RPC_TIMEOUT=600000` and `VLLM_RANDOMIZE_DP_DUMMY_INPUTS=1`.
-      - **vLLM Router.** Every point runs behind vLLM Router 0.1.14 (`--policy consistent_hash`, `--intra-node-data-parallel-size 8`, as on the router tab), plus `--request-timeout-secs 14400` so long agentic requests outlive the 1800 s default and `--disable-retries` so a failed request is not replayed. InferenceX also exports the router's Prometheus metrics on `127.0.0.1:18000`. vLLM Router 0.1.14 listens with a backlog of 128, which can reset connections in a large burst of new sessions; InferenceX leaves out concurrency 1280, whose AgentX warm-up burst is the largest, for that reason.
+      - **DEP8 environment**, as InferenceX runs it: `MORI_SHMEM_HEAP_SIZE=64G`, `VLLM_RPC_TIMEOUT=600000` and `VLLM_RANDOMIZE_DP_DUMMY_INPUTS=1`, with the Rust frontend (`VLLM_USE_RUST_FRONTEND=1`).
+      - **vLLM Router.** Every point runs behind vLLM Router 0.1.14 (`--policy consistent_hash`, `--intra-node-data-parallel-size 8`), with `--request-timeout-secs 14400` so long agentic requests outlive the 1800 s default and `--disable-retries` so a failed request is not replayed, as on the router tab. InferenceX also exports the router's Prometheus metrics on `127.0.0.1:18000`. vLLM Router 0.1.14 listens with a backlog of 128, which can reset connections in a large burst of new sessions; InferenceX leaves out concurrency 1280, whose AgentX warm-up burst is the largest, for that reason.
 
       **Precision.** BF16 all-reduce (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE`) and a per-tensor `fp8_e4m3` KV cache ([vllm-project/vllm#66036](https://github.com/vllm-project/vllm/pull/66036)) instead of the block-scaled `fp8_ds_mla`, shared by the DSpark draft layers, with an MXFP4 indexer cache.
 
@@ -1697,6 +1712,8 @@ presets:
       VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: "1"
       VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: "NONE"
       OMP_NUM_THREADS: "1"
+      # The Python frontend (vLLM's default), as the lane runs both roles.
+      VLLM_USE_RUST_FRONTEND: "0"
       HIP_FORCE_DEV_KERNARG: "1"
       HSA_ENABLE_IPC_MODE_LEGACY: "1"
       NCCL_DMABUF_ENABLE: "0"
