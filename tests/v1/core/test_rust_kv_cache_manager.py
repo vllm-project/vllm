@@ -2747,73 +2747,111 @@ def test_rust_kv_cache_manager_env_modes(monkeypatch):
     assert isinstance(sched_forced.kv_cache_manager, RustKVCacheManager)
 
 
-def test_rust_scheduler_output_preserves_lists_for_connectors(monkeypatch):
-    """Scheduler emits NumPy block IDs for workers without a connector, and
-    plain Python lists when a scheduler-side KV connector is attached."""
+def test_rust_scheduler_output_ndarray_contract_with_connectors(monkeypatch):
+    """Scheduler emits packed int32 NumPy block IDs on a single unified path,
+    and scheduler-side KV connectors + __setstate__ consume them cleanly."""
     pytest.importorskip("vllm._rust_kv_cache")
-    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-        KVConnectorBase_V1,
-        KVConnectorMetadata,
+
+    from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
+    from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector import (
+        HF3FSKVConnector,
     )
-
-    class _DummyConnector(KVConnectorBase_V1):
-        def __init__(self) -> None:
-            pass
-
-        def get_num_new_matched_tokens(self, request, num_computed_tokens):
-            return 0, False
-
-        def update_state_after_alloc(self, request, blocks, num_external_tokens):
-            pass
-
-        def build_connector_meta(self, scheduler_output):
-            return KVConnectorMetadata()
-
-        def start_load_kv(self, forward_context, **kwargs):
-            pass
-
-        def wait_for_layer_load(self, layer_name):
-            pass
-
-        def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
-            pass
-
-        def wait_for_save(self):
-            pass
+    from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.utils.common import (
+        RequestSchedulingState,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
+        RequestTracker as MooncakeRequestTracker,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
+        RequestTracker as UMBPRequestTracker,
+    )
+    from vllm.v1.core.sched.output import NewRequestData, to_block_id_list
 
     monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "1")
+    sched = create_scheduler(
+        block_size=16,
+        enable_prefix_caching=True,
+        max_num_batched_tokens=560,
+        max_num_seqs=4,
+        num_blocks=256,
+    )
+    # 1. 40-token prompt (reproduces HF3FS / LMCache native tuple.copy() failure)
+    # 2. 1120-token chunked prefill (> 32 blocks per chunk, reproduces
+    #    MooncakeStore ndarray .extend() and ambiguous truth value failures).
+    short_req = make_request("r_short", list(range(40)), 16, sha256)
+    sched.add_request(short_req)
+    out_short = sched.schedule()
+    short_data = out_short.scheduled_new_reqs[0]
+    assert isinstance(short_data.block_ids[0], np.ndarray)
 
-    def run_two_chunks(with_connector: bool):
-        sched = create_scheduler(
-            block_size=16,
-            enable_prefix_caching=True,
-            max_num_batched_tokens=528,
-            max_num_seqs=4,
-            num_blocks=256,
+    # __setstate__ / untrack_long_lists skips ndarray cleanly.
+    restored = NewRequestData.__new__(NewRequestData)
+    restored.__setstate__(short_data.__dict__.copy())
+    assert np.array_equal(restored.block_ids[0], short_data.block_ids[0])
+
+    long_req = make_request("r_long", list(range(1120)), 16, sha256)
+    sched.add_request(long_req)
+    out1 = sched.schedule()
+    out2 = sched.schedule()
+    long_new = out1.scheduled_new_reqs[0]
+    long_idx = out2.scheduled_cached_reqs.req_ids.index("r_long")
+    long_cached = out2.scheduled_cached_reqs.new_block_ids[long_idx]
+    assert isinstance(long_new.block_ids[0], np.ndarray)
+    assert long_cached is not None and isinstance(long_cached[0], np.ndarray)
+    expected_long = long_new.block_ids[0].tolist() + long_cached[0].tolist()
+
+    # HF3FS: new request init + chunked update.
+    hf3fs_sched = HF3FSKVConnector.__new__(HF3FSKVConnector)
+    hf3fs_state = RequestSchedulingState(request_id="r_long", token_ids=[])
+    hf3fs_sched._initialize_state_from_new_request(hf3fs_state, long_new, 528)
+    hf3fs_state.update_tokens_and_blocks(list(range(528, 1056)), long_cached)
+    assert hf3fs_state.allocated_block_ids == expected_long
+    assert all(type(b) is int for b in hf3fs_state.allocated_block_ids)
+
+    # LMCache (use_native=True): optional dependency; verify when installed.
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_integration.vllm_v1_adapter import (  # noqa: E501
+            RequestTracker as LMCacheRequestTracker,
         )
-        if with_connector:
-            sched.connector = _DummyConnector()
-        req = make_request("r0", list(range(1056)), 16, sha256)
-        sched.add_request(req)
-        out1 = sched.schedule()
-        out2 = sched.schedule()
-        return (
-            out1.scheduled_new_reqs[0].block_ids,
-            out2.scheduled_cached_reqs.new_block_ids[0],
+    except ImportError:
+        pass
+    else:
+        lmc_tracker = LMCacheRequestTracker.from_new_request(
+            new_request=long_new,
+            num_tokens_to_compute=528,
+            lmcache_cached_tokens=0,
+            skip_save=False,
+            tmp_disagg_tracker={},
         )
+        lmc_tracker.update(list(range(528, 1056)), long_cached)
+        assert lmc_tracker.allocated_block_ids == expected_long
+        assert all(type(b) is int for b in lmc_tracker.allocated_block_ids)
 
-    no_conn_new, no_conn_cached = run_two_chunks(with_connector=False)
-    assert isinstance(no_conn_new[0], np.ndarray)
-    assert no_conn_cached is not None and isinstance(no_conn_cached[0], np.ndarray)
+    # MooncakeStore: new request init + chunked update.
+    mc_tracker = MooncakeRequestTracker(
+        req_id="r_long",
+        token_len=528,
+        allocated_block_ids=(to_block_id_list(long_new.block_ids[0]),),
+    )
+    mc_tracker.update(long_cached)
+    assert mc_tracker.allocated_block_ids[0] == expected_long
+    assert all(type(b) is int for b in mc_tracker.allocated_block_ids[0])
 
-    conn_new, conn_cached = run_two_chunks(with_connector=True)
-    assert isinstance(conn_new[0], list)
-    assert conn_cached is not None and isinstance(conn_cached[0], list)
-    # Operations relied upon by HF3FS / LMCache / MooncakeStore connectors.
-    copied = conn_new[0].copy()
-    if conn_cached[0]:
-        copied.extend(conn_cached[0])
-    assert copied == list(no_conn_new[0]) + list(no_conn_cached[0])
+    # UMBP: multi-step update_blocks on ndarray.
+    umbp_tracker = UMBPRequestTracker()
+    umbp_tracker.update_blocks(long_new.block_ids)
+    umbp_tracker.update_blocks(long_cached)
+    assert umbp_tracker.block_ids[0] == expected_long
+    assert all(type(b) is int for b in umbp_tracker.block_ids[0])
+
+    # yield_req_data normalizes to pure tuple[list[int], ...] for NIXL / offload.
+    yielded = dict(
+        (req_id, (groups, full)) for req_id, groups, full in yield_req_data(out1)
+    )
+    groups, full = yielded["r_long"]
+    assert full is True and groups is not None
+    assert isinstance(groups[0], list) and all(type(b) is int for b in groups[0])
+    assert groups[0] == long_new.block_ids[0].tolist()
 
 
 @pytest.mark.parametrize(

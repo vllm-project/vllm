@@ -7,6 +7,7 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.core.sched.output import BlockIdGroup
 from vllm.v1.worker.gpu.buffer_utils import (
     FusedStagedWriter,
     StagedWriteTensor,
@@ -138,7 +139,7 @@ class BlockTables:
     def append_block_ids(
         self,
         req_index: int,
-        new_block_ids: tuple[list[int], ...],
+        new_block_ids: tuple[BlockIdGroup, ...],
         overwrite: bool,
     ) -> None:
         for i in range(self.num_kv_cache_groups):

@@ -4,7 +4,7 @@
 import itertools
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, overload
+from typing import Literal, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
@@ -21,6 +21,7 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlockCopy,
     trim_null_head,
 )
+from vllm.v1.core.sched.output import BlockIdGroup
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
@@ -119,7 +120,7 @@ class KVCacheBlocks:
         allow_none: Literal[False] = False,
         *,
         group_ids: Sequence[int] | None = None,
-    ) -> tuple[Any, ...]: ...
+    ) -> tuple[BlockIdGroup, ...]: ...
 
     @overload
     def get_block_ids_for_worker(
@@ -127,14 +128,14 @@ class KVCacheBlocks:
         allow_none: Literal[True] = True,
         *,
         group_ids: Sequence[int] | None = None,
-    ) -> tuple[Any, ...] | None: ...
+    ) -> tuple[BlockIdGroup, ...] | None: ...
 
     def get_block_ids_for_worker(
         self,
         allow_none: bool = False,
         *,
         group_ids: Sequence[int] | None = None,
-    ) -> tuple[Any, ...] | None:
+    ) -> tuple[BlockIdGroup, ...] | None:
         """Return per-group block IDs in a buffer-friendly format for workers.
 
         Defaults to `get_block_ids()`; native managers override this to return

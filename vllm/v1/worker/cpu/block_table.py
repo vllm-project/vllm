@@ -4,6 +4,7 @@ import torch
 
 from vllm import _cpu_ops as ops
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.core.sched.output import BlockIdGroup
 
 
 class CPUBlockTables:
@@ -69,7 +70,7 @@ class CPUBlockTables:
     def append_block_ids(
         self,
         req_index: int,
-        new_block_ids: tuple[list[int], ...],
+        new_block_ids: tuple[BlockIdGroup, ...],
         overwrite: bool,
     ) -> None:
         for i in range(self.num_kv_cache_groups):

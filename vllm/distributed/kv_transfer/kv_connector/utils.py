@@ -422,6 +422,16 @@ def kv_postprocess_blksize_and_layout_on_receive(cache, indices, block_size_rati
     cache.index_copy_(0, indices, permuted_blocks)
 
 
+def _as_block_id_lists(
+    block_id_groups: tuple[Any, ...] | None,
+) -> tuple[list[int], ...] | None:
+    if block_id_groups is None:
+        return None
+    if all(isinstance(g, list) for g in block_id_groups):
+        return block_id_groups
+    return tuple(g if isinstance(g, list) else g.tolist() for g in block_id_groups)
+
+
 def yield_req_data(
     scheduler_output,
 ) -> Iterator[tuple[str, tuple[list[int], ...] | None, bool]]:
@@ -434,12 +444,12 @@ def yield_req_data(
     """
     # new requests
     for req_data in scheduler_output.scheduled_new_reqs:
-        yield req_data.req_id, req_data.block_ids, True
+        yield req_data.req_id, _as_block_id_lists(req_data.block_ids), True
 
     # cached requests
     cached_reqs = scheduler_output.scheduled_cached_reqs
     for req_id, block_id_groups in zip(cached_reqs.req_ids, cached_reqs.new_block_ids):
-        yield req_id, block_id_groups, False
+        yield req_id, _as_block_id_lists(block_id_groups), False
 
 
 def get_current_attn_backends(

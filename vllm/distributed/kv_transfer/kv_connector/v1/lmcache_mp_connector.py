@@ -94,7 +94,7 @@ from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
 
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import SchedulerOutput, to_block_id_list
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
@@ -2041,7 +2041,14 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
             request_tracker = self._get_request_tracker(request_id)
 
             # Update block ids
-            new_block_ids = cached_reqs.new_block_ids[idx] or ()
+            raw_new_block_ids = cached_reqs.new_block_ids[idx]
+            new_block_ids = (
+                tuple(
+                    g if isinstance(g, list) else g.tolist() for g in raw_new_block_ids
+                )
+                if raw_new_block_ids
+                else ()
+            )
             request_tracker.append_block_ids(
                 new_block_ids, self._mamba_relocation_window
             )
@@ -2114,7 +2121,9 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
         for idx, request_id in enumerate(cached_reqs.req_ids):
             # The L0 subscriber works on the primary (group 0) block-id list.
             new_group_block_ids = cached_reqs.new_block_ids[idx]
-            new_block_ids = new_group_block_ids[0] if new_group_block_ids else []
+            new_block_ids = (
+                to_block_id_list(new_group_block_ids[0]) if new_group_block_ids else []
+            )
             if not new_block_ids:
                 continue
             tracker = self.request_trackers.get(request_id)

@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
 )
+from vllm.v1.core.sched.output import BlockIdGroup
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -825,13 +826,17 @@ class RequestTracker:
         self.block_ids = ()
         self.load_spec = None
 
-    def update_blocks(self, block_ids: tuple[list[int], ...]) -> None:
+    def update_blocks(self, block_ids: tuple[BlockIdGroup, ...]) -> None:
         if not self.block_ids:
-            self.block_ids = tuple(list(group) for group in block_ids)
+            self.block_ids = tuple(
+                group.copy() if isinstance(group, list) else group.tolist()
+                for group in block_ids
+            )
             return
         if len(self.block_ids) != len(block_ids):
             raise ValueError("KV cache group count changed for a request")
-        for current, new in zip(self.block_ids, block_ids, strict=True):
+        for current, raw_new in zip(self.block_ids, block_ids, strict=True):
+            new = raw_new if isinstance(raw_new, list) else raw_new.tolist()
             if new[: len(current)] == current:
                 current.extend(new[len(current) :])
             elif not new or current[-len(new) :] == new:

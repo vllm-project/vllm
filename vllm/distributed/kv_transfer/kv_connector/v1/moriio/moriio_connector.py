@@ -1611,7 +1611,7 @@ class MoRIIOConnectorScheduler:
                 new_block_ids = scheduler_output.scheduled_cached_reqs.new_block_ids[i]
                 if new_block_ids is not None and not self._has_mamba:
                     existing_blocks = [
-                        old + new
+                        old + (new if isinstance(new, list) else new.tolist())
                         for old, new in zip(existing_blocks, new_block_ids, strict=True)
                     ]
                     self._reqs_need_pending_save[req_id] = (req, existing_blocks)

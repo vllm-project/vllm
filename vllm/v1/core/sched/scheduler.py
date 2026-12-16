@@ -51,6 +51,7 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
+    BlockIdGroup,
     CachedRequestData,
     GrammarOutput,
     IterationDetails,
@@ -1894,13 +1895,10 @@ class Scheduler(SchedulerInterface):
         )
 
         # Construct the scheduler output.
-        use_worker_block_ids = self.connector is None
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
-                req_to_new_blocks[req.request_id].get_block_ids_for_worker()
-                if use_worker_block_ids
-                else req_to_new_blocks[req.request_id].get_block_ids(),
+                req_to_new_blocks[req.request_id].get_block_ids_for_worker(),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
                 # Recomputing a failed KV load can roll a request back below them.
@@ -2243,7 +2241,7 @@ class Scheduler(SchedulerInterface):
     ) -> CachedRequestData:
         req_ids: list[str] = []
         new_token_ids: list[list[int]] = []
-        new_block_ids: list[Any] = []
+        new_block_ids: list[tuple[BlockIdGroup, ...] | None] = []
         num_computed_tokens: list[int] = []
         num_output_tokens: list[int] = []
 
@@ -2269,8 +2267,6 @@ class Scheduler(SchedulerInterface):
                 new_token_ids.append(token_ids)
             new_block_ids.append(
                 req_to_new_blocks[req_id].get_block_ids_for_worker(allow_none=True)
-                if self.connector is None
-                else req_to_new_blocks[req_id].get_block_ids(allow_none=True)
             )
             num_computed_tokens.append(req.num_computed_tokens)
             num_output_tokens.append(

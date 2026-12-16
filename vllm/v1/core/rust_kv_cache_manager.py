@@ -37,6 +37,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_block_hashes,
     to_event_extra_keys,
 )
+from vllm.v1.core.sched.output import BlockIdGroup
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
@@ -262,7 +263,7 @@ class KVCacheBlockIds(KVCacheBlocks):
         allow_none: Literal[False] = False,
         *,
         group_ids: Sequence[int] | None = None,
-    ) -> tuple[Any, ...]: ...
+    ) -> tuple[BlockIdGroup, ...]: ...
 
     @overload
     def get_block_ids_for_worker(
@@ -270,14 +271,14 @@ class KVCacheBlockIds(KVCacheBlocks):
         allow_none: Literal[True] = True,
         *,
         group_ids: Sequence[int] | None = None,
-    ) -> tuple[Any, ...] | None: ...
+    ) -> tuple[BlockIdGroup, ...] | None: ...
 
     def get_block_ids_for_worker(
         self,
         allow_none: bool = False,
         *,
         group_ids: Sequence[int] | None = None,
-    ) -> tuple[Any, ...] | None:
+    ) -> tuple[BlockIdGroup, ...] | None:
         if self._is_empty:
             if allow_none:
                 return None
@@ -935,7 +936,7 @@ class _NativeKVCacheBlocks(KVCacheBlockIds):
         allow_none: Literal[False] = False,
         *,
         group_ids: Sequence[int] | None = None,
-    ) -> tuple[Any, ...]: ...
+    ) -> tuple[BlockIdGroup, ...]: ...
 
     @overload
     def get_block_ids_for_worker(
@@ -943,14 +944,14 @@ class _NativeKVCacheBlocks(KVCacheBlockIds):
         allow_none: Literal[True] = True,
         *,
         group_ids: Sequence[int] | None = None,
-    ) -> tuple[Any, ...] | None: ...
+    ) -> tuple[BlockIdGroup, ...] | None: ...
 
     def get_block_ids_for_worker(
         self,
         allow_none: bool = False,
         *,
         group_ids: Sequence[int] | None = None,
-    ) -> tuple[Any, ...] | None:
+    ) -> tuple[BlockIdGroup, ...] | None:
         if self._worker_block_ids_cache is None:
             raw, lens = self._view.to_packed_bytes()
             buf = np.frombuffer(raw, dtype=np.int32)

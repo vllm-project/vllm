@@ -67,7 +67,7 @@ from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import SchedulerOutput, to_block_id_list
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.utils import create_metric_per_engine
 from vllm.v1.request import Request
@@ -1038,10 +1038,14 @@ class HF3FSKVConnector(KVConnectorBase_V1):
     ) -> None:
         """Initialize state from new request data."""
         # Handle different block_ids formats in vLLM 0.9.0+
-        if isinstance(request.block_ids[0], list):
-            unfolded_block_ids = request.block_ids[0].copy()
+        if isinstance(request.block_ids, tuple) or (
+            isinstance(request.block_ids, list)
+            and request.block_ids
+            and not isinstance(request.block_ids[0], int)
+        ):
+            unfolded_block_ids = to_block_id_list(request.block_ids[0])
         else:
-            unfolded_block_ids = request.block_ids.copy()
+            unfolded_block_ids = to_block_id_list(request.block_ids)
 
         state.token_ids = request.prompt_token_ids[:num_tokens_to_compute].copy()
         state.allocated_block_ids = unfolded_block_ids

@@ -54,7 +54,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_kv_cache_torch_dtype, token_ids_to_tensor
 from vllm.v1.attention.backend import AttentionMetadata
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import BlockIdGroup, SchedulerOutput, to_block_id_list
 from vllm.version import __version__ as VLLM_VERSION
 
 if TYPE_CHECKING:
@@ -179,14 +179,18 @@ class RequestTracker:
 
         unfolded_block_ids = []
 
-        if not isinstance(new_request.block_ids[0], list):
-            unfolded_block_ids = new_request.block_ids.copy()
-        else:
+        if isinstance(new_request.block_ids, tuple) or (
+            isinstance(new_request.block_ids, list)
+            and new_request.block_ids
+            and not isinstance(new_request.block_ids[0], int)
+        ):
             # According to the vLLM code
             # (https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/
             # sched/scheduler.py#L943),
             # only one KVCacheGroup is supported in connector for now.
-            unfolded_block_ids = new_request.block_ids[0].copy()
+            unfolded_block_ids = to_block_id_list(new_request.block_ids[0])
+        else:
+            unfolded_block_ids = to_block_id_list(new_request.block_ids)
 
         # NOTE: Initialized in `update_state_after_alloc`
         disagg_spec = tmp_disagg_tracker.pop(new_request.req_id, None)
@@ -215,7 +219,7 @@ class RequestTracker:
     def update(
         self,
         new_token_ids: list[int],
-        new_block_ids: tuple[list[int], ...] | None | list[int],
+        new_block_ids: tuple[BlockIdGroup, ...] | None | BlockIdGroup,
     ) -> None:
         """Update the request tracker when a running request is
         scheduled again
@@ -225,19 +229,22 @@ class RequestTracker:
         if new_block_ids is None:
             # https://github.com/vllm-project/vllm/commit/
             # b029de9902aa3ac58806c8c17776c7074175b6db
-            new_block_ids = []
+            block_ids_list: list[int] = []
         elif len(new_block_ids) == 0:
-            new_block_ids = []
+            block_ids_list = []
         elif isinstance(new_block_ids, tuple):
-            new_block_ids = new_block_ids[0]
+            first = new_block_ids[0]
+            block_ids_list = first if isinstance(first, list) else first.tolist()
         elif isinstance(new_block_ids, list):
-            pass
+            block_ids_list = new_block_ids
+        elif hasattr(new_block_ids, "tolist"):
+            block_ids_list = new_block_ids.tolist()
         else:
             raise ValueError(
                 f"Unsupported new_block_ids type {type(new_block_ids)}: "
-                f"should be None[list[int], ...], tuple or list[int]."
+                f"should be None, tuple[BlockIdGroup, ...], or BlockIdGroup."
             )
-        self.allocated_block_ids.extend(new_block_ids)
+        self.allocated_block_ids.extend(block_ids_list)
 
         # When a request is scheduled again, and the number of new tokens
         # is 1 (excluding chunked prefill), the request is in decode phase.

@@ -33,7 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import SchedulerOutput, to_block_id_list
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.layout import get_hisparse_steady_state_concurrency
 from vllm.v1.hisparse.types import (
@@ -162,14 +162,12 @@ class HiSparseConnectorScheduler:
         host_cow_copies = self.coordinator.take_host_cow_copies()
         host_group_id = self.coordinator.host_group_id
         assert host_group_id is not None
-        host_block_ids = [
-            block_id
-            for request in scheduler_output.scheduled_new_reqs
-            for block_id in request.block_ids[host_group_id]
-        ]
+        host_block_ids: list[int] = []
+        for request in scheduler_output.scheduled_new_reqs:
+            host_block_ids.extend(to_block_id_list(request.block_ids[host_group_id]))
         for new_block_ids in scheduler_output.scheduled_cached_reqs.new_block_ids:
             if new_block_ids is not None:
-                host_block_ids.extend(new_block_ids[host_group_id])
+                host_block_ids.extend(to_block_id_list(new_block_ids[host_group_id]))
         row_mirrors = {}
         for request_id, scheduled_start, scheduled_count in scheduled_requests:
             mirror_start = scheduled_start

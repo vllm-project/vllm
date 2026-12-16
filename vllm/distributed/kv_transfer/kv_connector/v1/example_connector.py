@@ -20,7 +20,7 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import safe_hash
 from vllm.utils.torch_utils import token_ids_to_tensor
 from vllm.v1.attention.backend import AttentionMetadata
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import SchedulerOutput, to_block_id_list
 from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 
 if TYPE_CHECKING:
@@ -370,7 +370,7 @@ class ExampleConnector(KVConnectorBase_V1):
             if new_req.req_id in self._requests_need_load:
                 meta.add_request(
                     token_ids=token_ids,
-                    block_ids=new_req.block_ids[0],
+                    block_ids=to_block_id_list(new_req.block_ids[0]),
                     block_size=self._block_size,
                     is_store=False,
                     mm_hashes=mm_hashes,
@@ -385,7 +385,7 @@ class ExampleConnector(KVConnectorBase_V1):
                 if not self._found_match_for_prompt(token_ids, mm_hashes):
                     meta.add_request(
                         token_ids=token_ids,
-                        block_ids=new_req.block_ids[0],
+                        block_ids=to_block_id_list(new_req.block_ids[0]),
                         block_size=self._block_size,
                         is_store=True,
                         mm_hashes=mm_hashes,

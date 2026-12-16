@@ -4,7 +4,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 from vllm.multimodal.utils import strip_covered_mm_data
 from vllm.utils.gc_utils import untrack_long_lists
@@ -41,6 +41,17 @@ else:
     Request = object
 
 
+if TYPE_CHECKING:
+    BlockIdGroup: TypeAlias = list[int] | npt.NDArray[np.int32]
+else:
+    BlockIdGroup = Any
+
+
+def to_block_id_list(block_ids: BlockIdGroup) -> list[int]:
+    """Return a mutable Python `list[int]` copy of a `BlockIdGroup`."""
+    return block_ids.copy() if isinstance(block_ids, list) else block_ids.tolist()
+
+
 @dataclass
 class NewRequestData:
     req_id: str
@@ -48,7 +59,7 @@ class NewRequestData:
     mm_features: list[MultiModalFeatureSpec]
     sampling_params: SamplingParams | None
     pooling_params: PoolingParams | None
-    block_ids: tuple[list[int], ...]
+    block_ids: tuple[BlockIdGroup, ...]
     num_computed_tokens: int
     lora_request: LoRARequest | None
     # All the tokens to prefill: the prompt, plus any generated tokens on resume.
@@ -64,7 +75,7 @@ class NewRequestData:
     def from_request(
         cls,
         request: Request,
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[BlockIdGroup, ...],
         prefill_token_ids: list[int],
         uses_mrope: bool = False,
         strip_computed_prompt_embeds: bool = False,
@@ -99,7 +110,12 @@ class NewRequestData:
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
         # Workers receive these by pickle and keep them only for this step.
-        untrack_long_lists((self.prompt_is_token_ids, *self.block_ids))
+        untrack_long_lists(
+            (
+                self.prompt_is_token_ids,
+                *(g for g in self.block_ids if isinstance(g, list)),
+            )
+        )
 
     @property
     def prompt_len(self) -> int:
@@ -159,7 +175,7 @@ class CachedRequestData:
     # When PP is not used, new_token_ids will be empty.
     new_token_ids: list[list[int]]
     # Blocks to append to the request's existing block IDs.
-    new_block_ids: list[tuple[list[int], ...] | None]
+    new_block_ids: list[tuple[BlockIdGroup, ...] | None]
     num_computed_tokens: list[int]
     num_output_tokens: list[int]
 
