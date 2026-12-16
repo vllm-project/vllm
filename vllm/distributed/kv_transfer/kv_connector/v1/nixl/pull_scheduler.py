@@ -160,16 +160,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                     unhashed_local_block_ids
                 )
                 # Each group's local cache hit fixes where its DCP slice starts.
-                local_num_computed_blocks = tuple(
-                    len(
-                        [
-                            block
-                            for block in group
-                            if block.block_hash is not None and not block.is_null
-                        ]
-                    )
-                    for group in blocks.blocks
-                )
+                local_num_computed_blocks = blocks.get_num_hashed_blocks_per_group()
 
                 self._reqs_need_recv[request.request_id] = (
                     request,
