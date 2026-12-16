@@ -1241,14 +1241,14 @@ class Qwen3OmniMoeThinkerMultiModalProcessor(
             for audio in audios:
                 if audio is None:
                     continue
-                audio_np = waveform(audio)
-                if audio_np.shape[-1] > max_samples:
-                    duration_s = audio_np.shape[-1] / sampling_rate
+                num_samples = waveform(audio).shape[-1]
+                if num_samples > max_samples:
+                    duration_s = num_samples / sampling_rate
                     max_duration_s = max_samples / sampling_rate
                     raise ValueError(
-                        "Audio is too long: "
-                        f"{duration_s:.1f}s exceeds the profiled maximum of "
-                        f"{max_duration_s:.1f}s."
+                        f"Audio length ({num_samples} samples, {duration_s:.1f}s) "
+                        f"exceeds the profiled maximum of {max_samples} samples "
+                        f"({max_duration_s:.1f}s)."
                     )
 
             def pad_to_hop_length(x: np.ndarray) -> np.ndarray:

@@ -274,8 +274,10 @@ def test_over_budget_audio_is_rejected(
     audio = np.zeros(max_samples + 1, dtype=np.float32)
     mm_items = processor.info.parse_mm_data({"audio": [audio]}, validate=False)
 
-    with pytest.raises(ValueError, match="exceeds the profiled maximum"):
+    with pytest.raises(ValueError, match="exceeds the profiled maximum") as exc:
         processor._get_hf_mm_inputs(mm_items, {})
+    assert f"{max_samples + 1} samples" in str(exc.value)
+    assert f"maximum of {max_samples} samples" in str(exc.value)
 
 
 def test_profiled_max_audio_is_accepted(
