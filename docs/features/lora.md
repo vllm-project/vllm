@@ -562,27 +562,9 @@ vllm serve model --enable-lora --lora-target-modules o_proj qkv_proj down_proj
 
 `--lora-target-modules` is an explicit allowlist for module names or suffixes such as `o_proj`, `qkv_proj`, and `gate_proj`. When set, this list takes precedence over `--enable-lora-embedding-modules`.
 
-For Muse Spark text attention, use `--lora-target-modules qkv_proj` to keep
-LoRA on the attention projection.
-The packed module targets the fused query, key, value,
-and output-gate projection. On Hopper, match the attention adapter dtype to
-the model activation dtype. PEFT adapters can also target the individual
-Hugging Face modules `q_proj`, `k_proj`, `v_proj`, and `gate_proj`.
-
-On NVIDIA Hopper, use `--lora-target-modules experts` for BF16 or ModelOpt NVFP4
-Muse Spark routed experts, or `--lora-target-modules qkv_proj experts` for both
-attention and experts. For the Hugging Face model, set PEFT's
-`target_parameters=["mlp.experts.gate_up_proj", "mlp.experts.down_proj"]` to
-adapt both stacked expert weights. Use `--lora-dtype auto`
-to match the adapter dtype to the expert input dtype.
-Both the Triton and Marlin backends apply the updates
-before the per-expert RMSNorm and subsequent router-weighted sum.
-
-Hopper also supports adapters on Muse Spark routed experts quantized
-online with `quantization="online"` and
-`quantization_config={"moe": "fp8_per_channel"}`. This uses Triton W8A8
-for the base projections. Choose
-`lora_target_modules=["experts"]` for a routed-expert adapter.
+For Muse Spark on Hopper, target `qkv_proj` for text attention, `experts` for
+routed experts, or both. For quantized experts, keep `--lora-dtype auto` so
+the adapter dtype matches the expert input dtype.
 
 ### Embedding Modules
 
