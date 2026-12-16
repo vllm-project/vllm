@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from vllm.sampling_params import SamplingParams
     from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
     from vllm.v1.request import Request
+    from vllm.v1.spec_decode.suffix import SuffixCorpusEntry
 else:
     AuxOutputConnectorMetadata = object
     ECConnectorMetadata = object
@@ -370,7 +371,7 @@ class SchedulerOutput:
     encoder_cache_epoch: int = 0
 
     # Finalized responses approved for reuse by a generation frontend.
-    suffix_corpus_entries: list[list[int]] | None = None
+    suffix_corpus_entries: list["SuffixCorpusEntry"] | None = None
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

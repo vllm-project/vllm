@@ -115,8 +115,8 @@ def test_suffix_corpus_entry_requires_finalized_visible_tokens(
         ),
         pooling_params=None,
         arrival_time=0,
-        lora_request=None,
-        cache_salt=None,
+        lora_request=LoRARequest("adapter", 1, "/a"),
+        cache_salt="tenant",
         data_parallel_rank=None,
     )
     queue = RequestOutputCollector(output_kind, request.request_id) if queued else None
@@ -134,15 +134,12 @@ def test_suffix_corpus_entry_requires_finalized_visible_tokens(
         [EngineCoreOutput(request.request_id, tail, finish_reason=finish_reason)],
         engine_index=7,
     )
+    entry = (expected, ("tenant", "adapter", "/a"))
     if queue is None:
-        assert terminal.suffix_corpus_entries == (
-            [] if expected is None else [expected]
-        )
+        assert terminal.suffix_corpus_entries == ([] if expected is None else [entry])
     else:
         assert terminal.suffix_corpus_entries == []
-        assert queue.suffix_corpus_entry == (
-            None if expected is None else (7, expected)
-        )
+        assert queue.suffix_corpus_entry == (None if expected is None else (7, entry))
 
 
 @pytest.mark.parametrize("flat_logprobs", [False, True])

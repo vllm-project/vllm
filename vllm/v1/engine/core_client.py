@@ -75,6 +75,7 @@ from vllm.v1.fault_tolerance.utils import (
 )
 from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
+from vllm.v1.spec_decode.suffix import SuffixCorpusDocument
 
 logger = init_logger(__name__)
 
@@ -202,11 +203,11 @@ class EngineCoreClient(ABC):
     def add_request(self, request: EngineCoreRequest) -> None:
         raise NotImplementedError
 
-    def add_suffix_corpus_entries(self, entries: list[list[int]]) -> None:
+    def add_suffix_corpus_entries(self, entries: list[SuffixCorpusDocument]) -> None:
         raise NotImplementedError
 
     async def add_suffix_corpus_entries_async(
-        self, engine_index: int, entries: list[list[int]]
+        self, engine_index: int, entries: list[SuffixCorpusDocument]
     ) -> None:
         raise NotImplementedError
 
@@ -460,7 +461,7 @@ class InprocClient(EngineCoreClient):
         if len(request_ids) > 0:
             self.engine_core.abort_requests(request_ids)
 
-    def add_suffix_corpus_entries(self, entries: list[list[int]]) -> None:
+    def add_suffix_corpus_entries(self, entries: list[SuffixCorpusDocument]) -> None:
         self.engine_core.add_suffix_corpus_entries(entries)
 
     def shutdown(self, timeout: float | None = None) -> None:
@@ -1144,7 +1145,7 @@ class SyncMPClient(MPClient):
         if request_ids and not self.resources.engine_dead:
             self._send_input(EngineCoreRequestType.ABORT, request_ids)
 
-    def add_suffix_corpus_entries(self, entries: list[list[int]]) -> None:
+    def add_suffix_corpus_entries(self, entries: list[SuffixCorpusDocument]) -> None:
         if (
             self.core_engine in self._suffix_corpus_engines
             and not self.resources.engine_dead
@@ -1431,7 +1432,7 @@ class AsyncMPClient(MPClient):
             await self._send_input(EngineCoreRequestType.ABORT, request_ids)
 
     async def add_suffix_corpus_entries_async(
-        self, engine_index: int, entries: list[list[int]]
+        self, engine_index: int, entries: list[SuffixCorpusDocument]
     ) -> None:
         engine = engine_index.to_bytes(2, "little")
         if (

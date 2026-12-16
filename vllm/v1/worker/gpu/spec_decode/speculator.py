@@ -52,6 +52,7 @@ from vllm.v1.worker.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.spec_decode.suffix import SuffixCorpusEntry
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from vllm.v1.worker.gpu.sample.sampler import Sampler
 
@@ -143,7 +144,7 @@ class BaseSpeculator(ABC):
         are freed so their token history is still readable. No-op by default."""
         return
 
-    def ingest_corpus_entries(self, entries: list[list[int]]) -> None:
+    def ingest_corpus_entries(self, entries: list["SuffixCorpusEntry"]) -> None:
         """Ingest ordered token sequences approved by the frontend."""
         return
 

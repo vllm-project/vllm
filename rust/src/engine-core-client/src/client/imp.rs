@@ -129,8 +129,14 @@ impl ClientInner {
         &self.model_name
     }
 
-    pub fn suffix_corpus_admission(&self, engine_id: &EngineId) -> Option<SuffixCorpusAdmission> {
-        self.suffix_corpus_admissions.get(engine_id).cloned()
+    pub fn suffix_corpus_admission(
+        &self,
+        engine_id: &EngineId,
+        request: &EngineCoreRequest,
+    ) -> Option<SuffixCorpusAdmission> {
+        self.suffix_corpus_admissions
+            .get(engine_id)
+            .map(|admission| admission.for_request(request))
     }
 
     /// Record a completed sleep or wake transition in
