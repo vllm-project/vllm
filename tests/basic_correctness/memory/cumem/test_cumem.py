@@ -223,8 +223,12 @@ def test_basic_cumem(alloc_error, mlock_result, host_page_tables, monkeypatch):
         locked.append(ptr)
         return mlock_result
 
-    monkeypatch.setattr(cumem, "_mlock", record_mlock)
-    monkeypatch.setattr(cumem, "_uses_host_page_tables", lambda: host_page_tables)
+    monkeypatch.setattr(cumem, "_libc_mlock", lambda: record_mlock)
+    monkeypatch.setattr(
+        cumem.CuMemAllocator,
+        "_uses_host_page_tables",
+        staticmethod(lambda device: host_page_tables),
+    )
     pinned = PIN_MEMORY and not alloc_error
     lock = pinned and host_page_tables
     backup_ptrs = None
