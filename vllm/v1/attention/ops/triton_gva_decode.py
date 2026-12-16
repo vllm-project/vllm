@@ -288,9 +288,10 @@ def _ctas_per_sm(kernel):
 
 
 def _num_splits(ctas_per_split, num_sms, ctas_per_sm, max_splits):
-    # Aim for ~2/3 of the occupancy limit per SM and take the first split count
-    # that fills at least 90% of those slots.
-    for per_sm in range(max(1, round(2 * ctas_per_sm / 3)), 0, -1):
+    # Aim for ~2/3 of the occupancy limit per SM, rounded up, and take the first
+    # split count that fills at least 90% of those slots. Rounded down, 2 CTAs
+    # per SM would give 1: one 4-warp CTA per SM leaves memory bandwidth unused.
+    for per_sm in range(max(1, math.ceil(2 * ctas_per_sm / 3)), 0, -1):
         places = per_sm * num_sms
         s = min(max_splits, places // ctas_per_split)
         if s >= 1 and (ctas_per_split * s >= 0.9 * places or s == max_splits):
