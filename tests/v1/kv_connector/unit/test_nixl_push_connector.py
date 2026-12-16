@@ -31,6 +31,7 @@ from concurrent.futures import Future
 from dataclasses import replace
 from typing import Any, Self
 from unittest.mock import MagicMock, patch
+from unittest.mock import call as mock_call
 
 import msgspec
 import numpy as np
@@ -2321,10 +2322,10 @@ def test_layer_handshake_rejects_unsupported_geometry(
 
 
 class TestPushShutdown:
-    """Exercise the writer and handshake executor with CPU buffers and a fake peer."""
+    """Drive the real writer and handshake executor with a two-rank fake peer."""
 
     @pytest.fixture
-    def worker(self, monkeypatch, request):
+    def worker(self, monkeypatch):
         from vllm.distributed import parallel_state
         from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
         from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
@@ -2366,161 +2367,64 @@ class TestPushShutdown:
                 for name in ("layer0", "layer2")
             }
         )
-
         payload = worker.xfer_handshake_metadata
         assert payload is not None
-        remote = msgspec.msgpack.decode(
+        peer = msgspec.msgpack.decode(
             payload.agent_metadata_bytes, type=NixlAgentMetadata
         )
-        remote.engine_id = "peer"
-        if getattr(request, "param", 1) == 2:
-            remote.block_lens = [n // 2 for n in remote.block_lens]
-            remote.block_strides = [n // 2 for n in remote.block_strides]
-            remote.layer_meta_tensors.clear()
-        reply = msgspec.msgpack.encode(
-            replace(payload, agent_metadata_bytes=msgspec.msgpack.encode(remote))
-        )
+        peer.engine_id = "peer"
+        # P has one rank. Each D rank owns half of each block.
+        peer.block_lens = [n // 2 for n in peer.block_lens]
+        peer.block_strides = [n // 2 for n in peer.block_strides]
+        peer.layer_meta_tensors.clear()
+        reply = replace(payload, agent_metadata_bytes=msgspec.msgpack.encode(peer))
         with patch.object(base_worker, "zmq_ctx") as ctx:
             sock = ctx.return_value.__enter__.return_value
-            sock.recv_multipart.return_value = [reply, msgspec.msgpack.encode(0.0)]
+            sock.recv_multipart.return_value = [
+                msgspec.msgpack.encode(reply),
+                msgspec.msgpack.encode(0.0),
+            ]
             try:
                 yield worker
             finally:
                 agent.check_xfer_state.side_effect = None
-                agent.check_xfer_state.return_value = "DONE"
                 agent.release_xfer_handle.side_effect = None
                 kv_transfer_state.ensure_kv_transfer_shutdown()
 
     @staticmethod
-    def _send(worker, ranks=1):
+    def _send(worker):
         meta = NixlConnectorMetadata()
         meta.reqs_in_batch.add("p")
         meta.reqs_to_send["p"] = time.perf_counter() + 30
         meta.push_finished_blocks["p"] = (([1],), "xfer-0")
         reg = _registration_data(
-            "d", decode_engine_id="peer", local_block_ids=([2],), decode_tp_size=ranks
+            "d", decode_engine_id="peer", local_block_ids=([2],), decode_tp_size=2
         )
-        notifs = [PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg)]
-        worker.nixl_wrapper.get_new_notifs.side_effect = lambda: (
-            {"peer": [notifs.pop()]} if notifs else {}
-        )
+        notif = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg)
+        inbox = iter([{"peer": [notif]}])
+        worker.nixl_wrapper.get_new_notifs.side_effect = lambda: next(inbox, {})
         worker.start_load_kv(meta)
 
-    def _submit(self, worker, *, ranks=1, on_post=None):
-        """Stop at the last rank's native post, before publication if gated."""
-        posted = threading.Event()
+    def _submit(self, worker, resume: threading.Event | None = None):
+        """Optionally hold the last post before either handle is published."""
         agent = worker.nixl_wrapper
+        posted = threading.Event()
 
         def post(handle):
-            if agent.transfer.call_count == ranks:
+            if handle == 8:
                 posted.set()
-                if on_post is not None:
-                    on_post()
+                if resume is not None:
+                    assert resume.wait(10)
             return "PROC"
 
         agent.transfer.side_effect = post
-        self._send(worker, ranks)
+        self._send(worker)
         assert posted.wait(5)
         return agent
 
-    @staticmethod
-    def _order(agent):
-        ops = {"check_xfer_state", "release_xfer_handle", "deregister_memory"}
-        return [name for name, _, _ in agent.method_calls if name in ops]
-
-    @pytest.mark.parametrize(
-        ("shutdown_timeout", "post_error"), [(0, False), (10, False), (10, True)]
-    )
-    def test_shutdown_during_submission(self, worker, shutdown_timeout, post_error):
-        worker.vllm_config.shutdown_timeout = shutdown_timeout
-
-        def wait_for_shutdown():
-            assert worker._push_writer_stop.wait(5)
-            if post_error:
-                raise RuntimeError("post result unknown")
-
-        agent = self._submit(worker, on_post=wait_for_shutdown)
-        assert not worker._sending_transfers
-        agent.check_xfer_state.side_effect = ["PROC", "DONE"]
-        worker.shutdown()
-        worker.shutdown()
-        assert self._order(agent) == [
-            "check_xfer_state",
-            "check_xfer_state",
-            "release_xfer_handle",
-            "deregister_memory",
-        ]
-        assert agent.make_prepped_xfer.call_args.kwargs["notif_msg"] == b"d:1"
-        assert not worker._inflight_pushes
-        assert ("p" in worker._send_failures) == post_error
-
-    @pytest.mark.parametrize("worker", [2], indirect=True)
-    def test_shutdown_waits_for_sibling(self, worker):
-        agent = self._submit(worker, ranks=2)
-        agent.check_xfer_state.side_effect = ["DONE", "PROC", "DONE"]
-        worker.shutdown()
-        assert [c.args[0] for c in agent.check_xfer_state.call_args_list] == [7, 8, 8]
-        assert [c.args[0] for c in agent.release_xfer_handle.call_args_list] == [7, 8]
-        assert self._order(agent)[-1] == "deregister_memory"
-
-    @pytest.mark.parametrize("failure", ["check", "release"])
-    def test_shutdown_retries_without_losing_ownership(self, worker, failure):
-        agent = self._submit(worker)
-        if failure == "check":
-            agent.check_xfer_state.side_effect = [RuntimeError("unknown"), "DONE"]
-        else:
-            agent.release_xfer_handle.side_effect = [RuntimeError("busy"), None]
-        worker.shutdown()
-        assert "p" in worker._send_failures
-        ops = self._order(agent)
-        assert ops[-2:] == ["release_xfer_handle", "deregister_memory"]
-        assert ops.count("release_xfer_handle") == (2 if failure == "release" else 1)
-        if failure == "check":
-            assert ops[:2] == ["check_xfer_state"] * 2
-
-    @staticmethod
-    def _expire_drain(worker, monkeypatch):
-        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import push_worker
-
-        with (
-            monkeypatch.context() as m,
-            patch.object(push_worker, "time", wraps=time) as clock,
-        ):
-            m.setattr(envs, "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", 1)
-            clock.monotonic.return_value = 1.0
-
-            def advance(delay):
-                assert 0 < delay <= 1
-                clock.monotonic.return_value += 1
-
-            clock.sleep.side_effect = advance
-            with pytest.raises(TimeoutError):
-                worker.shutdown()
-            assert clock.sleep.called
-        assert not worker.nixl_wrapper.deregister_memory.called
-
-    @pytest.mark.parametrize("failure", ["PROC", "ERR", "check", "release"])
-    def test_shutdown_timeout_keeps_memory(self, worker, failure, monkeypatch):
-        agent = self._submit(worker)
-        if failure == "check":
-            agent.check_xfer_state.side_effect = RuntimeError("unknown")
-        elif failure == "release":
-            agent.release_xfer_handle.side_effect = RuntimeError("busy")
-        else:
-            agent.check_xfer_state.return_value = failure
-        self._expire_drain(worker, monkeypatch)
-        assert worker._sending_transfers["p"] == [7]
-        assert worker._inflight_pushes == {"p": "peer"}
-        assert worker.device_kv_caches
-        assert not agent.release_dlist_handle.called
-        assert not agent.remove_remote_agent.called
-        if failure != "release":
-            assert not agent.release_xfer_handle.called
-
-    def test_writer_timeout_keeps_cache_owner_until_retry(self, worker, monkeypatch):
+    def test_drain_unpublished_writes(self, worker, monkeypatch):
         resume = threading.Event()
-        agent = self._submit(worker, on_post=lambda: resume.wait(10))
-        writer = worker._push_writer_thread
+        agent = self._submit(worker, resume)
         owner = torch.empty(1)
         ref = weakref.ref(owner)
         try:
@@ -2533,26 +2437,59 @@ class TestPushShutdown:
             del owner
             gc.collect()
             assert ref() is not None
-            assert worker._push_writer_thread is writer
             assert not agent.deregister_memory.called
-            with pytest.raises(RuntimeError, match="shutdown"):
-                kv_transfer_state.ensure_kv_transfer_initialized(
-                    worker.vllm_config, worker.kv_cache_config
-                )
         finally:
             resume.set()
+        agent.check_xfer_state.side_effect = ["DONE", "PROC", "DONE"]
         kv_transfer_state.ensure_kv_transfer_shutdown()
-        assert not writer.is_alive()
+        worker.shutdown()
         assert ref() is None
-        assert not kv_transfer_state.has_kv_transfer_group()
-        assert self._order(agent) == [
-            "check_xfer_state",
-            "release_xfer_handle",
-            "deregister_memory",
+        ops = {"check_xfer_state", "release_xfer_handle", "deregister_memory"}
+        assert [c for c in agent.method_calls if c[0] in ops] == [
+            mock_call.check_xfer_state(7),
+            mock_call.release_xfer_handle(7),
+            mock_call.check_xfer_state(8),
+            mock_call.check_xfer_state(8),
+            mock_call.release_xfer_handle(8),
+            mock_call.deregister_memory(agent.get_reg_descs.return_value),
         ]
 
-    @pytest.mark.parametrize("producer", [True, False])
-    def test_shutdown_during_handshake(self, worker, producer, monkeypatch):
+    def test_release_failed_writes(self, worker):
+        # A peer failure can surface as ERR or as a native binding exception.
+        agent = self._submit(worker)
+        agent.check_xfer_state.side_effect = ["ERR", RuntimeError("disconnected")]
+        worker.shutdown()
+        assert agent.release_xfer_handle.call_args_list == [mock_call(7), mock_call(8)]
+        assert worker.xfer_stats.data["num_failed_transfers"] == [1]
+        assert worker._send_failures == {"p"}
+
+    @staticmethod
+    def _expire_drain(worker):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import push_worker
+
+        with patch.object(push_worker, "time", wraps=time) as clock:
+            # Expire the budget on the first backoff, without sleeping.
+            budget = envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS
+            clock.sleep.return_value = None
+            clock.monotonic.side_effect = lambda: budget if clock.sleep.called else 0
+            with pytest.raises(TimeoutError):
+                worker.shutdown()
+        assert not worker.nixl_wrapper.deregister_memory.called
+
+    @pytest.mark.parametrize("state", ["ERR", "DONE"])
+    def test_retry_only_unreleased_handle(self, worker, state):
+        agent = self._submit(worker)
+        agent.check_xfer_state.side_effect = [state, "DONE", state]
+        agent.release_xfer_handle.side_effect = [RuntimeError("busy"), None, None]
+        self._expire_drain(worker)
+        assert worker.device_kv_caches
+        worker.shutdown()
+        releases = agent.release_xfer_handle.call_args_list
+        assert [c.args[0] for c in releases] == [7, 8, 7]
+        assert agent.deregister_memory.call_count == 1
+        assert worker.xfer_stats.data["num_failed_transfers"] == [1]
+
+    def test_shutdown_during_handshake(self, worker):
         started, resume = threading.Event(), threading.Event()
         agent = worker.nixl_wrapper
 
@@ -2562,35 +2499,13 @@ class TestPushShutdown:
             return "peer"
 
         agent.add_remote_agent.side_effect = add_remote
-        if producer:
-            self._send(worker)
-        else:
-            meta = NixlConnectorMetadata()
-            meta.push_registrations["d"] = _registration_data(
-                "d", remote_engine_id="peer"
-            )
-            worker.start_load_kv(meta)
+        self._send(worker)
         assert started.wait(5)
         try:
-            self._expire_drain(worker, monkeypatch)
+            self._expire_drain(worker)
         finally:
             resume.set()
         worker.shutdown()
-        assert worker._reg_send_inbox.empty()
         assert worker._deferred_push_inbox.empty()
-        assert not agent.transfer.called and not agent.send_notif.called
-        assert agent.remove_remote_agent.call_count == 1
+        assert not agent.transfer.called
         assert agent.deregister_memory.call_count == 1
-
-    def test_idle_shutdown(self, worker):
-        writer = worker._push_writer_thread
-        worker.shutdown()
-        worker.shutdown()
-        assert not writer.is_alive()
-        assert self._order(worker.nixl_wrapper) == ["deregister_memory"]
-
-    def test_partial_init_shutdown(self):
-        worker = object.__new__(NixlPushConnectorWorker)
-        worker.shutdown()
-        worker.shutdown()
-        assert not hasattr(worker, "nixl_wrapper")

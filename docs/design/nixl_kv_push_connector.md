@@ -342,13 +342,14 @@ Two per-request timers are armed on the scheduler:
 ## Shutdown
 
 `--shutdown-timeout` controls request draining. Even when it is zero, the
-worker must finish locally submitted WRITEs before unregistering KV memory.
+worker must release all local WRITE handles before unregistering KV memory.
 The writer, handshakes and WRITEs share one
-`VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` budget. A WRITE completes through
-normal NIXL polling so D can still receive its completion notification.
-If the worker cannot confirm completion and release, it raises and keeps
-the registered memory alive. The worker can retry the drain on a later
-shutdown call. If the backend never recovers, retire the worker process.
+`VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` budget. The worker polls active
+WRITEs so D can still receive completion notifications. If a WRITE fails
+or polling raises, the worker records the failure and asks NIXL to
+release the handle. It retries failed releases within the same budget.
+On timeout, the worker raises and keeps the registered memory alive for
+a later shutdown attempt. If the backend never recovers, retire the worker process.
 Keep D running until P has drained its WRITEs.
 
 ## Failure handling

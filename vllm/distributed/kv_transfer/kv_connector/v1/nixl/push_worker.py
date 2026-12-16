@@ -229,8 +229,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             self._handshake_lock.release()
 
     def _drain_push_work(self, deadline: float) -> None:
-        # Only the engine thread can now modify the handle lists. Never cancel
-        # a WRITE of unknown status: UCX may still be using its buffers.
+        # Only the shutdown caller can now modify the handle lists. Keep
+        # polling active WRITEs so NIXL can deliver their completion notifs.
         delay = _PUSH_WRITER_POLL_INTERVAL_MS / 1000
         while True:
             for req_id, handles in list(self._sending_transfers.items()):
@@ -248,12 +248,21 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         state = "ERR"
                     if state == "PROC":
                         continue
-                    if state == "DONE" and self._try_release_xfer_handle(
-                        req_id, handle
-                    ):
+                    if state == "DONE":
+                        released = self._try_release_xfer_handle(req_id, handle)
+                        if not released and req_id not in self._send_failures:
+                            self._handle_failed_transfer(
+                                req_id, None, self._send_failures
+                            )
+                    else:
+                        released = self._handle_failed_transfer(
+                            req_id,
+                            handle,
+                            self._send_failures,
+                            record_failed_transfer=req_id not in self._send_failures,
+                        )
+                    if released:
                         handles.remove(handle)
-                    elif req_id not in self._send_failures:
-                        self._handle_failed_transfer(req_id, None, self._send_failures)
                 if not handles:
                     del self._sending_transfers[req_id]
                     self._inflight_pushes.pop(req_id, None)
