@@ -8,7 +8,6 @@ been fed yet) and N - 1 draft tokens: row `j` continues its parent
 `parent[j] < j` instead of row `j - 1`. N is `num_speculative_tokens + 1`.
 """
 
-from collections.abc import Callable
 from typing import Protocol, runtime_checkable
 
 import torch
@@ -18,8 +17,6 @@ from vllm.triton_utils import tl, triton
 # The structure of a tree: (parent, depth, ancestors, ancestor_at_depth), see
 # TreeState.
 TreeStructure = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-# (logits [N, vocab] by node, node tokens and sampled tokens int64 [num_reqs, N])
-OnAccept = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]
 
 
 def chain_structure(
@@ -71,7 +68,7 @@ def _prepare_step_kernel(
     `parent` holds the tree that a proposer wrote: node 0 is the root and
     node `i` continues node `parent[i] < i`. A row of `parent` that is no
     such tree is replaced by the chain. The kernel then derives what the
-    tree layers, the acceptor and the commit read in this step:
+    tree layers and the commit read in this step:
 
     * the structure: `depth`, the bit mask `ancestors` and
       `ancestor_at_depth`, which give the root path of every node;
@@ -235,7 +232,8 @@ class TreeState:
             state of a node until a later child that is not the next row
             needs it; at most `N // 2` nodes wait at once for such a child.
         parent: [num_reqs, N], `parent[0] == -1`, `0 <= parent[i] < i`.
-            Written by the speculator inside the drafter's CUDA graph, by
+            Written by the model state, as a copy of the parents the runner
+            verifies the step along (`InputBatch.spec_tree_parents`), by
             `set_chain`, and by `prepare_step`, which makes a row that is not
             such a tree the chain.
         depth, ancestors: [num_reqs, N]: the depth of each node, 0 for the
@@ -257,15 +255,17 @@ class TreeState:
         prefix_lens: [num_reqs], `max(P, N)`, the sequence length of the
             prefix call of the tree attention.
         accepted_path, num_accepted_drafts: [num_reqs, N] and [num_reqs],
-            written by the acceptor: the accepted node at each depth
+            written by the model state from the accepted path of a tree step
+            (`InputBatch.spec_tree_path`): the accepted node at each depth
             `k <= num_accepted_drafts`, the root first, and the number of
-            draft nodes it accepted, the depth of the last accepted node.
-        active: host flag: this step is a tree step, which the tree kernels
-            verify.
-        commit_pending: host flag, set by the acceptor when it accepted a
-            path of the tree of the step.
-        on_accept: called by the acceptor after it accepted a path of the
-            tree of a tree step.
+            accepted draft nodes, the depth of the last accepted node.
+        node_tokens: int64 [num_reqs, N], the token of each node of the last
+            tree step that was committed.
+        active: host flag: the tree kernels verify the rows of this step, as
+            the chain when it has no draft tree.
+        logits: host field: the target's logits of the nodes, [N, vocab],
+            from the commit of a tree step until the proposer takes them,
+            else None. The tensor that was sampled from, not a copy.
 
     """
 
@@ -306,9 +306,11 @@ class TreeState:
         self.num_accepted_drafts = torch.zeros(
             num_reqs, dtype=torch.int32, device=device
         )
+        self.node_tokens = torch.zeros(
+            num_reqs, num_nodes, dtype=torch.int64, device=device
+        )
         self.active = False
-        self.commit_pending = False
-        self.on_accept: OnAccept | None = None
+        self.logits: torch.Tensor | None = None
 
     @property
     def structure(self) -> TreeStructure:

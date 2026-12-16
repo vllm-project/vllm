@@ -8,9 +8,8 @@ from vllm.v1.worker.gpu.spec_decode.tree_utils.verify_state import TreeVerifyMix
 
 class NemotronHModelState(TreeVerifyMixin, MambaHybridModelState):
     """Mamba-hybrid model state that verifies draft trees. The model picks it
-    only when the speculator proposes draft trees
-    (`speculator_config.proposes_draft_trees`); otherwise its model state is
-    the stock one."""
+    only when the speculator drafts trees (`speculator_config.drafts_trees`);
+    otherwise its model state is the stock one."""
 
     def get_tree_conv_history(self) -> int:
         # The Mamba fields are those of the text config: the model config

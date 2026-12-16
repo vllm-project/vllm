@@ -108,7 +108,7 @@ def _uses_tree_verification(vllm_config: VllmConfig | None = None) -> bool:
     # config that is not a real one (the mock of a test) on the stock classes.
     return (
         speculative_config is not None
-        and speculative_config.speculator_config.proposes_draft_trees is True
+        and speculative_config.speculator_config.drafts_trees is True
     )
 
 

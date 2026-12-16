@@ -12,7 +12,7 @@ leaves them.
 
 Where a tree step puts its rows. It is a decode step of one request with `N`
 rows, the last sampled token (node 0, the root) and the `N - 1` draft tokens:
-row `j` is node `j` and is fed at position `P + j`, whatever its depth. The
+row `j` is node `j` and writes at position `P + j`, whatever its depth. The
 tree layers keep no cache of their own. They write the stock caches:
 
 * attention: the key/value row of node `j` goes to the slot of position
@@ -22,7 +22,7 @@ tree layers keep no cache of their own. They write the stock caches:
   after node `j` goes to one of the `N` state slots that speculative
   decoding gives a request, slot `state_col[j]` (see `TreeState`).
 
-What the commit does. The acceptor picks the accepted path, the nodes
+What the commit does. The sampler picks the accepted path, the nodes
 `accepted_path[0] = 0, accepted_path[1], .., accepted_path[num_accepted_drafts]`
 from the root down. For `k = 1 .. num_accepted_drafts` the commit moves the
 entries of node `accepted_path[k]` to the places of row `k` of a chain, in

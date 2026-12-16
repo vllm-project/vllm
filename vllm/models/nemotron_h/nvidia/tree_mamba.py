@@ -14,10 +14,22 @@ from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_causal_conv1d import (
     _TREE_CAUSAL_CONV1D_KERNEL,
 )
 from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_ssu import _TREE_SSU_KERNEL
-from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backends.mamba2_attn import (
+    Mamba2AttentionBackend,
+    Mamba2AttentionMetadata,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import TreeState
+
+
+class TreeVerifyMamba2AttentionBackend(Mamba2AttentionBackend):
+    """Mamba2 backend whose mixers can verify a draft tree."""
+
+    # The mixers read the tables of the bound `TreeState`, which the model
+    # state derives from `InputBatch.spec_tree_parents` on every step.
+    supports_spec_tree_verify = True
 
 
 class TreeMambaMixer2(MambaMixer2):
@@ -93,6 +105,13 @@ class TreeMambaMixer2(MambaMixer2):
         }
         if unmet := [name for name, met in requirements.items() if not met]:
             raise ValueError(f"tree verification requires {'; '.join(unmet)}")
+
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        backend = super().get_attn_backend()
+        # A backend registered in place of the stock one keeps its own flag.
+        if backend is Mamba2AttentionBackend:
+            return TreeVerifyMamba2AttentionBackend
+        return backend
 
     def bind_tree(self, tree: "TreeState") -> None:
         """Take the tree state whose index tables the layer reads on tree steps."""

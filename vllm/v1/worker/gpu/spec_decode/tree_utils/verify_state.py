@@ -23,7 +23,6 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
-from vllm.v1.worker.gpu.spec_decode.tree_utils.acceptor import TreeAcceptor
 from vllm.v1.worker.gpu.spec_decode.tree_utils.commit import (
     KeyValueCommit,
     MambaCommit,
@@ -36,19 +35,23 @@ from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
 
 
 class TreeVerifyMixin(DefaultModelState):
-    """Model-state mixin that verifies draft trees: it carries the tree of a
-    verify step to the tree layers of a target with Mamba2 layers and
-    attention over a paged key/value cache without positional encoding, to
-    the acceptor and to the commit. Place it before the model state of the
-    target.
+    """Model-state mixin that verifies draft trees with the tree hooks of the
+    runner. It carries the parents that the runner verifies a step along
+    (`InputBatch.spec_tree_parents`) to the tree layers of a target with
+    Mamba2 layers and attention over a paged key/value cache without
+    positional encoding, and the path that the runner accepted
+    (`InputBatch.spec_tree_path`) to the commit. Place it before the model
+    state of the target.
 
-    It overrides four hooks of that model state. `custom_sampler` replaces
-    the base's result: the tree acceptor takes the place of the rejection
-    sampler. The other three call the base: `initialize_kv_cache` binds the
-    commit after the base bound its own state, `prepare_attn` records the
-    step (`record_tree_step`) with the metadata the base built, and
-    `postprocess_state` commits the accepted path (`commit_tree_step`) before
-    the base, which reads the state slot of the accepted position.
+    It overrides five hooks of that model state, and each calls the base.
+    `initialize_kv_cache` binds the commit after the base bound its own
+    state. `preprocess_state` makes the speculator's parents the chain for
+    the drafts of a step that is no tree step, before the runner reads them.
+    `prepare_attn` records the step (`record_tree_step`) with the metadata
+    the base built. `compute_sample_logits` keeps the logits of a tree step
+    for the proposer. `postprocess_state` commits the accepted path
+    (`commit_tree_step`) before the base, which reads the state slot of the
+    accepted position.
 
     The FULL CUDA graph of one request with N rows, one per tree node, holds
     the tree kernels and a replay runs no Python of the layers: `tree.active`
@@ -120,14 +123,39 @@ class TreeVerifyMixin(DefaultModelState):
         # Metadata and slot mappings of the tree step whose commit is pending.
         self._tree_attn_metadata: dict[str, Any] = {}
         self._tree_slot_mappings: torch.Tensor | None = None
+        # The batch of the tree step in flight, until its commit.
+        self._tree_batch: InputBatch | None = None
+        # The parents table of the speculator, once it is bound.
+        self._tree_parents: torch.Tensor | None = None
 
-    def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
-        """Replace the rejection sampler by the tree acceptor; `sampler` stays
-        in use."""
-        speculative_config = self.vllm_config.speculative_config
-        assert speculative_config is not None
-        acceptor = TreeAcceptor(sampler, speculative_config, self.device, self.tree)
-        return sampler, acceptor
+    def bind_tree_parents(self, parents: torch.Tensor) -> None:
+        """Take the parents table of the speculator
+        (`BaseSpeculator.spec_tree_parents`), along which the runner verifies
+        the drafts of every step."""
+        self._tree_parents = parents
+
+    def is_tree_step(self, input_batch: InputBatch) -> bool:
+        """Whether the rows of the step are a draft tree: the uniform decode
+        of one request with N rows, the pending token and N - 1 draft tokens,
+        none of them a prefill row.
+
+        A function of the batch alone, asked again by every hook:
+        `prepare_attn` also runs for dummy and capture batches, which
+        `preprocess_state` does not precede.
+        """
+        num_nodes = self.tree.num_nodes
+        return (
+            input_batch.num_reqs == 1
+            and not input_batch.has_prefill
+            and input_batch.num_draft_tokens == num_nodes - 1
+            and get_uniform_decode_token_count(
+                input_batch.num_reqs,
+                input_batch.num_tokens,
+                int(input_batch.num_scheduled_tokens.max()),
+                input_batch.decode_graph_eligible,
+            )
+            == num_nodes
+        )
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
@@ -152,6 +180,26 @@ class TreeVerifyMixin(DefaultModelState):
         for commit, layer_names in self._tree_commits:
             kv_caches = [self._tree_layers[name].kv_cache for name in layer_names]
             commit.bind_kv_caches(kv_cache_config, layer_names, kv_caches)
+
+    def preprocess_state(
+        self,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        kv_cache_config: KVCacheConfig,
+        num_computed_tokens: torch.Tensor,
+    ) -> None:
+        super().preprocess_state(
+            input_batch, block_tables, kv_cache_config, num_computed_tokens
+        )
+        # The runner reads the speculator's parents after this hook. The
+        # drafts of a step that is no tree step are verified as a chain, by
+        # the runner and by the layers alike.
+        if (
+            self._tree_parents is not None
+            and input_batch.num_draft_tokens > 0
+            and not self.is_tree_step(input_batch)
+        ):
+            self._tree_parents.copy_(self.tree.chain[0])
 
     def prepare_attn(
         self,
@@ -179,16 +227,29 @@ class TreeVerifyMixin(DefaultModelState):
         self.record_tree_step(input_batch, attn_metadata, slot_mappings)
         return attn_metadata
 
+    def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        logits = super().compute_sample_logits(hidden_states)
+        if self._tree_batch is not None:
+            # Not a copy: the runner still masks tokens in place, and the
+            # proposer takes the logits as they were sampled from.
+            self.tree.logits = logits
+        return logits
+
     def postprocess_state(
         self,
         idx_mapping: torch.Tensor,
-        num_sampled: torch.Tensor,
+        num_sampled: torch.Tensor | int,
         num_computed_tokens: torch.Tensor | None = None,
     ) -> None:
         # The base reads the state slot of the accepted position, so the
         # accepted path is first moved to where a chain verify leaves it.
-        self.commit_tree_step()
-        super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
+        self.commit_tree_step(num_sampled)
+        super().postprocess_state(
+            idx_mapping,
+            # The model state behind the mixin takes the int too.
+            num_sampled,  # type: ignore[arg-type]
+            num_computed_tokens,
+        )
 
     def record_tree_step(
         self,
@@ -196,17 +257,19 @@ class TreeVerifyMixin(DefaultModelState):
         attn_metadata: dict[str, Any],
         slot_mappings: torch.Tensor,
     ) -> None:
-        """Decide whether this step is a tree step and build the tables of
-        its tree. `slot_mappings` is the tensor `prepare_attn` got,
+        """Decide whether the tree kernels verify this step and build the
+        tables of its tree. `slot_mappings` is the tensor `prepare_attn` got,
         `[num_kv_cache_groups, num_tokens]`.
 
-        A tree step is one request whose N rows run as a uniform decode and
-        whose tree layers got metadata. Without a draft tree (a prompt tail
-        padded with placeholder drafts, capture and other dummy batches) it
-        is verified as the chain.
+        The tree kernels verify one request whose N rows run as a uniform
+        decode and whose tree layers got metadata, along the parents that the
+        runner verifies the step along: a draft tree on a tree step
+        (`is_tree_step`), whose batch is kept for the commit, and the chain
+        without one (a prompt tail padded with placeholder drafts, capture
+        and other dummy batches).
         """
         tree = self.tree
-        tree.commit_pending = False
+        tree.logits = None
         uniform_token_count = get_uniform_decode_token_count(
             input_batch.num_reqs,
             input_batch.num_tokens,
@@ -219,26 +282,49 @@ class TreeVerifyMixin(DefaultModelState):
             # Memory profiling runs the Mamba layers without metadata.
             and attn_metadata.keys() >= self._tree_layer_names
         )
+        is_tree_step = self.is_tree_step(input_batch)
+        # The runner would verify a tree that the layers do not follow.
+        assert tree.active or not is_tree_step
+        self._tree_batch = input_batch if tree.active and is_tree_step else None
         if not tree.active:
             return
         self._tree_attn_metadata = attn_metadata
         self._tree_slot_mappings = slot_mappings
-        if input_batch.has_prefill or input_batch.num_draft_tokens == 0:
+        parents = input_batch.spec_tree_parents
+        if parents is None:
             tree.set_chain()
+        else:
+            num_reqs = input_batch.num_reqs
+            tree.parent[:num_reqs].copy_(parents[:num_reqs])
         tree.prepare_step(input_batch.seq_lens)
 
-    def commit_tree_step(self) -> None:
-        """Move the accepted path of the last tree step into chain order, if
-        the acceptor accepted a path of a tree in this step."""
+    def commit_tree_step(self, num_sampled: torch.Tensor | int) -> None:
+        """Move the accepted path of the tree step in flight into chain order,
+        if the runner verified one, and leave what the proposer reads of it
+        in the tree state: the path, the number of accepted drafts, the node
+        tokens and the logits (`tree.logits`, None after any other step).
+        `num_sampled` is the argument of `postprocess_state`."""
         tree = self.tree
-        if not tree.commit_pending:
+        batch, self._tree_batch = self._tree_batch, None
+        if (
+            batch is None
+            # A pipeline rank that does not sample passes 0.
+            or isinstance(num_sampled, int)
+            # The plain sampler ran.
+            or batch.spec_tree_path is None
+        ):
+            tree.logits = None
             return
-        # The acceptor sets `commit_pending` in a tree step only, which
-        # `record_tree_step` recorded.
+        # A tree step has one request. The path is a view of a buffer that the
+        # sampler reuses, and its entries from `num_sampled` on are no path.
+        tree.accepted_path[:1].copy_(batch.spec_tree_path[:1])
+        # At least the root is sampled: a tree step has no prefill row.
+        tree.num_accepted_drafts[:1].copy_(num_sampled[:1] - 1)
+        # The int32 tokens of the verify rows, as int64.
+        tree.node_tokens[0].copy_(batch.input_ids[batch.logits_indices])
         slot_mappings = self._tree_slot_mappings
         assert slot_mappings is not None
         for commit, _ in self._tree_commits:
             commit.commit(self._tree_attn_metadata, slot_mappings)
-        tree.commit_pending = False
         self._tree_attn_metadata = {}
         self._tree_slot_mappings = None

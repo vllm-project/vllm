@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """LiteTree speculator: a LiLiCorr drafter that proposes a draft tree."""
 
+from dataclasses import replace
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any
 
@@ -23,6 +24,7 @@ from vllm.v1.worker.gpu.spec_decode.tree_utils.verify_state import TreeVerifyMix
 from vllm.v1.worker.utils import AttentionGroup
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
     from vllm.v1.worker.gpu.states import RequestState
 
 
@@ -85,9 +87,9 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
     are LiLiCorr's; only the proposal differs. The tree head arranges the
     pending token and the `num_speculative_tokens` draft tokens as a tree:
     the draft tokens are the nodes from 1 on in node order, and the parents
-    go to the `TreeState` of the target's model state. The head's Markov
-    tables are rebuilt when a request finishes its prefill and updated after
-    every verified tree.
+    go to `spec_tree_parents`, along which the runner verifies the tree. The
+    head's Markov tables are rebuilt when a request finishes its prefill and
+    updated after every verified tree.
     """
 
     _speculator_name = "LiteTree"
@@ -106,12 +108,24 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
         self.tree: TreeState | None = None
         # The root and one node per draft token.
         num_nodes = self.num_speculative_steps + 1
-        # Parent of every node of the proposed tree: the row of the shared
-        # tree once the model state hands it over.
-        self._parent = torch.zeros(num_nodes, dtype=torch.int32, device=device)
         # Verify rows that hold the accepted path; the chain at rest.
         self._chain_rows = torch.arange(num_nodes, dtype=torch.int32, device=device)
         self._accepted_rows = self._chain_rows.clone()
+        # Parent of every verify row, per request-state slot: the chain until
+        # a tree is proposed. The runner takes the table once the draft model
+        # is loaded and verifies along it, so it is written in place only.
+        self.spec_tree_parents = (self._chain_rows - 1).repeat(self.max_num_reqs, 1)
+        # The row of the one request: the tree head writes the parents of the
+        # proposed tree into it inside the drafter's CUDA graph.
+        self._parent = self.spec_tree_parents[0]
+        # A tree was verified in this step and `propose` has not run yet.
+        self._tree_verified = False
+        # Chain positions of the target's rows, for the drafter's inputs after
+        # a verified tree, and the offsets of the verify rows from the root.
+        self._chain_positions = torch.zeros(
+            self.max_num_tokens, dtype=torch.int64, device=device
+        )
+        self._row_offsets = torch.arange(num_nodes, dtype=torch.int64, device=device)
 
     def load_draft_model(
         self, target_model: nn.Module, target_attn_layer_names: set[str]
@@ -163,8 +177,9 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
         target_attn_groups: list[list[AttentionGroup]],
         kernel_block_sizes: list[int],
     ) -> None:
-        """Bind the `TreeState` of the target's model state: the parents of a
-        proposed tree are written into it, and it reports every verified tree."""
+        """Bind the `TreeState` of the target's model state, which holds what
+        a verified tree leaves for the head, and hand that model state the
+        parents table."""
         super().set_attn(
             model_state,
             kv_cache_config,
@@ -178,9 +193,9 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
                 "LiteTree requires a target model whose model state verifies "
                 f"draft trees ({type(model_state).__name__} is no TreeVerifyMixin)"
             )
-        self.tree = tree = model_state.tree
-        self._parent = tree.parent[0]
-        tree.on_accept = self.on_accept
+        self.tree = model_state.tree
+        assert self.spec_tree_parents is not None
+        model_state.bind_tree_parents(self.spec_tree_parents)
 
     def _generate_draft(
         self,
@@ -204,7 +219,7 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
             self.sample_indices[: self.num_speculative_steps]
         ]
         logits = self.model.candidate_logits_processor(
-            self.model.lm_head, hidden_states
+            self.model.lm_head, self.to_head_dtype(hidden_states)
         )
         self.head.draft(
             hidden_states,
@@ -249,16 +264,31 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
         rows.copy_(rows.index_select(0, self._accepted_rows))
         self._accepted_rows.copy_(self._chain_rows)
 
-    def on_accept(
-        self, logits: torch.Tensor, node_tokens: torch.Tensor, sampled: torch.Tensor
+    def prepare_propose(
+        self,
+        input_batch: InputBatch,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        sampler: "Sampler",
     ) -> None:
-        """Take a verified tree from the acceptor: the target's `logits` of
-        the N nodes, the node tokens and the sampled tokens, int64 [1, N]."""
+        """Take the tree that this step verified, if any, from the model
+        state: update the head's Markov tables and note the rows of the
+        accepted path."""
+        super().prepare_propose(input_batch, num_sampled, num_rejected, sampler)
         tree = self.tree
         assert tree is not None
+        # The model state leaves the target's logits of the N nodes when it
+        # has committed the accepted path of a tree.
+        logits, tree.logits = tree.logits, None
+        self._tree_verified = logits is not None
+        if logits is None:
+            return
+        # The token that the target sampled after the last accepted node.
+        req_idx = int(input_batch.idx_mapping_np[0])
+        bonus = self.req_states.last_sampled_tokens[req_idx]
         accepted_path = tree.accepted_path[0]
         self.head.update(
-            logits, node_tokens, accepted_path, tree.num_accepted_drafts, sampled
+            logits, tree.node_tokens, accepted_path, tree.num_accepted_drafts, bonus
         )
         self._accepted_rows.copy_(accepted_path)
 
@@ -295,7 +325,8 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
         """Propose the next draft tree, after the Markov tables of a request
-        that ends its prefill in this step are rebuilt."""
+        that ends its prefill in this step are rebuilt. After a verified tree
+        the drafter gets the target's rows at their chain positions."""
         # A request starts decoding with the draft of its final prefill chunk:
         # its Markov tables are rebuilt right before that draft.
         if (
@@ -306,6 +337,17 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
             >= input_batch.prefill_len_np[0]
         ):
             self._start_request(input_batch)
+        if self._tree_verified and not dummy_run:
+            self._tree_verified = False
+            # The runner moved the verify rows to their depth positions for
+            # the target. The drafter's context is the accepted path in chain
+            # order, row k at the root's position + k: it gets a copy of the
+            # batch with those positions, and the runner's batch is kept.
+            positions = self._chain_positions[: input_batch.positions.shape[0]]
+            positions.copy_(input_batch.positions)
+            num_nodes = self._row_offsets.shape[0]
+            positions[:num_nodes] = positions[0] + self._row_offsets
+            input_batch = replace(input_batch, positions=positions)
         return super().propose(
             input_batch,
             attn_metadata,

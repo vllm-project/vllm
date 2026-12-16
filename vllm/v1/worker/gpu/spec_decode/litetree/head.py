@@ -451,7 +451,7 @@ def _markov_update_kernel(
     tokens_ptr,  # [1, NUM_NODES] int64, in: the token of each node
     accepted_path_ptr,  # [NUM_NODES] int32, in: accepted node by depth
     num_accepted_drafts_ptr,  # [1] int32, in: accepted draft nodes
-    sampled_ptr,  # [1, NUM_NODES] int64, in: the tokens the step emits
+    bonus_ptr,  # [1] int64, in: the token sampled after the accepted path
     num_pairs_seen,
     vocab_size,
     # [vocab, SLOTS] int32 each, in/out: the bigram tables, as in
@@ -548,7 +548,7 @@ def _markov_update_kernel(
     ids = tl.load(bigram_ids_ptr + row, mask=is_entry, other=-1)
     counts = tl.load(bigram_counts_ptr + row, mask=is_entry, other=0)
     last_seen = tl.load(bigram_last_seen_ptr + row, mask=is_entry, other=-1)
-    bonus = tl.load(sampled_ptr + num_accepted_drafts)
+    bonus = tl.load(bonus_ptr)
     current = tl.load(tokens_ptr + tl.load(accepted_path_ptr))
     for depth in tl.static_range(NUM_NODES):
         following = bonus
@@ -755,7 +755,7 @@ class TreeHead:
         tokens: torch.Tensor,  # int64 [1, N], the token of each node
         accepted_path: torch.Tensor,  # int32 [N], the accepted node at each depth
         num_accepted_drafts: torch.Tensor,  # int32 [1], the accepted draft nodes
-        sampled: torch.Tensor,  # int64 [1, N], accepted tokens, then the bonus
+        bonus: torch.Tensor,  # int64 [1], the token sampled after the path
     ) -> None:
         """Fold a verified tree of `N = num_nodes` nodes into the Markov
         tables."""
@@ -766,7 +766,7 @@ class TreeHead:
             tokens,
             accepted_path,
             num_accepted_drafts,
-            sampled,
+            bonus,
             self._num_pairs_seen,
             self.vocab_size,
             *self.markov,

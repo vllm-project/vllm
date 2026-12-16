@@ -185,6 +185,10 @@ class TreeVerifyFlashInferImpl(FlashInferImpl):
 class TreeVerifyFlashInferBackend(FlashInferBackend):
     """FlashInfer backend whose attention layers can verify a draft tree."""
 
+    # The layers read the parents from the bound `TreeState`, which the model
+    # state fills from `InputBatch.spec_tree_parents` on every step.
+    supports_spec_tree_verify = True
+
     @staticmethod
     def get_impl_cls() -> type[TreeVerifyFlashInferImpl]:
         return TreeVerifyFlashInferImpl

@@ -16,7 +16,7 @@ class LiteTreeSpeculatorConfig(LiLiCorrSpeculatorConfig):
     speculator_class = (
         "vllm.v1.worker.gpu.spec_decode.litetree.speculator.LiteTreeSpeculator"
     )
-    proposes_draft_trees = True
+    drafts_trees = True
     # The tree head models the target's sampler at the temperature of the
     # request, which the runner hands it as the draft temperature.
     supported_options = LiLiCorrSpeculatorConfig.supported_options - {

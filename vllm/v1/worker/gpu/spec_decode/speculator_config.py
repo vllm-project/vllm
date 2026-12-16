@@ -54,9 +54,6 @@ class SpeculatorConfig:
     prefer_dense_token_history: ClassVar[bool] = False
     # Proposes draft tokens (unlike e.g. hidden state extraction).
     proposes_draft_tokens: ClassVar[bool] = True
-    # Proposes the draft tokens as a tree, which the target verifies in one
-    # forward pass (e.g. LiteTree).
-    proposes_draft_trees: ClassVar[bool] = False
     adaptive_verification_uses_draft_logits: ClassVar[bool] = True
     # Generates all draft tokens in one forward pass (e.g. DFlash).
     parallel_drafting: ClassVar[bool] = False
