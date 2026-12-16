@@ -269,6 +269,57 @@ def test_modelopt_mxfp8_pre_processed_weights_follow_kernel(monkeypatch):
         method.process_weights_after_loading(layer)
 
 
+def test_deepgemm_mxfp8_bmm_supports_pre_processed_weights(monkeypatch):
+    """DeepGemmMxfp8BmmLinearKernel supports pre-processed 3D BMM weights."""
+    from vllm.config.quantization import QuantSpec
+    from vllm.model_executor.kernels.linear.mxfp8.deep_gemm import (
+        DeepGemmMxfp8BmmLinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.mxfp8.Mxfp8LinearKernel import (
+        Mxfp8LinearLayerConfig,
+    )
+    from vllm.model_executor.utils import weights_already_processed
+
+    assert DeepGemmMxfp8BmmLinearKernel.supports_pre_processed_weights is True
+
+    monkeypatch.setattr(
+        DeepGemmMxfp8BmmLinearKernel,
+        "is_supported",
+        classmethod(lambda cls, compute_capability=None: (True, None)),
+    )
+    kernel = DeepGemmMxfp8BmmLinearKernel(
+        Mxfp8LinearLayerConfig(weight_shape=(64, 128), bmm_batch_size=4)
+    )
+    method = ModelOptLinearMethod.__new__(ModelOptLinearMethod)
+    method.spec = QuantSpec(weight=kMxfp8Static, activation=kMxfp8Dynamic)
+    method.kernel = kernel
+    assert method.supports_pre_processed_weights is True
+
+    layer = torch.nn.Module()
+    layer.is_bmm = True
+    layer.bmm_batch_size = 4
+    layer.register_parameter(
+        "weight",
+        torch.nn.Parameter(
+            torch.empty(4, 64, 128, dtype=torch.float8_e4m3fn), requires_grad=False
+        ),
+    )
+    layer.register_parameter(
+        "weight_scale",
+        torch.nn.Parameter(
+            torch.empty(4, 64, 4, dtype=torch.uint8), requires_grad=False
+        ),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.modelopt.init_mxfp8_linear_kernel",
+        lambda **kwargs: kernel,
+    )
+    with weights_already_processed():
+        method.process_weights_after_loading(layer)
+    assert method.kernel is kernel
+    assert layer.weight.shape == (4, 64, 128)
+
+
 def test_modelopt_fp8_updates_weight_dims_after_transpose():
     """The per-tensor FP8 scheme transposes the weight to [in, out] and records
     that layout in layer.processed_weight_dims, which Humming reads.

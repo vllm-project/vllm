@@ -168,7 +168,11 @@ class PoolEngramEmbedding(ParallelEngramEmbedding):
 
     def process_weights_after_loading(self) -> None:
         """Serve once every GPU of the group has loaded its rows."""
-        assert self.table is not None
+        if self.table is None:
+            raise RuntimeError(
+                "Pre-processed weight loading does not support the Engram "
+                "peer group store; use disk loading"
+            )
         shard = self.table.shard.data_ptr()
         if (self.weight.data_ptr(), self.weight_scale_inv.data_ptr()) != (
             shard,

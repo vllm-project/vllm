@@ -1242,6 +1242,11 @@ class ParallelEngramEmbedding(nn.Module):
         of the group has finished loading its own."""
         if not self.peer_rows:
             return
+        if getattr(self, "_symm_handle", None) is None:
+            raise RuntimeError(
+                "Pre-processed weight loading cannot rebuild DeepSeek-V4.1 "
+                "symmetric-memory Engram peer tables; use disk loading"
+            )
         assert self._peer_group is not None
         torch.accelerator.synchronize()
         self._peer_group.barrier()
@@ -1619,7 +1624,9 @@ class EngramBatch:
         )
         max_peer_slot = min(max_tokens, ENGRAM_A2A_MIN_SLOT - 1)
         self.peer_exchange = None
-        if table.cpu_offload:
+        # Symmetric memory cannot live on meta; DeepseekV4Model rebuilds the
+        # batch in process_weights_after_loading once weights are installed.
+        if table.cpu_offload and device.type != "meta":
             from vllm.models.deepseek_v41.nvidia.ops.engram_peer import (
                 EngramPeerExchange,
             )
@@ -1805,12 +1812,30 @@ class Engram(nn.Module):
             head_dim,
             dtype=torch.bfloat16,
         )
-        if not self.embed_tokens.cpu_offload:
+        if not self.embed_tokens.cpu_offload or self.staged_rows.is_meta:
             self._prefetch_stream = None
             return
         if self._prefetch_stream is None:
             self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
         self._prefetch_done = torch.cuda.Event()
+
+    def materialize_staging(
+        self,
+        max_tokens: int,
+        device: torch.device,
+        prefetch_stream: torch.cuda.Stream | None,
+    ) -> None:
+        """Materialize staging left on meta after pre-processed weight loading."""
+        if not self.staged_rows.is_meta:
+            return
+        old_staged_rows = self.staged_rows
+        self._batch = None
+        self._prefetch_stream = prefetch_stream
+        self._prefetch_done = None
+        with torch.device(device):
+            self._init_staging(max_tokens, old_staged_rows.shape[-1])
+        torch.utils.swap_tensors(old_staged_rows, self.staged_rows)
+        self.staged_rows = old_staged_rows
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Look up, or prefetch from host memory, rows before the decoder layers
