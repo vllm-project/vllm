@@ -973,9 +973,9 @@ def _supports_native_decode(next_n: int) -> bool:
     instead of flattening to one single-token row per query, which re-reads
     the KV tile once per row.
     """
-    if current_platform.is_xpu():
-        return next_n == 1
     if not (current_platform.is_cuda() and has_deep_gemm()):
+        if current_platform.is_xpu():
+            return next_n == 1
         return next_n in (1, 2)
     if current_platform.is_device_capability_family(100):
         return True
