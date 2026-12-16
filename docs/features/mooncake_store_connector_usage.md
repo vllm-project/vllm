@@ -175,6 +175,38 @@ Store. It also covers prompt KV delivered directly by `MooncakeConnector`.
 }
 ```
 
+#### Sharing one Store key across TP ranks
+
+Set `enable_piece_put` on each instance that shares the cache. For example,
+use the following configuration with `--tensor-parallel-size 4` on both
+instances.
+
+```json
+{
+    "kv_connector": "MooncakeStoreConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {"enable_piece_put": true}
+}
+```
+
+With four distinct KV shards, each rank writes its own byte range in one
+object. The master publishes the key only after all four ranges are present.
+On a prefix hit each rank reads just its range. This reduces the key count
+from four to one per block, cache group, layer range and PCP rank. The KV
+payload size stays the same. Fully replicated groups keep their existing
+whole-object keys.
+
+Use the same TP size, DCP size and KV layout on all instances. Sharded
+groups use a separate key namespace, so enabling this option starts them
+with a cold cache. Use a distinct `cache_prefix` for incompatible layouts.
+
+The master and the native C++ Store client must include
+[Mooncake PR #5806](https://github.com/kvcache-ai/Mooncake/pull/5806).
+Use memory replicas and the classic transfer engine with RDMA or TCP v2.
+Mooncake limits a write to 128 pieces and does not support PiecePut with
+TENT, HA OpLog or object checksums. Leave `enable_offload`,
+`reuse_pd_transfer_engine`, `store_tp_size` and `enable_store_tp_lcm` unset.
+
 #### Sharing one Store across multiple Prefill TP sizes
 
 Heterogeneous-TP sharing normally uses a fixed `store_tp_size`. When several
@@ -444,6 +476,7 @@ reset waits at most 60 seconds.
   incompatible with sleep mode and the CuMem allocator.
 - `cache_prefix` (str): Namespace prepended to every store key. Different prefixes isolate cached blocks, even for identical prompts. Set to `"auto"` to derive a deployment fingerprint automatically (see below). Other strings remain literal custom prefixes. Default: `""` (no prefix; existing key format).
 - `save_decode_cache` (bool): Enable offloading decode tokens' KV cache. A `kv_consumer` does not save during prefill; when decode starts, it fills any missing block-aligned prompt prefix before appending completed decode blocks. Default: `false`.
+- `enable_piece_put` (bool) lets TP ranks [share a Store key](#sharing-one-store-key-across-tp-ranks) for each sharded block. Defaults to `false`.
 - `store_tp_size` (int): Common Store TP for divisible heterogeneous-TP
   sharing. See [Sharing one Store across multiple Prefill TP sizes](#sharing-one-store-across-multiple-prefill-tp-sizes).
 - `store_pp_size` (int | list[int]): Layer ranges of Store objects for sharing
