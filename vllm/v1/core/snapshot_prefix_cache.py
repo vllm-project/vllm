@@ -613,15 +613,18 @@ class SnapshotIndex:
         tables: Sequence[Sequence[KVCacheBlock]],
         gid: int,
         position: int,
+        missing: dict[int, int],
     ) -> list[KVCacheBlock] | None:
         """The request's blocks of window group `gid` ending at `position`, if
         every one is hashed at its place. A block the request freed or passed
         unhashed is taken from another snapshot's copy, as block mode takes
-        any cached copy."""
+        any cached copy. `missing` maps a group to the last block index an
+        earlier probe of this commit found missing: a window over it is
+        missing too."""
         bs = self.block_sizes[gid]
         start = self.skipped[gid](position) // bs
         end = position // bs
-        if end > len(tables[gid]):
+        if end > len(tables[gid]) or start <= missing.get(gid, -1) < end:
             return None
         table = tables[gid]
         window = None
@@ -635,6 +638,7 @@ class SnapshotIndex:
             if block.block_hash == key:
                 continue
             if block.block_hash is not None or (copy := self._owned_copy(key)) is None:
+                missing[gid] = i
                 return None
             if window is None:
                 window = list(table[start:end])
@@ -647,15 +651,16 @@ class SnapshotIndex:
         tables: Sequence[Sequence[KVCacheBlock]],
         states: dict[tuple[int, int], list[KVCacheBlock]],
         position: int,
+        missing: dict[int, int],
     ) -> list[KVCacheBlock] | None:
         """Every window group's window at `position`, concatenated, or None if
-        one is missing."""
+        one is missing (`missing`: see `_table_window`)."""
         out: list[KVCacheBlock] = []
         for gid in self.state_group_ids:
             if gid in self.pending_group_ids:
                 window = states.get((gid, position))
             else:
-                window = self._table_window(request, tables, gid, position)
+                window = self._table_window(request, tables, gid, position, missing)
             if window is None:
                 return None
             out.extend(window)
@@ -698,8 +703,11 @@ class SnapshotIndex:
                 candidates = iter(
                     range(pos0 + g, round_down(num_cached_tokens, g) + 1, g)
                 )
+            # Probes change nothing and move forward, as windows do: only the
+            # last block a probe found missing can be under a later window.
+            missing: dict[int, int] = {}
             for p in candidates:
-                window = self._windows_at(request, tables, states, p)
+                window = self._windows_at(request, tables, states, p, missing)
                 if window is not None:
                     windows[p] = window
             positions = list(windows)
