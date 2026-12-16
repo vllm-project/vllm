@@ -38,6 +38,7 @@ from vllm.entrypoints.generate.base.protocol import (
     TopLogprobsParam,
     resolve_return_mm_kwargs_alias,
     structured_outputs_from_response_format,
+    validate_beam_search_request,
     validate_cache_salt,
     validate_structural_tag_response_format,
     validate_structured_outputs_structural_tag,
@@ -325,9 +326,12 @@ class ChatCompletionRequest(OpenAIBaseModel):
     truncation_side: Literal["left", "right"] | None = Field(
         default=None,
         description=(
-            "Which side to truncate from when truncate_prompt_tokens is active. "
-            "'right' keeps the first N tokens. "
-            "'left' keeps the last N tokens."
+            "'left' truncates from the start. 'right' truncates from the end. "
+            "Special tokens that the tokenizer adds when add_special_tokens is set "
+            "(such as BOS) are kept and take slots within the truncate_prompt_tokens "
+            "limit, unless there are more of them than the limit. Tokens from the "
+            "chat template are part of the text and can be cut. Multimodal prompts "
+            "are sliced without this exception."
         ),
     )
     prompt_logprobs: int | None = None
@@ -658,9 +662,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
         Call after `adjust_request`, which may set `_grammar_from_parser`.
         `True` constrains from the first generated token; `None` lets the
         engine check the prompt with its own reasoning parser.
+        `include_reasoning` only filters the response, so it is not used here.
         """
-        if not self.include_reasoning:
-            return True
         if self._grammar_from_parser:
             # The Mistral grammar already includes an optional `think?`
             # rule that handles both reasoning and non-reasoning outputs.
@@ -885,11 +888,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
     def check_logprobs(cls, data):
         if not isinstance(data, dict):
             return data
-        if data.get("logprob_token_ids") and data.get("use_beam_search"):
-            raise VLLMValidationError(
-                "`logprob_token_ids` is not supported with beam search.",
-                parameter="logprob_token_ids",
-            )
+        validate_beam_search_request(data)
 
         if data.get("logprob_token_ids") and not data.get("logprobs"):
             raise VLLMValidationError(
