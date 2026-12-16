@@ -25,6 +25,12 @@ def _is_sm120() -> bool:
     return current_platform.get_device_capability() == (12, 0)
 
 
+@lru_cache(maxsize=1)
+def _is_sm121() -> bool:
+    """True on sm_121 (DGX Spark GB10): selects the 48-SM sm_121 tuning table."""
+    return current_platform.get_device_capability() == (12, 1)
+
+
 @triton.jit
 def _maybe_dequant(tile):
     if tile.dtype == tl.uint8:
@@ -600,6 +606,25 @@ def _select_sm120_config(
     return 32, 4, 1
 
 
+def _select_sm121_config(base_programs: int) -> tuple[int, int, int]:
+    """(block_n, target_splits, num_warps) tuned on sm_121 (DGX Spark GB10, 48 SMs).
+    Logical-index fp8 batches take qsa_fp8.
+    """
+    if base_programs <= 1:
+        return 64, 64, 8
+    if base_programs <= 2:
+        return 32, 48, 8
+    if base_programs <= 4:
+        return 64, 8, 8
+    if base_programs <= 8:
+        return 32, 8, 4
+    if base_programs <= 24:
+        return 64, 2, 8
+    if base_programs <= 48:
+        return 32, 2, 8
+    return 32, 1, 4
+
+
 def _select_sm90_config(
     base_programs: int, use_prefill_config: bool, is_fp8: bool
 ) -> tuple[int, int, int]:
@@ -674,6 +699,8 @@ def _select_config(
         BLOCK_N, target_splits, num_warps = _select_sm120_config(
             base_programs, use_prefill_config, is_fp8
         )
+    elif _is_sm121():
+        BLOCK_N, target_splits, num_warps = _select_sm121_config(base_programs)
     elif _is_sm90():
         BLOCK_N, target_splits, num_warps = _select_sm90_config(
             base_programs, use_prefill_config, is_fp8

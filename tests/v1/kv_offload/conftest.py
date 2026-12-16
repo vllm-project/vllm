@@ -90,6 +90,7 @@ def make_offloading_config(
             is_parallelism_agnostic=is_parallelism_agnostic,
         ),
         replicated_layout=replicated_layout,
+        kv_cache_layout="LBNHC",
         canonical_slot_sizes=(
             (worker_kv_bytes_per_block * world_size,) if canonical_layout else ()
         ),

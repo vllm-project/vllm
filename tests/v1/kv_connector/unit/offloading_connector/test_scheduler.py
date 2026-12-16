@@ -9542,13 +9542,18 @@ def test_lookahead_partial_store_uses_checkpoint_hash(lookahead):
 
 
 def _make_sparse_mamba_offload_engine(
-    offload_prompt_only=False, *, async_scheduling=False, num_blocks=100
+    offload_prompt_only=False,
+    *,
+    async_scheduling=False,
+    num_blocks=100,
+    num_speculative_tokens=0,
 ):
     config = create_vllm_config(
         block_size=16,
         max_num_batched_tokens=160,
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
+        num_speculative_tokens=num_speculative_tokens or None,
         kv_connector_extra_config={
             "cpu_bytes_to_use": 1 << 20,
             "offload_prompt_only": offload_prompt_only,
@@ -9557,6 +9562,8 @@ def _make_sparse_mamba_offload_engine(
     config.scheduler_config.async_scheduling = async_scheduling
     config.scheduler_config.scheduler_reserve_full_isl = False
     config.cache_config.prefix_cache_retention_interval = 0
+    if num_speculative_tokens:
+        set_mtp_config(config, num_speculative_tokens)
     caches = make_kv_cache_config(
         block_size=16,
         num_blocks=num_blocks,
@@ -9565,6 +9572,11 @@ def _make_sparse_mamba_offload_engine(
     )
     caches.prefix_cache_retention_interval = 0
     caches.cache_hit_alignment_tokens = 16
+    if num_speculative_tokens:
+        group = caches.kv_cache_groups[1]
+        group.manager_config = group.manager_config.replace_params(
+            num_speculative_blocks=1
+        )
     init_none_hash(sha256)
     return create_scheduler(
         config, num_blocks=num_blocks, kv_cache_config=caches, hash_block_size=16
@@ -9862,5 +9874,122 @@ def test_sparse_mamba_decode_checkpoint_stores_confirmed_boundary_in_flight_stop
         decode_key = make_offload_key(producer.block_hashes[5], 1)
         assert manager.lookup(prompt_key, context) is LookupResult.HIT
         assert manager.lookup(decode_key, context) is LookupResult.HIT
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("prompt_only,external_tokens", [(False, 96), (True, 48)])
+def test_sparse_mamba_decode_checkpoint_roundtrip_async_mtp(
+    prompt_only, external_tokens
+):
+    """Async MTP decode still stores the last retained decode state to CPU."""
+    engine = _make_sparse_mamba_offload_engine(
+        prompt_only, async_scheduling=True, num_speculative_tokens=3
+    )
+    try:
+        connector = engine.connector
+        assert isinstance(connector, OffloadingConnector)
+        lookahead = engine.vllm_config.num_hash_lookahead_tokens
+        producer = Request(
+            "producer",
+            list(range(52)),
+            SamplingParams(max_tokens=56),
+            None,
+            block_hasher=get_request_block_hasher(16, sha256, lookahead),
+        )
+        engine.add_request(producer)
+        in_flight = []
+        token_id = 1000
+        for _ in range(80):
+            if producer.is_finished() and not in_flight and not engine.has_requests():
+                break
+            output = engine.schedule()
+            if producer.request_id in output.num_scheduled_tokens:
+                in_flight.append(output)
+                if len(in_flight) < 2 and not producer.is_finished():
+                    continue
+            elif producer.request_id not in output.num_scheduled_tokens:
+                meta = output.kv_connector_metadata
+                assert isinstance(meta, OffloadingConnectorMetadata)
+                _report_jobs(engine, output, set(meta.store_jobs))
+                continue
+            done_out = in_flight.pop(0)
+            done_meta = done_out.kv_connector_metadata
+            assert isinstance(done_meta, OffloadingConnectorMetadata)
+            sched_spec = done_out.scheduled_spec_decode_tokens.get(
+                producer.request_id, ()
+            )
+            num_sampled = min(2, 1 + len(sched_spec)) if sched_spec else 1
+            runner_output = create_model_runner_output(
+                [producer],
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs=dict.fromkeys(done_meta.store_jobs, 1)
+                ),
+            )
+            runner_output.sampled_token_ids = (
+                [[]]
+                if producer.is_finished()
+                else [list(range(token_id, token_id + num_sampled))]
+            )
+            token_id += num_sampled
+            engine.update_from_output(done_out, runner_output)
+        while in_flight:
+            done_out = in_flight.pop(0)
+            done_meta = done_out.kv_connector_metadata
+            assert isinstance(done_meta, OffloadingConnectorMetadata)
+            _report_jobs(engine, done_out, set(done_meta.store_jobs))
+        for _ in range(4):
+            if not engine.has_requests():
+                break
+            drain_step = engine.schedule()
+            drain_meta = drain_step.kv_connector_metadata
+            assert isinstance(drain_meta, OffloadingConnectorMetadata)
+            _report_jobs(engine, drain_step, set(drain_meta.store_jobs))
+        assert producer.num_tokens == 108
+        assert not engine.has_requests()
+
+        manager = connector.scheduler.manager
+        assert isinstance(manager, CPUOffloadingManager)
+        decode_key = make_offload_key(producer.block_hashes[5], 1)
+        assert (
+            manager.lookup(decode_key, ReqContext(req_id="probe")) is LookupResult.HIT
+        ) == (not prompt_only)
+
+        followup = Request(
+            "followup",
+            [*producer.all_token_ids, 200, 201],
+            SamplingParams(max_tokens=1),
+            None,
+            block_hasher=get_request_block_hasher(16, sha256, lookahead),
+        )
+        assert engine.reset_prefix_cache(reset_connector=False)
+        engine.add_request(followup)
+        load_step = engine.schedule()
+        meta = load_step.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        [(job_id, job)] = meta.load_jobs.items()
+        assert job.req_id == followup.request_id and not job.sync
+        assert followup.prefill_stats is not None
+        assert followup.prefill_stats.num_external_cached_tokens == external_tokens
+        engine.update_from_output(
+            load_step,
+            create_model_runner_output(
+                [],
+                finished_recving={followup.request_id},
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs={job_id: 1}
+                ),
+            ),
+        )
+        recomputed_tokens = 0
+        for _ in range(4):
+            resume = engine.schedule()
+            recomputed_tokens += resume.num_scheduled_tokens[followup.request_id]
+            engine.update_from_output(resume, _sparse_mamba_runner_output(followup))
+            if followup.is_finished():
+                break
+        assert followup.is_finished()
+        assert recomputed_tokens == followup.num_prompt_tokens - external_tokens
     finally:
         engine.shutdown()
