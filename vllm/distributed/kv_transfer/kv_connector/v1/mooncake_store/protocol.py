@@ -13,9 +13,10 @@ Wire format (REQ/REP over IPC):
           frame 1: mode, one of PRESENCE_MODES
           frame 2: hash_len (u16 big-endian) — byte length of each block hash
           frame 3: the request's block hashes, concatenated
-          frame 4: the keys, three u32 big-endian each: KV cache group id,
-                   start token, end token; the key's hash is the one ending
-                   at its end token
+          frame 4: the keys, u32 big-endian, per KV cache group: its id,
+                   block size and number of keys, then the token each key
+                   ends at, in increasing order (`KVKeys`); a key holds its
+                   block up to its end and its hash is the one ending there
         Response: [RESP_OK] followed by one byte per key (1 present, 0 not),
                   or [RESP_ERR]
 
@@ -38,6 +39,7 @@ from typing import TypeVar
 import numpy as np
 
 from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKeys
+from vllm.v1.core.kv_cache_utils import BlockHash
 
 # Request message-type tags. Frame 0 of every request.
 PRESENCE_MSG: bytes = b"presence"
@@ -60,20 +62,35 @@ _T = TypeVar("_T")
 
 
 def encode_keys(keys: KVKeys) -> bytes:
-    rows = np.empty((len(keys), 3), dtype=_KEY_DTYPE)
-    row = 0
-    for group_id, block_size, ends in zip(keys.group_ids, keys.block_sizes, keys.ends):
-        end = np.array(ends, dtype=np.int64)
-        rows[row : row + len(ends), 0] = group_id
-        rows[row : row + len(ends), 1] = (end - 1) // block_size * block_size
-        rows[row : row + len(ends), 2] = end
-        row += len(ends)
-    return rows.tobytes()
+    """`keys` without their hashes, which travel in their own frame."""
+    return b"".join(
+        np.array([group_id, block_size, len(ends), *ends], dtype=_KEY_DTYPE).tobytes()
+        for group_id, block_size, ends in zip(
+            keys.group_ids, keys.block_sizes, keys.ends
+        )
+    )
 
 
-def decode_keys(payload: bytes | memoryview) -> np.ndarray:
-    """The (group id, start, end) rows of `encode_keys`."""
-    return np.frombuffer(payload, dtype=_KEY_DTYPE).reshape(-1, 3)
+def decode_keys(
+    payload: bytes | memoryview,
+    block_hashes: Sequence[BlockHash],
+    hash_block_size: int,
+) -> KVKeys:
+    """The keys `encode_keys` encoded, over the request's `block_hashes`."""
+    values = np.frombuffer(payload, dtype=_KEY_DTYPE).tolist()
+    group_ids: list[int] = []
+    block_sizes: list[int] = []
+    ends: list[list[int]] = []
+    i = 0
+    while i < len(values):
+        group_id, block_size, num_keys = values[i : i + 3]
+        group_ids.append(group_id)
+        block_sizes.append(block_size)
+        ends.append(values[i + 3 : i + 3 + num_keys])
+        i += 3 + num_keys
+    return KVKeys(
+        tuple(group_ids), tuple(block_sizes), tuple(ends), block_hashes, hash_block_size
+    )
 
 
 def encode_presence(present: Sequence[bool]) -> bytes:

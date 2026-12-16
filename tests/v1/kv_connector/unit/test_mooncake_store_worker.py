@@ -102,9 +102,9 @@ def _hashes(*raw: bytes) -> list[BlockHash]:
     return [BlockHash(value) for value in raw]
 
 
-def _present(owner, keys, block_hashes, mode: bytes = LOOKUP_MODE) -> list[bool]:
-    """Which of `keys`, as (KV cache group id, start, end), the store holds."""
-    present = owner.key_presence(keys, block_hashes, mode)
+def _present(owner, keys: KVKeys, mode: bytes = LOOKUP_MODE) -> list[bool]:
+    """Which of `keys` the store holds."""
+    present = owner.key_presence(keys, mode)
     assert present is not None
     return present
 
@@ -3885,7 +3885,8 @@ def test_hybrid_lookup_uses_each_pp_stage_schema(
             for g in range(2)
         )
         # The keys of a 32-token hit: both attention blocks and the GDN state.
-        assert _present(stage, [(0, 0, 16), (0, 16, 32), (1, 16, 32)], hashes) == [
+        keys = KVKeys((0, 1), (16, 16), ([16, 32], [32]), hashes, 16)
+        assert _present(stage, keys) == [
             missing_group != 0,
             missing_group != 0,
             missing_group != 1,
@@ -5357,15 +5358,14 @@ def test_presence_requires_every_mamba_shard():
     )
     _rebuild_token_dbs(worker)
 
-    keys = [(0, 0, 16), (0, 16, 32), (1, 16, 32)]
-    hashes = _hashes(b"h0", b"h1")
+    keys = KVKeys((0, 1), (16, 16), ([16, 32], [32]), _hashes(b"h0", b"h1"), 16)
     worker.store.batch_is_exist.side_effect = lambda names: [1] * len(names)
-    assert _present(worker, keys, hashes) == [True, True, True]
+    assert _present(worker, keys) == [True, True, True]
 
     worker.store.batch_is_exist.side_effect = lambda names: [
         0 if "tp_rank:1" in k and "group:1" in k else 1 for k in names
     ]
-    assert _present(worker, keys, hashes) == [True, True, False]
+    assert _present(worker, keys) == [True, True, False]
 
 
 @pytest.mark.parametrize(
@@ -5384,9 +5384,8 @@ def test_presence_requires_every_store_chunk_of_a_key(
     chunk_size, missing_chunk, expected
 ):
     """A key is held only if every Store chunk from its block's start to its
-    end is, whatever order the keys come in: a block key cannot hide an absent
-    interior chunk, and a key ending inside a chunk needs that chunk's partial
-    object instead of the full one."""
+    end is: a block key cannot hide an absent interior chunk, and a key ending
+    inside a chunk needs that chunk's partial object instead of the full one."""
     worker = _make_bare_worker(block_size=16)
     worker.token_dbs = [
         _rank_local_db(
@@ -5395,9 +5394,9 @@ def test_presence_requires_every_store_chunk_of_a_key(
             hash_block_size=4,
         )
     ]
-    # Every 4-token end of two 16-token blocks.
-    keys = [(0, start, start + end) for start in (0, 16) for end in (4, 8, 12, 16)]
     hashes = [BlockHash(f"h{i}".encode()) for i in range(8)]
+    # Every 4-token end of two 16-token blocks.
+    keys = KVKeys((0,), (16,), (list(range(4, 33, 4)),), hashes, 4)
     present = {
         f"@group:0@{block_hash.hex()}"
         for index, block_hash in enumerate(hashes)
@@ -5407,15 +5406,16 @@ def test_presence_requires_every_store_chunk_of_a_key(
         int(any(name.endswith(suffix) for suffix in present)) for name in names
     ]
 
-    assert _present(worker, keys, hashes) == expected
-    assert _present(worker, keys[::-1], hashes) == expected[::-1]
+    assert _present(worker, keys) == expected
     # The chunks asked are those a load of the keys reads.
     names = worker.store.batch_is_exist.call_args.args[0]
     assert sorted(name.rsplit("@", 1)[1] for name in names) == sorted(
         {
             chunk_hash.hex()
-            for _, start, end in keys
-            for *_, chunk_hash in worker.token_dbs[0].process_tokens(end, hashes, start)
+            for key in keys
+            for *_, chunk_hash in worker.token_dbs[0].process_tokens(
+                key.end, hashes, key.start
+            )
         }
     )
 
@@ -5428,7 +5428,8 @@ def test_presence_requires_all_dcp_rank_namespaces():
     _refresh_group_tp_replication_factors(worker)
     worker.store.batch_is_exist.return_value = [1, 1, 0, 1]
 
-    assert _present(worker, [(0, 0, 16)], _hashes(b"a0")) == [False]
+    keys = KVKeys((0,), (16,), ([16],), _hashes(b"a0"), 16)
+    assert _present(worker, keys) == [False]
     assert worker.store.batch_is_exist.call_args.args[0] == [
         "test-model@tp_rank:0@pcp0@dcp0@layers:0-2@group:0@6130",
         "test-model@tp_rank:1@pcp0@dcp1@layers:0-2@group:0@6130",
@@ -5469,7 +5470,8 @@ def test_presence_keys_a_sub_block_tail_by_its_end_hash():
         int(name.endswith(hashes[2].hex())) for name in names
     ]
 
-    assert _present(worker, [(0, 0, 8), (0, 0, 12), (1, 0, 12)], hashes) == [
+    keys = KVKeys((0, 1), (16, 16), ([8, 12], [12]), hashes, 4)
+    assert _present(worker, keys) == [
         False,
         True,
         True,
@@ -6308,9 +6310,8 @@ def test_worker_get_kv_connector_stats_resets_after_read():
 def test_presence_records_results_and_failure_status(results):
     worker = _make_bare_worker()
     worker.store.batch_is_exist.return_value = results
-    result = worker.key_presence(
-        [(0, 0, 16), (0, 16, 32)], _hashes(b"a0", b"a1"), LOOKUP_MODE
-    )
+    keys = KVKeys((0,), (16,), ([16, 32],), _hashes(b"a0", b"a1"), 16)
+    result = worker.key_presence(keys, LOOKUP_MODE)
     stats = worker.get_kv_connector_stats()
     failed = len(results) != 2 or any(value < 0 for value in results)
     assert isinstance(stats, MooncakeStoreConnectorStats)

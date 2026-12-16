@@ -812,6 +812,12 @@ def _keys(num_tokens: int = 48) -> KVKeys:
     )
 
 
+def _sent_keys(frames) -> list[list[int]]:
+    """The (KV cache group id, start, end) of the keys a lookup request sends."""
+    keys = protocol.decode_keys(frames[4], _HASHES, 16)
+    return [[key.group_id, key.start, key.end] for key in keys]
+
+
 # Rank 0's answer for three keys: the first two present.
 _PRESENT = protocol.encode_presence([True, True, False])
 _FOUND = [LookupResult.HIT, LookupResult.HIT, LookupResult.MISS]
@@ -822,7 +828,7 @@ def _answer_every_key(sock) -> None:
 
     def recv(flags: int = 0) -> bytes:
         frames = sock.send_multipart.call_args[0][0]
-        return protocol.encode_presence([True] * len(protocol.decode_keys(frames[4])))
+        return protocol.encode_presence([True] * len(_sent_keys(frames)))
 
     sock.recv.side_effect = recv
 
@@ -848,7 +854,7 @@ def test_lookup_key_client_lookup_sends_tagged_keys():
     assert sent_frames[0] == protocol.PRESENCE_MSG
     assert sent_frames[1] == protocol.LOOKUP_MODE
     assert sent_frames[3] == b"".join(_HASHES[:3])
-    assert protocol.decode_keys(sent_frames[4]).tolist() == [
+    assert _sent_keys(sent_frames) == [
         [0, 0, 16],
         [0, 16, 32],
         [0, 32, 48],
@@ -1307,7 +1313,7 @@ def _answered_lease(store: MooncakeKVStore, keys: KVKeys) -> list[bool]:
 
 def _sent_mode_and_keys(sock: MagicMock) -> tuple[bytes, list[list[int]]]:
     frames = sock.send_multipart.call_args[0][0]
-    return frames[1], protocol.decode_keys(frames[4]).tolist()
+    return frames[1], _sent_keys(frames)
 
 
 def test_store_answers_pending_until_the_lookup_arrives():
@@ -1393,7 +1399,7 @@ def test_failing_leases_skip_lookups_as_failing_lookups_do(monkeypatch):
         frames = sock.send_multipart.call_args[0][0]
         if frames[1] == protocol.LEASE_MODE:
             return protocol.RESP_ERR
-        return protocol.encode_presence([True] * len(protocol.decode_keys(frames[4])))
+        return protocol.encode_presence([True] * len(_sent_keys(frames)))
 
     sock.recv.side_effect = recv
     try:
@@ -1432,8 +1438,8 @@ def test_lease_answer_is_reused_only_for_the_same_keys(monkeypatch):
 
     def recv(flags: int = 0) -> bytes:
         # Rank 0 holds every key but the full-attention one ending at 48.
-        rows = protocol.decode_keys(sock.send_multipart.call_args[0][0][4])
-        return protocol.encode_presence([row != [0, 32, 48] for row in rows.tolist()])
+        rows = _sent_keys(sock.send_multipart.call_args[0][0])
+        return protocol.encode_presence([row != [0, 32, 48] for row in rows])
 
     sock.recv.side_effect = recv
     # Keys (0, 0, 32), (0, 32, 48), (1, 32, 48), then (0, 32, 64) in place of
@@ -1461,10 +1467,7 @@ def test_protocol_tags_are_distinct_and_non_empty():
 
 def test_presence_round_trip_keeps_keys_and_answers():
     keys = KVKeys((1, 0), (16, 16), ([40], [16]), _HASHES, 8)
-    assert protocol.decode_keys(protocol.encode_keys(keys)).tolist() == [
-        [1, 32, 40],
-        [0, 0, 16],
-    ]
+    assert protocol.decode_keys(protocol.encode_keys(keys), _HASHES, 8) == keys
     answer = protocol.encode_presence([False, True])
     assert protocol.decode_presence(answer, 2, ("no", "yes")) == ["no", "yes"]
     with pytest.raises(ValueError):

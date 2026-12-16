@@ -245,8 +245,7 @@ class _WorkerLookupClient:
         self.worker = worker
 
     def _presence(self, keys, mode, answers):
-        rows = [(key.group_id, key.start, key.end) for key in keys]
-        present = self.worker.key_presence(rows, keys.block_hashes, mode)
+        present = self.worker.key_presence(keys, mode)
         # The client answers a failed lookup as a miss for every key.
         if present is None:
             return [answers[0]] * len(keys)

@@ -2578,60 +2578,57 @@ class MooncakeStoreWorker:
             return None
         return MooncakeStoreWorkerMetadata(completed_saves=completed_saves)
 
-    def key_presence(
-        self,
-        keys: Sequence[Sequence[int]],
-        block_hashes: Sequence[BlockHash],
-        mode: bytes,
-    ) -> list[bool] | None:
-        """Whether every rank namespace that loads each key holds all of its
-        Store chunks; None if the store could not answer.
+    def key_presence(self, keys: KVKeys, mode: bytes) -> list[bool] | None:
+        """Whether every rank namespace that loads each of `keys` holds all of
+        its Store chunks; None if the store could not answer.
 
-        `keys` are (KV cache group id, start, end) rows. LOOKUP_MODE and
-        LEASE_MODE lease what they find, PROBE_MODE leases nothing.
+        LOOKUP_MODE and LEASE_MODE lease what they find, PROBE_MODE leases
+        nothing.
         """
         if self._capacity_only:
             return [False] * len(keys)
-        # The Store chunks of the keys, each once: the end of its objects in
-        # `names`, and for a full chunk the full chunk before it in its block
-        # (-1 for the first). The keys of a block are prefixes of each other
-        # and come in token order, so a block's chunks, those process_tokens
-        # walks, are walked once unless a key ends before the walked chunks.
+        block_hashes = keys.block_hashes
         names: list[str] = []
-        chunk_slots: dict[int, int] = {}
-        names_end: list[int] = []
-        prev_full: list[int] = []
-        # Per key: its last full chunk and its partial last chunk, -1 if none.
-        key_full: list[int] = []
-        key_tail: list[int] = []
-        num_dbs = len(self.token_dbs)
-        block_g = block_start = full = -1
-        walked = 0
-        for group_id, start, end in keys:
+        # Per group: its Store chunks, the full ones (those process_tokens
+        # walks) then the keys' partial last ones, by the token each ends at;
+        # and per key the index of its last full chunk and of its partial
+        # last chunk among them, -1 if none. A block's keys are prefixes of
+        # each other in token order, so its full chunks are walked once.
+        walks = []
+        for group_id, block_size, ends in zip(
+            keys.group_ids, keys.block_sizes, keys.ends
+        ):
             g_idx = self.store_group_ids[group_id]
-            if g_idx != block_g or start != block_start or end < walked:
-                block_g, block_start, walked, full = g_idx, start, start, -1
             db = self.token_dbs[g_idx]
             size = db.chunk_size
-            tail = -1
-            for chunk_id in range(cdiv(walked, size), cdiv(end, size)):
-                chunk_end = min((chunk_id + 1) * size, end)
-                is_full = chunk_end - chunk_id * size == size
-                slot = chunk_slots.setdefault(
-                    chunk_end * num_dbs + g_idx, len(names_end)
-                )
-                if slot == len(names_end):
-                    hash_hex = block_hashes[chunk_end // db.hash_block_size - 1].hex()
-                    for key_prefix in self._lookup_key_prefixes[g_idx]:
-                        names.append(PoolKey.build_key_string(key_prefix, hash_hex))
-                    names_end.append(len(names))
-                    prev_full.append(full if is_full else -1)
-                if is_full:
-                    full, walked = slot, chunk_end
+            fulls: list[int] = []
+            tails: list[int] = []
+            key_full: list[int] = []
+            key_tail: list[int] = []
+            block_start = walked = full = -1
+            for end in ends:
+                start = (end - 1) // block_size * block_size
+                if start != block_start:
+                    block_start, walked, full = start, start, -1
+                for chunk_end in range(walked + size, end + 1, size):
+                    full = len(fulls)
+                    fulls.append(chunk_end)
+                    walked = chunk_end
+                key_full.append(full)
+                if end % size:
+                    key_tail.append(len(tails))
+                    tails.append(end)
                 else:
-                    tail = slot
-            key_full.append(full)
-            key_tail.append(tail)
+                    key_tail.append(-1)
+            prefixes = self._lookup_key_prefixes[g_idx]
+            hash_block_size = db.hash_block_size
+            for chunk_end in itertools.chain(fulls, tails):
+                hash_hex = block_hashes[chunk_end // hash_block_size - 1].hex()
+                for key_prefix in prefixes:
+                    names.append(PoolKey.build_key_string(key_prefix, hash_hex))
+            walks.append(
+                (len(prefixes), block_size, size, fulls, tails, key_full, key_tail)
+            )
         if not names:
             return [False] * len(keys)
 
@@ -2674,18 +2671,29 @@ class MooncakeStoreWorker:
         if num_errors:
             return None
 
-        held = [value == 1 for value in res]
-        # Per chunk: whether its objects, and for a full chunk those of every
-        # full chunk before it in its block, are held.
-        chunk_held: list[bool] = []
+        held_objects = [value == 1 for value in res]
+        present: list[bool] = []
         begin = 0
-        for stop, prev in zip(names_end, prev_full):
-            chunk_held.append(all(held[begin:stop]) and (prev < 0 or chunk_held[prev]))
+        for walk in walks:
+            num_prefixes, block_size, size, fulls, tails, key_full, key_tail = walk
+            stop = begin + num_prefixes * (len(fulls) + len(tails))
+            # Per chunk, whether all its objects are held.
+            objects = iter(held_objects[begin:stop])
+            held = list(map(all, zip(*[objects] * num_prefixes)))
             begin = stop
-        return [
-            (full < 0 or chunk_held[full]) and (tail < 0 or chunk_held[tail])
-            for full, tail in zip(key_full, key_tail)
-        ]
+            # Per full chunk, whether it and every full chunk before it in its
+            # block are held.
+            chain: list[bool] = []
+            ok = True
+            for chunk_end, chunk_held in zip(fulls, held):
+                ok = chunk_held and (ok or (chunk_end - size) % block_size == 0)
+                chain.append(ok)
+            tail_held = held[len(fulls) :]
+            present.extend(
+                (full < 0 or chain[full]) and (tail < 0 or tail_held[tail])
+                for full, tail in zip(key_full, key_tail)
+            )
+        return present
 
     def get_kv_events(self) -> list[BlockStored]:
         if self.enable_kv_events and self.kv_send_thread is not None:
@@ -2772,14 +2780,15 @@ class LookupKeyServer:
                 if msg_type == PRESENCE_MSG:
                     mode = bytes(all_frames[1])
                     hash_len = int.from_bytes(all_frames[2], byteorder="big")
-                    block_hashes = BlobBlockHashes(all_frames[3].buffer, hash_len)
-                    keys = decode_keys(all_frames[4].buffer)
+                    keys = decode_keys(
+                        all_frames[4].buffer,
+                        BlobBlockHashes(all_frames[3].buffer, hash_len),
+                        self.store_worker.hash_block_size,
+                    )
                     try:
                         if mode not in PRESENCE_MODES:
                             raise ValueError(f"Unknown presence mode {mode!r}")
-                        present = self.store_worker.key_presence(
-                            keys.tolist(), block_hashes, mode
-                        )
+                        present = self.store_worker.key_presence(keys, mode)
                         self.socket.send(
                             RESP_ERR if present is None else encode_presence(present)
                         )
