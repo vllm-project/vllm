@@ -137,8 +137,14 @@ impl ClientInner {
         (self.scheduler_stats_recorder.as_ref()).and_then(SchedulerStatsRecorder::load_report)
     }
 
-    pub fn suffix_corpus_admission(&self, engine_id: &EngineId) -> Option<SuffixCorpusAdmission> {
-        self.suffix_corpus_admissions.get(engine_id).cloned()
+    pub fn suffix_corpus_admission(
+        &self,
+        engine_id: &EngineId,
+        request: &EngineCoreRequest,
+    ) -> Option<SuffixCorpusAdmission> {
+        self.suffix_corpus_admissions
+            .get(engine_id)
+            .map(|admission| admission.for_request(request))
     }
 
     /// Record a completed sleep or wake transition in

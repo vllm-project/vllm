@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
+from vllm.v1.engine.suffix_corpus import SuffixCorpusEntry
 
 if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
     pytest.skip("requires CUDA, ROCm or XPU", allow_module_level=True)
@@ -68,6 +69,10 @@ def _make(k, depth, max_reqs, max_len, corpus_tokens, adaptive=False):
         use_dense_all_token_ids=True,
     )
     return SuffixSpeculator(cfg, DEVICE, req_states), req_states
+
+
+def _ingest(spec, documents):
+    spec.ingest_corpus_entries([SuffixCorpusEntry(doc, 0) for doc in documents])
 
 
 def _set(req_states, slot, prompt, output):
@@ -155,7 +160,7 @@ def test_corpus_drafts_are_real_continuations(vocab):
                 continue
             num_from_corpus += 1
             assert _follows_in_corpus(docs, hist, got), (rnd, s)
-        spec.ingest_corpus_entries(approved)
+        _ingest(spec, approved)
         docs.extend(approved)
     if vocab == 16:
         # Small vocabularies make cross-request matches common.
@@ -171,7 +176,7 @@ def test_corpus_ingests_approved_entries_after_request_retirement():
     rs.remove_request("done")
     assert spec.corpus.tolist() == [-1] * 16
 
-    spec.ingest_corpus_entries([[3, 4], [], [6, 7, 8]])
+    _ingest(spec, [[3, 4], [], [6, 7, 8]])
     assert spec.corpus.tolist() == [3, 4, -1, 6, 7, 8] + [-1] * 10
     assert int(spec.doc_seq) == 2
 
@@ -179,7 +184,7 @@ def test_corpus_ingests_approved_entries_after_request_retirement():
 def test_corpus_draft_from_finished_response():
     k, depth, max_reqs, max_len = 5, 8, 2, 128
     spec, rs = _make(k, depth, max_reqs, max_len, corpus_tokens=1024)
-    spec.ingest_corpus_entries([[7, 8, 9, 10, 11, 12, 13, 14]])
+    _ingest(spec, [[7, 8, 9, 10, 11, 12, 13, 14]])
     # A new request whose output starts like the finished response.
     _set(rs, 1, [50, 51], [7, 8, 9])
     drafts, num_valid = _propose(spec, rs, [1])
@@ -190,7 +195,7 @@ def test_corpus_draft_from_finished_response():
 def test_longer_corpus_match_wins_over_local():
     k, depth, max_reqs, max_len = 3, 8, 2, 128
     spec, rs = _make(k, depth, max_reqs, max_len, corpus_tokens=1024)
-    spec.ingest_corpus_entries([[1, 2, 3, 4, 70, 71, 72]])
+    _ingest(spec, [[1, 2, 3, 4, 70, 71, 72]])
     # Locally only "4" recurs (continuing with 99); the corpus matches
     # "1 2 3 4".
     _set(rs, 1, [4, 99, 98], [1, 2, 3, 4])
@@ -202,7 +207,7 @@ def test_longer_corpus_match_wins_over_local():
 def test_draft_stops_at_document_end():
     k, depth, max_reqs, max_len = 6, 8, 2, 128
     spec, rs = _make(k, depth, max_reqs, max_len, corpus_tokens=1024)
-    spec.ingest_corpus_entries([[5, 6, 7, 8], [40, 41, 42]])
+    _ingest(spec, [[5, 6, 7, 8], [40, 41, 42]])
     _set(rs, 1, [], [5, 6])
     drafts, num_valid = _propose(spec, rs, [1])
     assert num_valid[0] == 2
@@ -212,7 +217,7 @@ def test_draft_stops_at_document_end():
 def test_newest_document_wins_ties():
     k, depth, max_reqs, max_len = 2, 8, 2, 128
     spec, rs = _make(k, depth, max_reqs, max_len, corpus_tokens=1024)
-    spec.ingest_corpus_entries([[5, 6, 30, 31], [5, 6, 40, 41], [5, 6, 50, 51]])
+    _ingest(spec, [[5, 6, 30, 31], [5, 6, 40, 41], [5, 6, 50, 51]])
     _set(rs, 1, [], [5, 6])
     drafts, _ = _propose(spec, rs, [1])
     assert drafts[0].tolist() == [50, 51]
@@ -222,7 +227,7 @@ def test_most_frequent_continuation_wins():
     k, depth, max_reqs, max_len = 2, 8, 2, 128
     spec, rs = _make(k, depth, max_reqs, max_len, corpus_tokens=1024)
     # Two older responses continue "5 6" with "30 31", the newest with "40 41".
-    spec.ingest_corpus_entries([[5, 6, 30, 31], [5, 6, 30, 31], [5, 6, 40, 41]])
+    _ingest(spec, [[5, 6, 30, 31], [5, 6, 30, 31], [5, 6, 40, 41]])
     _set(rs, 1, [], [5, 6])
     drafts, _ = _propose(spec, rs, [1])
     assert drafts[0].tolist() == [30, 31]
@@ -235,8 +240,8 @@ def test_vote_ties_go_to_the_longer_match():
     # Query "1 2 3 4 5 6". Document a matches all 6 tokens and continues with
     # one token: score 1/1. With "5 6", six more documents match; the seven
     # vote 6 of 7 for 30, then 1 of 6 for one continuation: score (6 + 1) / 7.
-    spec.ingest_corpus_entries(
-        [[1, 2, 3, 4, 5, 6, 70]] + [[90 + i, 5, 6, 30, 40 + i] for i in range(6)]
+    _ingest(
+        spec, [[1, 2, 3, 4, 5, 6, 70]] + [[90 + i, 5, 6, 30, 40 + i] for i in range(6)]
     )
     _set(rs, 1, [], [1, 2, 3, 4, 5, 6])
     drafts, num_valid = _propose(spec, rs, [1])
@@ -248,7 +253,7 @@ def test_vote_prefers_longer_supported_match():
     """A longer match is used when its continuation is as well supported."""
     k, depth, max_reqs, max_len = 2, 8, 2, 128
     spec, rs = _make(k, depth, max_reqs, max_len, corpus_tokens=1024)
-    spec.ingest_corpus_entries([[9, 9, 5, 6, 30, 31], [1, 2, 3, 4, 5, 6, 70, 71]])
+    _ingest(spec, [[9, 9, 5, 6, 30, 31], [1, 2, 3, 4, 5, 6, 70, 71]])
     _set(rs, 1, [], [1, 2, 3, 4, 5, 6])
     drafts, num_valid = _propose(spec, rs, [1])
     assert num_valid[0] == 2
@@ -270,7 +275,7 @@ def test_corpus_wraps_without_straddling():
     k, depth, max_reqs, max_len = 4, 8, 2, 64
     spec, rs = _make(k, depth, max_reqs, max_len, corpus_tokens=50)
     for rnd in range(5):
-        spec.ingest_corpus_entries([[100] + list(range(rnd * 10, rnd * 10 + 20))])
+        _ingest(spec, [[100] + list(range(rnd * 10, rnd * 10 + 20))])
     corpus = spec.corpus.tolist()
     # Each document (21 response tokens + separator) takes
     # 22 slots: two fit, and every third wraps to offset 0, so documents 4
@@ -293,7 +298,7 @@ def test_ingestion_is_deterministic():
     states = []
     for _ in range(2):
         spec, _ = _make(k, depth, max_reqs, max_len, corpus_tokens=1 << 14)
-        spec.ingest_corpus_entries(toks)
+        _ingest(spec, toks)
         states.append((spec.corpus.clone(), spec.table.clone()))
     assert torch.equal(states[0][0], states[1][0])
     assert torch.equal(states[0][1], states[1][1])
@@ -381,7 +386,7 @@ def test_ingestion_matches_reference(corpus_tokens, max_len):
             rng.integers(0, 30, int(rng.integers(1, max_len))).tolist()
             for _ in range(int(rng.integers(1, max_reqs + 1)))
         ]
-        spec.ingest_corpus_entries(docs)
+        _ingest(spec, docs)
         _ref_ingest(ref, docs, corpus_tokens, nb)
         assert spec.corpus.tolist() == ref["corpus"].tolist(), burst
         assert int(spec.corpus_head) == ref["head"]
@@ -392,7 +397,7 @@ def test_ingestion_matches_reference(corpus_tokens, max_len):
 def test_reset_state_forgets_the_corpus():
     k, depth, max_reqs, max_len = 3, 8, 2, 64
     spec, rs = _make(k, depth, max_reqs, max_len, corpus_tokens=1024)
-    spec.ingest_corpus_entries([[1, 2, 3, 4, 70, 71, 72]])
+    _ingest(spec, [[1, 2, 3, 4, 70, 71, 72]])
     _set(rs, 1, [], [1, 2, 3, 4])
     _, num_valid = _propose(spec, rs, [1])
     assert num_valid[0] == 3
@@ -409,7 +414,7 @@ def test_document_counter_rollover_restarts_the_index():
     spec, rs = _make(k, depth, max_reqs, max_len, corpus_tokens=1024)
     spec.num_docs = (1 << 31) - 1
     spec.doc_seq.fill_((1 << 31) - 1)
-    spec.ingest_corpus_entries([[1, 2, 3, 4, 70, 71, 72]])
+    _ingest(spec, [[1, 2, 3, 4, 70, 71, 72]])
     assert spec.num_docs == 1 and int(spec.doc_seq) == 1
     _set(rs, 1, [], [1, 2, 3, 4])
     drafts, num_valid = _propose(spec, rs, [1])
