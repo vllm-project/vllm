@@ -21,6 +21,9 @@ from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from vllm import SamplingParams
 from vllm.config import set_current_vllm_config
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
+    resolve_connector_config,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     KVConnectorRole,
     MooncakeConnector,
@@ -50,7 +53,11 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 
-from .test_mooncake_connector import _stub_worker_shutdown, patch_worker_dependencies
+from .test_mooncake_connector import (
+    _attach_test_worker_config,
+    _stub_worker_shutdown,
+    patch_worker_dependencies,
+)
 from .utils import (
     create_request,
     create_scheduler,
@@ -112,7 +119,9 @@ def make_hybrid_gdn_scheduler(
         kv_connector_extra_config=extra_config,
     )
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    assert vllm_config.kv_transfer_config is not None
     return MooncakeConnectorScheduler(
+        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
         vllm_config=vllm_config,
         engine_id="test-engine",
         kv_cache_config=make_hybrid_gdn_kv_cache_config(
@@ -288,7 +297,16 @@ def test_lookahead_hashes_follow_truncated_prefill(
     group.manager_config = group.manager_config.replace_params(
         enable_prefix_caching=True
     )
-    scheduler = scheduler_cls(config, "test-engine", kv_config)
+    if scheduler_cls is MooncakeConnectorScheduler:
+        assert config.kv_transfer_config is not None
+        scheduler = scheduler_cls(
+            config,
+            "test-engine",
+            kv_config,
+            connector_config=resolve_connector_config(config.kv_transfer_config),
+        )
+    else:
+        scheduler = scheduler_cls(config, "test-engine", kv_config)
     # No Mamba checkpoint cut: only the lookahead backoff truncates.
     scheduler.bind_kv_cache_manager(
         SimpleNamespace(get_state_checkpoint_tokens=lambda num_tokens: 0)
@@ -441,6 +459,7 @@ def test_register_kv_caches_scales_attention_len_to_kernel_block(monkeypatch):
 async def test_build_transfer_params_uses_non_overlapping_physical_pages(block_offsets):
     kv_cache_config = make_hybrid_gdn_kv_cache_config(block_size=16)
     worker = object.__new__(MooncakeConnectorWorker)
+    _attach_test_worker_config(worker, register=False)
     _stub_worker_shutdown(worker, noop_shutdown)
     # __new__ skips __init__, where these caches are created.
     worker._prepared_transfer_regions = {}
@@ -771,6 +790,7 @@ def test_hybrid_gdn_transfer_params_preserve_group_identity(monkeypatch):
 
 def test_logical_to_kernel_block_ids_expands_fa_not_gdn():
     worker = object.__new__(MooncakeConnectorWorker)
+    _attach_test_worker_config(worker)
     _stub_worker_shutdown(worker, noop_shutdown)
     worker._physical_blocks_per_logical_kv_block = 17
     worker.kv_cache_config = make_hybrid_gdn_kv_cache_config(block_size=544)
@@ -829,11 +849,8 @@ def test_hybrid_gdn_keeps_packed_fa_and_gdn_regions_whole(
         connector.connector_worker = None
 
 
-def _bind_mooncake_mamba_checkpoints(
-    scheduler: MooncakeConnectorScheduler, backoff: bool = True
-) -> None:
+def _bind_mooncake_mamba_checkpoints(scheduler: MooncakeConnectorScheduler) -> None:
     block_size = scheduler.block_size
-    scheduler._mamba_checkpoint_backoff = backoff
     scheduler.bind_kv_cache_manager(
         SimpleNamespace(
             get_state_checkpoint_tokens=lambda num_tokens: (
@@ -857,10 +874,10 @@ def test_mooncake_mamba_checkpoint_cut(
     local prefill would cache, and D loads up to it without relying on P's
     `remote_num_tokens`. By default both stop at N-1 so D stays decode-only."""
     expected = expected_backoff if backoff else expected_default
-    p_sched = make_hybrid_gdn_scheduler(kv_role="kv_producer")
-    d_sched = make_hybrid_gdn_scheduler(kv_role="kv_consumer")
-    _bind_mooncake_mamba_checkpoints(p_sched, backoff)
-    _bind_mooncake_mamba_checkpoints(d_sched, backoff)
+    p_sched = make_hybrid_gdn_scheduler("kv_producer", backoff)
+    d_sched = make_hybrid_gdn_scheduler("kv_consumer", backoff)
+    _bind_mooncake_mamba_checkpoints(p_sched)
+    _bind_mooncake_mamba_checkpoints(d_sched)
 
     p_req = create_request(num_tokens=num_tokens, do_remote_decode=True)
     p_sched.on_new_request(p_req)
@@ -881,7 +898,7 @@ def test_mooncake_mamba_checkpoint_cut_d_follows_prefiller(
 ):
     """D loads what P computed when `remote_num_tokens` disagrees with D's cut,
     and recomputes locally when P's recurrent state is past D's backoff."""
-    d_sched = make_hybrid_gdn_scheduler(kv_role="kv_consumer")
+    d_sched = make_hybrid_gdn_scheduler("kv_consumer", mamba_checkpoint_backoff=True)
     _bind_mooncake_mamba_checkpoints(d_sched)
     req = create_request(num_tokens=50, do_remote_prefill=True)
     assert req.kv_transfer_params is not None

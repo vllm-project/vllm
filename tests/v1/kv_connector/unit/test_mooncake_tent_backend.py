@@ -11,6 +11,10 @@ from typing import Any
 import numpy as np
 import pytest
 
+from vllm.config import set_current_vllm_config
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
+    mooncake_connector as mc,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend import (
     MemoryRegion,
     RangeRequest,
@@ -20,10 +24,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend impo
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.factory import (
     create_transfer_backend,
     resolve_transfer_engine,
+    resolve_transfer_engine_with_sources,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import (
     TentTransferBackend,
     _import_tent_module,
+)
+
+from .test_mooncake_connector import (
+    _make_test_kv_cache_config,
+    _make_worker_vllm_config,
+    patch_worker_dependencies,
 )
 
 
@@ -52,7 +63,8 @@ class BaseEngine:
     next_available = True
 
     def __init__(self, config_path: str) -> None:
-        self.config = json.loads(Path(config_path).read_text())
+        self.config_path = Path(config_path)
+        self.config = json.loads(self.config_path.read_text())
         self.registered: list[tuple[int, int]] = []
         self.unregistered: list[tuple[int, int | None]] = []
         self.opened: list[str] = []
@@ -575,3 +587,122 @@ def test_factory_builds_tent_backend(engine) -> None:
     )
     assert isinstance(backend, TentTransferBackend)
     assert backend.rpc_port == 15012
+
+
+@pytest.mark.parametrize(
+    "timeout,missing,protocol,device,error,match",
+    [
+        (-1, True, "bad", None, RuntimeError, "finite non-negative"),
+        (True, True, "bad", None, RuntimeError, "finite non-negative"),
+        (float("nan"), True, "bad", None, RuntimeError, "finite non-negative"),
+        (float("inf"), True, "bad", None, RuntimeError, "finite non-negative"),
+        ("bad", True, "bad", None, TypeError, "real number"),
+        (None, True, "bad", None, RuntimeError, "mooncake.tent"),
+        (0, False, "bad", None, RuntimeError, "supports"),
+        (0, False, "rdma", None, AttributeError, "split"),
+        (0, False, "rdma", "", RuntimeError, "mapping"),
+    ],
+)
+def test_tent_initialization_error_order(
+    monkeypatch, timeout, missing, protocol, device, error, match
+):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer import tent
+
+    if missing:
+        monkeypatch.delitem(sys.modules, "tent")
+        monkeypatch.setattr(tent, "_find_module_spec", lambda name: None)
+    with pytest.raises(error, match=match):
+        create_transfer_backend(
+            "tent",
+            engine_cls=None,
+            hostname="127.0.0.1",
+            protocol=protocol,
+            device_name=device,
+            transfer_timeout_s=timeout,
+            overrides=123,
+        )
+    config = _make_worker_vllm_config(
+        "kv_consumer",
+        {
+            "transfer_engine": "tent",
+            "transfer_timeout_s": timeout,
+            "mooncake_protocol": protocol,
+            "device_name": device,
+            "tent_config": 123,
+        },
+    )
+    with (
+        set_current_vllm_config(config),
+        patch_worker_dependencies(),
+        pytest.raises(error, match=match),
+    ):
+        mc.MooncakeConnector(
+            config, mc.KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        )
+
+
+@pytest.mark.parametrize("requested", [None, "te", "tent", "TE", ""])
+@pytest.mark.parametrize(
+    "env,enabled",
+    [
+        ({}, ()),
+        ({"MC_USE_TENT": "0", "MC_USE_TEV1": "FaLsE"}, ()),
+        ({"MC_USE_TENT": "OFF", "MC_USE_TEV1": "NO"}, ()),
+        ({"MC_USE_TENT": "", "MC_USE_TEV1": "0"}, ("MC_USE_TENT",)),
+        ({"MC_USE_TENT": "false", "MC_USE_TEV1": " false "}, ("MC_USE_TEV1",)),
+        ({"MC_USE_TENT": "1", "MC_USE_TEV1": "1"}, ("MC_USE_TENT", "MC_USE_TEV1")),
+    ],
+)
+def test_engine_selection_sources(monkeypatch, requested, env, enabled):
+    monkeypatch.setenv("MC_USE_TENT", "1")
+    extra = {"transfer_engine": requested}
+    if requested not in (None, "te", "tent") or (requested == "te" and enabled):
+        match = "MC_USE_TENT" if requested == "te" else "must be one of"
+        with pytest.raises(RuntimeError, match=match):
+            resolve_transfer_engine_with_sources(extra, env)
+        return
+    selection = resolve_transfer_engine_with_sources(extra, env)
+    expected = [("connector_default", "te")]
+    if requested is not None:
+        expected.append(("kv_connector_extra_config", requested))
+    expected.extend((k, "tent") for k in enabled)
+    assert selection.sources == tuple(expected)
+    assert selection.engine == resolve_transfer_engine(extra, env) == expected[-1][1]
+
+
+def test_worker_tent_config(monkeypatch):
+    config = _make_worker_vllm_config(
+        "kv_consumer",
+        {
+            "transfer_engine": "tent",
+            "transfer_timeout_s": 45,
+            "device_name": "mlx5_0, mlx5_1",
+            "tent_config": {
+                "log_level": "warning",
+                "transports": {"rdma": {"endpoint": {"max_qp_wr": 512}}},
+            },
+        },
+    )
+    monkeypatch.setenv("VLLM_MOONCAKE_CONNECTOR_TIMEOUT", "3")
+    with set_current_vllm_config(config), patch_worker_dependencies() as mocks:
+        worker = mc.MooncakeConnector(
+            config, mc.KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert worker is not None
+        try:
+            mocks["load_engine"].assert_not_called()
+            extra = config.kv_transfer_config.kv_connector_extra_config
+            extra["tent_config"]["transports"]["rdma"]["endpoint"].clear()
+            (engine,) = BaseEngine.instances
+            assert not engine.config_path.exists()
+            assert engine.config["log_level"] == "warning"
+            assert engine.config["topology"]["rdma_whitelist"] == ["mlx5_0", "mlx5_1"]
+            assert engine.config["transports"]["rdma"] == {
+                "enable": True,
+                "endpoint": {"max_qp_wr": 512},
+            }
+            engine.statuses = [Status.COMPLETED, Status.COMPLETED]
+            worker.transfer_backend.transfer("peer", TransferOp.WRITE, two_ranges())
+            assert engine.array_calls == [(2, "peer", OpCode.WRITE, 45000)]
+        finally:
+            worker.shutdown()
