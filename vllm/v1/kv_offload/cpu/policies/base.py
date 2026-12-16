@@ -29,7 +29,8 @@ class ChunkStatus(ctypes.Structure):
     ref_cnt - the current number of transfers using this chunk as a source.
         A value of -1 indicates the chunk is not yet ready to be read.
     lease_cnt - the number of leases preferring to keep the chunk resident.
-    chunk_id - index of the physical CPU buffer slot.
+    chunk_id - index of the first physical CPU buffer slot.
+    num_slots - physical slots owned by this key.
     ready_time - monotonic time at which the chunk became readable.
     last_demand_time - monotonic time of the last demand, or ready_time
         if there was none.
@@ -42,17 +43,19 @@ class ChunkStatus(ctypes.Structure):
         ("ref_cnt", ctypes.c_int32),
         ("lease_cnt", ctypes.c_int32),
         ("chunk_id", ctypes.c_int64),
+        ("num_slots", ctypes.c_int32),
         ("ready_time", ctypes.c_double),
         ("last_demand_time", ctypes.c_double),
         ("ever_used", ctypes.c_bool),
         ("invalidated", ctypes.c_bool),
     ]
 
-    def __init__(self, chunk_id: int):
+    def __init__(self, chunk_id: int, num_slots: int = 1):
         super().__init__()
         # initialize chunk as "not ready" (ref_cnt = -1)
         self.ref_cnt = -1
         self.chunk_id = chunk_id
+        self.num_slots = num_slots
 
     @property
     def retained(self) -> bool:
@@ -136,14 +139,14 @@ class CachePolicy(ABC):
     def evict(
         self, n: int, protected: set[OffloadKey]
     ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
-        """Evict exactly n chunks, skipping any in protected.
+        """Evict keys owning at least n slots, skipping any in protected.
 
         Built-in policies prefer eligible non-retained chunks, falling back
         to eligible retained chunks if needed. Retention is optional for
         external policies.
 
         Returns a list of (key, chunk) for the evicted chunks,
-        or None if n evictions cannot be satisfied. The operation is atomic:
+        or None if n slots cannot be reclaimed. The operation is atomic:
         if None is returned, no state changes are made.
 
         For ARC: ghost list cleanup (trimming to cache_capacity) is performed

@@ -64,11 +64,14 @@ class ARCCachePolicy(CachePolicy):
     def __init__(self, cache_capacity: int):
         super().__init__(cache_capacity)
         self.target_t1_size: float = 0.0
+        self._t1_slots = 0
         self.t1: OrderedDict[OffloadKey, ChunkStatus] = OrderedDict()
         self.t2: OrderedDict[OffloadKey, ChunkStatus] = OrderedDict()
-        # key -> None (only care about presence)
-        self.b1: OrderedDict[OffloadKey, None] = OrderedDict()
-        self.b2: OrderedDict[OffloadKey, None] = OrderedDict()
+        # Ghost keys retain their slot cost for weighted adaptation.
+        self.b1: OrderedDict[OffloadKey, int] = OrderedDict()
+        self.b2: OrderedDict[OffloadKey, int] = OrderedDict()
+        self._b1_slots = 0
+        self._b2_slots = 0
         # T1 chunk of unfinished requests -> {req_id: token position}.
         self._running: dict[OffloadKey, dict[str, int]] = {}
         # Unfinished requests' T1 chunks, by req_id.
@@ -117,8 +120,9 @@ class ARCCachePolicy(CachePolicy):
         self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
     ) -> None:
         self.t1[key] = chunk
-        self.b1.pop(key, None)
-        self.b2.pop(key, None)
+        self._t1_slots += chunk.num_slots
+        self._b1_slots -= self.b1.pop(key, 0)
+        self._b2_slots -= self.b2.pop(key, 0)
         self._track_running(key, req_context)
 
     @override
@@ -136,17 +140,20 @@ class ARCCachePolicy(CachePolicy):
     @override
     def remove(self, key: OffloadKey) -> None:
         self._release_running(key)
-        if self.t1.pop(key, None) is None:
+        chunk = self.t1.pop(key, None)
+        if chunk is not None:
+            self._t1_slots -= chunk.num_slots
+        else:
             self.t2.pop(key, None)
 
     def _adapt_to_ghost_hit(self, key: OffloadKey) -> bool:
         if key in self.b1:
-            delta = max(1, len(self.b2) / len(self.b1))
+            delta = max(1, self._b2_slots / self._b1_slots)
             self.target_t1_size = min(self.target_t1_size + delta, self.cache_capacity)
             self.b1.move_to_end(key)
             return True
         if key in self.b2:
-            delta = max(1, len(self.b1) / len(self.b2))
+            delta = max(1, self._b1_slots / self._b2_slots)
             self.target_t1_size = max(self.target_t1_size - delta, 0)
             self.b2.move_to_end(key)
             return True
@@ -189,6 +196,7 @@ class ARCCachePolicy(CachePolicy):
             if key in reused_keys and key in self.t1:
                 self._release_running(key)
                 chunk = self.t1.pop(key)
+                self._t1_slots -= chunk.num_slots
                 self.t2[key] = chunk
             elif key in reused_keys and key in self.t2:
                 self.t2.move_to_end(key)
@@ -199,6 +207,9 @@ class ARCCachePolicy(CachePolicy):
         self.t2.clear()
         self.b1.clear()
         self.b2.clear()
+        self._t1_slots = 0
+        self._b1_slots = 0
+        self._b2_slots = 0
         self.target_t1_size = 0.0
         self._running.clear()
         self._running_by_request.clear()
@@ -211,11 +222,12 @@ class ARCCachePolicy(CachePolicy):
             return []
 
         # Collect candidates atomically: simulate T1 size changes as we select,
-        # but do not modify actual data structures until all n are found.
+        # but do not modify actual data structures until enough slots are found.
         candidates: list[
             tuple[OffloadKey, ChunkStatus, bool]
         ] = []  # (key, chunk, from_t1)
-        virtual_t1_size = len(self.t1)
+        num_slots = 0
+        virtual_t1_size = self._t1_slots
         target_t1_size = int(self.target_t1_size)
         # Scan each list monotonically within an eviction class.
         t1_iter = iter(self.t1.items())
@@ -340,7 +352,7 @@ class ARCCachePolicy(CachePolicy):
                 owner_iters.clear()
                 owners_scanned.clear()
 
-            while len(candidates) < n:
+            while num_slots < n:
                 entry = None
                 from_t1 = virtual_t1_size >= target_t1_size
                 if from_t1:
@@ -356,30 +368,42 @@ class ARCCachePolicy(CachePolicy):
 
                 key, chunk = entry
                 candidates.append((key, chunk, from_t1))
+                num_slots += chunk.num_slots
                 if from_t1:
-                    virtual_t1_size -= 1
+                    virtual_t1_size -= chunk.num_slots
 
-            if len(candidates) == n:
+            if num_slots >= n:
                 break
 
-        if len(candidates) < n:
+        if num_slots < n:
             return None
 
-        # Apply all evictions now that we know n candidates exist.
+        # Apply all evictions now that we have enough slots.
         result: list[tuple[OffloadKey, ChunkStatus]] = []
         for key, chunk, from_t1 in candidates:
             if from_t1:
                 self._release_running(key)
                 del self.t1[key]
-                self.b1[key] = None
+                self.b1[key] = chunk.num_slots
+                self._t1_slots -= chunk.num_slots
+                self._b1_slots += chunk.num_slots
             else:
                 del self.t2[key]
-                self.b2[key] = None
+                self.b2[key] = chunk.num_slots
+                self._b2_slots += chunk.num_slots
             result.append((key, chunk))
 
-        # Trim ghost lists to cache_capacity.
-        for ghost in (self.b1, self.b2):
-            for _ in range(len(ghost) - self.cache_capacity):
-                ghost.popitem(last=False)
+        # Bound ghost history in the same physical-slot units as capacity.
+        for ghost, slot_count in (
+            (self.b1, self._b1_slots),
+            (self.b2, self._b2_slots),
+        ):
+            while slot_count > self.cache_capacity:
+                _, removed_slots = ghost.popitem(last=False)
+                slot_count -= removed_slots
+                if ghost is self.b1:
+                    self._b1_slots = slot_count
+                else:
+                    self._b2_slots = slot_count
 
         return result

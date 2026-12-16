@@ -33,6 +33,11 @@ class CPUEndpoint(ABC):
 
     @property
     @abstractmethod
+    def rank(self) -> int:
+        """Worker index selecting this worker's CPU slot IDs."""
+
+    @property
+    @abstractmethod
     def blocks_per_chunk(self) -> int:
         """Device blocks per CPU chunk the rows were built for."""
 
@@ -40,6 +45,11 @@ class CPUEndpoint(ABC):
     @abstractmethod
     def layer_refs_per_group(self) -> list[list[CanonicalKVCacheRef]]:
         """The data refs the rows were built for, per group."""
+
+    @property
+    @abstractmethod
+    def store_layer_refs_per_group(self) -> list[list[CanonicalKVCacheRef]]:
+        """The refs this worker writes, excluding replicated groups it only reads."""
 
     @abstractmethod
     def create_engine(self, device_to_cpu: bool) -> CopyEngine:
