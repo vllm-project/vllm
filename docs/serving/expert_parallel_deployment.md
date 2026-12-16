@@ -119,7 +119,9 @@ vllm serve deepseek-ai/DeepSeek-V3-0324 \
 
 ### NCCL-EP (CUDA)
 
-Install `nccl-extensions` and `nccl4py` with a compatible NCCL runtime.
+Follow the [NCCL-EP installation instructions](../../tools/ep_kernels/README.md#nccl-ep-installation)
+to install `nccl-extensions==0.3.0` and `nccl4py>=0.4.1` with NCCL >= 2.32.3.
+
 This example serves a BF16 MoE model on two data-parallel ranks.
 
 ```bash

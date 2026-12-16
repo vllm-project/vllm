@@ -66,3 +66,35 @@ Additional step for multi-node deployment:
 sudo bash configure_system_drivers.sh # update-initramfs can take several minutes
 sudo reboot # Reboot is required to load the new driver
 ```
+
+## NCCL-EP installation
+
+For `--all2all-backend nccl_ep`, install `nccl-extensions==0.3.0` and
+`nccl4py>=0.4.1` with NCCL >= 2.32.3. PyTorch may pin an older NCCL runtime.
+The examples use CUDA 13. For CUDA 12, replace `nvidia-nccl-cu13` with
+`nvidia-nccl-cu12`.
+
+**With uv**, override the NCCL pin when installing vLLM. Keep `UV_OVERRIDE`
+set for later installs that resolve PyTorch again.
+
+```bash
+echo "nvidia-nccl-cu13>=2.32.3" > /tmp/nccl-ep-override.txt
+export UV_OVERRIDE=/tmp/nccl-ep-override.txt
+uv pip install vllm "nccl-extensions==0.3.0" "nccl4py>=0.4.1"
+```
+
+**With pip**, install the bindings and upgrade NCCL after installing vLLM.
+
+```bash
+pip install "nccl-extensions==0.3.0" "nccl4py>=0.4.1"
+pip install "nvidia-nccl-cu13>=2.32.3" --no-deps
+```
+
+**With Docker**, apply the pip commands inside the image or rebuild vLLM
+with `--build-arg NCCL_VERSION=2.32.3` and install the Python bindings.
+
+Check which NCCL runtime nccl4py loads in a fresh process.
+
+```bash
+python -c "from nccl import core; print(core.get_version().libnccl)"
+```

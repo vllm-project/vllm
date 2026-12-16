@@ -535,9 +535,35 @@ def has_mooncake_ep() -> bool:
     return _has_module("mooncake") and _has_module("mooncake.ep")
 
 
+NCCL_EP_MIN_NCCL_VERSION = "2.32.3"
+
+
+def nccl_ep_unavailable_reason() -> str | None:
+    """Check NCCL-EP dependencies before the EP communicator is selected.
+
+    Group.create() checks Device API support on the actual communicator.
+    """
+    install_doc = "See tools/ep_kernels/README.md."
+    if not (_has_module("nccl.core") and _has_module("nccl.ep")):
+        return f"NCCL-EP requires nccl4py and nccl-extensions. {install_doc}"
+
+    from nccl import core as nccl_core  # type: ignore[import-not-found]
+    from packaging.version import Version
+
+    # nccl4py may load a different libnccl than vLLM's PyNCCL communicator.
+    libnccl = nccl_core.get_version().libnccl
+    if libnccl is None or libnccl.version < Version(NCCL_EP_MIN_NCCL_VERSION):
+        found = libnccl.version if libnccl is not None else "unknown"
+        return (
+            f"NCCL-EP requires NCCL >= {NCCL_EP_MIN_NCCL_VERSION} but found {found}. "
+            f"Upgrade the NCCL runtime used by nccl4py. {install_doc}"
+        )
+    return None
+
+
 def has_nccl_ep() -> bool:
-    """Whether nccl4py and the optional nccl-extensions EP bindings are available."""
-    return _has_module("nccl.core") and _has_module("nccl.ep")
+    """Whether NCCL-EP bindings and a compatible NCCL runtime are available."""
+    return nccl_ep_unavailable_reason() is None
 
 
 def has_nixl_ep() -> bool:

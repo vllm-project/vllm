@@ -28,6 +28,7 @@ from vllm.utils.import_utils import (
     has_deep_ep_v2,
     has_mori,
     has_nccl_ep,
+    nccl_ep_unavailable_reason,
 )
 from vllm.utils.math_utils import round_up
 
@@ -1336,7 +1337,7 @@ class NcclEPAll2AllManager(All2AllManagerBase):
         from .nccl_ep import NcclEPGroupCache
 
         if not has_nccl_ep():
-            raise RuntimeError("NCCL-EP requires nccl4py and nccl-extensions.")
+            raise RuntimeError(nccl_ep_unavailable_reason())
         super().__init__(cpu_group, tcp_store_group)
         self._group_cache = NcclEPGroupCache(
             cpu_group, tcp_store_group, pynccl_comm=pynccl_comm

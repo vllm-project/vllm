@@ -5,6 +5,7 @@ from functools import partial
 
 import pytest
 import torch
+from packaging.version import Version
 
 from tests.kernels.moe.utils import make_dummy_moe_config
 from tests.utils import multi_gpu_test
@@ -81,6 +82,33 @@ from vllm.utils.import_utils import has_nccl_ep
 from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
 from .parallel_utils import ProcessGroupInfo, parallel_launch
+
+
+@pytest.mark.parametrize(
+    "runtime, available",
+    [
+        (None, False),
+        ("2.30.7", False),
+        ("2.31.2", False),
+        ("2.32.3", True),
+        ("2.32.7", True),
+    ],
+)
+def test_nccl_ep_runtime_version(monkeypatch, runtime, available):
+    """Check the loaded NCCL version even when both Python packages import."""
+    core = pytest.importorskip("nccl.core")
+    pytest.importorskip("nccl.ep")
+    lib = core.LibraryInfo(Version(runtime), None, None) if runtime else None
+    versions = replace(core.get_version(), libnccl=lib)
+    monkeypatch.setattr(core, "get_version", lambda: versions)
+
+    assert has_nccl_ep() is available
+    if not available:
+        from vllm.utils.import_utils import nccl_ep_unavailable_reason
+
+        reason = nccl_ep_unavailable_reason()
+        assert reason is not None and "NCCL >= 2.32.3" in reason
+        assert (runtime or "unknown") in reason
 
 
 def _execute(
