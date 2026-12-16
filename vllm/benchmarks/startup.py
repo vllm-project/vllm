@@ -7,9 +7,7 @@ and cache operations) for both cold and warm scenarios:
 - Cold startup: Fresh start with no caches (temporary cache directories)
 - Warm startup: Using cached compilation and model info
 
-Each start also reports its startup phases and the kernel compilation and
-autotuning time inside them (see vllm/tracing/startup_timing.py), taking the
-slowest rank per metric.
+Each start also reports a per-phase breakdown from `vllm.tracing.startup_timing`.
 """
 
 import argparse
@@ -157,13 +155,15 @@ def _record_startup_timing(row: dict[str, Any], path: str | None):
         row["startup_timing"] = startup_timing.summarize(timing_dir)
         if path is None:
             shutil.rmtree(timing_dir, ignore_errors=True)
-        if original:
+        if original is not None:
             os.environ["VLLM_STARTUP_TIMING_DIR"] = original
         else:
             os.environ.pop("VLLM_STARTUP_TIMING_DIR", None)
 
 
-def _print_startup_timing(phase: str, rows: list[dict[str, Any]]) -> dict:
+def _print_startup_timing(
+    phase: str, rows: list[dict[str, Any]]
+) -> dict[str, dict[str, float]]:
     """Print and return avg/max per startup timing metric over `rows`."""
     names = list(dict.fromkeys(k for row in rows for k in row["startup_timing"]))
     if not names:
@@ -174,7 +174,7 @@ def _print_startup_timing(phase: str, rows: list[dict[str, Any]]) -> dict:
     for name in names:
         values = [row["startup_timing"].get(name, 0.0) for row in rows]
         stats[name] = {"avg": float(np.mean(values)), "max": max(values)}
-        print(f"  {name:<{width}}  {stats[name]['avg']:9.2f} {max(values):9.2f}")
+        print(f"  {name:<{width}}  {stats[name]['avg']:9.2f} {stats[name]['max']:9.2f}")
     return stats
 
 
@@ -485,12 +485,6 @@ def main(args: argparse.Namespace):
         """Create LLM instance in a subprocess and measure startup time.
         Returns timing metrics, using subprocess for complete isolation.
         """
-        row: dict[str, Any] = {}
-        with _record_startup_timing(row, None):
-            row.update(_create_llm_and_measure_startup())
-        return row
-
-    def _create_llm_and_measure_startup():
         # Create a queue for inter-process communication
         result_queue: multiprocessing.Queue[Any] = multiprocessing.Queue()
         process = multiprocessing.Process(
@@ -500,8 +494,10 @@ def main(args: argparse.Namespace):
                 result_queue,
             ),
         )
-        process.start()
-        process.join()
+        row: dict[str, Any] = {}
+        with _record_startup_timing(row, None):
+            process.start()
+            process.join()
 
         if not result_queue.empty():
             result = result_queue.get()
@@ -511,7 +507,7 @@ def main(args: argparse.Namespace):
                     raise RuntimeError(f"Subprocess failed: {error_msg}")
                 else:
                     raise RuntimeError("Subprocess failed with unknown error")
-            return result
+            return {**result, **row}
         else:
             raise RuntimeError("Subprocess did not return a result")
 

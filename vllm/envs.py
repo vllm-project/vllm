@@ -2224,10 +2224,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENABLE_STARTUP_PLAN": lambda: bool(
         int(os.getenv("VLLM_ENABLE_STARTUP_PLAN", "0"))
     ),
-    # If set, each worker also writes its full startup timing (phase durations
-    # with the kernel compilation and autotuning time inside each phase) as
-    # JSON to this directory. A summary is always logged.
-    # See vllm/tracing/startup_timing.py.
+    # If set, each worker writes its startup timing (phase durations and the
+    # kernel compile/autotune time inside them) as JSON to this directory.
     "VLLM_STARTUP_TIMING_DIR": lambda: os.getenv("VLLM_STARTUP_TIMING_DIR", None),
     # Valid values are container,code_interpreter,web_search_preview
     # ex VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS=container,code_interpreter
@@ -2645,9 +2643,9 @@ def compile_factors() -> dict[str, object]:
         "VLLM_DSV41_EXPERT_COUNTS",
         "VLLM_PORT",
         "VLLM_CACHE_ROOT",
+        "VLLM_STARTUP_TIMING_DIR",
         # Runtime memory-plan persistence; does not affect compiled graphs.
         "VLLM_ENABLE_STARTUP_PLAN",
-        "VLLM_STARTUP_TIMING_DIR",
         # Location-only derived paths: where a cache/config directory lives
         # cannot affect compiled artifacts, and hashing them means relocating
         # HOME or the XDG roots silently invalidates every compile cache

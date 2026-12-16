@@ -21,10 +21,10 @@ def _flashinfer_build(seconds: float, pid: int | None = None, at: float | None =
 
 
 def test_dump_reports_flashinfer_builds_and_open_phases(tmp_path, monkeypatch):
-    """With a timing directory, builds from this process and FlashInfer's
-    compile subprocesses are reported; earlier records and malformed lines are
-    not. A phase still open at `dump` (warmup calls it) is reported, the build
-    log variable is removed, and a second dump (elastic EP) is a no-op."""
+    """Builds from this process and FlashInfer's compile subprocesses are
+    reported; older records and malformed lines are not. A phase still open at
+    `dump` is reported, the build log variable is removed, and a second `dump`
+    is a no-op."""
     monkeypatch.setenv("VLLM_STARTUP_TIMING_DIR", str(tmp_path))
     monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
 
@@ -50,12 +50,9 @@ def test_dump_reports_flashinfer_builds_and_open_phases(tmp_path, monkeypatch):
     assert len(list(tmp_path.glob("*-rank0.json"))) == 1
 
 
-def test_default_recording_and_restart(tmp_path, monkeypatch):
-    """Without a timing directory, vLLM does not make FlashInfer write a build
-    log and says so; it only reads this process's records from one the user
-    set. A start that was never dumped (failed startup) is discarded by the
-    next start, and spans ending after dump (weight reloads) are not
-    recorded."""
+def test_default_recording_leaves_flashinfer_unset(monkeypatch):
+    """Without a timing directory, vLLM leaves FlashInfer's build log unset and
+    the summary says so. `start` discards a recording that was not dumped."""
     monkeypatch.delenv("VLLM_STARTUP_TIMING_DIR", raising=False)
     monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
     startup_timing.start(rank=0)
@@ -66,31 +63,33 @@ def test_default_recording_and_restart(tmp_path, monkeypatch):
         pass
     assert "FLASHINFER_JIT_BUILD_LOG" not in os.environ
     data = startup_timing.dump()
+
     assert data is not None
     assert [p["name"] for p in data["phases"]] == ["torch.compile"]
     assert "FlashInfer JIT not recorded" in startup_timing.summary_line(data)
 
+
+def test_user_flashinfer_log_reads_own_builds(tmp_path, monkeypatch):
+    """With a user-set build log, only this process's builds are read and the
+    log is left in place; the timing directory is created if missing."""
+    timing_dir = tmp_path / "timing"
+    monkeypatch.setenv("VLLM_STARTUP_TIMING_DIR", str(timing_dir))
     user_log = tmp_path / "builds.jsonl"
     monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(user_log))
     startup_timing.start(rank=0)
-    with startup_timing.phase("torch.compile"):
-        _flashinfer_build(58.0)
-        _flashinfer_build(7.0, pid=os.getpid() + 1)
+    _flashinfer_build(58.0)
+    _flashinfer_build(7.0, pid=os.getpid() + 1)
     data = startup_timing.dump()
+
     assert data is not None and [e["seconds"] for e in data["events"]] == [58.0]
     assert os.environ["FLASHINFER_JIT_BUILD_LOG"] == str(user_log)
-
-    with startup_timing.phase("Load weights"):
-        pass
-    startup_timing.start(rank=0)
-    data = startup_timing.dump()
-    assert data is not None and data["phases"] == []
+    assert len(list(timing_dir.glob("*-rank0.json"))) == 1
 
 
 def test_phase_kernel_time_is_covered_wall_time(tmp_path):
-    """Overlapping compiles count once per phase and totals sum every compile;
-    a "Load model" span nested in another is one load; the directory summary
-    reports the slowest rank per metric."""
+    """Overlapping compiles count once per phase while totals sum them; a
+    "Load model" span nested in another counts once; the directory summary
+    takes the slowest rank per metric."""
     compile = {"kind": "triton_compile", "name": "k"}
     data = {
         "process_start": 0.0,

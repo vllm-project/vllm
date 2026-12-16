@@ -1710,30 +1710,23 @@ the caller's caches. `--server-ready-timeout` defaults to 1800 seconds to
 allow for a large model's first start. With `--output-json`, each iteration
 records the path to its server log. Otherwise the server writes to the terminal.
 
-Both modes also print a startup breakdown per phase: each worker's startup
-spans (device init, weight loading, `torch.compile`, JIT warmup, FlashInfer
-autotuning, CUDA graph capture, ...), plus the FlashInfer
-JIT build, Triton compile, Triton cache load and Triton autotune time spent
-inside each span. A span's kernel time is the wall time those events cover, so
-it never exceeds the span; `total [...]` rows sum every event, so parallel
-compiles can exceed wall time. Triton autotune includes its compiles. Each
-value is the slowest rank's. For example, `.../FlashInfer autotune
-[flashinfer_jit]` is JIT build time inside FlashInfer autotuning; the rest of
-that span is tactic profiling, other kernel work, and waits on another rank's
-build. TorchInductor's max-autotune benchmarking is part of `torch.compile`,
-not a kernel event. FlashInfer reports the builds it logs (JIT modules and the
-CuTe-DSL kernels it persists), not cache loads, other `cute.compile` calls or
-its autotuner. With `--serve-cmd` and `--output-json`, the per-rank JSON files
-are kept next to each server log.
+Both modes also print a startup breakdown per phase, taking the slowest rank
+per value: each worker's startup phases (device init, weight loading,
+`torch.compile`, JIT warmup, FlashInfer autotuning, CUDA graph capture, ...)
+and the FlashInfer JIT build, Triton compile, Triton cache load and Triton
+autotune (including its compiles) time inside each. A phase's kernel time is
+the wall time those events cover, so it never exceeds the phase; `total [...]`
+rows sum every event, so parallel compiles can exceed wall time. FlashInfer
+JIT covers only the builds FlashInfer logs, not its cache loads or autotuner.
+With `--serve-cmd` and `--output-json`, the per-rank JSON files are kept next
+to each server log.
 
-Outside the benchmark, every server logs a one-line startup summary
-(`Worker startup took ...`) on rank 0, with the full breakdown at DEBUG level.
-It includes FlashInfer JIT build time only when FlashInfer writes a build log:
-when `VLLM_STARTUP_TIMING_DIR` or `FLASHINFER_JIT_BUILD_LOG` is set; otherwise
-it says FlashInfer JIT was not recorded. The
-per-rank JSON files come from `VLLM_STARTUP_TIMING_DIR`. To measure many
-replicas starting at once, point every replica at one shared directory, then
-summarize it:
+Every server also logs a one-line startup summary (`Worker startup took ...`)
+on rank 0, with the full breakdown at DEBUG level. FlashInfer JIT time is
+included only when `VLLM_STARTUP_TIMING_DIR` or `FLASHINFER_JIT_BUILD_LOG` is
+set. With `VLLM_STARTUP_TIMING_DIR`, each worker also writes its timing as
+JSON there; to measure many replicas starting at once, point them all at one
+shared directory, then summarize it:
 
 ```bash
 VLLM_STARTUP_TIMING_DIR=/shared/startup-timing vllm serve ...

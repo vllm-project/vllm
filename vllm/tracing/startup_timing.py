@@ -1,20 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Per-process startup timeline.
+"""Per-worker startup timeline.
 
-Each `instrument` span (and each `phase` block) that ends between `start` and
-`dump`, or is still open at `dump`, becomes a named phase. Kernel events come
-from Triton (compiles, cache loads and `@triton.autotune` runs, which include
-their compiles) and from FlashInfer's build log (read when
-`FLASHINFER_JIT_BUILD_LOG` or `VLLM_STARTUP_TIMING_DIR` is set; it covers the
-builds FlashInfer logs, not cache loads, direct `cute.compile` calls or its
-autotuner). Per phase, a kind's time is the wall time its events cover, so it
-never exceeds the phase; totals sum every event.
+Every `instrument` span and `phase` block that ends between `start` and `dump`,
+or is still open at `dump`, becomes a named phase. Triton compiles, cache loads
+and autotune runs, and the builds in FlashInfer's JIT build log, are recorded
+as kernel events. Per phase, a kind's time is the wall time its events cover;
+totals sum every event.
 
-`dump` logs a one-line summary (the full tree at DEBUG) and, when
+`dump` logs a one-line summary (the full breakdown at DEBUG) and, when
 `VLLM_STARTUP_TIMING_DIR` is set, writes one JSON file per worker there.
-`python -m vllm.tracing.startup_timing DIR` reduces a directory of them (any
-number of hosts and ranks) to the slowest process per metric.
+`python -m vllm.tracing.startup_timing DIR` reduces a directory of them to the
+slowest process per metric.
 """
 
 import contextlib
@@ -65,9 +62,8 @@ _previous_triton_listeners: tuple[Any, Any] = (None, None)
 
 
 def _event(kind: str, name: str, seconds: float, end: float | None = None):
-    _events.append(
-        {"kind": kind, "name": name, "end": end or time.time(), "seconds": seconds}
-    )
+    end = time.time() if end is None else end
+    _events.append({"kind": kind, "name": name, "end": end, "seconds": seconds})
 
 
 def _on_triton_compile(*, src, metadata, times, cache_hit, **_) -> None:
@@ -127,9 +123,8 @@ def _set_recording(enable: bool) -> None:
 
 
 def start(rank: int) -> None:
-    """Record phases and kernel compile/tune events of the worker with `rank`
-    until `dump`, dropping a previous recording that was never dumped (e.g. a
-    failed startup)."""
+    """Record phases and kernel events of the worker with `rank` until `dump`,
+    discarding any earlier recording that was not dumped."""
     global _rank, _started_at
     _set_recording(False)
     _rank = rank
@@ -179,19 +174,18 @@ def _own_flashinfer_log() -> str | None:
     return None
 
 
-def _read_flashinfer_builds() -> str | None:
-    path = os.environ.get(_FLASHINFER_JIT_LOG_ENV)
-    if not path or not os.path.exists(path):
-        return path
+def _read_flashinfer_builds(path: str) -> None:
+    if not os.path.exists(path):
+        return
     with open(path) as f:
         for line in f:
             with contextlib.suppress(ValueError, KeyError, TypeError):
                 r = json.loads(line)
-                # Our own log also holds FlashInfer's compile subprocesses' builds.
+                # A log vLLM created is per process: other pids are compile
+                # subprocesses.
                 ours = _owns_flashinfer_log or r["pid"] == os.getpid()
                 if ours and r["time"] >= _started_at:
                     _event("flashinfer_jit", r["name"], r["seconds"], r["time"])
-    return path
 
 
 def _process_start() -> float:
@@ -216,7 +210,8 @@ def dump() -> dict[str, Any] | None:
     try:
         for opened in _open.get():
             _add_phase(*opened)
-        flashinfer_log = _read_flashinfer_builds()
+        if flashinfer_log := os.environ.get(_FLASHINFER_JIT_LOG_ENV):
+            _read_flashinfer_builds(flashinfer_log)
         host, pid = socket.gethostname(), os.getpid()
         out = {
             "host": host,
@@ -228,12 +223,13 @@ def dump() -> dict[str, Any] | None:
             "phases": _phases.copy(),
             "events": _events.copy(),
         }
-        if directory := envs.VLLM_STARTUP_TIMING_DIR:
-            path = Path(directory) / f"{host}-{pid}-rank{_rank}.json"
-            path.write_text(json.dumps(out, indent=1))
         if _rank == 0:
             logger.info("%s", summary_line(out))
-            logger.debug("Startup timing:\n%s", format_summary(_metrics(out)))
+            logger.debug("Startup timing:\n%s", format_metrics(_metrics(out)))
+        if directory := envs.VLLM_STARTUP_TIMING_DIR:
+            Path(directory).mkdir(parents=True, exist_ok=True)
+            path = Path(directory) / f"{host}-{pid}-rank{_rank}.json"
+            path.write_text(json.dumps(out, indent=1))
         return out
     except Exception:
         logger.warning("Failed to report startup timing", exc_info=True)
@@ -321,10 +317,10 @@ def summarize(directory: str | os.PathLike) -> dict[str, float]:
     return summary
 
 
-def format_summary(metrics: dict[str, float]) -> str:
+def format_metrics(metrics: dict[str, float]) -> str:
     width = max(map(len, metrics), default=0)
     return "\n".join(f"  {k:<{width}}  {v:9.2f} s" for k, v in metrics.items())
 
 
 if __name__ == "__main__":
-    print(format_summary(summarize(sys.argv[1])))
+    print(format_metrics(summarize(sys.argv[1])))

@@ -1324,10 +1324,10 @@ class Worker(WorkerBase):
             rocm_aiter_ops.log_untuned_gemm_shapes()
 
         wait_for_async_model_load(self.model_runner.model)
+        startup_timing.dump()
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
-        startup_timing.dump()
         self._maybe_activate_jit_monitor()
 
         # Unfreeze and run GC (also frees cyclic garbage objects since init_device),
