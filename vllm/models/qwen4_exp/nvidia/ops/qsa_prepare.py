@@ -177,6 +177,7 @@ def _qsa_prepare_kernel(
     MAIN_D: tl.constexpr,
     MAIN_PAGE_SIZE: tl.constexpr,
     MAIN_NVFP4: tl.constexpr,
+    NATIVE_E4M3: tl.constexpr,
     launch_pdl: tl.constexpr = False,
 ):
     if launch_pdl:
@@ -246,9 +247,17 @@ def _qsa_prepare_kernel(
                     key = tl.where(
                         dims < HALF, lower, tl.where(dims < 2 * HALF, upper, y)
                     )
-                    _store_qat_row(dst, key.to(tl.bfloat16).to(tl.float32), MAIN_D)
                     _store_qat_row(
-                        dst + MAIN_D // 2 + MAIN_D // 16, v.to(tl.float32), MAIN_D
+                        dst,
+                        key.to(tl.bfloat16).to(tl.float32),
+                        MAIN_D,
+                        NATIVE_E4M3,
+                    )
+                    _store_qat_row(
+                        dst + MAIN_D // 2 + MAIN_D // 16,
+                        v.to(tl.float32),
+                        MAIN_D,
+                        NATIVE_E4M3,
                     )
                 else:
                     _store_rotated(dst, y, o1, o2, main_k_scale)
@@ -681,6 +690,7 @@ def qsa_prepare(
         MAIN_HK=num_main_kv_heads,
         MAIN_D=main_head_dim,
         MAIN_NVFP4=main_nvfp4,
+        NATIVE_E4M3=current_platform.supports_fp8(),
         MAIN_PAGE_SIZE=main_kv_cache.shape[1],
         launch_pdl=use_pdl,
         num_warps=1,

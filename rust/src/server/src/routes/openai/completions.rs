@@ -9,17 +9,14 @@ use std::result::Result;
 use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::future::Either;
 use futures::{StreamExt as _, future, pin_mut};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
-use tracing::{debug, error, info};
-use tracing_futures::Instrument as _;
+use tracing::{Instrument as _, debug, error, info};
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::WeightVersionSpan;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
@@ -57,8 +54,8 @@ use crate::routes::output_log::LoggedOutput;
 use crate::state::AppState;
 use crate::utils::npy_base64;
 use crate::utils::{
-    ResolvedRequestContext, openai_sse_stream, resolve_request_context, sse_response,
-    unix_timestamp,
+    InstrumentStreamExt as _, Json, ResolvedRequestContext, openai_sse_stream,
+    resolve_request_context, sse_response, unix_timestamp,
 };
 
 /// Lower a completions request into one text request per prompt for
@@ -86,9 +83,8 @@ pub(crate) fn lower_completion_request(
 pub async fn completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<CompletionRequest>, JsonRejection>,
+    Json(body): Json<CompletionRequest>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body?;
     let stream = body.stream;
     let request_context = resolve_request_context(&headers, "cmpl-", body.request_id.as_deref())?;
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
@@ -207,7 +203,7 @@ pub async fn completions(
             })
             .collect();
         let sse_stream = openai_sse_stream(merge_batch_choice_chunk_streams(chunk_streams))
-            .instrument(request_span);
+            .instrument_stream(request_span);
 
         Ok(sse_response(
             sse_stream,
@@ -299,10 +295,20 @@ async fn collect_completion(
 ) -> Result<CompletionResponse, ApiError> {
     let return_tokens_as_token_ids =
         return_tokens_as_token_ids.unwrap_or(default_return_tokens_as_token_ids);
-    let collected = stream
+    let mut collected = stream
         .collect_output()
         .await
         .map_err(|error| text_request_error("completion stream failed", error))?;
+    if prompt_only {
+        // The one token sampled for a prompt-only echo only drives the engine
+        // to a finish, so everything downstream sees no output: like Python,
+        // the usage and `token_ids` count none, and the weight-version spans
+        // cover the empty `token_ids`.
+        collected.text.clear();
+        collected.token_ids.clear();
+        collected.usage.output_token_count = 0;
+        collected.weight_versions = Some(Vec::new());
+    }
     let finish_reason = collected.finish_reason.clone();
     let stop_reason = finish_reason.as_stop_reason().map(stop_reason_to_json);
     let finish_reason = completion_finish_reason_to_openai(&finish_reason)?.to_string();
@@ -337,23 +343,15 @@ async fn collect_completion(
         None
     };
     if log_outputs.logs_complete() {
-        // A prompt-only response generates nothing visible, like Python's
-        // `max_tokens=0`.
-        let (output, token_ids) = if prompt_only {
-            ("", [].as_slice())
-        } else {
-            (collected.text.as_str(), collected.token_ids.as_slice())
-        };
         log_outputs.log(
             LoggedOutput::Response,
-            output,
-            Some(token_ids),
+            &collected.text,
+            Some(&collected.token_ids),
             Some(&finish_reason),
         );
     }
     let text = match &echo {
         None => collected.text,
-        Some(prompt) if prompt_only => prompt.clone(),
         Some(prompt) => format!("{prompt}{}", collected.text),
     };
     let metrics = PerRequestMetrics::from_request(
@@ -555,7 +553,11 @@ async fn completion_chunk_stream(
                 // The one generated token is only used to drive the engine to a finished event,
                 // so hide its delta and forward only the terminal finish/usage metadata.
                 if prompt_only {
-                    if let Some(finished) = finished {
+                    if let Some(mut finished) = finished {
+                        // Like Python, the usage counts no output either, and
+                        // the weight-version spans cover no tokens.
+                        finished.usage.output_token_count = 0;
+                        finished.weight_versions = Some(Vec::new());
                         if enable_log_requests {
                             info!(
                                 stream = true,
@@ -837,6 +839,7 @@ mod tests {
     use futures::{StreamExt as _, stream};
     use itertools::Itertools as _;
     use vllm_engine_core_client::protocol::output::{RequestSpecDecodeMetrics, StopReason};
+    use vllm_llm::WeightVersionSpan;
     use vllm_text::{
         DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedText,
         DecodedTextEvent, DecodedTokenLogprob, FinishReason, Finished, SampledDelta,
@@ -1026,18 +1029,8 @@ mod tests {
                 Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
                         entries: vec![
-                            DecodedTokenLogprob {
-                                token_id: 0,
-                                token: "h".to_string(),
-                                logprob: -0.1,
-                                rank: 1,
-                            },
-                            DecodedTokenLogprob {
-                                token_id: 0,
-                                token: "H".to_string(),
-                                logprob: -0.2,
-                                rank: 1,
-                            },
+                            DecodedTokenLogprob::from_text(0, "h", -0.1, 1),
+                            DecodedTokenLogprob::from_text(0, "H", -0.2, 1),
                         ],
                     }],
                 }),
@@ -1049,18 +1042,8 @@ mod tests {
                 Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
                         entries: vec![
-                            DecodedTokenLogprob {
-                                token_id: 0,
-                                token: "!".to_string(),
-                                logprob: -0.3,
-                                rank: 1,
-                            },
-                            DecodedTokenLogprob {
-                                token_id: 0,
-                                token: "?".to_string(),
-                                logprob: -0.4,
-                                rank: 1,
-                            },
+                            DecodedTokenLogprob::from_text(0, "!", -0.3, 1),
+                            DecodedTokenLogprob::from_text(0, "?", -0.4, 1),
                         ],
                     }],
                 }),
@@ -1215,12 +1198,7 @@ mod tests {
         fn single_token_logprobs(token: &str) -> DecodedLogprobs {
             DecodedLogprobs {
                 positions: vec![DecodedPositionLogprobs {
-                    entries: vec![DecodedTokenLogprob {
-                        token_id: 0,
-                        token: token.to_string(),
-                        logprob: -1.0,
-                        rank: 1,
-                    }],
+                    entries: vec![DecodedTokenLogprob::from_text(0, token, -1.0, 1)],
                 }],
             }
         }
@@ -1461,7 +1439,12 @@ mod tests {
                     kv_transfer_params: None,
                     ec_transfer_params: None,
                     spec_decode_metrics: None,
-                    weight_versions: None,
+                    // The engine labels its internal sample too.
+                    weight_versions: Some(vec![WeightVersionSpan {
+                        version: "v1".into(),
+                        start: 0,
+                        end: 1,
+                    }]),
                     routed_experts: None,
                     aux_objects: None,
                     timestamps: Default::default(),
@@ -1481,6 +1464,7 @@ mod tests {
             ResponseOptions {
                 prompt_only: true,
                 return_token_ids: true,
+                return_weight_versions: true,
                 ..Default::default()
             },
         )
@@ -1488,15 +1472,16 @@ mod tests {
         .expect("collect completion");
 
         assert_eq!(response.choices[0].text, "hello");
-        assert_eq!(response.choices[0].token_ids.as_deref(), Some(&[3][..]));
+        assert_eq!(response.choices[0].token_ids.as_deref(), Some(&[][..]));
+        assert_eq!(response.choices[0].weight_versions, Some(vec![]));
         assert_eq!(
             response.choices[0].prompt_token_ids.as_deref(),
             Some(&[1, 2][..])
         );
         let usage = response.usage.expect("usage");
         assert_eq!(usage.prompt_tokens, 2);
-        assert_eq!(usage.completion_tokens, Some(1));
-        assert_eq!(usage.total_tokens, 3);
+        assert_eq!(usage.completion_tokens, Some(0));
+        assert_eq!(usage.total_tokens, 2);
     }
 
     #[tokio::test]
@@ -1559,8 +1544,8 @@ mod tests {
         assert_eq!(logprobs.text_offset, vec![0]);
         let usage = response.usage.expect("usage");
         assert_eq!(usage.prompt_tokens, 1);
-        assert_eq!(usage.completion_tokens, Some(1));
-        assert_eq!(usage.total_tokens, 2);
+        assert_eq!(usage.completion_tokens, Some(0));
+        assert_eq!(usage.total_tokens, 1);
     }
 
     #[tokio::test]
@@ -1588,7 +1573,12 @@ mod tests {
                     )),
                     ec_transfer_params: None,
                     spec_decode_metrics: None,
-                    weight_versions: None,
+                    // The engine labels its internal sample too.
+                    weight_versions: Some(vec![WeightVersionSpan {
+                        version: "v1".into(),
+                        start: 0,
+                        end: 1,
+                    }]),
                     routed_experts: None,
                     aux_objects: None,
                     timestamps: vllm_llm::RequestTimestamps {
@@ -1615,8 +1605,10 @@ mod tests {
             },
             ResponseOptions {
                 include_usage: true,
+                include_continuous_usage: true,
                 prompt_only: true,
                 return_token_ids: true,
+                return_weight_versions: true,
                 ..Default::default()
             },
         )
@@ -1640,10 +1632,15 @@ mod tests {
             CompletionSseChunk::Chunk(chunk) => {
                 assert_eq!(chunk.choices[0].text, "");
                 assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("length"));
+                assert_eq!(chunk.choices[0].token_ids.as_deref(), Some(&[][..]));
+                assert_eq!(chunk.choices[0].weight_versions, Some(vec![]));
                 assert_eq!(
                     chunk.kv_transfer_params,
                     Some(serde_json::json!({"remote_block_ids": [1, 2]}))
                 );
+                let usage = chunk.usage.as_ref().expect("continuous usage");
+                assert_eq!(usage.completion_tokens, Some(0));
+                assert_eq!(usage.total_tokens, 2);
             }
             CompletionSseChunk::Usage(_) => panic!("expected final chunk"),
         }
@@ -1653,9 +1650,10 @@ mod tests {
                 let metrics = chunk.metrics.as_ref().expect("metrics");
                 assert!(metrics.time_to_first_token_ms.is_some());
                 assert_eq!(metrics.time_to_first_content_token_ms, None);
+                assert_eq!(metrics.tokens_per_second, Some(0.0));
                 assert_eq!(usage.prompt_tokens, 2);
-                assert_eq!(usage.completion_tokens, Some(1));
-                assert_eq!(usage.total_tokens, 3);
+                assert_eq!(usage.completion_tokens, Some(0));
+                assert_eq!(usage.total_tokens, 2);
             }
             CompletionSseChunk::Chunk(_) => panic!("expected usage chunk"),
         }
@@ -1883,12 +1881,7 @@ mod tests {
                 vec![b'!'.into()],
                 Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: b'!'.into(),
-                            token: "!".to_string(),
-                            logprob: -0.5,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(b'!'.into(), "!", -0.5, 1)],
                     }],
                 }),
                 Some(Finished {
@@ -1942,12 +1935,7 @@ mod tests {
                     first_token_id: b'H'.into(),
                     first_token: "H".to_string(),
                     scored_positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: b'i'.into(),
-                            token: "i".to_string(),
-                            logprob: -1.0,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(b'i'.into(), "i", -1.0, 1)],
                     }],
                 }),
                 prompt_token_id_logprobs: None,
@@ -2037,12 +2025,7 @@ mod tests {
                     first_token_id: 1,
                     first_token: "he".to_string(),
                     scored_positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 2,
-                            token: "llo".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(2, "llo", -0.2, 1)],
                     }],
                 }),
                 prompt_token_id_logprobs: None,

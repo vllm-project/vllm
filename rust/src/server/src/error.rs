@@ -3,7 +3,6 @@
 
 use std::borrow::Cow;
 
-use axum::Json;
 use axum::extract::rejection::{BytesRejection, FailedToBufferBody, JsonRejection, QueryRejection};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -11,6 +10,8 @@ use thiserror_ext::{AsReport as _, Construct, Macro};
 use vllm_engine_core_client::protocol::output::RequestError;
 
 use crate::routes::openai::utils::types::{ErrorDetail, ErrorResponse};
+use crate::utils::Json;
+use crate::utils::json::path_segments;
 
 /// Small OpenAI-style error family used by the minimal HTTP layer.
 #[derive(Debug, Construct, Macro)]
@@ -141,13 +142,9 @@ impl From<JsonRejection> for ApiError {
         if exceeds_body_limit(&error) {
             return Self::payload_too_large(error.body_text());
         }
-        // Axum deserializes JSON bodies through `serde_path_to_error`. Report
-        // the failing path as `body.<path>` on schema/type mismatches (like
-        // FastAPI's `loc`), while keeping syntax/EOF/content-type errors unset.
-        let param = matches!(&error, JsonRejection::JsonDataError(_))
-            .then(|| serde_rejection_param::<serde_json::Error>("body", &error))
-            .flatten();
-        Self::json_parse_error(error.body_text(), param)
+        // `crate::utils::Json` deserializes bodies itself, so this is a
+        // missing JSON content type or a body that could not be buffered.
+        Self::json_parse_error(error.body_text(), None)
     }
 }
 
@@ -180,35 +177,14 @@ fn exceeds_body_limit(error: &JsonRejection) -> bool {
 
 /// Extract a FastAPI-style `<prefix>.<path>` parameter name from an Axum
 /// rejection wrapping `serde_path_to_error::Error<E>`.
-///
-/// Note: because Serde buffers `#[serde(flatten)]` fields before deserializing
-/// the flattened struct, `serde_path_to_error` reports the path up to the
-/// enclosing struct (or `None` when flattened at the root).
 fn serde_rejection_param<E: std::error::Error + 'static>(
     prefix: &str,
     error: &(dyn std::error::Error + 'static),
 ) -> Option<String> {
-    use std::fmt::Write as _;
-
-    use serde_path_to_error::Segment;
-
     let path = std::iter::successors(Some(error), |error| error.source())
         .find_map(|error| error.downcast_ref::<serde_path_to_error::Error<E>>())?
         .path();
-    let mut out = String::new();
-    for segment in path {
-        match segment {
-            Segment::Map { key } => {
-                let _ = write!(out, ".{key}");
-            }
-            Segment::Seq { index } => {
-                let _ = write!(out, ".{index}");
-            }
-            // Skip Rust enum variant names and unknown placeholders so
-            // internal type names do not leak into `param`.
-            Segment::Enum { .. } | Segment::Unknown => {}
-        }
-    }
+    let out: String = path_segments(path).map(|segment| format!(".{segment}")).collect();
     (!out.is_empty()).then(|| format!("{prefix}{out}"))
 }
 
@@ -643,79 +619,5 @@ mod tests {
         assert_eq!(api_error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
         let response = api_error.to_error_response();
         assert!(response.error.message.starts_with("failed to submit completion request:"));
-    }
-
-    #[test]
-    fn json_rejection_reports_body_path_for_data_errors_only() {
-        #[derive(Debug, serde::Deserialize)]
-        #[expect(dead_code)]
-        struct Item {
-            count: u32,
-        }
-
-        #[derive(Debug, serde::Deserialize)]
-        #[expect(dead_code)]
-        enum Mode {
-            Nested { limit: u32 },
-        }
-
-        #[derive(Debug, serde::Deserialize)]
-        #[expect(dead_code)]
-        struct Flattened {
-            extra: Option<u32>,
-        }
-
-        #[derive(Debug, serde::Deserialize)]
-        #[expect(dead_code)]
-        struct Body {
-            required: String,
-            temperature: Option<f32>,
-            stream_interval: Option<std::num::NonZeroU32>,
-            items: Option<Vec<Item>>,
-            mode: Option<Mode>,
-            #[serde(flatten)]
-            flattened: Flattened,
-        }
-
-        let cases = [
-            (
-                r#"{"required":"ok","temperature":"hot"}"#,
-                Some("body.temperature"),
-            ),
-            (
-                r#"{"required":"ok","stream_interval":0}"#,
-                Some("body.stream_interval"),
-            ),
-            (
-                r#"{"required":"ok","items":[{"count":"bad"}]}"#,
-                Some("body.items.0.count"),
-            ),
-            (
-                r#"{"required":"ok","mode":{"Nested":{"limit":"bad"}}}"#,
-                Some("body.mode.limit"),
-            ),
-            // Root-level `#[serde(flatten)]` buffers fields in Serde before
-            // deserializing the inner struct, so no leaf path is recorded.
-            (r#"{"required":"ok","extra":"bad"}"#, None),
-            (r#"{}"#, None),
-            (r#"{"required":"ok","temperature":"#, None),
-        ];
-        for (payload, expected_param) in cases {
-            let rejection = Json::<Body>::from_bytes(payload.as_bytes()).unwrap_err();
-            let api_error = ApiError::from(rejection);
-            assert_eq!(
-                api_error.status_code(),
-                StatusCode::BAD_REQUEST,
-                "{payload}"
-            );
-            let response = api_error.to_error_response();
-            assert_eq!(response.error.error_type, "Bad Request", "{payload}");
-            assert_eq!(
-                response.error.param.as_deref(),
-                expected_param,
-                "{payload} -> {:?}",
-                response.error
-            );
-        }
     }
 }
