@@ -113,8 +113,12 @@ You can tune the performance by adjusting `max_num_batched_tokens`:
 - If `max_num_batched_tokens` is the same as `max_model_len`, that's almost the equivalent to the V0 default scheduling policy (except that it still prioritizes decodes).
 
 !!! warning
-    When chunked prefill is disabled, `max_num_batched_tokens` must be greater than `max_model_len`.  
-    In that case, if `max_num_batched_tokens < max_model_len`, vLLM may crash at server start‑up.
+    When you disable chunked prefill, set `max_num_batched_tokens` to at least `max_model_len`.
+    The longest allowed prompt must fit in one scheduling step, including any limit set by
+    `max_num_scheduled_tokens` and the space reserved for speculative decoding.
+    Generation leaves room for one output token. If the engine discovers at startup that a
+    model has no KV cache, it disables chunked prefill and prefix caching and lowers the
+    effective context length when necessary to fit this budget.
 
 ```python
 from vllm import LLM
