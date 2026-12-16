@@ -154,10 +154,7 @@ fn render_args_build_config_without_tls() {
         "-1",
         "--limit-mm-per-prompt",
         r#"{"image": 2, "video": {"count": 1, "num_frames": 32}}"#,
-        // Set through `VLLM_SKIP_MODEL_NAME_VALIDATION`, which binds this
-        // hidden flag.
         "--skip-model-name-validation",
-        "True",
     ])
     .unwrap();
 
@@ -274,6 +271,35 @@ fn serve_render_and_args_json_read_media_access_flags() {
     )
     .unwrap();
     assert_eq!(args.media.media_access(), media_access);
+}
+
+/// `serve`, `render` and the `--args-json` Python passes read
+/// `--renderer-num-workers` into one media concurrency, Python's 4 by default.
+#[test]
+fn serve_render_and_args_json_read_renderer_num_workers() {
+    let parse = |subcommand: &str, flags: &[&str]| {
+        let args = ["vllm-rs", subcommand, "Qwen/Qwen3-0.6B"].into_iter();
+        Cli::try_parse_from(args.chain(flags.iter().copied())).map(|cli| cli.command)
+    };
+    let media_concurrency = |command| match command {
+        Command::Serve(serve) => serve.to_server_config().media_concurrency.get(),
+        Command::Render(render) => render.into_config().media_concurrency.get(),
+        _ => panic!("expected serve or render args"),
+    };
+    for subcommand in ["serve", "render"] {
+        assert_eq!(media_concurrency(parse(subcommand, &[]).unwrap()), 4);
+        let flags = ["--renderer-num-workers", "2"];
+        assert_eq!(media_concurrency(parse(subcommand, &flags).unwrap()), 2);
+        assert!(parse(subcommand, &["--renderer-num-workers", "0"]).is_err());
+    }
+    let json = |workers| {
+        format!(r#"{{"model_tag": "Qwen/Qwen3-0.6B", "renderer_num_workers": {workers}}}"#)
+    };
+    let args = parse_runtime_args_json(&json("2")).unwrap();
+    assert_eq!(args.media.media_concurrency().get(), 2);
+    let args = parse_runtime_args_json(&json("null")).unwrap();
+    assert_eq!(args.media.media_concurrency().get(), 4);
+    assert!(parse_runtime_args_json(&json("0")).is_err());
 }
 
 #[test]
@@ -421,6 +447,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         media: MediaArgs {
                             allowed_local_media_path: None,
                             allowed_media_domains: None,
+                            renderer_num_workers: None,
                             media_cache: None,
                             media_fetch_max_retries: None,
                             media_url_allow_redirects: None,
@@ -1390,7 +1417,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
     // Set through `VLLM_LOG_STATS_INTERVAL`,
     // `VLLM_DISABLE_REQUEST_ID_RANDOMIZATION`,
     // `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`,
-    // `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`, `VLLM_SKIP_MODEL_NAME_VALIDATION`,
+    // `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`,
     // `VLLM_SERVER_DEV_MODE`, `VLLM_ALLOW_RUNTIME_LORA_UPDATING`,
     // `VLLM_MAX_N_SEQUENCES`, and `VLLM_MAX_COMPLETION_PROMPTS`, which bind
     // these hidden flags.
@@ -1438,6 +1465,8 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
     ]);
     assert!(!config.server.api_server_options.skip_model_name_validation);
     assert!(!config.server.api_server_options.allow_runtime_lora_updating);
+    let config = parse(&["--skip-model-name-validation"]);
+    assert!(config.server.api_server_options.skip_model_name_validation);
     let config = parse(&["--http-max-request-body-size", "0"]);
     assert_eq!(
         config.server.api_server_options.request_body_limit_bytes,
@@ -3957,19 +3986,20 @@ fn serve_args_mm_processor_cache_numeric_defaults_match_python() {
 
 #[test]
 fn serve_args_mm_processor_cache_gb_zero_disables_cache() {
-    let args = parse_serve_flags(&[
-        "--mm-processor-cache-type",
-        "shm",
-        "--mm-processor-cache-gb",
-        "0",
-        "--data-parallel-size",
-        "2",
-    ])
-    .unwrap();
-
-    let (shm_config, python_args) = managed_mm_cache(&args);
-    assert!(shm_config.is_none());
-    assert!(!has_mm_cache_args(&python_args), "{python_args:?}");
+    for flags in [
+        &["--mm-processor-cache-gb", "0"][..],
+        &[
+            "--mm-processor-cache-type",
+            "shm",
+            "--mm-processor-cache-gb",
+            "0",
+        ],
+    ] {
+        let args = parse_serve_flags(flags).unwrap();
+        let (shm_config, python_args) = managed_mm_cache(&args);
+        assert!(shm_config.is_none());
+        assert!(!has_mm_cache_args(&python_args), "{python_args:?}");
+    }
 }
 
 #[test]
@@ -3977,6 +4007,20 @@ fn serve_args_reject_negative_mm_processor_cache_gb() {
     let error = parse_serve_flags(&["--mm-processor-cache-gb", "-1"]).unwrap_err();
 
     assert!(error.to_string().contains("unexpected argument '-1'"));
+}
+
+#[test]
+fn serve_args_reject_infinite_mm_shm_cache() {
+    let args = parse_serve_flags(&[
+        "--mm-processor-cache-type",
+        "shm",
+        "--mm-processor-cache-gb",
+        "inf",
+    ])
+    .unwrap();
+
+    let error = args.check_mm_shm_cache_support().unwrap_err();
+    assert!(error.contains("must be non-negative and finite"), "{error}");
 }
 
 #[test]
@@ -4078,6 +4122,25 @@ fn serve_args_mm_shm_cache_rejects_remote_only_engines() {
 }
 
 #[test]
+fn frontend_args_json_accepts_zero_mm_processor_cache_gb() {
+    Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "4",
+        "--output-listener-fd",
+        "5",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","mm_processor_cache_gb":0}"#,
+    ])
+    .unwrap()
+    .frontend_config()
+    .unwrap();
+}
+
+#[test]
 fn frontend_args_json_rejects_mm_processor_cache_type() {
     let error = Cli::try_parse_from([
         "vllm-rs",
@@ -4106,6 +4169,10 @@ fn frontend_args_json_validates_mm_processor_cache_options() {
         (r#""mm_processor_cache_gb":8"#, "--mm-processor-cache-gb"),
         (
             r#""mm_shm_cache_max_object_size_mb":64"#,
+            "--mm-shm-cache-max-object-size-mb",
+        ),
+        (
+            r#""mm_processor_cache_gb":0,"mm_shm_cache_max_object_size_mb":64"#,
             "--mm-shm-cache-max-object-size-mb",
         ),
     ] {
@@ -4356,6 +4423,7 @@ fn serve_args_accept_handshake_aliases() {
                         media: MediaArgs {
                             allowed_local_media_path: None,
                             allowed_media_domains: None,
+                            renderer_num_workers: None,
                             media_cache: None,
                             media_fetch_max_retries: None,
                             media_url_allow_redirects: None,
@@ -4682,6 +4750,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     allowed_domains: None,
                     allowed_local_media_path: None,
                 },
+                media_concurrency: 4,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -4848,6 +4917,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     allowed_domains: None,
                     allowed_local_media_path: None,
                 },
+                media_concurrency: 4,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -5120,6 +5190,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     allowed_domains: None,
                     allowed_local_media_path: None,
                 },
+                media_concurrency: 4,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
