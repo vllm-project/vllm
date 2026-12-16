@@ -21,7 +21,7 @@ from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import ChatParams
-from vllm.renderers.types import MultiModalRequestPolicy
+from vllm.renderers.types import MultiModalPreprocessingConfig
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 
 # Sentinel distinguishing "key absent" from an explicit `None`/`{}`.
@@ -33,6 +33,24 @@ MERGED_KW = {"image": {"num_frames": 16, "fps": 2}}
 MODEL_DEFAULT_KW = {"image": {"image_mode": "RGB", "rgba_background_color": [1, 2, 3]}}
 MODEL_REQUEST_KW = {"image": {"image_mode": None}}
 MODEL_MERGED_KW = {"image": {"image_mode": None, "rgba_background_color": [1, 2, 3]}}
+
+
+def test_preprocessing_overrides_are_request_local():
+    defaults = MultiModalConfig(
+        media_io_kwargs=MODEL_DEFAULT_KW,
+        mm_processor_kwargs={"size": {"width": 32, "height": 32}},
+    )
+    config = MultiModalPreprocessingConfig(defaults, trust_request_mm_kwargs=True)
+    assert config.resolve_media_io_kwargs(MODEL_REQUEST_KW) == MODEL_MERGED_KW
+    assert config.resolve_mm_processor_kwargs({"size": {"width": 64}})["size"] == {
+        "width": 64,
+        "height": 32,
+    }
+    assert config.resolve_media_io_kwargs(None) == MODEL_DEFAULT_KW
+    assert config.resolve_mm_processor_kwargs(None)["size"] == {
+        "width": 32,
+        "height": 32,
+    }
 
 
 def _make_model_config() -> ModelConfig:
@@ -62,6 +80,9 @@ class _StubRenderer(BaseRenderer):
         self._chat_params_seen: list[ChatParams] = []
         self._eng_prompts: list = []
         self.tokenizer = None
+        self.mm_preprocessing_config = MultiModalPreprocessingConfig(
+            model_config.multimodal_config if model_config else None
+        )
         if model_config is not None:
             self.model_config = model_config
         # The dict `render_messages` hands back. The chat-path merge helper
@@ -131,6 +152,11 @@ def _install_merge_spy(monkeypatch):
 
     base_mod = sys.modules[BaseRenderer.__module__]
     monkeypatch.setattr(base_mod, "merge_media_io_kwargs", spy)
+    monkeypatch.setattr(
+        sys.modules[MultiModalPreprocessingConfig.__module__],
+        "merge_media_io_kwargs",
+        spy,
+    )
     return calls
 
 
@@ -302,8 +328,10 @@ class TestCmplPath:
         model_config = model_config_with_media_io_defaults
         renderer = _StubRenderer(model_config=model_config)
         renderer.set_chat_template_config(None)
-        renderer.set_mm_request_policy(
-            MultiModalRequestPolicy(trust_request_mm_kwargs=True)
+        renderer.set_mm_preprocessing_config(
+            MultiModalPreprocessingConfig(
+                model_config.multimodal_config, trust_request_mm_kwargs=True
+            )
         )
         online_renderer = OnlineRenderer(
             model_config=model_config,
@@ -335,8 +363,10 @@ class TestCmplPath:
             model_config=model_config,
         )
         renderer.set_chat_template_config(None)
-        renderer.set_mm_request_policy(
-            MultiModalRequestPolicy(trust_request_mm_kwargs=True)
+        renderer.set_mm_preprocessing_config(
+            MultiModalPreprocessingConfig(
+                model_config.multimodal_config, trust_request_mm_kwargs=True
+            )
         )
         online_renderer = OnlineRenderer(
             model_config=model_config,

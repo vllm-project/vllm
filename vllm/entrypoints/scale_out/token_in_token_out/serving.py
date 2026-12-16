@@ -64,7 +64,6 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
-from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.multimodal.s3_transport import S3MMReader
 from vllm.multimodal.tensor_transport import (
     MMTensorMemoryBudget,
@@ -376,7 +375,7 @@ class ServingTokens(GenerateBaseServing):
                     "encode_media_fragment requires return_prompt_features."
                 )
             parts = request.content_parts or []
-            fragment_mm_config = self.model_config.get_multimodal_config()
+            preprocessing = self.renderer.mm_preprocessing_config
             if (
                 len(request.token_ids) != len(parts)
                 or len(set(request.token_ids)) != 1
@@ -386,14 +385,12 @@ class ServingTokens(GenerateBaseServing):
                 )
                 # Per-item option lists would start at index zero on each E.
                 or _contains_list(
-                    fragment_mm_config.merge_mm_processor_kwargs(
-                        request.mm_processor_kwargs or {}
+                    preprocessing.resolve_mm_processor_kwargs(
+                        request.mm_processor_kwargs
                     )
                 )
                 or _contains_list(
-                    merge_media_io_kwargs(
-                        fragment_mm_config.media_io_kwargs, request.media_io_kwargs
-                    )
+                    preprocessing.resolve_media_io_kwargs(request.media_io_kwargs)
                 )
             ):
                 return self.create_error_response(
@@ -680,10 +677,10 @@ class ServingTokens(GenerateBaseServing):
             start = max(
                 (p.offset + p.length for rs in feature_ranges for p in rs), default=0
             )
-            mm_config = self.model_config.multimodal_config
-            media_io_kwargs = merge_media_io_kwargs(
-                mm_config.media_io_kwargs if mm_config else None,
-                request.media_io_kwargs,
+            media_io_kwargs = (
+                self.renderer.mm_preprocessing_config.resolve_media_io_kwargs(
+                    request.media_io_kwargs
+                )
             )
             tracker = AsyncMultiModalItemTracker(
                 self.model_config, media_io_kwargs=media_io_kwargs

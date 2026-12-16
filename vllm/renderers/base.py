@@ -68,7 +68,7 @@ from .inputs import (
 )
 from .inputs.preprocess import extract_target_prompt
 from .params import ChatParams, TokenizeParams, merge_kwargs
-from .types import ChatTemplateConfig, MultiModalRequestPolicy
+from .types import ChatTemplateConfig, MultiModalPreprocessingConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -140,7 +140,9 @@ class BaseRenderer(ABC, Generic[_T]):
             self._prepare_tokenizer(tokenizer)
         self.tokenizer = tokenizer
         self.chat_template_config = ChatTemplateConfig()
-        self.mm_request_policy = MultiModalRequestPolicy()
+        self.mm_preprocessing_config = MultiModalPreprocessingConfig(
+            self.model_config.multimodal_config
+        )
         self.fingerprint_settings: RenderFingerprintSettings | None = None
 
         # Background multimodal warmup task (a future returned by
@@ -253,8 +255,10 @@ class BaseRenderer(ABC, Generic[_T]):
         """Replace startup template defaults, or reset them with None."""
         self.chat_template_config = config or ChatTemplateConfig()
 
-    def set_mm_request_policy(self, policy: MultiModalRequestPolicy) -> None:
-        self.mm_request_policy = policy
+    def set_mm_preprocessing_config(
+        self, config: MultiModalPreprocessingConfig
+    ) -> None:
+        self.mm_preprocessing_config = config
 
     def set_fingerprint_settings(self, settings: "RenderFingerprintSettings") -> None:
         """Give the renderer the server settings its fingerprint records."""
@@ -689,7 +693,7 @@ class BaseRenderer(ABC, Generic[_T]):
         media_io_kwargs: dict[str, dict[str, Any]] | None,
     ) -> None:
         """Reject untrusted per-request multimodal kwarg overrides."""
-        self.mm_request_policy.validate(
+        self.mm_preprocessing_config.validate(
             mm_processor_kwargs=mm_processor_kwargs, media_io_kwargs=media_io_kwargs
         )
 
@@ -1469,7 +1473,7 @@ class BaseRenderer(ABC, Generic[_T]):
         req_media_io_kwargs: dict[str, dict[str, Any]] | None,
     ) -> None:
         """Apply model defaults and request kwargs to prompts."""
-        default_media_io_kwargs = self._get_default_media_io_kwargs()
+        default_media_io_kwargs = self.mm_preprocessing_config.media_io_kwargs
         if not default_media_io_kwargs and not req_media_io_kwargs:
             return
 
@@ -1486,11 +1490,6 @@ class BaseRenderer(ABC, Generic[_T]):
                         req_media_io_kwargs,
                     )
                 target["media_io_kwargs"] = media_io_kwargs
-
-    def _get_default_media_io_kwargs(self) -> dict[str, dict[str, Any]] | None:
-        model_config = getattr(self, "model_config", None)
-        mm_config = getattr(model_config, "multimodal_config", None)
-        return getattr(mm_config, "media_io_kwargs", None)
 
     def _apply_chat_media_io_kwargs(
         self,
@@ -1656,21 +1655,9 @@ class BaseRenderer(ABC, Generic[_T]):
             tok_params = self.default_chat_tok_params
 
         prompt_extras = dict(prompt_extras or {})
-        req_media_io_kwargs = prompt_extras.pop("media_io_kwargs", None)
-        default_media_io_kwargs = self._get_default_media_io_kwargs()
-        if default_media_io_kwargs:
-            chat_params = replace(
-                chat_params,
-                media_io_kwargs=merge_media_io_kwargs(
-                    default_media_io_kwargs,
-                    chat_params.media_io_kwargs,
-                ),
-            )
-        if req_media_io_kwargs:
-            merged_media_io_kwargs = merge_media_io_kwargs(
-                chat_params.media_io_kwargs, req_media_io_kwargs
-            )
-            chat_params = replace(chat_params, media_io_kwargs=merged_media_io_kwargs)
+        chat_params = self.mm_preprocessing_config.resolve_chat_params(
+            chat_params, prompt_extras.pop("media_io_kwargs", None)
+        )
 
         rendered = [
             self.render_messages(conversation, chat_params)
@@ -1712,21 +1699,9 @@ class BaseRenderer(ABC, Generic[_T]):
             tok_params = self.default_chat_tok_params
 
         prompt_extras = dict(prompt_extras or {})
-        req_media_io_kwargs = prompt_extras.pop("media_io_kwargs", None)
-        default_media_io_kwargs = self._get_default_media_io_kwargs()
-        if default_media_io_kwargs:
-            chat_params = replace(
-                chat_params,
-                media_io_kwargs=merge_media_io_kwargs(
-                    default_media_io_kwargs,
-                    chat_params.media_io_kwargs,
-                ),
-            )
-        if req_media_io_kwargs:
-            merged_media_io_kwargs = merge_media_io_kwargs(
-                chat_params.media_io_kwargs, req_media_io_kwargs
-            )
-            chat_params = replace(chat_params, media_io_kwargs=merged_media_io_kwargs)
+        chat_params = self.mm_preprocessing_config.resolve_chat_params(
+            chat_params, prompt_extras.pop("media_io_kwargs", None)
+        )
 
         rendered = [
             self.render_messages_async(conversation, chat_params)

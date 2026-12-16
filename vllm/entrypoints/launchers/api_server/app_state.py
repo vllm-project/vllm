@@ -19,7 +19,7 @@ from vllm.renderers.chat_utils import ChatTemplateConfig, load_chat_template
 from vllm.renderers.fingerprint import raw_chat_template
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.renderers.types import MultiModalRequestPolicy
+from vllm.renderers.types import MultiModalPreprocessingConfig
 from vllm.tasks import FALLBACK_SUPPORTED_TASKS, POOLING_TASKS, SupportedTask
 
 
@@ -102,8 +102,13 @@ async def init_app_state(
             reasoning_effort_map=args.reasoning_effort_map,
         )
     )
-    engine_client.renderer.set_mm_request_policy(
-        MultiModalRequestPolicy(trust_request_mm_kwargs=args.trust_request_mm_kwargs)
+    engine_client.renderer.set_mm_preprocessing_config(
+        MultiModalPreprocessingConfig(
+            mm_config=vllm_config.model_config.multimodal_config,
+            trust_request_mm_kwargs=args.trust_request_mm_kwargs,
+            raw_mm_processor_kwargs=args.mm_processor_kwargs,
+            raw_media_io_kwargs=args.media_io_kwargs,
+        )
     )
 
     state.online_renderer = OnlineRenderer(

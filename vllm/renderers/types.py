@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from vllm.exceptions import VLLMValidationError
+from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.renderers.params import (
     ChatParams,
     map_reasoning_effort,
@@ -13,6 +14,7 @@ from vllm.renderers.params import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config.multimodal import MultiModalConfig
     from vllm.renderers.chat_utils.types import ChatTemplateContentFormatOption
 
 
@@ -121,8 +123,48 @@ class ChatTemplateConfig:
 
 
 @dataclass(slots=True)
-class MultiModalRequestPolicy:
+class MultiModalPreprocessingConfig:
+    """Renderer trust policy and a shared source of model preprocessing defaults."""
+
+    mm_config: "MultiModalConfig | None" = None
     trust_request_mm_kwargs: bool = False
+    # The render fingerprint records CLI values before model-specific defaults.
+    raw_mm_processor_kwargs: dict[str, Any] | None = None
+    raw_media_io_kwargs: dict[str, dict[str, Any]] | None = None
+
+    @property
+    def media_io_kwargs(self) -> dict[str, dict[str, Any]] | None:
+        return self.mm_config.media_io_kwargs if self.mm_config else None
+
+    @property
+    def mm_processor_kwargs(self) -> dict[str, object] | None:
+        return self.mm_config.mm_processor_kwargs if self.mm_config else None
+
+    def resolve_mm_processor_kwargs(
+        self, overrides: dict[str, Any] | None
+    ) -> dict[str, object]:
+        if self.mm_config is None:
+            return overrides or {}
+        return self.mm_config.merge_mm_processor_kwargs(overrides or {})
+
+    def resolve_media_io_kwargs(
+        self, overrides: dict[str, dict[str, Any]] | None
+    ) -> dict[str, dict[str, Any]] | None:
+        return merge_media_io_kwargs(self.media_io_kwargs, overrides)
+
+    def resolve_chat_params(
+        self,
+        params: ChatParams,
+        overrides: dict[str, dict[str, Any]] | None,
+    ) -> ChatParams:
+        media = params.media_io_kwargs
+        if self.media_io_kwargs:
+            media = self.resolve_media_io_kwargs(media)
+        if overrides:
+            media = merge_media_io_kwargs(media, overrides)
+        if media is params.media_io_kwargs:
+            return params
+        return replace(params, media_io_kwargs=media)
 
     def validate(
         self,

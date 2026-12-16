@@ -52,7 +52,5 @@ async def render_fingerprint_settings(
         reasoning_parser=_configured_reasoning_parser(args),
         exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
         hf_overrides=args.hf_overrides,
-        mm_processor_kwargs=args.mm_processor_kwargs,
-        media_io_kwargs=args.media_io_kwargs,
         anthropic_disabled_thinking_effort=disabled_thinking_effort,
     )

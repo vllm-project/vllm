@@ -225,8 +225,6 @@ class RenderFingerprintSettings:
     reasoning_parser: str | None
     exclude_tools_when_tool_choice_none: bool
     hf_overrides: Any
-    mm_processor_kwargs: dict[str, Any] | None
-    media_io_kwargs: dict[str, Any] | None
     anthropic_disabled_thinking_effort: str
     """`none` unless the effort in use renders a prompt as `none` does not."""
 
@@ -311,6 +309,7 @@ def _flags(
     # The template settings as the renderer applies them.
     template = renderer.chat_template_config or ChatTemplateConfig()
     model_config = renderer.model_config
+    preprocessing = renderer.mm_preprocessing_config
     mm_config = model_config.multimodal_config
     language_model_only = bool(mm_config and mm_config.language_model_only)
     multimodal_active = mm_config is not None and not language_model_only
@@ -335,8 +334,8 @@ def _flags(
             settings.exclude_tools_when_tool_choice_none
         ),
         "hf_overrides": settings.hf_overrides or None,
-        "mm_processor_kwargs": settings.mm_processor_kwargs or None,
-        "media_io_kwargs": settings.media_io_kwargs or None,
+        "mm_processor_kwargs": preprocessing.raw_mm_processor_kwargs or None,
+        "media_io_kwargs": preprocessing.raw_media_io_kwargs or None,
         "language_model_only": language_model_only,
         "interleave_mm_strings": bool(mm_config and mm_config.interleave_mm_strings),
         "video_pruning_rate": pruning_rate,

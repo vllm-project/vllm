@@ -13,7 +13,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.params import ChatParams
-from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
+from vllm.renderers.types import ChatTemplateConfig, MultiModalPreprocessingConfig
 
 # ============================================================================
 # Renderer construction
@@ -29,14 +29,14 @@ def make_renderer(tmp_path: Path) -> Iterator[Callable[..., HfRenderer]]:
     def _factory(
         *,
         chat_template_config: ChatTemplateConfig | None = None,
-        mm_request_policy: MultiModalRequestPolicy | None = None,
+        mm_preprocessing_config: MultiModalPreprocessingConfig | None = None,
     ) -> HfRenderer:
         model_config = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
         renderer = HfRenderer(VllmConfig(model_config=model_config), tokenizer=None)
         if chat_template_config is not None:
             renderer.set_chat_template_config(chat_template_config)
-        if mm_request_policy is not None:
-            renderer.set_mm_request_policy(mm_request_policy)
+        if mm_preprocessing_config is not None:
+            renderer.set_mm_preprocessing_config(mm_preprocessing_config)
         created.append(renderer)
         return renderer
 
@@ -277,6 +277,31 @@ class TestValidateChatTemplateOverrideConfig:
 # ============================================================================
 # validate_request_mm_kwargs
 # ============================================================================
+
+
+def test_fingerprint_records_configured_mm_kwargs(make_renderer):
+    from vllm.renderers.fingerprint import RenderFingerprintSettings, _flags
+
+    config = MultiModalPreprocessingConfig(
+        raw_mm_processor_kwargs={"max_pixels": 1024},
+        raw_media_io_kwargs={"video": {"num_frames": 8}},
+    )
+    renderer = make_renderer(
+        chat_template_config=ChatTemplateConfig(chat_template="{{ messages }}"),
+        mm_preprocessing_config=config,
+    )
+    settings = RenderFingerprintSettings(
+        tokenizer_mode="auto",
+        config_format="auto",
+        trust_remote_code=False,
+        reasoning_parser=None,
+        exclude_tools_when_tool_choice_none=False,
+        hf_overrides=None,
+        anthropic_disabled_thinking_effort="none",
+    )
+    flags = _flags(renderer, settings)
+    assert flags["mm_processor_kwargs"] == {"max_pixels": 1024}
+    assert flags["media_io_kwargs"] == {"video": {"num_frames": 8}}
 
 
 class TestValidateRequestMMKwargsUntrusted:

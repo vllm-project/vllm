@@ -23,7 +23,7 @@ from aiohttp.test_utils import TestServer
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.parse import MultiModalDataItems, VideoProcessorItems
 from vllm.multimodal.processing.inputs import ProcessorInputs
-from vllm.renderers.types import MultiModalRequestPolicy
+from vllm.renderers.types import MultiModalPreprocessingConfig
 
 PROXY_REL = "examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py"
 
@@ -1053,14 +1053,16 @@ async def test_per_video_kwargs_http_validation(
         else "Per-request mm_processor_kwargs are disabled"
     )
     stream_finished = False
-    mm_request_policy = MultiModalRequestPolicy(trust_request_mm_kwargs=trust)
+    mm_preprocessing_config = MultiModalPreprocessingConfig(
+        trust_request_mm_kwargs=trust
+    )
 
     async def backend(request):
         stage = request.match_info["stage"]
         payload = await request.json()
         seen[stage].append(payload)
         try:
-            mm_request_policy.validate(
+            mm_preprocessing_config.validate(
                 mm_processor_kwargs=payload.get("mm_processor_kwargs"),
                 media_io_kwargs=payload.get("media_io_kwargs"),
             )

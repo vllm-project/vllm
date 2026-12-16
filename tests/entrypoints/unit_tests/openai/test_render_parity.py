@@ -33,7 +33,7 @@ from vllm.inputs import tokens_input
 from vllm.renderers import BaseRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import ChatParams
-from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
+from vllm.renderers.types import ChatTemplateConfig, MultiModalPreprocessingConfig
 
 _MODEL = "test-model"
 _USER = [{"role": "user", "content": "Hello"}]
@@ -232,7 +232,9 @@ def online_renderer(model_config: MockModelConfig, request) -> OnlineRenderer:
         is_mistral_tokenizer=False,
         tokenizer=MagicMock(),
         chat_template_config=ChatTemplateConfig(),
-        mm_request_policy=MultiModalRequestPolicy(trust_request_mm_kwargs=True),
+        mm_preprocessing_config=MultiModalPreprocessingConfig(
+            trust_request_mm_kwargs=True
+        ),
     )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
 
