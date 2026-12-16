@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """LiteTree server wiring: which layer classes the target model is built
-from. The generic tree support is tested in `test_tree_utils_*.py`, the tree
-head in `test_litetree_head.py`."""
+from, and which requests the engine admits. The generic tree support is
+tested in `test_tree_utils_*.py`, the speculator in
+`test_litetree_speculator.py`, the tree head in `test_litetree_head.py`."""
 
 from types import SimpleNamespace
 from typing import Any
@@ -12,7 +13,10 @@ import pytest
 from tests.models.nemotron_h.utils import HEAD_SERVED_CONFIG, requires_tree_kernels
 from vllm.config import SpeculativeConfig, VllmConfig, set_current_vllm_config
 from vllm.distributed import parallel_state
+from vllm.exceptions import VLLMValidationError
 from vllm.models.nemotron_h.common import model as nemotron_h
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+from vllm.v1.engine.input_processor import InputProcessor
 
 # The speculator config class that the LiLiCorr draft model declares.
 LILICORR_CONFIG = (
@@ -22,8 +26,9 @@ LILICORR_CONFIG = (
 
 def make_speculative_config(litetree: bool) -> SpeculativeConfig:
     """The speculative config of a server with a LiLiCorr drafter, as far as
-    the layers of the target read it. With `litetree` the config of the
-    draft model declares a tree head, which is what turns LiteTree on."""
+    the layers of the target and the admission of a request read it. With
+    `litetree` the config of the draft model declares a tree head, which is
+    what turns LiteTree on."""
     num_drafts = HEAD_SERVED_CONFIG.num_drafts
     dflash_config: dict[str, Any] = {"lilicorr_enabled": True}
     if litetree:
@@ -79,3 +84,76 @@ def test_tree_layers_are_built_only_with_litetree(monkeypatch, litetree):
     assert mixer == ("tree" if litetree else "stock")
     tree_backend = tree_attention.TreeVerifyFlashInferBackend
     assert attn_backend is (tree_backend if litetree else None)
+
+
+def admit(params: SamplingParams, litetree: bool) -> None:
+    """Run the admission checks of the engine for a request to a server with
+    a LiLiCorr drafter, with or without a tree head."""
+    processor = SimpleNamespace(
+        model_config=SimpleNamespace(
+            is_diffusion=False,
+            max_logprobs=20,
+            max_model_len=1024,
+            return_sampling_mask=False,
+            enable_trace_replay=False,
+            get_vocab_size=lambda: 1024,
+        ),
+        vllm_config=SimpleNamespace(
+            # With a reasoning parser, which a thinking budget requires.
+            reasoning_config=SimpleNamespace(enabled=True),
+            cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
+        ),
+        speculative_config=make_speculative_config(litetree),
+        structured_outputs_config=None,
+        tokenizer=None,
+        validate_logits_processors_params=lambda params: None,
+        resolve_watermarking=lambda params: False,
+        _validate_spec_tree_params=InputProcessor._validate_spec_tree_params,
+    )
+    InputProcessor._validate_params(processor, params, ("generate",))
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"logprobs": 1},
+        {"logprob_token_ids": [1, 2]},
+        {"repetition_penalty": 1.1},
+        {"frequency_penalty": 0.5},
+        {"presence_penalty": 0.5},
+        {"bad_words": ["foo"]},
+        {"thinking_token_budget": 16},
+        {"structured_outputs": StructuredOutputsParams(regex="a+")},
+    ],
+)
+def test_litetree_refuses_what_tree_verification_does_not_serve(kwargs):
+    """A LiteTree config drafts trees, so the engine admits its requests by
+    the rule of the tree hooks: logprobs, and the features that read the rows
+    before a row as its history, are refused, each by its name. The same
+    server with the chain drafter admits them."""
+    (name,) = kwargs
+    refusal = f"{name} is not supported with tree speculative decoding"
+
+    with pytest.raises(VLLMValidationError, match=refusal):
+        admit(SamplingParams(**kwargs), litetree=True)
+    admit(SamplingParams(**kwargs), litetree=False)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"temperature": 0.7, "top_p": 0.9, "top_k": 20, "seed": 20},
+        {"min_p": 0.1},
+        {"min_tokens": 4},
+        {"logit_bias": {0: 1.0}},
+        {"allowed_token_ids": [0, 1]},
+        {"prompt_logprobs": 1},
+        {"prompt_logprob_token_ids": [[1, 2]]},
+    ],
+)
+def test_litetree_admits_what_the_tree_hooks_admit(kwargs):
+    """LiteTree adds no rule of its own to the admission of a request: what
+    the tree hooks do not refuse is admitted, such as `min_tokens`, a logit
+    bias, a token allow-list and prompt logprobs."""
+    admit(SamplingParams(**kwargs), litetree=True)

@@ -117,7 +117,7 @@ TREES = [
 
 
 def accept(tree: TreeState, paths: list[list[int]]) -> None:
-    """What the acceptor writes when request `b` accepts `paths[b]`."""
+    """What the model state writes when request `b` accepts `paths[b]`."""
     for req, path in enumerate(paths):
         tree.accepted_path[req, : len(path)] = torch.tensor(path, dtype=torch.int32)
         tree.num_accepted_drafts[req] = len(path) - 1

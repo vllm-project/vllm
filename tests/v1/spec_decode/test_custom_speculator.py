@@ -339,6 +339,20 @@ def test_litetree_does_not_support_draft_temperature_scale():
     assert "draft_temperature_scale" not in litetree_cls.supported_options
 
 
+def test_litetree_drafts_trees():
+    # The flag that turns the tree hooks on: the runner verifies along the
+    # parents table of the speculator and the input processor refuses what
+    # tree verification can't serve. The LiLiCorr config that LiteTree
+    # specializes drafts chains.
+    spec = _checkpoint_spec("dflash", "org/draft", _LILICORR)
+    lilicorr_cls = speculator_config_module.get_speculator_config_class(spec)
+    spec.draft_model_config.hf_config.dflash_config = {"litetree_enabled": True}
+    litetree_cls = speculator_config_module.get_speculator_config_class(spec)
+
+    assert lilicorr_cls.drafts_trees is False
+    assert litetree_cls.drafts_trees is True
+
+
 @pytest.mark.parametrize(
     ("architecture", "expected"),
     [

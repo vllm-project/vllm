@@ -5,7 +5,9 @@
 One Mamba2 layer and one attention layer run behind the model state of
 Nemotron-H, as a worker runs them: the model state prepares the step, the
 Mamba2 layer verifies its rows and both layers commit the accepted path. The
-reference is the stock chain step of the same layer on a root path.
+reference is the stock chain step of the same layer on a root path. Also here:
+the backends with which the two layers answer the runner's check of a
+speculator that drafts trees.
 """
 
 from types import SimpleNamespace
@@ -42,6 +44,9 @@ from vllm.config.mamba import MambaBackendEnum, MambaConfig  # noqa: E402
 from vllm.distributed import parallel_state  # noqa: E402
 from vllm.forward_context import set_forward_context  # noqa: E402
 from vllm.model_executor.layers.attention import Attention  # noqa: E402
+from vllm.model_executor.layers.mamba.mamba_mixer2 import (  # noqa: E402
+    MAMBA2_IN_PROJ_SLICES,
+)
 from vllm.model_executor.layers.mamba.mamba_utils import (  # noqa: E402
     is_conv_state_dim_first,
 )
@@ -57,13 +62,22 @@ from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_causal_conv1d import (  # n
 from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_ssu import (  # noqa: E402
     _TREE_SSU_KERNEL,
 )
-from vllm.models.nemotron_h.nvidia.tree_mamba import TreeMambaMixer2  # noqa: E402
+from vllm.models.nemotron_h.nvidia.tree_attention import (  # noqa: E402
+    TreeVerifyFlashInferBackend,
+)
+from vllm.models.nemotron_h.nvidia.tree_mamba import (  # noqa: E402
+    TreeMambaMixer2,
+    TreeVerifyMamba2AttentionBackend,
+)
 from vllm.utils.torch_utils import set_default_torch_dtype  # noqa: E402
+from vllm.v1.attention.backends.flashinfer import FlashInferBackend  # noqa: E402
 from vllm.v1.attention.backends.mamba2_attn import (  # noqa: E402
+    Mamba2AttentionBackend,
     Mamba2AttentionMetadata,
+    Mamba2AttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
-from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import TreeState  # noqa: E402
+from vllm.v1.worker.gpu.attn_utils import check_spec_tree_support  # noqa: E402
 
 DTYPE = torch.bfloat16
 MAMBA, ATTENTION = "mamba", "attention"
@@ -267,17 +281,22 @@ class Step:
             SimpleNamespace(kv_cache_groups=groups), SimpleNamespace()
         )
 
-        # What a worker does before the forward of a tree step: the drafter's
-        # tree is in `parent`, the model state decides and prepares the step.
-        self.tree.parent.copy_(torch.tensor([parent]))
-        batch = SimpleNamespace(
+        # What a worker does before the forward of a tree step: the runner
+        # hands the batch the parents that it verifies the rows along, the
+        # drafter's tree, and the model state decides and prepares the step.
+        self.batch = batch = SimpleNamespace(
             num_reqs=1,
             num_tokens=num_nodes,
             num_scheduled_tokens=np.array([num_nodes]),
             num_draft_tokens=num_nodes - 1,
             has_prefill=False,
             decode_graph_eligible=True,
+            input_ids=torch.arange(num_nodes, dtype=torch.int32, device=DEVICE),
+            logits_indices=torch.arange(num_nodes, device=DEVICE),
             seq_lens=self.attention.seq_lens,
+            spec_tree_parents=torch.tensor([parent], dtype=torch.int32, device=DEVICE),
+            # Set by the tree sampler of the runner.
+            spec_tree_path=None,
         )
         metadata = {
             MAMBA: self.mamba.metadata(num_nodes),
@@ -293,11 +312,15 @@ class Step:
         assert self.tree.active
 
 
-def accept(tree: TreeState, path: list[int]) -> None:
-    """What the acceptor writes when the request accepts `path`."""
-    tree.accepted_path[0, : len(path)] = torch.tensor(path, dtype=torch.int32)
-    tree.num_accepted_drafts[0] = len(path) - 1
-    tree.commit_pending = True
+def accept(step: Step, path: list[int]) -> None:
+    """What a worker does after the forward when the request accepts `path`:
+    the tree sampler of the runner leaves the path in the batch, in a buffer
+    whose entries from the length of the path on are the identity, and the
+    model state commits it with the number of sampled tokens."""
+    rows = [*path, *range(len(path), step.tree.num_nodes)]
+    step.batch.spec_tree_path = torch.tensor([rows], dtype=torch.int32, device=DEVICE)
+    num_sampled = torch.tensor([len(path)], dtype=torch.int32, device=DEVICE)
+    step.state.commit_tree_step(num_sampled)
 
 
 def conv_line(caches: tuple[torch.Tensor, ...], line: int) -> torch.Tensor:
@@ -360,8 +383,7 @@ def test_layers_verify_and_commit_a_tree_step(
     path = root_path(parent, accepted)
     nodes = attention.read(attention.positions)
     before = attention.kv_cache.clone()
-    accept(step.tree, path)
-    step.state.commit_tree_step()
+    accept(step, path)
     _, chain_caches = mamba.chain_step(start, rows[path], NUM_ACCEPTED)
     columns = slice(0, FIRST_ROW_COLUMN + len(path))
     assert torch.equal(
@@ -429,6 +451,80 @@ def test_step_does_not_depend_on_unwritten_memory(
     # block writes no cache.
     for cache, saved in zip(on_nan[1:], start):
         assert (differing(cache, saved) == 0) == on_null_block
+
+
+@torch.inference_mode()
+def test_tree_step_takes_rows_without_the_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With one fused input projection the rows of a step hold the gate up
+    front, which the layer slices off. An input projection that is split by
+    weight format hands the layer the rows of the conv and the state update
+    without the gate: the tree step then takes them as they are, and gives
+    the output rows and the caches of the step on the fused rows."""
+    step = Step(monkeypatch, NON_ADJACENT_CHILD, 60)
+    mamba = step.mamba
+    caches = mamba.mixer.kv_cache
+    start = tuple(cache.clone() for cache in caches)
+    rows = mamba.rows()
+
+    def run(projected: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """The output rows of the step on the rows `projected` from the start
+        caches, and the caches it leaves."""
+        for cache, saved in zip(caches, start):
+            cache.copy_(saved)
+        output = mamba.step(projected, NUM_ACCEPTED)
+        return output, *(cache.clone() for cache in caches)
+
+    fused = run(rows)
+    # The step writes the conv line and the states of the request.
+    for cache, saved in zip(fused[1:], start):
+        assert differing(cache, saved) > 0
+    # The gate in a group of its own, then the slices that the step reads.
+    groups = [MAMBA2_IN_PROJ_SLICES[:1], MAMBA2_IN_PROJ_SLICES[1:]]
+    monkeypatch.setattr(mamba.mixer, "in_proj_groups", groups)
+    split = run(rows[:, INTERMEDIATE:].contiguous())
+    for tensor, expected in zip(split, fused):
+        assert differing(tensor, expected) == 0
+
+
+@torch.inference_mode()
+def test_backends_of_the_tree_layers_verify_trees(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The runner refuses a speculator that drafts trees unless the backend
+    of every target layer declares that it verifies them. The tree mixer
+    answers with a subclass of the stock Mamba2 backend that declares it and
+    builds the stock metadata; the tree backend of the attention layers
+    declares it too. With the two the check of the runner passes, and with a
+    stock backend in place of either it names that backend."""
+    flashinfer = MambaConfig(backend=MambaBackendEnum.FLASHINFER)
+    vllm_config = tree_server_config(len(STAR), mamba_config=flashinfer)
+    mamba_backend = MambaLayer(monkeypatch, vllm_config).mixer.get_attn_backend()
+
+    assert mamba_backend is TreeVerifyMamba2AttentionBackend
+    assert issubclass(mamba_backend, Mamba2AttentionBackend)
+    assert mamba_backend.get_builder_cls() is Mamba2AttentionMetadataBuilder
+    assert mamba_backend.supports_spec_tree_verify
+    assert TreeVerifyFlashInferBackend.supports_spec_tree_verify
+    assert not Mamba2AttentionBackend.supports_spec_tree_verify
+    assert not FlashInferBackend.supports_spec_tree_verify
+
+    def attn_groups(mamba_cls, attention_cls):
+        """A cache group per layer, as the fields that the check reads."""
+        backends = {MAMBA: mamba_cls, ATTENTION: attention_cls}
+        return [
+            [SimpleNamespace(backend=backend, layer_names=[name])]
+            for name, backend in backends.items()
+        ]
+
+    layers = {MAMBA, ATTENTION}
+    tree_attention = TreeVerifyFlashInferBackend
+    check_spec_tree_support(attn_groups(mamba_backend, tree_attention), layers)
+    with pytest.raises(ValueError, match="MAMBA2_ATTN do not verify them"):
+        check_spec_tree_support(
+            attn_groups(Mamba2AttentionBackend, tree_attention), layers
+        )
+    with pytest.raises(ValueError, match="FLASHINFER do not verify them"):
+        check_spec_tree_support(attn_groups(mamba_backend, FlashInferBackend), layers)
 
 
 @pytest.mark.parametrize(

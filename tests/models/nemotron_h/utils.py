@@ -98,18 +98,18 @@ OTHER_SIZE_TREES = {
 # A tree of the most nodes, for one case of a tree kernel.
 LARGEST_TREE = random_tree(0, MAX_NUM_NODES)
 
-# Tree sizes of the tests of `TreeState.prepare_step` and `accept_path`. Up to
-# 8 nodes every tree is checked (1, 2, 24 and 5040 trees), of 12 and of 31
-# nodes a sample of 200.
+# Tree sizes of the tests of `TreeState.prepare_step`. Up to 8 nodes every
+# tree is checked (1, 2, 24 and 5040 trees), of 12 and of 31 nodes a sample
+# of 200.
 ENUMERATED_NUM_NODES = (2, 3, 5, 8)
 SAMPLED_NUM_NODES = (12, MAX_NUM_NODES)
 
 
 def trees_of(num_nodes: int) -> list[tuple[int, ...]]:
-    """The trees of `num_nodes` nodes that `TreeState.prepare_step` and
-    `accept_path` are checked on. Enumerated: every tree in node order,
-    `parent[i] < i`, (N - 1)! trees. Sampled: the chain, the tree that saves
-    most states and seeded random trees."""
+    """The trees of `num_nodes` nodes that `TreeState.prepare_step` is
+    checked on. Enumerated: every tree in node order, `parent[i] < i`,
+    (N - 1)! trees. Sampled: the chain, the tree that saves most states and
+    seeded random trees."""
     if num_nodes in ENUMERATED_NUM_NODES:
         choices = (range(node) for node in range(1, num_nodes))
         return [(-1, *parents) for parents in itertools.product(*choices)]

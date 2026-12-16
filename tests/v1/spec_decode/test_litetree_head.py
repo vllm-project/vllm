@@ -261,20 +261,20 @@ def _random_path(parent, generator: torch.Generator) -> list[int]:
 def _update_tables(head, reference, node_tokens, path, logits):
     """Fold a verified tree into the head's Markov tables and, if given, the
     reference's: `path` is the accepted node at each depth, `logits` the
-    target's rows."""
+    target's rows. The bonus token, which the target samples after the last
+    accepted node, is the top token of that node's row."""
     num_nodes = head.num_nodes
     num_accepted_drafts = len(path) - 1
     top_ids, top_probs = _reference_top_rows(logits, head.bigram_entries_per_token)
     accepted = [node_tokens[node] for node in path]
     bonus = int(top_ids[path[-1], 0])
-    sampled = accepted[1:] + [bonus] + [-1] * (num_nodes - num_accepted_drafts - 1)
     path = path + list(range(num_accepted_drafts + 1, num_nodes))
     head.update(
         logits,
         torch.tensor([node_tokens], device="cuda"),
         torch.tensor(path, dtype=torch.int32, device="cuda"),
         torch.tensor([num_accepted_drafts], dtype=torch.int32, device="cuda"),
-        torch.tensor([sampled], device="cuda"),
+        torch.tensor([bonus], device="cuda"),
     )
     if reference is not None:
         reference.update(node_tokens, top_ids.tolist(), top_probs, accepted, bonus)
@@ -414,6 +414,39 @@ def test_builder_matches_reference(num_drafts, num_candidates):
     build(torch.full(shape, math.nan, dtype=torch.float64))
     assert request.parent.tolist() == [-1] + [0] * num_drafts
     assert request.drafts.tolist() == ids[0][:num_drafts]
+
+
+@pytest.mark.parametrize(("num_drafts", "num_candidates"), DRAFT_HEADS)
+def test_children_of_a_node_hold_distinct_tokens(num_drafts, num_candidates):
+    """The children of a node are candidates of one drafter row, each offered
+    once, and the candidates of a row of finite logits are distinct tokens:
+    whatever the scores, no two children of a node hold the same token. The
+    tree sampler of the runner accepts the first child that holds the
+    target's sample, which is then the only one."""
+    network = _FixedScores(num_drafts, num_candidates=num_candidates).cuda()
+    head = TreeHead(network, torch.device("cuda"))
+    generator = torch.Generator().manual_seed(7)
+    request = _Request(num_drafts)
+    shape = (num_drafts, network.num_parent_slots, num_candidates)
+    for step in range(9):
+        scores = -torch.rand(shape, generator=generator, dtype=torch.float64)
+        if step % 2:
+            # A coarse grid: offers of different nodes tie.
+            scores = torch.round(4 * scores) / 4
+        if step == 8:
+            # All NaN: every draft is a child of the root.
+            scores.fill_(math.nan)
+        network.scores.copy_(scores)
+        hidden = _random_hidden(generator, num_drafts=num_drafts)
+        logits = _random_logits(num_drafts, generator)
+        request.draft(head, hidden, logits, _root(0))
+
+        for row in head.ids.tolist():
+            assert len(set(row)) == num_candidates
+        # A child as its parent and its token.
+        children = set(zip(request.parent.tolist()[1:], request.drafts.tolist()))
+        assert len(children) == num_drafts
+    assert request.parent.tolist() == [-1] + [0] * num_drafts
 
 
 @pytest.mark.parametrize(("num_drafts", "num_candidates"), DRAFT_HEADS)

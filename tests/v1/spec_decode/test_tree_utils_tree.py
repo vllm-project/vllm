@@ -26,9 +26,7 @@ TREE = (-1, 0, 0, 2, 2, 3, 3, 5)
 CONV_HISTORY = 3
 # The tables that `TreeState.prepare_step` derives from `parent`.
 TABLES = (
-    "depth",
     "ancestors",
-    "ancestor_at_depth",
     "conv_src",
     "carry_load",
     "carry_save",
@@ -77,9 +75,7 @@ def prepare_step_reference(parent, conv_history):
         state_col[node] = num_nodes - 1 - rank
 
     return {
-        "depth": depth,
         "ancestors": [sum(1 << node for node in path) for path in paths],
-        "ancestor_at_depth": [path + [-1] * (num_nodes - len(path)) for path in paths],
         "conv_src": conv_src,
         "carry_load": carry_load,
         "carry_save": carry_save,
@@ -109,7 +105,7 @@ def assert_prepared_as(tree, trees):
     ],
 )
 def test_prepare_step_matches_reference(num_nodes, conv_history):
-    """Every tree is kept as drafted and its structure and index tables
+    """Every tree is kept as drafted and its ancestors and index tables
     derived, in one launch. Of the sizes, only 2 and 8 fill the vector lanes
     of the kernel: with the others a lane that is no node must not count as
     one, or a tree is taken for no tree and verified as the chain."""
