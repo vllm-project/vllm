@@ -244,7 +244,8 @@ template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt,
           typename rope_t, int HEAD_DIM, int HEADS_PER_GROUP, bool kDoRope,
           bool kInsertKV>
 __global__
-__launch_bounds__(256, 6) void fusedMuseSparkQKNormRopeKVInsertKernel(
+__launch_bounds__(256, HEADS_PER_GROUP >= 4 ? 4 : 6)
+void fusedMuseSparkQKNormRopeKVInsertKernel(
     scalar_t* __restrict__ qkv,                // [N, qkv_stride] in/out
     rope_t const* __restrict__ cos_sin_cache,  // [max_pos, rotary_dim]
     int64_t const* __restrict__ positions,     // [N] i64
