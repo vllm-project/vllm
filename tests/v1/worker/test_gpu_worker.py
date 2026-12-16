@@ -144,6 +144,7 @@ def _loading_worker(monkeypatch, load_model, release_weight_page_cache=False):
                 release_weight_page_cache=release_weight_page_cache
             ),
             weight_transfer_config=None,
+            model_share_config=None,
         ),
         model_runner=SimpleNamespace(
             load_model=load_model, intermediate_tensors=None, pp_handler=None

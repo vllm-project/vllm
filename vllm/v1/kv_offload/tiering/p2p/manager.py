@@ -257,6 +257,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         port: int | None = None,
         backends: list[str] | None = None,
         num_threads: int = 4,
+        ucx_backend_params: dict[str, Any] | None = None,
         unbound_store_timeout_s: float = _UNBOUND_STORE_TIMEOUT_S,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         **kwargs: Any,
@@ -296,6 +297,15 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             num_threads: NIXL agent worker threads for the UCX-only
                 branch. Ignored when `backends` contains a non-UCX
                 entry.
+            ucx_backend_params: Extra init params for the UCX backend,
+                mirroring NixlConnector's `ucx_backend_params` (e.g.
+                `{"ucx_error_handling_mode": "none"}`). UCX-only branch:
+                rejected when `backends` contains a non-UCX entry. The
+                transport-owned keys `engine_config`, `num_threads` and
+                `num_workers` are rejected. The effective
+                `ucx_error_handling_mode` is declared as a connect-compat
+                field verified during the handshake, like the hash seed —
+                set it identically on all peers or nowhere.
             unbound_store_timeout_s: Seconds a producer holds stored blocks
                 for a consumer that has not fetched them yet, before
                 `_reap_unbound_stores` drops them. Raise it for
@@ -391,6 +401,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     config_fields=config_fields,
                     backends=backends,
                     num_threads=int(num_threads),
+                    ucx_backend_params=ucx_backend_params,
                 )
             except Exception:
                 self._control.close()
