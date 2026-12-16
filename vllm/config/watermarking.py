@@ -84,7 +84,7 @@ class WatermarkConfig:
     prf: WatermarkPRFName = "philox"
     """Pseudorandom function used by the watermarking algorithm."""
     allow_target_only_watermarking: bool = False
-    """Allow target-only speculative decoding for algorithms that support it."""
+    """Allow unwatermarked probabilistic drafts with the Gumbel algorithm."""
     enforce: bool = False
     """Override request-level opt-outs; unsupported decoding remains unwatermarked."""
     depth: int = Field(default=30, ge=1, le=32)

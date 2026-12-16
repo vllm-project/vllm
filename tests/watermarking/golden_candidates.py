@@ -248,7 +248,9 @@ class WatermarkingCandidate:
         """
         config = self._watermark_config()
         detector = self._detector()
-        assert isinstance(detector, GumbelWatermarkDetector)
+        assert isinstance(
+            detector, GumbelWatermarkDetector | SynthIDTextWatermarkDetector
+        )
         assert isinstance(detector.prf, PhiloxPRF)
         key_b_prf = getattr(detector, "key_b_prf", None)
         dual_key = self.scheme == "dual_key_gumbel"

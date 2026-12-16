@@ -5,6 +5,7 @@ import errno
 import os
 import subprocess
 import sys
+from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
 from threading import Event
@@ -634,6 +635,62 @@ def test_external_deletion_invalidates_index_without_repeated_reads(
         assert manager.lookup(_CACHE_KEY, 4, "request") is False
         assert manager.lookup(_CACHE_KEY, 4, "request") is False
         manager.release_request("request")
+    finally:
+        manager.shutdown()
+
+
+def test_missing_reads_preserve_republished_entry(tmp_path):
+    from vllm.distributed.ec_transfer.ec_connector.tiering.executor import (
+        ECFileIOCompletion,
+        ECFileIOExecutor,
+    )
+
+    class SplitPollExecutor(ECFileIOExecutor):
+        """Deliver one real I/O completion per poll so we can re-index in between."""
+
+        def __init__(self):
+            super().__init__(1, 1)
+            self.ready: deque[ECFileIOCompletion] = deque()
+
+        def poll_completed(self) -> list[ECFileIOCompletion]:
+            self.ready.extend(super().poll_completed())
+            return [self.ready.popleft()] if self.ready else []
+
+    path = get_ec_entry_path(tmp_path, _NAMESPACE_DIGEST, _CACHE_KEY)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"data")
+    executor = SplitPollExecutor()
+    manager = ECFileSystemTierManager(
+        tmp_path, _NAMESPACE_DIGEST, 4, 1, 1, executor=executor
+    )
+    try:
+        assert manager.lookup(_CACHE_KEY, 4, "request")
+        path.unlink()
+        for _ in range(2):
+            assert manager.submit_read(_CACHE_KEY, [memoryview(bytearray(4))])
+        # A peer publishes the same key after both opens fail but before polling.
+        executor.drain()
+        path.write_bytes(b"data")
+
+        [first] = manager.poll_completed_reads()
+        assert not first.success
+        assert not manager.contains(_CACHE_KEY)
+        assert manager.used_bytes == 0
+        assert manager.lookup(_CACHE_KEY, 4, "request") is False
+        manager.release_request("request")
+
+        assert _resolved(manager, _CACHE_KEY, "fresh")
+        assert manager.contains(_CACHE_KEY)
+        assert manager.used_bytes == 4
+
+        [second] = manager.poll_completed_reads()
+        assert not second.success
+        # Check the index before another lookup could repopulate it.
+        assert manager.contains(_CACHE_KEY)
+        assert manager.used_bytes == 4
+        manager.drain()
+        assert path.read_bytes() == b"data"
+        manager.release_request("fresh")
     finally:
         manager.shutdown()
 
