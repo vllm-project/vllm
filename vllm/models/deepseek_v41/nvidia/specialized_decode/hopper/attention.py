@@ -5,11 +5,13 @@
 It is the FlashMLA layer with one change: decode tokens attend through the
 CuTe DSL sparse MLA (`ampere/sparse_mla.py`) instead of FlashMLA's decode
 kernel. Each decode token attends to its window keys (the SWA cache) and to
-the compressed keys its indexer selected (the compressed cache), both stored
-as 584-byte V4 records, which the kernel reads in place
-(`v4_records=True`). The kernel leaves the output's RoPE dims rotated, as
-FlashMLA does, because the stock FP8 output projection applies the inverse
-RoPE.
+the compressed keys its indexer selected (the compressed cache). By default
+(`--kv-cache-dtype auto`), both caches stay on 584-byte V4 records
+(`v4_records=True`). With opt-in `--kv-cache-dtype nvfp4_ds_mla`, the SWA
+cache stores 528-byte V4.1 MXFP8 records and `HopperCompressor` writes
+288-byte NVFP4 compressed records (`v4_records=False`). In both modes the
+kernel leaves the output's RoPE dims rotated, as FlashMLA does, because the
+stock FP8 output projection applies the inverse RoPE.
 
 FlashMLA's decode kernel was the only reason to pad the queries to 64 heads:
 its sparse prefill takes 8, 16 or 32 heads on SM90 as they are. For those
@@ -21,22 +23,28 @@ their candidate keys on decode steps. Prefill context parallelism keeps the
 stock layer (the model selects it).
 """
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 
+from vllm.config.cache import CacheDType
 from vllm.models.deepseek_v41.attention import (
     DeepseekV4Indexer,
     DeepseekV4IndexerCache,
 )
 from vllm.models.deepseek_v41.common.ops import compute_global_topk_indices_and_lens
+from vllm.models.deepseek_v41.compressor import DeepseekCompressor
 from vllm.models.deepseek_v41.nvidia.flashmla import (
     DeepseekSparseSWAFlashMLABackend,
     DeepseekSparseSWAFlashMLAMetadataBuilder,
     DeepseekV4FlashMLAAttention,
 )
-from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadata
+from vllm.models.deepseek_v41.sparse_mla import (
+    DeepseekV4FlashMLABackend,
+    DeepseekV4FlashMLAMetadata,
+)
 
+from ..ampere.attention import AmpereCompressor
 from ..ampere.sparse_mla import sparse_mla
 from .indexer import HopperIndexer, HopperIndexerCache
 
@@ -67,10 +75,51 @@ class HopperSWABackend(DeepseekSparseSWAFlashMLABackend):
         return HopperSWAMetadataBuilder
 
 
+class HopperPackedBackend(DeepseekV4FlashMLABackend):
+    """Compressed-cache backend on SM90, declaring opt-in V4.1 528/288 support
+    consistent with `AmpereSparseMLABackend` and `FlashMLAMegaAttnBackend`."""
+
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
+        *DeepseekV4FlashMLABackend.supported_kv_cache_dtypes,
+        "nvfp4_ds_mla",
+    ]
+
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return False
+
+
+class HopperCompressor(AmpereCompressor):
+    """Writes 288-byte NVFP4 compressed records via `AmpereCompressor` when
+    compact KV is active; delegates legacy 584-byte records to
+    `DeepseekCompressor`. Shared by both decode and prefill."""
+
+    strict_rope: ClassVar[bool] = True
+
+    def insert_cache(
+        self,
+        latent: torch.Tensor | None,
+        positions: torch.Tensor,
+        rotary_emb,
+    ) -> None:
+        if latent is None:
+            return
+        # Shape-based dispatch keeps one compressor class across auto (584 B)
+        # and nvfp4_ds_mla (288 B); the dtype/shape check is host-side O(1).
+        kv_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
+        if kv_cache.dtype == torch.uint8 and kv_cache.shape[-1] == 288:
+            super().insert_cache(latent, positions, rotary_emb)
+            return
+        DeepseekCompressor.insert_cache(self, latent, positions, rotary_emb)
+
+
 class DeepseekV41HopperAttention(DeepseekV4FlashMLAAttention):
     """DeepSeek-V4.1 attention on SM90 with CuTe DSL decode attention."""
 
     swa_backend_cls = HopperSWABackend
+    backend_cls = HopperPackedBackend
+    compressor_cls = HopperCompressor
+    supports_sm90_compact_cache = True
 
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
@@ -132,5 +181,5 @@ class DeepseekV41HopperAttention(DeepseekV4FlashMLAAttention):
             None,
             None,
             output[:, :heads],
-            v4_records=True,
+            v4_records=not self.kv_mxfp8,
         )

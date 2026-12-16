@@ -99,6 +99,8 @@ class AmpereSparseMLABackend(DeepseekV4FlashMLABackend):
 class AmpereCompressor(DeepseekCompressor):
     """The compressor, writing its 288-byte NVFP4 records on SM80."""
 
+    strict_rope: ClassVar[bool] = False
+
     def insert_cache(
         self,
         latent: torch.Tensor | None,
@@ -119,6 +121,7 @@ class AmpereCompressor(DeepseekCompressor):
             rope_table_f32(rotary_emb),
             self.compress_ratio,
             kv_cache,
+            strict_rope=self.strict_rope,
         )
 
 
