@@ -187,6 +187,23 @@ fn developer_turn_is_treated_as_last_user_like_turn() {
 }
 
 #[test]
+fn developer_turn_may_carry_only_tools() {
+    let tool = ChatTool {
+        name: "lookup".to_string(),
+        description: None,
+        parameters: json!({"type": "object"}),
+        strict: None,
+        defer_loading: None,
+    };
+    let request = thinking_request(vec![ChatMessage::developer("", Some(vec![tool]))]);
+
+    let rendered = render_request(&request);
+
+    assert!(rendered.contains("<｜User｜>\n\n## Tools"));
+    assert!(rendered.contains("\"name\": \"lookup\""));
+}
+
+#[test]
 fn historical_assistant_reasoning_is_dropped_before_final_user_turn() {
     let request = thinking_request(vec![
         ChatMessage::assistant_blocks(vec![
