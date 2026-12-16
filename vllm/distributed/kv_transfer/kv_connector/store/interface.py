@@ -95,7 +95,8 @@ class KVStoreConnector(ABC):
         block_hashes: Sequence[BlockHash],
     ) -> Sequence[LookupResult] | None:
         """Whether the store holds each of `keys`, or None while no answer is
-        known yet.
+        known yet. `keys` are those ending past the request's local hit, or all
+        of the request's keys after a prefetch.
 
         Should not block: a key whose answer is not known yet is PENDING, and
         core asks again with the same keys. Core keeps no deadline of its
@@ -108,16 +109,21 @@ class KVStoreConnector(ABC):
         answer returned again as the same sequence lets core reuse its plan.
         """
 
-    def prefetch(  # noqa: B027
+    def prefetch(
         self,
         request_id: str,
         keys: Callable[[], Sequence[KVKey]],
         block_hashes: Sequence[BlockHash],
-    ) -> None:
+    ) -> bool:
         """Start finding the keys `keys()` builds for a request that has just
         arrived, so the answer can be ready when the request is first
         scheduled. Call `keys()` at most once, on the calling thread before
-        returning, and only to start a lookup; do not keep it."""
+        returning, and only to start a lookup; do not keep it.
+
+        Returns whether a lookup started: core then looks up all of the
+        request's keys, those `keys()` builds, rather than those past its local
+        hit."""
+        return False
 
     @abstractmethod
     def prepare_load(

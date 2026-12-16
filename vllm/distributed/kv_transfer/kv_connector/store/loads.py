@@ -7,8 +7,10 @@ the scheduler's local hit and the store's keys after it; the store only answers
 which keys it holds (`KVStoreConnector`).
 """
 
+from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from operator import attrgetter
 from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
@@ -48,10 +50,14 @@ class _Lookup:
     # Number of tokens and last block hash of the request it was built for.
     signature: tuple[int, BlockHash | None]
     keys: list[KVKey]
+    # The [start, stop) ranges of `keys` holding one group's keys, by end.
+    group_ranges: list[tuple[int, int]]
     # The longest hit the keys can give.
     max_hit: int
     # Block hash -> the token its prefix ends at.
     ends: dict[BlockHash, int]
+    # The keys asked and the local hit they end past: (local tokens, keys).
+    asked: tuple[int, list[KVKey]] | None = None
     # Keys a reservation found gone, missing from then on.
     gone: set[KVKey] = field(default_factory=set)
     failed_reservations: int = 0
@@ -162,6 +168,8 @@ class StoreLoadPlanner:
         self._lookups: dict[str, _Lookup] = {}
         # Requests whose last match loads from the store.
         self._loading: set[str] = set()
+        # Requests whose prefetch asked the store about all their keys.
+        self._prefetched: set[str] = set()
 
     def loads(self, request: "Request") -> bool:
         """Whether the request's external tokens, as last matched, come from
@@ -171,11 +179,12 @@ class StoreLoadPlanner:
     def on_new_request(self, request: "Request") -> None:
         # Keys are built only for a lookup the store starts and are not kept:
         # a request holds no lookup before it is first scheduled.
-        self.store.prefetch(
+        if self.store.prefetch(
             request.request_id,
             lambda: self._lookup_keys(request)[0],
             request.block_hashes,
-        )
+        ):
+            self._prefetched.add(request.request_id)
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -198,13 +207,16 @@ class StoreLoadPlanner:
             or lookup.failed_reservations >= _MAX_RESERVATIONS
         ):
             return 0, False
-        results = self.store.lookup(request_id, lookup.keys, request.block_hashes)
+        asked = self._asked_keys(request_id, lookup, num_computed_tokens)
+        if not asked:
+            return 0, False
+        results = self.store.lookup(request_id, asked, request.block_hashes)
         if results is None:
             return None, False
         # A reservation that finds keys gone plans again from the same answers.
         while lookup.failed_reservations < _MAX_RESERVATIONS:
             num_hit_tokens, keys, pending = self._plan(
-                request, lookup, num_computed_tokens, results
+                request, lookup, num_computed_tokens, asked, results
             )
             if not keys:
                 return 0, False
@@ -217,14 +229,34 @@ class StoreLoadPlanner:
                 return matched
         return 0, False
 
+    def _asked_keys(
+        self, request_id: str, lookup: _Lookup, num_local_tokens: int
+    ) -> list[KVKey]:
+        """The keys to ask the store about: those ending past the local hit,
+        or all of them for a request whose prefetch asked about all."""
+        if request_id in self._prefetched:
+            return lookup.keys
+        if lookup.asked is None or lookup.asked[0] != num_local_tokens:
+            keys = lookup.keys
+            end = attrgetter("end")
+            asked: list[KVKey] = []
+            for start, stop in lookup.group_ranges:
+                asked += keys[
+                    bisect_right(keys, num_local_tokens, start, stop, key=end) : stop
+                ]
+            lookup.asked = (num_local_tokens, asked)
+        return lookup.asked[1]
+
     def _available(
         self,
         lookup: _Lookup,
+        keys: Sequence[KVKey],
         results: Sequence[LookupResult],
         num_local_tokens: int,
     ) -> tuple[dict[int, dict[BlockHash, KVKey]], set[KVKey]]:
-        """The store keys a hit past the local hit of `num_local_tokens` can
-        use, by group id and block hash, and those whose answer is pending."""
+        """Which of `keys`, answered by `results`, a hit past the local hit of
+        `num_local_tokens` can use, by group id and block hash, and those whose
+        answer is pending."""
         available: dict[int, dict[BlockHash, KVKey]] = {
             group_id: {}
             for group in self._lookup_groups
@@ -235,7 +267,7 @@ class StoreLoadPlanner:
         # block also serves that key. A block's keys are adjacent and ordered
         # by end, so walking backwards meets that held key first.
         longer: KVKey | None = None
-        for key, result in zip(reversed(lookup.keys), reversed(results), strict=True):
+        for key, result in zip(reversed(keys), reversed(results), strict=True):
             if longer is not None and (
                 longer.group_id != key.group_id or longer.start != key.start
             ):
@@ -288,6 +320,7 @@ class StoreLoadPlanner:
     ) -> bool:
         """Load the request's `num_external_tokens` as planned, if they come
         from the store. Returns whether they do."""
+        self._prefetched.discard(request.request_id)
         lookup = self._lookups.pop(request.request_id, None)
         if lookup is None:
             return False
@@ -328,6 +361,7 @@ class StoreLoadPlanner:
         source loads its tokens. Its queued lookups are cancelled."""
         self._lookups.pop(request_id, None)
         self._loading.discard(request_id)
+        self._prefetched.discard(request_id)
         self.store.discard_lookup(request_id)
 
     def get_loaded_kv_cache_group_ids_for_prefix(
@@ -349,10 +383,14 @@ class StoreLoadPlanner:
         signature = (request.num_tokens, block_hashes[-1] if block_hashes else None)
         lookup = self._lookups.get(request.request_id)
         if lookup is None or lookup.signature != signature:
-            keys, max_hit = self._lookup_keys(request)
+            if lookup is not None:
+                # A prefetch asked about the keys of the request as it was.
+                self._prefetched.discard(request.request_id)
+            keys, group_ranges, max_hit = self._lookup_keys(request)
             lookup = _Lookup(
                 signature,
                 keys,
+                group_ranges,
                 max_hit,
                 {
                     block_hash: (i + 1) * self._hash_block_size
@@ -362,11 +400,14 @@ class StoreLoadPlanner:
             self._lookups[request.request_id] = lookup
         return lookup
 
-    def _lookup_keys(self, request: "Request") -> tuple[list[KVKey], int]:
-        """Every key the hit rules may ask the store about, in order, and the
-        longest hit they can give."""
+    def _lookup_keys(
+        self, request: "Request"
+    ) -> tuple[list[KVKey], list[tuple[int, int]], int]:
+        """Every key the hit rules may ask the store about, in order, the
+        ranges of them holding one group's keys, and the longest hit they can
+        give."""
         if request.skip_reading_external_kv:
-            return [], 0
+            return [], [], 0
         block_hashes = request.block_hashes
         hash_block_size = self._hash_block_size
         num_hashed_tokens = len(block_hashes) * hash_block_size
@@ -375,6 +416,7 @@ class StoreLoadPlanner:
         )
         partial_hits = self._alignment < self._scheduler_block_size
         keys: list[KVKey] = []
+        group_ranges: list[tuple[int, int]] = []
         for group in self._lookup_groups:
             manager_cls = group.manager_cls
             block_size = self._block_sizes[group.group_ids[0]]
@@ -412,26 +454,32 @@ class StoreLoadPlanner:
                         )
                     )
             for group_id in group.group_ids:
+                start_index = len(keys)
                 keys.extend(
                     KVKey(group_id, start, end, block_hash)
                     for start, end, block_hash in spans
                 )
-        return keys, max_tokens if keys else 0
+                group_ranges.append((start_index, len(keys)))
+        return keys, group_ranges, max_tokens if keys else 0
 
     def _plan(
         self,
         request: "Request",
         lookup: _Lookup,
         num_local_tokens: int,
+        keys: Sequence[KVKey],
         results: Sequence[LookupResult],
     ) -> tuple[int, list[KVKey], bool]:
         """The longest hit over the local hit of `num_local_tokens` and the
-        store after it, the store keys it loads, and whether the answer for
-        one of them is pending; searched again only when an input changed."""
+        store's answers `results` for `keys` after it, the store keys it loads,
+        and whether the answer for one of them is pending; searched again only
+        when an input changed."""
         # An answer the store returns again compares equal without a per-key pass.
         inputs = (num_local_tokens, len(lookup.gone), results)
         if lookup.search is None or lookup.searched_from != inputs:
-            available, pending = self._available(lookup, results, num_local_tokens)
+            available, pending = self._available(
+                lookup, keys, results, num_local_tokens
+            )
             num_hit_tokens, keys = self._find_hit(
                 request, lookup, num_local_tokens, available
             )

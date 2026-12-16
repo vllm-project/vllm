@@ -48,9 +48,10 @@ class MooncakeKVStore(KVStoreConnector):
         request_id: str,
         keys: Callable[[], Sequence[KVKey]],
         block_hashes: Sequence[BlockHash],
-    ) -> None:
-        if self._non_block:
-            self._client.prefetch(request_id, keys, block_hashes, self._lookup_mode)
+    ) -> bool:
+        return self._non_block and self._client.prefetch(
+            request_id, keys, block_hashes, self._lookup_mode
+        )
 
     def lookup(
         self,

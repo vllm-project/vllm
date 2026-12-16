@@ -105,6 +105,30 @@ def test_local_hit_covers_a_hole_in_the_store():
     assert keys == [(0, 32, 48), (0, 48, 64)]
 
 
+def test_store_is_asked_only_about_keys_past_the_local_hit():
+    """A hit never loads a key within the local hit, so a long local hit with
+    a short new input asks the store about the new blocks only."""
+    store = HeldKeysStore({(0, end) for end in (16, 32, 48, 64)})
+    planner = _planner(store, make_kv_cache_config(16))
+    request = create_request(num_tokens=80, block_size=16)
+
+    assert planner.get_num_new_matched_tokens(request, 32) == (32, True)
+    assert store.asked == [(0, 32, 48), (0, 48, 64)]
+
+
+def test_a_prefetched_request_asks_about_every_key():
+    """A prefetch asks about every key before the local hit is known; the
+    request's lookup asks about the same keys, so the store answers from it."""
+    store = HeldKeysStore({(0, end) for end in (16, 32, 48, 64)})
+    store.prefetches = True
+    planner = _planner(store, make_kv_cache_config(16))
+    request = create_request(num_tokens=80, block_size=16)
+    planner.on_new_request(request)
+
+    assert planner.get_num_new_matched_tokens(request, 32) == (32, True)
+    assert store.asked == [(0, 0, 16), (0, 16, 32), (0, 32, 48), (0, 48, 64)]
+
+
 def test_groups_the_store_does_not_hold_do_not_limit_the_hit():
     """Groups outside external transfer are rebuilt after a load, so the store
     is asked only about the transferable ones."""

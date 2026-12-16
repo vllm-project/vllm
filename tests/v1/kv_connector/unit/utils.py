@@ -787,6 +787,8 @@ class HeldKeysStore(KVStoreConnector):
     def __init__(self, held: Iterable[tuple[int, int]] = ()):
         self.held = set(held)
         self.pending = False
+        # Whether a prefetch starts a lookup.
+        self.prefetches = False
         # Per successive reservation: the keys it finds evicted, or None while
         # it is still securing them.
         self.evictions: list[set[tuple[int, int]] | None] = []
@@ -794,6 +796,11 @@ class HeldKeysStore(KVStoreConnector):
         self.asked: list[tuple[int, int, int]] = []
         self.discarded: list[str] = []
         self._loads: list[StoreLoadJob] = []
+
+    def prefetch(self, request_id, keys, block_hashes):
+        if self.prefetches:
+            keys()
+        return self.prefetches
 
     def lookup(self, request_id, keys, block_hashes):
         self.asked = [(key.group_id, key.start, key.end) for key in keys]
