@@ -746,9 +746,10 @@ def test_cpu_offloading_lazy_store(cpu_block_size: int | None) -> None:
     )
     llm = LLM(
         model="meta-llama/Llama-3.2-1B-Instruct",
-        # The pool must cover this length, and stay small enough for the
-        # fillers to evict the prompt.
-        max_model_len=512,
+        # Pin the GPU block size, so the overridden pool covers max_model_len
+        # and still lets the fillers evict the prompt.
+        block_size=16,
+        max_model_len=480,
         gpu_memory_utilization=0.5,
         # A small pool, so a few filler requests evict the prompt's blocks.
         num_gpu_blocks_override=32,
@@ -807,7 +808,8 @@ def test_cpu_offloading_lazy_store_of_a_finished_request() -> None:
     )
     llm = LLM(
         model="meta-llama/Llama-3.2-1B-Instruct",
-        max_model_len=384,
+        block_size=16,
+        max_model_len=352,
         gpu_memory_utilization=0.5,
         # The filler needs the whole pool, so it takes the prompt's blocks as
         # soon as the pool frees them.
