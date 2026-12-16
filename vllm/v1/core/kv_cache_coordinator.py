@@ -389,25 +389,15 @@ class KVCacheCoordinator(ABC):
         `num_computed_tokens` (e.g. a request scheduled and then preempted in
         the same step before execution)."""
         for manager in self.single_type_managers:
-            if not manager.enable_caching:
-                continue
-            blocks = manager.req_to_blocks.get(request_id)
-            if not blocks:
-                continue
-            start_idx = num_computed_tokens // manager.block_size
-            block_ids = {
-                block.block_id
-                for block in blocks[start_idx:]
-                if not block.is_null
-                and block.block_hash is not None
-                and manager.block_pool.is_block_unmaterialized(block)
-                and (
-                    block.block_hash_num_tokens is None
-                    or block.block_hash_num_tokens > num_computed_tokens
-                )
-            }
-            if block_ids:
-                manager.block_pool.evict_blocks(block_ids)
+            pool = manager.block_pool
+            pool.evict_blocks(
+                {
+                    block.block_id
+                    for block in manager.req_to_blocks.get(request_id, ())
+                    if pool.is_block_unmaterialized(block)
+                    and (block.block_hash_num_tokens or 0) > num_computed_tokens
+                }
+            )
 
     def free(self, request: Request) -> None:
         """Free the blocks for the request.

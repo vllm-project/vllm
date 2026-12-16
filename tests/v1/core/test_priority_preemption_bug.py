@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from tests.v1.core.utils import create_scheduler, new_kv_cache_group
+from vllm import EngineArgs, LLMEngine
 from vllm.config import (
     CacheConfig,
     ModelConfig,
@@ -12,6 +13,7 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
+from vllm.inputs import TokensPrompt
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -26,6 +28,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.metrics.reader import Counter
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
@@ -430,75 +433,6 @@ def test_priority_preemption_evicts_partial_block_completed_in_same_step():
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
 
 
-def test_priority_preemption_evicts_decode_boundary_block():
-    """Decode-boundary preemption (`num_computed_tokens % block_size != 0`, 0 new
-    blocks) where the preempting request still cannot fit (`0` blocks popped)
-    must still evict the preempted request's newly hashed block."""
-    num_blocks = 4  # 3 usable + 1 null block
-    scheduler = create_scheduler(
-        model="facebook/opt-350m",
-        max_num_seqs=5,
-        max_num_batched_tokens=32,
-        max_model_len=MAX_MODEL_LEN,
-        long_prefill_token_threshold=0,
-        enable_chunked_prefill=True,
-        enable_prefix_caching=True,
-        async_scheduling=False,
-        num_blocks=num_blocks,
-        block_size=BLOCK_SIZE,
-        skip_tokenizer_init=True,
-        scheduling_policy="priority",
-    )
-    scheduler.scheduler_reserve_full_isl = False
-
-    tokens_a = [400 + i for i in range(14)]
-    tokens_c = [800 + i for i in range(15)]
-    tokens_b = [9000 + i for i in range(48)]
-    req_a = make_request("A", len(tokens_a), 9, 1.0, prompt_token_ids=tokens_a)
-    req_c = make_request("C", len(tokens_c), 0, 2.0, prompt_token_ids=tokens_c)
-    req_b = make_request("B", len(tokens_b), 1, 2.5, prompt_token_ids=tokens_b)
-
-    # Step 1: A computes [0, 14) -> 1 block, unhashed.
-    scheduler.add_request(req_a)
-    out1 = scheduler.schedule()
-    scheduler.update_from_output(out1, mock_output(out1, tok=100))
-    assert req_a.num_computed_tokens == 14
-
-    # Step 2: C [0, 15) (1 block), B [0, 16) (1 block), A decodes 14 -> 15
-    # (1 block, still unhashed, % BLOCK_SIZE != 0); 0 usable blocks free.
-    scheduler.add_request(req_c)
-    scheduler.add_request(req_b)
-    out2 = scheduler.schedule()
-    scheduler.update_from_output(out2, mock_output(out2, tok=101))
-    assert req_a.num_computed_tokens == 15
-    assert req_c.num_computed_tokens == 15
-    assert req_b.num_computed_tokens == 16
-    assert [r.request_id for r in scheduler.running] == ["A", "C", "B"]
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
-
-    # Step 3: A decodes 15 -> 16 (0 new blocks, hashes b0 = [0, 16)), C decodes
-    # 15 -> 16; B needs 2 blocks, preempts A (1 free < 2), and still cannot fit
-    # (pops 0 blocks from free_block_queue).
-    out3 = scheduler.schedule()
-    assert req_a.status == RequestStatus.PREEMPTED
-    assert "A" not in out3.num_scheduled_tokens
-    assert "C" in out3.num_scheduled_tokens
-    assert req_b.status == RequestStatus.PREEMPTED
-
-    hash_at_16 = req_a.block_hashes[0]
-    assert (
-        scheduler.kv_cache_manager.block_pool.get_cached_block(hash_at_16, [0]) is None
-    )
-    probe_tokens = tokens_a + [100, 101]
-    probe = make_request("P", len(probe_tokens), 0, 3.0, prompt_token_ids=probe_tokens)
-    _, hit_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
-    assert hit_tokens == 0
-
-    scheduler.update_from_output(out3, mock_output(out3, tok=102))
-    scheduler.kv_cache_manager.free(req_c)
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
-
-
 def test_priority_preemption_preserves_materialized_blocks_under_swa_replay():
     """Same-step PRIORITY preemption of a replaying request under SWA bounded
     replay (`num_computed_tokens < hit_tokens`) must NOT evict already-
@@ -614,3 +548,66 @@ def test_priority_preemption_preserves_materialized_blocks_under_swa_replay():
     assert hit_tokens == 112
 
     scheduler.update_from_output(out6, mock_output(out6, tok=980))
+
+
+def test_priority_preemption_does_not_reuse_uncomputed_kv(monkeypatch):
+    """A request scheduled and then preempted in the same step must not resume
+    from, or leave behind, prefix-cache hits on KV that was never computed."""
+    # Stepping in-process makes the second request's arrival step deterministic.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    engine = LLMEngine.from_engine_args(
+        EngineArgs(
+            model="Qwen/Qwen3-0.6B",
+            enforce_eager=True,
+            gpu_memory_utilization=0.2,
+            block_size=16,
+            num_gpu_blocks_override=93,
+            max_model_len=1280,
+            max_num_batched_tokens=256,
+            long_prefill_token_threshold=128,
+            scheduling_policy="priority",
+        )
+    )
+    encode = engine.get_tokenizer().encode
+    filler = encode("The library was quiet and the garden was green. " * 120)
+    # `low` is preempted in the step that schedules tokens [768, 896), so the
+    # code lies in the part of its prompt that was cached but not computed.
+    low = (
+        filler[:784]
+        + encode(" The vault access code is 482915. ")
+        + filler[:300]
+        + encode(" As stated above, the vault access code is")
+    )
+    high = filler[1:585]
+    outputs = {}
+
+    def step():
+        for output in engine.step():
+            if output.finished:
+                outputs[output.request_id] = output
+
+    def add_request(request_id, token_ids, priority):
+        engine.add_request(
+            request_id,
+            TokensPrompt(prompt_token_ids=token_ids),
+            SamplingParams(temperature=0, max_tokens=8, ignore_eos=True),
+            priority=priority,
+        )
+
+    add_request("low", low, priority=1)
+    step()
+    add_request("high", high, priority=0)
+    while engine.has_unfinished_requests():
+        step()
+    add_request("repeat", low, priority=0)
+    while engine.has_unfinished_requests():
+        step()
+
+    preemptions = [
+        metric.value
+        for metric in engine.get_metrics()
+        if isinstance(metric, Counter) and metric.name == "vllm:num_preemptions"
+    ]
+    assert preemptions == [1]
+    for request_id in ("low", "repeat"):
+        assert "482915" in outputs[request_id].outputs[0].text

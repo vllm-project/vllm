@@ -765,8 +765,7 @@ class KVCacheManager:
         self, request_id: str, num_computed_tokens: int
     ) -> None:
         """Evict cached blocks for `request_id` past `num_computed_tokens`."""
-        if self.enable_caching:
-            self.coordinator.evict_uncomputed_blocks(request_id, num_computed_tokens)
+        self.coordinator.evict_uncomputed_blocks(request_id, num_computed_tokens)
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
