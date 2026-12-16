@@ -362,7 +362,7 @@ class MooncakeStoreScheduler:
             )
 
             unfolded_block_ids = tuple(
-                request.block_ids[group_id].copy() for group_id in self._store_group_ids
+                list(request.block_ids[group_id]) for group_id in self._store_group_ids
             )
 
             prefill_tokens = request.prefill_token_ids

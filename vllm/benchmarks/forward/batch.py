@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Build a `SchedulerOutput` for an exact batch, without the scheduler."""
 
+import array
 from dataclasses import dataclass
 
 import numpy as np
@@ -118,7 +119,9 @@ def build_batch(
             skipped, live = _num_blocks(
                 group, computed, req.kv_len + lookahead, dcp_size
             )
-            block_ids.append([0] * skipped + list(range(cursor, cursor + live)))
+            block_ids.append(
+                array.array("i", [0] * skipped + list(range(cursor, cursor + live)))
+            )
             ranges.append((cursor, cursor + live))
             cursor += live
         tokens = rng.integers(0, vocab_size, req.kv_len, dtype=np.int64)

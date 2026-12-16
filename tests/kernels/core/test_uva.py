@@ -272,6 +272,30 @@ def test_staged_write_input_types(uva_target):
             ]
 
 
+@pytest.mark.skipif(not is_uva_available(), reason="UVA is not available.")
+def test_staged_write_coalesces_small_int32_arrays():
+    """Small int32 arrays coalesce into `_staged_write_contents`, while large
+    ones stay as separate zero-copy chunks."""
+    device = torch.device(f"{DEVICE_TYPE}:0")
+    with torch.accelerator.device_index(device.index):
+        state = StagedWriteTensor((4, 128), torch.int32, device)
+        state.stage_write(0, 0, array.array("i", [1, 2]))
+        state.stage_write(1, 0, array.array("i", [3, 4]))
+        assert state._staged_write_chunks == []
+        large = array.array("i", range(100, 164))
+        state.stage_write(2, 10, large)
+        assert len(state._staged_write_chunks) == 2
+        assert state._staged_write_chunks[-1] is large
+        state.stage_write(3, 0, array.array("i", [5]))
+        state.apply_write()
+        torch.accelerator.synchronize()
+
+        assert state.gpu[0, :2].tolist() == [1, 2]
+        assert state.gpu[1, :2].tolist() == [3, 4]
+        assert state.gpu[2, 10:74].tolist() == list(range(100, 164))
+        assert state.gpu[3, :1].tolist() == [5]
+
+
 @pytest.mark.skipif(not torch.accelerator.is_available(), reason="No accelerator.")
 @pytest.mark.parametrize("fused", [False, True])
 def test_staged_write_without_uva(monkeypatch, fused):

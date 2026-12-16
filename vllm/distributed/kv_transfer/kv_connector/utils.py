@@ -434,12 +434,18 @@ def yield_req_data(
     """
     # new requests
     for req_data in scheduler_output.scheduled_new_reqs:
-        yield req_data.req_id, req_data.block_ids, True
+        yield req_data.req_id, tuple(list(g) for g in req_data.block_ids), True
 
     # cached requests
     cached_reqs = scheduler_output.scheduled_cached_reqs
     for req_id, block_id_groups in zip(cached_reqs.req_ids, cached_reqs.new_block_ids):
-        yield req_id, block_id_groups, False
+        yield (
+            req_id,
+            None
+            if block_id_groups is None
+            else tuple(list(g) for g in block_id_groups),
+            False,
+        )
 
 
 def get_current_attn_backends(

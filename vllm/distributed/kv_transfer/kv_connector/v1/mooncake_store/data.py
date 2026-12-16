@@ -5,6 +5,7 @@
 # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
 """Data classes for MooncakeStoreConnector."""
 
+import array
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple, cast
@@ -233,18 +234,21 @@ class RequestTracker:
 
     def update(
         self,
-        new_block_ids: tuple[list[int], ...] | list[int],
+        new_block_ids: tuple[Sequence[int], ...] | list[int] | array.array[int],
     ) -> None:
-        # Backward-compat: accept a single list (broadcast to single group).
-        if isinstance(new_block_ids, list):
-            new_block_ids = (new_block_ids,)
-        if len(new_block_ids) != len(self.allocated_block_ids):
+        # Backward-compat: accept a single sequence (broadcast to single group).
+        block_id_groups = (
+            new_block_ids if isinstance(new_block_ids, tuple) else (new_block_ids,)
+        )
+        if len(block_id_groups) != len(self.allocated_block_ids):
             raise ValueError(
                 f"Group count mismatch: tracker has "
                 f"{len(self.allocated_block_ids)} groups, update has "
-                f"{len(new_block_ids)}"
+                f"{len(block_id_groups)}"
             )
-        for existing, new in zip(self.allocated_block_ids, new_block_ids, strict=True):
+        for existing, new in zip(
+            self.allocated_block_ids, block_id_groups, strict=True
+        ):
             if new:
                 existing.extend(new)
 

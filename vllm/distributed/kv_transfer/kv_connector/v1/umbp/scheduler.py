@@ -764,7 +764,7 @@ class UMBPStoreConnectorScheduler:
                 )
                 tracked_request = self._requests.get(request.req_id)
                 selected_block_ids = tuple(
-                    request.block_ids[group_id]
+                    list(request.block_ids[group_id])
                     for group_id in (self.kv_cache_config.prefix_cacheable_group_ids)
                 )
                 store_plans = (
@@ -1445,7 +1445,7 @@ class UMBPStoreConnectorScheduler:
         block_groups = (
             block_ids_override
             if block_ids_override is not None
-            else tuple(request.block_ids[group_id] for group_id in group_ids)
+            else tuple(list(request.block_ids[group_id]) for group_id in group_ids)
         )
         candidate_ranges = {
             group_id: range(

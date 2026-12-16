@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
+import array
 import os
 import uuid
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -179,14 +180,16 @@ class RequestTracker:
 
         unfolded_block_ids = []
 
-        if not isinstance(new_request.block_ids[0], list):
-            unfolded_block_ids = new_request.block_ids.copy()
-        else:
+        if isinstance(new_request.block_ids, tuple) or (
+            new_request.block_ids and not isinstance(new_request.block_ids[0], int)
+        ):
             # According to the vLLM code
             # (https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/
             # sched/scheduler.py#L943),
             # only one KVCacheGroup is supported in connector for now.
-            unfolded_block_ids = new_request.block_ids[0].copy()
+            unfolded_block_ids = list(new_request.block_ids[0])
+        else:
+            unfolded_block_ids = list(new_request.block_ids)
 
         # NOTE: Initialized in `update_state_after_alloc`
         disagg_spec = tmp_disagg_tracker.pop(new_request.req_id, None)
@@ -215,29 +218,28 @@ class RequestTracker:
     def update(
         self,
         new_token_ids: list[int],
-        new_block_ids: tuple[list[int], ...] | None | list[int],
+        new_block_ids: tuple[Sequence[int], ...] | list[int] | array.array[int] | None,
     ) -> None:
         """Update the request tracker when a running request is
         scheduled again
         """
         self.token_ids.extend(new_token_ids)
 
-        if new_block_ids is None:
+        flat_block_ids: Sequence[int]
+        if new_block_ids is None or len(new_block_ids) == 0:
             # https://github.com/vllm-project/vllm/commit/
             # b029de9902aa3ac58806c8c17776c7074175b6db
-            new_block_ids = []
-        elif len(new_block_ids) == 0:
-            new_block_ids = []
+            flat_block_ids = []
         elif isinstance(new_block_ids, tuple):
-            new_block_ids = new_block_ids[0]
-        elif isinstance(new_block_ids, list):
-            pass
+            flat_block_ids = new_block_ids[0]
+        elif isinstance(new_block_ids, (list, array.array)):
+            flat_block_ids = new_block_ids
         else:
             raise ValueError(
                 f"Unsupported new_block_ids type {type(new_block_ids)}: "
-                f"should be None[list[int], ...], tuple or list[int]."
+                f"should be None, tuple, list, or array."
             )
-        self.allocated_block_ids.extend(new_block_ids)
+        self.allocated_block_ids.extend(flat_block_ids)
 
         # When a request is scheduled again, and the number of new tokens
         # is 1 (excluding chunked prefill), the request is in decode phase.

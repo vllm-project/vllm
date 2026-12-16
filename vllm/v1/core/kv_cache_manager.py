@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import array
 import itertools
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -112,6 +113,40 @@ class KVCacheBlocks:
         if allow_none and all(len(group) == 0 for group in groups):
             return None
         return tuple([blk.block_id for blk in group] for group in groups)
+
+    @overload
+    def get_block_ids_array(
+        self,
+        allow_none: Literal[False] = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[array.array[int], ...]: ...
+
+    @overload
+    def get_block_ids_array(
+        self,
+        allow_none: Literal[True] = True,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[array.array[int], ...] | None: ...
+
+    def get_block_ids_array(
+        self,
+        allow_none: bool = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[array.array[int], ...] | None:
+        """Converts the KVCacheBlocks instance to per-group int32 arrays."""
+        groups = (
+            self.blocks
+            if group_ids is None
+            else tuple(self.blocks[group_id] for group_id in group_ids)
+        )
+        if allow_none and all(len(group) == 0 for group in groups):
+            return None
+        return tuple(
+            array.array("i", [blk.block_id for blk in group]) for group in groups
+        )
 
     def get_unhashed_block_ids(self) -> list[int]:
         """Get block_ids of unhashed blocks from KVCacheBlocks instance."""

@@ -1038,10 +1038,12 @@ class HF3FSKVConnector(KVConnectorBase_V1):
     ) -> None:
         """Initialize state from new request data."""
         # Handle different block_ids formats in vLLM 0.9.0+
-        if isinstance(request.block_ids[0], list):
-            unfolded_block_ids = request.block_ids[0].copy()
+        if isinstance(request.block_ids, tuple) or (
+            request.block_ids and not isinstance(request.block_ids[0], int)
+        ):
+            unfolded_block_ids = list(request.block_ids[0])
         else:
-            unfolded_block_ids = request.block_ids.copy()
+            unfolded_block_ids = list(request.block_ids)
 
         state.token_ids = request.prompt_token_ids[:num_tokens_to_compute].copy()
         state.allocated_block_ids = unfolded_block_ids

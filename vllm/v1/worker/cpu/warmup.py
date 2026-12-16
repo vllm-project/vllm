@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import array
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -129,9 +130,12 @@ def warmup_kernels(
 
     next_block_id = 1
 
-    def _alloc_blocks(num_blocks: int) -> list[int]:
+    def _alloc_blocks(num_blocks: int) -> array.array[int]:
         nonlocal next_block_id
-        return list(range(next_block_id, next_block_id := next_block_id + num_blocks))
+        return array.array(
+            "i",
+            list(range(next_block_id, next_block_id := next_block_id + num_blocks)),
+        )
 
     if model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.warmup(model_runner.kv_cache_config.num_blocks)

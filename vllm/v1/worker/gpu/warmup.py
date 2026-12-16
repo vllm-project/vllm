@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import array
 import gc
 import sys
 from collections.abc import Callable, Generator, Sequence
@@ -184,17 +185,20 @@ class _WarmupBlockIds:
         num_blocks = 1 + num_reqs * self._blocks_per_pool(block_counts)[0]
         ensure_kv_cache_blocks(self._model_runner, min(num_blocks, self._capacities[0]))
 
-    def alloc(self, block_counts: Sequence[int]) -> tuple[list[int], ...]:
+    def alloc(self, block_counts: Sequence[int]) -> tuple[array.array[int], ...]:
         block_ids = []
         for pool_id, num_blocks in zip(self._pool_ids, block_counts):
             num_usable = self._capacities[pool_id] - 1
             start = self._num_allocated[pool_id]
             self._num_allocated[pool_id] += num_blocks
             block_ids.append(
-                [
-                    1 + i % num_usable if num_usable else 0
-                    for i in range(start, start + num_blocks)
-                ]
+                array.array(
+                    "i",
+                    [
+                        1 + i % num_usable if num_usable else 0
+                        for i in range(start, start + num_blocks)
+                    ],
+                )
             )
         return tuple(block_ids)
 

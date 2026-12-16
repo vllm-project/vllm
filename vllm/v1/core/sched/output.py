@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import array
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -48,7 +49,7 @@ class NewRequestData:
     mm_features: list[MultiModalFeatureSpec]
     sampling_params: SamplingParams | None
     pooling_params: PoolingParams | None
-    block_ids: tuple[list[int], ...]
+    block_ids: tuple[array.array[int], ...]
     num_computed_tokens: int
     lora_request: LoRARequest | None
     # All the tokens to prefill: the prompt, plus any generated tokens on resume.
@@ -64,7 +65,7 @@ class NewRequestData:
     def from_request(
         cls,
         request: Request,
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[array.array[int], ...],
         prefill_token_ids: list[int],
         uses_mrope: bool = False,
         strip_computed_prompt_embeds: bool = False,
@@ -99,7 +100,7 @@ class NewRequestData:
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
         # Workers receive these by pickle and keep them only for this step.
-        untrack_long_lists((self.prompt_is_token_ids, *self.block_ids))
+        untrack_long_lists((self.prompt_is_token_ids,))
 
     @property
     def prompt_len(self) -> int:
@@ -159,7 +160,7 @@ class CachedRequestData:
     # When PP is not used, new_token_ids will be empty.
     new_token_ids: list[list[int]]
     # Blocks to append to the request's existing block IDs.
-    new_block_ids: list[tuple[list[int], ...] | None]
+    new_block_ids: list[tuple[array.array[int], ...] | None]
     num_computed_tokens: list[int]
     num_output_tokens: list[int]
 

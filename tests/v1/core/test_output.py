@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import array
 import copy
 import gc
 
@@ -14,6 +15,8 @@ from vllm.multimodal.inputs import (
 )
 from vllm.multimodal.utils import strip_covered_mm_data
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.request import Request
 
@@ -25,7 +28,7 @@ def _create_new_requests_data(prompt_embeds: torch.Tensor | None) -> NewRequestD
         mm_features=[],
         sampling_params=None,
         pooling_params=None,
-        block_ids=([],),
+        block_ids=(array.array("i"),),
         num_computed_tokens=0,
         lora_request=None,
         prefill_token_ids=[],
@@ -157,12 +160,25 @@ def test_unpickled_long_lists_are_untracked() -> None:
     """Workers receive these by pickle (deepcopy takes the same __setstate__
     path); long lists come back hidden from the cyclic GC, short ones (the
     common per-step case) are left alone."""
-    long, short = list(range(1000)), [1, 2]
-    new = _create_new_requests_data(None)
-    new.block_ids = (long, short)
-    new = copy.deepcopy(new)
-    assert not gc.is_tracked(new.block_ids[0]) and gc.is_tracked(new.block_ids[1])
-    assert new.block_ids[0] == long
+    long_flags, short_flags = [True] * 1000, [True, False]
+    long_blocks = array.array("i", range(1000))
+
+    new_long = _create_new_requests_data(None)
+    new_long.prompt_is_token_ids = long_flags
+    new_long.block_ids = (long_blocks,)
+    new_long = copy.deepcopy(new_long)
+    assert new_long.prompt_is_token_ids is not None
+    assert not gc.is_tracked(new_long.prompt_is_token_ids)
+    assert new_long.prompt_is_token_ids == long_flags
+    assert isinstance(new_long.block_ids[0], array.array)
+    assert new_long.block_ids[0].typecode == "i"
+    assert new_long.block_ids[0] == long_blocks
+
+    new_short = _create_new_requests_data(None)
+    new_short.prompt_is_token_ids = short_flags
+    new_short = copy.deepcopy(new_short)
+    assert new_short.prompt_is_token_ids is not None
+    assert gc.is_tracked(new_short.prompt_is_token_ids)
 
 
 def _embeds_new_request_data(
@@ -178,7 +194,10 @@ def _embeds_new_request_data(
     )
     request.num_computed_tokens = num_computed_tokens
     new_req = NewRequestData.from_request(
-        request, ([],), request.prefill_token_ids, strip_computed_prompt_embeds=strip
+        request,
+        (array.array("i"),),
+        request.prefill_token_ids,
+        strip_computed_prompt_embeds=strip,
     )
     return new_req, request
 
@@ -203,3 +222,23 @@ def test_from_request_keeps_computed_prompt_embeds_unless_stripped() -> None:
     new_req, request = _embeds_new_request_data(4, strip=False)
     assert new_req.prompt_embeds_offset == 0
     assert new_req.prompt_embeds is request.prompt_embeds
+
+
+def test_kv_cache_blocks_get_block_ids_array() -> None:
+    blocks = KVCacheBlocks(
+        (
+            [KVCacheBlock(1), KVCacheBlock(4), KVCacheBlock(9)],
+            [KVCacheBlock(2)],
+        )
+    )
+    arrs = blocks.get_block_ids_array()
+    assert len(arrs) == 2
+    assert all(isinstance(g, array.array) and g.typecode == "i" for g in arrs)
+    assert tuple(g.tolist() for g in arrs) == ([1, 4, 9], [2])
+
+    selected = blocks.get_block_ids_array(group_ids=(1,))
+    assert selected == (array.array("i", [2]),)
+
+    empty = KVCacheBlocks(([], []))
+    assert empty.get_block_ids_array(allow_none=True) is None
+    assert empty.get_block_ids_array() == (array.array("i"), array.array("i"))

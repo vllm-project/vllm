@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import array
 import threading
 from dataclasses import dataclass, field
 from typing import Optional
@@ -81,9 +82,9 @@ class RequestSchedulingState:
         if not block_ids:
             return []
         if isinstance(block_ids, tuple):
-            return block_ids[0] if block_ids else []
-        if isinstance(block_ids, list):
-            return block_ids
+            return list(block_ids[0]) if block_ids else []
+        if isinstance(block_ids, (list, array.array)):
+            return list(block_ids)
         return []
 
 

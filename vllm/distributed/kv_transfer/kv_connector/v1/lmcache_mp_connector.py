@@ -2041,7 +2041,9 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
             request_tracker = self._get_request_tracker(request_id)
 
             # Update block ids
-            new_block_ids = cached_reqs.new_block_ids[idx] or ()
+            new_block_ids = tuple(
+                list(group) for group in (cached_reqs.new_block_ids[idx] or ())
+            )
             request_tracker.append_block_ids(
                 new_block_ids, self._mamba_relocation_window
             )
@@ -2131,7 +2133,7 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
             records.append(
                 RequestAllocationRecord(
                     req_id=request_id,
-                    new_block_ids=new_block_ids,
+                    new_block_ids=list(new_block_ids),
                     new_token_ids=new_token_ids,
                 )
             )

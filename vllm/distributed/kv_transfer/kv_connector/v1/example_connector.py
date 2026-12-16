@@ -370,7 +370,7 @@ class ExampleConnector(KVConnectorBase_V1):
             if new_req.req_id in self._requests_need_load:
                 meta.add_request(
                     token_ids=token_ids,
-                    block_ids=new_req.block_ids[0],
+                    block_ids=list(new_req.block_ids[0]),
                     block_size=self._block_size,
                     is_store=False,
                     mm_hashes=mm_hashes,
@@ -385,7 +385,7 @@ class ExampleConnector(KVConnectorBase_V1):
                 if not self._found_match_for_prompt(token_ids, mm_hashes):
                     meta.add_request(
                         token_ids=token_ids,
-                        block_ids=new_req.block_ids[0],
+                        block_ids=list(new_req.block_ids[0]),
                         block_size=self._block_size,
                         is_store=True,
                         mm_hashes=mm_hashes,

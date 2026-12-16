@@ -232,6 +232,8 @@ class StagedWriteTensor:
         contents = self._staged_write_contents
         if isinstance(x, list):
             contents.fromlist(x)  # fromlist sizes the array once.
+        elif isinstance(x, array.array) and x.typecode == self._typecode and n <= 32:
+            contents.extend(x)
         elif isinstance(x, _BUFFER_TYPES):
             if contents:
                 self._staged_write_chunks.append(contents)
