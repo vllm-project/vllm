@@ -680,7 +680,7 @@ def _initial_placement_row(
     parallel_config, prefix: str, num_logical: int, num_physical: int, ep_size: int
 ) -> np.ndarray | None:
     """The layer's row of the EPLB initial placement, None without one."""
-    plan = parallel_config.eplb_config.initial_placement
+    plan = parallel_config.eplb_config.initial_placement_path
     if not parallel_config.enable_eplb or not plan:
         return None
     return initial_placement.load(initial_placement.resolve(plan)).row(

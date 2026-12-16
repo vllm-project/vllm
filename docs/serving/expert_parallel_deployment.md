@@ -239,21 +239,25 @@ Enable EPLB with the `--enable-eplb` flag.
 
 When enabled, vLLM collects load statistics with every forward pass and periodically rebalances expert distribution.
 
-### Load-time dispersion for Kimi K3.1 Pro
+### Covariance initial placement
 
-On NVIDIA GPUs, use a local Kimi K3.1 Pro safetensors checkpoint with
-`--enable-expert-parallel --moe-backend deep_gemm_mega_moe` and
-`--eplb-config '{"pclb":{"predict_load":true},"num_redundant_experts":0}'`.
-The loader assigns experts to ranks once using the checkpoint's gate weights.
-This requires linear placement and a single expert group. For EP16 each rank
-owns 56 of the 896 routed experts per layer.
+Use `--enable-expert-parallel --eplb-config '{"initial_placement":"covariance"}'`
+to distribute experts using the router weights in a safetensors checkpoint.
+No traffic samples are required. The loader renumbers the gate rows and
+experts together, so expert IDs refer to the new numbering after loading.
+Leave `--enable-eplb` off for load-time placement alone. On models with EPLB
+support, enable it to rebalance from this layout or set `"rebalance": false`
+to keep the initial layout.
 
-With `--load-format safetensors --enable-ep-weight-filter`, Kimi K3.1 Pro and
-DeepSeek-V4.1-Flash skip non-local expert weight tensors using each layer's
-assignment. The loader retains scale metadata. Set
-`--safetensors-load-strategy lazy` to prevent whole-file prefetching on
-network storage. Leave `--enable-eplb` off to evaluate the initial placement
-without periodic migration.
+This option supports the NVIDIA implementations of DeepSeek-V4.1 (including
+VL), Kimi K3 and Inkling. It requires linear placement, a single expert
+group and zero redundant experts. It is incompatible with Elastic EP
+and LoRA. A draft model uses its own placement.
+
+For Kimi K3.1 Pro and DeepSeek-V4.1-Flash, `--enable-ep-weight-filter`
+can skip non-local expert tensors per layer while retaining scale metadata.
+Use `--safetensors-load-strategy lazy` to avoid whole-file prefetching on
+network storage. Inkling slices fused expert tensors after reading them.
 
 ### Multimodel EPLB with speculative decoding
 
@@ -311,7 +315,7 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing: `"default"` or `"lpt_2d"` (see [Decode and prefill aware incremental policy](#decode-and-prefill-aware-incremental-policy)) | `"default"` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
-| `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
+| `initial_placement` | [Covariance initial placement](#covariance-initial-placement) (`"covariance"`) or an expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. File plans require EPLB and a compatible loader (DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
 | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
 
 Async EPLB (`"use_async": true`, the default) runs policy computation in one persistent CPU subprocess per worker to isolate it from the inference worker's Python GIL. The policy and its CPU inputs must be serializable. Load collection, device-to-host copies, and expert migration retain their existing execution paths. The child limits native CPU thread pools to one thread; CPU core contention still depends on the deployment's CPU allocation. A failed or timed-out child reports an async worker error. Policy state is copied at startup and subsequently owned by the child; synchronous EPLB (`"use_async": false`) and profiling calls continue using the original policy instance in the inference worker. The 60-second IPC timeout covers the handshake or a planning request from sending through the complete response. Engine shutdown explicitly stops and reaps the planner. Custom policies holding locks or other process-local resources need [serialization support](../design/plugin_system.md); existing plugins may require adaptation to this default. There is no separate planner-process switch or automatic thread fallback.

@@ -12,7 +12,7 @@ import torch
 from torch import nn
 from transformers import InklingConfig, InklingTextConfig
 
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
@@ -20,6 +20,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
+from vllm.distributed.eplb.initial_placement import EpDispersionSpec, EpWeightPlan
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -51,7 +52,7 @@ from .attention import InklingAttention, compute_log_scaling_tau
 from .layernorm import InklingRMSNorm
 from .logits_processor import InklingLogitsProcessor
 from .mlp import InklingDenseMLP
-from .moe import InklingMoE, _inkling_moe_ep_size
+from .moe import InklingMoE
 from .ops.lamport import get_lamport_rs_conv, initialize_lamport_rs_conv
 from .ops.norm import add_rmsnorm, embed_rmsnorm
 from .sconv_swa_attn import _ATTN, _MLP, InklingConvState, InklingSconvMetadata
@@ -370,6 +371,8 @@ class InklingModel(nn.Module):
 class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
     """Shared text-backbone causal-LM scaffolding for both entry classes."""
 
+    ep_weight_plan: EpWeightPlan | None = None
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_substr={
             ".w13_dn": ".gate_up_proj",
@@ -470,6 +473,22 @@ class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def get_ep_dispersion_spec(self) -> EpDispersionSpec:
+        return EpDispersionSpec(
+            owner=self,
+            layer_ids=[
+                i
+                for i, kind in enumerate(self.config.mlp_layer_types)
+                if kind != "dense"
+            ],
+            num_routed_experts=self.config.n_routed_experts,
+            raw_prefixes=(
+                "model.layers.{}.mlp",
+                "model.llm.layers.{}.mlp",
+                "language_model.layers.{}.mlp",
+            ),
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return _load_inkling_weights(self, weights, self.config)
@@ -639,11 +658,10 @@ class InklingForConditionalGeneration(_TmlForCausalLMBase, SupportsMultiModal):
 _MOE_EXPERT_WEIGHT_RE = re.compile(
     r"^(?P<mlp>.*\.mlp)\.(?P<rest>(?:shared_)?experts\..+)$"
 )
-_MOE_GATE_WEIGHT_RE = re.compile(r"^(?P<mlp>.*\.mlp)\.gate\.(?P<attr>weight|bias)$")
 
 
 def _load_inkling_weights(
-    module: nn.Module,
+    module: _TmlForCausalLMBase,
     weights: Iterable[tuple[str, torch.Tensor]],
     config: InklingTextConfig,
 ) -> set[str]:
@@ -655,31 +673,12 @@ def _load_inkling_weights(
     tp_rank = get_tensor_model_parallel_rank()
     local_ids = set(config.local_layer_ids)
 
-    disperse_n2o: dict[int, torch.Tensor] | None = None
-    vllm_cfg = get_current_vllm_config()
-    ep_size = _inkling_moe_ep_size()
-    if vllm_cfg.parallel_config.eplb_config.pclb.predict_load and ep_size > 1:
-        from vllm.distributed.eplb.init_disperse import (
-            build_init_disperse_permutations,
-        )
-
-        moe_layer_ids = [
-            lid for mname in moe_modules if (lid := _layer_id(f"{mname}.")) is not None
-        ]
-        perms = build_init_disperse_permutations(
-            model_dir=vllm_cfg.model_config.model_weights
-            or vllm_cfg.model_config.model,
-            gate_key_template="model.llm.layers.{}.mlp.gate.weight",
-            layer_ids=moe_layer_ids,
-            num_routed_experts=config.n_routed_experts,
-            ep_size=ep_size,
-        )
-        if perms is not None:
-            disperse_n2o, _ = perms
-            for mname, moe in moe_modules.items():
-                lid = _layer_id(f"{mname}.")
-                if lid is not None and lid in disperse_n2o:
-                    moe._init_disperse_new_to_old = disperse_n2o[lid].tolist()
+    new_to_old = {}
+    if module.ep_weight_plan is not None:
+        new_to_old = {
+            f"model.layers.{i}.mlp": ids
+            for i, ids in module.ep_weight_plan.new_to_old.items()
+        }
 
     def _iter_loadable_weights() -> Iterable[tuple[str, torch.Tensor]]:
         for name, weight in module.hf_to_vllm_mapper.apply(weights):
@@ -708,25 +707,19 @@ def _load_inkling_weights(
             # the checkpoint layout to per-expert FusedMoE loads.
             moe_match = _MOE_EXPERT_WEIGHT_RE.match(name)
             if moe_match is not None and moe_match.group("mlp") in moe_modules:
-                moe = moe_modules[moe_match.group("mlp")]
-                for rel in moe.load_expert_weight(moe_match.group("rest"), weight):
-                    loaded.add(f"{moe_match.group('mlp')}.{rel}")
+                prefix = moe_match.group("mlp")
+                for rel in moe_modules[prefix].load_expert_weight(
+                    moe_match.group("rest"), weight, new_to_old.get(prefix)
+                ):
+                    loaded.add(f"{prefix}.{rel}")
                 continue
 
-            if disperse_n2o is not None:
-                gate_match = _MOE_GATE_WEIGHT_RE.match(name)
-                if gate_match is not None and gate_match.group("mlp") in moe_modules:
-                    lid = _layer_id(name)
-                    if lid is not None and lid in disperse_n2o:
-                        perm = disperse_n2o[lid]
-                        e_routed = perm.shape[0]
-                        if gate_match.group("attr") == "weight":
-                            w_perm = weight.clone()
-                            w_perm[:e_routed] = weight[perm]
-                            weight = w_perm
-                        else:
-                            weight = weight[perm].contiguous()
-
+            if new_to_old and name.endswith((".gate.weight", ".gate.bias")):
+                ids = new_to_old.get(name.rpartition(".gate.")[0])
+                if ids is not None:
+                    # The sink rows follow the routed experts in the gate.
+                    weight = weight.clone()
+                    weight[: len(ids)] = weight[ids]
             yield name, weight
 
     # The release checkpoint also carries auxiliary prediction-head weights;

@@ -49,6 +49,7 @@ from vllm.tracing import instrument
 from vllm.transformers_utils.repo_utils import list_filtered_repo_files
 
 if TYPE_CHECKING:
+    from vllm.distributed.eplb.initial_placement import EpWeightPlan
     from vllm.model_executor.models.utils import WeightsMapper
 
 logger = init_logger(__name__)
@@ -467,7 +468,11 @@ class DefaultModelLoader(BaseModelLoader):
         )
 
     def _init_ep_weight_filter(
-        self, model: nn.Module, model_config: ModelConfig
+        self,
+        model: nn.Module,
+        model_config: ModelConfig,
+        *,
+        plan: EpWeightPlan | None = None,
     ) -> None:
         """Compute local expert ids for EP weight filtering.
 
@@ -485,35 +490,6 @@ class DefaultModelLoader(BaseModelLoader):
             and parallel_config.enable_expert_parallel
             and parallel_config.enable_ep_weight_filter
         ):
-            return
-
-        if parallel_config.eplb_config.pclb.predict_load:
-            # A uniform shard would discard experts needed after dispersion.
-            get_perms = getattr(model, "get_ep_weight_permutations", None)
-            if get_perms is None or parallel_config.enable_elastic_ep:
-                logger.info_once(
-                    "EP weight filter disabled: no per-layer checkpoint mapping."
-                )
-                return
-            permutations = get_perms()
-            if not permutations:
-                return
-            from vllm.distributed import get_ep_group
-
-            group = get_ep_group()
-            local = compute_local_expert_ids(
-                len(next(iter(permutations.values()))),
-                group.world_size,
-                group.rank_in_group,
-                parallel_config.expert_placement_strategy,
-            )
-            if local is not None:
-                slots = list(local)
-                self.local_expert_ids = {
-                    prefix: set(n2o[slots].tolist())
-                    for prefix, n2o in permutations.items()
-                }
-                self.ep_filter_enabled = True
             return
 
         num_experts = model_config.get_num_experts()
@@ -542,7 +518,7 @@ class DefaultModelLoader(BaseModelLoader):
         # check below can differ across pipeline stages.
         self.ep_filter_enabled = ep_size > 1 and not parallel_config.enable_elastic_ep
 
-        if parallel_config.enable_eplb:
+        if parallel_config.enable_eplb and plan is None:
             # Redundant slots replicate experts from other ranks' shards, so
             # filter by the initial EPLB placement instead of the EP shard.
             if parallel_config.enable_elastic_ep:
@@ -590,6 +566,8 @@ class DefaultModelLoader(BaseModelLoader):
                 len(self.local_expert_ids),
                 num_experts,
             )
+            if plan is not None:
+                self.local_expert_ids = plan.local_expert_ids(self.local_expert_ids)
 
     @instrument(span_name="Load weights")
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
@@ -602,7 +580,7 @@ class DefaultModelLoader(BaseModelLoader):
             ):
                 self.load_config.safetensors_load_strategy = "torchao"
 
-        self._init_ep_weight_filter(model, model_config)
+        self._init_ep_weight_filter(model, model_config, plan=self._ep_weight_plan)
         self._init_mm_encoder_only_weight_filter(model, model_config)
 
         loaded_weights = model.load_weights(self.get_all_weights(model_config, model))

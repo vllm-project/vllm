@@ -30,7 +30,7 @@ class FakeEplbState:
     def __init__(self, parallel_config: Any, device: torch.device):
         self.parallel_config = parallel_config
         self.device = device
-        self.add_model_calls: list[tuple[Any, Any, str | None]] = []
+        self.add_model_calls: list[tuple[Any, Any, str | None, bool]] = []
         self.step_calls: list[tuple[bool, bool, bool]] = []
         self.async_started = False
         self.async_stopped = 0
@@ -44,8 +44,9 @@ class FakeEplbState:
         model_config: Any,
         *,
         model_name: str | None = None,
+        is_draft: bool = False,
     ) -> None:
-        self.add_model_calls.append((model, model_config, model_name))
+        self.add_model_calls.append((model, model_config, model_name, is_draft))
 
     def step(self, is_dummy: bool, is_profile: bool, *, log_stats: bool) -> None:
         self.step_calls.append((is_dummy, is_profile, log_stats))
@@ -154,7 +155,9 @@ def test_v2_load_model_registers_moe_with_eplb(monkeypatch):
     assert runner.model is model
     assert runner.model_state is not None
     assert runner.eplb_state is not None
-    assert runner.eplb_state.add_model_calls == [(model, runner.model_config, None)]
+    assert runner.eplb_state.add_model_calls == [
+        (model, runner.model_config, None, False)
+    ]
     assert runner.eplb_state.async_started is True
 
 
@@ -182,7 +185,9 @@ def test_v2_load_model_with_dummy_weights_defers_eplb_async_loop(monkeypatch):
     assert runner.load_config.load_format == "dummy"
     assert runner.eplb_state is not None
     # A scaling-up worker registers so it can join the EPLB communicator.
-    assert runner.eplb_state.add_model_calls == [(model, runner.model_config, None)]
+    assert runner.eplb_state.add_model_calls == [
+        (model, runner.model_config, None, False)
+    ]
     assert runner.eplb_state.async_started is False
 
 
@@ -256,8 +261,8 @@ def test_v2_load_model_registers_dspark_speculator_when_supported(monkeypatch):
     assert eplb_state is not None
     assert speculator.eplb_state is eplb_state
     assert eplb_state.add_model_calls == [
-        (draft_model, draft_model_config, "dspark-draft (draft)"),
-        (target_model, runner.model_config, None),
+        (draft_model, draft_model_config, "dspark-draft (draft)", True),
+        (target_model, runner.model_config, None, False),
     ]
 
 

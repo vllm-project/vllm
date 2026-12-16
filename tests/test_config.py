@@ -3262,6 +3262,7 @@ def _write_deepseek_v2_config(path: Path, num_experts: int) -> ModelConfig:
 def _eplb_parallel_config(
     num_redundant_experts: int,
     draft_num_redundant_experts: int | None = None,
+    initial_placement: str | None = None,
 ) -> ParallelConfig:
     return ParallelConfig(
         tensor_parallel_size=4,
@@ -3270,6 +3271,7 @@ def _eplb_parallel_config(
         eplb_config=EPLBConfig(
             num_redundant_experts=num_redundant_experts,
             draft_num_redundant_experts=draft_num_redundant_experts,
+            initial_placement=initial_placement,
         ),
         distributed_executor_backend="mp",
     )
@@ -3456,13 +3458,16 @@ def test_draft_eplb_defaults_from_draft_expert_count(
 
 
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("initial_placement", [None, "covariance"])
 def test_draft_eplb_defaults_to_minimum_when_unset(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial_placement: str | None
 ):
-    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
     target_model_config = _write_deepseek_v2_config(tmp_path / "target", 4)
     draft_model_config = _write_deepseek_v2_config(tmp_path / "draft", 6)
-    target_parallel_config = _eplb_parallel_config(0)
+    target_parallel_config = _eplb_parallel_config(
+        0, initial_placement=initial_placement
+    )
 
     speculative_config = SpeculativeConfig(
         method="eagle3",
@@ -3479,6 +3484,7 @@ def test_draft_eplb_defaults_to_minimum_when_unset(
     )
     draft_vllm_config = speculative_config.apply_draft_eplb_overrides(base_vllm_config)
     assert draft_vllm_config.parallel_config.eplb_config.num_redundant_experts == 2
+    assert draft_vllm_config.parallel_config.eplb_config.initial_placement is None
 
 
 @pytest.mark.skip_global_cleanup
@@ -3504,16 +3510,26 @@ def test_draft_eplb_rejects_invalid_explicit_count(
 
 
 @pytest.mark.skip_global_cleanup
-def test_target_eplb_validation_suggests_lowest_valid_count(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("initial_placement", "error"),
+    [
+        (None, r"Set eplb_config\.num_redundant_experts to 2"),
+        ("covariance", "requires zero redundancy"),
+    ],
+)
+def test_target_eplb_validation_suggests_valid_layout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    initial_placement: str | None,
+    error: str,
 ):
-    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
     target_model_config = _write_deepseek_v2_config(tmp_path / "target", 6)
-    target_parallel_config = _eplb_parallel_config(num_redundant_experts=0)
+    target_parallel_config = _eplb_parallel_config(
+        0, initial_placement=initial_placement
+    )
 
-    with pytest.raises(
-        ValueError, match=r"Set eplb_config\.num_redundant_experts to 2"
-    ):
+    with pytest.raises(ValueError, match=error):
         target_model_config.verify_with_parallel_config(target_parallel_config)
 
 

@@ -4,7 +4,6 @@
 
 import math
 from collections.abc import Hashable, Iterable
-from functools import cached_property
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -17,6 +16,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
+from vllm.distributed.eplb.initial_placement import EpDispersionSpec, EpWeightPlan
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
@@ -1868,6 +1868,8 @@ class KimiK3ForConditionalGeneration(
 ):
     """Kimi-K3 model with Kimi-K2.5 vision and KimiLinear text."""
 
+    ep_weight_plan: EpWeightPlan | None = None
+
     supports_encoder_tp_data = True
     supports_mm_device_do_normalize = True
 
@@ -1895,7 +1897,6 @@ class KimiK3ForConditionalGeneration(
         config: KimiK3Config = model_config.hf_config
         self.config = config
         self.model_config = model_config
-        self.parallel_config = vllm_config.parallel_config
         quant_config = vllm_config.quant_config
 
         multimodal_config = model_config.multimodal_config
@@ -2277,44 +2278,28 @@ class KimiK3ForConditionalGeneration(
             vllm_config, attn_page_size_1_token, mamba_page_size, alignment
         )
 
-    @cached_property
-    def _ep_permutations(self) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
-        pc = self.parallel_config
-        if not pc.eplb_config.pclb.predict_load:
-            return {}
-        from vllm.distributed.eplb.init_disperse import (
-            build_init_disperse_permutations,
-        )
-
+    def get_ep_dispersion_spec(self) -> EpDispersionSpec | None:
         cfg = self.config.text_config
-        if cfg.num_expert_group != 1 or pc.expert_placement_strategy != "linear":
-            raise ValueError("Kimi predict_load needs one group and linear placement.")
-        prefix = "language_model.model.layers.{}.block_sparse_moe"
-        layers = [
-            i
-            for i in range(cfg.first_k_dense_replace, cfg.num_hidden_layers)
-            if i % cfg.moe_layer_freq == 0
-        ]
-        perms = build_init_disperse_permutations(
-            model_dir=self.model_config.model_weights or self.model_config.model,
-            gate_key_template=prefix + ".gate.weight",
-            layer_ids=layers,
+        if cfg.num_experts is None:
+            return None
+        return EpDispersionSpec(
+            owner=self,
+            layer_ids=[
+                i
+                for i in range(cfg.first_k_dense_replace, cfg.num_hidden_layers)
+                if i % cfg.moe_layer_freq == 0
+            ],
             num_routed_experts=cfg.num_experts,
-            ep_size=get_ep_group().world_size,
-            enabled=True,
+            raw_prefixes=(
+                "language_model.model.layers.{}.block_sparse_moe",
+                "language_model.layers.{}.block_sparse_moe",
+            ),
+            num_expert_groups=cfg.num_expert_group,
         )
-        if perms is None:
-            return {}
-        n2o, o2n = perms
-        return {prefix.format(i): (n2o[i], o2n[i]) for i in layers}
-
-    def get_ep_weight_permutations(self) -> dict[str, torch.Tensor]:
-        return {prefix: p[0] for prefix, p in self._ep_permutations.items()}
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
-        if self._ep_permutations:
-            from vllm.distributed.eplb.init_disperse import permute_moe_weights
-
-            weights = permute_moe_weights(weights, self._ep_permutations)
         loader = AutoWeightsLoader(self)
+        if self.ep_weight_plan is not None:
+            weights = cast(WeightsMapper, self.hf_to_vllm_mapper).apply(weights)
+            return loader.load_weights(self.ep_weight_plan.permute_moe_weights(weights))
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)

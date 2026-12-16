@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Expert placement plans for `EPLBConfig.initial_placement`.
+"""File plans and load-time permutations for `EPLBConfig.initial_placement`.
 
-A plan is an `.npz` (no pickled objects) with, per MoE layer, the logical
+A file plan is an `.npz` (no pickled objects) with, per MoE layer, the logical
 expert of every physical slot; slot `p` lives on EP rank `p // S` with `S`
 slots per rank, the physical numbering EPLB uses. A logical expert may hold
 several slots (replicas). Keys:
@@ -13,14 +13,24 @@ several slots (replicas). Keys:
 Other arrays (e.g. a draft model's `draft_phys2log`) are ignored.
 """
 
+from __future__ import annotations
+
 import functools
 import hashlib
 import os
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    import torch
+    from torch import nn
+
+    from vllm.config import ModelConfig, VllmConfig
 
 logger = init_logger(__name__)
 
@@ -134,3 +144,115 @@ class InitialPlacement:
 @functools.cache
 def load(path: str) -> InitialPlacement:
     return InitialPlacement(path)
+
+
+@dataclass
+class EpDispersionSpec:
+    """The first prefix is the normalized name seen by the weight loader."""
+
+    owner: nn.Module
+    layer_ids: list[int]
+    num_routed_experts: int
+    raw_prefixes: tuple[str, ...]
+    num_expert_groups: int = 1
+
+
+@dataclass
+class EpWeightPlan:
+    """One checkpoint permutation per layer, shared by filtering and loading."""
+
+    raw_prefixes: tuple[str, ...]
+    new_to_old: dict[int, torch.Tensor]
+    old_to_new: dict[int, torch.Tensor]
+
+    def local_expert_ids(self, slots: set[int]) -> dict[str, set[int]]:
+        indices = list(slots)
+        return {
+            prefix.format(layer): set(order[indices].tolist())
+            for layer, order in self.new_to_old.items()
+            for prefix in self.raw_prefixes
+        }
+
+    def permute_moe_weights(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        """Rename experts and gather the routed rows of each gate and bias."""
+        layers = {self.raw_prefixes[0].format(i): i for i in self.new_to_old}
+        for name, weight in weights:
+            prefix, sep, tail = name.partition(".experts.")
+            if sep and prefix in layers:
+                expert, _, suffix = tail.partition(".")
+                if not expert.isdecimal() or not suffix:
+                    raise ValueError(
+                        f"Expected an individual expert tensor, got {name}"
+                    )
+                new_id = int(self.old_to_new[layers[prefix]][int(expert)])
+                name = f"{prefix}.experts.{new_id}.{suffix}"
+            elif ".gate." in name:
+                prefix, attr = name.rsplit(".gate.", 1)
+                if prefix in layers and attr in (
+                    "weight",
+                    "bias",
+                    "e_score_correction_bias",
+                    "bias_vl",
+                ):
+                    order = self.new_to_old[layers[prefix]].to(weight.device)
+                    routed = weight.index_select(0, order)
+                    if len(weight) == len(order):
+                        weight = routed
+                    else:
+                        weight = weight.clone()
+                        weight[: len(order)] = routed
+            yield name, weight
+
+
+def resolve_ep_weight_permutations(
+    model: nn.Module, vllm_config: VllmConfig, *, model_config: ModelConfig
+) -> EpWeightPlan | None:
+    """Resolve the target checkpoint once, before the first expert is filtered."""
+    pc = vllm_config.parallel_config
+    if not pc.eplb_config.use_covariance_placement:
+        return None
+    if (
+        pc.tensor_parallel_size
+        * pc.prefill_context_parallel_size
+        * pc.data_parallel_size
+        <= 1
+    ):
+        return None
+    get_spec = getattr(model, "get_ep_dispersion_spec", None)
+    if get_spec is None:
+        raise ValueError(
+            f"{type(model).__name__} does not support covariance initial placement"
+        )
+    spec = get_spec()
+    if spec is None or not spec.layer_ids:
+        return None
+    if vllm_config.lora_config is not None:
+        raise ValueError(
+            "Covariance placement renumbers experts but LoRA loads original IDs."
+        )
+    if spec.num_expert_groups != 1:
+        raise ValueError("Covariance initial placement requires a single expert group")
+
+    from .init_disperse import build_init_disperse_permutations
+
+    model_dir = model_config.model_weights or model_config.model
+    if not os.path.isdir(model_dir):
+        from vllm.model_executor.model_loader.weight_utils import (
+            download_weights_from_hf,
+            maybe_download_from_modelscope,
+        )
+
+        model_dir = maybe_download_from_modelscope(
+            model_dir, model_config.revision
+        ) or download_weights_from_hf(
+            model_dir,
+            vllm_config.load_config.download_dir,
+            ["*.safetensors"],
+            revision=model_config.revision,
+            ignore_patterns=vllm_config.load_config.ignore_patterns,
+        )
+    plan = build_init_disperse_permutations(model_dir, spec)
+    spec.owner.ep_weight_plan = plan
+    return plan

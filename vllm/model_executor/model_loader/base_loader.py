@@ -12,6 +12,10 @@ import torch.nn as nn
 import vllm.envs as envs
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
+from vllm.distributed.eplb.initial_placement import (
+    EpWeightPlan,
+    resolve_ep_weight_permutations,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.reload import finalize_layerwise_processing
 from vllm.model_executor.model_loader.reload.direct import (
@@ -36,6 +40,7 @@ class BaseModelLoader(ABC):
 
     def __init__(self, load_config: LoadConfig):
         self.load_config = load_config
+        self._ep_weight_plan: EpWeightPlan | None = None
 
     def get_external_weight_memory(self, vllm_config: VllmConfig) -> int:
         """Get weights memory from external process;
@@ -156,6 +161,9 @@ class BaseModelLoader(ABC):
                 logger.debug("Loading weights on %s ...", load_device)
                 if direct_reload_enabled():
                     track_loaded_params(model)  # what every update must load again
+                self._ep_weight_plan = resolve_ep_weight_permutations(
+                    model, vllm_config, model_config=model_config
+                )
                 self.load_weights(model, model_config)
 
                 # Release transient tensors held by PyTorch's caching allocator
@@ -184,6 +192,8 @@ class BaseModelLoader(ABC):
                 # failed load never reaches it, but its selections were made.
                 log_layer_backends(model, model_config, load_failed=True)
                 raise
+            finally:
+                self._ep_weight_plan = None
 
             gc.collect()
             torch.accelerator.empty_cache()

@@ -455,7 +455,6 @@ class InklingMoE(nn.Module):
         self.experts.moe_config.skip_final_all_reduce = True
 
         self._routed_sel: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-        self._init_disperse_new_to_old: list[int] | None = None
 
         sink_experts_cls = (
             InklingSinkExpertsLinear
@@ -542,7 +541,9 @@ class InklingMoE(nn.Module):
         emap = manager.expert_map.tolist()
         return {g: slot for g, slot in enumerate(emap) if slot >= 0}
 
-    def load_expert_weight(self, name: str, weight: torch.Tensor) -> list[str]:
+    def load_expert_weight(
+        self, name: str, weight: torch.Tensor, new_to_old: torch.Tensor | None = None
+    ) -> list[str]:
         """Load one checkpoint expert tensor.
 
         `name` is relative to the mlp module: `experts.<t>` (routed
@@ -573,23 +574,22 @@ class InklingMoE(nn.Module):
 
         param = getattr(experts, key)
         slots = self._local_expert_slots()
-        pairs = sorted(slots.items())
-        # Translate permuted global IDs back to checkpoint IDs (keep sink IDs).
-        n2o = self._init_disperse_new_to_old
-        if n2o is not None:
-            pairs = [
-                (n2o[gid] if gid < self.n_routed_experts else gid, lid)
-                for gid, lid in pairs
-            ]
-        gids = [gid for gid, _ in pairs]
-        lids = [lid for _, lid in pairs]
+        if new_to_old is not None:
+            # Keep only routed rows. finalize_load zeros any EP padding slots.
+            slots = {
+                old: slots[new]
+                for new, old in enumerate(new_to_old.tolist())
+                if new in slots
+            }
+        gids = sorted(slots)
+        lids = [slots[g] for g in gids]
         tp_rank = experts.moe_config.moe_parallel_config.tp_rank
 
         if key.endswith(("_scale_2", "_global_scale")):
             # Per-expert scalars, vectorized over the local experts. The
             # fused w13 params carry one slot per gate/up half. A single
             # checkpoint value is shared by both halves.
-            vals = weight[gids].float().reshape(len(gids), -1)
+            vals = weight[gids].float().reshape(len(gids), math.prod(weight.shape[1:]))
             target_width = math.prod(param.shape[1:])
             if vals.shape[1] == 1:
                 vals = vals.expand(-1, target_width)
@@ -611,7 +611,7 @@ class InklingMoE(nn.Module):
             # untrimmed tensors pins the mmap pages of the entire checkpoint
             # and OOMs the host) and de-interleave on device.
             half = param.shape[1] // 2
-            for gid, lid in pairs:
+            for gid, lid in slots.items():
                 slab = weight[gid].narrow(0, tp_rank * 2 * half, 2 * half)
                 slab = slab.to(param.device)
                 param.data[lid, :half].copy_(slab[0::2])
@@ -619,7 +619,7 @@ class InklingMoE(nn.Module):
         else:
             # w2: shard the packed intermediate (last) dim.
             shard = param.shape[2]
-            for gid, lid in pairs:
+            for gid, lid in slots.items():
                 param.data[lid].copy_(weight[gid].narrow(1, tp_rank * shard, shard))
         return [f"experts.routed_experts.{key}"]
 
