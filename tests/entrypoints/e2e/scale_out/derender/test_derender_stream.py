@@ -20,7 +20,7 @@ from tests.entrypoints.unit_tests.scale_out.derender.test_derender_stream import
     _generate_logprobs,
     _make_stream_chunk,
 )
-from tests.utils import RemoteLaunchRenderServer
+from tests.utils import RemoteLaunchRenderServer, RemoteOpenAIServer
 from vllm.tokenizers import get_tokenizer
 
 pytestmark = pytest.mark.skip_rust_frontend(
@@ -418,6 +418,39 @@ async def test_stream_parsed_matches_batch_reasoning(
     )
     assert streamed["content"] == batch_msg["content"]
     assert streamed["reasoning"] == batch_msg.get("reasoning")
+
+
+@pytest.mark.asyncio
+async def test_granite_call_after_prose_in_final_chunk(tokenizer):
+    text = (
+        "Let me check.\n"
+        '<function_call> {"name":"get_weather","arguments":{"city":"Tokyo"}}'
+    )
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    sizes = [1, len(ids) - 1]
+    request = {
+        "model": MODEL_NAME,
+        "messages": [{"role": "user", "content": "Weather?"}],
+        "tools": _PARSER_TOOLS,
+        "tool_choice": "auto",
+    }
+    args = [
+        "--enforce-eager",
+        "--enable-scale-out",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "granite-20b-fc",
+    ]
+    with RemoteOpenAIServer(MODEL_NAME, args) as server:
+        async with httpx.AsyncClient(base_url=server.url_for(""), timeout=30) as client:
+            result = await stream_chat_derender(
+                client, ids, sizes, request, prompt_tokens=0, prompt_token_ids=[]
+            )
+    assert result["finish_reason"] == "tool_calls"
+    assert result["content"] == "Let me check.\n"
+    (call,) = result["tool_calls"]
+    assert call["name"] == "get_weather"
+    assert json.loads(call["arguments"]) == {"city": "Tokyo"}
 
 
 @pytest.mark.asyncio

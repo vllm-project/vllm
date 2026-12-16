@@ -5,7 +5,6 @@ import json
 from collections.abc import Sequence
 from json import JSONDecoder
 
-import partial_json_parser
 import regex as re
 from partial_json_parser.core.options import Allow
 
@@ -21,19 +20,14 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
 )
 from vllm.logger import init_logger
+from vllm.parser.utils import scan_json_object_end
 from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import (
     Tool,
     ToolParser,
 )
-from vllm.tool_parsers.utils import (
-    consume_space,
-    find_common_prefix,
-    is_complete_json,
-    partial_json_loads,
-    partial_tag_overlap,
-)
+from vllm.tool_parsers.utils import find_common_prefix, partial_json_loads
 
 logger = init_logger(__name__)
 
@@ -117,7 +111,7 @@ class Granite20bFCToolParser(ToolParser):
 
     def finish_streaming(self) -> DeltaMessage | None:
         remaining, self._buffer = self._buffer, ""
-        if remaining and self.current_tool_id < 0:
+        if remaining and not self.current_tool_name_sent:
             return DeltaMessage(content=remaining)
         return None
 
@@ -135,160 +129,92 @@ class Granite20bFCToolParser(ToolParser):
             return DeltaMessage(content=delta_text)
 
         self._buffer += delta_text
-        content_delta = None
-        if self.current_tool_id < 0:
-            marker = re.search(r"<function_call>\s*(?=\{|\Z)", self._buffer)
-            if marker is None:
-                overlap = partial_tag_overlap(self._buffer, self.bot_token)
-                end = len(self._buffer) - overlap
-                content, self._buffer = self._buffer[:end], self._buffer[end:]
-                return DeltaMessage(content=content) if content else None
-            if marker.start():
-                content_delta = DeltaMessage(content=self._buffer[: marker.start()])
-                self._buffer = self._buffer[marker.start() :]
-        current_text = self._buffer
+        content = ""
+        calls = []
+        while self._buffer:
+            marker = re.search(r"<function_call>\s*(?=\{)", self._buffer, partial=True)
+            assert marker is not None
+            prefix = self._buffer[: marker.start()]
+            if self.current_tool_id < 0 or prefix.strip():
+                content += prefix
+            self._buffer = self._buffer[marker.start() :]
+            if marker.partial:
+                break
 
-        # bit mask flags for partial JSON parsing. If the name hasn't been
-        # sent yet, don't allow sending
-        # an incomplete string since OpenAI only ever (as far as I have
-        # seen) allows sending the entire tool/ function name at once.
-        flags = Allow.ALL if self.current_tool_name_sent else Allow.ALL & ~Allow.STR
-        try:
-            tool_call_arr = []
-            is_complete = []
+            start = len(marker.group())
             try:
-                start_idx = len(self.bot_token)
-                start_idx = consume_space(start_idx, current_text)
-
-                while start_idx < len(current_text):
-                    (obj, end_idx) = partial_json_loads(current_text[start_idx:], flags)
-                    is_complete.append(
-                        is_complete_json(current_text[start_idx : start_idx + end_idx])
-                    )
-                    start_idx += end_idx
-                    start_idx = consume_space(start_idx, current_text)
-                    start_idx += len(self.bot_token)
-                    start_idx = consume_space(start_idx, current_text)
-                    tool_call_arr.append(obj)
-            except partial_json_parser.core.exceptions.MalformedJSON:
-                logger.debug("not enough tokens to parse into JSON yet")
-                return content_delta
-
-            # select as the current tool call the one we're on the state at
-            current_tool_call: dict = (
-                tool_call_arr[self.current_tool_id] if len(tool_call_arr) > 0 else {}
-            )
-
-            # case -- if no tokens have been streamed for the tool, e.g.
-            #   only the array brackets, stream nothing
-            if len(tool_call_arr) == 0:
-                return content_delta
-
-            # case: we are starting a new tool in the array
-            #   -> array has > 0 length AND length has moved past cursor
-            elif (
-                len(tool_call_arr) > 0 and len(tool_call_arr) > self.current_tool_id + 1
-            ):
-                # if we're moving on to a new call, first make sure we
-                # haven't missed anything in the previous one that was
-                # auto-generated due to JSON completions, but wasn't
-                # streamed to the client yet.
-                if self.current_tool_id >= 0:
-                    cur_arguments = current_tool_call.get("arguments")
-                    if cur_arguments:
-                        cur_args_json = json.dumps(cur_arguments, ensure_ascii=False)
-                        sent = len(self.streamed_args_for_tool[self.current_tool_id])
-                        argument_diff = cur_args_json[sent:]
-
-                        logger.debug("got arguments diff: %s", argument_diff)
-                        delta = DeltaMessage(
-                            tool_calls=[
-                                DeltaToolCall(
-                                    index=self.current_tool_id,
-                                    function=DeltaFunctionCall(
-                                        arguments=argument_diff
-                                    ).model_dump(exclude_none=True),
-                                )
-                            ]
-                        )
-                        self.streamed_args_for_tool[self.current_tool_id] += (
-                            argument_diff
-                        )
-                    else:
-                        delta = None
-                else:
-                    delta = content_delta
-                # re-set stuff pertaining to progress in the current tool
-                self.current_tool_id = len(tool_call_arr) - 1
+                obj, end = self._parse_call(start)
+            except (ValueError, IndexError, AssertionError, RecursionError):
+                end = scan_json_object_end(self._buffer, start)
+                if end is None:
+                    break
+                if not self.current_tool_name_sent:
+                    content += self._buffer[:end]
                 self.current_tool_name_sent = False
-                self.streamed_args_for_tool.append("")
-                logger.debug("starting on new tool %d", self.current_tool_id)
-                return delta
+                self._buffer = self._buffer[end:]
+                continue
 
-            # if the current tool name hasn't been sent, send if available
-            # - otherwise send nothing
-            elif not self.current_tool_name_sent:
-                function_name = current_tool_call.get("name")
-                if function_name:
-                    delta = DeltaMessage(
-                        tool_calls=[
-                            DeltaToolCall(
-                                index=self.current_tool_id,
-                                type="function",
-                                id=make_tool_call_id(),
-                                function=DeltaFunctionCall(
-                                    name=function_name
-                                ).model_dump(exclude_none=True),
-                            )
-                        ]
-                    )
-                    self.current_tool_name_sent = True
-                else:
-                    delta = None
+            name = obj.get("name")
+            args = obj.get("arguments")
+            if not isinstance(name, str) or not name or not isinstance(args, dict):
+                if end is None:
+                    break
+                content += self._buffer[:end]
+            elif end is not None or args:
+                delta = self._tool_delta(obj, complete=end is not None)
+                if delta:
+                    calls.append(delta)
+            if end is None:
+                break
+            self._buffer = self._buffer[end:]
 
-            # now we know we're on the same tool call and we're streaming
-            # arguments
+        if content or calls:
+            return DeltaMessage(content=content or None, tool_calls=calls)
+        return None
+
+    def _parse_call(self, start: int) -> tuple[dict, int | None]:
+        try:
+            return JSONDecoder().raw_decode(self._buffer, start)
+        except json.JSONDecodeError:
+            pass
+
+        body = self._buffer[start:]
+        call, _ = partial_json_loads(body, Allow.ALL)
+        if not self.current_tool_name_sent and call.get("arguments"):
+            # Never emit a partial name if arguments come first.
+            header, _ = partial_json_loads(body, Allow.ALL & ~Allow.STR)
+            call["name"] = header.get("name")
+        return call, None
+
+    def _tool_delta(self, call: dict, *, complete: bool) -> DeltaToolCall | None:
+        first = not self.current_tool_name_sent
+        if first:
+            self.current_tool_id += 1
+            self.prev_tool_call_arr.append(call)
+            self.streamed_args_for_tool.append("")
+
+        index = self.current_tool_id
+        args = json.dumps(call["arguments"], ensure_ascii=False)
+        if not complete:
+            previous = self.prev_tool_call_arr[index]["arguments"]
+            if previous == call["arguments"]:
+                args = ""
             else:
-                cur_arguments = current_tool_call.get("arguments")
-                delta = None
+                args = find_common_prefix(
+                    json.dumps(previous, ensure_ascii=False), args
+                )
 
-                if cur_arguments:
-                    sent = len(self.streamed_args_for_tool[self.current_tool_id])
-                    cur_args_json = json.dumps(cur_arguments, ensure_ascii=False)
-                    prev_arguments = self.prev_tool_call_arr[self.current_tool_id].get(
-                        "arguments"
-                    )
-
-                    argument_diff = None
-                    if is_complete[self.current_tool_id]:
-                        argument_diff = cur_args_json[sent:]
-                    elif prev_arguments:
-                        prev_args_json = json.dumps(prev_arguments, ensure_ascii=False)
-                        if cur_args_json != prev_args_json:
-                            prefix = find_common_prefix(prev_args_json, cur_args_json)
-                            argument_diff = prefix[sent:]
-
-                    if argument_diff is not None:
-                        delta = DeltaMessage(
-                            tool_calls=[
-                                DeltaToolCall(
-                                    index=self.current_tool_id,
-                                    function=DeltaFunctionCall(
-                                        arguments=argument_diff
-                                    ).model_dump(exclude_none=True),
-                                )
-                            ]
-                        )
-                        self.streamed_args_for_tool[self.current_tool_id] += (
-                            argument_diff
-                        )
-
-            self.prev_tool_call_arr = tool_call_arr
-            return delta
-
-        except Exception as e:
-            logger.error("Error trying to handle streaming tool call: %s", e)
-            logger.debug(
-                "Skipping chunk as a result of tool streaming extraction error"
-            )
+        diff = args[len(self.streamed_args_for_tool[index]) :]
+        self.prev_tool_call_arr[index] = call
+        self.streamed_args_for_tool[index] += diff
+        self.current_tool_name_sent = not complete
+        if not first and not diff:
             return None
+        return DeltaToolCall(
+            index=index,
+            id=make_tool_call_id() if first else None,
+            type="function" if first else None,
+            function=DeltaFunctionCall(
+                name=call["name"] if first else None, arguments=diff or None
+            ),
+        )

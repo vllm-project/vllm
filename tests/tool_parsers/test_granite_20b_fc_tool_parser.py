@@ -7,7 +7,7 @@ from tests.tool_parsers.common_tests import (
     ToolParserTestConfig,
     ToolParserTests,
 )
-from tests.tool_parsers.utils import run_tool_extraction_streaming
+from tests.tool_parsers.utils import StreamingToolReconstructor
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionToolsParam,
@@ -81,40 +81,82 @@ class TestGranite20bFcToolParser(ToolParserTests):
             single_tool_call_expected_args={"city": "Tokyo"},
             single_tool_call_expected_content=None,
             parallel_tool_calls_count=2,
+            allow_empty_or_json_empty_args=False,
             parallel_tool_calls_names=["get_weather", "get_time"],
         )
 
-    def test_streaming_marker_after_partial_match(self, tool_parser):
-        result = run_tool_extraction_streaming(
-            tool_parser,
-            [
-                "Use <fun",
-                "ctions>\n<function_call> {",
-                '"name": "get_weather", ',
-                '"arguments": {"city": "Tokyo"}}',
-            ],
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            ["Use <fun", "ctions>\n<function_", "call> "],
+            ["Use", " <functions>\n<function_call> "],
+            ["Use <functions>\n<function_call> "],
+        ],
+    )
+    def test_final_chunk_with_tool(self, tokenizer, chunks):
+        result = _stream(
+            tokenizer,
+            *chunks[:-1],
+            chunks[-1] + '{"name": "get_weather", "arguments": {"city": "Tokyo"}}',
         )
         assert result.other_content == "Use <functions>\n"
         (call,) = result.tool_calls
         assert call.function.name == "get_weather"
         assert call.function.arguments == '{"city": "Tokyo"}'
 
+    def test_incremental_arguments(self, tokenizer):
+        result = _stream(
+            tokenizer,
+            '<function_call> {"name": "get_weather", "arguments": {"city": "To',
+            "ky",
+            finished=False,
+        )
+        (call,) = result.tool_calls
+        assert call.function.name == "get_weather"
+        assert call.function.arguments == '{"city": "To'
+
+    def test_literal_before_parallel_calls(self, tokenizer):
+        text = "Use <function_call> {bad} as an example. "
+        call = '<function_call> {"name":"refresh","arguments":{}}'
+        result = _stream(tokenizer, text, call + "\n", call)
+        assert result.other_content == text
+        assert [t.function.name for t in result.tool_calls] == ["refresh", "refresh"]
+
     @pytest.mark.parametrize(
         ("text", "choice"),
         [
             ("Type <fun", "auto"),
             ("Use <function_call> as a marker.", "auto"),
+            ("Use <function_call> {}", "auto"),
+            ("Use <function_call> {bad}", "auto"),
+            ('Use <function_call> {"name": "refresh", "arguments": {', "auto"),
             ('<function_call> {"name": "refresh", "arguments": {}}', "none"),
         ],
     )
     def test_literal_text(self, tokenizer, text, choice):
-        cls = ParserManager.get_parser(
-            tool_parser_name="granite-20b-fc", enable_auto_tools=True
-        )
-        assert cls is not None
-        parser = cls(tokenizer, TOOLS)
-        request = ChatCompletionRequest(messages=[], tools=TOOLS, tool_choice=choice)
+        result = _stream(tokenizer, *text, choice=choice)
+        assert result.other_content == text
+        assert not result.tool_calls
+
+
+def _stream(tokenizer, *chunks, choice="auto", finished=True):
+    cls = ParserManager.get_parser(
+        tool_parser_name="granite-20b-fc", enable_auto_tools=True
+    )
+    assert cls is not None
+    request = ChatCompletionRequest(
+        messages=[], tools=TOOLS, stream=True, tool_choice=choice
+    )
+    parser = cls(tokenizer, request.tools)
+    result = StreamingToolReconstructor()
+    for i, chunk in enumerate(chunks):
         delta = parser.parse_delta(
-            text, [], request, prompt_token_ids=[], finished=True
+            chunk,
+            [],
+            request,
+            prompt_token_ids=[],
+            finished=finished and i == len(chunks) - 1,
         )
-        assert delta and delta.content == text and not delta.tool_calls
+        if delta:
+            result.append_delta(delta)
+    return result
