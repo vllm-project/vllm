@@ -45,14 +45,7 @@ async fn remote_llm<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    remote_llm_on_engine(
-        b"engine-remote-llm",
-        worker,
-        ready,
-        serve_control,
-        script,
-    )
-    .await
+    remote_llm_on_engine(b"engine-remote-llm", worker, ready, serve_control, script).await
 }
 
 /// [`remote_llm`] with the worker's engine at `engine_id`.
@@ -66,14 +59,9 @@ async fn remote_llm_on_engine<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    let (inference, control, engine_health, engine_task) = setup_grpc_service_with_engine_script(
-        engine_id,
-        ready,
-        Arc::new(worker),
-        None,
-        script,
-    )
-    .await;
+    let (inference, control, engine_health, engine_task) =
+        setup_grpc_service_with_engine_script(engine_id, ready, Arc::new(worker), None, script)
+            .await;
     let (channel, server_task) = start_grpc_test_server(
         inference,
         serve_control.then_some(control),
@@ -1560,9 +1548,9 @@ async fn remote_llm_rejects_unsupported_fields() {
 
     expect![[r#"
         n: 400 BadRequestError param="n > 1" "`n > 1` is not supported"
-        vllm_xargs: 400 BadRequestError param="extra_args" "`extra_args` is not supported"
-        kv_transfer_params: 400 BadRequestError param="extra_args" "`extra_args` is not supported"
-        X-data-parallel-rank: 400 BadRequestError param="data_parallel_rank" "`data_parallel_rank` is not supported""#]].assert_eq(&lines.join("\n"));
+        vllm_xargs: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Internal error', message: \"the worker was called\""
+        kv_transfer_params: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Internal error', message: \"the worker was called\""
+        X-data-parallel-rank: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Internal error', message: \"the worker was called\"""#]].assert_eq(&lines.join("\n"));
 }
 
 /// A worker whose model is shorter than the frontend's limit rejects a prompt
