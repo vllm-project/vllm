@@ -96,44 +96,72 @@ def pack_dcp_candidates(
 
 
 @triton.jit
-def _decode_selected_candidates(
+def _select_candidates_kernel(
     Keys,
     Output,
-    Width: tl.constexpr,
-    Count: tl.constexpr,
+    Count,
     KS: tl.constexpr,
     OS: tl.constexpr,
     OCOL: tl.constexpr,
-    B: tl.constexpr,
+    K: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BW: tl.constexpr,
+    BK: tl.constexpr,
 ):
     row = tl.program_id(0)
-    col = tl.program_id(1) * B + tl.arange(0, B)
-    keys = tl.load(Keys + row * KS + col, col < Count, other=-9223372036854775808)
-    ids = 0xFFFFFFFF - (keys & 0xFFFFFFFF)
-    ids = tl.where(keys != -9223372036854775808, ids, -1)
-    tl.store(Output + row * OS + col * OCOL, ids, col < Width)
+    col = tl.arange(0, BW)
+    invalid = -9223372036854775808
+    keys = tl.load(Keys + row * KS + col, col < WIDTH, other=invalid)
+    # The Count-th largest key, one bit a pass from the sign bit down. Keys are
+    # unique (the low word is the token id), so `keys >= threshold` keeps
+    # exactly Count of them once that many are valid.
+    threshold = tl.full((), invalid, tl.int64)
+    if tl.sum((keys >= 0).to(tl.int32)) >= Count:
+        threshold = tl.full((), 0, tl.int64)
+    for i in tl.static_range(63):
+        candidate = threshold + (1 << (62 - i))
+        if tl.sum((keys >= candidate).to(tl.int32)) >= Count:
+            threshold = candidate
+    keep = (keys >= threshold) & (keys != invalid)
+    keep_i = keep.to(tl.int32)
+    kept = tl.sum(keep_i)
+    out_col = tl.arange(0, BK)
+    tl.store(
+        Output + row * OS + out_col * OCOL,
+        tl.full((BK,), -1, tl.int32),
+        (out_col >= kept) & (out_col < K),
+    )
+    ids = (0xFFFFFFFF - (keys & 0xFFFFFFFF)).to(tl.int32)
+    slot = tl.cumsum(keep_i, 0) - keep_i
+    tl.store(Output + row * OS + slot * OCOL, ids, keep)
 
 
 def select_dcp_candidates(gathered: torch.Tensor, out: torch.Tensor) -> None:
     """Select global candidates without floating-point conversion of token ids.
 
     The selected set follows the packed (score, token id) order, but the ids are
-    written in no particular order within a row.
+    written in no particular order within a row. One launch: a bitwise select
+    of the k-th key, then the kept ids compacted to the row's front.
     """
     if not out.numel():
         return
-    count = min(out.shape[1], gathered.shape[1])
+    assert gathered.dtype == torch.int64 and out.dtype == torch.int32
+    assert gathered.stride(1) == 1
+    width = gathered.shape[1]
+    count = min(out.shape[1], width)
     if count == 0:
         out.fill_(-1)
         return
-    keys = gathered.topk(count, dim=-1, sorted=False).values
-    _decode_selected_candidates[(out.shape[0], triton.cdiv(out.shape[1], 256))](
-        keys,
+    _select_candidates_kernel[(out.shape[0],)](
+        gathered,
         out,
-        out.shape[1],
         count,
-        keys.stride(0),
+        gathered.stride(0),
         out.stride(0),
         out.stride(1),
-        B=256,
+        out.shape[1],
+        width,
+        triton.next_power_of_2(width),
+        triton.next_power_of_2(out.shape[1]),
+        num_warps=8,
     )
