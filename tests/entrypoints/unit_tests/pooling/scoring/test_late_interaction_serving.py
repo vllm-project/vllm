@@ -11,7 +11,6 @@ import torch
 from transformers import BertConfig, BertTokenizerFast
 
 from vllm.config import DeviceConfig, ModelConfig, PoolerConfig, VllmConfig
-from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.pooling.scoring import serving as scoring_serving
@@ -70,6 +69,30 @@ def _query_key(context: PoolingServeContext) -> str:
     return query_key
 
 
+class _ScoringEngine:
+    def __init__(self, config: VllmConfig, renderer: HfRenderer):
+        self.vllm_config = config
+        self.model_config = config.model_config
+        self.renderer = renderer
+        self.input_processor = InputProcessor(config, renderer)
+        self.inference_started = asyncio.Event()
+        self.inference_complete = asyncio.Event()
+
+    def encode(self, *, request_id: str, **_):
+        self.inference_started.set()
+        return self._result(request_id)
+
+    async def _result(self, request_id: str):
+        await self.inference_complete.wait()
+        yield PoolingRequestOutput(
+            request_id=request_id,
+            outputs=PoolingOutput(torch.ones((1, 1))),
+            prompt_token_ids=[0],
+            num_cached_tokens=0,
+            finished=True,
+        )
+
+
 @asynccontextmanager
 async def _blocking_scoring_serving(tmp_path, *, flash: bool):
     loop = asyncio.get_running_loop()
@@ -103,13 +126,7 @@ async def _blocking_scoring_serving(tmp_path, *, flash: bool):
     tokenizer = get_cached_tokenizer(BlockingTokenizer(vocab={"[UNK]": 0}))
     renderer = HfRenderer(config, tokenizer)
     try:
-        engine = Mock(
-            spec=EngineClient,
-            model_config=model_config,
-            vllm_config=config,
-            renderer=renderer,
-            input_processor=InputProcessor(config, renderer),
-        )
+        engine = _ScoringEngine(config, renderer)
         serving = ServingScores(
             engine,
             OpenAIServingModels(engine, [BaseModelPath("model", model_path)]),
@@ -158,7 +175,7 @@ async def test_scoring_deadline_expires_during_preprocessing(
             ):
                 await asyncio.wait_for(handler, timeout=5)
             assert not finished.is_set()
-            engine.encode.assert_not_called()
+            assert not engine.inference_started.is_set()
         finally:
             handler.cancel()
             await asyncio.gather(handler, return_exceptions=True)
@@ -169,26 +186,12 @@ async def test_scoring_postprocessing_completes_while_preprocessing_is_busy(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setenv("VLLM_POOLING_PREPROCESSING_TIMEOUT_S", "2")
-    inference_started, inference_complete = asyncio.Event(), asyncio.Event()
-
-    async def encode(*, request_id, **_):
-        inference_started.set()
-        await inference_complete.wait()
-        yield PoolingRequestOutput(
-            request_id=request_id,
-            outputs=PoolingOutput(torch.ones((1, 1))),
-            prompt_token_ids=[0],
-            num_cached_tokens=0,
-            finished=True,
-        )
-
     async with _blocking_scoring_serving(tmp_path, flash=False) as (
         serving,
         engine,
         started,
         finished,
     ):
-        engine.encode.side_effect = encode
         regular = ScoreQueriesDocumentsRequest(
             model="model", queries="query", documents="regular"
         )
@@ -198,7 +201,7 @@ async def test_scoring_postprocessing_completes_while_preprocessing_is_busy(
         regular_task = asyncio.create_task(serving(regular))
         tasks = [regular_task]
         try:
-            await asyncio.wait_for(inference_started.wait(), timeout=5)
+            await asyncio.wait_for(engine.inference_started.wait(), timeout=5)
             blocked_task = asyncio.create_task(serving(blocked))
             tasks.append(blocked_task)
             await asyncio.wait_for(started.wait(), timeout=5)
@@ -206,7 +209,7 @@ async def test_scoring_postprocessing_completes_while_preprocessing_is_busy(
                 GenerationError, match="Pooling preprocessing timed out"
             ):
                 await asyncio.wait_for(blocked_task, timeout=5)
-            inference_complete.set()
+            engine.inference_complete.set()
             response = await asyncio.wait_for(regular_task, timeout=5)
             assert response.status_code == 200
             assert ScoreResponse.model_validate_json(response.body).data[0].score == 1
