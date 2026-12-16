@@ -3744,8 +3744,8 @@ def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
     with pytest.raises(
         ValueError,
         match=(
-            "EPLB for a DSpark draft is not supported with Elastic EP. "
-            "Set speculative_config.draft_enable_eplb=false to disable draft EPLB."
+            "EPLB for a 'dspark' draft is not supported with Elastic EP. "
+            r"Set speculative_config\.draft_enable_eplb=false to disable draft EPLB\."
         ),
     ):
         SpeculativeConfig(
@@ -3763,6 +3763,154 @@ def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
         draft_enable_eplb=False,
     )
     assert not speculative_config.draft_enable_eplb
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("method", ["eagle", "eagle3", "mtp", "dflash"])
+def test_moe_draft_eplb_rejects_elastic_ep_unless_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+):
+    """Any MoE draft that supports EPLB must fail fast under Elastic EP
+    unless draft_enable_eplb=False."""
+    from transformers import DeepseekV2Config, DeepseekV3Config
+
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    common = dict(
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=128,
+        max_position_embeddings=2048,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        n_shared_experts=1,
+    )
+    if method == "mtp":
+        target_path = tmp_path / "target"
+        hf_config = DeepseekV3Config(
+            architectures=["DeepseekV3ForCausalLM"],
+            num_nextn_predict_layers=1,
+            **common,
+        )
+        _write_json(target_path / "config.json", hf_config.to_dict())
+        target_model_config = ModelConfig(
+            model=str(target_path), tokenizer_mode="skip", max_model_len=2048
+        )
+        draft_model = None
+    else:
+        target_model_config = _write_deepseek_v2_config(tmp_path / "target", 4)
+        draft_arch = {
+            "eagle": "EagleDeepSeekMTPModel",
+            "eagle3": "DeepseekV2ForCausalLM",
+            "dflash": "DFlashDraftModel",
+        }[method]
+        draft_path = tmp_path / "draft"
+        _write_json(
+            draft_path / "config.json",
+            DeepseekV2Config(architectures=[draft_arch], **common).to_dict(),
+        )
+        draft_model = str(draft_path)
+
+    target_parallel_config = ParallelConfig(
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        enable_elastic_ep=True,
+        eplb_config=EPLBConfig(num_redundant_experts=0, use_async=False),
+        distributed_executor_backend="mp",
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            f"EPLB for a {method!r} draft is not supported with Elastic EP. "
+            r"Set speculative_config\.draft_enable_eplb=false to disable draft EPLB\."
+        ),
+    ):
+        SpeculativeConfig(
+            method=method,
+            model=draft_model,
+            num_speculative_tokens=1,
+            target_model_config=target_model_config,
+            target_parallel_config=target_parallel_config,
+        )
+
+    explicit_parallel_config = ParallelConfig(
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        enable_elastic_ep=True,
+        eplb_config=EPLBConfig(
+            num_redundant_experts=0,
+            draft_num_redundant_experts=0,
+            use_async=False,
+        ),
+        distributed_executor_backend="mp",
+    )
+    with pytest.raises(
+        ValueError,
+        match=(
+            f"EPLB for a {method!r} draft is not supported with Elastic EP. "
+            r"Remove eplb_config\.draft_num_redundant_experts and set "
+            r"speculative_config\.draft_enable_eplb=false to disable draft EPLB\."
+        ),
+    ):
+        SpeculativeConfig(
+            method=method,
+            model=draft_model,
+            num_speculative_tokens=1,
+            target_model_config=target_model_config,
+            target_parallel_config=explicit_parallel_config,
+        )
+
+    speculative_config = SpeculativeConfig(
+        method=method,
+        model=draft_model,
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=target_parallel_config,
+        draft_enable_eplb=False,
+    )
+    assert not speculative_config.draft_enable_eplb
+
+
+@pytest.mark.skip_global_cleanup
+def test_dense_draft_allows_elastic_ep_with_default_draft_eplb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Dense drafts do not register with EPLB and must remain allowed under
+    Elastic EP without requiring draft_enable_eplb=False."""
+    from transformers import LlamaConfig
+
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    target_model_config = _write_deepseek_v2_config(tmp_path / "target", 4)
+    draft_path = tmp_path / "draft"
+    _write_json(
+        draft_path / "config.json",
+        LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=128,
+            max_position_embeddings=2048,
+        ).to_dict(),
+    )
+    target_parallel_config = _eplb_parallel_config(0)
+    target_parallel_config.enable_elastic_ep = True
+
+    speculative_config = SpeculativeConfig(
+        method="eagle3",
+        model=str(draft_path),
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=target_parallel_config,
+    )
+    assert not speculative_config.draft_model_config.is_moe
 
 
 @pytest.mark.skip_global_cleanup
