@@ -554,45 +554,54 @@ def test_draft_without_arch_rewrite_gets_callable_override_only():
     assert out.model_type == "deepseek_v3"
 
 
-# A full Qwen3.5 checkpoint, which ships with the target's own MTP layer.
-QWEN3_5 = "Qwen/Qwen3.5-0.8B"
+# Full checkpoints of families that ship with the target's own MTP layer,
+# each given as its own draft: the checkpoint's architecture, and the MTP
+# head that the rewrite turns it into. Qwen3.5 has linear-attention layers
+# and GLM-4.5 has none, so the second shows the method apart from those
+# layers.
+_MTP_FAMILIES = {
+    "qwen3.5": ("Qwen/Qwen3.5-0.8B", "Qwen3_5ForConditionalGeneration", "Qwen3_5MTP"),
+    "glm4.5": ("zai-org/GLM-4.5-Air", "Glm4MoeForCausalLM", "Glm4MoeMTPModel"),
+}
 
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    ("method", "resolved_method", "speculator", "architecture"),
+    ("checkpoint", "architecture", "mtp_architecture"),
+    list(_MTP_FAMILIES.values()),
+    ids=list(_MTP_FAMILIES),
+)
+@pytest.mark.parametrize(
+    ("method", "resolved_method", "speculator"),
     [
         # Without a method, what the checkpoint is rewritten to is how the
         # MTP head is detected.
-        (None, "mtp", "MTPSpeculatorConfig", "Qwen3_5MTP"),
-        ("mtp", "mtp", "MTPSpeculatorConfig", "Qwen3_5MTP"),
-        (
-            "draft_model",
-            "draft_model",
-            "StandaloneARSpeculatorConfig",
-            "Qwen3_5ForConditionalGeneration",
-        ),
+        (None, "mtp", "MTPSpeculatorConfig"),
+        ("mtp", "mtp", "MTPSpeculatorConfig"),
+        ("draft_model", "draft_model", "StandaloneARSpeculatorConfig"),
     ],
     ids=["detected-mtp", "mtp", "draft_model"],
 )
 def test_draft_model_keeps_the_checkpoint_architecture(
-    method, resolved_method, speculator, architecture
+    checkpoint, architecture, mtp_architecture, method, resolved_method, speculator
 ):
     """A draft model is a model in its own right: asking for it by method must
     keep the checkpoint's architecture instead of rewriting it into the
     target's MTP head, which is then loaded by the standalone speculator and
     fails on the target's hidden size (#74403)."""
-    target = ModelConfig(QWEN3_5)
+    target = ModelConfig(checkpoint)
     spec = SpeculativeConfig(
         target_model_config=target,
         target_parallel_config=ParallelConfig(),
-        model=QWEN3_5,
+        model=checkpoint,
         method=method,
         num_speculative_tokens=1,
     )
     assert spec.method == resolved_method
     assert type(spec.speculator_config).__name__ == speculator
-    assert spec.draft_model_config.architectures == [architecture]
+    assert spec.draft_model_config.architectures == [
+        architecture if method == "draft_model" else mtp_architecture
+    ]
 
 
 def _make_mtp_speculative_config(
