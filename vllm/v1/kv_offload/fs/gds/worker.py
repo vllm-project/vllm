@@ -46,6 +46,8 @@ class GDSOffloadingWorker(ThreadPoolFSWorker):
     block through root_dir to prove the direct path works on that mount.
     """
 
+    extra_config_keys = frozenset({"gds_max_io_threads"})
+
     def __init__(
         self,
         file_mapper: FileMapper,
