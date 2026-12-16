@@ -1361,7 +1361,7 @@ def init_nvfp4_linear_kernel(
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeNvFp4LinearKernel()
 
-    config = NvFp4LinearLayerConfig(act_dtype=act_dtype)
+    config = NvFp4LinearLayerConfig(act_dtype=act_dtype, shared=shared)
     a16_kernels = (
         B12xNvFp4W4A16LinearKernel,
         FlashInferCuteDslNvFp4W4A16LinearKernel,
@@ -1441,7 +1441,7 @@ def init_nvfp4_linear_kernel(
         possible = [
             kernel
             for kernel in possible
-            if kernel.shared_weight_layout() is not None
+            if kernel.shared_weight_layout is not None
             and kernel.executed_activation_key(activation) == activation
             and (
                 linear_backend == "auto"

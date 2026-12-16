@@ -1680,7 +1680,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             counts = np.minimum(num_scheduled_tokens_np, remaining)
             num_prefill_rows = int(counts.sum())
-            if num_prefill_rows < num_tokens_after_padding:
+            if num_prefill_rows < num_tokens:
                 offsets = np.empty(num_reqs + 1, dtype=np.int32)
                 offsets[0] = 0
                 np.cumsum(counts, out=offsets[1:])

@@ -2378,6 +2378,11 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         # RoutedExperts expert prefix is e.g. "...moe.experts", while ModelOpt's
         # quantized_layers entries use "...moe.gate_proj" / "...moe.up_proj".
         if prefix.endswith(".experts"):
+            if self.enable_disaggregated_quantization:
+                for key in self._routed_projection_keys(prefix):
+                    if key in self.quantized_layers:
+                        return value(self.quantized_layers[key])
+                return None
             parent_dot = prefix.rsplit(".experts", 1)[0] + "."
             for key, info in self.quantized_layers.items():
                 if key.startswith(parent_dot):
@@ -2407,6 +2412,14 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                     )
 
         return None
+
+    def _routed_projection_keys(self, prefix: str) -> Iterator[str]:
+        if prefix.endswith(".experts"):
+            parent = prefix.removesuffix(".experts")
+            names = ("gate_proj", "up_proj", "down_proj", "gate_up_proj")
+            for candidate in self._quantized_layer_prefix_candidates(parent):
+                for name in (*names, "w1", "w2", "w3"):
+                    yield f"{candidate}.{name}"
 
     def _int8_pb_wo_experts_group_size(
         self, prefix: str, quant_algo: str | None
@@ -2482,10 +2495,22 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             _reject_w8a16_fp8_moe(quant_algo, prefix)
 
         prefill = None
-        if self.enable_disaggregated_quantization and isinstance(
-            layer, (LinearBase, ParallelLMHead, RoutedExperts)
-        ):
-            prefill = self._resolve_layer_field(prefix, "input_quant_algo")
+        if self.enable_disaggregated_quantization:
+            if isinstance(layer, RoutedExperts):
+                candidates = self._quantized_layer_prefix_candidates(prefix)
+                direct = {*candidates, *self._routed_projection_keys(prefix)}
+                children = tuple(c + "." for c in candidates)
+                entries = (
+                    info
+                    for key, info in self.quantized_layers.items()
+                    if key in direct or key.startswith(children)
+                )
+                if any(e.get("input_quant_algo") is not None for e in entries):
+                    raise ValueError(
+                        f"{prefix}: experts do not support disaggregated quantization"
+                    )
+            elif isinstance(layer, (LinearBase, ParallelLMHead)):
+                prefill = self._resolve_layer_field(prefix, "input_quant_algo")
         if prefill is not None and (
             not isinstance(layer, LinearBase) or quant_algo not in LINEAR_ALGOS
         ):
@@ -3456,23 +3481,13 @@ class ModelOptLinearMethod(LinearMethodBase):
         if self.prefill_spec is not None:
             from .utils.phase_split import register_phase_linear
 
-            layout = self.kernel.shared_weight_layout()
+            layout = self.kernel.shared_weight_layout
             if layout is None:
-                raise ValueError(
-                    f"{layer.prefix}: {type(self.kernel).__name__} cannot share weights"
-                )
+                raise ValueError(f"{layer.prefix}: no shared weight layout")
             self.prefill_kernel = select(self.prefill_spec)
-            if (
-                self.prefill_kernel.shared_weight_layout() != layout
-                or self.kernel.executed_activation_key(self.spec.activation)
-                != self.spec.activation
-                or self.prefill_kernel.executed_activation_key(
-                    self.prefill_spec.activation
-                )
-                != self.prefill_spec.activation
-            ):
+            if self.prefill_kernel.shared_weight_layout != layout:
                 raise ValueError(
-                    f"{layer.prefix}: incompatible prefill and decode kernels"
+                    f"{layer.prefix}: incompatible prefill and decode layouts"
                 )
             register_phase_linear(layer)
         if self.spec.weight == kInt8Static and isinstance(

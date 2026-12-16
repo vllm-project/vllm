@@ -393,28 +393,30 @@ def test_jit_monitor_mode_arg(mode):
 def test_disaggregated_quantization_requires_opt_in(tmp_path, caplog_vllm):
     from transformers import LlamaConfig
 
-    LlamaConfig(
-        architectures=["LlamaForCausalLM"],
-        quantization_config={
-            "quant_method": "modelopt",
-            "quant_algo": "MIXED_PRECISION",
-            "quantized_layers": {
-                "model.layers.0.mlp.down_proj": {
-                    "quant_algo": "W4A16_NVFP4",
-                    "input_quant_algo": "NVFP4",
-                }
-            },
-        },
-    ).save_pretrained(tmp_path)
+    from vllm.platforms import current_platform
+
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = ["--model", str(tmp_path)]
     config = EngineArgs.from_cli_args(parser.parse_args(args)).create_model_config()
     assert not config.enable_disaggregated_quantization
 
     args.append("--enable-disaggregated-quantization")
-    config = EngineArgs.from_cli_args(parser.parse_args(args)).create_model_config()
-    assert config.enable_disaggregated_quantization
+    engine = EngineArgs.from_cli_args(parser.parse_args(args))
+    assert engine.create_model_config().enable_disaggregated_quantization
     assert "can reduce accuracy" in caplog_vllm.text
+
+    if current_platform.is_cuda():
+        # An empty split list promotes mixed batches back to FULL.
+        engine.skip_tokenizer_init = True
+        engine.compilation_config = CompilationConfig(
+            mode=3,
+            cudagraph_mode="FULL_AND_PIECEWISE",
+            splitting_ops=[],
+            use_breakable_cudagraph=False,
+        )
+        with pytest.raises(ValueError, match="cannot replay FULL mixed batches"):
+            engine.create_engine_config()
 
 
 def test_sleep_mode_backend_arg():

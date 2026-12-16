@@ -58,9 +58,7 @@ def _apply_b12x_nvfp4_linear(
 class B12xNvFp4LinearKernel(NvFp4LinearKernel):
     """ModelOpt NVFP4 linear through the native B12X SM120 dense GEMM."""
 
-    @classmethod
-    def shared_weight_layout(cls):
-        return "b12x_nvfp4"
+    shared_weight_layout = "b12x_nvfp4"
 
     @classmethod
     def is_supported(

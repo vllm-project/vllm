@@ -121,10 +121,8 @@ _LinearConfigT = TypeVar("_LinearConfigT")
 class LinearKernel(ABC, Generic[_LinearConfigT]):
     """Base class of every quantized linear kernel."""
 
-    @classmethod
-    def shared_weight_layout(cls) -> str | None:
-        """Kernels with the same layout can read one set of prepared weights."""
-        return None
+    # Only matching, non-null layouts can share prepared weights.
+    shared_weight_layout: ClassVar[str | None] = None
 
     def __init__(self, config: _LinearConfigT) -> None:
         assert self.can_implement(config)[0]

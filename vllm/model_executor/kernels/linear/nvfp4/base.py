@@ -32,6 +32,7 @@ class NvFp4LinearLayerConfig:
     """
 
     act_dtype: torch.dtype | None = None
+    shared: bool = False
 
 
 class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):

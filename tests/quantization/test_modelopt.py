@@ -2444,6 +2444,20 @@ def test_modelopt_w8a16_fp8_keeps_fused_shard_scales(
         assert layer.weight_scale.item() == 2.0
 
 
+def test_routed_prefill_rejection():
+    prefix = "model.layers.0.mlp.experts"
+    recipe = {"quant_algo": "W4A16_NVFP4"}
+    config = _mixed_precision_config(
+        {
+            f"{prefix}.0.up_proj": recipe,
+            f"{prefix}.0.down_proj": {**recipe, "input_quant_algo": "NVFP4"},
+        }
+    )
+    config.enable_disaggregated_quantization = True
+    with pytest.raises(ValueError, match="support disaggregated quantization"):
+        config.get_quant_method(MagicMock(spec=RoutedExperts), prefix)
+
+
 @pytest.mark.parametrize("prefill_fp4", [True, False])
 @torch.inference_mode()
 def test_modelopt_disaggregated_prefill(prefill_fp4, dist_init, workspace_init):
@@ -2463,16 +2477,10 @@ def test_modelopt_disaggregated_prefill(prefill_fp4, dist_init, workspace_init):
         "group_size": 16,
         "input_quant_algo": "NVFP4" if prefill_fp4 else "BF16",
     }
-    quant = ModelOptMixedPrecisionConfig.from_config(
-        {
-            "quantization": {
-                "quant_algo": "MIXED_PRECISION",
-                "quantized_layers": {"proj": recipe},
-            }
-        }
-    )
+    quant = _mixed_precision_config({"proj": recipe})
     quant.enable_disaggregated_quantization = True
     config = VllmConfig()
+    config.compilation_config.splitting_ops = []
     with set_current_vllm_config(config), torch.device("cuda"):
         layer = ReplicatedLinear(
             512,
@@ -2481,8 +2489,8 @@ def test_modelopt_disaggregated_prefill(prefill_fp4, dist_init, workspace_init):
             params_dtype=torch.bfloat16,
             quant_config=quant,
             prefix="proj",
-            disable_tp=True,
         )
+        assert "vllm::moe_forward_out" in config.compilation_config.splitting_ops
         layer.weight.random_(0, 256)
         layer.weight_scale.copy_(torch.rand(256, 32) + 0.5)
         layer.weight_scale_2.fill_(0.125)

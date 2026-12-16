@@ -32,12 +32,7 @@ from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
     """BF16 x NVFP4 GEMM via FlashInfer's CuTe-DSL backend."""
 
-    @classmethod
-    def shared_weight_layout(cls):
-        # SM12x repacks weights. SM100 only changes the scale view.
-        if current_platform.is_device_capability_family(100):
-            return "cutedsl_nvfp4"
-        return None
+    shared_weight_layout = "cutedsl_nvfp4"
 
     @classmethod
     def is_supported(
@@ -67,6 +62,12 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 
     @classmethod
     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
+        if (
+            config is not None
+            and config.shared
+            and not current_platform.is_device_capability_family(100)
+        ):
+            return False, "SM12x repacks the weights for W4A16"
         act_dtype = config.act_dtype if config is not None else None
         if act_dtype not in (None, torch.bfloat16):
             return False, f"requires BF16 activations, got {act_dtype}"
@@ -126,9 +127,7 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's cutedsl backend."""
 
-    @classmethod
-    def shared_weight_layout(cls):
-        return "cutedsl_nvfp4"
+    shared_weight_layout = "cutedsl_nvfp4"
 
     def input_quant_key(self) -> QuantKey | None:
         return kNvfp4Dynamic
