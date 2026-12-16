@@ -318,6 +318,9 @@ def test_native_megamoe_stats_registration():
 
 @pytest.mark.parametrize("target_eplb_enabled", [False, True])
 def test_expert_load_stats_records_standalone_mega_moe(dist_init, target_eplb_enabled):
+    if target_eplb_enabled and torch.accelerator.device_count() < 2:
+        pytest.skip("PCP=2 stats registration requires two visible GPUs")
+
     from vllm.config import ParallelConfig, VllmConfig
     from vllm.config.expert_load import ExpertLoadStatsConfig
     from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
@@ -1560,7 +1563,12 @@ def test_prepare_megamoe_inputs_is_bitwise_exact(num_tokens, hidden_size, hidden
 )
 @pytest.mark.parametrize("use_padding_mask", [False, True])
 def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
-    monkeypatch, nvfp4, num_tokens, num_unpadded_tokens, token_offset, use_padding_mask
+    monkeypatch,
+    nvfp4,
+    num_tokens,
+    num_unpadded_tokens,
+    token_offset,
+    use_padding_mask,
 ):
     """Fused EPLB staging maps each routed id to a replica of its logical expert
     and records unpadded load, and a replayed graph sees map and record-flag
@@ -1677,8 +1685,14 @@ def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
         recorded = mapped[valid & unpadded] if record else mapped.new_empty(0)
         expected_load = torch.bincount(recorded, minlength=num_physical)
         assert torch.equal(load.cpu(), expected_load.to(load.dtype))
-    # Tokens spread over the replicas of a replicated expert.
-    assert mapped[logical == 2].unique().numel() > 1
+    for expert, replica_count in enumerate(replicas.tolist()):
+        if replica_count < 2:
+            continue
+        expert_routes = (logical == expert) & valid & unpadded
+        route_rows = expert_routes.any(dim=1).nonzero().flatten()
+        replica_indices = ((route_rows * 2654435769) & 0xFFFFFFFF) % replica_count
+        if replica_indices.unique().numel() > 1:
+            assert mapped[expert_routes].unique().numel() > 1
 
 
 def _shared_sf_tma_layout(sf: torch.Tensor, block_m: int) -> torch.Tensor:

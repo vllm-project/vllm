@@ -220,6 +220,7 @@ def test_elastic_eplb_releases_full_capacity_history_after_shrink(monkeypatch):
     )
     parallel_config = ParallelConfig(
         tensor_parallel_size=2,
+        distributed_executor_backend="mp",
         enable_expert_parallel=True,
         enable_eplb=True,
         enable_elastic_ep=True,
@@ -266,6 +267,7 @@ def test_no_forward_trace_step_skips_counter_clear(monkeypatch):
     )
     parallel_config = ParallelConfig(
         tensor_parallel_size=2,
+        distributed_executor_backend="mp",
         enable_expert_parallel=True,
         enable_eplb=True,
         eplb_config=EPLBConfig(
@@ -378,6 +380,7 @@ def test_elastic_eplb_reconfigure_preserves_policy_history(monkeypatch):
     monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
     parallel_config = ParallelConfig(
         tensor_parallel_size=2,
+        distributed_executor_backend="mp",
         enable_expert_parallel=True,
         enable_eplb=True,
         enable_elastic_ep=True,
