@@ -121,6 +121,23 @@ models:
       tp: "--gpu-memory-utilization 0.85"
       ep: '--gpu-memory-utilization 0.75 --compilation-config {"cudagraph_mode":"PIECEWISE","custom_ops":["+quant_fp8"]}'
 
+  - model: DeepSeek-V4.1-Flash
+    env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+      VLLM_DEEP_GEMM_WARMUP: "skip"
+      VLLM_ROCM_USE_AITER: "1"
+      VLLM_ROCM_USE_AITER_MOE: "1"
+      AITER_TRITON_LOG_LEVEL: "ERROR"
+      VLLM_USE_BREAKABLE_CUDAGRAPH: "1"
+      VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: "INT4"
+    base_flags: '--tokenizer-mode deepseek_v41 --moe-backend aiter --block-size 128 --attention-config {"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}'
+    prefill:
+      tp: "--gpu-memory-utilization 0.9 --kv-cache-memory-bytes 68719476736 --max-num-seqs 32"
+      ep: "--gpu-memory-utilization 0.75 --kv-cache-memory-bytes 34359738368 --max-model-len 131072 --max-num-batched-tokens 1024 --max-num-seqs 256"
+    decode:
+      tp: "--gpu-memory-utilization 0.9 --kv-cache-memory-bytes 68719476736 --max-num-seqs 32 --monokernel"
+      ep: "--gpu-memory-utilization 0.75 --kv-cache-memory-bytes 34359738368 --max-model-len 131072 --max-num-batched-tokens 1024 --max-num-seqs 256"
+
   - model: GLM-5.2-FP8
     env:
       VLLM_ROCM_USE_AITER: "1"
