@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from collections import Counter
+from typing import Any
 
 import msgspec
 import pytest
@@ -17,6 +18,7 @@ from examples.features.kv_events.kv_events_snapshot_subscriber import (
     SnapshotClient,
 )
 from vllm.config.kv_events import KVEventsConfig
+from vllm.config.utils import config as vllm_config
 from vllm.distributed.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
@@ -24,6 +26,7 @@ from vllm.distributed.kv_events import (
     EventPublisherFactory,
     IdentifiedKVEventBatch,
     KVEventBatch,
+    NullEventPublisher,
     ZmqEventPublisher,
 )
 from vllm.distributed.kv_events_snapshot import KVCacheSnapshot, KVEventSnapshotRecorder
@@ -1072,6 +1075,35 @@ def test_replay_carries_publisher_identity(random_port):
             assert replayed.publisher_id == pub._snapshot_recorder.publisher_id
     finally:
         pub.shutdown()
+
+
+def test_registered_publisher_gets_no_snapshot_settings(monkeypatch):
+    @vllm_config
+    class CustomConfig(KVEventsConfig):
+        publisher: Any = "custom"
+        region: str = "local"
+
+    class CustomPublisher(NullEventPublisher):
+        def __init__(
+            self,
+            data_parallel_rank,
+            endpoint,
+            replay_endpoint,
+            buffer_steps,
+            hwm,
+            max_queue_size,
+            topic,
+            region,
+        ):
+            self.region = region
+
+    monkeypatch.setattr(
+        EventPublisherFactory, "_registry", dict(EventPublisherFactory._registry)
+    )
+    EventPublisherFactory.register_publisher("custom", CustomPublisher)
+    publisher = EventPublisherFactory.create(CustomConfig(enable_kv_cache_events=True))
+    assert isinstance(publisher, CustomPublisher)
+    assert publisher.region == "local"
 
 
 @pytest.mark.parametrize("snapshots", [False, True])

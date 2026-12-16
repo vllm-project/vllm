@@ -745,8 +745,15 @@ class EventPublisherFactory:
         kwargs = asdict(config)
         kwargs.pop("publisher")
         if isinstance(config, KVEventsConfig):
-            kwargs.pop("enable_kv_cache_events")
-            kwargs.pop("_frontend_endpoint", None)
+            # Settings of the built-in publisher only.
+            for name in (
+                "enable_kv_cache_events",
+                "_frontend_endpoint",
+                "snapshot_endpoint",
+                "snapshot_max_blocks",
+                "snapshot_max_response_bytes",
+            ):
+                kwargs.pop(name)
         elif isinstance(config, ECEventsConfig):
             kwargs.pop("enable_ec_cache_events")
         return constructor(data_parallel_rank=data_parallel_rank, **kwargs)
