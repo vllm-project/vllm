@@ -4045,11 +4045,15 @@ def test_finished_request_tail_is_drained_on_later_steps(
 
 
 def _make_dense_drain_scheduler(
-    blocks_per_chunk: int = 1, retention_interval: int | None = None
+    blocks_per_chunk: int = 1,
+    retention_interval: int | None = None,
+    **extra_config: Any,
 ):
     """One dense full-attention group whose chunks hold `blocks_per_chunk`
     4-token blocks."""
-    vllm_config = _make_vllm_config(extra_config={"blocks_per_chunk": blocks_per_chunk})
+    vllm_config = _make_vllm_config(
+        extra_config={"blocks_per_chunk": blocks_per_chunk, **extra_config}
+    )
     vllm_config.cache_config.block_size = 4
     vllm_config.cache_config.prefix_match_unit = 4
     vllm_config.cache_config.prefix_cache_retention_interval = retention_interval
@@ -6550,6 +6554,52 @@ def test_zeroed_block_that_held_a_chunk_gets_new_data(request_runner):
     assert [
         cast(MockLoadStoreSpec, job.dst_spec).offload_keys for job in sink.jobs.values()
     ] == [["k5"]]
+
+
+def test_lazy_finished_request_offers_the_chunk_of_a_reused_block():
+    """A request that finishes stores the chunk whose block another request
+    takes in the same step.
+
+    The chunk is recorded before the drain check drops the reused block id, so
+    the store still reads the block.
+    """
+    scheduler = _make_dense_drain_scheduler(
+        store_trigger="on_overwrite", self_describing_kv_events=False
+    )
+    request = _make_partial_tail_request(scheduler, request_id="req", num_tokens=8)
+    request.num_computed_tokens = 8
+    request.status = RequestStatus.FINISHED_STOPPED
+    request.is_finished.return_value = True
+    scheduler._req_status["req"].group_states[0].block_ids[:] = [11, 12]
+    other = _make_partial_tail_request(scheduler, request_id="other", num_tokens=4)
+    other.num_computed_tokens = 0
+
+    step = SchedulerOutput.make_empty()
+    step.finished_req_ids = {"req"}
+    step.scheduled_new_reqs = [
+        NewRequestData(
+            req_id="other",
+            prompt_token_ids=other.all_token_ids,
+            mm_features=[],
+            sampling_params=other.sampling_params,
+            pooling_params=None,
+            # The last chunk of the finished request.
+            packed_block_ids=(array("i", [12]),),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=other.all_token_ids,
+        )
+    ]
+    step.num_scheduled_tokens = {"other": 4}
+
+    meta = scheduler.build_connector_meta(step)
+
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [job_id] = meta.store_jobs
+    assert scheduler._job_statuses[job_id].trigger is StoreTrigger.ON_OVERWRITE
+    [job] = meta.store_jobs.values()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.block_ids.tolist() == [12]
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
