@@ -5,29 +5,19 @@
 import sys
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager
 from itertools import islice
-from typing import Any, Protocol, cast
+from typing import Any
 
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.admission_control import AdmissionCounterBuffer
 
-# Minimum engine capacity for the shared-memory counter table (~1.5 KiB for 64
-# engines) so Elastic EP scale-up stays within the shared buffer.
-_MIN_SHM_ENGINE_CAPACITY = 64
-
-# If an engine reports completely idle (waiting == running == uncomputed == 0)
-# and no local API server has dispatched to it for at least this duration, any
-# leftover (dispatched - admitted) difference (e.g. from a crashed worker or
-# rejected request) is healed back to the engine's authoritative admitted count.
+# Reset leaked (dispatched - admitted) counters once a rank has been idle with
+# no local dispatches for this duration (covers worker crashes or post-send
+# rejections before scheduler admission).
 _DEFAULT_IDLE_HEAL_MS = 2_000
-
-
-class SharedCounterBuffer(Protocol):
-    def __getitem__(self, index: int) -> int: ...
-
-    def __setitem__(self, index: int, value: int) -> None: ...
 
 
 def _monotonic_ms() -> int:
@@ -37,34 +27,17 @@ def _monotonic_ms() -> int:
 class SharedPrefillTokenState:
     """Same-host shared-memory dispatch counters for co-located API servers.
 
-    Layout of the backing `int64` `RawArray` of length `3 * capacity + 1`:
-      - `[0 .. capacity - 1]`: monotonic dispatched prompt tokens per engine
-      - `[capacity .. 2 * capacity - 1]`: monotonic dispatched requests per engine
-      - `[2 * capacity .. 3 * capacity - 1]`: last dispatch timestamp (ms)
-      - `[3 * capacity]`: global tie-break round-robin scan cursor
-
-    Combined with each engine's authoritative `(uncomputed, admitted_reqs,
-    admitted_prompt_tokens)` snapshot from `DPCoordinator`, every co-located
-    API server computes the exact remaining prefill load in O(DP) time under a
-    sub-microsecond cross-process lock:
-
-        exact_tokens[i] = (
-            uncomputed_snap[i] + max(0, dispatched_toks[i] - admitted_toks[i])
-        )
-        exact_reqs[i] = (
-            waiting[i] + running[i] + max(0, dispatched_reqs[i] - admitted_reqs[i])
-        )
-
-    This eliminates cross-process routing collisions on equal-length bursts
-    (e.g. C1) while preserving exact in-flight accounting across heterogeneous
-    prefill streams (C2/C3) and decode-only tie-breaking.
+    Layout of the `int64` `RawArray` (`3 * capacity + 1`):
+    dispatched tokens `[0..cap)`, dispatched reqs `[cap..2*cap)`,
+    last dispatch timestamp ms `[2*cap..3*cap)`, scan cursor `[3*cap]`.
+    In-transit load is `max(0, dispatched - admitted)`.
     """
 
     CONFIG_KEY = "mp_dplb_prefill_tokens"
 
     def __init__(
         self,
-        counters: SharedCounterBuffer,
+        counters: AdmissionCounterBuffer,
         lock: AbstractContextManager[Any],
         capacity: int,
     ) -> None:
@@ -76,13 +49,10 @@ class SharedPrefillTokenState:
         self.cursor_index = 3 * capacity
 
     @classmethod
-    def create(cls, mp_context: Any, max_engines: int) -> tuple[Any, Any, int]:
-        """Allocate a picklable `(RawArray, Lock, capacity)` payload in the
-        parent process for passing to spawned API server workers."""
-        capacity = max(max_engines, _MIN_SHM_ENGINE_CAPACITY)
-        counters = mp_context.RawArray("q", 3 * capacity + 1)
+    def create(cls, mp_context: Any, num_engines: int) -> tuple[Any, Any, int]:
+        counters = mp_context.RawArray("q", 3 * num_engines + 1)
         lock = mp_context.Lock()
-        return counters, lock, capacity
+        return counters, lock, num_engines
 
     @classmethod
     def from_client_addresses(
@@ -91,65 +61,39 @@ class SharedPrefillTokenState:
         if client_addresses is None or cls.CONFIG_KEY not in client_addresses:
             return None
         counters, lock, capacity = client_addresses.pop(cls.CONFIG_KEY)
-        return cls(
-            cast(SharedCounterBuffer, counters),
-            cast(AbstractContextManager[Any], lock),
-            int(capacity),
-        )
+        return cls(counters, lock, capacity)
 
 
 class PrefillTokenDPLB:
     """Balances internal DP routing by remaining uncomputed prompt tokens.
 
-    Intended for prefill-only / disaggregated P-nodes. Ranks engines by
-    `(tok_score, req_score)` so requests with heterogeneous prompt lengths
-    spread prefill compute evenly across DP ranks.
-
-    With multiple co-located API servers (`client_count > 1` and shared memory
-    attached via `SharedPrefillTokenState`), selection runs deterministic
-    exact-conservation `argmin` across all local API servers under a tiny
-    cross-process lock—eliminating cross-process routing collisions across
-    equal-length and heterogeneous workloads.
-
-    When shared memory is unavailable (single API server or multi-host
-    front-ends), selection uses deterministic per-client `(tok_score,
-    req_score)` argmin with local optimistic increments.
+    Intended for prefill-only / disaggregated P-nodes; on mixed or decode-heavy
+    deployments, lexicographic `(tok_score, req_score)` ranking prefers ranks
+    with zero pending prefill ahead of ranks with any prompt in flight.
+    With `SharedPrefillTokenState`, selection and reservation run under the
+    same cross-process lock so co-located API servers see each other's
+    dispatches between coordinator snapshots.
     """
 
     def __init__(
         self,
         client_count: int,
         shared_state: SharedPrefillTokenState | None = None,
-        clock_ms: Callable[[], int] = _monotonic_ms,
-        idle_heal_ms: int = _DEFAULT_IDLE_HEAL_MS,
     ) -> None:
         self.client_count = client_count
         self._shared = shared_state
-        self._clock_ms = clock_ms
-        self._idle_heal_ms = idle_heal_ms
-        # Tracks the request_id just reserved in SHM by `select_engine_index`
-        # so the immediately following `on_request_dispatched` does not
-        # double-count it, while explicitly pinned requests (which bypass
-        # `select_engine_index`) still get accounted in SHM.
+        # Avoids double-counting the request reserved under the SHM lock when
+        # `on_request_dispatched` runs immediately afterwards, while still
+        # accounting for explicitly pinned requests that bypass selection.
         self._last_shm_selected_req_id: str | None = None
         self._inflight_tokens: dict[bytes, dict[str, int]] = defaultdict(dict)
-        # Tracks per-engine optimistic increments on the current snapshot list
-        # entry so in-transit compensation does not double-count them.
+        # Per-engine optimistic increments on the current snapshot list entry.
         self._optimistic_entries: dict[bytes, tuple[list[int | float], set[str]]] = {}
 
     @staticmethod
     def _prompt_tokens(request: EngineCoreRequest) -> int:
-        if request.prompt_token_ids is None and request.prompt_embeds is None:
-            return 0
         return length_from_prompt_token_ids_or_embeds(
             request.prompt_token_ids, request.prompt_embeds
-        )
-
-    def _can_use_shm(self, current_counts: Sequence[list[int | float]]) -> bool:
-        return (
-            self._shared is not None
-            and 0 < len(current_counts) <= self._shared.capacity
-            and len(current_counts[0]) >= 6
         )
 
     def _select_engine_index_shm(
@@ -164,7 +108,7 @@ class PrefillTokenDPLB:
         ts_off = shared.ts_offset
         num_engines = len(current_counts)
         prompt_tokens = self._prompt_tokens(request)
-        now_ms = self._clock_ms()
+        now_ms = _monotonic_ms()
 
         with shared.lock:
             start_idx = counters[shared.cursor_index] % num_engines
@@ -173,48 +117,37 @@ class PrefillTokenDPLB:
 
             for i in range(num_engines):
                 idx = (start_idx + i) % num_engines
-                entry = current_counts[idx]
-                waiting = int(entry[0])
-                running = int(entry[1])
-                kv_cache_usage = float(entry[2])
-                uncomputed = int(entry[3])
-                admitted_reqs = int(entry[4])
-                admitted_toks = int(entry[5])
-
+                waiting, running, kv_usage, uncomputed, adm_reqs, adm_toks = (
+                    current_counts[idx]
+                )
+                waiting_i, running_i = int(waiting), int(running)
+                uncomputed_i = int(uncomputed)
+                adm_reqs_i, adm_toks_i = int(adm_reqs), int(adm_toks)
                 disp_toks = counters[idx]
                 disp_reqs = counters[reqs_off + idx]
 
                 # Catch up if an external non-SHM client sent work to this rank.
-                if admitted_toks > disp_toks:
-                    disp_toks = admitted_toks
-                    counters[idx] = admitted_toks
-                if admitted_reqs > disp_reqs:
-                    disp_reqs = admitted_reqs
-                    counters[reqs_off + idx] = admitted_reqs
+                if adm_toks_i > disp_toks:
+                    disp_toks = counters[idx] = adm_toks_i
+                if adm_reqs_i > disp_reqs:
+                    disp_reqs = counters[reqs_off + idx] = adm_reqs_i
 
-                # Self-heal any leaked counter (e.g. crashed API worker or
-                # pre-admission rejection) once the rank has drained idle.
                 if (
-                    waiting == 0
-                    and running == 0
-                    and uncomputed == 0
-                    and (disp_toks > admitted_toks or disp_reqs > admitted_reqs)
-                    and (now_ms - counters[ts_off + idx]) >= self._idle_heal_ms
+                    waiting_i == 0
+                    and running_i == 0
+                    and uncomputed_i == 0
+                    and (disp_toks > adm_toks_i or disp_reqs > adm_reqs_i)
+                    and (now_ms - counters[ts_off + idx]) >= _DEFAULT_IDLE_HEAL_MS
                 ):
-                    disp_toks = admitted_toks
-                    disp_reqs = admitted_reqs
-                    counters[idx] = admitted_toks
-                    counters[reqs_off + idx] = admitted_reqs
+                    disp_toks = counters[idx] = adm_toks_i
+                    disp_reqs = counters[reqs_off + idx] = adm_reqs_i
 
-                in_transit_toks = disp_toks - admitted_toks
-                in_transit_reqs = disp_reqs - admitted_reqs
-                tok_score = float(uncomputed + in_transit_toks)
-                req_score = float(waiting + running + in_transit_reqs)
-
-                if waiting:
-                    kv_excess = max(0.0, kv_cache_usage - 0.5)
+                tok_score = float(uncomputed_i + disp_toks - adm_toks_i)
+                req_score = float(waiting_i + running_i + disp_reqs - adm_reqs_i)
+                if waiting_i:
+                    kv_excess = max(0.0, float(kv_usage) - 0.5)
                     if kv_excess > 0.0:
-                        req_score += waiting * 6.0 * kv_excess
+                        req_score += waiting_i * 6.0 * kv_excess
                         if tok_score > 0.0:
                             tok_score += tok_score * 6.0 * kv_excess
 
@@ -278,7 +211,7 @@ class PrefillTokenDPLB:
         eng_start_index: int,
         request: EngineCoreRequest,
     ) -> int:
-        if self._can_use_shm(current_counts):
+        if self._shared is not None:
             return self._select_engine_index_shm(current_counts, request)
 
         num_engines = len(current_counts)
@@ -293,8 +226,7 @@ class PrefillTokenDPLB:
             req_score: float = max(self.client_count * inflight, waiting + running)
             if waiting:
                 req_score += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
-            tok_score = self._token_score(entry, eng, inflight)
-            score = (tok_score, req_score)
+            score = (self._token_score(entry, eng, inflight), req_score)
             if score < min_score:
                 min_score = score
                 eng_index = idx
@@ -321,11 +253,9 @@ class PrefillTokenDPLB:
         if self._shared is not None:
             if self._last_shm_selected_req_id == request.request_id:
                 self._last_shm_selected_req_id = None
-            elif eng_index is not None and 0 <= eng_index < self._shared.capacity:
-                # Account explicitly pinned / late-interaction requests in SHM
-                # so `dispatched` stays conserved with engine `admitted`.
+            elif eng_index is not None:
                 shared = self._shared
-                now_ms = self._clock_ms()
+                now_ms = _monotonic_ms()
                 with shared.lock:
                     shared.counters[eng_index] += prompt_tokens
                     shared.counters[shared.reqs_offset + eng_index] += 1
@@ -339,14 +269,16 @@ class PrefillTokenDPLB:
         eng_index: int | None = None,
     ) -> None:
         """Roll back accounting when `_send_input` fails before reaching core."""
+        prompt_tokens = self._prompt_tokens(request)
+        optimistic = self._optimistic_entries.get(engine)
+        if optimistic is not None and request.request_id in optimistic[1]:
+            entry, ids = optimistic
+            ids.remove(request.request_id)
+            entry[0] -= 1
+            entry[3] -= prompt_tokens
         if self._last_shm_selected_req_id == request.request_id:
             self._last_shm_selected_req_id = None
-        if (
-            self._shared is not None
-            and eng_index is not None
-            and 0 <= eng_index < self._shared.capacity
-        ):
-            prompt_tokens = self._prompt_tokens(request)
+        if self._shared is not None and eng_index is not None:
             shared = self._shared
             with shared.lock:
                 shared.counters[eng_index] = max(

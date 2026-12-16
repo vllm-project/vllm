@@ -1732,21 +1732,15 @@ class DPAsyncMPClient(AsyncMPClient):
         request.current_wave = self.current_wave
         request.client_index = self.client_index
 
-        # The engine that receives it wakes the other ranks if they are idle.
-        chosen_engine = self.get_core_engine_for_request(request)
-        try:
-            request = _with_packed_prompt(request)
-            await self._send_input(EngineCoreRequestType.ADD, request, chosen_engine)
-        except BaseException:
-            self._on_add_request_failed(chosen_engine, request)
-            raise
-
+        await self._send_add_request(request)
         self._ensure_output_queue_task()
 
-    def _on_add_request_failed(
-        self, chosen_engine: EngineIdentity, request: EngineCoreRequest
-    ) -> None:
-        return None
+    def _send_add_request(self, request: EngineCoreRequest) -> Awaitable[Any]:
+        # The engine that receives it wakes the other ranks if they are idle.
+        engine = self.get_core_engine_for_request(request)
+        return self._send_input(
+            EngineCoreRequestType.ADD, _with_packed_prompt(request), engine
+        )
 
     def get_core_engine_for_request(self, request: EngineCoreRequest):
         return self.core_engine
@@ -1964,21 +1958,39 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             )
         return chosen_engine
 
-    def _on_add_request_failed(
-        self, chosen_engine: EngineIdentity, request: EngineCoreRequest
-    ) -> None:
-        if self.reqs_in_flight.pop(request.request_id, None) is not None:
-            self.engine_inflight[chosen_engine] = max(
-                0, self.engine_inflight[chosen_engine] - 1
-            )
-            if self._prefill_token_lb is not None:
-                try:
-                    eng_index: int | None = self.core_engines.index(chosen_engine)
-                except ValueError:
-                    eng_index = None
-                self._prefill_token_lb.on_request_dispatch_failed(
-                    chosen_engine, request, eng_index=eng_index
-                )
+    async def _send_add_request(self, request: EngineCoreRequest) -> None:
+        req_id = request.request_id
+        already_routed = req_id in self.reqs_in_flight
+        was_streaming = req_id in self.streaming_reqs
+        # The coordinator can replace the snapshot while the send is pending.
+        engines, counts = self.core_engines, self.lb_engines
+        try:
+            await super()._send_add_request(request)
+        except BaseException:
+            if was_streaming:
+                self.streaming_reqs.add(req_id)
+            else:
+                self.streaming_reqs.discard(req_id)
+            # A continuation reuses the session's reservation.
+            if (
+                not already_routed
+                and (engine := self.reqs_in_flight.pop(req_id, None)) is not None
+            ):
+                self.engine_inflight[engine] -= 1
+                idx = engines.index(engine)
+                if self._prefill_token_lb is not None:
+                    self._prefill_token_lb.on_request_dispatch_failed(
+                        engine, request, idx
+                    )
+                elif (
+                    request.data_parallel_rank is None
+                    and get_late_interaction_engine_index(
+                        request.pooling_params, len(engines)
+                    )
+                    is None
+                ):
+                    counts[idx][0] -= self.client_count
+            raise
 
     async def call_utility_async(self, method: str, *args) -> Any:
         # Only the result from the first engine is returned.
