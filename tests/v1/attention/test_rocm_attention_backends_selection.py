@@ -617,16 +617,19 @@ def test_aiter_fa_rejected_head_size_falls_back_to_rocm_attn(
 
 
 @pytest.mark.parametrize(
-    "cdna_version, expected_backend",
+    "cdna_version, has_sink, expected_backend",
     [
-        (3, AttentionBackendEnum.ROCM_AITER_FA),
-        (4, AttentionBackendEnum.ROCM_AITER_FA),
-        # gfx1250 is unmeasured, so it keeps ROCM_ATTN first.
-        (5, AttentionBackendEnum.ROCM_ATTN),
+        (3, False, AttentionBackendEnum.ROCM_AITER_FA),
+        (4, False, AttentionBackendEnum.ROCM_AITER_FA),
+        # gfx1250 is unmeasured, so it keeps main's order: ROCM_ATTN first, and
+        # AITER FA next for layers ROCM_ATTN rejects, such as attention sinks.
+        (5, False, AttentionBackendEnum.ROCM_ATTN),
+        (5, True, AttentionBackendEnum.ROCM_AITER_FA),
     ],
 )
 def test_aiter_fa_priority_by_cdna_version(
     cdna_version,
+    has_sink,
     expected_backend,
     mock_vllm_config,
     cleared_attention_selector_cache,
@@ -640,8 +643,9 @@ def test_aiter_fa_priority_by_cdna_version(
     monkeypatch.setattr(rocm, "on_gfx1100", lambda: False)
     monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
     monkeypatch.setattr(rocm_aiter_ops, "_MHA_ENABLED", True)
+    config = AttentionSelectorConfig(**{**_AUTO_KV, "has_sink": has_sink})
     backend_path = rocm.RocmPlatform.get_attn_backend_cls(
-        selected_backend=None, attn_selector_config=AttentionSelectorConfig(**_AUTO_KV)
+        selected_backend=None, attn_selector_config=config
     )
     assert backend_path == expected_backend.get_path()
 

@@ -530,18 +530,20 @@ def _get_backend_priorities(
     backends = []
     if on_gfx115x():
         backends.append(AttentionBackendEnum.ROCM_RDNA_ATTN)
-    # ROCM_ATTN stays next so layers AITER FA rejects (e.g. head sizes other
-    # than 64/128/256) still fall back to it. Limited to the archs measured
-    # (gfx942, gfx950).
-    if rocm_aiter_ops.is_mha_enabled():
-        if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
-            backends.insert(0, AttentionBackendEnum.ROCM_AITER_FA_GLUON)
-        if get_cdna_version() in (3, 4):
-            backends.append(AttentionBackendEnum.ROCM_AITER_FA)
     # Keep ROCM_ATTN disabled for KV connectors until connector transfer
     # semantics are validated for its asymmetric native K/V cache views.
     if not use_kv_connector:
         backends.append(AttentionBackendEnum.ROCM_ATTN)
+    if rocm_aiter_ops.is_mha_enabled():
+        # Ahead of ROCM_ATTN only on the archs measured (gfx942, gfx950), with
+        # ROCM_ATTN next for layers AITER FA rejects (e.g. head sizes other than
+        # 64/128/256). Elsewhere it stays a fallback, e.g. for attention sinks.
+        if get_cdna_version() in (3, 4):
+            backends.insert(0, AttentionBackendEnum.ROCM_AITER_FA)
+        else:
+            backends.append(AttentionBackendEnum.ROCM_AITER_FA)
+        if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
+            backends.insert(0, AttentionBackendEnum.ROCM_AITER_FA_GLUON)
     if is_aiter_found_and_supported():
         backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
     if rocm_aiter_ops.is_rdna_aiter_enabled():
