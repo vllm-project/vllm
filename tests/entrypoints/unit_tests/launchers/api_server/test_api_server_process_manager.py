@@ -35,6 +35,8 @@ def mock_run_api_server_worker(listen_address, sock, args, client_config=None):
 
 
 def update_admission_stats_worker(listen_address, sock, args, client_config):
+    from vllm.v1.engine.dplb_prefill_tokens import SharedPrefillTokenState
+
     stats = SharedAdmissionStats(
         client_config,
         client_config["client_count"],
@@ -42,7 +44,12 @@ def update_admission_stats_worker(listen_address, sock, args, client_config):
     )
     value = client_config["client_index"] + 1
     stats.set_num_requests(value)
+    shared = SharedPrefillTokenState.from_client_addresses(client_config)
+    assert shared is not None
+    with shared.lock:
+        shared.counters[0] += value
     args.barrier.wait()
+    assert shared.counters[0] == 6
     args.results.put(stats.get_num_requests())
 
 
@@ -214,6 +221,8 @@ def test_api_server_processes_share_admission_stats(api_server_args):
         barrier=spawn_context.Barrier(args["num_servers"]),
         results=spawn_context.Queue(),
         max_num_queued_reqs=10,
+        data_parallel_size=2,
+        data_parallel_lb_mode="prefill_tokens",
     )
     args["args"] = worker_args
     args["target_server_fn"] = update_admission_stats_worker
