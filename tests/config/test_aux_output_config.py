@@ -103,13 +103,18 @@ def test_object_put_timeout_follows_execute_model_timeout(monkeypatch):
             "adaptive speculative verification",
         ),
         ({"pp": 2}, "pipeline parallelism"),
-        ({"dcp": 2}, "context parallelism"),
-        ({"pcp": 2}, "context parallelism"),
+        ({"pcp": 2}, "prefill context parallelism"),
+        ({"dcp": 2, "pcp": 2}, "prefill context parallelism"),
     ],
 )
 def test_aux_output_connector_rejects_unsupported_configuration(kwargs, error):
     with pytest.raises(ValueError, match=error):
         VllmConfig._verify_aux_output_compatibility(_config(**kwargs))
+
+
+@pytest.mark.parametrize("dcp", [2, 4])
+def test_aux_output_config_allows_decode_context_parallelism(dcp):
+    VllmConfig._verify_aux_output_compatibility(_config(dcp=dcp))
 
 
 @pytest.mark.parametrize(

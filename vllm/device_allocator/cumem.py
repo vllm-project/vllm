@@ -9,6 +9,7 @@
 # not sure why, they are created from a different context.
 # the only successful approach is to call cuda driver API in C.
 import atexit
+import ctypes
 import gc
 import mmap
 from collections.abc import Collection, Generator
@@ -137,23 +138,25 @@ class CuMemAllocator:
 
     @staticmethod
     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
-        backup = torch.frombuffer(
+        # On Grace, registered mmap pages get migrated, some into GPU memory.
+        if PIN_MEMORY:
+            ptr, error = libcudart.cudaHostAlloc(size_in_bytes)
+            if not error:
+                buffer = (ctypes.c_uint8 * size_in_bytes).from_address(ptr)
+                return torch.frombuffer(buffer, dtype=torch.uint8)
+            libcudart.cudaGetLastError()
+            logger.warning_once(
+                "cudaHostAlloc failed (error %d); sleep mode CPU backups "
+                "fall back to pageable memory.",
+                error,
+            )
+        return torch.frombuffer(
             mmap.mmap(-1, size_in_bytes, flags=mmap.MAP_PRIVATE), dtype=torch.uint8
         )
-        if PIN_MEMORY:
-            error = libcudart.cudaHostRegister(backup.data_ptr(), size_in_bytes)
-            if error:
-                libcudart.cudaGetLastError()
-                logger.warning_once(
-                    "cudaHostRegister failed (error %d); sleep mode CPU backups "
-                    "fall back to pageable memory.",
-                    error,
-                )
-        return backup
 
     @staticmethod
     def _release_cpu_backup(backup: torch.Tensor) -> None:
-        if backup.is_pinned() and libcudart.cudaHostUnregister(backup.data_ptr()):
+        if backup.is_pinned() and libcudart.cudaFreeHost(backup.data_ptr()):
             libcudart.cudaGetLastError()
 
     @staticmethod

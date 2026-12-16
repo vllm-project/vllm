@@ -424,13 +424,13 @@ def _build_llava_or_pixtral_hf_processor(
     if isinstance(info, PixtralHFProcessingInfo):
         return PixtralHFMultiModalProcessor(
             info,
-            dummy_inputs,  # type: ignore
+            dummy_inputs,
         )
 
     if isinstance(info, LlavaProcessingInfo):
         return LlavaMultiModalProcessor(
             info,
-            dummy_inputs,  # type: ignore
+            dummy_inputs,
         )
 
     raise NotImplementedError(type(info))

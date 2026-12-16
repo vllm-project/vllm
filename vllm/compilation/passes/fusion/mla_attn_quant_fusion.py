@@ -12,6 +12,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    get_fp8_min_max,
     kFp8Dynamic64Sym,
     kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
@@ -468,7 +469,7 @@ class MLAAttnFp8GroupQuantPattern(
                 result = torch.empty(
                     attn_out.shape, device=attn_out.device, dtype=FP8_DTYPE
                 )
-                finfo = torch.finfo(FP8_DTYPE)
+                fp8_min, fp8_max = get_fp8_min_max()
                 _, result, scale = auto_functionalized(
                     self._quant_matcher.QUANT_OP,
                     input=attn_out,
@@ -476,8 +477,8 @@ class MLAAttnFp8GroupQuantPattern(
                     output_s=scale,
                     group_size=self._group_size,
                     eps=1e-10,
-                    fp8_min=finfo.min,
-                    fp8_max=finfo.max,
+                    fp8_min=fp8_min,
+                    fp8_max=fp8_max,
                     scale_ue8m0=self._is_e8m0,
                     dummy_is_scale_transposed=self._has_col_major_scales,
                     dummy_is_tma_aligned=self._is_tma_aligned,
@@ -509,7 +510,7 @@ class MLAAttnFp8GroupQuantPattern(
             result = torch.empty(
                 attn_out.shape, device=attn_out.device, dtype=FP8_DTYPE
             )
-            finfo = torch.finfo(FP8_DTYPE)
+            fp8_min, fp8_max = get_fp8_min_max()
             _, result, scale = auto_functionalized(
                 self._quant_matcher.QUANT_OP,
                 input=attn_out,
@@ -517,8 +518,8 @@ class MLAAttnFp8GroupQuantPattern(
                 output_s=scale,
                 group_size=self._group_size,
                 eps=1e-10,
-                fp8_min=finfo.min,
-                fp8_max=finfo.max,
+                fp8_min=fp8_min,
+                fp8_max=fp8_max,
                 scale_ue8m0=self._is_e8m0,
                 dummy_is_scale_transposed=self._has_col_major_scales,
                 dummy_is_tma_aligned=self._is_tma_aligned,
@@ -607,6 +608,117 @@ class MLAAttnFp8GroupQuantPattern(
         return inputs
 
 
+class RocmAiterMLAAttnFp8GroupQuantPattern(MLAAttnFp8GroupQuantPattern):
+    """Fuse AITER's per-group FP8 quant (row-major scales, group size 128)
+    into the MLA attention output.
+
+    The AITER quant op allocates its own scale, so the pattern has no scale
+    input and the replacement allocates the block-scale buffer.
+    """
+
+    def __init__(self, layer: MLAAttention, dtype: torch.dtype) -> None:
+        super().__init__(layer, dtype, kFp8Dynamic128Sym, False, False, False)
+        self._quant_matcher = MatcherQuantFP8(kFp8Dynamic128Sym, match_rocm_aiter=True)
+
+    def _attn_quant(
+        self, q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep, layer_name
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        at1 = auto_functionalized(
+            MLA_ATTN_OP,
+            q=q,
+            kv_c_normed=kv_c_normed,
+            k_pe=k_pe,
+            output=output_attn,
+            layer_name=layer_name,
+            output_scale=None,
+            output_block_scale=None,
+            kv_cache_dummy_dep=kv_cache_dummy_dep,
+        )
+        return self._quant_matcher(at1[1])
+
+    def _fused_attn(
+        self, q, kv_c_normed, k_pe, kv_cache_dummy_dep, layer_name
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        output_attn = torch.empty(
+            [q.shape[0], self._output_dim], dtype=FP8_DTYPE, device=q.device
+        )
+        scale = torch.empty(
+            [q.shape[0], self._output_dim // self._group_size],
+            dtype=torch.float32,
+            device=q.device,
+        )
+        at1 = auto_functionalized(
+            MLA_ATTN_OP,
+            q=q,
+            kv_c_normed=kv_c_normed,
+            k_pe=k_pe,
+            output=output_attn,
+            layer_name=layer_name,
+            output_scale=None,
+            output_block_scale=scale,
+            kv_cache_dummy_dep=kv_cache_dummy_dep,
+            quant_group_size=self._group_size,
+            quant_scale_ue8m0=False,
+            quant_col_major=False,
+            quant_tma_aligned=False,
+        )
+        return at1[1], at1[2]
+
+    @property
+    def pattern(self) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
+        if _USE_LAYERNAME:
+
+            def _pattern_with_ln(  # type: ignore[misc]
+                q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep, layer_name
+            ):
+                return self._attn_quant(
+                    q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep, layer_name
+                )
+
+            return _pattern_with_ln
+
+        _ln = _encode_layer_name(self._layer_name)
+
+        def _pattern(q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep):
+            return self._attn_quant(
+                q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep, _ln
+            )
+
+        return _pattern
+
+    @property
+    def replacement(self) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
+        if _USE_LAYERNAME:
+
+            def _replacement_with_ln(  # type: ignore[misc]
+                q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep, layer_name
+            ):
+                return self._fused_attn(
+                    q, kv_c_normed, k_pe, kv_cache_dummy_dep, layer_name
+                )
+
+            return _replacement_with_ln
+
+        _ln = _encode_layer_name(self._layer_name)
+
+        def _replacement(q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep):
+            return self._fused_attn(q, kv_c_normed, k_pe, kv_cache_dummy_dep, _ln)
+
+        return _replacement
+
+    def get_inputs(self) -> list[torch.Tensor]:
+        inputs: list = [
+            self.empty(5, self._num_heads, self._qk_head_dim, dtype=self._dtype),
+            self.empty(5, self._kv_lora_rank, dtype=self._dtype),
+            self.empty(5, 1, self._qk_rope_head_dim, dtype=self._dtype),
+            self.empty(5, self._output_dim, dtype=self._dtype),
+            self.empty(0, dtype=self._dtype),
+        ]
+        if _USE_LAYERNAME:
+            inputs.append(_encode_layer_name(self._layer_name))
+        return inputs
+
+
 class MLAAttnQuantFusionPass(VllmFusionPatternMatcherPass):
     """This pass fuses post-attention quantization onto MLA attention if supported.
 
@@ -647,7 +759,7 @@ class MLAAttnQuantFusionPass(VllmFusionPatternMatcherPass):
                         break
 
         # Per-group FP8 (block quant) — register all flag combinations.
-        if current_platform.is_cuda():
+        if current_platform.is_cuda_alike():
             for quant_key in [kFp8Dynamic128Sym, kFp8Dynamic64Sym]:
                 for col_major in [True, False]:
                     for is_e8m0 in [True, False]:
@@ -666,5 +778,12 @@ class MLAAttnQuantFusionPass(VllmFusionPatternMatcherPass):
                                     )
                                     if _USE_LAYERNAME:
                                         break
+
+        if current_platform.is_rocm() and rocm_aiter_ops.is_linear_fp8_enabled():
+            for layer in layers:
+                if layer.impl.fused_output_quant_supported(kFp8Dynamic128Sym):
+                    self.register(RocmAiterMLAAttnFp8GroupQuantPattern(layer, dtype))
+                    if _USE_LAYERNAME:
+                        break
 
         self.dump_patterns(config, self.pm_pass)
