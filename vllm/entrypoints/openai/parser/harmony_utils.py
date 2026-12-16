@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import datetime
+import json
 from collections.abc import Sequence
 from typing import Any
 
@@ -145,7 +146,22 @@ def get_system_message(
     return sys_msg
 
 
-def create_tool_definition(tool: ChatCompletionToolsParam | Tool):
+def create_tool_definition(
+    tool: ChatCompletionToolsParam | Tool | dict[str, Any],
+):
+    if isinstance(tool, dict):
+        function = tool.get("function")
+        if isinstance(function, dict):
+            return ToolDescription.new(
+                name=function["name"],
+                description=function.get("description") or "",
+                parameters=function.get("parameters"),
+            )
+        return ToolDescription.new(
+            name=tool["name"],
+            description=tool.get("description") or "",
+            parameters=tool.get("parameters"),
+        )
     if isinstance(tool, ChatCompletionToolsParam):
         return ToolDescription.new(
             name=tool.function.name,
@@ -161,26 +177,27 @@ def create_tool_definition(tool: ChatCompletionToolsParam | Tool):
 
 def get_developer_message(
     instructions: str | None = None,
-    tools: list[Tool | ChatCompletionToolsParam] | None = None,
+    tools: Sequence[Tool | ChatCompletionToolsParam | dict[str, Any]] | None = None,
 ) -> Message:
     dev_msg_content = DeveloperContent.new()
     if instructions is not None and not envs.VLLM_GPT_OSS_HARMONY_SYSTEM_INSTRUCTIONS:
         dev_msg_content = dev_msg_content.with_instructions(instructions)
     if tools is not None:
-        function_tools: list[Tool | ChatCompletionToolsParam] = []
+        function_tools: list[Tool | ChatCompletionToolsParam | dict[str, Any]] = []
         for tool in tools:
-            if tool.type in (
+            tool_type = tool.get("type") if isinstance(tool, dict) else tool.type
+            if tool_type in (
                 "web_search_preview",
                 "code_interpreter",
                 "container",
             ):
                 pass
 
-            elif tool.type == "function":
+            elif tool_type == "function":
                 function_tools.append(tool)
             else:
                 raise VLLMValidationError(
-                    f"tool type {tool.type!r} is not supported.",
+                    f"tool type {tool_type!r} is not supported.",
                     parameter="tools",
                 )
         if function_tools:
@@ -312,7 +329,7 @@ def extract_instructions_from_messages(
 def build_harmony_preamble(
     *,
     instructions: str | None = None,
-    tools: list[Tool | ChatCompletionToolsParam] | None = None,
+    tools: Sequence[Tool | ChatCompletionToolsParam | dict[str, Any]] | None = None,
     reasoning_effort: str | None = None,
     browser_description: str | None = None,
     python_description: str | None = None,
@@ -343,6 +360,33 @@ def build_harmony_preamble(
                 tools=tools,
             )
         )
+    return messages
+
+
+def build_harmony_chat_messages(
+    chat_messages: Sequence[Any],
+    *,
+    tools: Sequence[Tool | ChatCompletionToolsParam | dict[str, Any]] | None = None,
+    reasoning_effort: str | None = None,
+    with_custom_tools: bool | None = None,
+) -> list[Message]:
+    """Build Harmony preamble and conversation messages from chat inputs."""
+    if reasoning_effort == "none":
+        raise VLLMValidationError(
+            f"Harmony does not support {reasoning_effort=}",
+            parameter="reasoning_effort",
+        )
+    instructions, remaining_messages = extract_instructions_from_messages(chat_messages)
+    include_tools = (
+        tools is not None if with_custom_tools is None else with_custom_tools
+    )
+    messages = build_harmony_preamble(
+        instructions=instructions,
+        tools=tools if include_tools else None,
+        reasoning_effort=reasoning_effort,
+        with_custom_tools=include_tools,
+    )
+    messages.extend(parse_chat_inputs_to_harmony_messages(remaining_messages))
     return messages
 
 
@@ -381,6 +425,8 @@ def parse_chat_input_to_harmony_message(
             func = call.get("function", {})
             name = func.get("name", "")
             arguments = func.get("arguments", "") or ""
+            if not isinstance(arguments, str):
+                arguments = json.dumps(arguments, ensure_ascii=False)
             msg = Message.from_role_and_content(Role.ASSISTANT, arguments)
             msg = msg.with_channel("commentary")
             msg = msg.with_recipient(f"functions.{name}")
@@ -443,15 +489,26 @@ def parse_chat_input_to_harmony_message(
     return msgs
 
 
-def render_for_completion(messages: list[Message]) -> list[int]:
+def render_for_completion(
+    messages: list[Message],
+    *,
+    add_generation_prompt: bool = True,
+) -> list[int]:
     messages = auto_drop_analysis_messages(messages)
     conversation = Conversation.from_messages(messages)
     encoding = get_encoding()
-    token_ids = encoding.render_conversation_for_completion(
-        conversation,
-        Role.ASSISTANT,
-        config=RenderConversationConfig(auto_drop_analysis=False),
-    )
+    config = RenderConversationConfig(auto_drop_analysis=False)
+    if add_generation_prompt:
+        token_ids = encoding.render_conversation_for_completion(
+            conversation,
+            Role.ASSISTANT,
+            config=config,
+        )
+    else:
+        token_ids = encoding.render_conversation(
+            conversation,
+            config=config,
+        )
     return _use_legacy_tool_call_headers(token_ids)
 
 

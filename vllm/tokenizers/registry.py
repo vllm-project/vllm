@@ -53,6 +53,9 @@ _VLLM_TOKENIZERS = {
     "deepseek_v4": ("deepseek_v4", "DeepseekV4Tokenizer"),
     "deepseek_v41": ("deepseek_v41", "DeepseekV41Tokenizer"),
     "ergo": ("ergo", "ErgoTokenizer"),
+    # ``harmony`` mode uses the standard cached HF tokenizer; only the chat
+    # rendering stage uses ``openai_harmony`` directly.
+    "harmony": ("hf", "CachedHfTokenizer"),
     "hf": ("hf", "CachedHfTokenizer"),
     "glm5_next": ("hf", "CachedHfTokenizer"),
     "hy_v4": ("hf", "CachedHfTokenizer"),
