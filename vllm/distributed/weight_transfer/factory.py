@@ -228,6 +228,12 @@ WeightTransferEngineFactory.register_engine(
 )
 
 WeightTransferEngineFactory.register_engine(
+    "sharded_nixl",
+    "vllm.distributed.weight_transfer.sharded_nixl_engine",
+    "ShardedNIXLWeightTransferEngine",
+)
+
+WeightTransferEngineFactory.register_engine(
     "nccl_m2n",
     "vllm.distributed.weight_transfer.m2n_engine",
     "M2NWeightTransferEngine",
@@ -282,6 +288,12 @@ WeightTransferTrainerFactory.register_engine(
     "sharded_rdt",
     "vllm.distributed.weight_transfer.sharded_rdt_trainer",
     "ShardedRDTTrainerWeightTransferEngine",
+)
+
+WeightTransferTrainerFactory.register_engine(
+    "sharded_nixl",
+    "vllm.distributed.weight_transfer.sharded_nixl_trainer",
+    "ShardedNIXLTrainerWeightTransferEngine",
 )
 
 WeightTransferTrainerFactory.register_engine(
