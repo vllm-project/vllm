@@ -151,8 +151,11 @@ class TreeMambaMixer2(MambaMixer2):
         assert num_accepted_tokens is not None
         assert query_start_loc is not None
 
+        if len(self.in_proj_groups) == 1:
+            # The fused in_proj output still holds the gate (z) up front.
+            projected_states = projected_states[..., self.tped_intermediate_size :]
         hidden_states_B_C, dt = torch.split(
-            projected_states[:num_tokens, self.tped_intermediate_size :],
+            projected_states[:num_tokens],
             [self.tped_conv_size, self.tped_dt_size],
             dim=-1,
         )

@@ -199,7 +199,7 @@ class TreeVerifyMixin(DefaultModelState):
             and input_batch.num_draft_tokens > 0
             and not self.is_tree_step(input_batch)
         ):
-            self._tree_parents.copy_(self.tree.chain[0])
+            self._tree_parents.copy_(self.tree.chain)
 
     def prepare_attn(
         self,

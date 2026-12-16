@@ -14,25 +14,6 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
-# The structure of a tree: (parent, depth, ancestors, ancestor_at_depth), see
-# TreeState.
-TreeStructure = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-
-
-def chain_structure(
-    num_reqs: int, num_nodes: int, device: torch.device
-) -> TreeStructure:
-    """Structure of the chain `parent[i] = i - 1` of `num_nodes` nodes, as
-    `TreeState` holds it."""
-    node = torch.arange(num_nodes, device=device)
-    on_root_path = node[None, :] <= node[:, None]
-    return (
-        (node - 1).int().repeat(num_reqs, 1),
-        node.int().repeat(num_reqs, 1),
-        (2 ** (node + 1) - 1).int().repeat(num_reqs, 1),
-        torch.where(on_root_path, node[None, :], -1).repeat(num_reqs, 1, 1),
-    )
-
 
 @triton.jit
 def gather_by_index(values, index, element):
@@ -51,9 +32,7 @@ def gather_by_index(values, index, element):
 def _prepare_step_kernel(
     parent_ptr,  # [num_reqs, N] int32, in/out: parent of each node, root -1
     seq_lens_ptr,  # [num_reqs] int32, in: `P + N`, the context with the rows
-    depth_ptr,  # [num_reqs, N] int32, out: depth of each node, root 0
     ancestors_ptr,  # [num_reqs, N] int32, out: bit mask of the root path
-    ancestor_at_depth_ptr,  # [num_reqs, N, N] int64, out: root path by depth
     conv_src_ptr,  # [num_reqs, N, CONV_HISTORY] int32, out: conv inputs
     carry_load_ptr,  # [num_reqs, N] int32, out: carry slot to load, or -1
     carry_save_ptr,  # [num_reqs, N] int32, out: carry slot to save to, or -1
@@ -70,8 +49,7 @@ def _prepare_step_kernel(
     such tree is replaced by the chain. The kernel then derives what the
     tree layers and the commit read in this step:
 
-    * the structure: `depth`, the bit mask `ancestors` and
-      `ancestor_at_depth`, which give the root path of every node;
+    * `ancestors`: the bit mask of the root path of every node;
     * `conv_src`: the `CONV_HISTORY` inputs before a node on its root path,
       for the causal conv;
     * `carry_load` and `carry_save`: the carry slots in which the state
@@ -123,26 +101,7 @@ def _prepare_step_kernel(
         climbing = climbing & (above >= 0)
         depth = depth + climbing.to(tl.int64)
         cur = tl.where(climbing, above, cur)
-    tl.store(depth_ptr + req * N + node, depth.to(tl.int32), mask=live)
     tl.store(ancestors_ptr + req * N + node, ancestors.to(tl.int32), mask=live)
-
-    # The same climb again, keeping the node met at every depth.
-    ancestor_at_depth = tl.full([LANES, LANES], -1, dtype=tl.int64)
-    cur = node.to(tl.int64)
-    cur_depth = depth
-    climbing = live
-    for _ in tl.static_range(N):
-        here = climbing[:, None] & (node[None, :] == cur_depth[:, None])
-        ancestor_at_depth = tl.where(here, cur[:, None], ancestor_at_depth)
-        above = gather_by_index(parent, cur, node)
-        climbing = climbing & (above >= 0)
-        cur = tl.where(climbing, above, cur)
-        cur_depth = cur_depth - 1
-    tl.store(
-        ancestor_at_depth_ptr + req * N * N + node[:, None] * N + node[None, :],
-        ancestor_at_depth,
-        mask=live[:, None] & live[None, :],
-    )
 
     # `level` levels above a node: the row of an ancestor or a history column.
     above = node.to(tl.int64)
@@ -214,12 +173,12 @@ class TreeState:
     `N` is `num_nodes` and `H` is `conv_history`.
 
     The root path of a node is the nodes from the root down to it, itself
-    included. The chain is the tree whose parent of node `i` is node `i - 1`:
-    the rows of an ordinary speculative step. The structure of a tree is its
-    four tables `parent`, `depth`, `ancestors` and `ancestor_at_depth`. The
-    tables from `conv_src` to `prefix_lens` are the index tables of the
-    step: they tell the tree kernels which rows and which state a node reads
-    and where its state is stored.
+    included, and the depth of a node is the number of nodes above it on that
+    path, 0 for the root. The chain is the tree whose parent of node `i` is
+    node `i - 1`: the rows of an ordinary speculative step. The tables from
+    `conv_src` to `prefix_lens` are the index tables of the step: they tell
+    the tree kernels which rows and which state a node reads and where its
+    state is stored.
 
     Attributes:
         num_nodes: verify rows per request, the root and the draft nodes:
@@ -236,12 +195,11 @@ class TreeState:
             verifies the step along (`InputBatch.spec_tree_parents`), by
             `set_chain`, and by `prepare_step`, which makes a row that is not
             such a tree the chain.
-        depth, ancestors: [num_reqs, N]: the depth of each node, 0 for the
-            root, and the bit mask of its root path: bit `n` of
-            `ancestors[j]` is set iff node `n` is on the root path of node
-            `j`, `j` included.
-        ancestor_at_depth: int64 [num_reqs, N, N], the node at depth `d` of
-            the root path of node `j`; -1 for `d > depth[j]`.
+        chain: [num_reqs, N], the parents of the chain, `i - 1` for node
+            `i`; never written.
+        ancestors: [num_reqs, N], the bit mask of the root path of each
+            node: bit `n` of `ancestors[j]` is set iff node `n` is on the
+            root path of node `j`, `j` included.
         conv_src: [num_reqs, N, H], the indices into `W = [c_0, .., c_{H-1},
             x_0, .., x_{N-1}]` (history columns of the request's conv state,
             then the raw rows) of the H entries before `x_i` on the root path
@@ -251,7 +209,8 @@ class TreeState:
             (its parent is not node `i - 1`) and then saves its state in slot
             `carry_save[i]`; -1 for neither.
         state_col: [num_reqs, N], the state slot of the request that node `i`
-            writes: a permutation of 0..N-1 with `state_col[i] >= depth[i]`.
+            writes: a permutation of 0..N-1 with `state_col[i]` at least the
+            depth of node `i`.
         prefix_lens: [num_reqs], `max(P, N)`, the sequence length of the
             prefix call of the tree attention.
         accepted_path, num_accepted_drafts: [num_reqs, N] and [num_reqs],
@@ -287,13 +246,13 @@ class TreeState:
         self.num_nodes = num_nodes
         self.num_carry_slots = num_nodes // 2
         self.conv_history = conv_history
-        self.chain = chain_structure(num_reqs, num_nodes, device)
-        self.parent, self.depth, self.ancestors, self.ancestor_at_depth = (
-            chain_structure(num_reqs, num_nodes, device)
-        )
+        node = torch.arange(num_nodes, dtype=torch.int32, device=device)
+        self.chain = (node - 1).repeat(num_reqs, 1)
+        self.parent = self.chain.clone()
+        # The root path of node `i` of the chain is the nodes 0..i.
+        self.ancestors = (2 ** (node.long() + 1) - 1).int().repeat(num_reqs, 1)
         # The index tables of the chain: with them a tree kernel computes the
         # stock decode step.
-        node = torch.arange(num_nodes, dtype=torch.int32, device=device)
         history = torch.arange(conv_history, dtype=torch.int32, device=device)
         self.conv_src = (node[:, None] + history[None, :]).repeat(num_reqs, 1, 1)
         self.carry_load = torch.full_like(self.parent, -1)
@@ -312,24 +271,14 @@ class TreeState:
         self.active = False
         self.logits: torch.Tensor | None = None
 
-    @property
-    def structure(self) -> TreeStructure:
-        """Structure of the rows as they were verified: the tree of `parent`
-        on a tree step, the chain on any other step."""
-        if self.active:
-            return self.parent, self.depth, self.ancestors, self.ancestor_at_depth
-        return self.chain
-
     def prepare_step(self, seq_lens: torch.Tensor) -> None:
-        """Derive the structure and the step's index tables from `parent` and
+        """Derive `ancestors` and the step's index tables from `parent` and
         `seq_lens` (int32 [num_reqs], `P + N`), in one launch with no host
         sync."""
         _prepare_step_kernel[(self.parent.shape[0],)](
             self.parent,
             seq_lens,
-            self.depth,
             self.ancestors,
-            self.ancestor_at_depth,
             self.conv_src,
             self.carry_load,
             self.carry_save,
@@ -343,7 +292,7 @@ class TreeState:
 
     def set_chain(self) -> None:
         """Make `parent` the chain, for a step without a draft tree."""
-        self.parent.copy_(self.chain[0])
+        self.parent.copy_(self.chain)
 
 
 @runtime_checkable

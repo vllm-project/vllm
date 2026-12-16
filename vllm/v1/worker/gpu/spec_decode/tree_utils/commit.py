@@ -365,7 +365,8 @@ class MambaCommit:
 
     * `slot[k] <- slot[state_col[accepted_path[k]]]`, `k` ascending: a slot can
       be the source of one depth and the destination of a later one, and
-      `state_col[i] >= depth[i]` makes that order safe;
+      `state_col[i]` being at least the depth of node `i` makes that order
+      safe;
     * conv column `H - 1 + accepted_path[k]` to column `H - 1 + k`, all loads
       before the stores: `accepted_path[k] >= k`, so a source is never an
       earlier destination.
