@@ -4,8 +4,216 @@
 from __future__ import annotations
 
 import json
+from functools import lru_cache
+from itertools import groupby
+
+from sentencepiece import sentencepiece_pb2
+from tokenizers.decoders import ByteLevel
+from transformers.convert_slow_tokenizer import bytes_to_unicode
 
 from vllm.tokenizers import TokenizerLike
+from vllm.tokenizers.fastokens import get_fastokens_decoder_config
+from vllm.tokenizers.hf import get_tokenizer_component_config
+from vllm.tokenizers.protocol import supports_prompt_offsets
+
+
+@lru_cache(maxsize=1)
+def _byte_level_decoder() -> dict[str, int]:
+    return {char: byte for byte, char in bytes_to_unicode().items()}
+
+
+def decode_token_ids_with_offsets(
+    tokenizer: TokenizerLike,
+    token_ids: list[int],
+    *,
+    skip_special_tokens: bool = False,
+    special_tokens_mask: list[int] | None = None,
+) -> tuple[str, list[int]] | None:
+    """Return backend-native prompt decoding and character starts if supported.
+
+    Callers must check that the text matches the echo's decoding policy.
+    """
+    if skip_special_tokens:
+        special_ids = set(tokenizer.all_special_ids)
+        special_tokens_mask = [int(tid in special_ids) for tid in token_ids]
+    if special_tokens_mask is not None:
+        if len(special_tokens_mask) != len(token_ids):
+            return None
+        visible = [i for i, special in enumerate(special_tokens_mask) if not special]
+        decoded = decode_token_ids_with_offsets(
+            tokenizer, [token_ids[i] for i in visible]
+        )
+        if decoded is None:
+            return None
+        text, starts = decoded
+        if len(starts) != len(visible):
+            return None
+        offsets = [len(text)] * len(token_ids)
+        for i, start in zip(visible, starts):
+            offsets[i] = start
+        for i in range(len(offsets) - 2, -1, -1):
+            if special_tokens_mask[i]:
+                offsets[i] = offsets[i + 1]
+        return text, offsets
+
+    if supports_prompt_offsets(tokenizer):
+        return tokenizer.decode_prompt_with_offsets(token_ids)
+
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    decoder = getattr(backend, "decoder", None)
+    if decoder is None:
+        return None
+
+    byte_fallback_config = None
+    if not isinstance(decoder, ByteLevel):
+        config = get_tokenizer_component_config(decoder)
+        if config is None:
+            config = get_fastokens_decoder_config(backend)
+        if config is None:
+            return None
+        steps = config["decoders"] if config["type"] == "Sequence" else [config]
+        if not (
+            steps
+            and steps[0]["type"] == "ByteLevel"
+            and all(step["type"] == "Fuse" for step in steps[1:])
+        ):
+            if not any(step["type"] == "ByteFallback" for step in steps):
+                return None
+            byte_fallback_config = config
+
+    id_to_token = getattr(backend, "id_to_token", None)
+    if not callable(id_to_token):
+        return None
+    tokens = [id_to_token(token_id) for token_id in token_ids]
+    if any(token is None for token in tokens):
+        return None
+    if byte_fallback_config is not None:
+        return _decode_byte_fallback_with_offsets(tokens, byte_fallback_config)
+
+    byte_decoder = _byte_level_decoder()
+    pieces: list[bytes] = []
+    for token in tokens:
+        try:
+            piece = bytes(byte_decoder[char] for char in token)
+        except KeyError:
+            # ByteLevel decodes a token literally if any character is outside
+            # its alphabet (for example an added Unicode token).
+            piece = token.encode("utf-8")
+        pieces.append(piece)
+
+    return decode_utf8_with_offsets(pieces)
+
+
+def decode_utf8_with_offsets(pieces: list[bytes]) -> tuple[str, list[int]]:
+    """Decode UTF-8 pieces, retaining starts inside split characters."""
+    text = b"".join(pieces).decode("utf-8", errors="replace")
+    return text, _utf8_token_offsets(pieces, text)
+
+
+def decode_sentencepiece_with_offsets(
+    sp_model, token_ids: list[int]
+) -> tuple[str, list[int]]:
+    proto = sentencepiece_pb2.SentencePieceText.FromString(
+        sp_model.decode_ids_as_serialized_proto(token_ids)
+    )
+    byte_to_char = [0]
+    for index, char in enumerate(proto.text):
+        byte_to_char.extend([index] * (len(char.encode("utf-8")) - 1))
+        byte_to_char.append(index + 1)
+    return proto.text, [byte_to_char[piece.begin] for piece in proto.pieces]
+
+
+def _decode_byte_fallback_with_offsets(
+    tokens: list[str], config: dict
+) -> tuple[str, list[int]] | None:
+    steps = config["decoders"] if config["type"] == "Sequence" else [config]
+    fallback = next(
+        (i for i, step in enumerate(steps) if step["type"] == "ByteFallback"), None
+    )
+    if fallback is None:
+        return None
+    for step in steps[:fallback]:
+        if step["type"] != "Replace" or "String" not in step["pattern"]:
+            return None
+        tokens = [
+            token.replace(step["pattern"]["String"], step["content"])
+            for token in tokens
+        ]
+    after = steps[fallback + 1 :]
+    if after:
+        if after[0]["type"] != "Fuse":
+            return None
+        after = after[1:]
+    if any(step["type"] != "Strip" for step in after):
+        return None
+
+    parts: list[str] = []
+    offsets: list[int] = []
+    position = 0
+    for is_byte, group in groupby(tokens, _is_byte_fallback_token):
+        pieces = list(group)
+        if not is_byte:
+            for token in pieces:
+                offsets.append(position)
+                parts.append(token)
+                position += len(token)
+            continue
+        byte_pieces = [bytes([int(token[3:5], 16)]) for token in pieces]
+        try:
+            text = b"".join(byte_pieces).decode("utf-8")
+        except UnicodeDecodeError:
+            # ByteFallback replaces every byte in an invalid run separately.
+            text = "\ufffd" * len(byte_pieces)
+            starts = list(range(len(byte_pieces)))
+        else:
+            starts = _utf8_token_offsets(byte_pieces, text)
+        offsets.extend(position + start for start in starts)
+        parts.append(text)
+        position += len(text)
+    text = "".join(parts)
+    for step in after:
+        content = step["content"]
+        if not content:
+            return None
+        left, right = 0, len(text)
+        for _ in range(step["start"]):
+            if text.startswith(content, left, right):
+                left += len(content)
+        for _ in range(step["stop"]):
+            if text.endswith(content, left, right):
+                right -= len(content)
+        text = text[left:right]
+        offsets = [max(0, min(start - left, len(text))) for start in offsets]
+    return text, offsets
+
+
+def _is_byte_fallback_token(token: str) -> bool:
+    return (
+        len(token) == 6
+        and token.startswith("<0x")
+        and token.endswith(">")
+        and all(char in "0123456789abcdefABCDEF" for char in token[3:5])
+    )
+
+
+def _utf8_token_offsets(pieces: list[bytes], text: str) -> list[int]:
+    raw = b"".join(pieces)
+    offsets: list[int] = []
+    byte_offset = token_start = token_index = 0
+    for char_offset, char in enumerate(text):
+        if char == "\ufffd" and not raw.startswith(b"\xef\xbf\xbd", byte_offset):
+            try:
+                raw[byte_offset : byte_offset + 4].decode("utf-8")
+            except UnicodeDecodeError as error:
+                byte_offset += error.end
+        else:
+            byte_offset += len(char.encode("utf-8"))
+        while token_index < len(pieces) and token_start < byte_offset:
+            offsets.append(char_offset)
+            token_start += len(pieces[token_index])
+            token_index += 1
+    offsets.extend([len(text)] * (len(pieces) - token_index))
+    return offsets
 
 
 def _replace_none_with_empty(tokens: list[str | None]):
@@ -63,13 +271,43 @@ _CACHED_MARKER_KEY = "_vllm_space_marker_cache"
 _NOT_CACHED = "__not_computed__"
 
 
-def _get_leading_space_marker(tokenizer: TokenizerLike) -> str | None:
-    """Read the space marker from the tokenizer's pre_tokenizer config.
+# Decoder steps that keep spaces as they are.
+_SPACE_KEEPING_DECODER_STEPS = ("ByteFallback", "Fuse")
 
-    Only Metaspace pre_tokenizers (used by SentencePiece-based models like
-    Llama, Mistral, T5) have a replacement character whose leading instance
-    gets stripped by decode(). ByteLevel (GPT-2), BertPreTokenizer (BERT),
-    and others do not have this issue.
+
+def _decoder_strips_marker(config: dict, marker: str) -> bool:
+    """Whether decode() turns the marker into a space and strips the first one.
+
+    A Prepend normalizer only describes encoding, so the decoder must undo it.
+    Only one layout is accepted, the one Llama-style tokenizer.json files
+    use: Replace(marker -> " "), then only steps that keep spaces, then
+    Strip(" ") at the start. Any other step could add or remove the space.
+    """
+    decoder = config.get("decoder") or {}
+    steps = decoder.get("decoders", [decoder])
+    if len(steps) < 2:
+        return False
+    first, *middle, last = steps
+    return (
+        first.get("type") == "Replace"
+        and (first.get("pattern") or {}).get("String") == marker
+        and first.get("content") == " "
+        and all(step.get("type") in _SPACE_KEEPING_DECODER_STEPS for step in middle)
+        and last.get("type") == "Strip"
+        and last.get("content") == " "
+        and last.get("start", 0) >= 1
+    )
+
+
+def get_leading_space_marker(tokenizer: TokenizerLike) -> str | None:
+    """Read the space marker from the tokenizer's config.
+
+    SentencePiece-based tokenizers (Llama, Mistral, T5) have a replacement
+    character whose leading instance gets stripped by decode(). Newer
+    tokenizer.json files declare it in a Metaspace pre_tokenizer; older
+    Llama-style ones in a Prepend normalizer, whose decoder turns it back
+    into a space and strips the first one. ByteLevel (GPT-2),
+    BertPreTokenizer (BERT), and others do not have this issue.
 
     Returns the marker character, or None if decode() is safe for single
     tokens.
@@ -96,6 +334,14 @@ def _get_leading_space_marker(tokenizer: TokenizerLike) -> str | None:
                 for sub in pre.get("pretokenizers", []):
                     if sub.get("type") == "Metaspace":
                         result = sub.get("replacement", "▁")
+                        break
+            if result is None:
+                norm = config.get("normalizer") or {}
+                for sub in norm.get("normalizers", [norm]):
+                    if sub.get("type") == "Prepend":
+                        marker = sub.get("prepend")
+                        if marker and _decoder_strips_marker(config, marker):
+                            result = marker
                         break
 
     setattr(tokenizer, _CACHED_MARKER_KEY, result)
@@ -160,14 +406,18 @@ def convert_ids_list_to_tokens(
     """
     if not token_ids:
         return []
-    marker = _get_leading_space_marker(tokenizer)
+    marker = get_leading_space_marker(tokenizer)
     if marker is None:
         return [tokenizer.decode([tid]) or "" for tid in token_ids]
     raw_tokens = tokenizer.convert_ids_to_tokens(token_ids)
-    return [
-        _restore_leading_spaces(raw, tokenizer.decode([tid]) or "", marker)
-        for tid, raw in zip(token_ids, raw_tokens)
-    ]
+    tokens = []
+    for tid, raw in zip(token_ids, raw_tokens):
+        token_str = tokenizer.decode([tid]) or ""
+        # An id outside the tokenizer's vocabulary has no raw piece.
+        if raw is not None:
+            token_str = _restore_leading_spaces(raw, token_str, marker)
+        tokens.append(token_str)
+    return tokens
 
 
 # Based on
@@ -230,7 +480,13 @@ def detokenize_incrementally(
             _replace_none_with_empty(new_tokens)  # type: ignore[arg-type]
     else:
         new_tokens = [""]
-    output_tokens = prev_tokens + new_tokens
+    output_token_count = len(prev_tokens) + len(new_tokens)
+    window_start = (
+        0 if is_first_iter else min(prefix_offset, read_offset, len(prev_tokens))
+    )
+    output_tokens = (
+        prev_tokens[window_start:] if window_start else prev_tokens
+    ) + new_tokens
 
     # If this is the first iteration, return all tokens.
     if is_first_iter:
@@ -241,19 +497,21 @@ def detokenize_incrementally(
     # surrounding ids.
     if tokenizer.is_fast or not tokenizer.get_added_vocab():
         prefix_text = tokenizer.convert_tokens_to_string(
-            output_tokens[prefix_offset:read_offset]
+            output_tokens[prefix_offset - window_start : read_offset - window_start]
         )
-        new_text = tokenizer.convert_tokens_to_string(output_tokens[prefix_offset:])
+        new_text = tokenizer.convert_tokens_to_string(
+            output_tokens[prefix_offset - window_start :]
+        )
     else:
         prefix_text = _convert_tokens_to_string_with_added_encoders(
             tokenizer,
-            output_tokens[prefix_offset:read_offset],
+            output_tokens[prefix_offset - window_start : read_offset - window_start],
             skip_special_tokens=skip_special_tokens,
             spaces_between_special_tokens=spaces_between_special_tokens,
         )
         new_text = _convert_tokens_to_string_with_added_encoders(
             tokenizer,
-            output_tokens[prefix_offset:],
+            output_tokens[prefix_offset - window_start :],
             skip_special_tokens=skip_special_tokens,
             spaces_between_special_tokens=spaces_between_special_tokens,
         )
@@ -266,4 +524,4 @@ def detokenize_incrementally(
         return new_tokens, "", prefix_offset, read_offset
 
     new_text = new_text[len(prefix_text) :]
-    return new_tokens, new_text, read_offset, len(output_tokens)
+    return new_tokens, new_text, read_offset, output_token_count

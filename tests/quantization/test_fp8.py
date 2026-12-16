@@ -6,6 +6,7 @@ Run `pytest tests/quantization/test_fp8.py --forked`.
 """
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -14,6 +15,7 @@ from tests.quantization.utils import (
     is_quant_method_supported,
     load_model_without_vllm_runner,
 )
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm import _custom_ops as ops
 from vllm.config import set_current_vllm_config
 from vllm.config.cache import CacheConfig
@@ -25,6 +27,7 @@ from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
 )
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.fp8 import (
     Fp8Config,
     Fp8LinearMethod,
@@ -41,6 +44,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 DEVICE_TYPE = current_platform.device_type
 
@@ -55,13 +59,105 @@ MODELS = [
 ]
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="DSV4.1 requires CUDA")
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Humming requires CUDA.")
+@pytest.mark.parametrize("block_quant", [False, True])
+def test_humming_fp8_matches_checkpoint_forward(
+    tmp_path, dist_init, workspace_init, block_quant
+):
+    """FP8 preprocessing must keep weights consistent with gate/up scales."""
+    from transformers import LlamaConfig
+
+    from vllm.config import VllmConfig
+    from vllm.model_executor.layers.quantization.utils.humming import (
+        convert_to_humming_moe_kernel_format,
+    )
+
+    LlamaConfig(
+        hidden_size=256,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        architectures=["LlamaForCausalLM"],
+    ).save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+        ),
+        kernel_config=KernelConfig(moe_backend="humming"),
+    )
+    quant_config = Fp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic" if block_quant else "static",
+        weight_block_size=[128, 128] if block_quant else None,
+    )
+    with set_current_vllm_config(config), torch.device(DEVICE_TYPE):
+
+        def create(prefix):
+            return FusedMoEFactory(
+                num_experts=2,
+                top_k=1,
+                hidden_size=256,
+                intermediate_size=256,
+                params_dtype=torch.bfloat16,
+                quant_config=quant_config,
+                prefix=prefix,
+            ).routed_experts
+
+        layer = create("humming.oracle")
+        reference = create("humming.checkpoint")
+        for parameter in layer.parameters():
+            parameter.data.fill_(1.0)
+        scale_name = "weight_scale_inv" if block_quant else "weight_scale"
+        scale = getattr(layer, f"w13_{scale_name}")
+        scale.data.copy_(
+            0.125 * 2 ** (torch.arange(scale.numel()).reshape(scale.shape) % 4)
+        )
+        reference.load_state_dict(layer.state_dict())
+        if block_quant:
+            schema: dict[str, Any] = {
+                "quant_method": "fp8",
+                "weight_block_size": [128, 128],
+            }
+        else:
+            schema = {
+                "quant_method": "compressed-tensors",
+                "format": "float-quantized",
+                "type": "float",
+                "num_bits": 8,
+                "symmetric": True,
+                "strategy": "tensor",
+            }
+        convert_to_humming_moe_kernel_format(reference, quant_config=schema)
+        reference.quant_method._init_moe_kernel(reference)
+        layer.quant_method.process_weights_after_loading(layer)
+        if block_quant:
+            assert layer.w13_weight_scale_inv is layer.w13_weight_scale
+            assert layer.w2_weight_scale_inv is layer.w2_weight_scale
+
+        inputs = torch.full((8, 256), 0.01, dtype=torch.bfloat16)
+        topk_weights = torch.ones((8, 1), dtype=torch.float32)
+        topk_ids = torch.arange(8, dtype=torch.int32).remainder(2).view(8, 1)
+        with set_forward_context(None, config, num_tokens=8):
+            actual = layer.forward_modular(inputs, topk_weights, topk_ids)
+            expected = reference.forward_modular(inputs, topk_weights, topk_ids)
+        assert torch.isfinite(actual).all()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="DSV4.1 requires CUDA or ROCm"
+)
 @pytest.mark.parametrize("tp_rank", [0, 1])
 @pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu])
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
 def test_deepseek_v41_mxfp8_scale_loading(
-    dist_init, default_vllm_config, monkeypatch, tp_rank, scale_dtype
+    default_vllm_config, monkeypatch, tmp_path, tp_rank, scale_dtype
 ):
     """Expand linear scales before TP slicing, including padded shared experts."""
+    from transformers import LlamaConfig
+
     from vllm.model_executor.layers import linear as linear_module
     from vllm.model_executor.layers.linear import (
         ColumnParallelLinear,
@@ -71,25 +167,35 @@ def test_deepseek_v41_mxfp8_scale_loading(
     from vllm.models.deepseek_v41 import quant_config as quant_module
     from vllm.models.deepseek_v41.nvidia import model as model_module
 
-    default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+    default_vllm_config.model_config = ModelConfig(
+        model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+    )
     quant_config = quant_module.DeepseekV4FP8Config(
         is_checkpoint_fp8_serialized=True, weight_block_size=[32, 32]
     )
     quant_config._resolved_expert_dtype = "fp4"
     for module in (model_module, linear_module):
         monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 2)
-        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: tp_rank)
-    tp_args = dict(quant_config=quant_config, bias=False)
+    monkeypatch.setattr(
+        linear_module, "get_tensor_model_parallel_rank", lambda: tp_rank
+    )
     block = torch.nn.Module()
     block.attn = torch.nn.Module()
-    block.attn.wq_b = ColumnParallelLinear(128, 128, **tp_args)
-    block.attn.fused_wqa_wkv = MergedColumnParallelLinear(128, [128, 64], **tp_args)
+    block.attn.wq_b = ColumnParallelLinear(
+        128, 128, quant_config=quant_config, bias=False
+    )
+    block.attn.fused_wqa_wkv = MergedColumnParallelLinear(
+        128, [128, 64], quant_config=quant_config, bias=False
+    )
     block.ffn = torch.nn.Module()
     block.ffn.shared_experts = torch.nn.Module()
     block.ffn.shared_experts.gate_up_proj = MergedColumnParallelLinear(
-        128, [128, 128], **tp_args
+        128, [128, 128], quant_config=quant_config, bias=False
     )
-    block.ffn.shared_experts.down_proj = RowParallelLinear(128, 128, **tp_args)
+    block.ffn.shared_experts.down_proj = RowParallelLinear(
+        128, 128, quant_config=quant_config, bias=False
+    )
     block.ffn.experts = torch.nn.Module()
     block.ffn.experts.register_parameter(
         "weight_scale", torch.nn.Parameter(torch.empty(3, 4, dtype=torch.uint8), False)
@@ -111,9 +217,11 @@ def test_deepseek_v41_mxfp8_scale_loading(
     model.config = SimpleNamespace(num_attention_heads=2)
     model.quant_config = quant_config
     model.use_sequence_parallel = False
-    model.get_expert_mapping = lambda: [
-        ("experts.weight_scale", "experts.0.w1.weight_scale", 0, "w1")
-    ]
+    monkeypatch.setattr(
+        model,
+        "get_expert_mapping",
+        lambda: [("experts.weight_scale", "experts.0.w1.weight_scale", 0, "w1")],
+    )
 
     checkpoints = [
         ("attn.wq_b", "attn.wq_b", 128, 128, 0, None),
@@ -190,7 +298,9 @@ def test_deepseek_v41_mxfp8_scale_loading(
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="DSV4.1 requires CUDA")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="DSV4.1 requires CUDA or ROCm"
+)
 @pytest.mark.parametrize(
     "weight_block_size,expert_dtype,scale_name",
     [
@@ -202,16 +312,19 @@ def test_deepseek_v41_mxfp8_scale_loading(
 def test_deepseek_v41_vl_mapper_routes_linear_scales(
     weight_block_size, expert_dtype, scale_name
 ):
-    """The VL wrapper must map ``.scale`` keys to the parameter the linear
+    """The VL wrapper must map `.scale` keys to the parameter the linear
     quant method registers, as the text model does. A hardcoded
-    ``weight_scale_inv`` raised KeyError for native MXFP8 checkpoints."""
+    `weight_scale_inv` raised KeyError for native MXFP8 checkpoints."""
     from vllm.models.deepseek_v41.nvidia import model as model_module
     from vllm.models.deepseek_v41.nvidia import vl_model as vl_module
 
     vllm_config = SimpleNamespace(
         quant_config=SimpleNamespace(weight_block_size=weight_block_size)
     )
-    resolved = model_module._linear_scale_param_name(vllm_config, expert_dtype)
+    resolved = model_module._linear_scale_param_name(
+        vllm_config,
+        expert_dtype,
+    )
     assert resolved == scale_name
 
     mapper = vl_module._make_deepseek_v4_vl_weights_mapper(expert_dtype, resolved)
@@ -229,9 +342,9 @@ def test_deepseek_v41_vl_mapper_routes_linear_scales(
 
 
 def test_deepseek_v41_vl_exposes_quant_mappings_on_class():
-    """``configure_quant_config`` reads both mappings off the class, before
-    ``__init__`` builds the instance mapper. Without them a Quark config's
-    per-layer keys never match this wrapper's ``language_model.``-rooted
+    """`configure_quant_config` reads both mappings off the class, before
+    `__init__` builds the instance mapper. Without them a Quark config's
+    per-layer keys never match this wrapper's `language_model.`-rooted
     prefixes and every attention shard falls back to the global spec."""
     from vllm.models.deepseek_v41.amd.vl_model import DeepseekV41ForCausalLM
 
@@ -243,8 +356,8 @@ def test_deepseek_v41_vl_exposes_quant_mappings_on_class():
 
 
 def test_deepseek_v41_engram_scale_accepts_quark_name():
-    """Quark exports name the engram scale ``embed.weight_scale``; the
-    ``\\.scale$`` rules only match a literal ``.scale`` suffix, so without an
+    """Quark exports name the engram scale `embed.weight_scale`; the
+    `\\.scale$` rules only match a literal `.scale` suffix, so without an
     explicit rule the tensor is never routed and loading fails."""
     from vllm.models.deepseek_v41.amd import model as model_module
 
@@ -266,7 +379,7 @@ def test_deepseek_v41_engram_scale_accepts_quark_name():
 
 
 def test_deepseek_v41_declines_quark_configs():
-    """``from_config`` rewrites a Quark config into a single global FP8 scheme,
+    """`from_config` rewrites a Quark config into a single global FP8 scheme,
     which would discard the per-layer specs of a mixed-precision export (MXFP4
     experts + 2-D block MXFP8 attention in DeepSeek-V4.1-Flash). QuarkConfig
     knows how to dispatch each scheme, so it must handle every Quark export."""
@@ -305,6 +418,84 @@ def test_deepseek_v41_declines_quark_configs():
         )
         is None
     )
+
+
+_DSV41_NVFP4 = {
+    "moe_quant_algo": "NVFP4",
+    "ignore": ["*.attn.*", "*.ffn.shared_experts.*", "head", "mtp.*"],
+}
+_DSV4_NVFP4_DSPARK = {
+    "moe_quant_algo": "NVFP4",
+    "ignore": ["*.attn.*", "*.ffn.shared_experts.*", "head"],
+}
+
+
+@pytest.mark.parametrize(
+    ("ckpt_quant_cfg", "prefix", "expected"),
+    [
+        pytest.param(_DSV41_NVFP4, "model.layers.1.ffn.experts", "nvfp4", id="target"),
+        pytest.param(
+            _DSV41_NVFP4,
+            "language_model.model.layers.0.ffn.experts",
+            "nvfp4",
+            id="target-vl-prefix",
+        ),
+        pytest.param(
+            _DSV41_NVFP4, "model.layers.40.ffn.experts", "mxfp4", id="ignored-mtp0"
+        ),
+        pytest.param(
+            _DSV41_NVFP4, "model.layers.42.ffn.experts", "mxfp4", id="ignored-mtp2"
+        ),
+        pytest.param(
+            _DSV4_NVFP4_DSPARK,
+            "model.layers.41.ffn.experts",
+            "nvfp4",
+            id="quantized-mtp1",
+        ),
+        pytest.param(
+            {"moe_quant_algo": "NVFP4"},
+            "model.layers.40.ffn.experts",
+            "nvfp4",
+            id="no-ignore-list",
+        ),
+        pytest.param({}, "model.layers.1.ffn.experts", "mxfp4", id="not-nvfp4"),
+    ],
+)
+def test_deepseek_v41_nvfp4_export_keeps_ignored_experts_mxfp4(
+    monkeypatch, ckpt_quant_cfg, prefix, expected
+):
+    """NVFP4 exports keep the routed experts they `ignore` in MXFP4, e.g. the
+    bundled DSpark draft (`mtp.*`, built as `layers.{40 + k}`) of
+    DeepSeek-V4.1-Flash-NVFP4. The ignore list is read from the checkpoint
+    passed to `from_config`: the current hf_config below carries none."""
+    import vllm.model_executor.layers.quantization.modelopt as modelopt
+    import vllm.models.deepseek_v41.quant_config as dsv41_qc
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+    hf_config = SimpleNamespace(
+        expert_dtype="fp4",
+        quantization_config={"moe_quant_algo": ckpt_quant_cfg.get("moe_quant_algo")},
+    )
+    model_config = SimpleNamespace(
+        hf_config=hf_config, hf_text_config=SimpleNamespace(num_hidden_layers=40)
+    )
+    monkeypatch.setattr(
+        dsv41_qc,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(model_config=model_config),
+    )
+    # The MXFP4 experts' method is built by `_mxfp4_moe_method`, which picks
+    # the platform's class; stub the builder rather than one class.
+    monkeypatch.setattr(dsv41_qc, "_mxfp4_moe_method", lambda moe_config: "mxfp4")
+    monkeypatch.setattr(modelopt, "ModelOptNvFp4FusedMoE", lambda **kwargs: "nvfp4")
+
+    config = dsv41_qc.DeepseekV4FP8Config.from_config(
+        {"quant_method": "fp8", "activation_scheme": "dynamic", **ckpt_quant_cfg}
+    )
+    monkeypatch.setattr(config, "_get_nvfp4_config", lambda: None)
+    layer = RoutedExperts.__new__(RoutedExperts)
+    layer.moe_config = None
+    assert config.get_quant_method(layer, prefix) == expected
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="DeepGEMM requires CUDA")
@@ -373,7 +564,7 @@ def test_deepgemm_mxfp8_preserves_weight_and_scale_values(
 @pytest.mark.parametrize("config_source", ["deepseek", "mxfp8"])
 @pytest.mark.parametrize("num_tokens", [1, 7, 128])
 def test_mxfp8_bmm_loads_and_projects_grouped_weights(
-    dist_init, default_vllm_config, prequantized, config_source, num_tokens
+    dist_init, default_vllm_config, monkeypatch, prequantized, config_source, num_tokens
 ):
     """BMM metadata set after construction selects grouped weight processing."""
     from vllm.model_executor.kernels.linear.mxfp8.deep_gemm import (
@@ -398,10 +589,11 @@ def test_mxfp8_bmm_loads_and_projects_grouped_weights(
         pytest.skip("DeepGEMM MXFP8 BMM requires Blackwell")
 
     default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
-    quant_config = DeepseekV4FP8Config(
+    deepseek_config = DeepseekV4FP8Config(
         is_checkpoint_fp8_serialized=True, weight_block_size=[32, 32]
     )
-    quant_config._resolved_expert_dtype = "fp4"
+    deepseek_config._resolved_expert_dtype = "fp4"
+    quant_config: QuantizationConfig = deepseek_config
     if config_source == "mxfp8":
         quant_config = get_quantization_config("mxfp8").from_config(
             {"quant_method": "mxfp8"}
@@ -432,7 +624,7 @@ def test_mxfp8_bmm_loads_and_projects_grouped_weights(
     model.config = SimpleNamespace(num_attention_heads=2)
     model.quant_config = quant_config
     model.use_sequence_parallel = False
-    model.get_expert_mapping = lambda: []
+    monkeypatch.setattr(model, "get_expert_mapping", lambda: [])
     model.load_weights(
         [
             ("layers.0.attn.wo_a.weight", weight),
@@ -443,6 +635,7 @@ def test_mxfp8_bmm_loads_and_projects_grouped_weights(
         weight.float().reshape(8, 32, 16, 32)
         * torch.exp2(scales.float() - 127)[:, None, :, None]
     ).reshape(2, 128, 512)
+    assert isinstance(linear.quant_method, ModelOptLinearMethod)
     linear.quant_method.process_weights_after_loading(linear)
     linear.quant_method.process_weights_after_loading(linear)
     assert isinstance(linear.quant_method.kernel, DeepGemmMxfp8BmmLinearKernel)
@@ -566,14 +759,15 @@ def test_static_fp8_moe_input_scales_remain_scalar() -> None:
 )
 @pytest.mark.parametrize("model_id", MODELS)
 @pytest.mark.parametrize(
-    "force_marlin", [True, False] if current_platform.is_cuda() else [False]
+    "linear_backend",
+    ["auto", "marlin", "humming"] if current_platform.is_cuda() else ["auto"],
 )
 @pytest.mark.parametrize(
     "use_rocm_aiter", [True, False] if current_platform.is_rocm() else [False]
 )
 def test_model_load_and_run(
     model_id: str,
-    force_marlin: bool,
+    linear_backend: str,
     use_rocm_aiter: bool,
     monkeypatch,
     dist_init,
@@ -583,8 +777,8 @@ def test_model_load_and_run(
         monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
 
     kernel_config = KernelConfig(
-        linear_backend="marlin" if force_marlin else "auto",
-        moe_backend="marlin" if force_marlin else "auto",
+        linear_backend=linear_backend,
+        moe_backend="marlin" if linear_backend == "marlin" else "auto",
     )
     model, vllm_config = load_model_without_vllm_runner(
         model_id,
@@ -682,11 +876,20 @@ def test_scaled_fp8_quant(dtype) -> None:
     )
 
 
-@pytest.mark.skipif(
-    current_platform.is_fp8_fnuz(),
-    reason="FP8 e4m3fn weight reloading is not supported on e4m3fnuz platforms",
+@pytest.mark.parametrize(
+    "method_cls",
+    [
+        Fp8LinearMethod,
+        pytest.param(
+            Fp8MoEMethod,
+            marks=pytest.mark.skipif(
+                current_platform.is_fp8_fnuz(),
+                reason="Fp8MoEMethod weight reloading is not supported on "
+                "e4m3fnuz platforms",
+            ),
+        ),
+    ],
 )
-@pytest.mark.parametrize("method_cls", [Fp8LinearMethod, Fp8MoEMethod])
 # FP8 weight reloading does not support online quantization
 @pytest.mark.parametrize("weight_block_size", [None, [128, 128]])
 # any postprocessing that is applied to the weights such as padding and repacking
@@ -694,12 +897,13 @@ def test_scaled_fp8_quant(dtype) -> None:
 #
 # this is the case for marlin as well as per-tensor Fp8MoEMethod
 @pytest.mark.parametrize("use_marlin", [False])  # skip True
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
 def test_fp8_reloading(
     default_vllm_config,
     method_cls,
     weight_block_size,
     use_marlin,
-    dist_init,
     monkeypatch,
 ):
     # NOTE(rob): this test fails when using DeepGEMM because the
@@ -777,6 +981,88 @@ def test_fp8_reloading(
     method.process_weights_after_loading(layer)
 
 
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU block-FP8 linear.")
+@pytest.mark.parametrize("batch_invariant", [False, True])
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_xpu_block_fp8_linear_activation_scale_fmt(
+    default_vllm_config, batch_invariant, monkeypatch
+):
+    """XPU block-FP8 linears (Triton under VLLM_BATCH_INVARIANT) quantize
+    activations with power-of-two scales only for `scale_fmt: "ue8m0"`."""
+    from vllm.model_executor.kernels.linear.fp8.triton import (
+        TritonFp8BlockLinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.fp8.xpu import (
+        XPUFp8BlockLinearKernel,
+    )
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", str(int(batch_invariant)))
+    # The W8A8 kernel, also on XPUs whose default is weight-only FP8.
+    default_vllm_config.kernel_config.linear_backend = "xpu"
+    default_vllm_config.model_config = ModelConfig()
+    # Block-FP8 models enable it through has_blocked_weights().
+    default_vllm_config.compilation_config.custom_ops.append("+quant_fp8")
+    kernel_cls = (
+        TritonFp8BlockLinearKernel if batch_invariant else XPUFp8BlockLinearKernel
+    )
+    torch.manual_seed(0)
+    m, n, k = 8, 256, 256
+    fp8_dtype = current_platform.fp8_dtype()
+    fp8_max = torch.finfo(fp8_dtype).max
+    x = torch.randn(m, k, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    weight = torch.randn(n, k, device=DEVICE_TYPE).to(fp8_dtype)
+    weight_scale = torch.rand(n // 128, k // 128, device=DEVICE_TYPE) / 64
+    w_dq = weight.float() * weight_scale.repeat_interleave(128, 0).repeat_interleave(
+        128, 1
+    )
+
+    def expected_scale(ue8m0: bool) -> torch.Tensor:
+        scale = x.float().view(m, k // 128, 128).abs().amax(dim=-1) / fp8_max
+        return torch.exp2(torch.ceil(torch.log2(scale))) if ue8m0 else scale
+
+    for scale_fmt in (None, "ue8m0"):
+        quant_config = Fp8Config.from_config(
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [128, 128],
+                "scale_fmt": scale_fmt,
+            }
+        )
+        layer = torch.nn.Module()
+        # As the model loader does, so that the linear outputs bf16.
+        with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE_TYPE):
+            method = Fp8LinearMethod(quant_config)
+            method.create_weights(
+                layer=layer,
+                input_size_per_partition=k,
+                output_partition_sizes=[n],
+                input_size=k,
+                output_size=n,
+                params_dtype=torch.bfloat16,
+                weight_loader=default_weight_loader,
+            )
+        quant_fp8 = method.fp8_linear.quant_fp8
+        assert type(method.fp8_linear) is kernel_cls
+        assert quant_fp8._forward_method == quant_fp8.forward_xpu
+        layer.weight.data.copy_(weight)
+        layer.weight_scale_inv.data.copy_(weight_scale)
+        method.process_weights_after_loading(layer)
+
+        out = method.apply(layer, x)
+
+        # Same quantization as apply(); fp8 rounding itself is covered by
+        # tests/kernels/quantization/test_fp8_quant_group.py.
+        q, scale = quant_fp8(x)
+        expected = expected_scale(ue8m0=scale_fmt == "ue8m0")
+        torch.testing.assert_close(scale, expected, atol=0, rtol=0)
+        x_dq = q.float().view(m, k // 128, 128) * expected.unsqueeze(-1)
+        ref = (x_dq.view(m, k) @ w_dq.T).to(torch.bfloat16)
+        # atol ~ 2 bf16 ulps of the output.
+        torch.testing.assert_close(out, ref, atol=1e-3, rtol=1.6e-2)
+
+
 def test_kv_cache_scale_sync_to_host_copies():
     """Test device-to-host sync of the k/v quantization scales, for both the
     checkpoint-load and runtime-calc paths that produce them.
@@ -821,3 +1107,48 @@ def test_kv_cache_dtype_skip_layers(monkeypatch, dist_init, workspace_init):
     for i, layer in enumerate(model.model.decoder.layers):
         expected = "auto" if str(i) in ["0", "2"] else "fp8"
         assert layer.self_attn.attn.kv_cache_dtype == expected
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="NVFP4 KV cache requires SM100.",
+)
+@pytest.mark.parametrize(
+    ("recipe", "full_attention_dtype"),
+    [("nvfp4_swa_fp8", "nvfp4"), ("nvfp4_4over6_swa_fp8", "nvfp4_4over6")],
+)
+@pytest.mark.parametrize(
+    ("skip_layers", "sliding_window_dtype"), [([], "fp8"), (["0"], "auto")]
+)
+def test_kv_cache_dtype_recipe(
+    recipe,
+    full_attention_dtype,
+    skip_layers,
+    sliding_window_dtype,
+    monkeypatch,
+    dist_init,
+    workspace_init,
+):
+    """A recipe stores sliding-window layers in FP8 and full-attention layers in
+    its NVFP4 variant; skip layers keep the model dtype."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    model, _ = load_model_without_vllm_runner(
+        "hmellor/tiny-random-LlamaForCausalLM",
+        model_config_kwargs={
+            "hf_overrides": {
+                "layer_types": ["sliding_attention", "full_attention"],
+                "sliding_window": 16,
+            }
+        },
+        vllm_config_kwargs={
+            "cache_config": CacheConfig(
+                cache_dtype=recipe, kv_cache_dtype_skip_layers=skip_layers
+            )
+        },
+    )
+    sliding_layer, full_layer = (layer.self_attn.attn for layer in model.model.layers)
+    assert sliding_layer.sliding_window == 16
+    assert sliding_layer.kv_cache_dtype == sliding_window_dtype
+    assert full_layer.sliding_window is None
+    assert full_layer.kv_cache_dtype == full_attention_dtype

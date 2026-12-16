@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Callable
 from typing import Literal
 
 import numpy as np
@@ -83,15 +84,10 @@ class GPUWatermarkSampler(Sampler):
             )
 
         temperatures = self.sampling_states.temperature.gpu[expanded_idx_mapping]
-        needs_mixed_sampling = repeated_contexts is not None or not np.all(enabled)
-        skip_mask = None
-        if needs_mixed_sampling:
-            watermarking = self.watermarking.gpu[expanded_idx_mapping] & (
-                temperatures != 0
-            )
-            if repeated_contexts is not None:
-                watermarking &= ~repeated_contexts
-            skip_mask = ~watermarking
+        watermarking = self.watermarking.gpu[expanded_idx_mapping] & (temperatures != 0)
+        skip_mask = ~watermarking | (contexts < 0).any(dim=-1)
+        if repeated_contexts is not None:
+            skip_mask |= repeated_contexts
 
         random_sampler = RandomSampler(
             expanded_idx_mapping=expanded_idx_mapping,
@@ -108,19 +104,80 @@ class GPUWatermarkSampler(Sampler):
         )
         sampled = output.token_ids
         output_logits = output.logits
-        sampled = torch.where(
-            temperatures == 0,
-            processed_logits.argmax(dim=-1),
-            sampled,
-        )
+        # Expanded rows each copy a request's temperature, so checking the
+        # request temperatures covers all expanded rows
+        if self.sampling_states.any_greedy(idx_mapping_np):
+            sampled = torch.where(
+                temperatures == 0,
+                processed_logits.argmax(dim=-1),
+                sampled,
+            )
         return sampled, output_logits
+
+    def set_watermarked_sample_as_argmax(
+        self,
+        processed_logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        pos: torch.Tensor,
+        draft_sampled: torch.Tensor,
+        expanded_local_pos: torch.Tensor,
+    ) -> tuple[torch.Tensor, Callable[[], None] | None]:
+        """+inf at the watermarked sample plus temperature 0 makes the greedy
+        rejection path accept only that sample. Call the returned restore after
+        `rejection_sample`: `processed_logits` can be the raw logits, which
+        `_verify_in_chunks` reads later.
+        """
+        temperature = self.sampling_states.temperature.gpu
+        enabled = self.watermarking.np[idx_mapping_np] & (
+            self.sampling_states.temperature.np[idx_mapping_np] != 0
+        )
+        if not np.any(enabled):
+            return temperature, None
+
+        contexts = self._get_contexts(
+            expanded_idx_mapping, expanded_local_pos, draft_sampled
+        )
+        watermarking = self.watermarking.gpu[expanded_idx_mapping] & (
+            temperature[expanded_idx_mapping] != 0
+        )
+        skip_mask = ~watermarking | (contexts < 0).any(dim=-1)
+        if self.deduplicate_contexts != "none":
+            skip_mask |= self._get_repeated_contexts(
+                expanded_idx_mapping, contexts, expanded_local_pos
+            )
+        random_sampler = RandomSampler(
+            expanded_idx_mapping=expanded_idx_mapping,
+            temperatures=temperature,
+            seeds=self.sampling_states.seeds.gpu,
+            positions=pos,
+            use_fp64=self.use_fp64_gumbel,
+        )
+        sampled = self.watermarker.sample(
+            processed_logits,
+            contexts,
+            random_sampler,
+            skip_mask=skip_mask,
+        ).token_ids.unsqueeze(-1)
+        original = processed_logits.gather(1, sampled)
+        processed_logits.scatter_(
+            1, sampled, torch.where(watermarking.unsqueeze(-1), float("inf"), original)
+        )
+
+        def restore() -> None:
+            processed_logits.scatter_(1, sampled, original)
+
+        return torch.where(
+            self.watermarking.gpu & (temperature != 0), 0.0, temperature
+        ), restore
 
     def _get_repeated_contexts(
         self,
         expanded_idx_mapping: torch.Tensor,
         contexts: torch.Tensor,
+        expanded_local_pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return repeated_context_mask(
+        repeated = repeated_context_mask(
             self.req_states.all_token_ids.gpu,
             expanded_idx_mapping,
             self.req_states.prompt_len.gpu,
@@ -128,8 +185,16 @@ class GPUWatermarkSampler(Sampler):
             contexts,
             self.deduplicate_contexts_max_history,
             include_prompt=self.deduplicate_contexts == "all",
-            skip_partial_context=self.deduplicate_contexts == "all",
+            skip_partial_context=(
+                self.deduplicate_contexts == "all" and expanded_local_pos is None
+            ),
+            history_offsets=expanded_local_pos,
+            local_positions=expanded_local_pos,
+            num_speculative_steps=(
+                self.num_speculative_tokens if expanded_local_pos is not None else 0
+            ),
         )
+        return repeated
 
     def _get_contexts(
         self,
@@ -139,9 +204,9 @@ class GPUWatermarkSampler(Sampler):
     ) -> torch.Tensor:
         """Build contexts for flattened verification rows.
 
-        With committed tokens ``[10, 11]``, drafts ``[20, 21]``, and width 2,
-        local positions ``[0, 1, 2]`` use contexts ``[10, 11]``, ``[11, 20]``,
-        and ``[20, 21]``. The first verification row precedes the first draft.
+        With committed tokens `[10, 11]`, drafts `[20, 21]`, and width 2,
+        local positions `[0, 1, 2]` use contexts `[10, 11]`, `[11, 20]`,
+        and `[20, 21]`. The first verification row precedes the first draft.
         """
         context_width = self.watermarker.context_width
         req_indices = expanded_idx_mapping.to(torch.int64)
