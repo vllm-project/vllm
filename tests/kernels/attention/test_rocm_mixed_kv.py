@@ -67,12 +67,15 @@ def _unpack_tq4(
 @pytest.mark.skipif(
     not torch.version.hip or not torch.cuda.is_available(), reason="ROCm MixedKV"
 )
-@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize(("head_dim", "gqa_ratio"), [(128, 4), (128, 8), (256, 4)])
 @pytest.mark.parametrize("selected_pages", [(), (2, 3), (1, 2, 3, 4)])
-def test_mixed_attention_matches_reconstructed_cache(head_dim, selected_pages):
+def test_mixed_attention_matches_reconstructed_cache(
+    head_dim, gqa_ratio, selected_pages
+):
     device = torch.device("cuda")
     torch.manual_seed(12)
-    num_blocks, page_size, kv_heads, query_heads = 5, 16, 2, 8
+    num_blocks, page_size, kv_heads = 5, 16, 2
+    query_heads = kv_heads * gqa_ratio
     slots = torch.arange(page_size, num_blocks * page_size, device=device)
     shape = (slots.numel(), kv_heads, head_dim)
     keys = torch.randn(shape, device=device, dtype=torch.bfloat16)
@@ -137,6 +140,7 @@ def test_mixed_attention_matches_reconstructed_cache(head_dim, selected_pages):
         reference_v[block] = native_kv[1][slot]
 
     expected = torch.zeros_like(query)
+    expected_lse = query.new_empty(query.shape[:2], dtype=torch.float32)
     for batch, (start, end, length) in enumerate([(0, 1, 21), (1, 7, 35)]):
         k = reference_k[table[batch]].flatten(0, 1)[:length]
         v = reference_v[table[batch]].flatten(0, 1)[:length]
@@ -145,7 +149,9 @@ def test_mixed_attention_matches_reconstructed_cache(head_dim, selected_pages):
         logits = torch.einsum("qhd,khd->hqk", query[start:end].float(), k) * scale
         q_positions = torch.arange(length - (end - start), length, device=device)
         mask = torch.arange(length, device=device) > q_positions[:, None]
-        weights = logits.masked_fill(mask, -torch.inf).softmax(dim=-1)
+        logits = logits.masked_fill(mask, -torch.inf)
+        expected_lse[start:end] = logits.logsumexp(dim=-1).transpose(0, 1)
+        weights = logits.softmax(dim=-1)
         expected[start:end] = torch.einsum("hqk,khd->qhd", weights, v)
 
     args = (
@@ -161,6 +167,33 @@ def test_mixed_attention_matches_reconstructed_cache(head_dim, selected_pages):
         scale,
     )
     fused = fused_attention(*args, num_splits=4, block_kv=8, query_tile_tokens=3)
+    if head_dim == 128 and torch.cuda.get_device_properties(
+        device
+    ).gcnArchName.startswith("gfx1201"):
+        decode_queries = query[[0, 6]].contiguous()
+        decode_offsets = torch.arange(3, dtype=torch.int32, device=device)
+        lse = torch.empty_like(expected_lse[:2])
+        grouped = fused_attention(
+            decode_queries,
+            *args[1:5],
+            decode_offsets,
+            *args[6:],
+            num_splits=4,
+            lse=lse,
+            grouped_k4v4=True,
+        )
+        torch.testing.assert_close(grouped, expected[[0, 6]], atol=0.008, rtol=0.016)
+        torch.testing.assert_close(lse, expected_lse[[0, 6]], atol=0.008, rtol=0)
+        tiled = fused_attention(
+            decode_queries,
+            *args[1:5],
+            decode_offsets,
+            *args[6:],
+            num_splits=4,
+            query_tile_tokens=1,
+            grouped_k4v4=True,
+        )
+        torch.testing.assert_close(tiled, grouped, atol=0, rtol=0)
     if not selected_pages:
         packed_args = (query, packed, None, None, *args[4:])
         predicted = fused_attention(*packed_args, num_splits=4)

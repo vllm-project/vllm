@@ -297,6 +297,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
                     md.seq_lens[:r],
                     md.max_seq_len,
                     layer,
+                    decode_step=t == r,
                 )
             self._restore(q[t:], cache, out[t:], md, layer, r, t)
         elif mode == "restore":
@@ -311,6 +312,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
                 md.seq_lens,
                 md.max_seq_len,
                 layer,
+                decode_step=md.max_query_len == 1 and n == md.seq_lens.numel(),
             )
         return output
 
@@ -324,6 +326,8 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
         seq_lens,
         max_seq_len,
         layer,
+        *,
+        decode_step: bool = False,
     ) -> None:
         fused_attention(
             query,
@@ -340,6 +344,13 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
             output=out,
             block_kv=4 if max_seq_len <= 1024 else 8,
             query_tile_tokens=FUSED_QUERY_TILE,
+            grouped_k4v4=(
+                decode_step
+                and self.head_size == 128
+                and self.num_kv_groups in (4, 8)
+                and query.shape[0] >= 4
+                and max_seq_len >= 2048
+            ),
         )
 
     def _restore(self, query, cache, out, md, layer, requests, tokens) -> None:

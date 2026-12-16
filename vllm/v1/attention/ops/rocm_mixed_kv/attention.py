@@ -94,9 +94,14 @@ def fused_attention(
     lse: torch.Tensor | None = None,
     block_kv: int = 4,
     query_tile_tokens: int | None = None,
+    grouped_k4v4: bool = False,
 ) -> torch.Tensor:
     """Attend in original positions to ragged suffixes of batched sequences."""
-    rows, causal_lengths = _query_rows(query, query_start_loc, seq_lens)
+    if grouped_k4v4:
+        # The eager caller has already established one query per request.
+        rows, causal_lengths = None, seq_lens
+    else:
+        rows, causal_lengths = _query_rows(query, query_start_loc, seq_lens)
     if output is None:
         output = torch.empty_like(query)
     tile_tokens = query_tile_tokens or query.shape[0]
@@ -107,7 +112,7 @@ def fused_attention(
         triton_turboquant_decode_attention(
             query[tile],
             packed_cache,
-            block_table,
+            block_table[tile] if grouped_k4v4 else block_table,
             causal_lengths[tile],
             rotation.T,
             centroids,
@@ -120,12 +125,15 @@ def fused_attention(
             max_num_kv_splits=num_splits,
             native_kv=native_kv,
             native_slot_by_block=native_slot_by_block,
-            block_table_rows=rows[tile],
+            block_table_rows=rows[tile] if rows is not None else None,
             output_buf=output[tile],
             mid_o_buf=mid_o,
             lse_buf=lse,
             block_kv=block_kv,
+            grouped_k4v4=grouped_k4v4,
         )
+    if grouped_k4v4:
+        return output
     # The shared reducer only expects nonempty decode rows. Mask graph padding.
     return output.masked_fill_(causal_lengths[:, None, None] == 0, 0)
 
