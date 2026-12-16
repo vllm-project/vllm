@@ -972,8 +972,19 @@ def _get_fs_type(files: list[str]) -> str:
         return ""
 
 
+class _CheckpointPrefetch(threading.Thread):
+    def __init__(self, target: Callable[[], None]) -> None:
+        super().__init__(target=target, daemon=True)
+        self.stop_event = threading.Event()
+
+    def stop(self) -> None:
+        """Request cancellation after the current block on each reader."""
+        self.stop_event.set()
+
+
 def _prefetch_checkpoint(
     file_path: str,
+    stop_event: threading.Event,
     block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
 ) -> None:
     """Prefetch a checkpoint file into the OS page cache.
@@ -984,8 +995,10 @@ def _prefetch_checkpoint(
     if block_size < 1:
         raise ValueError("safetensors prefetch block size must be >= 1")
 
+    if stop_event.is_set():
+        return
     with open(file_path, "rb") as f:
-        while f.read(block_size):
+        while not stop_event.is_set() and f.read(block_size):
             pass
 
 
@@ -1030,8 +1043,8 @@ def _prefetch_all_checkpoints(
     sorted_files: list[str],
     num_prefetch_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
     block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
-) -> None:
-    """Start prefetching checkpoint files into page cache in a background thread."""
+) -> _CheckpointPrefetch:
+    """Start prefetching and return a thread callers can stop and join."""
     if num_prefetch_threads < 1:
         raise ValueError("safetensors prefetch num threads must be >= 1")
     if block_size < 1:
@@ -1060,8 +1073,10 @@ def _prefetch_all_checkpoints(
             nonlocal completed, next_log_pct
             try:
                 await loop.run_in_executor(
-                    executor, _prefetch_checkpoint, path, block_size
+                    executor, _prefetch_checkpoint, path, thread.stop_event, block_size
                 )
+                if thread.stop_event.is_set():
+                    return
                 completed += 1
                 if total_for_rank > 0 and next_log_pct <= 100:
                     pct = 100 * completed / total_for_rank
@@ -1100,7 +1115,9 @@ def _prefetch_all_checkpoints(
         num_prefetch_threads,
         block_size,
     )
-    threading.Thread(target=_run_prefetch, daemon=True).start()
+    thread = _CheckpointPrefetch(_run_prefetch)
+    thread.start()
+    return thread
 
 
 def safetensors_weights_iterator(
