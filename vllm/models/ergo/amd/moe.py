@@ -3,6 +3,7 @@
 """Ergo feed-forward layers: the dense ReLU² MLP and the MoE with a per-expert
 output RMSNorm before the top-k sum, plus a shared expert."""
 
+import copy
 from collections.abc import Iterable
 from dataclasses import replace
 
@@ -12,6 +13,7 @@ from torch import nn
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config import VllmConfig
 from vllm.config.quantization import user_activation_override
+from vllm.distributed import get_ep_group
 from vllm.distributed.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -25,6 +27,9 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedScaleMode,
 )
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import (
+    mxfp4_w4a16_moe_quant_config,
+)
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
@@ -39,6 +44,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
 )
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
@@ -49,11 +55,12 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
-from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 from vllm.utils.torch_utils import aux_stream
@@ -70,6 +77,14 @@ from .ops.moe import (
 )
 
 logger = init_logger(__name__)
+
+
+class _ErgoMxfp4MoEMethod(Mxfp4MoEMethod):
+    def get_fused_moe_quant_config(self, layer: RoutedExperts):
+        # The kernel takes BF16 inputs and quantizes them to MXFP8 internally.
+        return mxfp4_w4a16_moe_quant_config(
+            w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale
+        )
 
 
 def non_expert_linear_quant_config(
@@ -138,6 +153,9 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
     """AITER MXFP4 experts handing one unweighted GEMM2 row per route to the
     post-GEMM2 hook."""
 
+    rank_local: AkrExperts | None = None
+    eps: float
+
     def apply(
         self,
         output: torch.Tensor,
@@ -157,6 +175,14 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
         apply_router_weight_on_input: bool,
     ):
         num_tokens, top_k = topk_ids.shape
+        akr = self.rank_local
+        if akr is not None and num_tokens:
+            if apply_router_weight_on_input or not self._splits_routes(
+                hidden_states, a1q_scale, expert_tokens_meta
+            ):
+                raise ValueError("Ergo MXFP8 requires unpadded BF16 expert inputs.")
+            akr(hidden_states, None, topk_weights, topk_ids, self.eps, out=output)
+            return
         if not self._uses_post_gemm2_hook(num_tokens):
             return super().apply(
                 output,
@@ -287,19 +313,31 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self.n_physical_experts = num_experts + self.n_redundant_experts
         self.top_k = config.num_experts_per_tok
         self.routed_scaling_factor = config.moe_routed_scaling_factor or 1.0
-        # The stock experts run BF16 activations, the higher-precision fallback
-        # of MXFP8 (`oracle.mxfp4`); the amd_kernels routes and the monokernel
-        # run MXFP8.
-        if user_activation_override("moe", vllm_config)[0] not in (
-            None,
-            kMxfp8Dynamic,
-        ):
+        activation, _ = user_activation_override("moe", vllm_config)
+        if activation not in (None, kMxfp8Dynamic):
             raise NotImplementedError(
                 "Ergo's ROCm experts run on BF16 or MXFP8 activations; "
                 "quantization_config.moe.activation must be null or mxfp8."
             )
+        quant_config = vllm_config.quant_config
+        self.require_mxfp8 = False
+        if (
+            activation == kMxfp8Dynamic
+            and isinstance(quant_config, Mxfp4Config)
+            and not vllm_config.kernel_config.monokernel
+        ):
+            self.require_mxfp8 = True
+            if (
+                not parallel_config.enable_expert_parallel
+                or get_ep_group().world_size == 1
+            ):
+                raise ValueError(
+                    "Ergo MXFP8 requires expert parallelism across multiple ranks."
+                )
+            quant_config = copy.copy(quant_config)
+            quant_config._make_moe_method = _ErgoMxfp4MoEMethod
         is_prequant_experts = isinstance(
-            vllm_config.quant_config, (Mxfp4Config, ModelOptMxFp8Config)
+            quant_config, (Mxfp4Config, ModelOptMxFp8Config)
         )
 
         self.gate = GateLinear(
@@ -318,7 +356,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size,
             renormalize=True,
-            quant_config=vllm_config.quant_config,
+            quant_config=quant_config,
             prefix=f"{prefix}.experts",
             scoring_func="sigmoid",
             e_score_correction_bias=self.router_bias,
@@ -348,6 +386,15 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if getattr(quant_method, "experts_cls", None) is AiterMxfp4Experts:
             quant_method.experts_cls = ErgoAiterMxfp4Experts
         moe_parallel = routed_experts.moe_config.moe_parallel_config
+        if self.require_mxfp8 and (
+            routed_experts.expert_placement_strategy != "linear"
+            or enable_eplb
+            or not isinstance(get_offloader(), NoopOffloader)
+        ):
+            raise ValueError(
+                "Ergo MXFP8 requires linear expert placement, no EPLB "
+                "and no weight offloading."
+            )
         # Without EP the experts are TP-sharded and their rows partial: the
         # hook all-reduces them with the shared expert's before the norm.
         self.tp_experts = moe_parallel.tp_size > 1
@@ -434,7 +481,11 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
 
     def validate_weight_reload(self) -> None:
         # The routes' weight copies are made once, and captured graphs hold them.
-        if self.akr_experts is not None or self.akr_shared is not None:
+        if (
+            self.require_mxfp8
+            or self.akr_experts is not None
+            or self.akr_shared is not None
+        ):
             raise RuntimeError(
                 "Weight reload is unsupported with the Ergo amd_kernels MoE routes; "
                 'disable them with {"amd_kernels": {"enabled": false}}'
@@ -461,6 +512,12 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 )
         experts.post_gemm2_hook = self._finalize_routes
         self._prepare_amd_kernels(experts)
+        if self.require_mxfp8 and (
+            not isinstance(experts, ErgoAiterMxfp4Experts) or experts.rank_local is None
+        ):
+            raise ValueError(
+                "Ergo MXFP8 requires AITER MXFP4 and the moe_experts route."
+            )
 
     def _prepare_amd_kernels(self, experts) -> None:
         if self.tp_experts or self.is_sequence_parallel:
@@ -476,7 +533,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             reason = f"{type(experts).__name__} experts, not AITER MXFP4"
         elif not self.mxfp8_activations:
             reason = "the routed activations resolve to BF16, not MXFP8"
-        elif moe_parallel.use_all2all_kernels:
+        elif moe_parallel.use_all2all_kernels and not self.require_mxfp8:
             # the route takes the rank's own tokens only: no dispatch / combine
             reason = "data or context parallel experts (all-to-all dispatch)"
         elif self.enable_eplb:
@@ -485,7 +542,14 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             reason = "EPLB"
         else:
             reason = None
-        self.akr_experts = AkrExperts.prepare(self, experts, reason)
+        akr = AkrExperts.prepare(self, experts, reason)
+        if self.require_mxfp8 and akr is not None:
+            # The layer route cannot bypass all-to-all dispatch.
+            experts.rank_local = akr
+            experts.eps = self.eps
+            if moe_parallel.use_all2all_kernels:
+                return
+        self.akr_experts = akr
         self.overlap_shared = self.akr_experts is not None and ROUTES.on(
             "shared_overlap"
         )
