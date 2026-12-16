@@ -33,6 +33,7 @@ The most fundamental application of classification models is to categorize input
 | ------------ | ------ | ----------------- | ------------------------------ | ------------------------------------------ |
 | `GPT2ForSequenceClassification` | GPT2 | `nie3e/sentiment-polish-gpt2-small` | | |
 | `Qwen2ForSequenceClassification`<sup>C</sup> | Qwen2-based | `jason9693/Qwen2.5-1.5B-apeach` | | |
+| `Qwen3_5TextForSequenceClassification`<sup>C</sup>, `Qwen3_5ForSequenceClassification`<sup>C</sup> | Qwen3.5-based | `rishanthrajendhran/IdeaLens-Qwen3.5-9B`, `ulises-c/socrates-state-classifier-qwen3.5-lora`, etc. | | |
 | `*Model`<sup>C</sup>, `*ForCausalLM`<sup>C</sup>, etc. | Generative models | N/A | \* | \* |
 
 ### Multimodal Models
