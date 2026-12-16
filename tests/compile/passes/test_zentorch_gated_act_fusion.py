@@ -20,13 +20,14 @@ from vllm.config import (
 from vllm.model_executor.kernels.linear.zentorch_utils import has_zentorch_op
 from vllm.model_executor.layers.activation import GeluAndMul, SiluAndMul
 from vllm.model_executor.layers.utils import dispatch_cpu_unquantized_gemm
-from vllm.platforms import current_platform
 
-pytestmark = pytest.mark.skipif(
-    not current_platform.is_zen_cpu()
-    or not has_zentorch_op(["zentorch_linear_gated_act"]),
-    reason="Requires an AMD Zen CPU with zentorch_linear_gated_act",
-)
+# A module-level skip, not a skipif mark: the classes below look up zentorch ops
+# when the module is imported, which fails where zentorch is not installed.
+if not has_zentorch_op(["zentorch_linear_gated_act"]):
+    pytest.skip(
+        "Requires an AMD Zen CPU with zentorch_linear_gated_act",
+        allow_module_level=True,
+    )
 
 HIDDEN, INTER = 256, 128
 # activation -> (vLLM activation module, its kwargs, its custom op name)
