@@ -186,16 +186,44 @@ def test_tool_call(
 
 
 @pytest.mark.parametrize("parser_name", ["pythonic", "llama4_pythonic"])
-def test_completed_call_before_malformed_call(parser_name, default_tokenizer):
+@pytest.mark.parametrize(
+    "tail",
+    [
+        'broken(fmt="),", x=)',
+        "broken(x=),",
+        "broken(x=), later()",
+        "broken(x=[1, 2})",
+        "broken(x=UTC)",
+        "broken(x={b'key': 1})",
+    ],
+)
+def test_completed_call_before_malformed_call(
+    parser_name: str, tail: str, default_tokenizer: TokenizerLike
+):
     parser = ToolParserManager.get_tool_parser(parser_name)(default_tokenizer)
     result = run_tool_extraction_streaming(
         parser,
-        [
-            "[get_weather(city='San",
-            """ Francisco', metric='celsius'), broken(fmt="),", x=)]""",
-        ],
+        ["[get_weather(city='San", f" Francisco', metric='celsius'), {tail}]"],
     )
     assert [call.function for call in result.tool_calls] == [SIMPLE_FUNCTION_CALL]
+
+
+@pytest.mark.parametrize("parser_name", ["pythonic", "llama4_pythonic"])
+def test_completed_calls_before_malformed_middle_call(
+    parser_name: str, default_tokenizer: TokenizerLike
+):
+    parser = ToolParserManager.get_tool_parser(parser_name)(default_tokenizer)
+    text = f"[{SIMPLE_FUNCTION_OUTPUT}, {MORE_TYPES_FUNCTION_OUTPUT},\nbroken(x=), f()]"
+    if parser_name == "llama4_pythonic":
+        text = f"<|python_start|>{text}<|python_end|>"
+    result = run_tool_extraction_streaming(
+        parser, [text], assert_one_tool_per_delta=False
+    )
+    assert result.other_content == ""
+    assert [call.function for call in result.tool_calls] == [
+        SIMPLE_FUNCTION_CALL,
+        MORE_TYPES_FUNCTION_CALL,
+    ]
 
 
 def test_streaming_tool_call_with_large_steps(default_tokenizer: TokenizerLike):

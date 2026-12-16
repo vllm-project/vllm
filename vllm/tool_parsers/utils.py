@@ -1024,12 +1024,11 @@ def _is_escaped(text: str, index: int) -> bool:
     return backslashes % 2 == 1
 
 
-def make_valid_python(text: str, *, delta_len: int = 0) -> tuple[str, str] | None:
+def make_valid_python(text: str) -> tuple[str, str] | None:
     """Attempt to close all open brackets/quotes to make partial Python valid.
 
     Used during streaming to parse incomplete tool call expressions by
-    appending the necessary closing characters. With delta_len, a newly
-    separated call can be emitted even if the next call is malformed.
+    appending the necessary closing characters.
 
     Returns:
         A tuple of (completed_text, added_suffix) if the text can be
@@ -1041,8 +1040,38 @@ def make_valid_python(text: str, *, delta_len: int = 0) -> tuple[str, str] | Non
             are detected.
 
     """
+    result = _parse_partial_python(text)
+    return result[:2] if result is not None else None
+
+
+def parse_pythonic_stream(
+    text: str, delta_start: int
+) -> tuple[list[ToolCall], str] | None:
+    """Convert calls in order, stopping at the first malformed call."""
+    result = _parse_partial_python(text, delta_start)
+    if result is None:
+        return None
+    _, added_text, module = result
+    parsed = getattr(module.body[0], "value", None)
+    if not isinstance(parsed, ast.List):
+        return None
+    calls = []
+    for node in parsed.elts:
+        if not isinstance(node, ast.Call):
+            return calls, "]"
+        try:
+            calls.append(handle_single_tool(node))
+        except (UnexpectedAstError, TypeError):
+            return calls, "]"
+    return calls, added_text
+
+
+def _parse_partial_python(
+    text: str, delta_start: int | None = None
+) -> tuple[str, str, ast.Module] | None:
     bracket_stack: list[str] = []
-    last_separator = 0
+    separators: list[int] = []
+    opening = {"]": "[", ")": "(", "}": "{"}
     for index, char in enumerate(text):
         # Inside a string literal only an unescaped matching quote is
         # significant; brackets are literal text. Without this guard a bracket
@@ -1054,27 +1083,45 @@ def make_valid_python(text: str, *, delta_len: int = 0) -> tuple[str, str] | Non
             continue
         if char in {"[", "(", "{"}:
             bracket_stack.append(char)
-        elif char == "]":
-            if not bracket_stack or bracket_stack.pop() != "[":
-                raise UnexpectedAstError("Mismatched square brackets")
-        elif char == ")":
-            if not bracket_stack or bracket_stack.pop() != "(":
-                raise UnexpectedAstError("Mismatched parentheses")
-        elif char == "}":
-            if not bracket_stack or bracket_stack.pop() != "{":
-                raise UnexpectedAstError("Mismatched curly braces")
+        elif char in opening:
+            if not bracket_stack or bracket_stack.pop() != opening[char]:
+                if not separators:
+                    raise UnexpectedAstError(f"Mismatched closing delimiter: {char}")
+                break
         elif char in {"'", '"'}:
             bracket_stack.append(char)
-        elif char == "," and index >= len(text) - delta_len and bracket_stack == ["["]:
-            last_separator = index
+        elif (
+            char == ","
+            and delta_start is not None
+            and index >= delta_start
+            and bracket_stack == ["["]
+        ):
+            separators.append(index)
+    else:
+        result = _complete_python(text, bracket_stack)
+        if result is not None or not separators:
+            return result
 
-    result = _complete_python(text, bracket_stack)
-    if result is None and last_separator:
-        return _complete_python(text[:last_separator], ["["])
-    return result
+    # The last separator can itself follow a broken call. Use the syntax
+    # error location to trim the prefix once, regardless of the call count.
+    prefix = text[: separators.pop()] + "]"
+    try:
+        module = ast.parse(prefix)
+    except SyntaxError as exc:
+        if not separators or not exc.lineno or not exc.offset:
+            return None
+        lines = prefix.splitlines(keepends=True)
+        pos = sum(map(len, lines[: exc.lineno - 1])) + exc.offset - 1
+        end = next((i for i in reversed(separators) if i < pos), None)
+        if end is None:
+            return None
+        return _complete_python(text[:end], ["["])
+    return prefix, "]", module
 
 
-def _complete_python(text: str, bracket_stack: list[str]) -> tuple[str, str] | None:
+def _complete_python(
+    text: str, bracket_stack: list[str]
+) -> tuple[str, str, ast.Module] | None:
     text = text.rstrip()
     if text.endswith("=") or text.endswith(":"):
         return None
@@ -1130,7 +1177,7 @@ def _complete_python(text: str, bracket_stack: list[str]) -> tuple[str, str] | N
             if isinstance(node, ast.Set):
                 return None
 
-    return candidate, added_text
+    return candidate, added_text, module
 
 
 def extract_types_from_schema(schema: Any) -> list[str]:
