@@ -46,6 +46,7 @@ from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
     get_aux_output_connector,
 )
+from vllm.distributed.ep_collective_timing import untimed_ep_collectives
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
@@ -665,8 +666,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @contextmanager
     def draft_context(self) -> Generator[None]:
         """Build and run the draft model in its own workspace lane and as the
-        only pipeline stage: it runs whole on the last PP rank."""
-        with use_workspace_lane(self._draft_workspace_lane), single_pp_stage():
+        only pipeline stage: it runs whole on the last PP rank. Its EP
+        collectives are not timed."""
+        with (
+            use_workspace_lane(self._draft_workspace_lane),
+            single_pp_stage(),
+            untimed_ep_collectives(),
+        ):
             yield
 
     def on_target_weights_replaced(self) -> None:

@@ -152,7 +152,6 @@ class EPCollectiveTimer:
                 mb.layer += 1
             else:
                 mb.forward, mb.layer = weakref.ref(forward), 0
-            # A drafter's forward pass counts its layers as the model's first.
             row = (
                 self._timed_rows[mb.layer] if mb.layer < len(self._timed_rows) else None
             )
@@ -204,6 +203,22 @@ def _timed(timer: EPCollectiveTimer, opens_layer: bool) -> Generator[None]:
     timer.begin(opens_layer)
     yield
     timer.end()
+
+
+@contextmanager
+def untimed_ep_collectives() -> Generator[None]:
+    """Leaves the enclosed EP collectives untimed. A drafter's forward pass
+    would count its MoE layers as the model's first ones."""
+    ep_group = parallel_state._EP
+    timer = ep_group.collective_timer if ep_group is not None else None
+    if timer is None:
+        yield
+        return
+    ep_group.collective_timer = None
+    try:
+        yield
+    finally:
+        ep_group.collective_timer = timer
 
 
 def timed_ep_collective(

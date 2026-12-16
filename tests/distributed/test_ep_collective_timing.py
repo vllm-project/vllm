@@ -114,6 +114,20 @@ def test_timed_ep_collective_skips_local_prepare(forward, monkeypatch, crosses_r
     assert (read(timer)[0] > 0) == crosses_ranks
 
 
+def test_drafter_collectives_are_untimed(forward, monkeypatch):
+    timer = make_timer()
+    ep_group = SimpleNamespace(collective_timer=timer)
+    monkeypatch.setattr(ep_timing.parallel_state, "_EP", ep_group)
+    forward.ctx = FakeForwardContext()
+    with ep_timing.untimed_ep_collectives():
+        for layer in range(NUM_LAYERS):
+            with ep_timing.timed_ep_collective(True):
+                if layer == 1:
+                    torch.cuda._sleep(SLEEP_CYCLES)
+    assert read(timer)[0] == 0
+    assert ep_group.collective_timer is timer
+
+
 def test_each_layer_type_is_sampled_and_timed_apart(forward):
     """Three linear attention layers to one full attention layer, as in
     Qwen3-Next: sampling every 8th MoE layer overall would time only linear
