@@ -27,11 +27,6 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     RoutingMethodType,
 )
-from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
-from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
-    WNA16MoEBackend,
-    convert_to_wna16_moe_kernel_format,
-)
 from vllm.model_executor.layers.linear import (
     LinearBase,
     ReplicatedLinear,
