@@ -26,7 +26,6 @@ from vllm.v1.kv_offload.base import (
     Medium,
     OffloadingSpec,
     OffloadKey,
-    OffloadPolicy,
     ReqContext,
     RequestOffloadingContext,
     StoreTrigger,
@@ -588,25 +587,7 @@ class RequestOffloadState:
     def freeze_context(self) -> None:
         self.finished_context = self.make_req_context()
 
-    def make_load_context(self) -> ReqContext:
-        """Include complete local hits skipped by the chunk-level store cursor."""
-        if (
-            not self.num_locally_computed_tokens
-            or self.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL
-            or len(self.group_states) != 1
-        ):
-            return self.make_req_context()
-        group = self.config.kv_group_configs[0]
-        if group.sliding_window_size_in_chunks is not None or group.requires_cow_source:
-            return self.make_req_context()
-        count = self.num_locally_computed_tokens // group.tokens_per_chunk
-        return self.make_req_context(
-            local_prefix_keys=self.group_states[0].offload_keys[:count]
-        )
-
-    def make_req_context(
-        self, *, local_prefix_keys: Sequence[OffloadKey] = ()
-    ) -> ReqContext:
+    def make_req_context(self) -> ReqContext:
         if self.finished_context is not None:
             return self.finished_context
         return _VllmReqContext(
@@ -619,7 +600,6 @@ class RequestOffloadState:
             num_in_flight_tokens=self.req.num_in_flight_tokens,
             num_prompt_tokens=self.req.num_prompt_tokens,
             num_tokens=self.req.num_tokens,
-            local_prefix_keys=local_prefix_keys,
             _key_index=self.key_index,
         )
 

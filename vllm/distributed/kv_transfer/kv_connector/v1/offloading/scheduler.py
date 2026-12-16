@@ -4,7 +4,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from vllm.config import VllmConfig
@@ -58,6 +58,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingManager,
     OffloadingSpec,
     OffloadKey,
+    OffloadPolicy,
     PrepareStoreOutput,
     ReqContext,
     RequestOffloadingContext,
@@ -1404,9 +1405,19 @@ class OffloadingConnectorScheduler:
         for handler in self._store_handlers.values():
             handler.on_load_scheduled(req_status, num_cached_tokens)
 
-        src_spec = self.manager.prepare_load(
-            keys_to_load, req_status.make_load_context()
-        )
+        ctx = req_status.make_req_context()
+        # Chunk-level stores skip the local prefix once a tail load is accepted.
+        if (
+            num_locally_computed_tokens
+            and req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL
+            and len(req_status.group_states) == 1
+            and self._full_attention_groups
+        ):
+            group = self.config.kv_group_configs[0]
+            count = num_locally_computed_tokens // group.tokens_per_chunk
+            prefix = req_status.group_states[0].offload_keys[:count]
+            ctx = replace(ctx, local_prefix_keys=prefix)
+        src_spec = self.manager.prepare_load(keys_to_load, ctx)
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )

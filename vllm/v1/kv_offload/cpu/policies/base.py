@@ -11,6 +11,9 @@ def order_request_keys(
     key_groups: Sequence[Sequence[OffloadKey]], req_context: ReqContext
 ) -> list[OffloadKey]:
     """Return one head-to-tail order across all KV cache groups."""
+    # The manager already orders each group before policy finalization.
+    if len(key_groups) == 1:
+        return list(key_groups[0])
     keys = [key for group in key_groups for key in group]
     positions = {
         key: position
@@ -101,10 +104,6 @@ class CachePolicy(ABC):
         such as ARC adapting to a ghost-list hit.
         """
         return
-
-    def local_prefix_accesses(self, keys: Sequence[OffloadKey]) -> Iterable[OffloadKey]:
-        """Select resident local hits to refresh alongside a load."""
-        return ()
 
     def on_request_access(
         self,

@@ -4,7 +4,6 @@ import math
 from collections import OrderedDict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from itertools import chain
 from time import monotonic
 
 from typing_extensions import override
@@ -376,12 +375,7 @@ class CPUOffloadingManager(OffloadingManager):
             chunk.ref_cnt += 1
             chunks.append(chunk)
         if record_access:
-            accesses: Iterable[OffloadKey] = keys
-            prefix = req_context.local_prefix_keys
-            # Hints can retain every observed key. Keep their scope unchanged.
-            if keys and prefix and req_context.kv_hints is None:
-                accesses = chain(self._policy.local_prefix_accesses(prefix), keys)
-            self._record_request_cache_access(accesses, req_context, reused_keys=keys)
+            self._record_request_cache_access(keys, req_context, reused_keys=keys)
         return self._get_load_store_spec(keys, chunks)
 
     def complete_load(

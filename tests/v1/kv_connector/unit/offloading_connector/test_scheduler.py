@@ -1599,47 +1599,6 @@ def test_max_load_tokens_zero_skips_partial_tail_lookup():
     )
 
 
-@pytest.mark.cpu_test
-@pytest.mark.parametrize("load_tokens", [0, 16], ids=["dropped", "loaded"])
-def test_mixed_hit_refreshes_resident_cpu_prefix(load_tokens: int):
-    """Only an accepted tail load should refresh the local prefix."""
-    config = create_vllm_config(
-        kv_connector="OffloadingConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={
-            "cpu_bytes_to_use": 3 * CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT,
-        },
-    )
-    kv_config = _make_kv_cache_config()
-    spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
-    scheduler = OffloadingConnectorScheduler(spec, config, kv_config)
-    manager = spec.get_manager()
-    assert isinstance(manager, CPUOffloadingManager)
-    request = create_request(num_tokens=33)
-    prefix = [make_offload_key(h, 0) for h in request.block_hashes]
-    other = make_offload_key(b"other", 0)
-    trigger = StoreTrigger.ON_COMPUTE
-    for ctx, keys in [(ReqContext("seed"), prefix), (ReqContext("other"), [other])]:
-        manager.prepare_store(keys, ctx, trigger=trigger)
-        manager.complete_store(keys, ctx, trigger=trigger)
-        manager.on_request_finished(ctx)
-
-    scheduler.on_new_request(request)
-    assert scheduler.get_num_new_matched_tokens(request, 16) == (16, True)
-    scheduler.update_state_after_alloc(
-        request, KVCacheBlocks(([KVCacheBlock(1), KVCacheBlock(2)],)), load_tokens
-    )
-    assert manager.is_evictable(prefix[0])
-    assert manager.is_evictable(prefix[1]) is (load_tokens == 0)
-
-    pressure = ReqContext("pressure")
-    result = manager.prepare_store(
-        [make_offload_key(b"new", 0)], pressure, trigger=trigger
-    )
-    assert result is not None
-    assert result.evicted_keys == [other if load_tokens else prefix[1]]
-
-
 def test_max_load_tokens_caps_tokens_beyond_gpu_prefix():
     scheduler = _make_partial_tail_scheduler()
     request = _make_partial_tail_request(
@@ -3356,6 +3315,36 @@ def _make_dense_drain_scheduler(
         lambda keys, req_context, trigger, **_: generate_store_output(keys)
     )
     return scheduler
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("load_tokens", [0, 4], ids=["dropped", "loaded"])
+def test_mixed_hit_refreshes_resident_cpu_prefix(load_tokens: int):
+    """Only an accepted tail load should refresh the local prefix."""
+    scheduler = _make_dense_drain_scheduler()
+    manager = CPUOffloadingManager(num_chunks=3)
+    scheduler.manager = manager
+    request = create_request(num_tokens=9, block_size=4)
+    prefix = [make_offload_key(h, 0) for h in request.block_hashes]
+    other = make_offload_key(b"other", 0)
+    trigger = StoreTrigger.ON_COMPUTE
+    for ctx, keys in [(ReqContext("seed"), prefix), (ReqContext("other"), [other])]:
+        manager.prepare_store(keys, ctx, trigger=trigger)
+        manager.complete_store(keys, ctx, trigger=trigger)
+        manager.on_request_finished(ctx)
+
+    scheduler.on_new_request(request)
+    assert scheduler.get_num_new_matched_tokens(request, 4) == (4, True)
+    scheduler.update_state_after_alloc(
+        request, KVCacheBlocks(([KVCacheBlock(1), KVCacheBlock(2)],)), load_tokens
+    )
+    assert manager.is_evictable(prefix[0])
+    assert manager.is_evictable(prefix[1]) is (load_tokens == 0)
+    result = manager.prepare_store(
+        [make_offload_key(b"new", 0)], ReqContext("pressure"), trigger=trigger
+    )
+    assert result is not None
+    assert result.evicted_keys == [other if load_tokens else prefix[1]]
 
 
 def _finish_drain_request(

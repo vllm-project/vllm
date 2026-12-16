@@ -163,12 +163,25 @@ class LRUCachePolicy(CachePolicy):
         self._next_rank = 0
         # Provisional rank of each unfinished request, by req_id.
         self._request_ranks: dict[str, int] = {}
+        self._local_prefixes: dict[str, list[OffloadKey]] = {}
 
     def _get_request_rank(self, req_context: ReqContext) -> int:
         rank = self._request_ranks.get(req_context.req_id)
         if rank is None:
             self._next_rank += 1
             rank = self._request_ranks[req_context.req_id] = self._next_rank
+            # Rank the local prefix above the loaded tail, once per request.
+            if req_context.local_prefix_keys and req_context.kv_hints is None:
+                prefix = [
+                    key
+                    for key in req_context.local_prefix_keys
+                    if (chunk := self.chunks.get(key)) is not None
+                    and chunk.is_ready
+                    and not chunk.invalidated
+                ]
+                if prefix:
+                    self._local_prefixes[req_context.req_id] = prefix
+                    self._update_recency(reversed(prefix))
         return rank
 
     def _unindex(self, key: OffloadKey) -> None:
@@ -225,23 +238,12 @@ class LRUCachePolicy(CachePolicy):
         self._unindex(key)
 
     @override
-    def local_prefix_accesses(self, keys: Sequence[OffloadKey]) -> Iterator[OffloadKey]:
-        for key in keys:
-            chunk = self.chunks.get(key)
-            if chunk is not None and chunk.is_ready and not chunk.invalidated:
-                yield key
-
-    @override
     def on_request_access(
         self,
         keys: Iterable[OffloadKey],
         req_context: ReqContext,
     ) -> None:
         request_rank = self._get_request_rank(req_context)
-        # Tail first appends increasing ranks without changing the order
-        # the manager keeps for finalization when positions are unavailable.
-        if req_context.local_prefix_keys and isinstance(keys, Sequence):
-            keys = reversed(keys)
         for key in keys:
             position = req_context.get_offload_key_position(key)
             if position is None or key not in self.chunks:
@@ -269,6 +271,8 @@ class LRUCachePolicy(CachePolicy):
         del insertion_only_keys, reused_keys
         self._request_ranks.pop(req_context.req_id, None)
         self._update_recency(reversed(order_request_keys(key_groups, req_context)))
+        if prefix := self._local_prefixes.pop(req_context.req_id, None):
+            self._update_recency(reversed(prefix))
 
     @override
     def clear(self) -> None:
@@ -279,6 +283,7 @@ class LRUCachePolicy(CachePolicy):
             index.clear()
         self._next_rank = 0
         self._request_ranks.clear()
+        self._local_prefixes.clear()
 
     @override
     def evict(

@@ -2040,8 +2040,10 @@ def test_request_finish_orders_lru_prefix_independent_of_store_completion(
 
 
 @pytest.mark.parametrize("finish_before_completion", [False, True])
+@pytest.mark.parametrize("local_chunks", [0, 3])
 def test_request_finish_orders_lru_prefix_independent_of_load_completion(
     finish_before_completion: bool,
+    local_chunks: int,
 ):
     manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
     prefix = to_keys([1, 2, 3, 4])
@@ -2051,44 +2053,24 @@ def test_request_finish_orders_lru_prefix_independent_of_load_completion(
     assert output is not None
     manager.complete_store(prefix, seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
 
-    reuse_ctx = make_req_context("reuse")
-    manager.prepare_load(prefix, reuse_ctx)
+    loaded = prefix[local_chunks:]
+    reuse_ctx = ReqContext("reuse", local_prefix_keys=prefix[:local_chunks])
+    manager.prepare_load(loaded, reuse_ctx)
     if finish_before_completion:
         manager.on_request_finished(reuse_ctx)
-    manager.complete_load(set(prefix), reuse_ctx)
+    manager.complete_load(set(loaded), reuse_ctx)
     if not finish_before_completion:
         manager.on_request_finished(reuse_ctx)
 
     output = manager.prepare_store(
-        to_keys([5]), make_req_context("evict"), trigger=StoreTrigger.ON_COMPUTE
+        to_keys([5, 6, 7]), make_req_context("evict"), trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
-    assert output.evicted_keys == to_keys([4])
-
-
-def test_mixed_load_preserves_prefix_order_without_positions():
-    manager = make_cpu_manager(num_chunks=4)
-    prefix = to_keys([1, 2, 3, 4])
-    seed = make_req_context("seed")
-    trigger = StoreTrigger.ON_COMPUTE
-    manager.prepare_store(prefix, seed, trigger=trigger)
-    manager.complete_store(prefix, seed, trigger=trigger)
-    manager.on_request_finished(seed)
-
-    ctx = ReqContext("mixed", local_prefix_keys=prefix[:3])
-    manager.prepare_load(prefix[3:], ctx)
-    manager.complete_load(prefix[3:], ctx)
-    manager.on_request_finished(ctx)
-
-    out = manager.prepare_store(
-        to_keys([5, 6, 7]), make_req_context("evict"), trigger=trigger
-    )
-    assert out is not None
-    assert out.evicted_keys == to_keys([4, 3, 2])
+    assert output.evicted_keys == to_keys([4, 3, 2])
     stats = manager.get_stats()
     assert stats is not None
     demand = CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND
-    assert stats.reduce()[f"{demand}_count"] == 1
+    assert stats.reduce()[f"{demand}_count"] == len(loaded)
 
 
 def test_late_old_completion_does_not_override_newer_request_recency():
