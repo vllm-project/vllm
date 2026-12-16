@@ -297,7 +297,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
                     md.seq_lens[:r],
                     md.max_seq_len,
                     layer,
-                    decode_step=t == r,
+                    decode_step=t == r and t >= 4,
                 )
             self._restore(q[t:], cache, out[t:], md, layer, r, t)
         elif mode == "restore":
@@ -348,7 +348,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
                 decode_step
                 and self.head_size == 128
                 and self.num_kv_groups in (4, 8)
-                and query.shape[0] >= 4
+                and (query.shape[0] >= 4 or max_seq_len >= 4096)
                 and max_seq_len >= 2048
             ),
         )
