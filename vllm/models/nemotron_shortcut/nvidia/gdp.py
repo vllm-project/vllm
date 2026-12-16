@@ -15,6 +15,7 @@ import importlib
 from collections import deque
 from dataclasses import dataclass
 from itertools import accumulate
+from typing import Any
 
 import torch
 from torch import nn
@@ -83,8 +84,6 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
-
-_DEFAULT_PHILOX_ROUNDS = 10
 
 logger = init_logger(__name__)
 
@@ -182,11 +181,14 @@ def missing_gdp_kernels() -> tuple[str, ...]:
     return tuple(missing)
 
 
-def _state_seed(state: torch.Tensor) -> torch.Tensor | None:
-    if state.dtype == torch.float16:
-        # Capture the draw so every CUDA graph replay gets a fresh seed.
-        return torch.empty(1, dtype=torch.int64, device=state.device).random_()
-    return None
+def _rounding(state: torch.Tensor, philox_rounds: int) -> dict[str, Any]:
+    """CAKE's FP16 state rounding: stochastic with Philox rounds, else to
+    nearest even (no seed)."""
+    if state.dtype != torch.float16 or not philox_rounds:
+        return {}
+    # Capture the draw so every CUDA graph replay gets a fresh seed.
+    seed = torch.empty(1, dtype=torch.int64, device=state.device).random_()
+    return dict(rand_seed=seed, philox_rounds=philox_rounds)
 
 
 def _prefill_slots(metadata: GDNAttentionMetadata) -> tuple[torch.Tensor, torch.Tensor]:
@@ -218,14 +220,15 @@ def gdp_prefill(
     *,
     cu_seqlens_cpu: torch.Tensor | None = None,
     slots: tuple[torch.Tensor, torch.Tensor] | None = None,
-    philox_rounds: int = _DEFAULT_PHILOX_ROUNDS,
+    philox_rounds: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked GDP prefill over packed sequences: the outputs and each
     sequence's final state. `key`, `value` and `beta` hold each token's
     Householder steps on dim 1 ([tokens, steps, heads, ...]); q/k are already
     L2-normalized; `decay` is the log-space decay. `gates`, if given, are the
     kernel's (g, beta) already computed (mixed_fast.gdp_gates); `decay` and
-    `beta` are then unused. With slots, CAKE updates the FP16 pool in place."""
+    `beta` are then unused. With slots, CAKE updates the FP16 pool in place,
+    with stochastic rounding if philox_rounds > 0."""
     # FlashInfer takes a token's steps as consecutive sub-token rows and the
     # decay in linear space, whose neutral value is 1.
     g = decay.exp() if gates is None else gates[0]
@@ -252,8 +255,7 @@ def gdp_prefill(
             state_indices=read,
             output_state_indices=write,
             output_state=initial_state if slots is not None else None,
-            rand_seed=_state_seed(initial_state),
-            philox_rounds=philox_rounds,
+            **_rounding(initial_state, philox_rounds),
         )
     return gdp_prefill_fast.gdp_prefill(
         query,
@@ -677,21 +679,21 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
 
         vllm_config = get_current_vllm_config()
         mamba = vllm_config.mamba_config
+        # 0 rounds the FP16 state to nearest even, without stochastic rounding.
         self.philox_rounds = (
-            mamba.stochastic_rounding_philox_rounds or _DEFAULT_PHILOX_ROUNDS
+            mamba.stochastic_rounding_philox_rounds
+            if mamba.enable_stochastic_rounding
+            else 0
         )
         fp16_state = (
             cache_config or vllm_config.cache_config
         ).mamba_ssm_cache_dtype == "float16"
-        if fp16_state:
-            if not mamba.enable_stochastic_rounding:
-                raise ValueError(
-                    "FP16 GDP state requires --enable-mamba-cache-stochastic-rounding"
-                )
-            if not 5 <= self.philox_rounds <= 16:
-                raise ValueError(
-                    "FP16 GDP requires --mamba-cache-philox-rounds 0 or 5 to 16"
-                )
+        if fp16_state and not (
+            self.philox_rounds == 0 or 5 <= self.philox_rounds <= 16
+        ):
+            raise ValueError(
+                "FP16 GDP requires --mamba-cache-philox-rounds 0 or 5 to 16"
+            )
 
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -1045,8 +1047,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
 
             return functools.partial(
                 cake_gated_delta_product_mtp,
-                rand_seed=_state_seed(state),
-                philox_rounds=self.philox_rounds,
+                **_rounding(state, self.philox_rounds),
             )
         if _CAKE_LAUNCHER[0] is None:
             _CAKE_LAUNCHER[0] = CakeMtpLauncher()
