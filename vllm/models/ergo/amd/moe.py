@@ -524,15 +524,16 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self._prepare_amd_kernels(experts)
 
     def _prepare_amd_kernels(self, experts) -> None:
-        if self.tp_experts or self.is_sequence_parallel:
+        if self.is_sequence_parallel:
             return
+        # the shared expert's TP shard, whether the routed experts are EP or TP
         if self.akr_shared_weights:
             self.akr_shared = AkrRelu2Mlp.prepare(
                 "shared_ffn", self.shared_up_proj, self.shared_down_proj
             )
         run_experts = ROUTES.on("moe_experts")
         run_fused_ep = self.use_fused_ep_prefill and ROUTES.on("moe_fused_ep")
-        if not (run_experts or run_fused_ep):
+        if self.tp_experts or not (run_experts or run_fused_ep):
             return
         moe_parallel = self.experts.routed_experts.moe_config.moe_parallel_config
         if not isinstance(experts, ErgoAiterMxfp4Experts):
