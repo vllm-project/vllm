@@ -471,9 +471,10 @@ def test_sync_http_connection_does_not_replay_response_cookies(
     base_url, received_cookies = local_cookie_server
     connection = HTTPConnection()
 
-    assert connection.get_bytes(f"{base_url}/set-cookie") == b"ok"
-    assert connection.get_bytes(f"{base_url}/next") == b"ok"
-    assert received_cookies == [None, None]
+    with connection.get_sync_client():
+        assert connection.get_bytes(f"{base_url}/set-cookie") == b"ok"
+        assert connection.get_bytes(f"{base_url}/next") == b"ok"
+        assert received_cookies == [None, None]
 
 
 @pytest.mark.asyncio
