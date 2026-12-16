@@ -276,7 +276,7 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
                 if use_shardq
                 else 2048,
             },
-            gpu_memory_utilization=0.1,
+            gpu_memory_utilization=0.6,
         ) as runner:
             caplog_vllm.clear()
             layouts.append(runner.llm.collective_rpc(_layout))
