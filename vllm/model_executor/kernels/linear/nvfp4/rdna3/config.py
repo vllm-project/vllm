@@ -5,11 +5,20 @@ from functools import lru_cache
 
 from .selectors import rdna3, rdna35
 from .selectors.rdna35 import select_config, select_decoded_matmul_config
-from .types import NVFP4_GROUP_SIZE, NvFp4GemmConfig, NvFp4RowSplitConfig, Schedule
+from .types import (
+    NVFP4_GROUP_SIZE,
+    NvFp4DotConfig,
+    NvFp4GemmConfig,
+    NvFp4RowSplitConfig,
+    NvFp4WmmaConfig,
+    Schedule,
+)
 
 __all__ = [
     "NVFP4_GROUP_SIZE",
+    "NvFp4DotConfig",
     "NvFp4GemmConfig",
+    "NvFp4WmmaConfig",
     "NvFp4RowSplitConfig",
     "Schedule",
     "select_config",

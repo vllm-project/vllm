@@ -8,7 +8,13 @@ from functools import lru_cache
 
 from vllm.utils.math_utils import cdiv
 
-from ..types import NvFp4GemmConfig, NvFp4RowSplitConfig, Schedule
+from ..types import (
+    NvFp4DotConfig,
+    NvFp4GemmConfig,
+    NvFp4RowSplitConfig,
+    NvFp4WmmaConfig,
+    Schedule,
+)
 
 
 def select_schedule(
@@ -30,13 +36,13 @@ def select_schedule(
 
 
 def _split_k(
-    config: NvFp4GemmConfig,
+    config: NvFp4WmmaConfig,
     m: int,
     n: int,
     k: int,
     target_blocks: int,
     max_split: int,
-) -> NvFp4GemmConfig:
+) -> NvFp4WmmaConfig:
     blocks = cdiv(m, config.block_m) * cdiv(n, config.block_n)
     split = min(max_split, 1 << (cdiv(target_blocks, blocks) - 1).bit_length())
     while split > 1 and k < 2 * split * config.stage_k:
@@ -106,10 +112,10 @@ def select_config(
         if small_m is not None:
             if (
                 not rdna3_fallback
+                and isinstance(small_m, NvFp4WmmaConfig)
                 and small_m.stage_k == 128
                 and small_m.split_k <= 2
                 and not small_m.right_in_registers
-                and not small_m.lanes_per_column
             ):
                 return replace(
                     small_m,
@@ -154,7 +160,7 @@ def select_config(
             wide_tile_n = 256
         if wide_tile_n:
             # A wider column tile reuses the staged activations across more waves.
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_m=128,
                 group_tile_n=wide_tile_n,
                 stage_k=32,
@@ -181,7 +187,7 @@ def select_config(
             # At 512 rows the wider tile spills accumulators; one column wave
             # with a two-stage K unroll keeps the same weight reuse at lower cost.
             short_tile = m == 512
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_m=128,
                 group_tile_n=64 if short_tile else 128,
                 stage_k=64,
@@ -202,7 +208,7 @@ def select_config(
     )
     if (
         bf16_aligned
-        and isinstance(config, NvFp4GemmConfig)
+        and isinstance(config, NvFp4WmmaConfig)
         and 112 <= m <= 128
         and 224 * num_cu <= n <= 288 * num_cu
         and n % 64 == 0
@@ -215,7 +221,7 @@ def select_config(
 
 def _select_short_prefill(
     m: int, n: int, k: int, num_cu: int
-) -> NvFp4GemmConfig | None:
+) -> NvFp4WmmaConfig | None:
     if n % 64 or k < 2048 or k % 128:
         return None
 
@@ -251,7 +257,7 @@ def _select_short_prefill(
             columns, waves_n = 32, 2 if rows <= 48 else 1
     else:
         return None
-    return NvFp4GemmConfig(
+    return NvFp4WmmaConfig(
         group_tile_m=rows,
         group_tile_n=columns,
         waves_per_group_m=waves_m,
@@ -339,7 +345,7 @@ def _select_small_m_config(
         max_dot_rows = 6
     if m > max_dot_rows:
         if split_k_in_workgroup:
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_n=16,
                 waves_per_group_n=1,
                 workgroup_split_k=8,
@@ -351,14 +357,12 @@ def _select_small_m_config(
     tile_m = 1 << (m - 1).bit_length()
     if tiny:
         tile_m = min(tile_m, 4)
-    dot = NvFp4GemmConfig(
+    dot = NvFp4DotConfig(
         group_tile_m=tile_m,
         group_tile_n=8,
         stage_k=512,
         waves_per_group_n=4,
         k_unroll=1,
-        right_in_registers=True,
-        lds_mode="baseline",
         lanes_per_column=4,
     )
     if m == 1:
@@ -418,7 +422,7 @@ def _select_small_m_config(
 
 def _select_narrow_prefill(
     m: int, n: int, k: int, num_cu: int
-) -> NvFp4GemmConfig | None:
+) -> NvFp4WmmaConfig | None:
     if (
         16 * num_cu < n <= 60 * num_cu
         and n % 16 == 0
@@ -447,7 +451,7 @@ def _select_narrow_prefill(
             # With enough columns, one 48-row tile avoids decoding weights
             # three times. Split across workgroups to keep partials out of LDS.
             if 32 < m <= 48 and n >= 36 * num_cu and n % 64 == 0:
-                return NvFp4GemmConfig(
+                return NvFp4WmmaConfig(
                     group_tile_m=48,
                     group_tile_n=16,
                     waves_per_group_n=1,
@@ -456,7 +460,7 @@ def _select_narrow_prefill(
                     packed_stage_offset=True,
                 )
             # Reduce equal K slices within each 16-column tile.
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_m=32 if m >= 64 or m % 32 == 0 else 16,
                 group_tile_n=16,
                 waves_per_group_n=1,
@@ -473,7 +477,7 @@ def _select_narrow_prefill(
     ):
         # Use one workgroup per tile and reduce its K slices in LDS.
         cache_palette = m <= 128 and n <= 5 * num_cu
-        return NvFp4GemmConfig(
+        return NvFp4WmmaConfig(
             group_tile_n=16,
             waves_per_group_n=1,
             workgroup_split_k=8,
@@ -494,7 +498,7 @@ def _select_narrow_prefill(
             6 * num_cu < n <= 7 * num_cu and m <= 640 and m % 64 == 0 and k >= 5120
         )
     ):
-        return NvFp4GemmConfig(
+        return NvFp4WmmaConfig(
             group_tile_m=32,
             group_tile_n=16,
             waves_per_group_n=1,
@@ -512,7 +516,7 @@ def _select_narrow_prefill(
     ):
         # Reuse the palette across each short K split.
         shorter_m_tile = m == 512 or (m == 448 and n <= 5 * num_cu)
-        return NvFp4GemmConfig(
+        return NvFp4WmmaConfig(
             group_tile_m=32 if shorter_m_tile else 64,
             group_tile_n=32,
             waves_per_group_m=1 if shorter_m_tile else 2,
@@ -535,7 +539,7 @@ def _select_narrow_prefill(
         and k % 512 == 0
     ):
         # A taller M tile amortizes weight decode across more rows.
-        return NvFp4GemmConfig(
+        return NvFp4WmmaConfig(
             group_tile_m=128,
             group_tile_n=32,
             waves_per_group_m=4,
@@ -548,19 +552,19 @@ def _select_narrow_prefill(
 
 def _select_crossover_wmma(
     m: int, n: int, k: int, num_cu: int
-) -> NvFp4GemmConfig | None:
+) -> NvFp4WmmaConfig | None:
     # A 128-K stage amortizes decode over the full WMMA row tile.
     if n <= 8 * num_cu and k <= 5632:
         if n < 4 * num_cu or (n < 6 * num_cu and k > 5120):
             return None
-        config = NvFp4GemmConfig(
+        config = NvFp4WmmaConfig(
             group_tile_n=16,
             stage_k=128,
             waves_per_group_n=1,
         )
         return _split_k(config, m, n, k, 6 * num_cu, 8)
     if k < 4096 and k % 256:
-        return NvFp4GemmConfig() if 448 * num_cu <= n <= 640 * num_cu else None
+        return NvFp4WmmaConfig() if 448 * num_cu <= n <= 640 * num_cu else None
     if n < 16 * num_cu or (
         k > 16384 and not (384 * num_cu <= n <= 448 * num_cu and 24576 <= k <= 32768)
     ):
@@ -576,7 +580,7 @@ def _select_crossover_wmma(
         or 672 * num_cu <= n < 768 * num_cu
         and 4608 <= k <= 5120
     )
-    config = NvFp4GemmConfig(
+    config = NvFp4WmmaConfig(
         group_tile_n=16 if narrow_tile else 32,
         stage_k=128,
         waves_per_group_n=1 if narrow_tile else 2,
@@ -585,8 +589,8 @@ def _select_crossover_wmma(
 
 
 def _select_dot_decode(
-    dot: NvFp4GemmConfig, n: int, k: int, num_cu: int
-) -> NvFp4GemmConfig:
+    dot: NvFp4DotConfig, n: int, k: int, num_cu: int
+) -> NvFp4DotConfig:
     dot = replace(dot, right_cache_modifier=2)
     if n <= 8 * num_cu:
         return replace(
@@ -636,7 +640,7 @@ def _select_gemm_config(
         and k % 256 == 0
     ):
         # There are enough row tiles for a short split-K reduction to pay off.
-        return NvFp4GemmConfig(
+        return NvFp4WmmaConfig(
             group_tile_m=32,
             group_tile_n=32,
             stage_k=64,
@@ -660,7 +664,7 @@ def _select_gemm_config(
     ):
         # Stage whole scale groups cooperatively when each workgroup has
         # one output-channel fragment and the grid benefits from K splits.
-        config = NvFp4GemmConfig(
+        config = NvFp4WmmaConfig(
             group_tile_n=16,
             stage_k=128,
             waves_per_group_n=1,
@@ -670,7 +674,7 @@ def _select_gemm_config(
     if (m <= 16 and n <= 32 * num_cu) or (m <= 64 and n <= 16 * num_cu):
         # A standard-width tile leaves too few workgroups at small M. Keep
         # narrow fragments in registers and use K splits to fill the GPU.
-        config = NvFp4GemmConfig(
+        config = NvFp4WmmaConfig(
             group_tile_n=16,
             stage_k=128,
             waves_per_group_n=1,
@@ -686,7 +690,7 @@ def _select_gemm_config(
         and k >= 4096
         and k % 512 == 0
     ):
-        config = NvFp4GemmConfig(
+        config = NvFp4WmmaConfig(
             group_tile_m=32,
             group_tile_n=32,
             stage_k=64,
@@ -699,14 +703,14 @@ def _select_gemm_config(
         if n % 32:
             # With a partial column tile, avoid cooperative LDS staging
             # across padded columns. A shorter K stage limits register pressure.
-            config = NvFp4GemmConfig(
+            config = NvFp4WmmaConfig(
                 group_tile_n=32,
                 waves_per_group_n=1,
                 right_in_registers=True,
                 lds_mode="baseline",
             )
             return _split_k(config, m, n, k, 128 * num_cu, 16)
-        config = NvFp4GemmConfig(
+        config = NvFp4WmmaConfig(
             group_tile_m=64,
             group_tile_n=32,
             stage_k=32,
@@ -721,7 +725,7 @@ def _select_gemm_config(
             and 12288 <= k <= 16384
             and k % 128 == 0
         ):
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_n=16,
                 stage_k=128,
                 waves_per_group_n=1,
@@ -733,7 +737,7 @@ def _select_gemm_config(
             and 4096 <= k <= 6144
             and k % 256 == 0
         ):
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_n=16,
                 stage_k=128,
                 waves_per_group_n=1,
@@ -741,7 +745,7 @@ def _select_gemm_config(
                 k_unroll=1,
             )
         if m == 1 and 384 * num_cu <= n <= 448 * num_cu and k >= 24576 and k % 128 == 0:
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_n=32,
                 stage_k=128,
                 right_in_registers=True,
@@ -755,20 +759,20 @@ def _select_gemm_config(
             and 4096 <= k <= 6144
             and k % 128 == 0
         ):
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_n=16,
                 stage_k=128,
                 waves_per_group_n=1,
             )
         if n >= 256 * num_cu and k <= 8192:
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_n=32,
                 stage_k=128,
                 waves_per_group_n=2 if m == 1 and n <= 352 * num_cu else 1,
             )
         if k > 8192 and n >= 64 * num_cu:
             return _split_k(
-                NvFp4GemmConfig(
+                NvFp4WmmaConfig(
                     group_tile_n=32,
                     waves_per_group_n=1,
                     right_in_registers=True,
@@ -780,17 +784,17 @@ def _select_gemm_config(
                 12 * num_cu,
                 2,
             )
-        return _split_k(NvFp4GemmConfig(), m, n, k, 2 * num_cu, 4)
+        return _split_k(NvFp4WmmaConfig(), m, n, k, 2 * num_cu, 4)
 
     if m <= 32 and n >= 64 * num_cu and k > 8192:
-        return NvFp4GemmConfig(
+        return NvFp4WmmaConfig(
             group_tile_m=32,
             waves_per_group_n=4,
             split_k=4,
             right_cache_modifier=2,
         )
     if m <= 48 and n < 64 * num_cu:
-        config = NvFp4GemmConfig(
+        config = NvFp4WmmaConfig(
             group_tile_m=32,
             group_tile_n=32,
             waves_per_group_n=1,
@@ -805,7 +809,7 @@ def _select_gemm_config(
         and k % 128 == 0
     ):
         # A deeper stage and two splits amortize long-K staging for one row tile.
-        return NvFp4GemmConfig(
+        return NvFp4WmmaConfig(
             group_tile_m=64,
             group_tile_n=128,
             waves_per_group_m=2,
@@ -818,7 +822,7 @@ def _select_gemm_config(
         if split_prefill:
             # Deep K benefits from splitting when the narrow column grid fits
             # in only a few waves of workgroups.
-            config = NvFp4GemmConfig(
+            config = NvFp4WmmaConfig(
                 group_tile_m=128,
                 stage_k=32,
                 waves_per_group_m=4,
@@ -835,7 +839,7 @@ def _select_gemm_config(
                 and k % 256 == 0
                 and k != 16384
             )
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_m=64,
                 waves_per_group_m=2,
                 traversal_group_m=4,
@@ -847,20 +851,20 @@ def _select_gemm_config(
             # Give a full row tile to one workgroup and increase K depth to
             # reduce the number of staging steps.
             if k <= 8192 and 256 * num_cu <= n <= 288 * num_cu:
-                return NvFp4GemmConfig(
+                return NvFp4WmmaConfig(
                     group_tile_m=128,
                     group_tile_n=32,
                     waves_per_group_m=2,
                     waves_per_group_n=1,
                     palette_in_lds=rdna35_bf16 and 4096 <= k <= 6144,
                 )
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_m=128,
                 waves_per_group_m=4,
                 waves_per_group_n=1,
             )
     if m <= 160 and n < 128 * num_cu:
-        config = NvFp4GemmConfig(group_tile_m=32, stage_k=32)
+        config = NvFp4WmmaConfig(group_tile_m=32, stage_k=32)
         config = _split_k(config, m, n, k, 12 * num_cu, 4)
         if (
             rdna35_bf16
@@ -896,7 +900,7 @@ def _select_gemm_config(
             and 16384 <= k <= 32768
             and k % 4096 == 0
         )
-        config = NvFp4GemmConfig(
+        config = NvFp4WmmaConfig(
             group_tile_m=tile_m,
             stage_k=32,
             waves_per_group_m=2,
@@ -944,7 +948,7 @@ def _select_gemm_config(
         if m >= 4096 and (not aligned_tile or n < 224 * num_cu or m > 8192):
             return None
         # A smaller tile keeps more workgroups resident when K reuse is short.
-        return NvFp4GemmConfig(
+        return NvFp4WmmaConfig(
             group_tile_m=64,
             waves_per_group_m=2,
             traversal_group_m=4,
@@ -954,7 +958,7 @@ def _select_gemm_config(
             # Mid-sized deep-K prefills still have enough CUs to reuse the
             # wider tile, and a four-step unroll with a cached palette keeps
             # the long weight stream ahead of the WMMA pipeline.
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_m=128,
                 group_tile_n=128,
                 waves_per_group_m=4,
@@ -964,7 +968,7 @@ def _select_gemm_config(
                 left_in_registers=False,
                 palette_in_lds=True,
             )
-        return NvFp4GemmConfig(
+        return NvFp4WmmaConfig(
             group_tile_m=128,
             group_tile_n=128,
             waves_per_group_m=4,
@@ -973,13 +977,13 @@ def _select_gemm_config(
         )
     if 480 <= m <= 512 and k % 64 == 0:
         if 16 * num_cu < n <= 32 * num_cu and k >= 4096:
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_m=64,
                 waves_per_group_m=2,
                 traversal_group_m=4,
             )
         if 80 * num_cu <= n < 128 * num_cu and 7168 <= k <= 10240:
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_m=128,
                 stage_k=32,
                 waves_per_group_m=4,
@@ -987,7 +991,7 @@ def _select_gemm_config(
                 traversal_group_m=4,
             )
         if 256 * num_cu <= n <= 512 * num_cu and 3072 <= k <= 4096:
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_m=128,
                 waves_per_group_m=4,
                 waves_per_group_n=1,
@@ -1000,7 +1004,7 @@ def _select_gemm_config(
             # Both K64 tiles fit in 32 KiB. Two unrolled steps were
             # faster than four with the compact XOR layout on gfx1151.
             swizzle = rdna35_bf16 and aligned_tile
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_m=128,
                 group_tile_n=128,
                 waves_per_group_m=2,
@@ -1016,7 +1020,7 @@ def _select_gemm_config(
         and 8192 <= k <= 10240
         and k % 64 == 0
     ):
-        return NvFp4GemmConfig(
+        return NvFp4WmmaConfig(
             group_tile_m=64,
             waves_per_group_m=2,
             traversal_group_m=4,
@@ -1024,7 +1028,7 @@ def _select_gemm_config(
     if 128 * num_cu <= n <= 512 * num_cu and k <= 4096 and m < 1024:
         # Short K leaves less time to amortize the large tiles' staging cost.
         if m <= 320 and n % 192 == 0:
-            return NvFp4GemmConfig(
+            return NvFp4WmmaConfig(
                 group_tile_m=128,
                 group_tile_n=192,
                 stage_k=32,
@@ -1033,7 +1037,7 @@ def _select_gemm_config(
                 traversal_group_m=4,
                 left_in_registers=False,
             )
-        return NvFp4GemmConfig(
+        return NvFp4WmmaConfig(
             group_tile_m=64,
             stage_k=32,
             waves_per_group_m=2,
@@ -1054,7 +1058,7 @@ def _select_gemm_config(
             and 4096 <= k <= 16384
             and k % 4096 == 0
         )
-        return NvFp4GemmConfig(
+        return NvFp4WmmaConfig(
             group_tile_m=128 if m > 320 and not double_buffer else 64,
             stage_k=32 if m > 320 else 64,
             waves_per_group_m=1 if double_buffer else 2,
@@ -1082,7 +1086,7 @@ def _select_gemm_config(
         # With five row tiles the swizzle helps. With seven
         # row tiles the padded layout is faster despite more bank conflicts.
         swizzle = not double_buffer and m <= 640
-        return NvFp4GemmConfig(
+        return NvFp4WmmaConfig(
             group_tile_m=128,
             group_tile_n=128,
             stage_k=32,
@@ -1094,7 +1098,7 @@ def _select_gemm_config(
             lds_stages=2 if double_buffer else 1,
         )
     tile_m = 256 if tall else 128
-    return NvFp4GemmConfig(
+    return NvFp4WmmaConfig(
         group_tile_m=tile_m,
         group_tile_n=64 if not tall and k > 8192 else 128,
         stage_k=64 if tile_m == 256 else 32,

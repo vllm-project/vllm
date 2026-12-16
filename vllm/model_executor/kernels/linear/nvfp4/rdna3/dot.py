@@ -11,10 +11,10 @@ import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu, llvm
 
-from .config import NvFp4GemmConfig
+from .config import NvFp4DotConfig
 
 _compiled_dots: dict[
-    tuple[torch.device, int, int, int, int, NvFp4GemmConfig], Callable[..., None]
+    tuple[torch.device, int, int, int, int, NvFp4DotConfig], Callable[..., None]
 ] = {}
 
 
@@ -451,7 +451,7 @@ def packed_bf16_dot(
     scales: torch.Tensor,
     table: torch.Tensor,
     out: torch.Tensor,
-    config: NvFp4GemmConfig,
+    config: NvFp4DotConfig,
 ) -> None:
     m, k = x.shape
     n = out.shape[1]

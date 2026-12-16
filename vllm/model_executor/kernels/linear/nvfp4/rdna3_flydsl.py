@@ -17,6 +17,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 from .rdna3.config import (
     NVFP4_GROUP_SIZE,
+    NvFp4DotConfig,
     NvFp4GemmConfig,
     NvFp4RowSplitConfig,
     select_schedule,
@@ -90,7 +91,7 @@ def _run_fused_gemm(
     out: torch.Tensor,
     config: NvFp4GemmConfig,
 ) -> None:
-    if config.lanes_per_column:
+    if isinstance(config, NvFp4DotConfig):
         from .rdna3.dot import packed_bf16_dot
 
         packed_bf16_dot(x, weight, scales, table, out, config)

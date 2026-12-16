@@ -13,11 +13,11 @@ from flydsl._mlir.dialects import gpu, llvm, scf
 
 from vllm.utils.math_utils import cdiv
 
-from .config import NVFP4_GROUP_SIZE, NvFp4GemmConfig
+from .config import NVFP4_GROUP_SIZE, NvFp4WmmaConfig
 from .dequant import decode_palette_word
 
 _compiled_wmmas: dict[
-    tuple[torch.device, torch.dtype, int, int, int, NvFp4GemmConfig],
+    tuple[torch.device, torch.dtype, int, int, int, NvFp4WmmaConfig],
     Callable[..., None],
 ] = {}
 
@@ -1077,7 +1077,7 @@ def packed_wmma(
     scales: torch.Tensor,
     table: torch.Tensor,
     out: torch.Tensor,
-    config: NvFp4GemmConfig,
+    config: NvFp4WmmaConfig,
 ) -> None:
     m, k = x.shape
     n = out.shape[1]

@@ -8,27 +8,35 @@ NVFP4_GROUP_SIZE = 16
 
 
 @dataclass(frozen=True)
-class NvFp4GemmConfig:
+class _BaseGemmConfig:
     group_tile_m: int = 16
     group_tile_n: int = 64
     stage_k: int = 64
-    waves_per_group_m: int = 1
     waves_per_group_n: int = 2
+    k_unroll: int = 2
+    right_cache_modifier: int = 0
+    left_cache_modifier: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class NvFp4DotConfig(_BaseGemmConfig):
+    lanes_per_column: int
+    scale_cache_modifier: int | None = None
+
+
+@dataclass(frozen=True)
+class NvFp4WmmaConfig(_BaseGemmConfig):
+    waves_per_group_m: int = 1
     traversal_group_m: int = 1
     split_k: int = 1
     wave_groups_m: int = 1
     wave_groups_n: int = 1
-    k_unroll: int = 2
-    right_cache_modifier: int = 0
-    left_cache_modifier: int = 0
     left_in_registers: bool = True
     right_in_registers: bool = False
     lds_mode: str = "padding"
-    lanes_per_column: int = 0
     workgroup_split_k: int = 1
     palette_in_lds: bool = False
     packed_stage_offset: bool = False
-    scale_cache_modifier: int | None = None
     lds_stages: int = 1
 
     def __post_init__(self) -> None:
@@ -99,6 +107,9 @@ class NvFp4GemmConfig:
     @property
     def block_n(self) -> int:
         return self.group_tile_n * self.wave_groups_n
+
+
+NvFp4GemmConfig = NvFp4WmmaConfig | NvFp4DotConfig
 
 
 @dataclass(frozen=True)

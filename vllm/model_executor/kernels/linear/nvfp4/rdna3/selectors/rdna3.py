@@ -5,7 +5,7 @@
 
 from vllm.utils.math_utils import cdiv
 
-from ..types import NvFp4GemmConfig, Schedule
+from ..types import NvFp4DotConfig, NvFp4WmmaConfig, Schedule
 from . import rdna35
 
 
@@ -23,7 +23,7 @@ def _dot(m: int, n: int, k: int, num_cu: int) -> Schedule:
     else:
         columns, waves, stage = 8, 8, 512
     return Schedule(
-        NvFp4GemmConfig(
+        NvFp4DotConfig(
             group_tile_m=rows,
             group_tile_n=columns,
             stage_k=stage,
@@ -32,8 +32,6 @@ def _dot(m: int, n: int, k: int, num_cu: int) -> Schedule:
             k_unroll=2 if m == 1 and stage <= 512 else 1,
             right_cache_modifier=6,
             scale_cache_modifier=2,
-            right_in_registers=True,
-            lds_mode="baseline",
         )
     )
 
@@ -43,7 +41,7 @@ def _narrow_wmma(m: int, n: int, num_cu: int) -> Schedule:
     narrow = n <= 8 * num_cu and m <= 128
     rows = 16 if narrow or m <= 48 else 32
     return Schedule(
-        NvFp4GemmConfig(
+        NvFp4WmmaConfig(
             group_tile_m=rows,
             group_tile_n=16,
             stage_k=128 if narrow else 64,
@@ -68,7 +66,7 @@ def _small_wmma(m: int, n: int, k: int, num_cu: int) -> Schedule:
         blocks = n // columns
         split = cdiv(2 * num_cu, blocks) if wide else min(6, cdiv(10 * num_cu, blocks))
         return Schedule(
-            NvFp4GemmConfig(
+            NvFp4WmmaConfig(
                 group_tile_m=80,
                 group_tile_n=columns,
                 stage_k=32 if wide else 64,
@@ -122,7 +120,7 @@ def _small_wmma(m: int, n: int, k: int, num_cu: int) -> Schedule:
     if columns == 16 and m <= 64:
         local_split, split = 2, 1
     return Schedule(
-        NvFp4GemmConfig(
+        NvFp4WmmaConfig(
             group_tile_m=rows,
             group_tile_n=columns,
             waves_per_group_m=waves_m,
@@ -148,7 +146,7 @@ def _prefill(m: int, n: int, k: int, num_cu: int) -> Schedule:
         return Schedule(None, 1024, True)
     if m >= 1024 and n >= 64 * num_cu and (m >= 4096 or n >= 256 * num_cu):
         return Schedule(
-            NvFp4GemmConfig(
+            NvFp4WmmaConfig(
                 group_tile_m=256,
                 group_tile_n=128,
                 waves_per_group_m=4,
@@ -162,7 +160,7 @@ def _prefill(m: int, n: int, k: int, num_cu: int) -> Schedule:
     blocks = cdiv(m, rows) * cdiv(n, columns)
     split = min(3, cdiv(8 * num_cu, blocks)) if k >= 8192 else 1
     return Schedule(
-        NvFp4GemmConfig(
+        NvFp4WmmaConfig(
             group_tile_m=rows,
             group_tile_n=columns,
             waves_per_group_m=4,

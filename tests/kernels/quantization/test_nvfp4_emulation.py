@@ -1028,7 +1028,7 @@ def test_rdna_nvfp4_device_support(monkeypatch, arch, supported):
 @pytest.mark.parametrize(("n", "splits"), [(2048, (2, 6, 9)), (2304, (2, 4, 8))])
 def test_rdna3_nvfp4_split_k_tracks_grid_size(n, splits):
     from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
-        NvFp4GemmConfig,
+        NvFp4WmmaConfig,
         select_schedule,
     )
 
@@ -1036,13 +1036,14 @@ def test_rdna3_nvfp4_split_k_tracks_grid_size(n, splits):
         schedule = select_schedule(
             17, n, 8192, num_cu, is_rdna35=False, aligned=True, bf16=True
         )
-        assert isinstance(schedule.config, NvFp4GemmConfig)
+        assert isinstance(schedule.config, NvFp4WmmaConfig)
         assert schedule.config.split_k == split_k
 
 
 def test_rdna35_nvfp4_dot_crossover_tracks_grid_size():
     from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
-        NvFp4GemmConfig,
+        NvFp4DotConfig,
+        NvFp4WmmaConfig,
         select_schedule,
     )
 
@@ -1051,16 +1052,19 @@ def test_rdna35_nvfp4_dot_crossover_tracks_grid_size():
             config = select_schedule(
                 m, 4 * cu, 5120, cu, is_rdna35=True, aligned=True, bf16=True
             ).config
-            assert isinstance(config, NvFp4GemmConfig)
-            assert config.workgroup_split_k == (1 if m == 24 else 8)
+            if m == 24:
+                assert isinstance(config, NvFp4DotConfig)
+            else:
+                assert isinstance(config, NvFp4WmmaConfig)
+                assert config.workgroup_split_k == 8
 
 
 def test_rdna3_nvfp4_weight_load_width():
     from dataclasses import replace
 
-    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import NvFp4GemmConfig
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import NvFp4WmmaConfig
 
-    tile = NvFp4GemmConfig(group_tile_n=32, stage_k=128)
+    tile = NvFp4WmmaConfig(group_tile_n=32, stage_k=128)
     assert tile.weight_groups_per_load(64, 4096) == 2
     assert tile.weight_groups_per_load(63, 4096) == 1
     assert tile.weight_groups_per_load(64, 4080) == 1
@@ -1076,8 +1080,9 @@ def test_rdna3_nvfp4_weight_load_width():
 
 def test_rdna3_nvfp4_schedules():
     from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
-        NvFp4GemmConfig,
+        NvFp4DotConfig,
         NvFp4RowSplitConfig,
+        NvFp4WmmaConfig,
         Schedule,
         select_config,
         select_schedule,
@@ -1088,23 +1093,24 @@ def test_rdna3_nvfp4_schedules():
             m, n, k, cu, is_rdna35=is_rdna35, aligned=aligned, bf16=bf16
         )
 
+    assert isinstance(select(1, 4096, 8192).config, NvFp4DotConfig)
     for k in (4096, 8448, 12288):
         config = select(24, 768, k, cu=20, is_rdna35=True).config
-        assert isinstance(config, NvFp4GemmConfig) and config.workgroup_split_k == 4
+        assert isinstance(config, NvFp4WmmaConfig) and config.workgroup_split_k == 4
 
     for m, rows in [(17, 32), (41, 48), (64, 64), (80, 96)]:
         config = select(m, 4096, 8192, cu=20, is_rdna35=True).config
-        assert isinstance(config, NvFp4GemmConfig)
+        assert isinstance(config, NvFp4WmmaConfig)
         assert config.group_tile_m == rows and config.packed_stage_offset
 
     for m, n, local, global_k in [(32, 10240, 2, 1), (48, 512, 4, 1), (96, 512, 1, 4)]:
         config = select(m, n, 8192, cu=20, is_rdna35=True).config
-        assert isinstance(config, NvFp4GemmConfig)
+        assert isinstance(config, NvFp4WmmaConfig)
         assert (config.workgroup_split_k, config.split_k) == (local, global_k)
 
     for cu, n, rows, splits in [(20, 704, 16, 1), (20, 768, 48, 4), (24, 768, 16, 1)]:
         config = select(41, n, 8192, cu=cu, is_rdna35=True).config
-        assert isinstance(config, NvFp4GemmConfig)
+        assert isinstance(config, NvFp4WmmaConfig)
         assert (config.group_tile_m, config.split_k) == (rows, splits)
 
     for m, k, groups in [
@@ -1117,7 +1123,7 @@ def test_rdna3_nvfp4_schedules():
         (96, 24576, 2),
     ]:
         config = select(m, 4096, k, cu=20, is_rdna35=True).config
-        assert isinstance(config, NvFp4GemmConfig)
+        assert isinstance(config, NvFp4WmmaConfig)
         assert config.weight_groups_per_load(4096, k) == groups
 
     for m, n, threads, groups in [
@@ -1128,17 +1134,17 @@ def test_rdna3_nvfp4_schedules():
         (2048, 512, 64, 2),
     ]:
         config = select(m, n, 8192, cu=20, is_rdna35=True).config
-        assert isinstance(config, NvFp4GemmConfig)
+        assert isinstance(config, NvFp4WmmaConfig)
         assert config.group_threads == threads
         assert config.weight_groups_per_load(n, 8192) == groups
 
     for m, columns in [(4095, 128), (4096, 256), (4162, 256), (6301, 256), (8192, 512)]:
         config = select(m, 5120, 6144, cu=20, is_rdna35=True).config
-        assert isinstance(config, NvFp4GemmConfig)
+        assert isinstance(config, NvFp4WmmaConfig)
         assert config.group_tile_n == columns
 
     fallback = select(4162, 5120, 6144, cu=20).config
-    assert isinstance(fallback, NvFp4GemmConfig) and fallback.group_tile_n == 128
+    assert isinstance(fallback, NvFp4WmmaConfig) and fallback.group_tile_n == 128
 
     for m, n, k, stages in [
         (640, 96, 5120, 1),
@@ -1150,7 +1156,7 @@ def test_rdna3_nvfp4_schedules():
         (4096, 5120, 6144, 1),
     ]:
         config = select(m, n, k, cu=20, is_rdna35=True).config
-        assert isinstance(config, NvFp4GemmConfig)
+        assert isinstance(config, NvFp4WmmaConfig)
         assert config.lds_stages == stages
 
     for m, n, k, mode in [
@@ -1161,13 +1167,15 @@ def test_rdna3_nvfp4_schedules():
         (511, 8192, 28672, "padding"),
     ]:
         config = select(m, n, k, cu=20, is_rdna35=True).config
-        assert isinstance(config, NvFp4GemmConfig) and config.lds_mode == mode
+        assert isinstance(config, NvFp4WmmaConfig) and config.lds_mode == mode
 
     tail = select(257, 6144, 4096, cu=20, is_rdna35=True).config
     assert isinstance(tail, NvFp4RowSplitConfig) and tail.split_row == 256
+    assert isinstance(tail.bulk, NvFp4WmmaConfig)
+    assert isinstance(tail.tail, NvFp4DotConfig)
     for m in (256, 273, 513):
         assert isinstance(
-            select(m, 6144, 4096, cu=20, is_rdna35=True).config, NvFp4GemmConfig
+            select(m, 6144, 4096, cu=20, is_rdna35=True).config, NvFp4WmmaConfig
         )
 
     assert select(8192, 576, 7168) == Schedule(None, 512, True)
@@ -1176,7 +1184,7 @@ def test_rdna3_nvfp4_schedules():
     assert select(8192, 640, 7296, cu=32) != Schedule(None, 512, True)
     shape = (128, 5120, 2048)
     config = select(*shape).config
-    assert isinstance(config, NvFp4GemmConfig) and config.packed_stage_offset
+    assert isinstance(config, NvFp4WmmaConfig) and config.packed_stage_offset
     for cu, is_rdna35, aligned, bf16 in [
         (48, True, True, True),
         (20, True, True, True),
@@ -1237,7 +1245,7 @@ def test_rdna_nvfp4_preprocessed_modelopt(quant_method, dist_init):
 )
 def test_rdna_nvfp4_lds_reuse(k, unroll, left_in_registers):
     """Alternating slots must preserve K order, including a partial final tile."""
-    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import NvFp4GemmConfig
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import NvFp4WmmaConfig
     from vllm.model_executor.kernels.linear.nvfp4.rdna3.wmma import packed_wmma
     from vllm.model_executor.kernels.linear.nvfp4.rdna3_flydsl import (
         prepare_nvfp4_weights,
@@ -1251,7 +1259,7 @@ def test_rdna_nvfp4_lds_reuse(k, unroll, left_in_registers):
     w, s, tables = prepare_nvfp4_weights(weight, scales, x.new_tensor(0.125))
 
     def run(stages, stage_k=64, mode="padding"):
-        config = NvFp4GemmConfig(
+        config = NvFp4WmmaConfig(
             group_tile_m=32,
             stage_k=stage_k,
             lds_mode=mode,
