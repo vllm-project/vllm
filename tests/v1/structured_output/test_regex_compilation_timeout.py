@@ -137,7 +137,7 @@ class TestNoLingeringProcesses:
             )
 
         pid = _worker().last_pid
-        time.sleep(0.1)
+        assert pid is not None
         assert not _pid_alive(pid)
 
     def test_no_accumulation_after_sequential_timeouts(self):
@@ -155,7 +155,6 @@ class TestNoLingeringProcesses:
                 assert pid is not None
                 pids.append(pid)
 
-        time.sleep(0.1)
         assert pids[0] != pids[1]
         assert all(not _pid_alive(pid) for pid in pids)
 
@@ -192,7 +191,7 @@ class TestNoLingeringProcesses:
                 )
             worker = _worker()
             assert worker.start_method == "spawn"
-            time.sleep(0.1)
+            assert worker.last_pid is not None
             assert not _pid_alive(worker.last_pid)
         finally:
             if saved is None:
