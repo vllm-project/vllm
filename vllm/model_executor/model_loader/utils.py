@@ -120,12 +120,7 @@ def initialize_model(
 
                 # before any weight is allocated: refuses unsupported
                 # deployments of a requested specialized decode
-                provider = resolve_decode_provider(
-                    vllm_config,
-                    named_only=getattr(
-                        model_class, "named_decode_providers_only", False
-                    ),
-                )
+                provider = resolve_decode_provider(vllm_config)
             model = model_class(vllm_config=vllm_config, prefix=prefix)
             if provider is not None:
                 model.decode_provider = provider

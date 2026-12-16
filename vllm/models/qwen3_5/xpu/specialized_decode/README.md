@@ -14,14 +14,6 @@ MoE without constructing a specialized executor, allocating its workspaces or
 importing the optional shared-expert provider. Dense and MTP models retain their
 default implementation.
 
-For `Qwen3_5MoeForCausalLM` and `Qwen3_5MoeForConditionalGeneration` (also
-used by Qwen3.6-35B-A3B), `decode_backend=<provider-name>` selects a registered
-XPU layer provider instead of this built-in MoE stage. The plugin must register
-for the checkpoint's architecture and attach its executor to the text backbone
-(`model.model` or `model.language_model.model`). An unknown name fails before
-weight allocation. The model does not supply external kernels or enable a draft
-provider. `--monokernel` still selects the built-in implementation below.
-
 Explicit `decode_backend=latency_specialized` validates the deployment before
 model construction. The initial qualified envelope is deliberately narrow:
 
