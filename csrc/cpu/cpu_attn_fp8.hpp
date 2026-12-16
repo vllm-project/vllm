@@ -55,16 +55,16 @@ template <typename scalar_t, uint8_t (*quant_fn)(float, float)>
 inline void reshape_and_cache_fp8_amx_impl(
     const scalar_t* key_ptr, const scalar_t* value_ptr, uint8_t* key_cache_ptr,
     uint8_t* value_cache_ptr, const int64_t* slot_ptr, int64_t token_num,
-    int64_t head_num, int64_t head_dim, int64_t block_size, int64_t k_stride0,
-    int64_t k_stride1, int64_t v_stride0, int64_t v_stride1, int64_t kc_stride0,
-    int64_t kc_stride1, int64_t vc_stride0, int64_t vc_stride1, float k_inv,
-    float v_inv) {
+    int64_t head_num, int64_t head_dim, int64_t head_dim_v, int64_t block_size,
+    int64_t k_stride0, int64_t k_stride1, int64_t v_stride0, int64_t v_stride1,
+    int64_t kc_stride0, int64_t kc_stride1, int64_t vc_stride0,
+    int64_t vc_stride1, float k_inv, float v_inv) {
   constexpr int64_t token_num_per_group = 16;  // AMX_TILE_ROW_NUM
   const int64_t halfword_num = head_dim / 2;   // 2 FP8 per uint16
   const int64_t halfword_num_per_group = token_num_per_group * halfword_num;
   constexpr int64_t head_elems_per_group = 16;
   constexpr int64_t token_num_per_sub_group = 2;  // = 4 / sizeof(BF16)
-  const int64_t group_num = head_dim / head_elems_per_group;
+  const int64_t group_num = head_dim_v / head_elems_per_group;
   const int64_t group_size = block_size * head_elems_per_group;
 
 #pragma omp parallel for collapse(2) schedule(static)
@@ -135,10 +135,10 @@ template <typename scalar_t, uint8_t (*quant_fn)(float, float)>
 inline void reshape_and_cache_fp8_vec_impl(
     const scalar_t* key_ptr, const scalar_t* value_ptr, uint8_t* key_cache_ptr,
     uint8_t* value_cache_ptr, const int64_t* slot_ptr, int64_t token_num,
-    int64_t head_num, int64_t head_dim, int64_t block_size, int64_t k_stride0,
-    int64_t k_stride1, int64_t v_stride0, int64_t v_stride1, int64_t kc_stride0,
-    int64_t kc_stride1, int64_t vc_stride0, int64_t vc_stride1, float k_inv,
-    float v_inv) {
+    int64_t head_num, int64_t head_dim, int64_t head_dim_v, int64_t block_size,
+    int64_t k_stride0, int64_t k_stride1, int64_t v_stride0, int64_t v_stride1,
+    int64_t kc_stride0, int64_t kc_stride1, int64_t vc_stride0,
+    int64_t vc_stride1, float k_inv, float v_inv) {
 #pragma omp parallel for collapse(2) schedule(static)
   for (int64_t tok = 0; tok < token_num; ++tok) {
     for (int64_t h = 0; h < head_num; ++h) {
@@ -154,11 +154,11 @@ inline void reshape_and_cache_fp8_vec_impl(
       for (int64_t i = 0; i < head_dim; ++i)
         kdst[i * block_size] = quant_fn(static_cast<float>(ksrc[i]), k_inv);
 
-      // Value layout: row-major within block (contiguous head_dim bytes)
+      // Value layout: row-major within block (contiguous head_dim_v bytes)
       const scalar_t* vsrc = value_ptr + tok * v_stride0 + h * v_stride1;
       uint8_t* vdst = value_cache_ptr + block_idx * vc_stride0 +
-                      h * vc_stride1 + block_offset * head_dim;
-      for (int64_t i = 0; i < head_dim; ++i)
+                      h * vc_stride1 + block_offset * head_dim_v;
+      for (int64_t i = 0; i < head_dim_v; ++i)
         vdst[i] = quant_fn(static_cast<float>(vsrc[i]), v_inv);
     }
   }
