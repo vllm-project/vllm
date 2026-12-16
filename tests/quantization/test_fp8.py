@@ -59,6 +59,50 @@ MODELS = [
 ]
 
 
+@override_parallel_groups(SingleRankGroup())
+def test_fp8_activation_phases(default_vllm_config):
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
+        cutlass_fp8_supported,
+    )
+
+    if not cutlass_fp8_supported():
+        pytest.skip("Requires CUTLASS FP8")
+
+    config = default_vllm_config
+    config.model_config = SimpleNamespace(
+        dtype=torch.bfloat16,
+        quantization_config=QuantizationConfigArgs(
+            linear={"phase": {"prefill": "fp8_per_token", "decode": None}}
+        ),
+    )
+    layer = torch.nn.Module()
+    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+        method = Fp8LinearMethod(Fp8Config())
+        method.create_weights(
+            layer,
+            256,
+            [128],
+            256,
+            128,
+            torch.bfloat16,
+            weight_loader=default_weight_loader,
+        )
+        layer.weight.data.copy_(torch.randn(128, 256))
+        layer.weight_scale.data.fill_(0.125)
+        method.process_weights_after_loading(layer)
+        x = torch.randn(6, 256)
+        bias = torch.randn(128)
+        mask = torch.tensor([True, False, True, True, False, False])
+
+    expected = method.fp8_linear.apply_weights(layer, x, bias)
+    weight = layer.weight.to(x.dtype) * layer.weight_scale
+    expected[~mask] = torch.nn.functional.linear(x[~mask], weight.t(), bias)
+    with set_forward_context(None, config, is_prefill=mask, num_prefill_rows=3):
+        actual = method.apply(layer, x, bias)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Humming requires CUDA.")
 @pytest.mark.parametrize("block_quant", [False, True])
 def test_humming_fp8_matches_checkpoint_forward(

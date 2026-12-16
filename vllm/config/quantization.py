@@ -37,6 +37,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
     kMxfp8Dynamic,
     kMxfp8Static,
+    kNvfp4Dynamic,
     kNvfp4DynamicToken,
     kNvfp4Static,
 )
@@ -51,6 +52,7 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "fp8_per_block_dynamic": kFp8Dynamic128Sym,
     "mxfp8": kMxfp8Dynamic,
     "mxfp4": kMxfp4Dynamic,
+    "nvfp4": kNvfp4Dynamic,
     "nvfp4_per_token": kNvfp4DynamicToken,
     "int8_per_channel_static": kInt8StaticChannelSym,
     "lut_b": kLutBStatic,
@@ -68,6 +70,7 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
 _WEIGHT_QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "mxfp8": kMxfp8Static,
     "mxfp4": kMxfp4Static,
+    "nvfp4": kNvfp4Static,
     "int8_per_group_32": kInt8Static32Sym,
 }
 
@@ -110,6 +113,17 @@ def quant_key_name(quant_key: QuantKey | None) -> str | None:
 
 
 @config
+class ActivationPhases:
+    """Activation formats for rows that share one set of weights."""
+
+    prefill: QuantKeyField = Field(...)
+    """Activation key for prompt rows, or null for unquantized activations."""
+
+    decode: QuantKeyField = Field(...)
+    """Activation key for decode rows, or null for unquantized activations."""
+
+
+@config
 class QuantSpec:
     """Quantization spec for one layer kind (linear or MoE).
 
@@ -131,6 +145,9 @@ class QuantSpec:
     quantization (see `InputHadamardLinearMethod`). The GEMM result is
     unchanged up to quantization error, which the rotation shrinks by spreading
     outliers across each block. Linear layers only; validated with MXFP4."""
+
+    phase: ActivationPhases | None = None
+    """Explicit per-phase activation keys. Mutually exclusive with activation."""
 
     fields_set: frozenset[str] = field(init=False, repr=False, compare=False)
     """Names explicitly provided when constructing this spec."""
@@ -157,6 +174,10 @@ class QuantSpec:
                 setattr(self, field_name, None)
             else:
                 fields_set.add(field_name)
+        if self.phase is not None:
+            if "activation" in fields_set:
+                raise ValueError("phase and activation are mutually exclusive")
+            fields_set.add("phase")
         # `None` means "no rotation", so a set size is always explicit.
         if self.hadamard_size is not None:
             fields_set.add("hadamard_size")
@@ -165,14 +186,18 @@ class QuantSpec:
     def __str__(self) -> str:
         """The spec as configured, e.g. `mxfp4` or
         `{"weight":"mxfp4","activation":null}`."""
-        if "activation" not in self.fields_set:
-            name = str(quant_key_name(self.weight))
-        else:
-            spec = {
-                "weight": quant_key_name(self.weight),
-                "activation": quant_key_name(self.activation),
+        weight = quant_key_name(self.weight)
+        if self.phase is not None:
+            phase = {
+                "prefill": quant_key_name(self.phase.prefill),
+                "decode": quant_key_name(self.phase.decode),
             }
+            name = json.dumps({"weight": weight, "phase": phase}, separators=(",", ":"))
+        elif "activation" in self.fields_set:
+            spec = {"weight": weight, "activation": quant_key_name(self.activation)}
             name = json.dumps(spec, separators=(",", ":"))
+        else:
+            name = str(weight)
         if self.hadamard_size is not None:
             name = f"{name}_hadamard{self.hadamard_size}"
         return name
@@ -205,6 +230,13 @@ class QuantizationConfigArgs:
     Mutually exclusive with `linear` and `moe`.
     """
 
+    @property
+    def has_activation_phases(self) -> bool:
+        return any(
+            spec is not None and spec.phase is not None
+            for spec in (self.linear, self.moe)
+        )
+
     @field_validator("linear", "moe", mode="before")
     @classmethod
     def _coerce_spec(cls, v: Any, info: ValidationInfo) -> Any:
@@ -220,7 +252,7 @@ class QuantizationConfigArgs:
                     f"online shorthand {v!r} does not define a {field_name} spec"
                 )
             return spec
-        return QuantSpec(weight=_coerce_quant_key(v))
+        return QuantSpec(weight=v)
 
     @field_validator("targets", mode="before")
     @classmethod
@@ -249,6 +281,8 @@ class QuantizationConfigArgs:
                     f"targets[{pattern}] must be an online shorthand name or "
                     f"a quantization spec, got {type(target).__name__}"
                 )
+            if isinstance(target, QuantSpec) and target.phase is not None:
+                raise ValueError("phase is only supported on linear and moe specs")
             if pattern.startswith("re:"):
                 try:
                     re.compile(pattern[3:])

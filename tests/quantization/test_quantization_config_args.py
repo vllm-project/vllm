@@ -46,6 +46,22 @@ def test_args_resolve_ambiguous_strings_by_field():
     assert args.moe == QuantSpec(weight=kMxfp4Static, activation=kMxfp4Dynamic)
 
 
+def test_activation_phases():
+    args = QuantizationConfigArgs(
+        linear={"phase": {"prefill": "fp8_per_token", "decode": None}},
+        moe={"phase": {"prefill": "mxfp4", "decode": "mxfp8"}},
+    )
+    assert args.linear.phase.prefill == kFp8DynamicTokenSym
+    assert args.linear.phase.decode is None
+    assert args.moe.phase.prefill == kMxfp4Dynamic
+    assert args.moe.phase.decode == kMxfp8Dynamic
+
+    with pytest.raises(ValueError, match="decode"):
+        QuantSpec(phase={"prefill": "mxfp4"})
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        QuantSpec(phase=args.moe.phase, activation=None)
+
+
 def test_quant_spec_resolves_string_to_quant_key():
     spec = quant_spec(weight="mxfp8", activation="fp8_per_token")
     assert spec.weight == kMxfp8Static

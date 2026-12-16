@@ -303,11 +303,10 @@ class ModelConfig:
     """User-facing quantization configuration. Carries per-layer-kind specs
     (linear, moe) and ignore patterns; see `QuantizationConfigArgs`.
     Auto-populated from the matching online shorthand when `quantization` is
-    one of the values in `ONLINE_QUANT_SHORTHAND_NAMES`."""
-    allow_dynamic_activation_quantization: bool = False
-    """Allow supported backends to change activation quantization by batch.
-    WARNING: This can reduce accuracy and make outputs depend on other requests
-    in the batch. Checkpoint metadata alone cannot enable this option."""
+    one of the values in `ONLINE_QUANT_SHORTHAND_NAMES`.
+    WARNING: Setting `linear.phase` or `moe.phase` to different prefill and
+    decode activation formats can reduce accuracy. Checkpoint metadata alone
+    cannot enable this option."""
     allow_deprecated_quantization: bool = False
     """Whether to allow deprecated quantization methods."""
     enforce_eager: bool = False
@@ -1489,6 +1488,13 @@ class ModelConfig:
 
         return convert_type
 
+    @property
+    def has_activation_phases(self) -> bool:
+        return (
+            isinstance(self.quantization_config, QuantizationConfigArgs)
+            and self.quantization_config.has_activation_phases
+        )
+
     def _verify_quantization(self) -> None:
         from vllm.config.quantization import (
             _DEFERRED_ONLINE_SHORTHANDS,
@@ -1508,18 +1514,15 @@ class ModelConfig:
         # Parse quantization method from the HF model config, if available.
         quant_cfg = self.model_arch_config.quantization_config
 
-        if quant_cfg and quant_cfg.get("allow_dynamic_activation_quantization"):
-            logger.warning(
-                "The model provider requests dynamic activation quantization. "
-                "Only --allow-dynamic-activation-quantization grants permission."
-            )
-        if self.allow_dynamic_activation_quantization:
-            logger.warning(
-                "Dynamic activation quantization is allowed. This can reduce "
-                "accuracy and make outputs depend on other requests in the batch."
-            )
-
         if quant_cfg is not None:
+            if quant_cfg.get("allow_dynamic_activation_quantization") or any(
+                isinstance(spec := quant_cfg.get(kind), dict) and "phase" in spec
+                for kind in ("linear", "moe")
+            ):
+                logger.warning(
+                    "The model provider requests dynamic activation quantization. "
+                    "Only an explicit phase in --quantization-config enables it."
+                )
             quant_method = quant_cfg["quant_method"]
             # Quantization methods which are overrides (i.e. they have a
             # `override_quantization_method` method) must be checked in order
@@ -1638,6 +1641,19 @@ class ModelConfig:
             online_args = resolve_quantization_config(
                 self.quantization, self.quantization_config
             )
+            if online_args is not None and online_args.has_activation_phases:
+                if (
+                    self.runner_type != "generate"
+                    or current_platform.uses_standalone_cpu_model_runner()
+                ):
+                    raise ValueError(
+                        "Activation phases require the GPU generation runner"
+                    )
+                self.quantization_config = online_args
+                logger.warning(
+                    "Per-phase activation quantization can reduce accuracy. "
+                    "Prefill and decode rows may use different activation formats."
+                )
             # Activation-only overrides do not replace checkpoint weights.
             has_online_weights = _quantizes_weights(online_args)
             quant_cls = me_quant.get_quantization_config(self.quantization)
@@ -1750,6 +1766,10 @@ class ModelConfig:
             )
 
         prefill_context_parallel_size = parallel_config.prefill_context_parallel_size
+        if prefill_context_parallel_size > 1 and self.has_activation_phases:
+            raise ValueError(
+                "Activation phases do not support prefill context parallelism"
+            )
         decode_context_parallel_size = parallel_config.decode_context_parallel_size
         if (
             decode_context_parallel_size > prefill_context_parallel_size

@@ -65,6 +65,61 @@ from vllm.model_executor.model_loader.weight_utils import get_quant_config
 from vllm.platforms import current_platform
 
 
+@override_parallel_groups(SingleRankGroup())
+def test_nvfp4_activation_phases(default_vllm_config):
+    from vllm._custom_ops import scaled_fp8_quant
+    from vllm.model_executor.layers.quantization.modelopt import resolve
+    from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
+        cutlass_fp4_supported,
+    )
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+
+    if not cutlass_fp4_supported():
+        pytest.skip("Requires CUTLASS FP4")
+
+    config = default_vllm_config
+    config.kernel_config.linear_backend = "cutlass"
+    config.model_config = SimpleNamespace(
+        dtype=torch.bfloat16,
+        quantization_config=QuantizationConfigArgs(
+            linear={"phase": {"prefill": "nvfp4", "decode": "fp8_per_token"}}
+        ),
+    )
+    layer = torch.nn.Module()
+    method = ModelOptLinearMethod(
+        *resolve(
+            "NVFP4", ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True), "proj"
+        )
+    )
+    with torch.device("cuda"):
+        method.create_weights(
+            layer,
+            256,
+            [128],
+            256,
+            128,
+            torch.bfloat16,
+            weight_loader=default_weight_loader,
+        )
+        layer.weight.data.random_(0, 256)
+        layer.weight_scale.data.copy_(torch.rand(128, 16))
+        layer.weight_scale_2.data.fill_(0.125)
+        layer.input_scale.data.fill_(0.001)
+        weight = method.dequantize_weight(layer)
+        method.process_weights_after_loading(layer)
+        x = torch.randn(6, 256, dtype=torch.bfloat16)
+        mask = torch.tensor([True, False, True, True, False, False])
+
+    expected = method.kernel.apply_weights(layer, x)
+    q, scale = scaled_fp8_quant(x[~mask], use_per_token_if_dynamic=True)
+    expected[~mask] = torch.nn.functional.linear(
+        (q.float() * scale).to(x.dtype), weight
+    )
+    with set_forward_context(None, config, is_prefill=mask, num_prefill_rows=3):
+        actual = method.apply(layer, x)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 @pytest.fixture(scope="function", autouse=True)
 def enable_pickle(monkeypatch):
     """`LLM.apply_model` requires pickling a function."""

@@ -188,6 +188,14 @@ class BaseModelLoader(ABC):
             gc.collect()
             torch.accelerator.empty_cache()
 
+        if model_config.has_activation_phases:
+            from vllm.model_executor.layers.quantization.utils.phase_split import (
+                validate_activation_phases,
+            )
+
+            validate_activation_phases(
+                model, model_config, vllm_config.parallel_config.pipeline_parallel_size
+            )
         model = model.eval()
         bind_model_loader(model, self)
         return model

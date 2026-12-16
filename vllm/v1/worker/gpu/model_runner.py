@@ -1666,12 +1666,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         # Prepare positions and seq_lens.
+        is_prefill = (
+            torch.empty_like(is_padding)
+            if batch_req_state.has_prefill and self.model_config.has_activation_phases
+            else None
+        )
         prepare_pos_seq_lens(
             idx_mapping,
             query_start_loc,
             self.req_states.num_computed_tokens.gpu,
             self.input_buffers.positions,
             self.input_buffers.seq_lens,
+            self.req_states.prefill_len.gpu,
+            is_prefill,
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
 
@@ -1746,6 +1753,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_ids=self.input_buffers.input_ids[:num_tokens_after_padding],
             positions=self.input_buffers.positions[:num_tokens_after_padding],
             is_padding=is_padding,
+            is_prefill=is_prefill,
             logits_indices=logits_indices,
             cu_num_logits=cu_num_logits,
             cu_num_logits_np=cu_num_logits_np,
@@ -1999,7 +2007,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.lora_config, self.lora_state, req_ids, dummy_run
             )
 
-        skip_compiled = False
+        # Compact phase splits have data-dependent shapes. Decode stays graphable.
+        split_phases = self.model_config.has_activation_phases and (
+            is_profile or (batch_req_state is not None and batch_req_state.has_prefill)
+        )
+        skip_compiled = split_phases
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
             # Encoder-decoder models such as Whisper should run eager/non-compiled
             # when encoder inputs are scheduled, because this step updates
@@ -2018,7 +2030,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
-                self.ubatch_runner is not None and not skip_attn_for_dummy_run
+                self.ubatch_runner is not None
+                and not skip_attn_for_dummy_run
+                and not split_phases
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
@@ -2282,6 +2296,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_active_loras=batch_desc.num_active_loras,
             )
 
+            num_prefill_rows = 0
+            if split_phases and is_profile:
+                # Include both kernels and the gather/scatter buffers in peak memory.
+                num_prefill_rows = max(input_batch.num_tokens - 1, 1)
+                input_batch.is_prefill = torch.zeros_like(input_batch.is_padding)
+                input_batch.is_prefill[:num_prefill_rows] = True
+            elif input_batch.is_prefill is not None:
+                remaining = (
+                    input_batch.prefill_len_np
+                    - input_batch.num_computed_prefill_tokens_np
+                )
+                num_prefill_rows = int(
+                    np.minimum(input_batch.num_scheduled_tokens, remaining).sum()
+                )
+
             with set_forward_context(
                 attn_metadata,
                 self.vllm_config,
@@ -2294,6 +2323,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mapping=slot_mappings_by_layer,
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
+                is_prefill=input_batch.is_prefill,
+                num_prefill_rows=num_prefill_rows,
             ):
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata

@@ -390,37 +390,39 @@ def test_jit_monitor_mode_arg(mode):
     assert engine_args.create_observability_config().jit_monitor_mode == mode
 
 
-def test_dynamic_activation_quantization_requires_opt_in(tmp_path, caplog_vllm):
+def test_activation_phases_require_opt_in(tmp_path, caplog_vllm):
     from transformers import LlamaConfig
 
-    from vllm.config import ParallelConfig, SpeculativeConfig
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+    )
 
+    spec = {"linear": {"phase": {"prefill": "nvfp4", "decode": None}}}
     LlamaConfig(
         architectures=["LlamaForCausalLM"],
         quantization_config={
-            "quant_method": "fp8",
-            "allow_dynamic_activation_quantization": True,
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "model.layers.0.mlp.down_proj": {"quant_algo": "NVFP4"}
+            },
+            **spec,
         },
     ).save_pretrained(tmp_path)
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = ["--model", str(tmp_path)]
     config = EngineArgs.from_cli_args(parser.parse_args(args)).create_model_config()
-    assert not config.allow_dynamic_activation_quantization
+    assert not config.has_activation_phases
     assert "model provider requests" in caplog_vllm.text
 
-    args.append("--allow-dynamic-activation-quantization")
+    args.extend(["--quantization-config", json.dumps(spec)])
     config = EngineArgs.from_cli_args(parser.parse_args(args)).create_model_config()
-    assert config.allow_dynamic_activation_quantization
+    assert config.quantization == "modelopt_mixed"
+    assert config.has_activation_phases
+    phase = config.quantization_config.linear.phase
+    assert phase.prefill == kNvfp4Dynamic
+    assert phase.decode is None
     assert "can reduce accuracy" in caplog_vllm.text
-
-    spec = SpeculativeConfig(
-        target_model_config=config,
-        target_parallel_config=ParallelConfig(),
-        model=str(tmp_path),
-        method="draft_model",
-        num_speculative_tokens=2,
-    )
-    assert spec.draft_model_config.allow_dynamic_activation_quantization
 
 
 def test_sleep_mode_backend_arg():
