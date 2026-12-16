@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from vllm.config import VllmConfig, WeightTransferConfig, set_current_vllm_config
+from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.model_loader.reload import (
     abort_reload,
     finish_reload,
@@ -108,6 +109,25 @@ def test_abort_ends_the_update(monkeypatch, mode, preprocessed):
     finish_reload(model, _MODEL_CONFIG, _DEVICE)
     for name, param in model.named_parameters():
         torch.testing.assert_close(param, _checkpoint(1.02)[name])
+
+
+@pytest.mark.parametrize("mode", ["direct", "layerwise"])
+def test_abort_restores_lora_wrapper(monkeypatch, mode):
+    monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
+    model = _TinyModel()
+    record_metadata_for_reloading(model)
+    model.load_weights(_checkpoint().items())
+    process_weights_after_loading(model, _MODEL_CONFIG, _DEVICE)
+    wrapper = BaseLayerWithLoRA()
+    wrapper.base_layer = model.proj
+    model.proj = wrapper
+
+    start_reload(model)
+    model.load_weights([("embed.weight", _checkpoint(1.01)["embed.weight"])])
+    abort_reload(model)
+
+    assert model.proj is wrapper
+    torch.testing.assert_close(model.proj.weight, _checkpoint()["proj.weight"])
 
 
 class _Outer(torch.nn.Module):
