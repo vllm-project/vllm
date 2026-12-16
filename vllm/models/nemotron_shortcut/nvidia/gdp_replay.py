@@ -29,6 +29,7 @@ publishes states at block boundaries; before the next forward it moves
 requests that changed blocks (`migrate`).
 """
 
+import inspect
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -101,15 +102,21 @@ def _copy_slots(
     tl.store(out_ptr + rows, slot.to(tl.int32), mask=inside)
 
 
-# One compile for every batch size and window layout: Triton would otherwise
-# specialize the counts and strides on == 1 and on divisibility by 16, and a
-# step whose counts fall in a class warmup missed would compile mid-serving.
-@triton.jit(
-    do_not_specialize=[
-        "slots", "strides", "loc_ptr", "capacity", "out_stride", "batch",
-        "padded", "write_dst", "batch_rows_ptr", "gather_rows",
+def _jit_compiled_once(kernel: Callable) -> Any:
+    """`triton.jit` that specializes none of `kernel`'s runtime arguments.
+    These kernels are compiled once per `GdpReplayTrackers._launch_compiled`
+    key and launched without Triton's JIT dispatch, so the compiled code must
+    hold for every value: Triton would otherwise specialize integers on == 1
+    and integers and pointers on divisibility by 16."""
+    runtime = [
+        name
+        for name, parameter in inspect.signature(kernel).parameters.items()
+        if parameter.annotation is not tl.constexpr
     ]
-)  # fmt: skip
+    return triton.jit(do_not_specialize=runtime)(kernel)
+
+
+@_jit_compiled_once
 def _plan_step_kernel(
     slots,
     strides,
@@ -234,15 +241,7 @@ def _commit_rows(
     return committed, batch_row, accepted, base, hist, bank
 
 
-# The after-sampling kernels launch every step on the host's critical path:
-# each is compiled once (`GdpReplayTrackers._launch_compiled`) and launched without
-# Triton's JIT dispatch, so no argument may specialize the compiled code.
-@triton.jit(
-    do_not_specialize=[
-        "num_sampled_ptr", "num_rows", "step_slots_ptr", "step_rows_ptr",
-        "step_batch_ptr", "trackers_ptr", "capacity", "modulus",
-    ]
-)  # fmt: skip
+@_jit_compiled_once
 def _commit_sampled_kernel(
     num_sampled_ptr,
     num_rows,
@@ -270,14 +269,7 @@ def _commit_sampled_kernel(
     )
 
 
-@triton.jit(
-    do_not_specialize=[
-        "num_sampled_ptr", "idx_mapping_ptr", "computed_ptr", "live_cols_ptr",
-        "num_rows", "step_slots_ptr", "step_rows_ptr", "step_batch_ptr",
-        "trackers_ptr", "tables_ptr", "layer_groups_ptr", "table_stride",
-        "selection_ptr", "modulus", "num_layers", "capacity", "block_size",
-    ]
-)  # fmt: skip
+@_jit_compiled_once
 def _commit_publish_kernel(
     num_sampled_ptr,
     idx_mapping_ptr,
@@ -391,13 +383,7 @@ def _commit_publish_kernel(
     tl.store(num_active_ptr, published)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "idx_mapping_ptr", "num_rows", "src_cols_ptr", "dst_cols_ptr",
-        "tables_ptr", "layer_groups_ptr", "table_stride", "trackers_ptr",
-        "moves_ptr", "num_layers", "capacity",
-    ]
-)  # fmt: skip
+@_jit_compiled_once
 def _migrate_select_kernel(
     idx_mapping_ptr,
     num_rows,
@@ -467,11 +453,7 @@ def _migrate_select_kernel(
     tl.store(count_ptr, moved)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "moves_ptr", "num_layers", "capacity", "pages_ptr", "num_states",
-    ]
-)  # fmt: skip
+@_jit_compiled_once
 def _migrate_copy_kernel(
     moves_ptr,
     num_layers,
