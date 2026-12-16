@@ -651,6 +651,7 @@ def _make_cpu_hisparse_worker(
     *,
     eager_host_mirror: bool = True,
     shared_host_region: object | None = None,
+    staging_ready: bool = False,
     block_size: int = 4,
     width: int = 8,
     num_blocks: int = 4,
@@ -662,14 +663,18 @@ def _make_cpu_hisparse_worker(
     class _TrackedEvent:
         def __init__(self, *args, **kwargs) -> None:
             self.recorded_on: list[object] = []
+            self.ready = True
+            self.ready_on_record = True
 
         def record(self, stream=None) -> None:
             self.recorded_on.append(stream)
+            self.ready = self.ready_on_record
 
         def query(self) -> bool:
-            return True
+            return self.ready
 
         def synchronize(self) -> None:
+            self.ready = True
             sync_events.append(self)
 
     def swap_blocks_batch(src, dst, sizes):
@@ -747,6 +752,9 @@ def _make_cpu_hisparse_worker(
         shared_host_region=shared_host_region,
     )
     worker._invalidate_written_slots = MagicMock()
+    for staging in worker._slot_mapping_stagings:
+        staging.event.ready_on_record = staging_ready
+        staging.event.ready = staging_ready
     return worker, handle, compute_stream, sync_events, dma_log
 
 
@@ -1079,3 +1087,72 @@ def test_shared_host_pool_submits_mirror_before_finish_forward_returns(
     torch.testing.assert_close(
         handle.runtime.host_cache[4], torch.full((width,), 1.5)
     )
+
+
+def test_finish_mirror_phase_submits_immediately_when_staging_ready(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """On a private host pool, when state.event.query() is already True at
+    finish_forward(), resolve and submit DMA immediately with zero host sync
+    so CPU resolve/enqueue work stays off start_step(N+1)'s critical path."""
+    block_size, width = 4, 8
+    worker, handle, compute_stream, sync_events, dma_log = _make_cpu_hisparse_worker(
+        monkeypatch,
+        eager_host_mirror=True,
+        staging_ready=True,
+        block_size=block_size,
+        width=width,
+    )
+    handle.slot_mapping[0] = 4
+    meta = HiSparseConnectorMetadata(
+        None,
+        (),
+        (),
+        {
+            "req": (
+                HiSparseRowMirror(
+                    source_starts=(4,),
+                    destination_start=4,
+                    num_rows=block_size,
+                ),
+            )
+        },
+        True,
+        {},
+    )
+    worker.start_step(meta, None, ["req"], num_tokens=1)
+    step_host_write_event = worker.host_write_event
+    worker.prepare_forward(
+        {
+            "layer0": SimpleNamespace(
+                num_actual_tokens=1,
+                num_decode_tokens=1,
+                num_reqs=1,
+                max_query_len=1,
+                req_id_per_token=torch.zeros(1, dtype=torch.int32),
+            )
+        }
+    )
+    handle.view.cache[1, 0] = 1.5
+    compute_stream.wait_event.reset_mock()
+    worker.finish_forward()
+
+    # Staging was already complete: resolved & submitted immediately without
+    # synchronize(), no _pending_mirror left, and no redundant staging wait.
+    assert worker._pending_mirror is None
+    assert sync_events == []
+    assert len(dma_log) == 1
+    compute_stream.wait_event.assert_called_once_with(step_host_write_event)
+    torch.testing.assert_close(
+        handle.runtime.host_cache[4], torch.full((width,), 1.5)
+    )
+
+    # Next start_step has zero deferred mirror work.
+    worker.start_step(
+        HiSparseConnectorMetadata(None, (), (), {}, True, {}),
+        None,
+        [],
+        num_tokens=0,
+    )
+    assert sync_events == []
+    assert len(dma_log) == 1

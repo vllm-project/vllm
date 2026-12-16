@@ -1003,23 +1003,23 @@ class HiSparseConnectorWorker:
             state = self._slot_mapping_staging
             if state is not None and state.num_tokens:
                 if pending_layers or self._draft_mirror_pending:
-                    if self.shared_host_region is None:
-                        # Defer resolving the staged slot mapping and enqueuing
-                        # post-forward mirror DMA to the next step's
-                        # _finish_previous_step, so we do not block the host at
-                        # the end of every decode forward while the GPU is still
-                        # running the previous step.
+                    # Defer only for private host pools when staging is still in
+                    # flight:
+                    # - With a shared TP host pool, reader ranks wait on the IPC
+                    #   host_write_event at the start of the next step before
+                    #   the writer's _finish_previous_step may run.
+                    # - When state.event.query() is already True, resolving and
+                    #   enqueuing here has zero host stall and keeps CPU
+                    #   resolve/enqueue work off start_step(N+1)'s critical path.
+                    if self.shared_host_region is None and not state.event.query():
                         self._pending_mirror = _PendingMirror(
                             staging=state,
                             layers=pending_layers,
                             ready_event=ready_event,
                         )
                     else:
-                        # With a shared TP host pool, reader ranks wait on the
-                        # IPC host_write_event at the start of the next step
-                        # before the writer's _finish_previous_step may run, so
-                        # submit and record the mirror DMA before this step ends.
-                        state.event.synchronize()
+                        if self.shared_host_region is not None:
+                            state.event.synchronize()
                         self._resolve_row_mirrors(state)
                         if pending_layers:
                             self._enqueue_row_dma(
