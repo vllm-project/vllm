@@ -123,12 +123,18 @@ class AdaptivePrefillController:
         # Carry that cost into the first mixed step, then use a per-step budget
         # for consecutive mixed steps while preserving the two-step queue bound.
         step_reserve = (
-            sum(step.reserved_ms for step in self.pending.values() if not step.decode_reqs)
+            sum(
+                step.reserved_ms
+                for step in self.pending.values()
+                if not step.decode_reqs
+            )
             if decode_reqs
             else inflight
         )
         allowance = max(0.0, step_allowance - step_reserve)
-        age_candidates = prefill_ids if running_prefill_ids is None else running_prefill_ids
+        age_candidates = (
+            prefill_ids if running_prefill_ids is None else running_prefill_ids
+        )
         aged = any(
             (now - self.last_progress[rid]) * 1000 >= self.max_wait_ms
             for rid in prefill_ids & age_candidates

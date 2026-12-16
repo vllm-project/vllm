@@ -794,7 +794,7 @@ class Scheduler(SchedulerInterface):
                 key=lambda r: (
                     r.request_id in prefill_ids,
                     self.adaptive_prefill.last_progress.get(r.request_id, 0),
-                )
+                ),
             )
 
         self.kv_cache_manager.new_step_starts()
@@ -1032,12 +1032,9 @@ class Scheduler(SchedulerInterface):
 
             if new_blocks is None:
                 if (
-                    (
-                        self.policy == SchedulingPolicy.PRIORITY
-                        or adaptive_budget is not None
-                    )
-                    and request.status == RequestStatus.PREEMPTED
-                ):
+                    self.policy == SchedulingPolicy.PRIORITY
+                    or adaptive_budget is not None
+                ) and request.status == RequestStatus.PREEMPTED:
                     # Preempting this request freed blocks. Its removal from
                     # the admission list positions req_index at the next one.
                     continue

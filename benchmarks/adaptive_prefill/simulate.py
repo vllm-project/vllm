@@ -130,17 +130,15 @@ def probe_after_drain(device_context_divisor: int) -> dict:
         budget = controller.begin(
             now, int(decode), 2048, set() if decode else {request_id}
         )
-        grant = 1 if decode else budget.limit(
-            request_id, prompt_tokens - context, context
+        grant = (
+            1 if decode else budget.limit(request_id, prompt_tokens - context, context)
         )
         if grant <= 0:
             raise RuntimeError("Synthetic prompt made no progress")
         contexts = {} if decode else {request_id: context}
         if not decode:
             budget.admit(request_id, grant, context)
-        controller.commit(
-            step, budget, {request_id: grant}, contexts, int(decode), now
-        )
+        controller.commit(step, budget, {request_id: grant}, contexts, int(decode), now)
         device_ms = 0.5
         if not decode:
             device_ms += 0.03 * grant * (1 + context / device_context_divisor)
@@ -166,7 +164,8 @@ def probe_after_drain(device_context_divisor: int) -> dict:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--after-drain", action="store_true",
+        "--after-drain",
+        action="store_true",
         help="Compare fresh prefill grants under synthetic context-cost mismatch.",
     )
     args = parser.parse_args()
