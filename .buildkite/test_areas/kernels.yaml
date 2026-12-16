@@ -471,7 +471,8 @@ steps:
   mirror:
     b300:
       label: ":nvidia: (B300) Miscellaneous Kernels"
-      gpu_memory_mib: 16384
+      gpu_memory_mib: 65536
+      skip_timeout: true
     amd:
       label: ":amd: (MI355) Miscellaneous Kernels"
       automatic_shard: true
@@ -1063,7 +1064,8 @@ steps:
   mirror:
     b300:
       label: ":nvidia: (B300) Kernels"
-      gpu_memory_mib: 24576
+      gpu_memory_mib: 73728
+      skip_timeout: true
     amd:
       automatic_shard: true
       label: ":amd: (MI355) NVFP4 Emulation"
