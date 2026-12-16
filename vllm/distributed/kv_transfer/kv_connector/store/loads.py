@@ -10,9 +10,8 @@ which keys it holds (`KVStoreConnector`).
 from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from itertools import compress, repeat
-from operator import is_not, ne
-from typing import TYPE_CHECKING
+from functools import cached_property
+from typing import TYPE_CHECKING, NamedTuple
 
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKeys,
@@ -26,6 +25,7 @@ from vllm.v1.core.block_pool import CachedBlockLookup
 from vllm.v1.core.kv_cache_coordinator import find_prefix_cache_hit
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    BlockHashList,
     KVCacheBlock,
     resolve_dcp_kv_block_size,
     resolve_kv_cache_block_sizes,
@@ -55,8 +55,6 @@ class _Lookup:
     max_hit: int
     # The keys asked and the local hit they end past: (local tokens, keys).
     asked: tuple[int, KVKeys] | None = None
-    # Block hash -> the token its prefix ends at, made for the first hit search.
-    ends: dict[BlockHash, int] | None = None
     # Keys a reservation found gone, as (group id, end), missing from then on.
     gone: set[tuple[int, int]] = field(default_factory=set)
     failed_reservations: int = 0
@@ -78,6 +76,19 @@ _LOCAL_BLOCK = KVCacheBlock(block_id=-1)
 _STORE_BLOCK = KVCacheBlock(block_id=-2)
 
 
+class _GroupAnswers(NamedTuple):
+    """The store's answers for one KV cache group's keys."""
+
+    # Index of the group's first key among the keys asked.
+    offset: int
+    # The tokens the group's keys end at, in increasing order.
+    ends: list[int]
+    # Those of the keys the store holds.
+    held: set[int]
+    block_size: int
+    downward_closed: bool
+
+
 class _Answers:
     """The store's answers `results` for `keys`, read by group and prefix end."""
 
@@ -90,22 +101,29 @@ class _Answers:
     ):
         assert len(results) == len(keys)
         self.results = results
-        # Group id -> the ends of its keys the store holds.
-        self.held: dict[int, set[int]] = {}
-        # Group id -> (index of its keys in `keys`, their ends, the ends of
-        # those the store holds, block size, whether it is downward-closed).
-        self._groups: dict[int, tuple[int, list[int], set[int], int, bool]] = {}
+        self._groups: dict[int, _GroupAnswers] = {}
         offset = 0
         for group_id, block_size, ends in zip(
             keys.group_ids, keys.block_sizes, keys.ends
         ):
             answers = results[offset : offset + len(ends)]
-            held = set(compress(ends, map(is_not, answers, repeat(LookupResult.MISS))))
+            held = {
+                end
+                for end, answer in zip(ends, answers)
+                if answer is not LookupResult.MISS
+            }
             held.difference_update(end for g, end in gone if g == group_id)
-            closed = group_id in downward_closed_group_ids
-            self.held[group_id] = held
-            self._groups[group_id] = (offset, ends, held, block_size, closed)
+            self._groups[group_id] = _GroupAnswers(
+                offset,
+                ends,
+                held,
+                block_size,
+                group_id in downward_closed_group_ids,
+            )
             offset += len(ends)
+
+    def block_size(self, group_id: int) -> int:
+        return self._groups[group_id].block_size
 
     def serving(self, group_id: int, end: int) -> int | None:
         """The end of the key that serves group `group_id`'s prefix ending at
@@ -115,23 +133,38 @@ class _Answers:
         group = self._groups.get(group_id)
         if group is None:
             return None
-        _, ends, held, block_size, closed = group
-        if end in held:
+        if end in group.held:
             return end
+        ends = group.ends
         i = bisect_left(ends, end)
-        if not closed or i == len(ends) or ends[i] != end:
+        if not group.downward_closed or i == len(ends) or ends[i] != end:
             return None
-        last = (end - 1) // block_size * block_size + block_size
+        last = (end - 1) // group.block_size * group.block_size + group.block_size
         return next(
-            (e for e in ends[i + 1 : bisect_right(ends, last)] if e in held), None
+            (e for e in ends[i + 1 : bisect_right(ends, last)] if e in group.held),
+            None,
         )
+
+    def held_blocks(self, group_id: int, first_block: int, max_blocks: int) -> int:
+        """How many of group `group_id`'s blocks in a row from block
+        `first_block` on the store holds the key of, at most `max_blocks`."""
+        group = self._groups.get(group_id)
+        if group is None:
+            return 0
+        num_blocks = 0
+        end = (first_block + 1) * group.block_size
+        while num_blocks < max_blocks and end in group.held:
+            num_blocks += 1
+            end += group.block_size
+        return num_blocks
 
     def pending(self, group_id: int, ends: list[int]) -> bool:
         """Whether the answer for one of group `group_id`'s keys ending at
         `ends` is pending."""
-        offset, group_ends, *_ = self._groups[group_id]
+        group = self._groups[group_id]
         return any(
-            self.results[offset + bisect_left(group_ends, end)] is LookupResult.PENDING
+            self.results[group.offset + bisect_left(group.ends, end)]
+            is LookupResult.PENDING
             for end in ends
         )
 
@@ -144,15 +177,22 @@ class _StoreView(CachedBlockLookup):
     def __init__(
         self,
         hash_block_size: int,
-        ends: dict[BlockHash, int],
+        block_hashes: list[BlockHash],
         num_local_tokens: int,
         answers: _Answers,
     ):
         self.hash_block_size = hash_block_size
         self.null_block = _NULL_BLOCK
-        self._ends = ends
+        self._block_hashes = block_hashes
         self._num_local_tokens = num_local_tokens
         self._answers = answers
+
+    @cached_property
+    def _ends(self) -> dict[BlockHash, int]:
+        """Block hash of the request -> the token its prefix ends at."""
+        size = self.hash_block_size
+        stop = (len(self._block_hashes) + 1) * size
+        return dict(zip(self._block_hashes, range(size, stop, size)))
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -162,13 +202,29 @@ class _StoreView(CachedBlockLookup):
             return None
         if end <= self._num_local_tokens:
             return [_LOCAL_BLOCK] * len(kv_cache_group_ids)
-        held = self._answers.held
         for group_id in kv_cache_group_ids:
-            if end not in held.get(group_id, ()) and (
-                self._answers.serving(group_id, end) is None
-            ):
+            if self._answers.serving(group_id, end) is None:
                 return None
         return [_STORE_BLOCK] * len(kv_cache_group_ids)
+
+    def get_cached_prefix(
+        self,
+        block_hashes: BlockHashList,
+        num_blocks: int,
+        kv_cache_group_ids: list[int],
+    ) -> tuple[list[KVCacheBlock], ...]:
+        # `block_hashes` are the request's, one per block: its blocks ending
+        # within the local hit, then those whose keys the store holds.
+        block_size = self._answers.block_size(kv_cache_group_ids[0])
+        num_local = min(self._num_local_tokens // block_size, num_blocks)
+        num_held = min(
+            self._answers.held_blocks(group_id, num_local, num_blocks - num_local)
+            for group_id in kv_cache_group_ids
+        )
+        return tuple(
+            [_LOCAL_BLOCK] * num_local + [_STORE_BLOCK] * num_held
+            for _ in kv_cache_group_ids
+        )
 
     def is_block_unmaterialized(self, block: KVCacheBlock) -> bool:
         return False
@@ -363,9 +419,8 @@ class StoreLoadPlanner:
             ids = [group_block_ids[(end - 1) // block_size] for end in ends]
             # A group may not keep every block of the hit, e.g. a sliding
             # window's blocks that the allocation skipped.
-            allocated = list(map(ne, ids, repeat(NULL_BLOCK_ID)))
-            kept = list(compress(ends, allocated))
-            key_block_ids += compress(ids, allocated)
+            kept = [end for end, i in zip(ends, ids) if i != NULL_BLOCK_ID]
+            key_block_ids += [i for i in ids if i != NULL_BLOCK_ID]
             if kept:
                 group_ids.append(group_id)
                 block_sizes.append(block_size)
@@ -495,10 +550,9 @@ class StoreLoadPlanner:
         # An answer the store returns again compares equal without a per-key pass.
         inputs = (num_local_tokens, len(lookup.gone), results)
         if lookup.search is None or lookup.searched_from != inputs:
-            answers = _Answers(
-                keys, results, lookup.gone, self._downward_closed_group_ids
+            lookup.search = self._find_hit(
+                request, lookup, num_local_tokens, keys, results
             )
-            lookup.search = self._find_hit(request, lookup, num_local_tokens, answers)
             lookup.searched_from = inputs
         return lookup.search
 
@@ -507,21 +561,18 @@ class StoreLoadPlanner:
         request: "Request",
         lookup: _Lookup,
         num_local_tokens: int,
-        answers: _Answers,
+        keys: KVKeys,
+        results: Sequence[LookupResult],
     ) -> tuple[int, KVKeys, bool]:
-        """`_plan`'s hit, keys and whether one of them is pending, from the
-        store's `answers`."""
+        """`_plan`'s hit, keys and whether one of them is pending."""
         no_keys = replace(lookup.keys, group_ids=(), block_sizes=(), ends=())
-        results = answers.results
         if results.count(LookupResult.MISS) == len(results):
             return num_local_tokens, no_keys, False
+        answers = _Answers(keys, results, lookup.gone, self._downward_closed_group_ids)
         block_hashes = request.block_hashes
-        if lookup.ends is None:
-            lookup.ends = {
-                block_hash: (i + 1) * self._hash_block_size
-                for i, block_hash in enumerate(block_hashes)
-            }
-        view = _StoreView(self._hash_block_size, lookup.ends, num_local_tokens, answers)
+        view = _StoreView(
+            self._hash_block_size, block_hashes, num_local_tokens, answers
+        )
         hit_blocks, num_hit_tokens, _ = find_prefix_cache_hit(
             self._lookup_groups,
             [view] * len(self._dcp_world_sizes),

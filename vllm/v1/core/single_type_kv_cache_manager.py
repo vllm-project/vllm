@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -940,17 +939,10 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         else:
             full_block_hashes = block_hashes
 
-        computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
-            [] for _ in range(len(kv_cache_group_ids))
+        # Phase 1: longest run of cached full blocks from the start.
+        computed_blocks = block_pool.get_cached_prefix(
+            full_block_hashes, max_length // block_size, kv_cache_group_ids
         )
-        # Phase 1: longest run of cached full blocks from the start. A missing
-        # block implies every later block misses too (chained hashes).
-        for block_hash in itertools.islice(full_block_hashes, max_length // block_size):
-            cached_block = block_pool.get_cached_block(block_hash, kv_cache_group_ids)
-            if not cached_block:
-                break
-            for computed, cached in zip(computed_blocks, cached_block):
-                computed.append(cached)
         hit_length = len(computed_blocks[0]) * block_size
 
         # Phase 2 (fine-grained only): extend into the first non-full block by
