@@ -59,9 +59,6 @@ _PUBLISH_BUFFERS = (
     "src", "dst", "ring_start", "prefix", "ring_bank", "active", "num_active"
 )  # fmt: skip
 
-# KV-cache groups one launch plans; more take a launch per chunk.
-_GROUPS_PER_LAUNCH = 8
-
 # Programs per replay state in the migration's copy, each a slice of the
 # state's bytes, so even one moving request spreads over the GPU; and the
 # 8-byte words each program copies per iteration.
@@ -109,15 +106,13 @@ def _copy_slots(
 # step whose counts fall in a class warmup missed would compile mid-serving.
 @triton.jit(
     do_not_specialize=[
-        "sp0", "sp1", "sp2", "sp3", "sp4", "sp5", "sp6", "sp7",
-        "st0", "st1", "st2", "st3", "st4", "st5", "st6", "st7", "loc_ptr",
-        "capacity", "out_stride", "batch", "padded", "write_dst", "batch_rows_ptr",
-        "gather_rows",
+        "slots", "strides", "loc_ptr", "capacity", "out_stride", "batch",
+        "padded", "write_dst", "batch_rows_ptr", "gather_rows",
     ]
 )  # fmt: skip
 def _plan_step_kernel(
-    sp0, st0, sp1, st1, sp2, st2, sp3, st3,
-    sp4, st4, sp5, st5, sp6, st6, sp7, st7,
+    slots,
+    strides,
     loc_ptr,
     trackers_ptr,
     capacity,
@@ -135,8 +130,6 @@ def _plan_step_kernel(
     gather_rows,
     batch,
     padded,
-    NUM_GROUPS: tl.constexpr,
-    FIRST_CHUNK: tl.constexpr,
     NUM_SEEDS: tl.constexpr,
     SEED_BLOCK: tl.constexpr,
     TOKENS: tl.constexpr,
@@ -144,79 +137,60 @@ def _plan_step_kernel(
     NULL_BLOCK_ID: tl.constexpr,
     BLOCK: tl.constexpr,
 ):  # fmt: skip
-    """The step's op inputs for up to 8 KV-cache groups, whose slot columns
-    are sp0..sp7 (strides st0..st7). With FIRST_CHUNK (the first 8 groups),
-    it also writes the shared plan rows (valid_len, base, hist_len, ring_bank)
-    at plan_ptr, the ragged-window map if `write_dst`, and the step's NUM_SEEDS
-    seeds, and records the step's rows at step_slots_ptr / step_rows_ptr /
+    """The step's op inputs for every KV-cache group, whose slot columns are
+    the tuple `slots` (row strides `strides`; the first group's hold the
+    cursors): the shared plan rows (valid_len, base, hist_len, ring_bank) at
+    plan_ptr, group g's slots at slots_out_ptr + g * out_stride, the
+    ragged-window map if `write_dst`, and the step's NUM_SEEDS seeds. It
+    records the step's rows at step_slots_ptr / step_rows_ptr /
     step_batch_ptr for the commit after sampling (`commit_sampled`): plan row
-    r is batch row r, or batch_rows_ptr[r] if `gather_rows`. Group g's slots
-    go to slots_out_ptr + g * out_stride."""
+    r is batch row r, or batch_rows_ptr[r] if `gather_rows`."""
     rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = rows < batch
     inside = rows < padded
-    if FIRST_CHUNK:
-        if tl.program_id(0) == 0:
-            # Fresh seeds every step: Philox of a per-process key at offsets
-            # step * NUM_SEEDS + i, so no seed repeats across steps or layers.
-            # Each goes to its own 16-B slot (the op's alignment).
-            key = tl.load(rng_ptr)
-            count = tl.load(rng_ptr + 1)
-            tl.store(rng_ptr + 1, count + 1)
-            i = tl.arange(0, SEED_BLOCK)
-            seeds = tl.randint(key, count * NUM_SEEDS + i).to(tl.int64) & 0xFFFFFFFF
-            tl.store(seeds_ptr + 2 * i, seeds, mask=i < NUM_SEEDS)
-        start = tl.load(loc_ptr + rows, mask=live, other=0)
-        valid = tl.load(loc_ptr + rows + 1, mask=live, other=0) - start
-        slot = tl.load(sp0 + rows * st0, mask=live, other=NULL_BLOCK_ID).to(tl.int64)
-        base = tl.load(trackers_ptr + slot, mask=live, other=0)
-        hist = tl.load(trackers_ptr + capacity + slot, mask=live, other=0)
-        bank = tl.load(trackers_ptr + 2 * capacity + slot, mask=live, other=0)
-        tl.store(step_slots_ptr + rows, slot.to(tl.int32), mask=live)
-        gather = live & (gather_rows != 0)
-        batch_row = tl.load(batch_rows_ptr + rows, mask=gather, other=0)
-        tl.store(step_rows_ptr + rows, tl.where(gather, batch_row, rows), mask=live)
-        if tl.program_id(0) == 0:
-            tl.store(step_batch_ptr, batch)
-        tl.store(trackers_ptr + 3 * capacity + slot, valid, mask=live)
-        tl.store(plan_ptr + rows, valid, mask=inside)
-        tl.store(plan_ptr + out_stride + rows, base, mask=inside)
-        tl.store(plan_ptr + 2 * out_stride + rows, hist, mask=inside)
-        tl.store(plan_ptr + 3 * out_stride + rows, bank, mask=inside)
-        # Ragged windows: token t of request r goes to row r * TOKENS + t of
-        # the op's rectangle.
-        t = tl.arange(0, TOKEN_BLOCK)[None, :]
-        in_window = live[:, None] & (t < valid[:, None]) & (write_dst != 0)
-        position = (rows[:, None] * TOKENS + t).to(tl.int64)
-        tl.store(dst_ptr + start[:, None] + t, position, mask=in_window)
-    _copy_slots(sp0, st0, rows, live, inside, slots_out_ptr, NULL_BLOCK_ID)
-    if NUM_GROUPS > 1:
+    if tl.program_id(0) == 0:
+        # Fresh seeds every step: Philox of a per-process key at offsets
+        # step * NUM_SEEDS + i, so no seed repeats across steps or layers.
+        # Each goes to its own 16-B slot (the op's alignment).
+        key = tl.load(rng_ptr)
+        count = tl.load(rng_ptr + 1)
+        tl.store(rng_ptr + 1, count + 1)
+        i = tl.arange(0, SEED_BLOCK)
+        seeds = tl.randint(key, count * NUM_SEEDS + i).to(tl.int64) & 0xFFFFFFFF
+        tl.store(seeds_ptr + 2 * i, seeds, mask=i < NUM_SEEDS)
+    start = tl.load(loc_ptr + rows, mask=live, other=0)
+    valid = tl.load(loc_ptr + rows + 1, mask=live, other=0) - start
+    slot = tl.load(slots[0] + rows * strides[0], mask=live, other=NULL_BLOCK_ID)
+    slot = slot.to(tl.int64)
+    base = tl.load(trackers_ptr + slot, mask=live, other=0)
+    hist = tl.load(trackers_ptr + capacity + slot, mask=live, other=0)
+    bank = tl.load(trackers_ptr + 2 * capacity + slot, mask=live, other=0)
+    tl.store(step_slots_ptr + rows, slot.to(tl.int32), mask=live)
+    gather = live & (gather_rows != 0)
+    batch_row = tl.load(batch_rows_ptr + rows, mask=gather, other=0)
+    tl.store(step_rows_ptr + rows, tl.where(gather, batch_row, rows), mask=live)
+    if tl.program_id(0) == 0:
+        tl.store(step_batch_ptr, batch)
+    tl.store(trackers_ptr + 3 * capacity + slot, valid, mask=live)
+    tl.store(plan_ptr + rows, valid, mask=inside)
+    tl.store(plan_ptr + out_stride + rows, base, mask=inside)
+    tl.store(plan_ptr + 2 * out_stride + rows, hist, mask=inside)
+    tl.store(plan_ptr + 3 * out_stride + rows, bank, mask=inside)
+    # Ragged windows: token t of request r goes to row r * TOKENS + t of
+    # the op's rectangle.
+    t = tl.arange(0, TOKEN_BLOCK)[None, :]
+    in_window = live[:, None] & (t < valid[:, None]) & (write_dst != 0)
+    position = (rows[:, None] * TOKENS + t).to(tl.int64)
+    tl.store(dst_ptr + start[:, None] + t, position, mask=in_window)
+    for g in tl.static_range(len(slots)):
         _copy_slots(
-            sp1, st1, rows, live, inside, slots_out_ptr + out_stride, NULL_BLOCK_ID
-        )
-    if NUM_GROUPS > 2:
-        _copy_slots(
-            sp2, st2, rows, live, inside, slots_out_ptr + 2 * out_stride, NULL_BLOCK_ID
-        )
-    if NUM_GROUPS > 3:
-        _copy_slots(
-            sp3, st3, rows, live, inside, slots_out_ptr + 3 * out_stride, NULL_BLOCK_ID
-        )
-    if NUM_GROUPS > 4:
-        _copy_slots(
-            sp4, st4, rows, live, inside, slots_out_ptr + 4 * out_stride, NULL_BLOCK_ID
-        )
-    if NUM_GROUPS > 5:
-        _copy_slots(
-            sp5, st5, rows, live, inside, slots_out_ptr + 5 * out_stride, NULL_BLOCK_ID
-        )
-    if NUM_GROUPS > 6:
-        _copy_slots(
-            sp6, st6, rows, live, inside, slots_out_ptr + 6 * out_stride, NULL_BLOCK_ID
-        )
-    if NUM_GROUPS > 7:
-        _copy_slots(
-            sp7, st7, rows, live, inside, slots_out_ptr + 7 * out_stride, NULL_BLOCK_ID
+            slots[g],
+            strides[g],
+            rows,
+            live,
+            inside,
+            slots_out_ptr + g * out_stride,
+            NULL_BLOCK_ID,
         )
 
 
@@ -833,51 +807,42 @@ class GdpReplayTrackers:
     def _launch_plan(
         self, slots, loc, out, row, dst, batch_rows, tokens, batch, padded
     ):
-        """`_plan_step_kernel` over every group: one launch for up to 8
-        groups, one more per further 8."""
+        """`_plan_step_kernel` over every group, in one launch. Each group's
+        slots are a block-table column, read with its row stride."""
         block = 128
         num_seeds = self.seeds.size(0)
-        for first in range(0, len(slots), _GROUPS_PER_LAUNCH):
-            chunk = slots[first : first + _GROUPS_PER_LAUNCH]
-            pointers: list[object] = []
-            for g in range(_GROUPS_PER_LAUNCH):
-                # The kernel reads each group's slots with its stride: a
-                # block-table column. Unused pointers repeat the last group.
-                group_slots = chunk[min(g, len(chunk) - 1)]
-                pointers += [group_slots, group_slots.stride(0)]
-            args = (
-                *pointers,
-                loc,
-                self.trackers,
-                self.base.numel(),
-                out,
-                out[4 + first],
-                row,
-                self._no_dst if dst is None else dst,
-                0 if dst is None else 1,
-                self.rng,
-                self.seeds,
-                self.step_slots,
-                self.step_rows,
-                self.step_batch,
-                self.step_rows if batch_rows is None else batch_rows,
-                0 if batch_rows is None else 1,
-                batch,
-                padded,
-            )
-            constants = dict(
-                NUM_GROUPS=len(chunk),
-                FIRST_CHUNK=first == 0,
-                NUM_SEEDS=num_seeds,
-                SEED_BLOCK=max(2, triton.next_power_of_2(num_seeds)),
-                TOKENS=tokens,
-                TOKEN_BLOCK=triton.next_power_of_2(tokens),
-                NULL_BLOCK_ID=NULL_BLOCK_ID,
-                BLOCK=block,
-            )
-            key = ("plan", len(chunk), first == 0, tokens, loc.dtype, chunk[0].dtype)
-            grid = (triton.cdiv(padded, block), 1, 1)
-            self._launch_compiled(_plan_step_kernel, key, args, grid, constants)
+        args = (
+            tuple(slots),
+            tuple(group_slots.stride(0) for group_slots in slots),
+            loc,
+            self.trackers,
+            self.base.numel(),
+            out,
+            out[4],
+            row,
+            self._no_dst if dst is None else dst,
+            0 if dst is None else 1,
+            self.rng,
+            self.seeds,
+            self.step_slots,
+            self.step_rows,
+            self.step_batch,
+            self.step_rows if batch_rows is None else batch_rows,
+            0 if batch_rows is None else 1,
+            batch,
+            padded,
+        )
+        constants = dict(
+            NUM_SEEDS=num_seeds,
+            SEED_BLOCK=max(2, triton.next_power_of_2(num_seeds)),
+            TOKENS=tokens,
+            TOKEN_BLOCK=triton.next_power_of_2(tokens),
+            NULL_BLOCK_ID=NULL_BLOCK_ID,
+            BLOCK=block,
+        )
+        key = ("plan", len(slots), tokens, loc.dtype, slots[0].dtype)
+        grid = (triton.cdiv(padded, block), 1, 1)
+        self._launch_compiled(_plan_step_kernel, key, args, grid, constants)
 
     def commit_sampled(
         self,

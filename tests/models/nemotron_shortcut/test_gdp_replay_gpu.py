@@ -327,7 +327,7 @@ def test_plan_and_commit_kernels_match_the_reference(num_groups, tokens, padded)
     reference over many steps with flushes, ragged windows and padding rows:
     the cursors at the first group's blocks, every group's slots read as a
     block-table column, the ragged-window map, a fresh seed per GDP layer
-    every step (11 groups take a second launch), and two batch rows that
+    every step (11 groups in the one launch), and two batch rows that
     stand for prefill rows: trailing, or on some steps among the plan's rows,
     as when a decode that drafted nothing sorts after a prefill chunk."""
     generator = torch.Generator().manual_seed(tokens)
@@ -344,8 +344,16 @@ def test_plan_and_commit_kernels_match_the_reference(num_groups, tokens, padded)
         torch.arange(1 + g * batch, 1 + (g + 1) * batch, dtype=torch.int32)
         for g in range(num_groups)
     ]
+
     # The spec block tables' first columns, as the layers pass them: strided.
-    columns = [s.unsqueeze(1).repeat(1, tokens + 1).cuda()[:, 0] for s in slots]
+    # The last group's table starts one element in: the kernel is compiled
+    # once and must not assume aligned slot columns.
+    def column(group_slots: torch.Tensor, offset: int) -> torch.Tensor:
+        table = torch.zeros(offset + batch * (tokens + 1), dtype=torch.int32)
+        table[offset:] = group_slots.unsqueeze(1).repeat(1, tokens + 1).flatten()
+        return table.cuda()[offset:].view(batch, tokens + 1)[:, 0]
+
+    columns = [column(s, int(g == num_groups - 1)) for g, s in enumerate(slots)]
     seen_seeds: set[int] = set()
     for step_index in range(64):
         valid = torch.randint(1, tokens + 1, (batch,), generator=generator)
