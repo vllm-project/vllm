@@ -116,7 +116,7 @@ class ProcessLocalPresenceGaugeCollector(Collector):
         family = GaugeMetricFamily(
             self._name, self._documentation, labels=self._labelnames
         )
-        for series in self._series.values():
+        for series in tuple(self._series.values()):
             for labels in sorted(series):
                 family.add_metric(labels, 1)
         yield family
