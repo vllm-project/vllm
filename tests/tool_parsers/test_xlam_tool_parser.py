@@ -128,6 +128,16 @@ def test_extract_tool_calls_no_tools(xlam_tool_parser, model_output):
 
 
 @pytest.mark.parametrize(
+    ("output", "content"), [("[]", None), ("Done.\n```json\n[]\n```", "Done.")]
+)
+def test_empty_call_array(xlam_tool_parser, output, content):
+    result = xlam_tool_parser.extract_tool_calls(output, request=None)
+    assert not result.tools_called
+    assert result.tool_calls == []
+    assert result.content == content
+
+
+@pytest.mark.parametrize(
     "prefix",
     [
         r"Use \` for inline code. ",

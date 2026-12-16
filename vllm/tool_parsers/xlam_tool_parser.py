@@ -226,6 +226,7 @@ class xLAMToolParser(ToolParser):
                 )
                 tool_calls_data = json.loads(payload) if payload else []
                 if not isinstance(tool_calls_data, list):
+                    content = model_output
                     tool_calls_data = []
 
             tool_calls: list[ToolCall] = []
@@ -256,7 +257,7 @@ class xLAMToolParser(ToolParser):
             return ExtractedToolCallInformation(
                 tools_called=len(tool_calls) > 0,
                 tool_calls=tool_calls,
-                content=content if tool_calls else model_output,
+                content=content,
             )
 
         except Exception as e:
