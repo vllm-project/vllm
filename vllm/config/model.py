@@ -1327,6 +1327,7 @@ class ModelConfig:
             object_storage_model.pull_files(
                 model, allow_pattern=["*.model", "*.py", "*.json"]
             )
+            object_storage_model.pull_dense_weights(model)
             self.model_weights = model
             self.model = object_storage_model.dir
 

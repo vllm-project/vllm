@@ -4,6 +4,8 @@ Run:ai Model Streamer is a library to read tensors in concurrency, while streami
 Further reading can be found in [Run:ai Model Streamer Documentation](https://github.com/run-ai/runai-model-streamer/blob/master/docs/README.md).
 
 vLLM supports loading weights in Safetensors format using the Run:ai Model Streamer.
+For Sentence Transformers models in object storage, vLLM downloads the Dense projection weights declared in `modules.json` to the local model cache during setup. The backbone weights remain streamed.
+
 You first need to install vLLM RunAI optional dependency:
 
 ```bash
