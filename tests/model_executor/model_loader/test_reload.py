@@ -1489,11 +1489,16 @@ def test_direct_reload_keeps_lm_head_untied(vllm_runner, monkeypatch, tmp_path):
         ("vllm/tiny-random-DeepseekV2ForCausalLM", "bfloat16"),
     ],
 )
-def test_cpu_reload_matches_cold_start(model, dtype, vllm_runner, tmp_path):
+def test_cpu_reload_matches_cold_start(
+    model, dtype, vllm_runner, monkeypatch, tmp_path
+):
     """A reload must serve what a cold start on the new checkpoint serves,
     though the CPU kernels hold the weights in their own layouts."""
     from safetensors.torch import load_file, save_file
 
+    # CPU linear layers drop their weight after packing it, which direct
+    # reload cannot write into: reload layerwise.
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "layerwise")
     src = Path(hf_api().snapshot_download(model))
     new = tmp_path / "new"
     new.mkdir()
