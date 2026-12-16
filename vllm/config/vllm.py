@@ -95,6 +95,7 @@ logger = init_logger(__name__)
 
 _QWEN3_5_ARCHITECTURES = frozenset(
     {
+        "ClefFlashForJointSchema",
         "Qwen3_5ForCausalLM",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MTP",
