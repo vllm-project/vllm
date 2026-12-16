@@ -97,8 +97,10 @@ def initialize_model(
 
     # Opt in per concrete architecture, not via inheritance (e.g. VL models
     # that reuse a text backbone). Check before applying model wrappers.
-    use_provider = model_config is vllm_config.model_config and vars(model_class).get(
-        "supports_decode_provider", False
+    use_provider = (
+        model_config is vllm_config.model_config
+        and "supports_decode_provider" in vars(model_class)
+        and getattr(model_class, "supports_decode_provider", False)
     )
     model_class = as_expert_substitution_model(model_class, model_config)
 

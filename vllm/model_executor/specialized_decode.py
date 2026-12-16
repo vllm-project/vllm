@@ -2,27 +2,27 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Specialized decode providers: a thin seam so that a specialized decode
 implementation (a mono kernel, a fused stage, ...) can be plugged in for an
-(architecture, platform) pair - in tree or from a ``vllm.general_plugins``
+(architecture, platform) pair - in tree or from a `vllm.general_plugins`
 plugin - without overriding the model class.
 
 The contract separates **static gates** (startup admission, fail-fast) from
 **dynamic gates** (per-step routing, smooth fallback to stock):
 
-1. Registration: ``register_decode_provider(arch, platform, provider)``.
-2. Static selection & Stage-1 refusal: ``decode_backend`` in
-   ``additional_config`` (or ``--monokernel`` = ``"latency_specialized"``).
-   ``"auto"`` (default): no provider. ``"latency_specialized"``: the
+1. Registration: `register_decode_provider(arch, platform, provider)`.
+2. Static selection & Stage-1 refusal: `decode_backend` in
+   `additional_config` (or `--monokernel` = `"latency_specialized"`).
+   `"auto"` (default): no provider. `"latency_specialized"`: the
    highest-priority automatic provider of the architecture whose
-   ``config_reasons`` are empty. ``"<name>"``: that provider. Nothing fits:
+   `config_reasons` are empty. `"<name>"`: that provider. Nothing fits:
    one ValueError listing every candidate's reasons. Only classes declaring
-   ``supports_decode_provider = True`` participate, before weight allocation.
-   Models with an existing ``--monokernel`` path can declare
-   ``named_decode_providers_only = True`` to keep that path unchanged.
+   `supports_decode_provider = True` participate, before weight allocation.
+   Models with an existing `--monokernel` path can declare
+   `named_decode_providers_only = True` to keep that path unchanged.
    Named providers do not change global kernel flags.
-3. After loading, ``build`` returns an executor and attaches it to the
-   backbone via ``attach_executor``. The model uses ``specialized_decode_layers``.
+3. After loading, `build` returns an executor and attaches it to the
+   backbone via `attach_executor`. The model uses `specialized_decode_layers`.
 4. The GPU runner binds caches after every KV initialization and calls
-   ``after_step`` after each non-dummy forward, including graph replay.
+   `after_step` after each non-dummy forward, including graph replay.
 """
 
 from collections.abc import Callable, Iterator, Sequence
@@ -43,7 +43,7 @@ LATENCY_SPECIALIZED = "latency_specialized"
 
 class Step(Protocol):
     def layer(self, idx: int) -> Callable | None:
-        """The callable replacing decoder layer ``idx`` in this step (called
+        """The callable replacing decoder layer `idx` in this step (called
         like the layer), or None to run the layer."""
 
 
@@ -68,7 +68,7 @@ class DecodeProvider:
     itself (e.g. a model-local hook) and only uses the switch."""
     priority: int = 0
     auto: bool = True
-    """Eligible for ``latency_specialized``; False: by name only."""
+    """Eligible for `latency_specialized`; False: by name only."""
     description: str = ""
 
 
@@ -85,8 +85,8 @@ def _platform() -> str:
 def register_decode_provider(
     arch: str, platform: str, provider: DecodeProvider
 ) -> None:
-    """Registers ``provider`` for ``arch`` on ``platform`` (a
-    ``current_platform.device_type``, e.g. "xpu", "cuda"). Same name:
+    """Registers `provider` for `arch` on `platform` (a
+    `current_platform.device_type`, e.g. "xpu", "cuda"). Same name:
     replaced."""
     _providers.setdefault((arch, platform), {})[provider.name] = provider
 
@@ -162,7 +162,7 @@ _EXECUTOR_ATTR = "specialized_decode_executor"
 
 
 def attach_executor(module: nn.Module, executor: DecodeExecutor) -> None:
-    """Makes ``specialized_decode_plan(module, ...)`` use ``executor``."""
+    """Makes `specialized_decode_plan(module, ...)` use `executor`."""
     setattr(module, _EXECUTOR_ATTR, executor)
 
 
@@ -183,10 +183,10 @@ def specialized_decode_layers(
     start_layer: int | None = None,
     end_layer: int | None = None,
 ) -> Iterator[tuple[int, Callable]]:
-    """Yields ``(layer_idx, layer_or_kernel)`` for a model's decoder loop.
+    """Yields `(layer_idx, layer_or_kernel)` for a model's decoder loop.
 
-    Calls ``specialized_decode_plan`` once per step. When no executor is
-    attached or the dynamic plan returns ``None`` (prefill, mixed, large
+    Calls `specialized_decode_plan` once per step. When no executor is
+    attached or the dynamic plan returns `None` (prefill, mixed, large
     batch), returns the plain stock iterator with zero per-layer overhead.
     """
     all_layers = module.layers if layers is None else layers
