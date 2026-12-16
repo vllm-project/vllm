@@ -1,16 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ctypes
 import logging
-import multiprocessing
+import mmap
+import multiprocessing.shared_memory
 import os
 import threading
-from functools import cache, wraps
-from pathlib import Path
-from types import ModuleType
+from functools import wraps
 
+import numpy as np
 import torch
 
+from vllm import _custom_ops as ops
 from vllm.platforms import current_platform
+from vllm.utils.host_memory import (
+    host_error_text,
+    register_host_range,
+    unregister_host_range,
+)
+from vllm.utils.math_utils import round_up
 
 logger = logging.getLogger(__name__)
 
@@ -25,24 +33,6 @@ try:
     )
 except ImportError:
     HF3FS_AVAILABLE = False
-
-
-@cache
-def _load_cuda_shm_ops() -> ModuleType:
-    """JIT-build the CUDA shm copy extension (utils/hf3fs_utils.cpp).
-
-    CUDA only. Built on first use rather than at import time so that importing
-    this module works on every platform.
-    """
-    from torch.utils.cpp_extension import CUDA_HOME, load
-
-    assert CUDA_HOME is not None, "CUDA_HOME is required to build hf3fs_utils"
-    root = Path(__file__).parent.resolve()
-    return load(
-        name="hf3fs_utils",
-        sources=[str(root / "utils" / "hf3fs_utils.cpp")],
-        extra_include_paths=[os.path.join(CUDA_HOME, "include")],
-    )
 
 
 def rsynchronized():
@@ -100,10 +90,16 @@ class Hf3fsClient:
         self.entries = entries
 
         self._closed = False
+        self._numel = self.bytes_per_page * self.entries
 
         self.file = None
         self.shm_r = None
         self.shm_w = None
+        self.shm_r_tensor: torch.Tensor | None = None
+        self.shm_w_tensor: torch.Tensor | None = None
+        self._shm_pinned = False
+        self._shm_r_ptr = 0
+        self._shm_w_ptr = 0
         self.ior_r = None
         self.ior_w = None
         self.iov_r = None
@@ -116,29 +112,15 @@ class Hf3fsClient:
 
             self.hf3fs_mount_point = extract_mount_point(path)
             self.bs = self.bytes_per_page
+            shm_bytes = round_up(self._numel, mmap.PAGESIZE)
             self.shm_r = multiprocessing.shared_memory.SharedMemory(
-                size=self.bs * self.entries, create=True
+                size=shm_bytes, create=True
             )
             self.shm_w = multiprocessing.shared_memory.SharedMemory(
-                size=self.bs * self.entries, create=True
+                size=shm_bytes, create=True
             )
 
-            self.shm_r_tensor = torch.frombuffer(self.shm_r.buf, dtype=torch.uint8)
-            self.shm_w_tensor = torch.frombuffer(self.shm_w.buf, dtype=torch.uint8)
-
-            numel = self.bs * self.entries
-            self.r_pinned = torch.empty(
-                numel,
-                dtype=torch.uint8,
-                device="cpu",
-                pin_memory=True,
-            )
-            self.w_pinned = torch.empty(
-                numel,
-                dtype=torch.uint8,
-                device="cpu",
-                pin_memory=True,
-            )
+            self._init_shm_views()
 
             self.numa = -1
             self.ior_r = make_ioring(
@@ -163,18 +145,23 @@ class Hf3fsClient:
             self.rlock = threading.RLock()
             self.wlock = threading.RLock()
 
-            # shm <-> device copies: native extension on CUDA, generic torch
-            # copies on every other accelerator. ROCm intentionally takes the
-            # generic path too: the extension is built against CUDA headers and
-            # has never been built/validated for ROCm
-            self._cuda_ops: ModuleType | None = None
-            if current_platform.is_cuda():
-                self._cuda_ops = _load_cuda_shm_ops()
+            if current_platform.is_cuda_alike():
                 self.stream = torch.cuda.Stream(device=device)
             else:
                 self.stream = torch.Stream(device=device)
 
+            self._pin_shm()
+
         except Exception:
+            # iovec creation may fail before the mappings have been unlinked.
+            for shm in (self.shm_r, self.shm_w):
+                if shm is not None:
+                    try:
+                        shm.unlink()
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        logger.warning("HF3FS shm unlink failed", exc_info=True)
             self._release_resources()
             raise
 
@@ -182,16 +169,131 @@ class Hf3fsClient:
             "Initialized HF3FS client with file: %s, size: %s bytes", path, size
         )
 
+    def _init_shm_views(self) -> None:
+        assert self.shm_r is not None and self.shm_w is not None
+        self.shm_r_tensor = torch.frombuffer(self.shm_r.buf, dtype=torch.uint8)[
+            : self._numel
+        ]
+        self.shm_w_tensor = torch.frombuffer(self.shm_w.buf, dtype=torch.uint8)[
+            : self._numel
+        ]
+
+        self._r_src_ptrs = torch.from_numpy(np.empty(self.entries, dtype=np.int64))
+        self._r_dst_ptrs = torch.from_numpy(np.empty(self.entries, dtype=np.int64))
+        self._r_sizes = torch.from_numpy(np.empty(self.entries, dtype=np.int64))
+        self._r_src_u64 = self._r_src_ptrs.numpy().view(np.uint64)
+        self._r_dst_u64 = self._r_dst_ptrs.numpy().view(np.uint64)
+        self._r_sizes_np = self._r_sizes.numpy()
+
+        self._w_src_ptrs = torch.from_numpy(np.empty(self.entries, dtype=np.int64))
+        self._w_dst_ptrs = torch.from_numpy(np.empty(self.entries, dtype=np.int64))
+        self._w_sizes = torch.from_numpy(np.empty(self.entries, dtype=np.int64))
+        self._w_src_u64 = self._w_src_ptrs.numpy().view(np.uint64)
+        self._w_dst_u64 = self._w_dst_ptrs.numpy().view(np.uint64)
+        self._w_sizes_np = self._w_sizes.numpy()
+
+    def _pin_shm(self) -> None:
+        """Pin /dev/shm buffers in place for zero-copy batched CUDA/HIP DMA."""
+        if not (
+            current_platform.is_cuda_alike()
+            and torch.cuda.is_available()
+            and hasattr(torch.ops, "_C_cache_ops")
+            and hasattr(torch.ops._C_cache_ops, "swap_blocks_batch")
+        ):
+            return
+        if (
+            self.shm_r is None
+            or self.shm_w is None
+            or self.shm_r.buf is None
+            or self.shm_w.buf is None
+        ):
+            return
+
+        try:
+            r_ptr = ctypes.addressof(ctypes.c_char.from_buffer(self.shm_r.buf))
+            r_len = len(self.shm_r.buf)
+            w_ptr = ctypes.addressof(ctypes.c_char.from_buffer(self.shm_w.buf))
+            w_len = len(self.shm_w.buf)
+        except (TypeError, ValueError, BufferError):
+            return
+
+        page_size = mmap.PAGESIZE
+        if (
+            r_len <= 0
+            or w_len <= 0
+            or r_ptr % page_size != 0
+            or w_ptr % page_size != 0
+            or r_len % page_size != 0
+            or w_len % page_size != 0
+        ):
+            return
+
+        try:
+            err_r = register_host_range(r_ptr, r_len)
+            if err_r != 0:
+                logger.warning(
+                    "Failed to register HF3FS read shm for DMA (%s); "
+                    "falling back to unpinned copies.",
+                    host_error_text(err_r),
+                )
+                return
+            self._shm_r_ptr = r_ptr
+
+            err_w = register_host_range(w_ptr, w_len)
+            if err_w != 0:
+                logger.warning(
+                    "Failed to register HF3FS write shm for DMA (%s); "
+                    "falling back to unpinned copies.",
+                    host_error_text(err_w),
+                )
+                self._unpin_shm()
+                return
+            self._shm_w_ptr = w_ptr
+            self._shm_pinned = True
+        except Exception as e:
+            logger.warning(
+                "Failed to register HF3FS shm for DMA (%s); "
+                "falling back to unpinned copies.",
+                e,
+            )
+            self._unpin_shm()
+
+    def _unpin_shm(self) -> None:
+        """Unregister any host-pinned shm ranges in reverse order."""
+        self._shm_pinned = False
+        for attr in ("_shm_w_ptr", "_shm_r_ptr"):
+            ptr = getattr(self, attr)
+            if not ptr:
+                continue
+            try:
+                if err := unregister_host_range(ptr):
+                    logger.warning(
+                        "HF3FS cudaHostUnregister failed: %s", host_error_text(err)
+                    )
+                    continue
+                setattr(self, attr, 0)
+            except Exception:
+                logger.warning("HF3FS cudaHostUnregister failed", exc_info=True)
+
     def _release_resources(self) -> None:
         """Release all acquired resources safely."""
-        # iov must be released before ioring and shm
+        # iov must be released before ioring, host unpinning, and shm munmap
         for attr in ("iov_r", "iov_w", "ior_r", "ior_w"):
             obj = getattr(self, attr, None)
             if obj is not None:
                 del obj
                 setattr(self, attr, None)
 
-        for attr in ("shm_r", "shm_w"):
+        self._unpin_shm()
+
+        # Drop exported buffer views before shm.close() to avoid BufferError.
+        self.shm_r_tensor = None
+        self.shm_w_tensor = None
+
+        for attr, ptr in (("shm_r", self._shm_r_ptr), ("shm_w", self._shm_w_ptr)):
+            # Keep a failed registration mapped until close() can retry it.
+            if ptr:
+                continue
             shm = getattr(self, attr, None)
             if shm is not None:
                 try:
@@ -288,72 +390,130 @@ class Hf3fsClient:
     @staticmethod
     def _byte_view(t: torch.Tensor) -> torch.Tensor:
         """Flat uint8 view over a contiguous tensor's storage."""
-        assert t.is_contiguous(), "HF3FS I/O buffers must be contiguous"
+        if not t.is_contiguous():
+            raise ValueError("HF3FS I/O buffers must be contiguous")
         return t.view(-1).view(torch.uint8)
 
-    def _read_shm(self, tensors: list[torch.Tensor]) -> None:
-        """Copy packed pages from the read shm into `tensors`.
-
-        shm -> pinned host buffer -> device. The pinned -> device copies are
-        issued asynchronously on `self.stream`, but the method blocks until
-        they complete. The sync is required: the H2D copies must finish
-        before `rlock` is released and the next `batch_read` reuses
-        `r_pinned`/`shm_r`.
-        `self.stream` does not wait on other streams: the caller must ensure
-        no pending device work still touches `tensors`.
-        """
-        if self._cuda_ops is not None:
-            with torch.cuda.stream(self.stream):
-                self._cuda_ops.read_shm(
-                    self.shm_r_tensor,
-                    self.r_pinned,
-                    tensors,
-                    self.stream.cuda_stream,
+    def _validate_tensors(self, tensors: list[torch.Tensor]) -> list[int]:
+        """Validate batch length, contiguity, and shm bounds; return byte sizes."""
+        if len(tensors) > self.entries:
+            raise ValueError(
+                f"Too many tensors for HF3FS batch: {len(tensors)} > {self.entries}"
+            )
+        sizes: list[int] = []
+        cur = 0
+        for t in tensors:
+            if not t.is_contiguous():
+                raise ValueError("HF3FS I/O buffers must be contiguous")
+            n = t.numel() * t.element_size()
+            if cur + n > self._numel:
+                raise ValueError(
+                    f"HF3FS batch size {cur + n} exceeds shm capacity {self._numel}"
                 )
+            sizes.append(n)
+            cur += n
+        return sizes
+
+    def _read_shm(self, tensors: list[torch.Tensor]) -> None:
+        """Copy packed pages directly from the read shm into `tensors`.
+
+        When shm is host-registered on CUDA/HIP and all destination tensors are
+        on CUDA, issues one batched H2D DMA directly from `shm_r`. Otherwise
+        falls back to direct tensor copies from `shm_r_tensor`. The method
+        synchronizes `self.stream` before returning so `rlock` is not released
+        while `shm_r` is still being read.
+        """
+        if not tensors:
+            return
+        sizes = self._validate_tensors(tensors)
+
+        if self._shm_pinned and all(t.is_cuda for t in tensors):
+            cur = 0
+            count = 0
+            for t, n in zip(tensors, sizes):
+                if n > 0:
+                    self._r_src_u64[count] = self._shm_r_ptr + cur
+                    self._r_dst_u64[count] = t.data_ptr()
+                    self._r_sizes_np[count] = n
+                    count += 1
+                cur += n
+            if count > 0:
+                with torch.cuda.stream(self.stream):
+                    ops.swap_blocks_batch(
+                        self._r_src_ptrs[:count],
+                        self._r_dst_ptrs[:count],
+                        self._r_sizes[:count],
+                        is_src_access_order_any=True,
+                    )
+                self.stream.synchronize()
             return
 
-        nbytes = sum(t.numel() * t.element_size() for t in tensors)
-        self.r_pinned[:nbytes].copy_(self.shm_r_tensor[:nbytes])
+        assert self.shm_r_tensor is not None
+        stream_ctx = (
+            torch.cuda.stream(self.stream)
+            if current_platform.is_cuda_alike()
+            else self.stream
+        )
         cur = 0
-        with self.stream:
-            for t in tensors:
-                n = t.numel() * t.element_size()
-                self._byte_view(t).copy_(
-                    self.r_pinned[cur : cur + n], non_blocking=True
-                )
+        with stream_ctx:
+            for t, n in zip(tensors, sizes):
+                if n > 0:
+                    self._byte_view(t).copy_(
+                        self.shm_r_tensor[cur : cur + n], non_blocking=True
+                    )
                 cur += n
         self.stream.synchronize()
 
     def _write_shm(self, tensors: list[torch.Tensor], event: torch.Event) -> None:
-        """Pack `tensors` into the write shm once `event` has completed.
+        """Pack `tensors` directly into the write shm once `event` has completed.
 
-        device -> pinned host buffer -> shm. The device -> pinned copies are
-        issued asynchronously on `self.stream`, but the method blocks until
-        they complete. The sync is required: the D2H copies must finish
-        before `w_pinned` is packed into shm.
+        When shm is host-registered on CUDA/HIP and all source tensors are on
+        CUDA, issues one batched D2H DMA with stream-ordered source access
+        after `wait_event(event)`. Synchronizes `self.stream` before returning
+        so `shm_w` is complete before `ior_w.submit()`.
         """
-        if self._cuda_ops is not None:
+        if not tensors:
+            return
+        sizes = self._validate_tensors(tensors)
+
+        if self._shm_pinned and all(t.is_cuda for t in tensors):
+            cur = 0
+            count = 0
+            for t, n in zip(tensors, sizes):
+                if n > 0:
+                    self._w_src_u64[count] = t.data_ptr()
+                    self._w_dst_u64[count] = self._shm_w_ptr + cur
+                    self._w_sizes_np[count] = n
+                    count += 1
+                cur += n
             with torch.cuda.stream(self.stream):
                 self.stream.wait_event(event)
-                self._cuda_ops.write_shm(
-                    tensors,
-                    self.shm_w_tensor,
-                    self.w_pinned,
-                    self.stream.cuda_stream,
-                )
+                if count > 0:
+                    ops.swap_blocks_batch(
+                        self._w_src_ptrs[:count],
+                        self._w_dst_ptrs[:count],
+                        self._w_sizes[:count],
+                        is_src_access_order_any=False,
+                    )
+            self.stream.synchronize()
             return
 
+        assert self.shm_w_tensor is not None
+        stream_ctx = (
+            torch.cuda.stream(self.stream)
+            if current_platform.is_cuda_alike()
+            else self.stream
+        )
         cur = 0
-        with self.stream:
+        with stream_ctx:
             self.stream.wait_event(event)
-            for t in tensors:
-                n = t.numel() * t.element_size()
-                self.w_pinned[cur : cur + n].copy_(
-                    self._byte_view(t), non_blocking=True
-                )
+            for t, n in zip(tensors, sizes):
+                if n > 0:
+                    self.shm_w_tensor[cur : cur + n].copy_(
+                        self._byte_view(t), non_blocking=True
+                    )
                 cur += n
         self.stream.synchronize()
-        self.shm_w_tensor[:cur].copy_(self.w_pinned[:cur])
 
     def check(self, offsets: list[int], tensors: list[torch.Tensor]) -> None:
         sizes = [t.numel() * t.itemsize for t in tensors]
@@ -382,7 +542,7 @@ class Hf3fsClient:
 
     def close(self) -> None:
         """Close the client and clean up resources."""
-        if self._closed:
+        if self._closed and not (self._shm_r_ptr or self._shm_w_ptr):
             return
         self._closed = True
         self._release_resources()
