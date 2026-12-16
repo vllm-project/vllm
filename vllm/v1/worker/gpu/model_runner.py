@@ -1089,9 +1089,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if self.activation_monitor is not None:
             self.activation_monitor.check_aux_hidden_states(aux_hidden_states)
-            if is_profile:
-                assert aux_hidden_states is not None
-                self.activation_monitor.profile(aux_hidden_states, input_batch)
 
         # dummy run the eagle speculator's propose to ensure DP/EP sync.
         if self.speculator is not None:
@@ -1139,6 +1136,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         assert hidden_states is not None  # Last PP rank always has hidden_states
         sample_hidden_states = hidden_states[input_batch.logits_indices]
+        if is_profile and self.activation_monitor is not None:
+            # Keep the taps live through sampling, then score with the sampler
+            # workspace allocated and the gathered rows still resident.
+            assert aux_hidden_states is not None
+            self._dummy_sampler_run(sample_hidden_states)
+            self.activation_monitor.profile(
+                aux_hidden_states, self.max_num_reqs * self.decode_query_len
+            )
         return hidden_states, sample_hidden_states
 
     @torch.inference_mode()
@@ -1199,8 +1204,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             randomize_inputs=randomize_inputs,
         )
 
-        # Only run sampler/pooler on last PP rank (non-last ranks return None).
-        if self.is_last_pp_rank:
+        # Monitored runs already sampled while the auxiliary states were live.
+        if self.is_last_pp_rank and self.activation_monitor is None:
             assert sample_hidden_states is not None
             if self.pooling_runner is None:
                 self._dummy_sampler_run(sample_hidden_states)
