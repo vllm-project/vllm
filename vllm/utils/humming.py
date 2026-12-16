@@ -13,8 +13,6 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from vllm.utils.platform_utils import num_compute_units
-
 if TYPE_CHECKING:
     from humming import dtypes as dtypes
     from humming.config import GemmType as GemmType
@@ -98,18 +96,11 @@ _EXPORTS: dict[str, str] = {
 
 
 def create_humming_locks(device: torch.device | str) -> torch.Tensor:
+    from humming.ops import get_stream_k_locks_numel
+
     device = torch.device(device)
-    device_index = device.index
-    if device_index is None:
-        device_index = torch.accelerator.current_device_index()
-    # Stream-K needs up to two locks per resident warpgroup: wave merging can
-    # double the CTA groups, and each output warpgroup owns a lock per tile.
-    # An SM holds at most 16 warpgroups (2048 threads).
-    return torch.zeros(
-        num_compute_units(device_index) * 32,
-        dtype=torch.int32,
-        device=device,
-    )
+    numel = get_stream_k_locks_numel(device)
+    return torch.zeros(numel, dtype=torch.int32, device=device)
 
 
 def __getattr__(name: str) -> Any:
