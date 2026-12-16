@@ -499,13 +499,13 @@ def test_batched_gate_gemm_reads_installed_and_refitted_weights(dist_init, monke
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.config import set_current_vllm_config
     from vllm.model_executor.model_loader.utils import _register_processed_tensors
-    from vllm.model_executor.model_loader.weight_cache.utils import collect_tensors
     from vllm.model_executor.model_loader.weight_utils import (
         default_weight_loader,
         finalize_model_weights,
     )
     from vllm.model_executor.utils import weights_already_processed
     from vllm.models.glm5next.common.kda import Glm5NextLinearAttention
+    from vllm.preload.utils import collect_tensors
     from vllm.utils.torch_utils import set_default_torch_dtype
 
     torch.manual_seed(0)

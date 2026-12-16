@@ -482,7 +482,7 @@ pub(super) fn messages(messages: &[ChatMessage]) -> Vec<Value> {
         ChatMessage::System { content: value } | ChatMessage::Developer { content: value, .. } => json!({"role": "system", "content": content(value, index)}),
         ChatMessage::User { content: value } => json!({"role": "user", "content": content(value, index)}),
         ChatMessage::Custom { role, content: value } => json!({"role": role, "content": content(value, index)}),
-        ChatMessage::ToolResponse { content: value, tool_call_id } => {
+        ChatMessage::ToolResponse { content: value, tool_call_id, .. } => {
             json!({"role": "tool", "content": content(value, index), "tool_call_id": tool_call_id})
         }
         ChatMessage::Assistant { content } => {
@@ -568,17 +568,22 @@ fn append_content(content: Value, next: Value) -> Value {
     }
 }
 
-pub(super) fn tools(tools: &[ChatTool]) -> Vec<Value> {
-    tools
+/// The template tools: the listed tools, then the loaded ones as deferred
+/// tools, which the template expands where a tool result references them but
+/// never lists up front.
+pub(super) fn tools(listed: &[ChatTool], loaded: &[ChatTool]) -> Vec<Value> {
+    let tool = |tool: &ChatTool, defer_loading: Option<bool>| {
+        json!({"function": {
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": tool.parameters,
+            "defer_loading": defer_loading,
+        }})
+    };
+    listed
         .iter()
-        .map(|tool| {
-            json!({"function": {
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.parameters,
-                "defer_loading": tool.defer_loading,
-            }})
-        })
+        .map(|listed| tool(listed, listed.defer_loading))
+        .chain(loaded.iter().map(|loaded| tool(loaded, Some(true))))
         .collect()
 }
 
