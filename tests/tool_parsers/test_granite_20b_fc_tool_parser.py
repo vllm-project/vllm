@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+
 import pytest
 
 from tests.tool_parsers.common_tests import (
@@ -113,7 +115,7 @@ class TestGranite20bFcToolParser(ToolParserTests):
         )
         (call,) = result.tool_calls
         assert call.function.name == "get_weather"
-        assert call.function.arguments == '{"city": "To'
+        assert call.function.arguments == '{"city": "Toky'
 
     def test_literal_before_parallel_calls(self, tokenizer):
         text = "Use <function_call> {bad} as an example. "
@@ -123,12 +125,45 @@ class TestGranite20bFcToolParser(ToolParserTests):
         assert [t.function.name for t in result.tool_calls] == ["refresh", "refresh"]
 
     @pytest.mark.parametrize(
+        ("chunks", "expected"),
+        [
+            (["1", "2", "e-3}}"], 0.012),
+            (["1.2", "3", "e2}}"], 123.0),
+            (['"y"}', ""], "y"),
+        ],
+    )
+    def test_streamed_argument_value(self, tokenizer, chunks, expected):
+        prefix = '<function_call> {"name":"test_function","arguments":{"x":'
+        result = _stream(tokenizer, prefix + chunks[0], *chunks[1:])
+        (call,) = result.tool_calls
+        assert call.function.name == "test_function"
+        assert json.loads(call.function.arguments) == {"x": expected}
+
+    def test_newline_before_trailing_prose(self, tokenizer, test_config):
+        result = _stream(
+            tokenizer, "Hi.", test_config.single_tool_call_output, "\n", "Next."
+        )
+        assert result.other_content == "Hi.\nNext."
+        assert len(result.tool_calls) == 1
+
+    @pytest.mark.parametrize("tools", [TOOLS, None])
+    def test_disabled_tools_preserve_text(self, tokenizer, test_config, tools):
+        text = f"Example: {test_config.single_tool_call_output} leave unchanged."
+        request = ChatCompletionRequest(messages=[], tools=tools, tool_choice="none")
+        parser = _parser(tokenizer, request)
+        _, content, calls = parser.parse(text, request, enable_auto_tools=True)
+        assert content == text
+        assert not calls
+
+    @pytest.mark.parametrize(
         ("text", "choice"),
         [
             ("Type <fun", "auto"),
             ("Use <function_call> as a marker.", "auto"),
             ("Use <function_call> {}", "auto"),
             ("Use <function_call> {bad}", "auto"),
+            ('See `<function_call> {"name":"refresh","arguments":{}}`.', "auto"),
+            ('```json\n<function_call> {"name":"refresh","arguments":{}}\n```', "auto"),
             ('Use <function_call> {"name": "refresh", "arguments": {', "auto"),
             ('<function_call> {"name": "refresh", "arguments": {}}', "none"),
         ],
@@ -139,15 +174,19 @@ class TestGranite20bFcToolParser(ToolParserTests):
         assert not result.tool_calls
 
 
-def _stream(tokenizer, *chunks, choice="auto", finished=True):
+def _parser(tokenizer, request):
     cls = ParserManager.get_parser(
         tool_parser_name="granite-20b-fc", enable_auto_tools=True
     )
     assert cls is not None
+    return cls(tokenizer, request.tools)
+
+
+def _stream(tokenizer, *chunks, choice="auto", finished=True):
     request = ChatCompletionRequest(
         messages=[], tools=TOOLS, stream=True, tool_choice=choice
     )
-    parser = cls(tokenizer, request.tools)
+    parser = _parser(tokenizer, request)
     result = StreamingToolReconstructor()
     for i, chunk in enumerate(chunks):
         delta = parser.parse_delta(

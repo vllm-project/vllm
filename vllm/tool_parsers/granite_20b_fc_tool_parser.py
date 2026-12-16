@@ -19,17 +19,14 @@ from vllm.entrypoints.generate.base.protocol import (
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
 )
-from vllm.logger import init_logger
-from vllm.parser.utils import scan_json_object_end
+from vllm.parser.utils import extract_json_member_object, scan_json_object_end
 from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import (
     Tool,
     ToolParser,
 )
-from vllm.tool_parsers.utils import find_common_prefix, partial_json_loads
-
-logger = init_logger(__name__)
+from vllm.tool_parsers.utils import partial_json_loads
 
 
 class Granite20bFCToolParser(ToolParser):
@@ -48,66 +45,48 @@ class Granite20bFCToolParser(ToolParser):
 
         self.bot_token = "<function_call>"
         self._buffer = ""
+        self._code = ""
+        self._after_call = False
         self.tool_start_token = self.bot_token
-        self.tool_call_regex = re.compile(r"<function_call>\s*")
 
     def extract_tool_calls(
         self, model_output: str, request: ChatCompletionRequest
     ) -> ExtractedToolCallInformation:
-        if self.tool_start_token not in model_output:
-            return ExtractedToolCallInformation(
-                tools_called=False, tool_calls=[], content=model_output
-            )
+        result = ExtractedToolCallInformation(
+            tools_called=False, tool_calls=[], content=model_output
+        )
+        if request.tool_choice == "none" or self.tool_start_token not in model_output:
+            return result
 
-        dec = JSONDecoder()
+        decoder = JSONDecoder()
+        content = None
+        pos = 0
+        calls = []
         try:
-            matches = list(self.tool_call_regex.finditer(model_output))
-            logger.debug("Found %d tool call matches", len(matches))
-
-            raw_function_calls = []
-
-            for i, match in enumerate(matches):
-                # position after the <function_call> tag
-                start_of_json = match.end()
-                # end_index == the start of the next function call
-                # (if exists)
-                next_function_call_start = (
-                    matches[i + 1].start() if i + 1 < len(matches) else None
-                )
-
-                raw_function_calls.append(
-                    dec.raw_decode(
-                        model_output[start_of_json:next_function_call_start]
-                    )[0]
-                )
-
-            logger.debug("Extracted %d tool calls", len(raw_function_calls))
-            tool_calls = [
-                ToolCall(
-                    type="function",
-                    function=FunctionCall(
-                        name=function_call["name"],
-                        # function call args are JSON but as a string
-                        arguments=json.dumps(
-                            function_call["arguments"], ensure_ascii=False
+            while True:
+                marker, _ = self._next_marker(model_output, pos)
+                if marker.partial:
+                    break
+                if not calls:
+                    content = model_output[: marker.start()]
+                call, pos = decoder.raw_decode(model_output, marker.end())
+                calls.append(
+                    ToolCall(
+                        type="function",
+                        function=FunctionCall(
+                            name=call["name"],
+                            arguments=json.dumps(call["arguments"], ensure_ascii=False),
                         ),
-                    ),
+                    )
                 )
-                for function_call in raw_function_calls
-            ]
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return result
 
-            content = model_output[: model_output.find(self.bot_token)]
+        if calls:
             return ExtractedToolCallInformation(
-                tools_called=True,
-                tool_calls=tool_calls,
-                content=content if content else None,
+                tools_called=True, tool_calls=calls, content=content or None
             )
-
-        except Exception as e:
-            logger.error("Error in extracting tool call from response %s", e)
-            return ExtractedToolCallInformation(
-                tools_called=False, tool_calls=[], content=model_output
-            )
+        return result
 
     def finish_streaming(self) -> DeltaMessage | None:
         remaining, self._buffer = self._buffer, ""
@@ -132,11 +111,16 @@ class Granite20bFCToolParser(ToolParser):
         content = ""
         calls = []
         while self._buffer:
-            marker = re.search(r"<function_call>\s*(?=\{)", self._buffer, partial=True)
-            assert marker is not None
+            marker, self._code = self._next_marker(self._buffer, code=self._code)
             prefix = self._buffer[: marker.start()]
-            if self.current_tool_id < 0 or prefix.strip():
+            # Only whitespace separating consecutive calls is structural.
+            if self._after_call and prefix and not prefix.strip():
+                if marker.partial:
+                    break
+            else:
                 content += prefix
+                if prefix:
+                    self._after_call = False
             self._buffer = self._buffer[marker.start() :]
             if marker.partial:
                 break
@@ -144,6 +128,9 @@ class Granite20bFCToolParser(ToolParser):
             start = len(marker.group())
             try:
                 obj, end = self._parse_call(start)
+                raw_args = extract_json_member_object(
+                    self._buffer[start:end], "arguments"
+                )
             except (ValueError, IndexError, AssertionError, RecursionError):
                 end = scan_json_object_end(self._buffer, start)
                 if end is None:
@@ -160,8 +147,12 @@ class Granite20bFCToolParser(ToolParser):
                 if end is None:
                     break
                 content += self._buffer[:end]
-            elif end is not None or args:
-                delta = self._tool_delta(obj, complete=end is not None)
+            elif end is not None or (raw_args and (args or raw_args.endswith("}"))):
+                # An escaped member name is only recognizable after JSON decoding.
+                if raw_args is None:
+                    raw_args = json.dumps(args, ensure_ascii=False)
+                delta = self._tool_delta(name, raw_args, complete=end is not None)
+                self._after_call = end is not None
                 if delta:
                     calls.append(delta)
             if end is None:
@@ -172,6 +163,34 @@ class Granite20bFCToolParser(ToolParser):
             return DeltaMessage(content=content or None, tool_calls=calls)
         return None
 
+    _marker = re.compile(
+        r"(?P<ticks>`++|~{3,}+)(?=.)|(?P<escape>\\[\\`])|<function_call>\s*(?=\{)",
+        re.DOTALL,
+    )
+
+    _fence_end = re.compile(r"\n {0,3}(?P<ticks>`+|~+)[ \t]*\r?(?=\n)")
+
+    @classmethod
+    def _next_marker(
+        cls, text: str, pos: int = 0, code: str = ""
+    ) -> tuple[re.Match[str], str]:
+        """Skip Markdown examples, retaining partial delimiters across deltas."""
+        while True:
+            fenced = len(code) >= 3
+            pattern = cls._fence_end if fenced else cls._marker
+            match = pattern.search(text, pos, partial=True)
+            assert match is not None
+            if match.partial:
+                return match, code
+            if ticks := match["ticks"]:
+                if not code:
+                    code = ticks
+                elif ticks == code or (fenced and ticks.startswith(code)):
+                    code = ""
+            elif not code and not match["escape"]:
+                return match, code
+            pos = match.end()
+
     def _parse_call(self, start: int) -> tuple[dict, int | None]:
         try:
             return JSONDecoder().raw_decode(self._buffer, start)
@@ -180,33 +199,26 @@ class Granite20bFCToolParser(ToolParser):
 
         body = self._buffer[start:]
         call, _ = partial_json_loads(body, Allow.ALL)
-        if not self.current_tool_name_sent and call.get("arguments"):
+        if not self.current_tool_name_sent and "arguments" in call:
             # Never emit a partial name if arguments come first.
             header, _ = partial_json_loads(body, Allow.ALL & ~Allow.STR)
             call["name"] = header.get("name")
         return call, None
 
-    def _tool_delta(self, call: dict, *, complete: bool) -> DeltaToolCall | None:
+    def _tool_delta(
+        self, name: str, args: str, *, complete: bool
+    ) -> DeltaToolCall | None:
         first = not self.current_tool_name_sent
         if first:
             self.current_tool_id += 1
-            self.prev_tool_call_arr.append(call)
+            self.prev_tool_call_arr.append({})
             self.streamed_args_for_tool.append("")
 
+        # Keep the original spelling. A partial number may gain an exponent.
         index = self.current_tool_id
-        args = json.dumps(call["arguments"], ensure_ascii=False)
-        if not complete:
-            previous = self.prev_tool_call_arr[index]["arguments"]
-            if previous == call["arguments"]:
-                args = ""
-            else:
-                args = find_common_prefix(
-                    json.dumps(previous, ensure_ascii=False), args
-                )
-
         diff = args[len(self.streamed_args_for_tool[index]) :]
-        self.prev_tool_call_arr[index] = call
-        self.streamed_args_for_tool[index] += diff
+        self.prev_tool_call_arr[index] = {"name": name, "arguments": args}
+        self.streamed_args_for_tool[index] = args
         self.current_tool_name_sent = not complete
         if not first and not diff:
             return None
@@ -215,6 +227,6 @@ class Granite20bFCToolParser(ToolParser):
             id=make_tool_call_id() if first else None,
             type="function" if first else None,
             function=DeltaFunctionCall(
-                name=call["name"] if first else None, arguments=diff or None
+                name=name if first else None, arguments=diff or None
             ),
         )

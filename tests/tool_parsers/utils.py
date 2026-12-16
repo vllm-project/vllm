@@ -134,12 +134,17 @@ def run_tool_extraction(
         return extracted.content, extracted.tool_calls
 
 
+def _default_request(tool_parser: ToolParser) -> ChatCompletionRequest:
+    tools = [t for t in tool_parser.tools if isinstance(t, ChatCompletionToolsParam)]
+    return ChatCompletionRequest(messages=[], model="test-model", tools=tools)
+
+
 def run_tool_extraction_nonstreaming(
     tool_parser: ToolParser,
     model_output: str,
     request: ChatCompletionRequest | None = None,
 ) -> ExtractedToolCallInformation:
-    request = request or ChatCompletionRequest(messages=[], model="test-model")
+    request = request or _default_request(tool_parser)
     return tool_parser.extract_tool_calls(model_output, request)
 
 
@@ -169,11 +174,7 @@ def run_tool_extraction_streaming(
             tool_parser.model_tokenizer, model_deltas
         )
 
-    if request is None:
-        tools = [
-            t for t in tool_parser.tools if isinstance(t, ChatCompletionToolsParam)
-        ]
-        request = ChatCompletionRequest(messages=[], model="test-model", tools=tools)
+    request = request or _default_request(tool_parser)
     reconstructor = StreamingToolReconstructor(
         assert_one_tool_per_delta=assert_one_tool_per_delta
     )
