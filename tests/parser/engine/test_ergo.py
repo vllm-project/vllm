@@ -222,8 +222,11 @@ def test_forced_tool_call_is_constrained_to_the_native_format(tokenizer, tool_ch
     assert grammar is not None
     call = _output_ids(tokenizer, 3, CALL, 4)
     stop = _output_ids(tokenizer, 100)
+    named = not isinstance(tool_choice, str)
     assert _accepts(grammar, call + stop)
-    assert _accepts(grammar, call + call + _output_ids(tokenizer, "now", 100))
+    assert _accepts(grammar, call + call + _output_ids(tokenizer, "now", 100)) != named
+    if named:
+        assert not _accepts(grammar, call + _output_ids(tokenizer, 3))
 
     output = _output_ids(tokenizer, "the quick", 2) + call
     _, content, tool_calls = ErgoParser(tokenizer, request.tools).parse(
@@ -242,7 +245,6 @@ def test_forced_tool_call_is_constrained_to_the_native_format(tokenizer, tool_ch
         stop,
     ):
         assert not _accepts(grammar, rejected)
-    named = not isinstance(tool_choice, str)
     assert _accepts(grammar, _output_ids(tokenizer, 3, '{"name":"g"')) != named
 
 
