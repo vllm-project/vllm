@@ -20,6 +20,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreJobSink,
     StoreTriggerHandler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+    build_aligned_boundary_store_jobs,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
     StoreCandidates,
     add_store_job,
@@ -35,9 +38,9 @@ from vllm.v1.kv_offload.base import (
 
 logger = init_logger(__name__)
 
-# A drain that stores nothing for this many consecutive passes is abandoned:
-# the tier cannot make room, and the request state would otherwise be retained
-# indefinitely. Only passes that call prepare_store and get nothing count.
+# A drain declined after this many completed transfers is abandoned: the tier
+# cannot make room for it. Idle steps waiting on an in-flight transfer do not
+# count; with no completions, the drain ends when its source blocks are reused.
 _MAX_DRAIN_DECLINES = 64
 
 
@@ -54,7 +57,7 @@ class _OfferResult(NamedTuple):
 
 
 class OnComputeStoreHandler(StoreTriggerHandler):
-    """Offers each chunk when its KV data is computed (StoreTrigger.ON_COMPUTE)."""
+    """Stores computed chunks and retained recurrent states at request finish."""
 
     trigger = StoreTrigger.ON_COMPUTE
 
@@ -187,7 +190,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 continue
             if result.progressed:
                 self._drain_declines.pop(req_id, None)
-            else:
+            elif sink.transfers_completed:
                 declines = self._drain_declines.get(req_id, 0) + 1
                 if declines >= _MAX_DRAIN_DECLINES:
                     logger.warning(
@@ -210,6 +213,25 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             req_status = req_states.get(req_id)
             if req_status is not None:
                 self._offer(req_status, scheduler_output, sink, drain=False)
+
+        # Recurrent groups are not in the chunk drain. The finish callback
+        # snapshotted the last retained decode block before Core freed it.
+        finished_boundary_state_offloads = {}
+        for req_id in finished:
+            req_status = req_states.get(req_id)
+            if req_status is not None and req_status.finished_boundary_state_offloads:
+                finished_boundary_state_offloads[req_id] = (
+                    req_status.finished_boundary_state_offloads
+                )
+        if finished_boundary_state_offloads:
+            build_aligned_boundary_store_jobs(
+                self._config,
+                self._events_tracker,
+                finished_boundary_state_offloads,
+                req_states,
+                sink,
+                finished_source=True,
+            )
 
     @override
     def draining_req_ids(self) -> Collection[ReqId]:

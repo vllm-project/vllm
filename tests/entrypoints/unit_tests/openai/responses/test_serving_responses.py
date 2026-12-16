@@ -94,9 +94,6 @@ def _mock_responses_renderer(
 ) -> MagicMock:
     renderer = MagicMock(chat_template_config=chat_template_config, **kwargs)
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
-    renderer.resolve_responses_chat_params = (
-        BaseRenderer.resolve_responses_chat_params.__get__(renderer)
-    )
     return renderer
 
 
