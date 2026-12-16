@@ -133,6 +133,49 @@ def test_adaptive_prefill_preserves_decode_and_caps_new_prompt(
     assert (scheduler.adaptive_prefill is not None) == enabled
 
 
+def test_adaptive_prefill_preserves_fcfs_preemption_order():
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        max_model_len=256,
+        long_prefill_token_threshold=16,
+        adaptive_prefill=True,
+    )
+    older, newer = create_requests(
+        num_requests=2, num_tokens=128, req_ids=["older", "newer"]
+    )
+    for request in (older, newer):
+        scheduler.add_request(request)
+
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"older": 16, "newer": 16}
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(req_ids=["older", "newer"], sampled_token_ids=[[], []]),
+    )
+    controller = scheduler.adaptive_prefill
+    assert controller is not None
+    controller.last_progress["newer"] = controller.last_progress["older"] - 1
+
+    allocate_slots = scheduler.kv_cache_manager.allocate_slots
+    attempted = []
+
+    def allocate_with_pressure(request, *args, **kwargs):
+        attempted.append(request.request_id)
+        if len(attempted) == 1:
+            return None
+        return allocate_slots(request, *args, **kwargs)
+
+    with patch.object(
+        scheduler.kv_cache_manager, "allocate_slots", side_effect=allocate_with_pressure
+    ):
+        output = scheduler.schedule()
+
+    assert attempted[0] == "newer"
+    assert newer.status == RequestStatus.PREEMPTED
+    assert scheduler.running == [older]
+    assert output.num_scheduled_tokens == {"older": 16}
+
+
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("num_long,late_short", [(3, True), (4, False)])
 def test_adaptive_prefill_progress_with_fixed_step_overhead(
