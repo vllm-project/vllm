@@ -13,7 +13,7 @@ from vllm import envs
 pytestmark = pytest.mark.cpu_test
 
 _VIDEO_PATH = (
-    Path(__file__).resolve().parents[3]
+    Path(__file__).resolve().parents[4]
     / "vllm"
     / "models"
     / "dots3_note"
@@ -22,22 +22,16 @@ _VIDEO_PATH = (
 )
 
 
-def _load_video_mod():
+@pytest.fixture
+def video_mod(monkeypatch):
+    # Import the CPU preprocessor without importing the GPU model package.
     name = "dots3_note_common_video"
-    existing = sys.modules.get(name)
-    if existing is not None:
-        return existing
     spec = importlib.util.spec_from_file_location(name, _VIDEO_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
+    monkeypatch.setitem(sys.modules, name, module)
     spec.loader.exec_module(module)
     return module
-
-
-@pytest.fixture
-def video_mod():
-    return _load_video_mod()
 
 
 class _DummyTokenizer:
