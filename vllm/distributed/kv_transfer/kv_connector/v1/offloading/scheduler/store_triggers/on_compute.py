@@ -78,6 +78,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self,
         req_status: RequestOffloadState,
         num_hit_tokens: int,
+        load_chunk_ranges: Sequence[tuple[int, int]],
+        load_block_ids: Sequence[Sequence[int]],
     ) -> None:
         # Start at the hit boundary: ON_HIT offers the chunks the hit reads.
         # Round down: after a partial-tail hit the last chunk is only
@@ -123,7 +125,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             next_idxs[config_group_idx] = min(next_idxs[config_group_idx], chunk_floor)
 
     @override
-    def reset(self) -> None:
+    def reset(self, req_states: Mapping[ReqId, RequestOffloadState]) -> None:
         # Active requests store again from chunk 0.
         for next_idxs in self._next_stored_chunk_idxs.values():
             next_idxs[:] = [0] * len(next_idxs)

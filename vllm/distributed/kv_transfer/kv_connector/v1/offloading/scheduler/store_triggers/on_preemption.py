@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from typing_extensions import override
 
@@ -23,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_tri
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.candidates import (  # noqa: E501
     KeyChunk,
     add_store_job,
+    chunk_position,
     iter_store_chunks,
     store_boundaries,
 )
@@ -52,6 +53,20 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         self._last_computed_tokens: dict[ReqId, int] = {}
 
     @override
+    def on_load_scheduled(
+        self,
+        req_status: RequestOffloadState,
+        num_hit_tokens: int,
+        load_chunk_ranges: Sequence[tuple[int, int]],
+        load_block_ids: Sequence[Sequence[int]],
+    ) -> None:
+        req_id = req_status.req.request_id
+        self._last_computed_tokens[req_id] = max(
+            self._last_computed_tokens.get(req_id, 0),
+            num_hit_tokens,
+        )
+
+    @override
     def on_request_removed(self, req_id: ReqId) -> None:
         self._last_computed_tokens.pop(req_id, None)
 
@@ -60,7 +75,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         self._last_computed_tokens.pop(req_id, None)
 
     @override
-    def reset(self) -> None:
+    def reset(self, req_states: Mapping[ReqId, RequestOffloadState]) -> None:
         self._last_computed_tokens.clear()
 
     @override
@@ -172,7 +187,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
                 reachable_boundaries=boundaries,
             ):
                 candidate_keys.append(group_state.offload_keys[chunk_idx])
-                positions.append((chunk_idx + 1) * group_config.tokens_per_chunk)
+                positions.append(chunk_position(group_config, chunk_idx))
                 key_chunks.append(KeyChunk(group_idx, chunk_idx))
 
         if not candidate_keys:

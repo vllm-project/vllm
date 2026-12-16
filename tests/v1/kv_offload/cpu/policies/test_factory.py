@@ -29,7 +29,7 @@ class _DummyCachePolicy(CachePolicy):
         key: OffloadKey,
         chunk: ChunkStatus,
         position: int | None,
-        req_context: ReqContext,
+        req_context: ReqContext | None,
     ) -> None:
         self.chunks[key] = chunk
 
