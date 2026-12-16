@@ -298,6 +298,219 @@ def _triton_w4a16_skinny_fmt_kernel(
     tl.store(c_ptrs, c, mask=mask_c)
 
 
+# 2**-40: stands in for a zero group scale in the accumulator-rescale chain.
+_ZERO_SCALE_EPS = tl.constexpr(2.0**-40)
+
+
+@triton.jit
+def _int4_pair_to_bf16x2(x):
+    """bf16 counterpart of `_int4_pair_to_fp16x2`: two lanes of 128 + nibble
+    (bf16 0x4300 is 128.0, whose ulp is 1, so 128 + nibble is exact)."""
+    mask = tl.full(x.shape, 0x000F000F, tl.int32)
+    return tl.inline_asm_elementwise(
+        asm="v_and_or_b32 $0, $1, $2, 0x43004300",
+        constraints="=v,v,v",
+        args=[x, mask],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _act_zoff_rowsum_kernel(
+    x_ptr,
+    rs_ptr,
+    M,
+    stride_x,
+    ZOFF: tl.constexpr,
+    CHUNK: tl.constexpr,
+    RB: tl.constexpr,
+):
+    """fp32 `ZOFF * sum_k x[m, c*CHUNK + k]` stored transposed at `rs[c, m]`
+    so the GEMM reads one contiguous row-vector per K group.
+
+    The chunk index runs fastest so neighbouring programs read neighbouring
+    bytes of the same rows rather than striding across 2 KiB-multiple rows.
+    """
+    c = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    offs_m = pid_m * RB + tl.arange(0, RB)
+    offs_k = c * CHUNK + tl.arange(0, CHUNK)
+    mask_m = offs_m < M
+    x = tl.load(
+        x_ptr + offs_m.to(tl.int64)[:, None] * stride_x + offs_k[None, :],
+        mask=mask_m[:, None],
+        other=0.0,
+    )
+    rs = tl.sum(x.to(tl.float32), axis=1) * ZOFF
+    tl.store(rs_ptr + c.to(tl.int64) * M + offs_m, rs, mask=mask_m)
+
+
+def _row_zoff_sums(x_2d: torch.Tensor, chunk: int, zoff: float) -> torch.Tensor:
+    """[K // chunk, M] fp32 `zoff * sum` of `x_2d` rows over K chunks."""
+    M, K = x_2d.shape
+    num_chunks = K // chunk
+    rs = torch.empty((num_chunks, M), dtype=torch.float32, device=x_2d.device)
+    rb = 16 if M >= 16 else 1 << (M - 1).bit_length()
+    _act_zoff_rowsum_kernel[(num_chunks, triton.cdiv(M, rb))](
+        x_2d, rs, M, x_2d.stride(0), ZOFF=zoff, CHUNK=chunk, RB=rb, num_warps=2
+    )
+    return rs
+
+
+@triton.jit
+def _triton_w4a16_bf16_prefill_zr_kernel(
+    a_ptr,  # [M, K] bf16 activations
+    b_ptr,  # [N, K//8] int32 packed (ExLlama shuffle)
+    scales_ptr,  # [N, K // BLOCK_K] bf16 scales
+    c_ptr,  # [M, N] bf16 output
+    zr_ptr,  # [K // BLOCK_K, M] fp32: (128 + ZP_BIAS) * row sum of a per K group
+    M,
+    N,
+    K,
+    stride_sn,
+    stride_bn,
+    stride_am,
+    EVEN: tl.constexpr,  # M % BLOCK_M == 0 and N % BLOCK_N == 0
+    GROUP_M: tl.constexpr,  # 1: plain 2D grid, else grouped 1D tile order
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,  # == group_size, K % BLOCK_K == 0
+):
+    """Symmetric bf16 W4A16 prefill GEMM with scale and zero point folded into
+    the accumulator rescale chain.
+
+    The accumulator is kept in units of the current group's scale s_k:
+      acc_k = acc_{k-1} * (s_{k-1} / s_k) - zr_k + dot(a_k, 128 + nibble)
+    where zr_k = (128 + ZP_BIAS) * sum_j a_k[:, j]. After the loop,
+    acc_last * s_last equals sum_k s_k * a_k @ (nibble - ZP_BIAS)^T without
+    per-element dequant FMA. A zero scale is replaced by `_ZERO_SCALE_EPS`
+    inside the chain so ratios stay finite.
+    """
+    if GROUP_M == 1:
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+    else:
+        pid = tl.program_id(0)
+        num_m = tl.cdiv(M, BLOCK_M)
+        num_in_group = GROUP_M * tl.cdiv(N, BLOCK_N)
+        group_id = pid // num_in_group
+        first_m = group_id * GROUP_M
+        group_size_m = min(num_m - first_m, GROUP_M)
+        pid_m = first_m + (pid % num_in_group) % group_size_m
+        pid_n = (pid % num_in_group) // group_size_m
+    offs_m = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n.to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+    nk = K // BLOCK_K
+
+    a_ptrs = a_ptr + offs_m[:, None] * stride_am + tl.arange(0, BLOCK_K)[None, :]
+    b_ptrs = b_ptr + offs_n[:, None] * stride_bn + tl.arange(0, BLOCK_K // 8)[None, :]
+    s_ptrs = scales_ptr + offs_n * stride_sn
+    z_ptrs = zr_ptr + offs_m
+    shifts4 = (tl.arange(0, 4) * 4)[None, None, :]
+    if EVEN:
+        sc_prev = tl.load(s_ptrs).to(tl.float32)
+    else:
+        sc_prev = tl.load(s_ptrs, mask=mask_n, other=1.0).to(tl.float32)
+    sc_prev = tl.where(sc_prev == 0.0, _ZERO_SCALE_EPS, sc_prev)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for _ in range(0, nk):
+        if EVEN:
+            a = tl.load(a_ptrs)
+            b_packed = tl.load(b_ptrs)
+            sc = tl.load(s_ptrs).to(tl.float32)
+            zr = tl.load(z_ptrs)
+        else:
+            a = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
+            b_packed = tl.load(b_ptrs, mask=mask_n[:, None], other=0)
+            sc = tl.load(s_ptrs, mask=mask_n, other=1.0).to(tl.float32)
+            zr = tl.load(z_ptrs, mask=mask_m, other=0.0)
+        sc = tl.where(sc == 0.0, _ZERO_SCALE_EPS, sc)
+
+        bp_shift = tl.reshape(b_packed[:, :, None] >> shifts4, (BLOCK_N, BLOCK_K // 2))
+        packed_hl = _int4_pair_to_bf16x2(bp_shift)
+        lo = (packed_hl & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+        hi = (packed_hl >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+        b_raw = tl.interleave(lo, hi)
+        acc = acc * (sc_prev / sc)[None, :] - zr[:, None]
+        acc = tl.dot(a, tl.trans(b_raw), acc, out_dtype=tl.float32)
+        sc_prev = sc
+
+        a_ptrs += BLOCK_K
+        b_ptrs += BLOCK_K // 8
+        s_ptrs += 1
+        z_ptrs += M
+
+    acc = acc * sc_prev[None, :]
+    c = acc.to(c_ptr.type.element_ty)
+    c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
+    if EVEN:
+        tl.store(c_ptrs, c)
+    else:
+        tl.store(c_ptrs, c, mask=mask_m[:, None] & mask_n[None, :])
+
+
+def _use_gfx1151_bf16_prefill_zr(
+    M: int,
+    N: int,
+    K: int,
+    group_size: int,
+    dtype: torch.dtype,
+    has_zp: bool,
+) -> bool:
+    """Whether symmetric bf16 prefill on gfx1151 uses the rescale-chain kernel."""
+    return (
+        dtype == torch.bfloat16
+        and not has_zp
+        and group_size == 128
+        and K % group_size == 0
+        and M >= 64
+    )
+
+
+def _triton_w4a16_bf16_prefill_zr_gemm(
+    a: torch.Tensor,
+    b_q: torch.Tensor,
+    scales: torch.Tensor,
+    group_size: int,
+    zp_bias: int,
+    c: torch.Tensor,
+) -> torch.Tensor:
+    M, K = a.shape
+    N = b_q.shape[0]
+    block_m, block_n, block_k = 64, 128, group_size
+    group_m = 8 if (M > 1024 and (K >= 16384 or N >= 32768)) else 1
+    if group_m > 1:
+        grid = (triton.cdiv(M, block_m) * triton.cdiv(N, block_n),)
+    else:
+        grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
+    zr = _row_zoff_sums(a, block_k, float(128 + zp_bias))
+    _triton_w4a16_bf16_prefill_zr_kernel[grid](
+        a,
+        b_q,
+        scales,
+        c,
+        zr,
+        M,
+        N,
+        K,
+        scales.stride(0),
+        b_q.stride(0),
+        a.stride(0),
+        EVEN=(M % block_m == 0 and N % block_n == 0),
+        GROUP_M=group_m,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=4,
+        num_stages=1,
+    )
+    return c
+
+
 # Per-shape (group_size, K, N) -> (BLOCK_M, BLOCK_N, BLOCK_K, num_warps,
 # num_stages) tile-config overrides for prefill and selected decode-sized
 # batches (M <= 128). bf16 gfx1151 batches with 9 <= M <= 64 bypass these
@@ -549,6 +762,10 @@ def triton_w4a16_skinny_fmt_gemm(
             else:
                 BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 128, 128, 32, 8
     elif _on_gfx1151():
+        if _use_gfx1151_bf16_prefill_zr(M, N, K, group_size, a.dtype, has_zp):
+            return _triton_w4a16_bf16_prefill_zr_gemm(
+                a, b_q, scales, group_size, zp_bias, c
+            )
         BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages, packed_dequant = (
             _select_skinny_gfx1151_config(
                 M, N, K, group_size, a.dtype, has_zp, scale_zp_carrier is not None
@@ -785,8 +1002,11 @@ def _rdna_hybrid_w4a16_apply_impl(
             return rocm_unquantized_gemm_impl(x_2d, w_dequant, bias)
 
     with _profile_scope(f"hybrid_triton_w4a16 {M}x{N}x{K} g={group_size} {symmetry}"):
+        skip_act_pad = _on_gfx1151() and _use_gfx1151_bf16_prefill_zr(
+            M, N, K, group_size, x_2d.dtype, w_zp is not None
+        )
         output = triton_w4a16_skinny_fmt_gemm(
-            a=_pad_activation_rows(x_2d),
+            a=x_2d if skip_act_pad else _pad_activation_rows(x_2d),
             b_q=w_q.view(torch.int32),
             scales=w_s,
             group_size=group_size,
