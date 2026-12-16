@@ -47,7 +47,12 @@ Unsupported deployments fail at startup and list every reason (`runtime.unsuppor
 - more than 3 draft tokens;
 - another model's shapes;
 - a GPU other than gfx950;
-- a GPU with fewer than 256 CUs (a partition such as DPX).
+- a GPU with fewer than 256 CUs (a partition such as DPX);
+- a KV connector that requires the per-layer hooks skipped by fused execution.
+  NIXL connectors, `OffloadingConnector`, `SimpleCPUOffloadConnector`,
+  `UMBPStoreConnector`, and MoRIIO/Mooncake consumers are accepted because they
+  transfer around the forward. A `MultiConnector` must be nonempty and all its
+  children must qualify.
 
 ## Layout
 

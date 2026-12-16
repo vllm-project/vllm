@@ -143,6 +143,9 @@ def _deployment_error(layer: "DeepseekV4DecoderLayer", vllm_config) -> str | Non
     rank, TP-sharded, in AITER's A8W4 MXFP4 layout, and vLLM's preshuffled FP8
     linears with padded rows."""
     from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        unsupported_kv_connector_for_fused_decode,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
     from vllm.platforms.rocm import get_cdna_version
 
@@ -153,6 +156,8 @@ def _deployment_error(layer: "DeepseekV4DecoderLayer", vllm_config) -> str | Non
     pc = vllm_config.parallel_config
     if pc.enable_expert_parallel or pc.enable_eplb or pc.data_parallel_size > 1:
         return "needs tensor parallelism only: no expert or data parallelism"
+    if reason := unsupported_kv_connector_for_fused_decode(vllm_config):
+        return reason
     if envs.VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4:
         return "needs AITER's A8W4 MoE (VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4 unset)"
     experts = getattr(getattr(layer.ffn, "experts", None), "routed_experts", None)

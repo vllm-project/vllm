@@ -502,6 +502,9 @@ class MonoDecodeLayer:
     ) -> "MonoDecodeLayer | None":
         if not vllm_config.kernel_config.monokernel:
             return None
+        from vllm.distributed.kv_transfer.kv_connector.utils import (
+            unsupported_kv_connector_for_fused_decode,
+        )
         from vllm.platforms.rocm import get_cdna_version
 
         # the deployment: an explicit opt-in that cannot run is an error
@@ -511,7 +514,11 @@ class MonoDecodeLayer:
         elif get_tensor_model_parallel_world_size() not in (2, 4, 8):
             why = "needs tensor parallel size 2, 4 or 8"
         else:
-            why = _unsupported_moe(layer, vllm_config) or _requantized_on_cdna4(layer)
+            why = (
+                unsupported_kv_connector_for_fused_decode(vllm_config)
+                or _unsupported_moe(layer, vllm_config)
+                or _requantized_on_cdna4(layer)
+            )
         if why is None:
             try:
                 from vllm.models.deepseek_v41.amd.mono.runner import BLOCKS

@@ -47,10 +47,12 @@ one `ValueError` listing every reason (default-deny):
 
 - **Config, in the model's `__init__`** (`runtime/spec.py`): pipeline, data,
   expert, decode- or prefill-context parallelism, EPLB, DBO / ubatching, LoRA,
-  KV connectors or offloading, routed-expert capture, speculative decoding
-  other than DSpark (or dynamic, or more than 11 speculative tokens), sleep mode, weight transfer, CPU weight offload, stock torch.compile, the V1
-  model runner, a KV cache dtype other than FP8 (E4M3) or bf16, a block size
-  that is not a multiple of 16, block-FP8 experts not re-quantized to a4w4.
+  KV connectors that require per-layer hooks, routed-expert capture,
+  speculative decoding other than DSpark (or dynamic, or more than 11
+  speculative tokens), sleep mode, weight transfer, CPU weight offload, stock
+  torch.compile, the V1 model runner, a KV cache dtype other than FP8 (E4M3)
+  or bf16, a block size that is not a multiple of 16, block-FP8 experts not
+  re-quantized to a4w4.
 - **Loaded model, when the model state builds the decode** (`runtime/guards.py`):
   the layer mix (one dense layer, then MoE layers whose kinds the kernels
   build), each kernel layer's weight dtypes and shapes, the MoE backend,
@@ -59,6 +61,11 @@ one `ValueError` listing every reason (default-deny):
   KV scale is not 1.0 (the kernels read and write it unscaled).
 - **Caches, at the first planned step**: each layer's latent and indexer cache
   dtype, shape and contiguity, and the shared block ids.
+
+The connector check admits NIXL, `OffloadingConnector`,
+`SimpleCPUOffloadConnector`, `UMBPStoreConnector`, and MoRIIO/Mooncake
+consumers. A `MultiConnector` must be nonempty and all its children must
+qualify.
 
 Every TP rank agrees on each verdict before anything collective runs.
 

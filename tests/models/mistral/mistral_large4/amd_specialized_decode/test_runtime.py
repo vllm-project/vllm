@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import CompilationMode
+from vllm.config import CompilationMode, KVTransferConfig
 from vllm.models.mistral.common.layer_spec import get_layer_specs
 from vllm.models.mistral.mistral_large4.amd.specialized_decode.runtime.spec import (
     DECODE_CONFIG,
@@ -137,6 +137,32 @@ def test_supported_has_no_reasons():
     assert DECODE_CONFIG.refusal_reasons(vllm_config()) == []
     native = vllm_config(**{"model_config.quantization": "quark"})
     assert DECODE_CONFIG.refusal_reasons(native) == []  # experts checked after load
+
+
+@pytest.mark.parametrize(
+    ("connector", "expected_reason"),
+    [
+        ("SimpleCPUOffloadConnector", None),
+        ("OffloadingConnector", None),
+        (
+            "ExampleConnector",
+            (
+                "KV connector ExampleConnector requires wait_for_layer_load and "
+                "save_kv_layer, which fused decode paths do not call"
+            ),
+        ),
+    ],
+)
+def test_kv_connector_admission(connector, expected_reason):
+    config = vllm_config(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector=connector,
+            kv_role="kv_both",
+        ),
+        **{"cache_config.kv_offloading_size": 4.0},
+    )
+    reasons = DECODE_CONFIG.refusal_reasons(config)
+    assert reasons == ([] if expected_reason is None else [expected_reason])
 
 
 def _fake_layers(text_config):
