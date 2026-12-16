@@ -4,7 +4,7 @@ LiteTree extends [LiLiCorr](lilicorr.md) drafting from a chain to a tree. In
 each decode step the drafter runs once and a small tree head turns its per-slot
 candidates into an 8-node tree: the pending token plus 7 draft tokens, the same
 8 target rows as a 7-token chain. The target model scores the whole tree in one
-forward pass, and the deepest root path whose tokens are the ones the target
+forward pass, and the root path whose tokens are the ones the target
 itself sampled is accepted. Sibling nodes cover alternative continuations, so
 more tokens are accepted per step from the same number of target rows.
 
@@ -61,8 +61,8 @@ A drafter checkpoint that declares a tree head always serves the tree: there
 is no switch on the server, and a server outside the
 [requirements](#requirements) stops at start-up with an error instead of
 serving the chain. To serve the LiLiCorr chain, use a drafter checkpoint
-without a tree head; neither the LiteTree modules nor the tree-verification
-modules are then imported.
+without a tree head; neither the LiteTree modules nor the tree layers, the
+tree state and the commit described below are then imported.
 
 ## How a step works
 
@@ -74,23 +74,35 @@ parent of each verify row, has to reach the three places where "the row
 before" was assumed: the target's recurrent and attention layers, the
 acceptance, and the commit.
 
+vLLM carries that data and does the acceptance for every speculator that
+drafts trees (see
+[Custom Speculators](README.md#custom-speculators-experimental)). The config
+of such a speculator sets `drafts_trees`, and the speculator owns a table of
+parents, `spec_tree_parents`. In each step the runner gathers the table into
+the batch and places every verify row at its depth in the tree, and vLLM's
+tree sampler, `TreeRejectionSampler`, accepts along it. LiteTree supplies the
+rest: the tree, the tree layers with their kernels, and the commit of the
+accepted path.
+
 ```mermaid
 flowchart TD
   subgraph PROPOSE["after sampling: LiteTreeSpeculator.propose (drafter CUDA graph)"]
     D["LiLiCorr drafter: 7 mask slots"] --> K["TreeHead: the 20 best tokens of each slot"]
     K --> H["TreeHeadNetwork: score every candidate under every parent"]
     H --> B["TreeHead: tree builder, root + 7 best nodes"]
-    B -->|parent of the 8 nodes| T[("TreeState<br/>of the model state,<br/>a TreeVerifyMixin")]
+    B -->|parent of the 8 nodes| Q[("spec_tree_parents<br/>of the speculator")]
     B -->|7 draft tokens, node order| R["runner: next step's 8 rows"]
   end
   subgraph VERIFY["next step: target forward (one FULL CUDA graph)"]
-    R --> F["8 rows at positions P .. P+7"]
+    R --> F["8 rows, each at position P + its depth"]
+    T[("TreeState<br/>of the model state,<br/>a TreeVerifyMixin")]
+    Q -. parents of the step .-> T
     T -. index tables .-> M["TreeMambaMixer2:<br/>each node continues its parent's state"]
     T -. ancestors .-> A["TreeVerifyFlashInferImpl:<br/>each node attends to the context and its ancestors"]
     F --> M --> L["logits of the 8 nodes"]
     F --> A --> L
-    L --> S["TreeAcceptor: sample-and-match along the tree"]
-    T -. tree .-> S
+    L --> S["TreeRejectionSampler of vLLM:<br/>sample-and-match along the parents"]
+    Q -. parents of the step .-> S
     S -->|accepted path| T
     S --> O["emitted tokens"]
     T -. accepted path .-> C["KeyValueCommit, MambaCommit:<br/>caches of the accepted path, in prefix order"]
@@ -98,10 +110,11 @@ flowchart TD
 ```
 
 The tree head's runtime and the speculator live in
-`vllm/v1/worker/gpu/spec_decode/litetree/`. The tree state, the acceptance,
-the commit and the model-state mixin are not specific to LiteTree: they live
-in `vllm/v1/worker/gpu/spec_decode/tree_utils/`. The tree layers, their kernels
-and the head network are model code and live in
+`vllm/v1/worker/gpu/spec_decode/litetree/`. The tree state, the commit and
+the model-state mixin are not specific to LiteTree: they live in
+`vllm/v1/worker/gpu/spec_decode/tree_utils/`. The acceptance is vLLM's own,
+in `vllm/v1/worker/gpu/spec_decode/tree_rejection_sampler.py`. The tree
+layers, their kernels and the head network are model code and live in
 `vllm/models/nemotron_h/nvidia/`. `tree_utils/` verifies trees for a
 Mamba2-hybrid target whose paged key/value cache holds no positional encoding.
 The proposal side is specific to the LiLiCorr drafter, whose own correlator
@@ -149,22 +162,33 @@ interval -0.48 to +0.53).
 
 ### Sample-and-match
 
-For every node the target samples its next token, the node's target token,
-with its own sampler, keyed by the request seed and the node's position on its
-root path. A draft node is accepted when its token equals the target token of
-its parent and its parent is accepted; the step emits the tokens of the deepest
-accepted path followed by the target token of its last node. Every emitted
-token is one the target itself sampled, whatever the drafts were. A request
-without a `seed` is served the same way, with the seed vLLM draws for it; a
-server without speculation can sample such a request with FlashInfer's fused
-sampler when it sets `top_k` or `top_p`, which draws from the same distribution
-with other noise.
+vLLM's tree sampler, `TreeRejectionSampler`, does the acceptance, the same for
+every speculator that drafts trees (see
+[Custom Speculators](README.md#custom-speculators-experimental)). For every
+node the target samples its next token, the node's target token, with the
+server's sampler, at the node's position on its root path. From the root, the
+child whose token equals the target token of its parent is accepted, down to a
+node without such a child; the step emits the draft tokens of that path
+followed by the target token of its last node. Every emitted token is one the
+target itself sampled, whatever the drafts were.
+
+The tree head gives weight (`litetree_sampled_token_weight`) to the token it
+predicts the target's sampler will pick: it computes the noise that sampler
+keys by the seed of the request and the position, with the seed vLLM draws for
+a request without a `seed`. The tree sampler draws through the server's
+regular sampler, which samples a request without a `seed` that sets `top_k` or
+`top_p` with FlashInfer's fused top-k / top-p sampler where that sampler is
+available; the fused sampler does not use the keyed noise, so the prediction
+does not apply to such a request. The emitted tokens are exactly the target's
+sampling either way.
 
 ### Commit
 
 The tree forward writes only the stock caches. After acceptance the key/value
 rows, Mamba states and convolution columns of the accepted path are moved to
-prefix order, so the next step starts from the caches a chain step leaves.
+prefix order, so the next step starts from the caches a chain step leaves. The
+accepted rows are the ones the tree sampler leaves in
+`InputBatch.spec_tree_path`.
 
 ## Requirements
 
@@ -200,12 +224,23 @@ reveal the next.
   `FULL_AND_PIECEWISE` for a Mamba model.
 - No custom logits processors (`--logits-processors` or an installed plugin),
   no `--return-sampling-mask`, no `--enable-return-routed-experts`, no KV
-  connector (`--kv-transfer-config`, `--kv-offloading-size`) and no
-  `--watermark-config`.
+  connector (`--kv-transfer-config`, `--kv-offloading-size`), no
+  `--watermark-config`, no trace replay (`--enable-trace-replay`), no
+  batch-sharded sampling (`--enable-batch-sharded-sampling`) and no
+  microbatching (`--enable-dbo`, or a `--ubatch-size` above 1).
 - A tree head in the drafter checkpoint that fits the target and the drafter;
   see [Checkpoint requirements](#checkpoint-requirements).
 - CuTe DSL (`nvidia-cutlass-dsl`) and FlashInfer, which vLLM's CUDA requirements
   install; without them the import of the tree layers fails.
+
+vLLM makes part of these checks itself, for every speculator that drafts trees
+(see [Custom Speculators](README.md#custom-speculators-experimental)): it
+refuses to start with watermarking, adaptive verification, a rejection
+sampling method other than `standard`, trace replay, sampling masks,
+batch-sharded sampling, microbatching, prefill context parallelism, custom
+logits processors, a model-specific sampler, or a target attention backend
+that does not verify trees; the backends of LiteTree's tree layers do.
+LiteTree makes the other checks of the list.
 
 ## Limitations
 
@@ -219,14 +254,14 @@ reveal the next.
   nodes (one bit per node in a signed 32-bit mask), and start-up fails for a
   number outside that range or for a tree whose kernels need more shared
   memory per thread block than the GPU has.
-- Requests that set `presence_penalty`, `frequency_penalty`,
-  `repetition_penalty`, `bad_words`, `min_tokens`, `allowed_token_ids`,
-  `logprobs`, `prompt_logprobs`, `logprob_token_ids`,
-  `prompt_logprob_token_ids`, `structured_outputs`, `thinking_token_budget`,
-  `min_p`, `logit_bias` or `trace_decode_token_ids` (trace replay) are
-  rejected with a validation error (HTTP 400). The four logprob parameters are
-  accepted when `max_tokens` is 1. `temperature`, `top_p`, `top_k` and `seed`
-  are served.
+- Requests that set `logprobs`, `logprob_token_ids`, `repetition_penalty`,
+  `frequency_penalty`, `presence_penalty`, `bad_words`,
+  `thinking_token_budget` or `structured_outputs` are rejected with a
+  validation error (HTTP 400). This is vLLM's validation for every speculator
+  that drafts trees (see
+  [Custom Speculators](README.md#custom-speculators-experimental)).
+  `trace_decode_token_ids` is rejected as well, as on any server that runs
+  without trace replay. `temperature`, `top_p`, `top_k` and `seed` are served.
     - `response_format` and tool calls that vLLM constrains with a grammar (a
       forced `tool_choice`, strict tools, `parallel_tool_calls: false`) are
       structured outputs and are rejected.
@@ -237,8 +272,10 @@ reveal the next.
   limit cuts short, run the chain forward; drafts from the tree head are then
   matched as a chain, still by sample-and-match.
 - Not validated: GPUs other than GB300 (compute capability 10.3), LoRA
-  adapters, multimodal inputs, and a server with prefix caching disabled
-  (`--no-enable-prefix-caching`).
+  adapters, multimodal inputs, a server with prefix caching disabled
+  (`--no-enable-prefix-caching`), and requests that set `min_tokens`,
+  `allowed_token_ids`, `min_p`, `logit_bias`, `prompt_logprobs` or
+  `prompt_logprob_token_ids`.
 
 ## Checkpoint requirements
 
@@ -256,7 +293,8 @@ otherwise unchanged:
       a draft row and of the target's next-token distribution after a
       verified node (0.95).
     - `litetree_sampled_token_weight`: the weight, in a candidate's score, of
-      the token the target's sampler picks with the step's noise (0.5).
+      the token the target's sampler picks with the step's keyed noise (0.5);
+      see [Sample-and-match](#sample-and-match).
 - `tree_head/model.safetensors`: the head's tensors by name.
 
 Start-up fails with an error that names the entry or the tensors in question
