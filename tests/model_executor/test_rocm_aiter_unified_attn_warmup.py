@@ -11,6 +11,7 @@ import threading
 import types
 import weakref
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -39,12 +40,13 @@ class FakeJITFunction:
 
 @pytest.fixture
 def fake_triton(monkeypatch):
+    jit_module: Any = types.ModuleType("triton.runtime.jit")
+    jit_module.JITFunction = FakeJITFunction
     modules = {
         "triton": types.ModuleType("triton"),
         "triton.runtime": types.ModuleType("triton.runtime"),
-        "triton.runtime.jit": types.ModuleType("triton.runtime.jit"),
+        "triton.runtime.jit": jit_module,
     }
-    modules["triton.runtime.jit"].JITFunction = FakeJITFunction
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
     FakeJITFunction.launches = []

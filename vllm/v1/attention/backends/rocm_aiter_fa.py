@@ -55,6 +55,9 @@ logger = init_logger(__name__)
 
 _PARTITION_SIZE_ROCM = 256
 _CP_TOKENS_PER_ITER_ROCM = 32 * 1024
+# The ll4mi kernel in paged_attention_v1 requires HEAD_SIZE >= 16 * NWARPS
+# (= 64 on ROCm with NWARPS=4).
+_MIN_HEAD_SIZE_FOR_LL4MI = 64
 
 
 def _uses_fast_verify(vllm_config: VllmConfig | None, kv_cache_dtype: str) -> bool:
@@ -642,6 +645,7 @@ class AiterFlashAttentionMetadataBuilder(
         swa_tables_needed = False
         fp8_query: list[bool] = []
         windowed: list[bool] = []
+        warmup_layers: list[tuple[Attention, AiterFlashAttentionImpl]] = []
         layers = get_layers_from_vllm_config(self.vllm_config, Attention)
         for name, layer in layers.items():
             if name not in layer_names:
@@ -653,22 +657,7 @@ class AiterFlashAttentionMetadataBuilder(
             sliding_window_configs.add(layer.impl.sliding_window)
             windowed.append(layer.impl.sliding_window[0] != -1)
             if vllm_config.kernel_config.enable_jit_warmup:
-                # Decodes that forward() sends to unified_attention.
-                if (
-                    not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
-                    and (
-                        layer.impl.sliding_window[0] != -1
-                        or layer.impl.sinks is not None
-                        or layer.impl.head_size < 64
-                        or max_decode_query_len(vllm_config) > 1
-                    )
-                ):
-                    AITER_UNIFIED_ATTENTION_WARMUP.register_warmup(
-                        layer=layer,
-                        vllm_config=vllm_config,
-                        prefills=False,
-                        block_table_width=block_table_width,
-                    )
+                warmup_layers.append((layer, layer.impl))
                 _AITER_FA_EXTEND_KERNEL.register_warmup(
                     dtype=self.model_config.dtype,
                     head_dim=layer.impl.head_size,
@@ -728,6 +717,21 @@ class AiterFlashAttentionMetadataBuilder(
             self._swa_block_offsets = torch.arange(
                 num_window_blocks, dtype=torch.int64, device=device
             )
+
+        # Warm the decodes that forward() sends to unified_attention. The impl
+        # decides, so layers on the paged kernels get no sweep.
+        if not rocm_aiter_ops.is_shuffle_kv_cache_enabled():
+            for layer, impl in warmup_layers:
+                if impl.decode_uses_unified_attention(
+                    max_decode_query_len(vllm_config),
+                    self._swa_block_table is not None,
+                ):
+                    AITER_UNIFIED_ATTENTION_WARMUP.register_warmup(
+                        layer=layer,
+                        vllm_config=vllm_config,
+                        prefills=False,
+                        block_table_width=block_table_width,
+                    )
 
         self._verify_map_buffers = (
             None
@@ -1321,6 +1325,51 @@ class AiterFlashAttentionImpl(AttentionImpl):
             layer._v_scale.expand(descale_shape),
         )
 
+    def decode_uses_swa_paged(
+        self, decode_max_query_len: int, has_swa_block_table: bool
+    ) -> bool:
+        """Single-token sliding-window decodes run on the paged kernel with the
+        block table trimmed to the window, ~2x faster than unified_attention."""
+        return (
+            self.sliding_window[0] != -1
+            and decode_max_query_len == 1
+            and self.sinks is None
+            and self.alibi_slopes is None
+            and has_swa_block_table
+            and self.head_size >= _MIN_HEAD_SIZE_FOR_LL4MI
+            and not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+        )
+
+    def decode_needs_varlen(
+        self, decode_max_query_len: int, has_swa_block_table: bool
+    ) -> bool:
+        """Decodes the paged kernels can't take: a sliding window that is not
+        on the trimmed block table, sinks, or a multi-token batch
+        (pa_fwd_asm and paged_attention_v1 don't support sinks)."""
+        return (
+            (
+                self.sliding_window[0] != -1
+                and not self.decode_uses_swa_paged(
+                    decode_max_query_len, has_swa_block_table
+                )
+            )
+            or decode_max_query_len > 1
+            or self.sinks is not None
+        )
+
+    def decode_uses_unified_attention(
+        self, decode_max_query_len: int, has_swa_block_table: bool
+    ) -> bool:
+        """Whether a causal decode batch of this layer runs `unified_attention`.
+
+        `forward` routes on this, and the builder registers the warmup with the
+        same call, so the two cannot drift apart.
+        """
+        return (
+            self.decode_needs_varlen(decode_max_query_len, has_swa_block_table)
+            or self.head_size < _MIN_HEAD_SIZE_FOR_LL4MI
+        )
+
     def attention_kv_views(
         self, kv_cache: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1774,30 +1823,24 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 return output
 
             # Use unified_attention for the decodes the paged kernels can't
-            # take: sliding window, sinks, or a multi-token batch
-            # (pa_fwd_asm and paged_attention_v1 don't support sinks).
-            # Single-token SWA decode on the trimmed block table is ~2x
-            # faster on the paged kernel than unified_attention.
+            # take (decode_uses_unified_attention). The builder registers the
+            # warmup with the same predicate.
             decode_md = attn_metadata.decode_metadata
-            use_swa_paged = (
-                self.sliding_window[0] != -1
-                and decode_max_query_len == 1
-                and self.sinks is None
-                and self.alibi_slopes is None
-                and decode_md.swa_block_table is not None
-                and self.head_size >= 64
-                and not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+            has_swa_block_table = decode_md.swa_block_table is not None
+            use_swa_paged = self.decode_uses_swa_paged(
+                decode_max_query_len, has_swa_block_table
             )
-            if (
-                (self.sliding_window[0] != -1 and not use_swa_paged)
-                or decode_max_query_len > 1
-                or self.sinks is not None
+            if self.decode_uses_unified_attention(
+                decode_max_query_len, has_swa_block_table
             ):
                 assert not rocm_aiter_ops.is_shuffle_kv_cache_enabled(), (
                     "Shuffle KV cache layout is not supported with sliding "
-                    "window, sinks, or speculative decoding (multi-token decode)."
+                    "window, sinks, speculative decoding (multi-token decode) "
+                    f"or head sizes below {_MIN_HEAD_SIZE_FOR_LL4MI}."
                 )
-                if not attn_metadata.causal:
+                if not attn_metadata.causal and self.decode_needs_varlen(
+                    decode_max_query_len, has_swa_block_table
+                ):
                     from aiter.ops.triton.attention.mha_v3 import (
                         flash_attn_with_kvcache,
                     )
@@ -1849,34 +1892,9 @@ class AiterFlashAttentionImpl(AttentionImpl):
                         attn_metadata.max_seq_len,
                         attn_metadata.block_table[:num_decodes],
                     )
-                return
+                return output
 
-            # The ll4mi kernel in paged_attention_v1 requires
-            # HEAD_SIZE >= 16 * NWARPS (= 64 on ROCm with NWARPS=4).
-            # For smaller head sizes or sliding window attention,
-            # fall back to the unified_attention triton kernel which
-            # handles both correctly.
-            _MIN_HEAD_SIZE_FOR_LL4MI = 64
-            use_unified_attention = self.head_size < _MIN_HEAD_SIZE_FOR_LL4MI
-
-            if use_unified_attention:
-                assert not rocm_aiter_ops.is_shuffle_kv_cache_enabled(), (
-                    "unified_attention fallback with shuffle layout "
-                    "is not supported yet."
-                )
-                self.causal_attention(
-                    layer,
-                    query[:num_decode_tokens],
-                    key_cache,
-                    value_cache,
-                    output[:num_decode_tokens],
-                    attn_metadata.query_start_loc[: num_decodes + 1],
-                    1,
-                    attn_metadata.seq_lens[:num_decodes],
-                    attn_metadata.max_seq_len,
-                    attn_metadata.block_table[:num_decodes],
-                )
-            elif rocm_aiter_ops.is_shuffle_kv_cache_enabled():
+            if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
                 self._decode_shuffle_layout(
                     layer,
                     query,

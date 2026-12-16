@@ -316,7 +316,7 @@ class DraftStep:
             )
             num_blocks = max(num_blocks, int(bt.max()) + 1)
             builder = AiterFlashAttentionBackend.get_builder_cls()(
-                tiny.spec, names, tiny.vllm_config, device
+                tiny.spec, names, tiny.vllm_config, device, block_table_width=1
             )
             md = builder.build(0, common)
             for name in names:
