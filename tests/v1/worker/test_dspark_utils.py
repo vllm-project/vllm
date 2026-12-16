@@ -200,7 +200,6 @@ def test_dspark_pcp_only_eplb_respects_draft_enable_eplb(
     initialization does not fail with TP=PCP=DP=1, draft EPLB config and
     registration follow `draft_enable_eplb`, and target settings stay intact."""
     monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
 
     target_parallel = ParallelConfig(
         tensor_parallel_size=1,

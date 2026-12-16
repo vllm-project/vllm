@@ -33,6 +33,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -749,7 +750,7 @@ class DeepseekV41ModelState(DefaultModelState):
             input_batch.query_start_loc_np[: num_reqs + 1] - kept_query_start_loc_np
         )
         assert self._kept_slot_mappings is not None
-        if self.pcp_size > 1:
+        if input_batch.pcp is not None:
             slot_mappings = slot_mappings.chunk(self.pcp_size, dim=1)[
                 get_pcp_group().rank_in_group
             ]
@@ -796,6 +797,7 @@ class DeepseekV41ModelState(DefaultModelState):
             positions=self._kept_positions[:num_padded],
             is_padding=is_padding,
             fast_prefill=None,
+            pcp=input_batch.pcp or (PCPBatchMetadata() if self.pcp_size > 1 else None),
         )
         return kept_batch, kept_slot_mappings
 
