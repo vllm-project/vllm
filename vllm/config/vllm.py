@@ -443,9 +443,13 @@ def _supports_gdn_replayssm_transfer(
 
     # The NixlConnector alias can resolve to either pull or push.
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlPullConnector
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+        NixlPullConnector,
+        NixlPushConnector,
+    )
 
-    return KVConnectorFactory.get_connector_class(transfer) is NixlPullConnector
+    connector = KVConnectorFactory.get_connector_class(transfer)
+    return connector in (NixlPullConnector, NixlPushConnector)
 
 
 def _has_heterogeneous_moe_layers(model_config: "ModelConfig") -> bool:
@@ -4376,7 +4380,8 @@ class VllmConfig:
         ):
             raise ValueError(
                 "--use-replayssm is incompatible with KV connectors except "
-                "for KDA RecoverSSM and Qwen GDN with NIXL Pull"
+                "for KDA RecoverSSM and Qwen GDN with unidirectional NIXL "
+                "Pull or Push"
             )
         return self
 

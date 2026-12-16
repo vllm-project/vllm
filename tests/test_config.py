@@ -480,9 +480,10 @@ def test_sampling_replay_config(config, message):
         ("NixlConnector", {}, "kv_producer", 0, True),
         ("NixlPullConnector", {}, "kv_consumer", 3, True),
         ("NixlConnector", {"transfer_mode": "pull"}, "kv_producer", 3, True),
-        ("NixlConnector", {"transfer_mode": "push"}, "kv_producer", 0, False),
-        ("NixlPushConnector", {}, "kv_consumer", 0, False),
+        ("NixlConnector", {"transfer_mode": "push"}, "kv_producer", 0, True),
+        ("NixlPushConnector", {}, "kv_consumer", 3, True),
         ("NixlConnector", {"bidirectional_kv_xfer": True}, "kv_producer", 0, False),
+        ("NixlPushConnector", {"bidirectional_kv_xfer": True}, "kv_consumer", 0, False),
         (
             "MultiConnector",
             {"connectors": [{"kv_connector": "NixlConnector", "kv_role": "kv_both"}]},
@@ -525,9 +526,10 @@ def test_gdn_replayssm_nixl_config_validation(
         assert config.use_replayssm_trackers == bool(num_spec)
 
 
-def test_gdn_replayssm_rejects_external_nixl_connector():
+@pytest.mark.parametrize("connector", ["NixlPullConnector", "NixlPushConnector"])
+def test_gdn_replayssm_rejects_external_nixl_connector(connector):
     transfer = KVTransferConfig(
-        kv_connector="NixlPullConnector",
+        kv_connector=connector,
         kv_connector_module_path="vllm.distributed.kv_transfer.kv_connector.v1.nixl",
         kv_role="kv_consumer",
     )

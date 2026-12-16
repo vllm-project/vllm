@@ -88,9 +88,14 @@ def test_qwen4_moe_checkpoint_config_loads(tmp_path) -> None:
 
 @pytest.mark.parametrize(
     "connector,num_spec",
-    [("NixlPullConnector", 0), ("NixlConnector", 3), ("NixlPullConnector", 3)],
+    [
+        ("NixlPullConnector", 0),
+        ("NixlConnector", 3),
+        ("NixlPullConnector", 3),
+        ("NixlPushConnector", 3),
+    ],
 )
-def test_qwen4_exp_gdn_replayssm_nixl_pull(tmp_path, connector, num_spec) -> None:
+def test_qwen4_exp_gdn_replayssm_nixl(tmp_path, connector, num_spec) -> None:
     from vllm.config import DeviceConfig, KVTransferConfig, VllmConfig
     from vllm.models.qwen4_exp.nvidia.mtp import _make_draft_vllm_config
 
