@@ -1904,7 +1904,6 @@ class MoRIIOConnectorScheduler:
                 )
                 self._release_write_prefill_blocks(request.request_id, params)
             elif not _can_route_read_release(request.request_id, params):
-                # Prefill frees the blocks after its deferred-send timeout.
                 logger.warning(
                     "Cannot release READ prefill blocks for request %s: "
                     "missing remote notify address",
