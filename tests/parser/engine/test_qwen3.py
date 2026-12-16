@@ -25,6 +25,7 @@ from vllm.parser.qwen3 import (
     TOOL_CALL_START,
     qwen3_config,
 )
+from vllm.parser.qwen4 import Qwen4Parser
 
 
 @pytest.fixture
@@ -43,6 +44,34 @@ def parser(mock_tokenizer):
         mock_tokenizer,
         parser_engine_config=qwen3_config(thinking=False),
     )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("x<parameter=y>z", {"text": "x<parameter=y>z"}),
+        ("x<parameter=text>z", {"text": "x<parameter=text>z"}),
+        ("x\n</parameter>\n<parameter=y>\nz", {"text": "x", "y": "z"}),
+        ("x\n<parameter=y>\nz", {"text": "x", "y": "z"}),
+    ],
+)
+def test_qwen4_inline_parameter(mock_tokenizer, mock_request, stream, body, expected):
+    parser = Qwen4Parser(
+        mock_tokenizer, chat_template_kwargs={"enable_thinking": False}
+    )
+    inner = (
+        f"\n<function=lookup>\n<parameter=text>\n{body}\n</parameter>\n</function>\n"
+    )
+    if stream:
+        chunks = [TOOL_CALL_START, *inner, TOOL_CALL_END]
+        results = simulate_tool_streaming(parser, mock_request, chunks)
+        args = collect_tool_arguments(results)
+    else:
+        text = TOOL_CALL_START + inner + TOOL_CALL_END
+        result = parser.extract_tool_calls(text, mock_request)
+        args = result.tool_calls[0].function.arguments
+    assert json.loads(args) == expected
 
 
 class TestNonStreaming:
