@@ -31,7 +31,9 @@ FIELDS = tl.constexpr(6)
 BLOCK_SIZE = 128
 
 
-@triton.jit(do_not_specialize=["num_reqs"])
+@triton.jit(
+    do_not_specialize=["num_reqs", "num_query_per_req", "num_speculative_steps"]
+)
 def _prepare_dflash_inputs_groups_kernel(
     table_ptr,
     out_input_ids_ptr,

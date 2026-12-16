@@ -896,7 +896,9 @@ def _pad_dflash_inputs(
         tl.store(out_query_slot_mapping_ptr + block, PAD_SLOT_ID, mask=mask)
 
 
-@triton.jit(do_not_specialize=["num_reqs"])
+@triton.jit(
+    do_not_specialize=["num_reqs", "num_query_per_req", "num_speculative_steps"]
+)
 def _prepare_dflash_inputs_kernel(
     # Outputs
     out_input_ids_ptr,
