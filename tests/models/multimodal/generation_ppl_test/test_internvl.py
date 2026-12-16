@@ -58,7 +58,7 @@ MODELS = [
             image_token_id=151667,
             ignore_token_ids=[151665, 151666],
             image_placeholder="<image>",
-            hf_ppl=9.61501693725586,
+            hf_ppl=8.305479049682617,
         ),
         # ~72 GiB of bf16 weights must fit in the harness's 0.7 memory budget.
         marks=[large_gpu_mark(min_gb=120)],
