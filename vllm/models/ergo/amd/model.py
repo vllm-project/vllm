@@ -19,6 +19,7 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_gather,
 )
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -36,6 +37,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.models.common.ops.sequence_parallel import (
     is_sequence_parallel_active,
     sp_all_gather,
+    sp_padding_mask,
     sp_shard,
 )
 from vllm.sequence import IntermediateTensors
@@ -435,7 +437,15 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         sequence_parallel = is_sequence_parallel_active(
             self.sequence_parallel, num_tokens, self.sp_min_tokens
         )
+        forward_context = None
         if sequence_parallel:
+            # MegaMoE reads the padding mask of the rows it routes: this shard's.
+            if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
+                forward_context = get_forward_context()
+                is_padding = forward_context.is_padding
+                forward_context.is_padding = sp_padding_mask(
+                    None if is_padding is None else is_padding[:num_tokens], residual
+                )
             residual = sp_shard(residual)
             hidden_states = sp_shard(hidden_states)
         aux_hidden_states: list[torch.Tensor] = []
@@ -467,6 +477,8 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 out_rows if last and not sequence_parallel else None,
                 sequence_parallel,
             )
+        if forward_context is not None:
+            forward_context.is_padding = is_padding
         if sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:num_tokens]
             if out_rows is not None:

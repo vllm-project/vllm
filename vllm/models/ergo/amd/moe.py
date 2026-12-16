@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.quantization import user_activation_override
 from vllm.distributed.communication_op import (
@@ -45,6 +46,7 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -57,8 +59,20 @@ from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 from vllm.utils.torch_utils import aux_stream
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 from ..configs import ErgoConfig
+from .mega_moe import (
+    LARGE_M_MIN_ROWS,
+    AiterExpertsConfig,
+    ErgoMegaMoE,
+    check_mega_moe_layout,
+    mega_moe_enabled,
+    moe_activation_set,
+)
 from .norm import ErgoNormScale
 from .ops.moe import (
     ROUTES,
@@ -255,6 +269,12 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
         )
 
 
+_SHARED_FULL = {
+    "shared_up_proj.weight": "shared_up_full",
+    "shared_down_proj.weight": "shared_down_full",
+}
+
+
 class ErgoMoE(nn.Module, WeightReloadValidator):
     """Sigmoid-routed ReLU² experts plus a tensor-parallel shared expert.
     Each expert's output is RMS-normalized with its own scale before the
@@ -298,6 +318,15 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 "Ergo's ROCm experts run on BF16 or MXFP8 activations; "
                 "quantization_config.moe.activation must be null or mxfp8."
             )
+        use_mega = mega_moe_enabled(vllm_config)
+        if use_mega:
+            check_mega_moe_layout(
+                vllm_config,
+                num_experts=num_experts,
+                top_k=self.top_k,
+                hidden_size=hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+            )
         is_prequant_experts = isinstance(
             vllm_config.quant_config, (Mxfp4Config, ModelOptMxFp8Config)
         )
@@ -335,6 +364,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             qat_activation_key=kMxfp8Dynamic if is_prequant_experts else None,
             # Pre-quantized experts are stored `[E, out, in]`, others `[E, in, out]`.
             is_fused_checkpoint_transposed=not is_prequant_experts,
+            moe_config_cls=AiterExpertsConfig if use_mega else None,
         )
         routed_experts = self.experts.routed_experts
         # The amd_kernels MoE routes run MXFP8 activations.
@@ -344,6 +374,16 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             )
             == kMxfp8Dynamic
         )
+        if (
+            use_mega
+            and moe_activation_set(vllm_config, routed_experts)
+            and not self.mxfp8_activations
+        ):
+            raise NotImplementedError(
+                f"{routed_experts.layer_name}: --moe-backend aiter_mega_moe runs "
+                "large batches on MXFP8 activations, but the MoE activation is "
+                "set to null (BF16); leave it unset, or use --moe-backend aiter."
+            )
         quant_method = routed_experts.quant_method
         if getattr(quant_method, "experts_cls", None) is AiterMxfp4Experts:
             quant_method.experts_cls = ErgoAiterMxfp4Experts
@@ -417,6 +457,35 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self.akr_shared: AkrRelu2Mlp | None = None
         self.akr_shared_weights = ffn_packed_weights() and ROUTES.on("shared_ffn")
         self.overlap_shared = False
+        # MegaMoE batches run the shared expert on the rank's own rows from a
+        # replicated copy of its weights, quantized as the TP shards are; the
+        # TP shards serve the other batches.
+        self._mega_vllm_config = vllm_config if use_mega else None
+        self._mega: ErgoMegaMoE | None = None
+        if self._mega_vllm_config is not None:
+            # The largest batch the AITER experts take beside MegaMoE: a
+            # gathered shard just under its rows, or an unsharded forward.
+            self._aiter_max_tokens = min(
+                max(
+                    (LARGE_M_MIN_ROWS - 1) * parallel_config.tensor_parallel_size,
+                    envs.VLLM_RESIDUAL_SP_MIN_TOKENS - 1,
+                ),
+                vllm_config.scheduler_config.max_num_batched_tokens,
+            )
+            self.shared_up_full = ReplicatedLinear(
+                hidden_size,
+                config.shared_intermediate_size,
+                bias=False,
+                quant_config=linear_quant_config,
+                prefix=f"{prefix}.shared_up_proj",
+            )
+            self.shared_down_full = ReplicatedLinear(
+                config.shared_intermediate_size,
+                hidden_size,
+                bias=False,
+                quant_config=linear_quant_config,
+                prefix=f"{prefix}.shared_down_proj",
+            )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
@@ -430,6 +499,10 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             param = params[name]
             getattr(param, "weight_loader", default_weight_loader)(param, weight)
             loaded.add(name)
+            if self._mega_vllm_config is not None and name in _SHARED_FULL:
+                full = getattr(self, _SHARED_FULL[name]).weight
+                full.weight_loader(full, weight)
+                loaded.add(f"{_SHARED_FULL[name]}.weight")
         return loaded
 
     def validate_weight_reload(self) -> None:
@@ -438,6 +511,12 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             raise RuntimeError(
                 "Weight reload is unsupported with the Ergo amd_kernels MoE routes; "
                 'disable them with {"amd_kernels": {"enabled": false}}'
+            )
+        # MegaMoE keeps a gate-scale copy and the all-gathered expert gains.
+        if self._mega is not None:
+            raise RuntimeError(
+                "Weight reload is unsupported with --moe-backend aiter_mega_moe on "
+                "Ergo; use --moe-backend aiter"
             )
 
     def process_weights_after_loading(self) -> None:
@@ -460,6 +539,19 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                     "Ergo's AITER MXFP4 experts only run on BF16 activations."
                 )
         experts.post_gemm2_hook = self._finalize_routes
+        if self._mega_vllm_config is not None:
+            if not isinstance(experts, ErgoAiterMxfp4Experts):
+                raise NotImplementedError(
+                    "--moe-backend aiter_mega_moe needs the AITER MXFP4 experts; got "
+                    f"{type(experts).__name__}."
+                )
+            self._mega = ErgoMegaMoE.from_experts(
+                self._mega_vllm_config,
+                self.experts.routed_experts,
+                num_experts=self.n_logical_experts,
+                top_k=self.top_k,
+                eps=self.eps,
+            )
         self._prepare_amd_kernels(experts)
 
     def _prepare_amd_kernels(self, experts) -> None:
@@ -606,6 +698,12 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         """The routed output and the shared expert's output before its norm,
         which the block boundary applies. With `sequence_parallel`, `x` and both
         outputs hold the current rank's `sp_shard` rows."""
+        if (
+            sequence_parallel
+            and self._mega is not None
+            and x.shape[0] >= LARGE_M_MIN_ROWS
+        ):
+            return self._forward_mega(x)
         if sequence_parallel:
             router_logits, _ = self.gate(x)
             router_logits = sp_all_gather(router_logits)
@@ -629,4 +727,37 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             routed = tensor_model_parallel_all_gather(routed, 0)[:num_tokens]
         if self.tp_experts:
             shared, self._tp_shared = self._tp_shared, None
+        return routed, shared
+
+    def _size_aiter_workspace(self, x: torch.Tensor) -> None:
+        """Runs the AITER experts once at the largest batch they take, so the
+        workspace locked after the profile run covers it: the profile run's
+        own batch goes through MegaMoE."""
+        dummy = x.new_zeros(self._aiter_max_tokens, x.shape[1])
+        router_logits, _ = self.gate(dummy)
+        self.experts(hidden_states=dummy, router_logits=router_logits)
+
+    def _forward_mega(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """This rank's rows through MegaMoE and the replicated shared expert:
+        no collective. The choice depends only on the batch size, so every
+        rank takes it together."""
+        assert self._mega is not None
+        if (
+            is_workspace_manager_initialized()
+            and not current_workspace_manager().is_locked()
+        ):
+            self._size_aiter_workspace(x)
+        router_logits, _ = self.gate(x)
+        topk_weights, topk_ids = self.experts.router.select_experts(
+            hidden_states=x,
+            router_logits=router_logits,
+            topk_indices_dtype=torch.int32,
+        )
+        # The shard's padding rows take no experts.
+        is_padding = get_moe_padding_mask(x.shape[0])
+        if is_padding is not None:
+            topk_ids.masked_fill_(is_padding.unsqueeze(1), -1)
+        routed = self._mega(x, topk_weights, topk_ids, x.shape[0])
+        up, _ = self.shared_up_full(x)
+        shared, _ = self.shared_down_full(self.shared_act_fn(up))
         return routed, shared
