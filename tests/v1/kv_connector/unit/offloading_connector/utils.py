@@ -12,6 +12,7 @@ import torch
 from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.utils import (
     EOS_TOKEN_ID,
+    as_single_stage,
     create_model_runner_output,
     create_vllm_config,
 )
@@ -69,6 +70,7 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     StepEndContext,
     StepResult,
+    StoreTrigger,
     TransferResult,
     make_offload_key,
 )
@@ -126,12 +128,13 @@ def sliding_window_layer(
 
 def mamba_layer(
     *,
+    spec_cls: Callable[..., MambaSpec] = MambaSpec,
     enable_prefix_caching: bool = False,
     num_speculative_blocks: int = 0,
     **spec_kwargs,
 ) -> KVCacheLayerConfig:
     return MambaManager.layer_config(
-        MambaSpec(**spec_kwargs),
+        spec_cls(**spec_kwargs),
         enable_prefix_caching=enable_prefix_caching,
         num_speculative_blocks=num_speculative_blocks,
     )
@@ -214,6 +217,10 @@ class MockOffloadingWorker(OffloadingWorker):
         self.flushed_jobs |= job_ids
         self.complete_jobs(job_ids)
 
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        self.flushed_jobs |= job_ids
+        self.complete_jobs(job_ids)
+
 
 def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
     """Record each completed transfer as a complete_load() or complete_store()
@@ -232,6 +239,12 @@ def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
 
 
 class MockOffloadingSpec(OffloadingSpec):
+    STORE_TRIGGERS_ALLOWED = (
+        StoreTrigger.ON_COMPUTE,
+        StoreTrigger.ON_PREEMPTION,
+    )
+    extra_config_keys = OffloadingSpec.extra_config_keys | {"async_init"}
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self.async_init = bool(self.extra_config.get("async_init", False))
@@ -312,6 +325,7 @@ class RequestRunner:
         worker_count: int = 1,
         retention_interval: int | None = None,
         speculative_config: Any | None = None,
+        enable_prefix_caching: bool = True,
     ):
         assert blocks_per_chunk == 1 or all(
             group.block_size == block_size for group in kv_cache_groups or ()
@@ -332,6 +346,7 @@ class RequestRunner:
         vllm_config.scheduler_config.async_scheduling = async_scheduling
         vllm_config.parallel_config.world_size = worker_count
         vllm_config.cache_config.prefix_cache_retention_interval = retention_interval
+        vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
         if speculative_config is not None:
             vllm_config.speculative_config = speculative_config
 
@@ -347,6 +362,11 @@ class RequestRunner:
         if blocks_per_chunk > 1:
             extra_config["block_size"] = block_size * blocks_per_chunk
         if extra_config_overrides:
+            if (
+                extra_config_overrides.get("store_trigger") == "on_preemption"
+                and "offload_prompt_only" not in extra_config_overrides
+            ):
+                extra_config.pop("offload_prompt_only", None)
             extra_config.update(extra_config_overrides)
 
         vllm_config.kv_transfer_config = KVTransferConfig(
@@ -390,10 +410,13 @@ class RequestRunner:
             for group in kv_cache_groups
         ]
 
-        kv_cache_config = KVCacheConfig(
-            num_blocks=num_gpu_blocks,
-            kv_cache_tensors=kv_cache_tensors,
-            kv_cache_groups=kv_cache_groups,
+        kv_cache_config = as_single_stage(
+            KVCacheConfig(
+                num_blocks=num_gpu_blocks,
+                kv_cache_tensors=kv_cache_tensors,
+                kv_cache_groups=kv_cache_groups,
+                prefix_cache_retention_interval=retention_interval,
+            )
         )
         vllm_config.cache_config.num_gpu_blocks = num_gpu_blocks
         self.num_kv_groups = len(kv_cache_config.kv_cache_groups)
@@ -634,11 +657,13 @@ class RequestRunner:
             # Strict-always-False frees the request immediately on EOS, but
             # the worker may still have a deferred store queued. In production
             # the next request's step drains it; in single-request tests we
-            # must keep stepping until the scheduler sees no in-flight jobs
-            # and no pending finished_req_ids awaiting build_connector_meta.
+            # must keep stepping until the scheduler sees no in-flight jobs,
+            # no pending finished_req_ids awaiting build_connector_meta, and no
+            # drain that another idle step can advance.
             if (
                 not self.scheduler.requests
                 and not self.connector_scheduler._job_statuses
+                and not self.connector_scheduler._retry_drains
                 and not self.scheduler.finished_req_ids
             ):
                 break
@@ -727,7 +752,11 @@ class RequestRunner:
                     # Request still running, just exhausted decoded_tokens.
                     break
                 if not self.scheduler.finished_req_ids and (
-                    not complete_transfers or not self.connector_scheduler._job_statuses
+                    not complete_transfers
+                    or not (
+                        self.connector_scheduler._job_statuses
+                        or self.connector_scheduler._retry_drains
+                    )
                 ):
                     break
 
@@ -827,6 +856,7 @@ def request_runner():
         worker_count=1,
         retention_interval=None,
         speculative_config=None,
+        enable_prefix_caching=True,
     ):
         runner = RequestRunner(
             block_size=block_size,
@@ -838,6 +868,7 @@ def request_runner():
             worker_count=worker_count,
             retention_interval=retention_interval,
             speculative_config=speculative_config,
+            enable_prefix_caching=enable_prefix_caching,
         )
         runners.append(runner)
         return runner

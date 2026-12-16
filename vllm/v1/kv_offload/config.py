@@ -143,3 +143,5 @@ class OffloadingConfig:
     kv_cache_layout: str | None = None
     # Identical GQA head copies per shard in a certified canonical TP layout.
     canonical_kv_replicas: int = 1
+    # Capacity in offloaded blocks to use when cpu_bytes_to_use is unset.
+    default_num_blocks: int | None = None

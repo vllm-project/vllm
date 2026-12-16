@@ -362,13 +362,6 @@ def _st_async_v2(addr, a, b, bar, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _st_async_f32(addr, a, bar, *, loc=None, ip=None):
-    _asm(None, [I32(addr), F32(a), I32(bar)],
-         "st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [$0], $1, [$2];", "r,f,r,~{memory}",
-         loc=loc, ip=ip)  # fmt: skip
-
-
-@dsl_user_op
 def _try_wait_cluster(bar, *, loc=None, ip=None):
     return I32(_asm(_i32t(), [I32(bar)],
                     "{\n\t.reg .pred p;\n\tmbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [$1], 0;\n\t"
@@ -414,18 +407,6 @@ def _st_b16_hi(addr, w, *, loc=None, ip=None):
 def _st_b8(addr, w, *, loc=None, ip=None):
     _asm(None, [I64(addr), I32(w)], "{\n\t.reg .b16 b;\n\tcvt.u16.u32 b, $1;\n\tst.global.b8 [$0], b;\n\t}", "l,r",
          loc=loc, ip=ip)  # fmt: skip
-
-
-@dsl_user_op
-def _red_release_add1(addr, *, loc=None, ip=None):
-    _asm(
-        None,
-        [I64(addr)],
-        "red.release.gpu.global.add.u64 [$0], 1;",
-        "l,~{memory}",
-        loc=loc,
-        ip=ip,
-    )
 
 
 @dsl_user_op
