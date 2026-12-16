@@ -7749,6 +7749,61 @@ def test_swa_alignment_skip(request_runner, async_scheduling: bool, extra_retain
     )
 
 
+@pytest.mark.parametrize(
+    ("sliding_window", "expected_window_chunks"),
+    [(8, 2), (9, 2), (12, 3), (13, 3)],
+)
+def test_swa_lookup_matches_stored_replay_tail(
+    request_runner, sliding_window: int, expected_window_chunks: int
+):
+    """Replay hits the stored SWA tail when sliding_window is k * chunk + 1.
+
+    Attention includes the query token, so the store path keeps
+    cdiv(sliding_window - 1, tokens_per_chunk) chunks at the replay boundary.
+    The lookup window must match that tail rather than demanding one extra
+    chunk.
+    """
+    full_attn_block_size = 16
+    swa_block_size = 4
+    prompt_tokens = 65  # 4 full-attention blocks (64 tokens) + 1 query token
+
+    runner = request_runner(
+        block_size=swa_block_size,
+        num_gpu_blocks=200,
+        async_scheduling=False,
+        kv_cache_groups=_full_and_swa_groups(
+            full_attn_block_size, swa_block_size, sliding_window
+        ),
+        retention_interval=0,
+    )
+
+    num_swa_blocks = (prompt_tokens - 1) // swa_block_size
+    expected_swa_tail = tuple(
+        (1, idx)
+        for idx in range(num_swa_blocks - expected_window_chunks, num_swa_blocks)
+    )
+    expected_blocks = ((0, 0), (0, 1), (0, 2), (0, 3), *expected_swa_tail)
+
+    runner.new_request(token_ids=[0] * prompt_tokens)
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[0])
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=expected_blocks)
+
+    runner.scheduler.reset_prefix_cache()
+    runner.new_request(token_ids=[0] * prompt_tokens)
+    runner.manager.lookup.side_effect = lambda key, ctx: (
+        LookupResult.HIT if (key, 0) in runner.offloaded else LookupResult.MISS
+    )
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=expected_blocks)
+    swa_config = runner.connector_scheduler.config.kv_group_configs[1]
+    assert swa_config.sliding_window_size_in_chunks == expected_window_chunks
+
+
 def _full_and_swa_groups(
     full_attn_block_size: int, swa_block_size: int, sliding_window: int
 ) -> list[KVCacheGroup]:
