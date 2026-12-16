@@ -25,6 +25,8 @@ from vllm.model_executor.kernels.linear import (
     Mxfp8LinearLayerConfig,
     RocmDotScaledMxfp8LinearKernel,
     TorchMxFp8LinearKernel,
+    XPUMxFp8LinearKernel,
+    XPUMxFp8W8A16LinearKernel,
     init_mxfp8_linear_kernel,
 )
 from vllm.model_executor.layers.quantization.quark.schemes.quark_ocp_mx import (
@@ -35,7 +37,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Static,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.platforms import PlatformEnum
+from vllm.platforms import PlatformEnum, current_platform
 from vllm.platforms.interface import DeviceCapability
 
 pytestmark = pytest.mark.cpu_test
@@ -247,6 +249,38 @@ def test_init_mxfp8_linear_kernel_rocm(weight_shape, expected_kernel_cls):
         kernel = init_mxfp8_linear_kernel(weight_shape=weight_shape)
 
     assert isinstance(kernel, expected_kernel_cls)
+
+
+@contextmanager
+def _patch_xpu_platform(linear_backend: str = "auto"):
+    """Patch the platform so kernel selection runs as on an XPU under
+    `linear_backend`, with both XPU MXFP8 kernels reporting as supported."""
+    with (
+        patch("vllm.model_executor.kernels.linear.current_platform") as platform,
+        patch(
+            "vllm.model_executor.kernels.linear._get_linear_backend",
+            return_value=linear_backend,
+        ),
+        patch.object(XPUMxFp8LinearKernel, "is_supported", return_value=(True, None)),
+        patch.object(
+            XPUMxFp8W8A16LinearKernel, "is_supported", return_value=(True, None)
+        ),
+    ):
+        platform._enum = PlatformEnum.XPU
+        yield
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU-only test.")
+@pytest.mark.parametrize(
+    ("linear_backend", "expected_kernel_cls"),
+    [("auto", XPUMxFp8LinearKernel), ("xpu_woq", XPUMxFp8W8A16LinearKernel)],
+)
+def test_init_mxfp8_linear_kernel_xpu(linear_backend, expected_kernel_cls):
+    """W8A8 is the XPU default; W8A16 is only selected with xpu_woq."""
+    with _patch_xpu_platform(linear_backend):
+        kernel = init_mxfp8_linear_kernel(weight_shape=_SUPPORTED_SHAPE)
+
+    assert type(kernel) is expected_kernel_cls
 
 
 def test_init_mxfp8_linear_kernel_rocm_monokernel():

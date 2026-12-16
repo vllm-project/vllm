@@ -82,3 +82,34 @@ class XPUMxFp8LinearKernel(Mxfp8LinearKernel):
             bias,
         )
         return out.reshape(out_shape)
+
+
+class XPUMxFp8W8A16LinearKernel(XPUMxFp8LinearKernel):
+    """MXFP8 W8A16 on XPU: oneDNN `fp8_gemm_w8a16` on unquantized activations.
+
+    It reuses the weight preparation of `XPUMxFp8LinearKernel` and skips the
+    activation quantization. It is listed after `XPUMxFp8LinearKernel`, so it
+    is only selected with `--linear-backend xpu_woq`.
+    """
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        if not current_platform.is_xpu():
+            return False, "XPUMxFp8W8A16 only supports XPU"
+        if not hasattr(torch.ops._xpu_C, "fp8_gemm_w8a16"):
+            return False, "vllm_xpu_kernels has no fp8_gemm_w8a16"
+        return True, None
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        out_shape = x.shape[:-1] + (layer.weight.shape[0],)
+        out = torch.ops._xpu_C.fp8_gemm_w8a16(
+            x.reshape(-1, x.shape[-1]), layer.weight.t(), layer.weight_scale.t(), bias
+        )
+        return out.reshape(out_shape)
