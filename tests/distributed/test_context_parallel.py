@@ -395,24 +395,33 @@ def test_cp_generation(
     not current_platform.is_cuda(), reason="Kimi multimodal PCP requires CUDA"
 )
 @pytest.mark.parametrize(
-    "architecture",
+    "architecture,enable_prefix_caching",
     [
         pytest.param(
             "KimiVLForConditionalGeneration",
+            False,
             marks=large_gpu_mark(min_gb=48),
             id="kimi-vl",
         ),
-        pytest.param("KimiK25ForConditionalGeneration", id="kimi-k2.5"),
+        pytest.param(
+            "KimiVLForConditionalGeneration",
+            True,
+            marks=large_gpu_mark(min_gb=48),
+            id="kimi-vl-apc",
+        ),
+        pytest.param("KimiK25ForConditionalGeneration", False, id="kimi-k2.5"),
     ],
 )
 @multi_gpu_test(num_gpus=2)
 def test_kimi_image_pcp_matches_unpartitioned(
-    vllm_runner, image_assets, monkeypatch, architecture
+    vllm_runner, image_assets, monkeypatch, architecture, enable_prefix_caching
 ):
-    """Compare generation when an image spans multiple prefill chunks."""
+    """Compare PCP with and without reuse of a multi-chunk image prefix."""
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     model = HF_EXAMPLE_MODELS.get_hf_info(architecture).default
-    image = image_assets[0].pil_image.resize((560, 560))
+    # With APC, 500 image tokens plus the shared text span the 512-token boundary.
+    size = (560, 700) if enable_prefix_caching else (560, 560)
+    image = image_assets[0].pil_image.resize(size)
     mm_data: MultiModalDataDict
     model_kwargs = {}
     if architecture == "KimiK25ForConditionalGeneration":
@@ -429,15 +438,20 @@ def test_kimi_image_pcp_matches_unpartitioned(
         media_start = "<|media_start|>"
         mm_data = {"image": image}
 
-    prompt = TextPrompt(
-        prompt=(
-            "<|im_user|>user<|im_middle|>"
-            f"{media_start}image<|media_content|><|media_pad|><|media_end|>"
-            "What text is on the sign?"
-            "<|im_end|><|im_assistant|>assistant<|im_middle|>"
-        ),
-        multi_modal_data=mm_data,
+    prefix = (
+        "<|im_user|>user<|im_middle|>"
+        f"{media_start}image<|media_content|><|media_pad|><|media_end|>"
     )
+    if enable_prefix_caching:
+        prefix += "Look closely at the sign in the image. "
+
+    def make_prompt(question: str) -> TextPrompt:
+        return TextPrompt(
+            prompt=f"{prefix}{question}<|im_end|><|im_assistant|>assistant<|im_middle|>",
+            multi_modal_data=mm_data,
+        )
+
+    prompt = make_prompt("What text is on the sign?")
     sampling = SamplingParams(temperature=0, max_tokens=8, logprobs=5)
     max_num_batched_tokens = 128
     results = []
@@ -450,11 +464,19 @@ def test_kimi_image_pcp_matches_unpartitioned(
             distributed_executor_backend="mp",
             enforce_eager=True,
             enable_chunked_prefill=True,
-            enable_prefix_caching=False,
+            enable_prefix_caching=enable_prefix_caching,
             max_num_batched_tokens=max_num_batched_tokens,
             max_num_seqs=1,
             **model_kwargs,
         ) as runner:
+            warmup_ids = None
+            if enable_prefix_caching:
+                warmup = runner.llm.generate(
+                    make_prompt("Which colors are visible?"),
+                    SamplingParams(temperature=0, max_tokens=1),
+                )[0]
+                warmup_ids = warmup.prompt_token_ids
+                assert warmup_ids is not None
             output = runner.llm.generate(prompt, sampling)[0]
             media_token_id = runner.llm.get_tokenizer().convert_tokens_to_ids(
                 "<|media_pad|>"
@@ -469,6 +491,24 @@ def test_kimi_image_pcp_matches_unpartitioned(
             results.append(
                 (list(completion.token_ids), completion.text, completion.logprobs)
             )
+
+            if warmup_ids is not None:
+                cached = output.num_cached_tokens
+                assert cached is not None and 0 < cached < len(output.prompt_token_ids)
+                assert output.prompt_token_ids[:cached] == warmup_ids[:cached]
+                assert media_token_id not in output.prompt_token_ids[cached:]
+
+                assert runner.llm.reset_prefix_cache()
+                cold = runner.llm.generate(prompt, sampling)[0]
+                assert cold.num_cached_tokens == 0
+                ref = cold.outputs[0]
+                assert ref.token_ids
+                check_logprobs_close(
+                    outputs_0_lst=[(list(ref.token_ids), ref.text, ref.logprobs)],
+                    outputs_1_lst=[results[-1]],
+                    name_0=f"PCP{pcp_size} cold",
+                    name_1=f"PCP{pcp_size} warm",
+                )
 
     check_logprobs_close(
         outputs_0_lst=[results[0]],
