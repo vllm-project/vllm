@@ -22,6 +22,15 @@ from vllm.v1.attention.ops.triton_decode_attention import (
 _FP8_E4B15: dict[int, int] = {}
 
 
+@triton.jit
+def _hadamard_vector(vector, offsets, STAGES: tl.constexpr):
+    for stage in tl.static_range(STAGES):
+        step = 1 << stage
+        other = tl.gather(vector, offsets ^ step, axis=0)
+        vector = tl.where((offsets & step) == 0, vector + other, other - vector)
+    return vector
+
+
 def _use_fp8_e4b15(device: int = 0) -> int:
     """Return 1 if device needs fp8e4b15 (Ampere/Ada, SM < 8.9), else 0.
     On non-CUDA platforms (e.g. XPU), always returns 0 (use e4nv format).
@@ -390,15 +399,26 @@ def _tq_full_dequant_kv(
     BLOCK_D: tl.constexpr,
     NORM_CORRECTION: tl.constexpr = 0,
     FP8_E4B15: tl.constexpr = 0,  # 1 = use e4b15 (Ampere/Ada), 0 = e4nv (Hopper+)
+    Native_K_ptr=None,
+    Native_V_ptr=None,
+    Native_slots_ptr=None,
+    Seq_lens_ptr=None,
+    tile_start=0,
+    INVERSE_HADAMARD_STAGES: tl.constexpr = 0,
+    HAS_NATIVE: tl.constexpr = False,
 ):
-    """Full dequant: reconstruct K (MSE centroids * norm or FP8) and V to fp16."""
+    """Reconstruct K/V, optionally reading native pages into the restore tile."""
     pos = tl.program_id(0)
     bh = tl.program_id(1)
     bid = bh // NUM_KV_HEADS
     hid = bh % NUM_KV_HEADS
 
-    page_idx = pos // BLOCK_SIZE
-    page_off = pos % BLOCK_SIZE
+    logical_pos = tile_start + pos
+    if INVERSE_HADAMARD_STAGES:  # noqa: SIM102 (compile-time guard for optional pointer)
+        if logical_pos >= tl.load(Seq_lens_ptr + bid):
+            return
+    page_idx = logical_pos // BLOCK_SIZE
+    page_off = logical_pos % BLOCK_SIZE
     block_num = tl.load(Block_table_ptr + bid * stride_bt_b + page_idx).to(tl.int64)
     slot_base = (
         block_num * stride_cache_block
@@ -409,8 +429,19 @@ def _tq_full_dequant_kv(
     d_offs = tl.arange(0, BLOCK_D)
     d_mask = d_offs < HEAD_DIM
 
-    # === K dequant ===
     ko_base = bid * stride_ko_b + hid * stride_ko_h + pos * stride_ko_s
+    vo_base = bid * stride_vo_b + hid * stride_vo_h + pos * stride_vo_s
+    if HAS_NATIVE:
+        slot = tl.load(Native_slots_ptr + block_num).to(tl.int64)
+        if slot >= 0:
+            base = ((slot * BLOCK_SIZE + page_off) * NUM_KV_HEADS + hid) * HEAD_DIM
+            key = tl.load(Native_K_ptr + base + d_offs)
+            value = tl.load(Native_V_ptr + base + d_offs)
+            tl.store(K_out_ptr + ko_base + d_offs, key)
+            tl.store(V_out_ptr + vo_base + d_offs, value)
+            return
+
+    # === K dequant ===
     if KEY_FP8:
         k_raw = tl.load(KV_cache_ptr + slot_base + d_offs, mask=d_mask, other=0)
         if FP8_E4B15:
@@ -448,8 +479,12 @@ def _tq_full_dequant_kv(
         n_hi = tl.load(KV_cache_ptr + norm_base + 1).to(tl.uint16)
         vec_norm = (n_lo | (n_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
 
-        k_recon = vec_norm * k_mse
-        tl.store(K_out_ptr + ko_base + d_offs, k_recon.to(tl.float16), mask=d_mask)
+        k_recon = (vec_norm * k_mse).to(tl.float16)
+        if INVERSE_HADAMARD_STAGES:
+            k_recon = _hadamard_vector(
+                k_recon.to(tl.float32), d_offs, INVERSE_HADAMARD_STAGES
+            ) * tl.rsqrt(float(HEAD_DIM))
+        tl.store(K_out_ptr + ko_base + d_offs, k_recon, mask=d_mask)
 
     # === V dequant ===
     val_base = slot_base + KPS
@@ -494,7 +529,6 @@ def _tq_full_dequant_kv(
     else:
         v_vals = tl.zeros([BLOCK_D], dtype=tl.float32)
 
-    vo_base = bid * stride_vo_b + hid * stride_vo_h + pos * stride_vo_s
     tl.store(V_out_ptr + vo_base + d_offs, v_vals.to(tl.float16), mask=d_mask)
 
 

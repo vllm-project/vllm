@@ -14,8 +14,8 @@ from vllm.v1.attention.ops.triton_turboquant_decode import _tq_full_dequant_kv
 
 @dataclass
 class RestorePartition:
-    query_indices: torch.Tensor
-    kv_indices: torch.Tensor
+    query_indices: slice | torch.Tensor
+    kv_indices: slice | torch.Tensor
     cu_query: torch.Tensor
     cu_kv: torch.Tensor
     max_query_len: int
@@ -27,6 +27,12 @@ class RestorePartition:
 class Tile:
     start: int
     partitions: list[RestorePartition]
+
+
+def _indices(indices: list[int], device: torch.device) -> slice | torch.Tensor:
+    if indices[-1] - indices[0] + 1 == len(indices):
+        return slice(indices[0], indices[-1] + 1)
+    return torch.tensor(indices, dtype=torch.long, device=device)
 
 
 def plan_restoration(
@@ -65,8 +71,8 @@ def plan_restoration(
             if query_ranges:
                 partitions.append(
                     RestorePartition(
-                        torch.tensor(query_ranges, dtype=torch.long, device=device),
-                        torch.tensor(kv_ranges, dtype=torch.long, device=device),
+                        _indices(query_ranges, device),
+                        _indices(kv_ranges, device),
                         torch.tensor(cu_query, dtype=torch.int32, device=device),
                         torch.tensor(cu_kv, dtype=torch.int32, device=device),
                         max(b - a for a, b in zip(cu_query, cu_query[1:])),
@@ -85,7 +91,6 @@ def flash_restored_attention(
     native_slot_by_block: torch.Tensor | None,
     block_table: torch.Tensor,
     seq_lens: torch.Tensor,
-    rotation: torch.Tensor,
     centroids: torch.Tensor,
     scale: float,
     tiles: Iterable[Tile],
@@ -96,11 +101,10 @@ def flash_restored_attention(
     num_requests = seq_lens.numel()
     num_kv_heads = packed_cache.shape[2]
     head_dim = query.shape[-1]
-    tile_offsets = torch.arange(tile_tokens, device=query.device)
-    tile_pages = torch.arange(tile_tokens // page_size, device=query.device)
-    shape = (num_requests, num_kv_heads, tile_tokens, head_dim)
-    packed_k = torch.empty(shape, dtype=torch.float16, device=query.device)
-    packed_v = torch.empty_like(packed_k)
+    shape = (num_requests, tile_tokens, num_kv_heads, head_dim)
+    keys = torch.empty(shape, dtype=query.dtype, device=query.device)
+    values = torch.empty_like(keys)
+    native_k, native_v = native_kv if native_kv is not None else (None, None)
     running = torch.zeros_like(query)
     running_lse = torch.full(
         (query.shape[1], query.shape[0]),
@@ -109,19 +113,20 @@ def flash_restored_attention(
         device=query.device,
     )
     for tile in tiles:
-        page_columns = tile.start // page_size + tile_pages
-        pages = block_table[:, page_columns.clamp_max(block_table.shape[1] - 1)]
-        pages = pages.masked_fill(page_columns * page_size >= seq_lens[:, None], 0)
         _tq_full_dequant_kv[(tile_tokens, num_requests * num_kv_heads)](
             packed_cache,
-            pages,
+            block_table,
             centroids,
-            packed_k,
-            packed_v,
-            *packed_k.stride()[:3],
-            *packed_v.stride()[:3],
+            keys,
+            values,
+            keys.stride(0),
+            keys.stride(2),
+            keys.stride(1),
+            values.stride(0),
+            values.stride(2),
+            values.stride(1),
             *packed_cache.stride()[:3],
-            pages.stride(0),
+            block_table.stride(0),
             HEAD_DIM=head_dim,
             BLOCK_SIZE=page_size,
             NUM_KV_HEADS=num_kv_heads,
@@ -133,29 +138,20 @@ def flash_restored_attention(
             KEY_FP8=False,
             BLOCK_D=head_dim,
             NORM_CORRECTION=True,
-            num_warps=4,
+            Native_K_ptr=native_k,
+            Native_V_ptr=native_v,
+            Native_slots_ptr=native_slot_by_block,
+            Seq_lens_ptr=seq_lens,
+            tile_start=tile.start,
+            INVERSE_HADAMARD_STAGES=head_dim.bit_length() - 1,
+            HAS_NATIVE=native_kv is not None,
+            num_warps=1,
         )
-        # TurboQuant rotates K only. Rotate back before selecting original K/V
-        # from the native sidecar and passing both formats to FlashAttention.
-        keys = (packed_k.float() @ rotation.T).transpose(1, 2).to(query.dtype)
-        values = packed_v.transpose(1, 2).to(query.dtype)
-        if native_kv is not None:
-            assert native_slot_by_block is not None
-            slots = native_slot_by_block[pages[:, tile_offsets // page_size]]
-            offsets = tile_offsets % page_size
-            native_keys, native_values = (
-                cache[slots.clamp_min(0), offsets] for cache in native_kv
-            )
-            mask = slots[:, :, None, None] >= 0
-            keys = torch.where(mask, native_keys, keys)
-            values = torch.where(mask, native_values, values)
-        keys = keys.flatten(0, 1)
-        values = values.flatten(0, 1)
         for part in tile.partitions:
             out, lse, _ = fa_utils.flash_attn_varlen_func(
                 query[part.query_indices],
-                keys[part.kv_indices],
-                values[part.kv_indices],
+                keys.flatten(0, 1)[part.kv_indices],
+                values.flatten(0, 1)[part.kv_indices],
                 part.cu_query,
                 part.cu_kv,
                 part.max_query_len,
@@ -164,17 +160,17 @@ def flash_restored_attention(
                 causal=part.causal,
                 return_attn_probs=True,
             )
-            previous_lse = running_lse.index_select(1, part.query_indices)
+            previous_lse = running_lse[:, part.query_indices].contiguous()
             merged = torch.empty_like(out)
             merged_lse = torch.empty_like(previous_lse)
             merge_attn_states(
                 merged,
-                running.index_select(0, part.query_indices),
+                running[part.query_indices],
                 previous_lse,
                 out.contiguous(),
                 lse.contiguous(),
                 output_lse=merged_lse,
             )
-            running.index_copy_(0, part.query_indices, merged)
-            running_lse.index_copy_(1, part.query_indices, merged_lse)
+            running[part.query_indices] = merged
+            running_lse[:, part.query_indices] = merged_lse
     return running

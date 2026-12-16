@@ -365,7 +365,11 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
                 tile,
                 query.device,
             )
-            out.copy_(flash_restored_attention(*args, seq_lens, *codec, tiles, tile))
+            out.copy_(
+                flash_restored_attention(
+                    *args, seq_lens, layer._tq_centroids, self.scale, tiles, tile
+                )
+            )
         else:
             out.copy_(
                 restored_attention(

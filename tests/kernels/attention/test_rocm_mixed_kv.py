@@ -182,7 +182,11 @@ def test_mixed_attention_matches_reconstructed_cache(head_dim, selected_pages):
 
     if is_flash_attn_varlen_func_available():
         flash = flash_restored_attention(
-            *args[:5], *args[6:], plan_restoration([0, 1, 7], [21, 35], 16, device), 16
+            *args[:5],
+            args[6],
+            *args[8:],
+            plan_restoration([0, 1, 7], [21, 35], 16, device),
+            16,
         )
         torch.testing.assert_close(flash, expected, atol=0.008, rtol=0.016)
 

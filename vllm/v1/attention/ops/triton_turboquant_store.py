@@ -15,7 +15,10 @@ import math
 import torch
 
 from vllm.triton_utils import tl, triton
-from vllm.v1.attention.ops.triton_turboquant_decode import _use_fp8_e4b15
+from vllm.v1.attention.ops.triton_turboquant_decode import (
+    _hadamard_vector,
+    _use_fp8_e4b15,
+)
 
 # ═══════════════════════════════════════════════════════════════════════
 # Shared: value uniform quantization + pack + scale/zero store
@@ -287,11 +290,7 @@ def _tq_fused_store_mse(
         key_base = token_idx * stride_kt + head_idx * stride_kh
         raw_key = tl.load(Y_ptr + key_base + d_offs).to(tl.float32)
         norm = tl.sqrt(tl.sum(raw_key * raw_key, axis=0))
-        y_vec = raw_key
-        for stage in tl.static_range(HADAMARD_STAGES):
-            step = 1 << stage
-            other = tl.gather(y_vec, d_offs ^ step, axis=0)
-            y_vec = tl.where((d_offs & step) == 0, y_vec + other, other - y_vec)
+        y_vec = _hadamard_vector(raw_key, d_offs, HADAMARD_STAGES)
         y_vec *= tl.rsqrt(float(D)) / (norm + 1e-8)
         value_base = token_idx * stride_vt + head_idx * stride_vh
     else:

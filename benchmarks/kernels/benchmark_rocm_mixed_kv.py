@@ -154,7 +154,7 @@ def operations(head_dim, context, q_len, batch, fraction, tile, splits, block_kv
             tile,
             torch.device(device),
         )
-        return flash_restored_attention(*args[:5], *args[6:], tiles, tile)
+        return flash_restored_attention(*args[:5], args[6], *args[8:], tiles, tile)
 
     yield "flash_restore", flash_restore
     yield "packed_write", packed_write
