@@ -61,10 +61,11 @@ Models of any architecture can be converted into embedding models using `--conve
 | Architecture | Models | Inputs | Example HF Models | [LoRA](../../features/lora.md) | [PP](../../serving/parallelism_scaling.md) |
 | ------------ | ------ | ----- | ----------------- | ------------------------------ | ------------------------------------------ |
 | `ColModernVBertForRetrieval` | ColModernVBERT | T / I | `ModernVBERT/colmodernvbert-merged` | | |
-| `ColUltraVBertForRetrieval` | ColUltraVBERT | T / I | `athrael-soju/ColUltraVBERT` | | |
+| `UltraVBertModel`, `ColUltraVBertForRetrieval` | ColUltraVBERT | T / I | `athrael-soju/ColUltraVBERT` | | |
 | `ColPaliForRetrieval` | ColPali | T / I | `vidore/colpali-v1.3-hf` | | |
 | `ColQwen3` | Qwen3-VL | T / I | `TomoroAI/tomoro-colqwen3-embed-4b`, `TomoroAI/tomoro-colqwen3-embed-8b` | | |
 | `ColQwen3_5` | ColQwen3.5 | T + I + V | `athrael-soju/colqwen3.5-4.5B-v3`, `vultr/VultronRetrieverPrime-Qwen3.5-8B` | | |
+| `OmniEVIEBackbone` | OmniEVIE | T + I + V | `tencent/OmniEVIE-4B` | | |
 | `OpsColQwen3Model` | Qwen3-VL | T / I | `OpenSearch-AI/Ops-Colqwen3-4B`, `OpenSearch-AI/Ops-Colqwen3-8B` | | |
 | `Qwen3VLNemotronEmbedModel` | Qwen3-VL | T / I | `nvidia/nemotron-colembed-vl-4b-v2`, `nvidia/nemotron-colembed-vl-8b-v2` | ✅︎ | ✅︎ |
 | `*ForConditionalGeneration`<sup>C</sup>, `*ForCausalLM`<sup>C</sup>, etc. | Generative models | \* | N/A | \* | \* |
@@ -81,6 +82,15 @@ If your model is not in the above list, we will try to automatically convert the
 | `JinaForRanking` | Qwen3-based | `jinaai/jina-reranker-v3` | | |
 
 jina-reranker-v3 is a listwise document reranker model with a novel `last but not late interaction` architecture. More information can be found at: [examples/pooling/token_embed/jina_reranker_v3_offline.py](../../../examples/pooling/token_embed/jina_reranker_v3_offline.py)
+
+For `jinaai/jina-reranker-v3`, `truncate_prompt_tokens` is unsupported. This applies to
+`LLM.encode(..., pooling_task="token_embed")`, `LLM.score`, `/pooling`, `/score`, and
+`/rerank`, even when the limit would leave the prompt unchanged. Requests that set
+it fail before inference; HTTP APIs return status 400 with
+`param="truncate_prompt_tokens"`. For scoring, use `max_tokens_per_query` and
+`max_tokens_per_doc` to truncate the query and documents separately. With `LLM.score`,
+pass these limits through `PoolingParams(extra_kwargs={...})`. For `/pooling` and
+`LLM.encode`, truncate each input text on the client before submitting the request.
 
 --8<-- [end:supported-token-embed-models]
 

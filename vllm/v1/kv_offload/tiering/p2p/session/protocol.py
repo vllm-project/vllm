@@ -29,7 +29,7 @@ Block Transfer Flow (happy path)
    messages carry ROUND_SEQ so each round's supply, demand, and
    completion stay isolated. The terminal empty FetchMsg is the
    server-side "request finished" signal for the id: parked
-   LookupMsg batches are popped and ``cb.finish_request`` fires on
+   LookupMsg batches are popped and `cb.finish_request` fires on
    each.
 2. Server matches requested blocks against locally stored blocks:
    - Blocks already available are transferred immediately via RDMA.
@@ -128,6 +128,10 @@ class ConnectMsg:
             if set, otherwise the built-in default). Block hashes chain from a
             seed derived from it, so peers with different values compute
             different hashes for identical content and must not exchange blocks.
+        TRANSPORT_COMPAT: Dict of transport-declared values peers must agree
+            on, keyed by wire name (see
+            DataTransport.connect_compat_fields). A key absent from the dict
+            means the peer runs that field's absent_default.
     """
 
     TYPE = "connect"
@@ -138,6 +142,7 @@ class ConnectMsg:
     BLOCK_LEN = "block_len"
     CONFIG_FINGERPRINT = "config_fingerprint"
     HASH_SEED = "hash_seed"
+    TRANSPORT_COMPAT = "transport_compat"
 
     @staticmethod
     def validate(msg: dict) -> None:
@@ -148,6 +153,8 @@ class ConnectMsg:
         _require_pos_int(msg, ConnectMsg.NUM_BLOCKS)
         _require_pos_int(msg, ConnectMsg.BLOCK_LEN)
         _require(msg, ConnectMsg.HASH_SEED, str)
+        if ConnectMsg.TRANSPORT_COMPAT in msg:
+            _require(msg, ConnectMsg.TRANSPORT_COMPAT, dict)
 
 
 class ConnectAckMsg:
@@ -179,9 +186,9 @@ class FetchMsg:
     """Client → Server: request blocks for one lookup round.
 
     A non-empty fetch closes only its round. The terminal empty FetchMsg
-    (``KEYS`` and ``BLOCK_INDEXES`` both empty) is the "request
+    (`KEYS` and `BLOCK_INDEXES` both empty) is the "request
     finished" signal: the server pops parked LookupMsg batches, calls
-    ``cb.finish_request`` on each, and drains any leftover supply.
+    `cb.finish_request` on each, and drains any leftover supply.
 
     Fields:
         KV_REQUEST_ID: Identifies this block transfer request.

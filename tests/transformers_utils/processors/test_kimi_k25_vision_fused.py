@@ -9,7 +9,7 @@ import pytest
 from PIL import Image
 
 from vllm.transformers_utils.processors.kimi_k25_vision_fused import (
-    _ensure_media_type,
+    KimiK25FusedVisionProcessor,
     _to_pil,
 )
 
@@ -46,5 +46,15 @@ def test_missing_and_non_image_paths_raise_the_same_error(tmp_path: Path):
 def test_video_chunk_path_frame_is_rejected(tmp_path: Path):
     image_path = tmp_path / "frame.png"
     Image.new("RGB", (2, 2), color=(4, 5, 6)).save(image_path)
+    processor = KimiK25FusedVisionProcessor(
+        {
+            "merge_kernel_size": 2,
+            "temporal_merge_kernel_size": 2,
+            "image_mean": [0.5] * 3,
+            "image_std": [0.5] * 3,
+        }
+    )
     with pytest.raises(ValueError, match=_UNRESOLVED_MEDIA):
-        _ensure_media_type({"type": "video_chunk", "video_chunk": [str(image_path)]})
+        processor.media_tokens_calculator(
+            {"type": "video_chunk", "video_chunk": [str(image_path)]}
+        )
