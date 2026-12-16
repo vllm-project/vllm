@@ -65,13 +65,18 @@ def _layerwise_copy_worker(
     manager_config=None,
     array_api=False,
     before_copy=None,
+    block_outer=False,
 ):
     config = _make_worker_vllm_config(
         kv_role, {"transfer_mode": "layerwise", **(extra or {})}
     )
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    if block_outer:
+        config.cache_config.kv_cache_layout = "BLHNC"
     spec = spec or AttentionSpec(
-        block_size=config.cache_config.block_size,
+        block_size=config.cache_config.block_size // 2
+        if block_outer
+        else config.cache_config.block_size,
         num_kv_heads=1,
         head_size=8,
         dtype=torch.float16,
@@ -92,12 +97,19 @@ def _layerwise_copy_worker(
     with (
         set_current_vllm_config(config),
         patch_worker_dependencies(),
+        (
+            patch.object(
+                mooncake_connector.current_platform, "is_cuda", return_value=True
+            )
+            if block_outer
+            else contextlib.nullcontext()
+        ),
         patch.object(mooncake_connector.httpx, "AsyncClient", _BootstrapClientStub),
         patch.object(torch.accelerator, "current_stream", return_value=None),
         patch.object(torch, "Event", return_value=MagicMock()),
         (
             patch.object(
-                mooncake_connector.TransferEngine,
+                mooncake_connector._load_transfer_engine(),
                 "batch_transfer_sync_write_arrays",
                 side_effect=write,
                 create=True,
@@ -210,9 +222,14 @@ async def test_layerwise_missing_layers_only_fail_the_affected_request(num_peers
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source_blocks", [(1, 2), (2, 1), (1, 3)])
-async def test_layerwise_batch_copies_each_request_and_layer(source_blocks):
+@pytest.mark.parametrize(
+    "block_outer", [False, True], ids=["layer-outer", "block-outer"]
+)
+async def test_layerwise_batch_copies_each_request_and_layer(
+    source_blocks, block_outer
+):
     names = ("model.layers.0.self_attn", "model.layers.1.self_attn")
-    with _layerwise_copy_worker(names=names) as worker:
+    with _layerwise_copy_worker(names=names, block_outer=block_outer) as worker:
         sources = [worker.device_kv_caches[name] for name in names]
         destinations = [torch.zeros_like(source) for source in sources]
         for layer, source in enumerate(sources):

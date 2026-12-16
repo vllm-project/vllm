@@ -20,7 +20,7 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
     ep_gather,
     prepare_expanded_deepgemm_input,
 )
-from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+from vllm.model_executor.layers.fused_moe.moe_output import permuted_moe_output
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -524,15 +524,9 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                     "support router weights on the input."
                 )
             # ep_scatter leaves the slots of remote and padding routes unset.
-            is_local = topk_ids >= 0
-            if expert_map is not None:
-                is_local &= expert_map[topk_ids.clamp(min=0)] >= 0
             self._run_post_gemm2_hook(
-                UnfinalizedMoEOutput(
-                    gemm2_permuted=mm2_out,
-                    expert_weights=topk_weights,
-                    expanded_idx_to_permuted_idx=inv_perm.masked_fill_(~is_local, -1),
-                    topk_ids=topk_ids,
+                permuted_moe_output(
+                    mm2_out, topk_weights, topk_ids, expert_map, inv_perm
                 ),
                 output,
             )
@@ -563,6 +557,40 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             )
 
 
+def pack_deepgemm_mxfp4_scales(
+    w13_weight: torch.Tensor,
+    w2_weight: torch.Tensor,
+    w13_weight_scale: torch.Tensor,
+    w2_weight_scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        deepgemm_post_process_weight_scale_block,
+    )
+
+    num_experts = w13_weight.shape[0]
+    intermediate_size_2 = w13_weight.shape[1]  # = intermediate*2
+    hidden_size = w13_weight.shape[2] * 2  # weight is FP4-packed
+    intermediate_size = w2_weight.shape[2] * 2  # weight is FP4-packed
+    block_shape = (1, 32)  # MXFP4 block (per-row, K=32)
+
+    return (
+        deepgemm_post_process_weight_scale_block(
+            ws=w13_weight_scale.data,
+            mn=intermediate_size_2,
+            k=hidden_size,
+            quant_block_shape=block_shape,
+            num_groups=num_experts,
+        ),
+        deepgemm_post_process_weight_scale_block(
+            ws=w2_weight_scale.data,
+            mn=hidden_size,
+            k=intermediate_size,
+            quant_block_shape=block_shape,
+            num_groups=num_experts,
+        ),
+    )
+
+
 class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
     """DeepGemm-based fused MoE expert implementation for FP4 weights.
 
@@ -570,6 +598,33 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
     MXFP4 (FP4 E2M1 packed as uint8) weights. Requires Blackwell-family
     GPUs (SM100 datacenter or SM120 consumer).
     """
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        w13_weight_scale, w2_weight_scale = pack_deepgemm_mxfp4_scales(
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+        )
+
+        return (
+            w13_weight.data,
+            w2_weight.data,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
 
     # FP8 activation block size (hardcoded since mxfp4_w4a8 quant config
     # does not set a block_shape on the activation descriptor).
