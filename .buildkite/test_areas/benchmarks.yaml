@@ -12,6 +12,7 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - rust/
   - tests/benchmarks/
+  - benchmarks/auto_tune/
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/benchmarks/
