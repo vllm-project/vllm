@@ -144,6 +144,7 @@ class InputBatch:
         max_query_len: int | None = None,
         is_padding: bool = True,
         uniform_token_count: int | None = None,
+        is_prefill: bool = False,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
         device = input_buffers.device
@@ -227,12 +228,16 @@ class InputBatch:
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             dcp_local_seq_lens=None,
             num_computed_tokens_np=np.zeros(num_reqs, dtype=np.int32),
-            prefill_len_np=np.zeros(num_reqs, dtype=np.int32),
+            prefill_len_np=(
+                num_scheduled_tokens.copy()
+                if is_prefill
+                else np.zeros(num_reqs, dtype=np.int32)
+            ),
             num_computed_prefill_tokens_np=np.zeros(num_reqs, dtype=np.int32),
-            is_prefilling_np=np.zeros(num_reqs, dtype=np.bool_),
-            has_prefill=False,
+            is_prefilling_np=np.full(num_reqs, is_prefill, dtype=np.bool_),
+            has_prefill=is_prefill,
             max_seq_len_np=None,
-            decode_graph_eligible=True,
+            decode_graph_eligible=not is_prefill,
             input_ids=input_ids,
             positions=positions,
             is_padding=is_padding,
@@ -542,6 +547,7 @@ def _get_num_sampled_and_rejected_kernel(
     cu_num_logits_ptr,
     idx_mapping_ptr,
     prefill_len_ptr,
+    IS_SINGLE_TOKEN: tl.constexpr,
 ):
     batch_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + batch_idx)
@@ -550,7 +556,7 @@ def _get_num_sampled_and_rejected_kernel(
     prefill_len = tl.load(prefill_len_ptr + req_state_idx)
     is_chunked_prefilling = seq_len < prefill_len
 
-    num_sampled = tl.load(num_sampled_ptr + batch_idx)
+    num_sampled = 1 if IS_SINGLE_TOKEN else tl.load(num_sampled_ptr + batch_idx)
     num_sampled = tl.where(is_chunked_prefilling, 0, num_sampled)
     tl.store(num_sampled_ptr + batch_idx, num_sampled)
 
@@ -569,7 +575,9 @@ def get_num_sampled_and_rejected(
     cu_num_logits: torch.Tensor,
     idx_mapping: torch.Tensor,
     prefill_len: torch.Tensor,
+    single_token: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    # If single_token, num_sampled is output-only and need not be initialized.
     num_reqs = idx_mapping.shape[0]
     num_rejected = torch.empty_like(num_sampled)
     _get_num_sampled_and_rejected_kernel[(num_reqs,)](
@@ -579,6 +587,7 @@ def get_num_sampled_and_rejected(
         cu_num_logits,
         idx_mapping,
         prefill_len,
+        IS_SINGLE_TOKEN=single_token,
     )
     return num_sampled, num_rejected
 
