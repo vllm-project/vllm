@@ -96,7 +96,11 @@ pub async fn create_responses(
         created_at,
     );
 
-    let items = OutputItemStreamer::new(prepared.include_reasoning, prepared.tool_names);
+    let items = OutputItemStreamer::new(
+        prepared.include_reasoning,
+        prepared.output_text_top_logprobs,
+        prepared.tool_names,
+    );
     if stream_requested {
         let event_stream = responses_event_stream(chat_stream, response, items, api_server_options);
         let sse_stream = responses_sse_stream(event_stream).instrument_stream(request_span);
