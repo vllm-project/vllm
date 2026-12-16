@@ -919,9 +919,10 @@ def test_qsa_sparse_paged_attention_fp8_large_queries(
     "num_rows,num_query_heads,num_kv_heads",
     [
         # Few programs take the split-K profiles, many programs take one split.
+        # CDNA keeps two to four splits up to 2048 programs.
         pytest.param(8, 16, 2, id="tp1_p16"),
         pytest.param(300, 16, 2, id="tp1_p600"),
-        pytest.param(1100, 8, 1, id="tp2_p1100"),
+        pytest.param(2100, 8, 1, id="tp2_p2100"),
     ],
 )
 def test_qsa_sparse_paged_attention_skips_selection_padding(
