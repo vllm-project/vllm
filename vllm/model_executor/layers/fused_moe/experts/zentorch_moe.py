@@ -285,8 +285,8 @@ class ZentorchExpertsMxfp4(ZentorchExpertsBase):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
-        # Declining leaves the layer to vLLM's own CPU MXFP4 kernel, which is
-        # next in the oracle's order, rather than failing on the first forward.
+        # Declining fails selection at load with this reason. Zen has no other
+        # MXFP4 MoE backend, and the op itself would fail on the first forward.
         supported, reason = is_zentorch_e2m1_supported()
         if not supported:
             return False, reason

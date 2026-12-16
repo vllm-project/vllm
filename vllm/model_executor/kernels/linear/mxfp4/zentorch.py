@@ -44,8 +44,8 @@ class ZentorchMxFp4LinearKernel(MxFp4LinearKernel):
     def executed_activation_key(
         cls, activation_quant_key: QuantKey | None
     ) -> QuantKey | None:
-        # The kernel quantizes bf16 activations to int8 per token itself, so a
-        # W4A4 checkpoint's MXFP4 activations are a fallback, not what runs.
+        # The kernel quantizes bf16 activations to int8 per token itself. A
+        # checkpoint that also asks for MXFP4 activations gets int8 instead.
         return kInt8DynamicTokenSym
 
     @classmethod

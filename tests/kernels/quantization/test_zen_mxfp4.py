@@ -250,8 +250,8 @@ def test_e2m1_gate_follows_zentorch_version(monkeypatch, installed, ok):
 
 
 def test_zentorch_without_e2m1_is_declined(monkeypatch):
-    """A zentorch without E2M1 is declined during selection, which leaves the
-    layer to another kernel instead of failing on the first forward."""
+    """A zentorch without E2M1 is declined during selection, with the reason,
+    instead of failing on the first forward."""
     declined = lambda: (False, "no E2M1")  # noqa: E731
     monkeypatch.setattr(
         "vllm.model_executor.kernels.linear.mxfp4.zentorch.has_zentorch_op",
