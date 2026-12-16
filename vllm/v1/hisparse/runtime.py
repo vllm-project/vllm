@@ -29,7 +29,11 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
 )
-from vllm.v1.worker.ubatching import dbo_current_ubatch_context, dbo_ubatch_rows
+from vllm.v1.worker.ubatching import (
+    dbo_current_ubatch_context,
+    dbo_current_ubatch_token_offset,
+    dbo_ubatch_rows,
+)
 
 logger = init_logger(__name__)
 
@@ -928,10 +932,7 @@ class HiSparseRuntime:
 
     def _step_rows(self, num_tokens: int) -> slice:
         swap = self._swap.get()
-        start = swap.step * num_tokens
-        ubatch = dbo_current_ubatch_context()
-        if ubatch is not None:
-            start += ubatch.token_offset
+        start = swap.step * num_tokens + dbo_current_ubatch_token_offset()
         stop = start + num_tokens
         if stop > self.max_swap_rows:
             raise ValueError(

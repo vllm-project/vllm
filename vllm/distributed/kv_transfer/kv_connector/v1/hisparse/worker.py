@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -157,13 +158,14 @@ def _select_written_row_mirrors(
     )
 
 
+@functools.cache
 def _microbatched_step_metadata(
     num_tokens: int, num_reqs: int, device: torch.device
 ) -> SimpleNamespace:
     """The whole-step view of a DBO step, which has no step-wide metadata.
 
     HiSparse microbatches only uniform decode steps, so every request holds the
-    same number of rows.
+    same number of rows. Cached: a server sees few distinct decode shapes.
     """
     query_len, remainder = divmod(num_tokens, num_reqs)
     assert remainder == 0, "HiSparse microbatches only uniform decode steps."
