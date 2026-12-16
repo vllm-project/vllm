@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
@@ -392,14 +392,11 @@ def _shared_split_round_trip(rank, world, port, num_spec):
             outs = [
                 indexer(hidden, qr, positions, None).clone() for indexer in indexers
             ]
-        # The two split layers project only this rank's rows and say so, so the
-        # op scores a compact q without slicing again; the replicated layer
-        # projects every row.
-        assert [indexer.k_cache.shardq_q_compact for indexer in indexers] == [
-            True,
-            True,
-            False,
-        ]
+        # Under a cudagraph the layer projects every row, so the op slices them.
+        with set_forward_context(
+            metadata, cfg, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
+        ):
+            full_q_out = indexers[0](hidden, qr, positions, None).clone()
 
         def canonical(out):
             """Sorted selection, with every unfilled slot spelled the same."""
@@ -409,25 +406,30 @@ def _shared_split_round_trip(rank, world, port, num_spec):
         selected, shared_reader, reference = map(canonical, outs)
         assert torch.equal(selected, shared_reader)
         assert (selected[:, -1] >= 0).all()
-        # Every row holds its own causal, ascending, pool-aligned selection, so
-        # the gather put each token's ids back on its own row.
-        missing = []
         for row, pos in enumerate(positions.tolist()):
             ids = selected[row][selected[row] >= 0]
-            ref_ids = reference[row][reference[row] >= 0]
             # Each row holds its own causal, ascending ids, so the gather put
             # every token's selection back on that token's row.
             assert (ids[1:] > ids[:-1]).all() and int(ids[-1]) <= pos
-            # The reference scored all rows in one batch and this rank scored
-            # about half of them, so a pool sitting on the selection cut can
-            # flip between the two kernel shapes; nothing else may differ.
-            row_pools = torch.unique(ids // KPOOL)
-            shared_pools = int(torch.isin(row_pools, ref_ids // KPOOL).sum())
-            missing.append((row_pools.numel() - shared_pools) / row_pools.numel())
-        assert max(missing) <= 0.01, (
-            f"pools missing against the reference: worst {max(missing):.2%}, "
-            f"{sum(m > 0 for m in missing)} of {num_tokens} rows"
-        )
+
+        def pools_missing(selection):
+            """Per row, the share of its pools the reference did not select."""
+            missing = []
+            for ids, ref_ids in zip(selection, reference):
+                row_pools = torch.unique(ids[ids >= 0] // KPOOL)
+                ref_pools = ref_ids[ref_ids >= 0] // KPOOL
+                shared = int(torch.isin(row_pools, ref_pools).sum())
+                missing.append((row_pools.numel() - shared) / row_pools.numel())
+            return missing
+
+        # Each arm projects and scores a different row count, so a pool on the
+        # selection cut can flip between kernel shapes; nothing else may differ.
+        for selection in (selected, canonical(full_q_out)):
+            missing = pools_missing(selection)
+            assert max(missing) <= 0.01, (
+                f"pools missing against the reference: worst {max(missing):.2%}, "
+                f"{sum(m > 0 for m in missing)} of {num_tokens} rows"
+            )
         destroy_model_parallel()
         destroy_distributed_environment()
 

@@ -350,10 +350,8 @@ class Indexer(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, qr: torch.Tensor, positions, rotary_emb
     ) -> torch.Tensor:
-        # A ShardQ step projects only this rank's query rows; tell the op so it
-        # does not slice them again.
+        # A ShardQ step projects only this rank's query rows.
         rows = self._shardq_rows()
-        self.k_cache.shardq_q_compact = rows is not None
         q_positions = positions
         if rows is not None:
             qr = qr[rows]
