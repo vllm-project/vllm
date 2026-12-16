@@ -1234,9 +1234,7 @@ class SnapshotBlockPool(BlockPool):
         self.index.make_room(num_blocks)
         return super().get_new_blocks(num_blocks)
 
-    def free_blocks(
-        self, ordered_blocks: Iterable[KVCacheBlock], evict_first: bool = False
-    ) -> None:
+    def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
         # A block a request lets go of mid-flight (out of its window, or a gap)
         # that no snapshot holds resumes nothing: uncache it so it is reused
         # first, as `_release` does at the end of a request.
@@ -1250,7 +1248,7 @@ class SnapshotBlockPool(BlockPool):
                 and block.block_id not in self.index.owner
             ):
                 self._maybe_evict_cached_block(block)
-        super().free_blocks(blocks, evict_first)
+        super().free_blocks(blocks)
 
     def _emit_block_removed_events(
         self, block_hashes: list[BlockHashWithGroupId]
