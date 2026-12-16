@@ -98,8 +98,16 @@ class ParameterSweepItem(dict[str, object]):
     def _normalize_cmd_key(self, param_key: str):
         return next(self._iter_cmd_key_candidates(param_key))
 
+    def resolve_param_key(self, param_key: str) -> str | None:
+        target = self._normalize_cmd_key(param_key)
+        # Match the last override of the same option, as in apply_to_cmd.
+        for key in reversed(self):
+            if self._normalize_cmd_key(key) == target:
+                return key
+        return None
+
     def has_param(self, param_key: str) -> bool:
-        return any(k in self for k in self._iter_param_key_candidates(param_key))
+        return self.resolve_param_key(param_key) is not None
 
     def _normalize_cmd_kv_pair(self, k: str, v: object) -> list[str]:
         """Normalize a key-value pair into command-line arguments.

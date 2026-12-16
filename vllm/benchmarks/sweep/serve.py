@@ -203,12 +203,14 @@ def _comb_is_valid(
     bench_comb: ParameterSweepItem,
     link_vars: list[tuple[str, str]],
 ) -> bool:
-    return all(
-        serve_key in serve_comb
-        and bench_key in bench_comb
-        and serve_comb[serve_key] == bench_comb[bench_key]
-        for serve_key, bench_key in link_vars
-    )
+    for serve_key, bench_key in link_vars:
+        serve_param = serve_comb.resolve_param_key(serve_key)
+        bench_param = bench_comb.resolve_param_key(bench_key)
+        if serve_param is None or bench_param is None:
+            return False
+        if serve_comb[serve_param] != bench_comb[bench_param]:
+            return False
+    return True
 
 
 def run_comb(
