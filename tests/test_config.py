@@ -6826,14 +6826,9 @@ def test_mamba_config_restricts_prefix_cache_retention_interval(
 
 
 def test_data_parallel_lb_mode_validation_and_hash():
-    """`data_parallel_lb_mode='prefill_tokens'` preserves compile hash and
-    rejects incompatible external DP LB."""
-    cfg_default = _parallel_config(data_parallel_size=2)
-    cfg_tokens = _parallel_config(
-        data_parallel_size=2, data_parallel_lb_mode="prefill_tokens"
-    )
-    assert hash_config(cfg_tokens) == hash_config(cfg_default)
-
+    assert hash_config(
+        _parallel_config(data_parallel_size=2, data_parallel_lb_mode="prefill_tokens")
+    ) == hash_config(_parallel_config(data_parallel_size=2))
     with pytest.raises(ValueError, match="data_parallel_external_lb"):
         _parallel_config(
             data_parallel_size=2,
