@@ -331,7 +331,12 @@ class Glm5NextMultiTokenPredictor(nn.Module):
                 mla, mla.mla_attn, vllm_config.model_config.dtype
             )
         self.supports_kept_row_attn: bool = reason is None
-        if reason is None:
+        if not current_platform.is_rocm():
+            logger.info(
+                "MTP row pruning in the stock draft pass is off "
+                "(it is validated on ROCm only)."
+            )
+        elif reason is None:
             logger.info("MTP query-side pruning is on.")
         else:
             logger.info(

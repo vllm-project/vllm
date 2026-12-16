@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
@@ -75,11 +76,13 @@ class MTPSpeculator(TargetDependentARSpeculator):
         # last token of each of the num_reqs requests. Under graph capture this
         # is called once per captured shape, with that shape's request count.
         predictor = self.model.model
-        # Not with prefill context parallelism or data parallelism: the MoE's
-        # DP-aware paths read per-rank row counts from the forward context,
-        # which describe every row, not the kept ones.
+        # ROCm only: it has not run on other platforms. Not with prefill
+        # context parallelism or data parallelism: the MoE's DP-aware paths
+        # read per-rank row counts from the forward context, which describe
+        # every row, not the kept ones.
         prune = (
-            self.pcp_manager is None
+            current_platform.is_rocm()
+            and self.pcp_manager is None
             and self.dp_size == 1
             and hasattr(predictor, "set_prefill_num_reqs")
         )
