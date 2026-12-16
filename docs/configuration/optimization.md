@@ -632,3 +632,9 @@ requires single-node multiprocessing with PyNccl. The sharded indexer uses four
 ratio four. Replicated selection handles context parallelism, full mixed-batch
 graphs, batch-invariant execution, and configurations with disabled PyNccl or
 NCCL symmetric memory.
+
+Both thresholds apply to the same scheduling step. With a 16,384-token
+budget and 576-token blocks, a single uncached 65,536-token prompt can
+run as four 16,128-token chunks followed by 1,024 tokens. The first four
+steps reach only 64,512 tokens. The last reaches 65,536 but has too few
+prefill rows, so neither sharding option takes effect.
