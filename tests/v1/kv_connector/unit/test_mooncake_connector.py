@@ -1627,10 +1627,6 @@ async def test_request_rejects_invalid_pcp_before_recording_transfer(size, rank)
 
 
 @pytest.mark.asyncio
-@patch(
-    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector._load_transfer_engine",
-    return_value=FakeMooncakeWrapper,
-)
 async def test_kv_producer(monkeypatch):
     """Simulates a Producer Worker (Prefiller) receiving a transfer request
     from a Consumer (Decoder).
