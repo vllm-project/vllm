@@ -96,6 +96,8 @@ class NixlAgentMetadata:
     attn_backend_name: str
     # Kernel blocks each logical block of each cache group spans.
     physical_blocks_per_group: list[int]
+    # Tokens of each transfer (kernel) block of each cache group.
+    group_block_tokens: list[int] | None = None
     region_num_blocks: list[int] | None = None
     region_group_ids: list[int] | None = None
     region_mem_types: list[str] | None = None

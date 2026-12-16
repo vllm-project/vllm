@@ -14,6 +14,7 @@ import psutil
 import torch
 
 from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config.attention import HiSparseConfig
 from vllm.distributed import get_tensor_model_parallel_rank, get_tp_group
 from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.logger import init_logger
@@ -124,8 +125,10 @@ class ResolvedHiSparseConfig:
         vllm_config: VllmConfig,
         model_top_k: int,
         block_size: int | None = None,
+        config: HiSparseConfig | None = None,
     ) -> ResolvedHiSparseConfig | None:
-        config = vllm_config.attention_config.hisparse_config
+        if config is None:
+            config = vllm_config.attention_config.hisparse_config
         if config is None:
             return None
 
