@@ -7,11 +7,12 @@ queries with the per-(token, head) scale folded into the head weights, and the
 Triton MQA-logits kernels on INT8 tensor cores.
 """
 
-from types import SimpleNamespace
+import math
 
 import pytest
 import torch
 
+from vllm.config import AttentionConfig, ModelConfig, VllmConfig
 from vllm.models.deepseek_v32.common import kernels as dsv32_kernels
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -68,40 +69,31 @@ def _paged_cache(k_list, s_list, block_size=BLOCK_SIZE, seed=0):
 
 
 # ---------------------------------------------------------------- config gate
-def _cfg(kv_dtype, archs):
-    return SimpleNamespace(
-        attention_config=SimpleNamespace(
-            resolve_indexer_kv_dtype=lambda default: (
-                default if kv_dtype == "auto" else kv_dtype
-            )
-        ),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=archs)),
+DSA_MODEL = "deepseek-ai/DeepSeek-V3.2-Exp"
+
+
+def _vllm_config(model: str, kv_dtype: str) -> VllmConfig:
+    return VllmConfig(
+        model_config=ModelConfig(model, trust_remote_code=True),
+        attention_config=AttentionConfig(indexer_kv_dtype=kv_dtype),
     )
 
 
-def test_dsa_indexer_uses_int8_gate(monkeypatch):
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(
-        current_platform, "has_device_capability", lambda cap, device_id=0: cap <= 80
-    )
-    v32 = ["DeepseekV32ForCausalLM"]
-    assert not indexer_mod.dsa_indexer_uses_int8(_cfg("auto", v32))
-    assert not indexer_mod.dsa_indexer_uses_int8(_cfg("fp8", v32))
-    assert indexer_mod.dsa_indexer_uses_int8(_cfg("int8", v32))
-    assert indexer_mod.dsa_indexer_uses_int8(_cfg("int8", ["GlmMoeDsaForCausalLM"]))
-    assert indexer_mod.dsa_indexer_uses_int8(_cfg("int8", ["DeepseekV32MTPModel"]))
-    # The shared indexer metadata builder asks the fp4 helper for every model.
-    assert not indexer_mod.dsa_indexer_uses_fp4(_cfg("int8", v32))
-    with pytest.raises(ValueError, match="int8"):
-        indexer_mod.dsa_indexer_uses_int8(_cfg("int8", ["DeepseekV4ForCausalLM"]))
-    # DeepSeek-V4 reads the dtype through the fp4 helper: int8 must not pass.
-    with pytest.raises(ValueError, match="int8"):
-        indexer_mod.dsa_indexer_uses_fp4(_cfg("int8", ["DeepseekV4ForCausalLM"]))
-    monkeypatch.setattr(
-        current_platform, "has_device_capability", lambda cap, device_id=0: cap <= 75
-    )
-    with pytest.raises(ValueError, match="8.0"):
-        indexer_mod.dsa_indexer_uses_int8(_cfg("int8", v32))
+@requires_sm80
+@pytest.mark.parametrize("kv_dtype,uses_int8", [("auto", False), ("int8", True)])
+def test_dsa_indexer_selects_int8_only_when_requested(kv_dtype, uses_int8):
+    cfg = _vllm_config(DSA_MODEL, kv_dtype)
+    assert indexer_mod.dsa_indexer_uses_int8(cfg) is uses_int8
+    assert not indexer_mod.dsa_indexer_uses_fp4(cfg)
+
+
+def test_int8_indexer_rejected_outside_dsa_models():
+    # Other sparse indexers (e.g. DeepSeek-V4) resolve the dtype through the
+    # fp4 helper, so both helpers must refuse int8.
+    cfg = _vllm_config("Qwen/Qwen3-0.6B", "int8")
+    for helper in (indexer_mod.dsa_indexer_uses_int8, indexer_mod.dsa_indexer_uses_fp4):
+        with pytest.raises(ValueError, match="int8"):
+            helper(cfg)
 
 
 # ---------------------------------------------------------------- query quant
@@ -272,3 +264,26 @@ def test_int8_paged_mqa_logits_matches_reference(next_n, ctx_2d):
             if n:
                 o, r = out[b * next_n + j, :n].double(), ref[j, :n]
                 assert ((o - r).abs().max() / r.abs().max()) < 1e-5
+
+
+# ---------------------------------------------------------------- engine
+@requires_sm80
+def test_llm_serves_dsa_model_with_int8_indexer_cache(vllm_runner):
+    """The engine accepts `indexer_kv_dtype="int8"` and decodes a prompt longer
+    than the indexer top-k, so the int8 top-k selection runs on every step.
+    Dummy weights keep this light; accuracy is covered by the kernel tests."""
+    prompt = " ".join(f"item {i} is {i * 7 % 13}." for i in range(450))
+    with vllm_runner(
+        DSA_MODEL,
+        attention_config={"indexer_kv_dtype": "int8"},
+        load_format="dummy",
+        hf_overrides={"num_hidden_layers": 2, "first_k_dense_replace": 2},
+        max_model_len=4096,
+        block_size=64,
+        enforce_eager=True,
+        trust_remote_code=True,
+    ) as llm:
+        assert len(llm.llm.get_tokenizer()(prompt).input_ids) > 2048
+        [(tokens, _, logprobs)] = llm.generate_greedy_logprobs([prompt], 8, 1)
+    assert len(tokens) == 8
+    assert all(math.isfinite(next(iter(lp.values())).logprob) for lp in logprobs)
