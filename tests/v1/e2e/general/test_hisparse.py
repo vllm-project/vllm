@@ -7,8 +7,8 @@ import prometheus_client
 import pytest
 import torch
 
-from tests.conftest import VllmRunner
-from tests.utils import fork_new_process_for_each_test
+from tests.conftest import VllmRunner, narrow_dummy_fp8_init
+from tests.utils import create_new_process_for_each_test
 from vllm.config import AttentionConfig, HiSparseConfig, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
     HiSparseConnector,
@@ -48,13 +48,13 @@ def _shrink_config(config):
     return config
 
 
-def _num_hisparse_spills(runner: VllmRunner) -> int:
+def _num_hisparse_transfers(runner: VllmRunner) -> int:
     client = runner.llm.llm_engine.engine_core
     assert isinstance(client, InprocClient)
     scheduler = client.engine_core.scheduler
     assert isinstance(scheduler, Scheduler)
     coordinator = get_hisparse_coordinator(scheduler.kv_cache_manager)
-    return coordinator.next_spill_id
+    return coordinator.next_transfer_id
 
 
 def _offload_load_bytes() -> float:
@@ -65,6 +65,26 @@ def _offload_load_bytes() -> float:
         for sample in metric.samples
         if sample.name == "vllm:kv_offload_load_bytes_total"
     )
+
+
+@pytest.fixture(autouse=True)
+def _use_aiter_on_rocm(monkeypatch: pytest.MonkeyPatch):
+    # Without AITER the ROCm DSv3.2 indexer falls back to PyTorch paged MQA
+    # logits, which cannot be captured in a FULL CUDA graph.
+    if current_platform.is_rocm():
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+
+
+def _skip_without_sparse_mla() -> None:
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx950
+
+        if not on_gfx950():
+            pytest.skip("HiSparse on ROCm requires gfx950")
+    else:
+        capability = current_platform.get_device_capability()
+        if capability is None or capability.major < 9:
+            pytest.skip("Sparse MLA requires Hopper or newer")
 
 
 def _get_hisparse_worker(runner: VllmRunner) -> HiSparseConnectorWorker:
@@ -85,7 +105,8 @@ def _get_hisparse_worker(runner: VllmRunner) -> HiSparseConnectorWorker:
 
 
 @pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="HiSparse requires NVIDIA CUDA"
+    current_platform.get_hisparse_backend_cls() is None,
+    reason="HiSparse is not supported on this platform",
 )
 @pytest.mark.parametrize(
     "with_offloading,attention_backend",
@@ -96,27 +117,25 @@ def _get_hisparse_worker(runner: VllmRunner) -> HiSparseConnectorWorker:
         pytest.param(False, "FLASH_ATTN_MLA_SPARSE_FA4", id="standalone-fa4"),
     ],
 )
-@fork_new_process_for_each_test
-def test_hisparse_spill_and_prefix_restore(
+@create_new_process_for_each_test()
+def test_hisparse_write_back_and_prefix_restore(
     monkeypatch: pytest.MonkeyPatch,
     vllm_runner: type[VllmRunner],
     with_offloading: bool,
     attention_backend: str | None,
 ):
-    """Spilled prefixes restore and FULL-graph decode writes reach host KV.
+    """Written-back prefixes restore and FULL-graph decode writes reach host KV.
 
     A regression omitted attention metadata before FULL graph replay, so decode
     completed normally while its newly written KV rows were never copied to host.
     MTP layers write after the target forward; their rows used to be mirrored
     before the drafter wrote them, so the drafter later read stale host rows.
     """
-    capability = current_platform.get_device_capability()
-    if capability is None or capability.major < 9:
-        pytest.skip("Sparse MLA requires Hopper or newer")
+    _skip_without_sparse_mla()
     if attention_backend and not current_platform.is_device_capability_family(100):
         pytest.skip("FA4 sparse MLA requires SM 10.x")
 
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    narrow_dummy_fp8_init(monkeypatch)
     monkeypatch.setenv("VLLM_DEEP_GEMM_WARMUP", "skip")
 
     target = [1000 + i % 64 for i in range(257)]
@@ -173,6 +192,7 @@ def test_hisparse_spill_and_prefix_restore(
     ) as runner:
         worker = _get_hisparse_worker(runner)
         engine_core = runner.llm.llm_engine.engine_core.engine_core
+        assert engine_core.vllm_config.num_hash_lookahead_tokens > 0
         model_runner = engine_core.model_executor.driver_worker.worker.model_runner
         full_graph_calls = 0
         full_replay_pending = False
@@ -206,16 +226,16 @@ def test_hisparse_spill_and_prefix_restore(
             assert worker._row_mirrors
             for layer_index in layer_indices:
                 cache = worker.cache_handles[layer_index]
-                source_index = cache.runtime.resident_source_index
+                device_group_index = cache.runtime.device_group_index
                 for mirror in worker._row_mirrors:
-                    source_row = mirror.source_starts[source_index]
+                    source_row = mirror.source_starts[device_group_index]
                     destination_row = mirror.destination_start
                     num_rows = mirror.num_rows
                     source_block, source_offset = divmod(
                         source_row, worker.kernel_block_size
                     )
                     with gpu_sync_allowed():
-                        gpu_rows = worker.resident_caches[layer_index][
+                        gpu_rows = worker.device_caches[layer_index][
                             source_block, source_offset : source_offset + num_rows
                         ].cpu()
                     host_rows = worker.host_caches[layer_index][
@@ -256,7 +276,7 @@ def test_hisparse_spill_and_prefix_restore(
 
         runner.generate_greedy(pressure, max_tokens=8)
 
-        assert _num_hisparse_spills(runner) > 0
+        assert _num_hisparse_transfers(runner) > 0
         load_bytes = _offload_load_bytes()
         actual = runner.generate_greedy([target], max_tokens=8)
         runner.generate_greedy([[42]], max_tokens=1)
@@ -267,9 +287,10 @@ def test_hisparse_spill_and_prefix_restore(
 
 
 @pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="HiSparse requires NVIDIA CUDA"
+    current_platform.get_hisparse_backend_cls() is None,
+    reason="HiSparse is not supported on this platform",
 )
-@fork_new_process_for_each_test
+@create_new_process_for_each_test()
 def test_hisparse_extensible_kv_cache(
     monkeypatch: pytest.MonkeyPatch,
     vllm_runner: type[VllmRunner],
@@ -281,10 +302,8 @@ def test_hisparse_extensible_kv_cache(
     hot group within its fixed-size block-table rows. The host pool stays in
     host memory, and the caches passed to connectors match the fixed path's.
     """
-    capability = current_platform.get_device_capability()
-    if capability is None or capability.major < 9:
-        pytest.skip("Sparse MLA requires Hopper or newer")
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    _skip_without_sparse_mla()
+    narrow_dummy_fp8_init(monkeypatch)
     monkeypatch.setenv("VLLM_DEEP_GEMM_WARMUP", "skip")
 
     def shrink_config(config):
@@ -348,18 +367,17 @@ def test_hisparse_extensible_kv_cache(
 
 
 @pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="HiSparse requires NVIDIA CUDA"
+    current_platform.get_hisparse_backend_cls() is None,
+    reason="HiSparse is not supported on this platform",
 )
-@fork_new_process_for_each_test
+@create_new_process_for_each_test()
 def test_hisparse_host_exhaustion_defers_requests(
     monkeypatch: pytest.MonkeyPatch,
     vllm_runner: type[VllmRunner],
 ):
     """A full host pool defers requests instead of leaving pages GPU-only."""
-    capability = current_platform.get_device_capability()
-    if capability is None or capability.major < 9:
-        pytest.skip("Sparse MLA requires Hopper or newer")
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    _skip_without_sparse_mla()
+    narrow_dummy_fp8_init(monkeypatch)
     monkeypatch.setenv("VLLM_DEEP_GEMM_WARMUP", "skip")
     prompts = [
         [1000 + request_idx * 64 + i % 64 for i in range(257)]
@@ -399,7 +417,7 @@ def test_hisparse_host_exhaustion_defers_requests(
             num_pressure * host.block_size,
             num_pressure * host.block_size,
         )
-        original_plan = coordinator.plan_prefix_materialization
+        original_plan = coordinator.plan_write_backs
         original_count = host.get_num_blocks_to_allocate
         checked_steps = 0
         refusals = 0
@@ -416,7 +434,7 @@ def test_hisparse_host_exhaustion_defers_requests(
             refusals += int(required > 0)
             return required
 
-        monkeypatch.setattr(coordinator, "plan_prefix_materialization", plan)
+        monkeypatch.setattr(coordinator, "plan_write_backs", plan)
         monkeypatch.setattr(host, "get_num_blocks_to_allocate", count)
         actual = runner.generate_greedy(prompts, max_tokens=16)
 
@@ -426,18 +444,17 @@ def test_hisparse_host_exhaustion_defers_requests(
 
 
 @pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="HiSparse requires NVIDIA CUDA"
+    current_platform.get_hisparse_backend_cls() is None,
+    reason="HiSparse is not supported on this platform",
 )
-@fork_new_process_for_each_test
+@create_new_process_for_each_test()
 def test_hisparse_terminal_prefix_reuse(
     monkeypatch: pytest.MonkeyPatch,
     vllm_runner: type[VllmRunner],
 ):
     """Finished requests publish mirrored host KV after a late acknowledgement."""
-    capability = current_platform.get_device_capability()
-    if capability is None or capability.major < 9:
-        pytest.skip("Sparse MLA requires Hopper or newer")
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    _skip_without_sparse_mla()
+    narrow_dummy_fp8_init(monkeypatch)
     monkeypatch.setenv("VLLM_DEEP_GEMM_WARMUP", "skip")
     target = [1000 + i % 64 for i in range(257)]
     sampling = SamplingParams(temperature=0, max_tokens=1, ignore_eos=True)
@@ -471,7 +488,7 @@ def test_hisparse_terminal_prefix_reuse(
         original_free = coordinator.free
         held_completions: list[int] = []
         update_calls = 0
-        terminal_pending_pages = 0
+        terminal_pages_in_transfer = 0
 
         def take_updates():
             nonlocal update_calls
@@ -487,10 +504,10 @@ def test_hisparse_terminal_prefix_reuse(
             return enqueued, completed
 
         def free(request_id):
-            nonlocal terminal_pending_pages
+            nonlocal terminal_pages_in_transfer
             state = coordinator.request_states.get(request_id)
             if state is not None:
-                terminal_pending_pages += len(state.pending_pages)
+                terminal_pages_in_transfer += len(state.in_flight_transfers)
             original_free(request_id)
 
         def drain_pending_work():
@@ -504,7 +521,7 @@ def test_hisparse_terminal_prefix_reuse(
         [first] = runner.llm.generate(
             [{"prompt_token_ids": target}], sampling, use_tqdm=False
         )
-        assert terminal_pending_pages == 4
+        assert terminal_pages_in_transfer == 4
         assert first.num_cached_tokens == 0
         assert coordinator.has_pending_work()
         drain_pending_work()

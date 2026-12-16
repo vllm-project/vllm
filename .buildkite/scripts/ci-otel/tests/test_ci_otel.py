@@ -292,6 +292,13 @@ def test_export_batches_with_one_oidc_token(monkeypatch, byte_limited):
     assert len(requests) == 3
 
 
+def test_spans_that_exactly_fill_the_byte_limit_share_one_batch(monkeypatch):
+    monkeypatch.setattr(
+        ci_otel, "MAX_BATCH_BYTES", len(ci_otel._encode_span(_span())) * 2
+    )
+    assert [len(batch) for batch in ci_otel._batches([_span(), _span()])] == [2]
+
+
 def test_successful_flush_removes_spool_and_does_not_duplicate(monkeypatch, tmp_path):
     monkeypatch.setenv("CI_INFRA_OTEL_SPOOL_DIR", str(tmp_path))
     uploaded = []
@@ -314,6 +321,100 @@ def test_failed_flush_preserves_spool(monkeypatch, tmp_path):
 
     assert ci_otel.flush_spans() is False
     assert len(list(tmp_path.glob("spans-*.jsonl"))) == 1
+
+
+def _test_span(index: int) -> Span:
+    return Span(
+        trace_id="01" * 16,
+        span_id=f"{index:016x}",
+        parent_span_id="02" * 8,
+        name="pytest.test",
+        start_ns=100,
+        end_ns=200,
+        attributes={"ci.span.kind": "test", "test.nodeid": f"t.py::test_{index}"},
+    )
+
+
+def test_flush_sends_command_spans_before_test_spans(monkeypatch, tmp_path):
+    # Spool files are read in name order, and a command span's file can sort
+    # after the pytest process's. Sent last, it was the span a deadline dropped,
+    # leaving every uploaded test without its parent.
+    monkeypatch.setenv("CI_INFRA_OTEL_SPOOL_DIR", str(tmp_path))
+    (tmp_path / "spans-1.jsonl").write_text(
+        "\n".join(json.dumps(ci_otel.asdict(_test_span(i))) for i in range(3)) + "\n"
+    )
+    (tmp_path / "spans-2.jsonl").write_text(json.dumps(ci_otel.asdict(_span())) + "\n")
+    uploaded = []
+    monkeypatch.setattr(
+        ci_otel, "export_spans", lambda spans, timeout: uploaded.extend(spans) or True
+    )
+
+    assert ci_otel.flush_spans() is True
+    assert [span.name for span in uploaded] == ["ci.command"] + ["pytest.test"] * 3
+
+
+@pytest.mark.parametrize(
+    ("spans", "seconds"),
+    [(2, 3.0), (5, 3.0 + 2 * 3.0), (200, 20.0)],
+)
+def test_flush_budget_grows_with_batches_up_to_a_cap(
+    monkeypatch, tmp_path, spans, seconds
+):
+    # Two spans per batch: 2 spans is one batch and keeps the base budget,
+    # 5 spans is three batches, 200 spans would exceed the cap.
+    monkeypatch.setenv("CI_INFRA_OTEL_SPOOL_DIR", str(tmp_path))
+    monkeypatch.setattr(ci_otel, "MAX_BATCH_SIZE", 2)
+    assert ci_otel.record_spans([_test_span(i) for i in range(spans)]) is True
+    budgets = []
+    monkeypatch.setattr(
+        ci_otel, "export_spans", lambda spans, timeout: budgets.append(timeout) or True
+    )
+
+    assert ci_otel.flush_spans() is True
+    assert budgets == [pytest.approx(seconds)]
+
+
+def test_slow_uploads_land_every_batch_within_the_flush_budget(monkeypatch, tmp_path):
+    # Each upload takes 0.3 s and there are three batches: 0.9 s in all, over
+    # the 0.5 s base budget that used to cover the whole flush.
+    monkeypatch.setenv("BUILDKITE", "true")
+    monkeypatch.setenv("CI_INFRA_OTEL_SPOOL_DIR", str(tmp_path))
+    monkeypatch.setattr(ci_otel, "MAX_BATCH_SIZE", 2)
+    monkeypatch.setattr(ci_otel, "FLUSH_SECONDS", 0.5)
+    monkeypatch.setattr(ci_otel, "FLUSH_SECONDS_PER_EXTRA_BATCH", 0.4)
+    monkeypatch.setattr(ci_otel, "_oidc_token", lambda deadline: "token")
+    assert ci_otel.record_spans([_test_span(i) for i in range(5)]) is True
+    assert ci_otel.record_spans([_span()]) is True
+    batches = []
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def slow_upload(request, timeout):
+        time.sleep(0.3)
+        batches.append(request.data)
+        return Response()
+
+    monkeypatch.setattr(ci_otel.urllib.request, "urlopen", slow_upload)
+
+    assert ci_otel.flush_spans() is True
+    assert len(batches) == 3
+    assert list(tmp_path.glob("spans-*.jsonl")) == []
+
+
+def test_shell_waits_longer_for_the_flush_than_its_own_cap():
+    shell = (SCRIPTS_DIR / "ci_otel.sh").read_text()
+    flush_line = next(
+        line for line in shell.splitlines() if "timeout " in line and "s \\" in line
+    )
+    seconds = int(flush_line.split("timeout ", 1)[1].split("s", 1)[0])
+    assert seconds > ci_otel.FLUSH_MAX_SECONDS
 
 
 def test_cli_rejects_bad_arguments_without_traceback(capsys):
@@ -827,7 +928,9 @@ def test_pytest_plugin_failure_cannot_fail_pytest(tmp_path):
     assert "1 passed" in result.stdout
 
 
-def test_gpu_samples_preserve_zero_and_omit_unsupported_metrics():
+def test_gpu_samples_preserve_zero_and_omit_unsupported_metrics(monkeypatch):
+    monkeypatch.delenv("VLLM_CI_HAMI_GPUMEM_MIB", raising=False)
+    monkeypatch.delenv("BUILDKITE_AGENT_META_DATA_QUEUE", raising=False)
     events = ci_gpu.parse_samples(
         "0, GPU-a, H200, 0, 1024, 2048, Disabled\n"
         "1, GPU-b, H200, [N/A], [N/A], 2048, Disabled\n"
@@ -993,18 +1096,24 @@ def _write_executable(path: Path, body: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "workspace_owner,expect_sampler",
-    [("997 996", True), ("0 0", False)],
+    "workspace_owner,has_workspace,expected_ids",
+    [
+        ("997 996", True, "997 996"),
+        # Kubernetes pods check out as root, or have no /workdir at all.
+        ("0 0", True, "65534 65534"),
+        ("997 996", False, "65534 65534"),
+    ],
 )
-def test_root_shell_runs_gpu_sampler_as_checkout_owner(
-    tmp_path, workspace_owner, expect_sampler
+def test_root_shell_runs_gpu_sampler_unprivileged(
+    tmp_path, workspace_owner, has_workspace, expected_ids
 ):
     bin_dir = tmp_path / "bin"
     workspace = tmp_path / "workdir"
     runtime = tmp_path / "runtime"
     log = tmp_path / "calls.log"
     bin_dir.mkdir()
-    workspace.mkdir()
+    if has_workspace:
+        workspace.mkdir()
 
     _write_executable(
         bin_dir / "id",
@@ -1056,14 +1165,61 @@ def test_root_shell_runs_gpu_sampler_as_checkout_owner(
 
     assert result.returncode == 0, result.stderr
     calls = log.read_text() if log.exists() else ""
-    if expect_sampler:
-        expected = "--reuid=997 --regid=996 --clear-groups --no-new-privs --"
-        assert calls.count("setpriv") == 2
-        assert calls.count(expected) == 2
-        assert "gpu" in calls
-    else:
-        assert calls == ""
-        assert "non-root GPU sampler unavailable" in result.stderr
+    uid, gid = expected_ids.split()
+    expected = f"--reuid={uid} --regid={gid} --clear-groups --no-new-privs --"
+    assert calls.count("setpriv") == 2
+    assert calls.count(expected) == 2
+    assert "gpu" in calls
+    assert "non-root GPU sampler unavailable" not in result.stderr
+
+
+def test_root_shell_skips_sampler_it_cannot_drop_privileges_for(tmp_path):
+    """Without setpriv the sampler would run as root, so it does not run."""
+    bin_dir = tmp_path / "bin"
+    log = tmp_path / "calls.log"
+    bin_dir.mkdir()
+    _write_executable(
+        bin_dir / "id",
+        '[ "$1" = "-u" ] && { echo 0; exit 0; }; exec /usr/bin/id "$@"\n',
+    )
+    _write_executable(
+        bin_dir / "python3",
+        '[ "$1" = "-c" ] && exit 0\n'
+        '[ "$2" = "new-context" ] && {\n'
+        '  echo "01010101010101010101010101010101 0202020202020202 - 1"\n'
+        "  exit 0\n"
+        "}\n"
+        'case "$1" in *ci_gpu.py) echo gpu >> "$CI_OTEL_TEST_LOG";; esac\n'
+        "exit 0\n",
+    )
+    _write_executable(bin_dir / "nvidia-smi", "exit 0\n")
+    # A PATH without setpriv but with the coreutils the wrapper needs.
+    for tool in ("sh", "env", "mktemp", "mkdir", "rm", "ln", "readlink", "kill"):
+        found = shutil.which(tool)
+        if found:
+            (bin_dir / tool).symlink_to(found)
+    shell = (
+        f'. "{SCRIPTS_DIR / "ci_otel.sh"}"; '
+        f"ci_otel_start 1 {_quoted('true')}; ci_otel_finish 0"
+    )
+
+    result = subprocess.run(
+        ["/bin/sh", "-c", shell],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "PATH": str(bin_dir),
+            "CI_INFRA_OTEL_DIR": str(SCRIPTS_DIR),
+            "CI_INFRA_OTEL_RUNTIME_DIR": str(tmp_path / "runtime"),
+            "CI_OTEL_TEST_LOG": str(log),
+        },
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not log.exists()
+    assert "non-root GPU sampler unavailable" in result.stderr
 
 
 @pytest.mark.parametrize("sampling", ["1", "0"])
@@ -1222,3 +1378,131 @@ def test_bundled_nvml_load_does_not_import_vllm_or_torch(tmp_path):
         timeout=5,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_hami_reports_only_matching_slice_memory(monkeypatch):
+    monkeypatch.delenv("BUILDKITE_AGENT_META_DATA_QUEUE", raising=False)
+    monkeypatch.setenv("VLLM_CI_HAMI_GPUMEM_MIB", "90000")
+    events = ci_gpu.parse_samples(
+        "0, GPU-a, NVIDIA B200, 87, 0, 90000, Disabled\n"
+        "1, GPU-b, NVIDIA B200, 99, 5120, 90000, Disabled\n",
+        1234,
+    )
+    first, second = (event["attributes"] for event in events)
+    assert first["gpu.memory.used"] == 0
+    assert second["gpu.memory.used"] == 5 * 1024**3
+    assert second["gpu.memory.total"] == 90000 * 1024**2
+    for attrs in (first, second):
+        assert attrs["gpu.status"] == "hami_memory_only"
+        assert "gpu.utilization" not in attrs
+
+
+@pytest.mark.parametrize(
+    "quota,used,total",
+    [
+        (None, "512", "183359"),
+        ("invalid", "512", "73728"),
+        ("73728", "512", "183359"),
+        ("73728", "73729", "73728"),
+        ("73728", "[N/A]", "73728"),
+        ("0", "0", "0"),
+    ],
+)
+def test_hami_rejects_unverifiable_memory(monkeypatch, quota, used, total):
+    monkeypatch.setenv("BUILDKITE_AGENT_META_DATA_QUEUE", "b200-k8s-hami")
+    if quota is None:
+        monkeypatch.delenv("VLLM_CI_HAMI_GPUMEM_MIB", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_CI_HAMI_GPUMEM_MIB", quota)
+    (event,) = ci_gpu.parse_samples(
+        f"0, GPU-a, NVIDIA B200, 100, {used}, {total}, Disabled", 1234
+    )
+    attrs = event["attributes"]
+    assert attrs["gpu.status"] == "unavailable_hami_memory"
+    assert not {"gpu.memory.used", "gpu.memory.total", "gpu.utilization"} & attrs.keys()
+
+
+@pytest.mark.parametrize(
+    "queue,invalid,expect_samples",
+    [
+        ("b200-k8s-hami", None, True),
+        ("b200-k8s", None, True),
+        ("b200-k8s-hami", "CapBnd", False),
+        ("b200-k8s-hami", "NoNewPrivs", False),
+        ("b200-k8s-hami", "Seccomp", False),
+        ("b200-k8s-hami", "workdir", False),
+        ("b200-k8s-hami", "kubernetes", False),
+        ("other", None, False),
+    ],
+)
+def test_b200_pod_sampler(tmp_path, queue, invalid, expect_samples):
+    # Model the restricted pod even on non-Linux test hosts.
+    profile = {"CapBnd": "0000000001004000", "NoNewPrivs": "1", "Seccomp": "2"}
+    if invalid in profile:
+        profile[invalid] = "00000000a80425fb" if invalid == "CapBnd" else "0"
+    status = tmp_path / "status"
+    status.write_text("".join(f"{k}:\t{v}\n" for k, v in profile.items()))
+    workdir = tmp_path / "workdir"
+    if invalid == "workdir":
+        workdir.mkdir()
+    wrapper = tmp_path / "wrapper.sh"
+    wrapper.write_text(
+        (SCRIPTS_DIR / "ci_otel.sh")
+        .read_text()
+        .replace("/proc/self/status", str(status))
+        .replace("/workdir", str(workdir))
+    )
+    for tool in ("chown", "setpriv"):
+        _write_executable(tmp_path / tool, "echo forbidden >&2; exit 1\n")
+    _write_executable(tmp_path / "id", "echo 0\n")
+    hami = queue.endswith("-hami")
+    total = 73728 if hami else 183359
+    # The second query means the sampler has consumed the first reading.
+    _write_executable(
+        tmp_path / "nvidia-smi",
+        "if [ -e queried ]; then touch sampled; else touch queried; fi\n"
+        f'echo "0, GPU-a, NVIDIA B200, 87, 512, {total}, Disabled"\n',
+    )
+    env = {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "BUILDKITE": "false",
+        "BUILDKITE_AGENT_META_DATA_QUEUE": queue,
+        "KUBERNETES_SERVICE_HOST": "" if invalid == "kubernetes" else "10.0.0.1",
+        "CI_INFRA_OTEL_DIR": str(SCRIPTS_DIR),
+        "CI_INFRA_OTEL_RUNTIME_DIR": str(tmp_path / "runtime"),
+    }
+    if hami:
+        env["VLLM_CI_HAMI_GPUMEM_MIB"] = str(total)
+    shell = f"""
+        . "{wrapper}"
+        ci_otel_start 1 workload
+        while [ ! -e sampled ] && kill -0 "$_CI_INFRA_GPU_PID" 2>/dev/null; do
+            sleep 0.05
+        done
+        exit 7
+    """
+    result = subprocess.run(
+        ["/bin/sh", "-c", shell],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=8,
+        env=env,
+    )
+    assert result.returncode == 7, result.stderr
+    records = [
+        json.loads(line)
+        for path in (tmp_path / "runtime/spans").glob("spans-*.jsonl")
+        for line in path.read_text().splitlines()
+    ]
+    command = next(r for r in records if r["name"] == "ci.command")
+    batches = [r for r in records if r["name"] == "ci.gpu.samples"]
+    assert bool(batches) == expect_samples, result.stderr
+    assert ("sampling disabled" in result.stderr) == (not expect_samples)
+    if expect_samples:
+        assert "forbidden" not in result.stderr
+        assert batches[0]["parent_span_id"] == command["span_id"]
+        attrs = batches[0]["events"][0]["attributes"]
+        assert attrs["gpu.memory.used"] == 512 * 1024**2
+        assert attrs["gpu.memory.total"] == total * 1024**2
+        assert attrs.get("gpu.utilization") == (None if hami else 87)
