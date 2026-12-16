@@ -68,11 +68,8 @@ def _prq_checkpoint(path: Path) -> None:
             2 * torch.randint(2, (n, k // recipe["group_size"]), generator=generator)
             - 1
         )
-        scales = (signs / (2.64 * k**0.5)).to(torch.float8_e4m3fn)
-        tensors[f"{module}.weight_scale"] = scales
-        saved_range = (6.0 * scales.float().abs().max() * 2.1).bfloat16()
-        tensors[f"{module}.prefill_global"] = saved_range.float() / 2688
-        tensors[f"{module}.input_scale"] = torch.tensor(0.25 / 2688)
+        tensors[f"{module}.weight_scale"] = signs.to(torch.float8_e4m3fn)
+        tensors[f"{module}.weight_scale_2"] = torch.tensor(1 / (2.64 * k**0.5))
     config.quantization_config = {
         "quant_method": "modelopt",
         "quant_algo": "MIXED_PRECISION",

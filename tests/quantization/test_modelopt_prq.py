@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ModelOpt PRQ1/PRQ2/PRQ3 tests: config dispatch, host row threshold, TP loading,
-and real B12X GPU parity on SM12x."""
+"""ModelOpt PRQ config dispatch, TP loading, and B12X parity on SM12x."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -75,7 +74,9 @@ def b12x_stub(monkeypatch):
         prq, "get_b12x_blockscaled", lambda: SimpleNamespace(is_supported=lambda: True)
     )
     config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=8, max_num_scheduled_tokens=None
+        ),
         compilation_config=SimpleNamespace(
             static_forward_context={},
             static_all_moe_layers=[],
@@ -85,11 +86,6 @@ def b12x_stub(monkeypatch):
     monkeypatch.setattr(prq, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(prq, "_check_parallel", lambda cfg: None)
     return config
-
-
-# --------------------------------------------------------------------------
-# CPU unit tests: MIXED_PRECISION dispatch, row threshold, guards, TP loading.
-# --------------------------------------------------------------------------
 
 
 def test_prq_mixed_config_and_mamba2_slices(b12x_stub, monkeypatch):
@@ -188,23 +184,6 @@ def test_prq_mixed_config_and_mamba2_slices(b12x_stub, monkeypatch):
     assert isinstance(mixer.x_B_C_dt_proj.quant_method, ModelOptLinearMethod)
 
 
-def test_prq_row_threshold():
-    config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
-        speculative_config=SimpleNamespace(
-            num_speculative_tokens=2, max_num_new_slots_for_drafting=1
-        ),
-    )
-    rt = object.__new__(prq.PrqLinearRuntime)
-    rt.k, rt.outputs, rt.capacity = 4, 2, 256
-    rt.decode_capacity = prq._decode_capacity(config)
-    seen = []
-    rt._run = lambda x, bias, decode, out: seen.append((x.shape[0], decode))
-    for rows in (32, 33, 272):
-        rt(torch.zeros(rows, 4, dtype=torch.bfloat16))
-    assert seen == [(32, True), (33, False), (256, False), (16, False)]
-
-
 def test_prq_guards_and_reload(b12x_stub, monkeypatch):
     from vllm.config import LoadConfig
     from vllm.model_executor.model_loader.reload.inplace import reload_weights
@@ -281,16 +260,9 @@ def test_prq_tp_loading_and_coverage(b12x_stub, monkeypatch, tp_size, tp_rank):
             method.process_weights_after_loading(layer)
         return ctor.call_args.kwargs
 
-    scalar_values = {"input_scale": 2.0, "prefill_global": 3.0, "weight_scale_2": 4.0}
-    # Dense B12X accepts only one of prefill_global and weight_scale_2.
-    dense_scale = "prefill_global" if tp_rank == 0 else "weight_scale_2"
-    for name in ("input_scale", dense_scale):
-        param = getattr(layer, name)
-        param.weight_loader(param, torch.tensor(scalar_values[name]))
-    monkeypatch.setattr(prq, "_token_capacity", lambda *_: 8)
+    layer.weight_scale_2.weight_loader(layer.weight_scale_2, torch.tensor(4.0))
     args = runtime_args(dense, layer, "PrqLinearRuntime")
-    for name in ("input_scale", dense_scale):
-        assert args[name].item() == scalar_values[name]
+    assert args["weight_scale_2"].item() == 4.0
 
     hidden, inter = 256, 512
     local_i = inter // tp_size
@@ -329,28 +301,12 @@ def test_prq_tp_loading_and_coverage(b12x_stub, monkeypatch, tp_size, tp_rank):
     with pytest.raises(ValueError, match="no tensor for"):
         moe.process_weights_after_loading(mlayer)
     list(RoutedExperts.load_weights(mlayer, expert_zero))
-    for name, value in scalar_values.items():
-        for expert in range(2):
-            for projection, offset in (("up", 0), ("down", 1)):
-                key = f"{expert}.{projection}_proj.{name}"
-                list(
-                    RoutedExperts.load_weights(
-                        mlayer, [(key, torch.tensor(value + offset))]
-                    )
-                )
-    args = runtime_args(moe, mlayer, "PrqMoERuntime")
-    for key, value in (
-        ("input_scales", 2.0),
-        ("prefill_globals", 3.0),
-        ("weight_scales_2", 4.0),
-    ):
-        up, down = args[key]
-        assert torch.all(up == value) and torch.all(down == value + 1)
-
-
-# --------------------------------------------------------------------------
-# Real B12X GPU parity & plan-cache tests (SM12x).
-# --------------------------------------------------------------------------
+    for expert in range(2):
+        for projection, value in (("up", 4.0), ("down", 5.0)):
+            key = f"{expert}.{projection}_proj.weight_scale_2"
+            list(RoutedExperts.load_weights(mlayer, [(key, torch.tensor(value))]))
+    up, down = runtime_args(moe, mlayer, "PrqMoERuntime")["weight_scales_2"]
+    assert torch.all(up == 4.0) and torch.all(down == 5.0)
 
 
 def _prq2_reference():
@@ -417,33 +373,6 @@ def _assert_rel_close(out, reference, tol=0.05):
     assert worst < tol, f"relative row error {worst:.4f} >= {tol}"
 
 
-def _nvfp4_quant(x, gs=1.0, divide=True):
-    blocks = x.float().reshape(*x.shape[:-1], -1, 16)
-    scale = (
-        (blocks.abs().amax(-1, keepdim=True) * gs / 6).to(torch.float8_e4m3fn).float()
-    )
-    scaled = (
-        torch.where(scale == 0, 0.0, blocks * gs / scale)
-        if divide
-        else blocks * gs * torch.where(scale == 0, 0.0, 1 / scale)
-    )
-    z = scaled.abs().clamp_max(6)
-    code = sum(
-        (z > t if strict else z >= t).to(torch.int64)
-        for t, strict in (
-            (0.25, True),
-            (0.75, False),
-            (1.25, True),
-            (1.75, False),
-            (2.5, True),
-            (3.5, False),
-            (5.0, True),
-        )
-    )
-    e2m1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=x.device)
-    return (e2m1[code] * blocks.sign() * scale / gs).reshape(x.shape)
-
-
 def _routes(tokens, experts, top_k, device):
     ids = torch.stack(
         [torch.randperm(experts, device=device)[:top_k] for _ in range(tokens)]
@@ -451,21 +380,14 @@ def _routes(tokens, experts, top_k, device):
     return ids, torch.softmax(torch.randn(tokens, top_k, device=device), -1)
 
 
-def _moe_ref(x, probs, ids, up, down, a4, gs1=1.0, gs2=1.0):
-    q1 = (lambda t: _nvfp4_quant(t, gs1)) if a4 else (lambda t: t.float())
-    q2 = (lambda t: _nvfp4_quant(t, gs2)) if a4 else (lambda t: t.float())
+def _moe_ref(x, probs, ids, up, down):
     out = torch.zeros(x.shape, device=x.device)
     for t in range(x.shape[0]):
         for slot in range(ids.shape[1]):
             e = ids[t, slot]
-            h = torch.relu(q1(x[t]) @ up[e].T) ** 2
-            out[t] += probs[t, slot] * (q2(h.bfloat16()) @ down[e].T)
+            h = torch.relu(x[t].float() @ up[e].T) ** 2
+            out[t] += probs[t, slot] * (h.bfloat16().float() @ down[e].T)
     return out
-
-
-def _fold(scales, factor):
-    shape = (-1,) + (1,) * (scales.dim() - 1)
-    return (scales.float() * factor.to(scales.device).reshape(shape)).to(scales.dtype)
 
 
 _PARITY_RECIPES = [("PRQ1", 16), ("PRQ2", 128), ("PRQ3", 32)] + [
@@ -476,9 +398,8 @@ _PARITY_RECIPES = [("PRQ1", 16), ("PRQ2", 128), ("PRQ3", 32)] + [
 @_GPU_SKIP
 @torch.inference_mode()
 @pytest.mark.parametrize("algo,group", _PARITY_RECIPES)
-@pytest.mark.parametrize("rows,decode", [(1, True), (300, False)])
-def test_prq_dense_gpu_parity(algo, group, rows, decode):
-    """Dense PRQ matches the dequantized reference on A16 and A4."""
+def test_prq_dense_gpu_parity(algo, group):
+    """Check A16 on one row and across a chunk boundary."""
     torch.manual_seed(0)
     codec = prq.PRQ_CODECS[algo]
     seeds, scales = _planes((), 256, 512, "cuda", codec, group)
@@ -488,184 +409,41 @@ def test_prq_dense_gpu_parity(algo, group, rows, decode):
         codec=codec,
         capacity=256,
         graph_sizes=(),
-        decode_capacity=32,
+        weight_scale_2=torch.tensor([2.0]),
         codebook=codec.default_codebook,
     )
-    x = (torch.randn(rows, 512, device="cuda") * 0.125).bfloat16()
-    quant = (
-        (lambda t: t.float()) if decode else (lambda t: _nvfp4_quant(t, divide=False))
-    )
-    _assert_rel_close(
-        runtime(x).float(), quant(x) @ _dequant(seeds, scales, codec, group).T
-    )
-
-
-@_GPU_SKIP
-@torch.inference_mode()
-def test_prq_dense_optional_scales_gpu_parity():
-    """Dense input_scale, W2-s prefill_global, and weight_scale_2 match references."""
-    from b12x._lib.prq_codec import w2s_global, w2s_scale_table
-
-    torch.manual_seed(0)
-    seeds, scales = _planes((), 256, 512, "cuda")
-    w1 = _dequant(seeds, scales)
-    x_a4 = (torch.randn(300, 512, device="cuda") * 0.125).bfloat16()
-    x_a16 = x_a4[:4]
-    kw = dict(capacity=512, graph_sizes=(), decode_capacity=32)
-
-    def rel(a, b):
-        return ((a - b).norm() / b.norm()).item()
-
-    plain = prq.PrqLinearRuntime(seeds, scales, **kw)
-    static_rt = prq.PrqLinearRuntime(
-        seeds, scales, input_scale=torch.tensor([8.0]), **kw
-    )
-    assert torch.equal(static_rt(x_a16), plain(x_a16))
-    s_ref = _nvfp4_quant(x_a4, 1 / 8.0, divide=False) @ w1.T
-    u_ref = _nvfp4_quant(x_a4, 1.0, divide=False) @ w1.T
-    assert rel(u_ref, s_ref) > 0.05 and rel(static_rt(x_a4).float(), s_ref) < 0.2 * rel(
-        static_rt(x_a4).float(), u_ref
-    )
-
-    g = w2s_global((6.0 * scales.float().abs().max() * 2.1).reshape(1).bfloat16().cpu())
-    w2s_rt = prq.PrqLinearRuntime(seeds, scales, prefill_global=g, **kw)
-    gbyte = scales.view(torch.uint8) & 0x7F
-    mapped = (
-        w2s_scale_table(g)[0].to("cuda")[gbyte.long()].view(torch.float8_e4m3fn).float()
-    )
-    gabs = scales.float().abs()
-    w2s_w = w1 * torch.where(
-        gabs > 0, mapped * g.to("cuda") / gabs, 0.0
-    ).repeat_interleave(128, dim=1)
-    assert torch.equal(w2s_rt(x_a16), plain(x_a16))
-    w2s_ref = _nvfp4_quant(x_a4, divide=False) @ w2s_w.T
-    assert rel(u_ref, w2s_ref) > 0.002 and rel(
-        w2s_rt(x_a4).float(), w2s_ref
-    ) < 0.5 * rel(w2s_rt(x_a4).float(), u_ref)
-
-    s = torch.tensor([4.0])
-    scaled_rt = prq.PrqLinearRuntime(seeds, scales, weight_scale_2=s, **kw)
-    folded_rt = prq.PrqLinearRuntime(seeds, _fold(scales[None], s)[0], **kw)
-    for inp in (x_a16, x_a4):
-        out = scaled_rt(inp).float()
-        torch.testing.assert_close(out, folded_rt(inp).float(), atol=1e-3, rtol=1e-2)
-        assert not torch.allclose(out, plain(inp).float(), rtol=0.5)
+    weight = _dequant(seeds, scales, codec, group) * 2
+    x = (torch.randn(300, 512, device="cuda") * 0.125).bfloat16()
+    for inputs in (x[:1], x):
+        _assert_rel_close(runtime(inputs), inputs.float() @ weight.T)
 
 
 @_GPU_SKIP
 @torch.inference_mode()
 @pytest.mark.parametrize("algo,group", _PARITY_RECIPES)
-@pytest.mark.parametrize("tokens,decode", [(1, True), (8, False), (129, False)])
-def test_prq_moe_gpu_parity(algo, group, tokens, decode):
-    """Routed PRQ matches the dequantized reference on A16 and A4."""
-    codec = prq.PRQ_CODECS[algo]
-    recipe = prq.prq_recipe(_recipe(group, algo), EXPERTS)
-    if recipe.staged_prefill_required and tokens > 128 and not decode:
-        experts, hidden, inter, top_k = 240, 1024, 1536, 9
-    else:
-        experts, hidden, inter, top_k = 4, 512, 256, 2
+def test_prq_moe_gpu_parity(algo, group):
+    """Check per-expert weight scales and A16 on both routed projections."""
     torch.manual_seed(0)
+    codec = prq.PRQ_CODECS[algo]
+    experts, hidden, inter, top_k = 4, 512, 256, 2
     w13 = _planes((experts,), inter, hidden, "cuda", codec, group)
     w2 = _planes((experts,), hidden, inter, "cuda", codec, group)
+    s13 = torch.tensor([2.0, 4.0, 2.0, 4.0], device="cuda")
+    s2 = torch.tensor([4.0, 2.0, 2.0, 4.0], device="cuda")
     runtime = prq.PrqMoERuntime(
-        *w13, *w2, recipe=recipe, graph_sizes=(), decode_capacity=1
-    )
-    try:
-        if recipe.staged_prefill_required and tokens > 128 and not decode:
-            assert runtime._staged_geometry(top_k)
-        x = (torch.randn(tokens, hidden, device="cuda") * 0.125).bfloat16()
-        ids, probs = _routes(tokens, experts, top_k, "cuda")
-        out = runtime(x, probs, ids).float()
-        up, down = _dequant(*w13, codec, group), _dequant(*w2, codec, group)
-        _assert_rel_close(out, _moe_ref(x, probs, ids, up, down, not decode))
-    finally:
-        runtime.close()
-
-
-@_GPU_SKIP
-@torch.inference_mode()
-def test_prq_moe_optional_scales_gpu_parity():
-    """Routed input_scale and weight_scale_2 match references on A16 and A4."""
-    torch.manual_seed(0)
-    experts, hidden, inter, top_k = 4, 512, 256, 2
-    w13 = _planes((experts,), inter, hidden, "cuda")
-    w2 = _planes((experts,), hidden, inter, "cuda")
-    up, down = _dequant(*w13), _dequant(*w2)
-    plain = prq.PrqMoERuntime(*w13, *w2, graph_sizes=(), decode_capacity=1)
-    static_rt = prq.PrqMoERuntime(
         *w13,
         *w2,
+        recipe=prq.prq_recipe(_recipe(group, algo), EXPERTS),
         graph_sizes=(),
-        decode_capacity=1,
-        input_scales=(torch.tensor([8.0]), torch.tensor([4.0])),
-    )
-    s13, s2 = torch.tensor([2.0, 4.0, 2.0, 4.0]), torch.tensor([4.0, 2.0, 2.0, 4.0])
-    ws2_rt = prq.PrqMoERuntime(
-        *w13, *w2, graph_sizes=(), decode_capacity=1, weight_scales_2=(s13, s2)
-    )
-    folded_rt = prq.PrqMoERuntime(
-        w13[0],
-        _fold(w13[1], s13),
-        w2[0],
-        _fold(w2[1], s2),
-        graph_sizes=(),
-        decode_capacity=1,
+        capacity=128,
+        weight_scales_2=(s13, s2),
     )
     try:
-        for tokens, decode in ((1, True), (8, False), (129, False)):
+        up = _dequant(*w13, codec, group) * s13[:, None, None]
+        down = _dequant(*w2, codec, group) * s2[:, None, None]
+        for tokens in (1, 129):
             x = (torch.randn(tokens, hidden, device="cuda") * 0.125).bfloat16()
             ids, probs = _routes(tokens, experts, top_k, "cuda")
-            if decode:
-                assert torch.equal(static_rt(x, probs, ids), plain(x, probs, ids))
-            else:
-                s_ref = _moe_ref(x, probs, ids, up, down, True, 1 / 8.0, 1 / 4.0)
-                u_ref = _moe_ref(x, probs, ids, up, down, True)
-                out = static_rt(x, probs, ids).float()
-                assert (out - s_ref).norm() < 0.2 * (out - u_ref).norm()
-            torch.testing.assert_close(
-                ws2_rt(x, probs, ids).float(),
-                folded_rt(x, probs, ids).float(),
-                atol=1e-3,
-                rtol=1e-2,
-            )
-    finally:
-        for r in (plain, static_rt, ws2_rt, folded_rt):
-            r.close()
-
-
-@_GPU_SKIP
-@torch.inference_mode()
-def test_prq_plan_caches_gpu():
-    from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
-
-    torch.manual_seed(0)
-    experts, hidden, inter, top_k = 4, 512, 256, 2
-    w13 = _planes((experts,), inter, hidden, "cuda")
-    w2 = _planes((experts,), hidden, inter, "cuda")
-    up, down = _dequant(*w13), _dequant(*w2)
-
-    init_workspace_manager(torch.device("cuda"))
-    runtime = prq.PrqMoERuntime(*w13, *w2, graph_sizes=(), decode_capacity=64)
-    try:
-        for tokens in (9, 10, 12, 9, 20, 40, 64, 3):
-            x = (torch.randn(tokens, hidden, device="cuda") * 0.125).bfloat16()
-            ids, probs = _routes(tokens, experts, top_k, "cuda")
-            _assert_rel_close(
-                runtime(x, probs, ids).float(), _moe_ref(x, probs, ids, up, down, False)
-            )
-        assert runtime.prepared_calls == 4
-
-        runtime.prefill_rows = 4096
-        runtime.warmup(top_k)
-        for tokens in (65, 4096, 70):
-            x = (torch.randn(tokens, hidden, device="cuda") * 0.125).bfloat16()
-            ids, probs = _routes(tokens, experts, top_k, "cuda")
-            out = runtime(x, probs, ids).float()
-            if tokens == 4096:
-                after_long = runtime.prepared_calls
-            else:
-                _assert_rel_close(out, _moe_ref(x, probs, ids, up, down, True))
-        assert runtime.prepared_calls == after_long
+            _assert_rel_close(runtime(x, probs, ids), _moe_ref(x, probs, ids, up, down))
     finally:
         runtime.close()
-        reset_workspace_manager()

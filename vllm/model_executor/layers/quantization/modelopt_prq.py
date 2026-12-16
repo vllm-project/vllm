@@ -2,15 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ModelOpt PRQ1/PRQ2/PRQ3 random-seed weights through FlashInfer B12X.
 
-Calls up to the maximum decode batch size use BF16 activations (A16).
-Larger calls use NVFP4 activations (A4) on the same uint8 seed planes.
-Optional checkpoint scalars: `prefill_global`
-(W2-s A4 scales), `input_scale` (static A4 quantizer multiplier 1/input_scale),
-and `weight_scale_2` (per-tensor multiplier applied by B12X).
+Dense and routed kernels consume BF16 activations. ModelOpt checkpoints
+can supply a per-tensor weight multiplier (`weight_scale_2`).
 """
 
 import weakref
-from collections import OrderedDict
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from typing import Any
@@ -19,7 +15,6 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
@@ -38,12 +33,6 @@ from vllm.utils.b12x import (
     get_b12x_fused_moe,
 )
 
-logger = init_logger(__name__)
-
-# Routed prefill chunks in this token range run the B12X staged kernels. Up to
-# 128 tokens the fused A4 loop is bitwise equal to them and faster on GB10.
-_STAGED_PREFILL_TOKENS = (129, 131072)
-
 
 @dataclass(frozen=True)
 class PrqCodec:
@@ -61,7 +50,7 @@ class PrqCodec:
     seed_dtype: torch.dtype
     seed_weights: int  # weights per group of seed columns
     seed_cols: int = 1  # seed columns per seed_weights weights
-    staged_prefill_required: bool = False  # no fused A4 kernel above 128 tokens
+
     default_codebook: str | None = None  # PRQ1 seed codebook
 
     def seed_columns(self, k: int) -> int:
@@ -80,15 +69,10 @@ class PrqCodec:
         group_size: int,
         w2_group_size: int,
         codebook: str | None = None,
-        w2s: bool = False,
-        static_input: bool = False,
     ):
         """The B12X `PackedSource` of routed experts in this format."""
         extra: dict[str, Any] = {}
-        if w2s:
-            extra["prq_w2s"] = True
-        if static_input:
-            extra["prq_static_input"] = True
+
         if self.b12x_codec != "p2":
             extra["prq_codec"] = self.b12x_codec
         if w2_group_size != group_size:
@@ -114,7 +98,6 @@ PRQ1 = PrqCodec(
     "prq1",
     torch.uint16,
     seed_weights=16,
-    staged_prefill_required=True,
     default_codebook="dual32",
 )
 PRQ3 = PrqCodec(
@@ -124,7 +107,6 @@ PRQ3 = PrqCodec(
     torch.int32,
     seed_weights=32,
     seed_cols=3,
-    staged_prefill_required=True,
 )
 PRQ_CODECS = {codec.quant_algo: codec for codec in (PRQ1, PRQ2, PRQ3)}
 PRQ_QUANT_ALGOS = tuple(PRQ_CODECS)
@@ -163,12 +145,6 @@ class PrqRecipe:
     group_size: int
     w2_group_size: int  # routed experts' FC2 scale group; group_size elsewhere
     codebook: str | None = None  # PRQ1 seed codebook
-
-    @property
-    def staged_prefill_required(self) -> bool:
-        """B12X runs PRQ1, PRQ3 and G256/G64/G32/G16 prefill above 128 tokens only in
-        the staged kernels."""
-        return self.codec.staged_prefill_required or self.group_size != 128
 
 
 def prq_recipe(recipe: dict[str, Any], prefix: str) -> PrqRecipe:
@@ -227,12 +203,6 @@ def prq_moe_layout(activation: MoEActivation) -> PrqMoELayout:
 # --------------------------------------------------------------------------
 
 
-def _decode_capacity(config) -> int:
-    from vllm.v1.attention.backend import max_decode_query_len
-
-    return config.scheduler_config.max_num_seqs * max_decode_query_len(config)
-
-
 def _pieces(rows: int, size: int):
     for start in range(0, rows, size):
         yield slice(start, start + size)
@@ -245,16 +215,6 @@ def _token_capacity(config) -> int:
         scheduler.max_num_batched_tokens,
         scheduler.max_num_scheduled_tokens or 0,
         *(config.compilation_config.cudagraph_capture_sizes or []),
-    )
-
-
-def _prefill_rows(config) -> int:
-    """The largest reachable call in rows: the token capacity, capped by what the
-    running sequences can hold (the profile run is capped the same way)."""
-    scheduler = config.scheduler_config
-    return min(
-        _token_capacity(config),
-        scheduler.max_num_seqs * config.model_config.max_model_len,
     )
 
 
@@ -390,9 +350,6 @@ def _aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     return tensor if tensor.data_ptr() % 16 == 0 else tensor.clone()
 
 
-_OPTIONAL_SCALARS = ("prefill_global", "input_scale", "weight_scale_2")
-
-
 def _register_scalar_buffer(layer, name: str, shape, loader, shards) -> None:
     """Register an optional CPU float32 scalar buffer (NaN = absent)."""
     layer.register_buffer(
@@ -401,8 +358,8 @@ def _register_scalar_buffer(layer, name: str, shape, loader, shards) -> None:
     buf = getattr(layer, name)
     buf.weight_loader = loader
     buf.dummy_weight_value = float("nan")
-    buf.w2s_loaded = set()
-    buf.w2s_shards = tuple(shards)
+    buf.prq_loaded = set()
+    buf.prq_shards = tuple(shards)
     buf.prq_name = name
 
 
@@ -422,43 +379,29 @@ def _store_scalar(param, loaded_weight, shard, index, name: str) -> None:
             f"PRQ {name}: projections of one GEMM have different {param.prq_name}"
         )
     current.copy_(value)
-    param.w2s_loaded.add((shard, index))
+    param.prq_loaded.add((shard, index))
 
 
-def _load_scalar(
-    param, name: str, *, kind: str = "prefill_global"
-) -> torch.Tensor | None:
-    """Return loaded optional scalar(s), or None if absent (or all-1 weight_scale_2)."""
-    if not param.w2s_loaded:
+def _load_scalar(param, name: str) -> torch.Tensor | None:
+    """Return loaded optional scalar(s), or None if absent."""
+    if not param.prq_loaded:
         if not bool(torch.isnan(param.data).all()):
             raise ValueError(
                 f"PRQ {name}: {param.prq_name} written without the PRQ weight loader"
             )
         return None
     indices = range(param.numel()) if param.dim() else [()]
-    if param.w2s_loaded != {(sh, i) for sh in param.w2s_shards for i in indices}:
+    if param.prq_loaded != {(sh, i) for sh in param.prq_shards for i in indices}:
         raise ValueError(
             f"PRQ {name}: {param.prq_name} must be given for every projection"
         )
-    values = param.data.reshape(-1).contiguous()
-    if kind == "input_scale":
-        if not bool((values == values[0]).all()):
-            raise ValueError(f"PRQ {name}: static input scales differ within the layer")
-        if not bool(torch.isfinite(1.0 / values[0])):
-            raise ValueError(f"PRQ {name}: 1 / input_scale is not a finite float32")
-        logger.info_once("PRQ static A4 input scales loaded (A4 rows only)")
-        return values[:1].clone()
-    if kind == "weight_scale_2":
-        return None if bool((values == 1).all()) else values
-    if param.prq_name.endswith("prefill_global"):
-        logger.info_once("PRQ W2-s prefill globals loaded (A4 rows only)")
-    return values
+    return param.data.reshape(-1).contiguous()
 
 
 def _copy_dense_scalar(param, loaded_weight, loaded_shard_id=None, *args, **kwargs):
     """Dense weight loader for replicated optional scalars."""
     if loaded_shard_id is None:
-        shards = param.w2s_shards
+        shards = param.prq_shards
     elif isinstance(loaded_shard_id, tuple):
         shards = loaded_shard_id
     else:
@@ -486,8 +429,7 @@ def _prq_linear_out_fake(x, bias, out, prefix) -> None:
 
 
 class PrqLinearRuntime:
-    """Prepared B12X PRQ dense matrix: an A16 plan for decode rows and an A4
-    plan for prefill rows, on the same packed weight."""
+    """A prepared B12X PRQ weight and its BF16 execution plan."""
 
     def __init__(
         self,
@@ -497,21 +439,14 @@ class PrqLinearRuntime:
         codec: PrqCodec = PRQ2,
         capacity: int,
         graph_sizes: tuple[int, ...],
-        decode_capacity: int,
         shared_expert: bool = False,
         codebook: str | None = None,
-        prefill_global: torch.Tensor | None = None,
-        input_scale: torch.Tensor | None = None,
         weight_scale_2: torch.Tensor | None = None,
     ):
         api = get_b12x_blockscaled()
         assert api is not None
         self.api = api
-        if weight_scale_2 is not None and prefill_global is not None:
-            raise ValueError(
-                "PRQ dense layers do not support weight_scale_2 together with "
-                "W2-s prefill globals yet"
-            )
+
         self.outputs, seed_k = seeds.shape
         self.k, self.device = codec.in_features(seed_k), seeds.device
         self.packed = api.pack_weight(
@@ -521,51 +456,25 @@ class PrqLinearRuntime:
             **({} if codebook is None else {"p1_codebook": codebook}),
             **(
                 {}
-                if prefill_global is None
-                else {"global_scale": prefill_global.to(seeds.device)}
-            ),
-            **(
-                {}
                 if weight_scale_2 is None
                 else {"weight_scale_2": weight_scale_2.to(seeds.device)}
             ),
         )
-        scale_kind = (
-            "w2s"
-            if prefill_global is not None
-            else "none"
-            if weight_scale_2 is None
-            else "multiplier"
+        self.plan = api.plan_regimes(
+            api.BlockscaledQuery(
+                recipe=self.packed.codec,
+                num_tokens=capacity + 1,
+                in_features=self.k,
+                padded_in_features=self.k,
+                out_features=self.packed.out_features,
+                activation_mode="a16",
+                activation_scale_available=False,
+                global_scale_kind="none" if weight_scale_2 is None else "multiplier",
+                output_mode="provided",
+                workspace_form="provided",
+            ),
+            exact_m=tuple(sorted(set(graph_sizes) | {1})),
         )
-        self.activation_scale = (
-            torch.ones(1, dtype=torch.float32, device=self.device)
-            if input_scale is None
-            else (1.0 / input_scale.to(self.device, torch.float32)).reshape(1)
-        )
-
-        def plan(mode, tokens, exact_m):
-            return api.plan_regimes(
-                api.BlockscaledQuery(
-                    recipe=self.packed.codec,
-                    num_tokens=tokens,
-                    in_features=self.k,
-                    padded_in_features=self.k,
-                    out_features=self.packed.out_features,
-                    activation_mode="quantized" if mode == "a4" else "a16",
-                    activation_scale_available=mode == "a4",
-                    global_scale_kind=scale_kind,
-                    output_mode="provided",
-                    workspace_form="provided",
-                ),
-                exact_m=exact_m,
-            )
-
-        self.decode_capacity = decode_capacity
-        exact = set(graph_sizes) | {1}
-        self.plans = {
-            True: plan("a16", decode_capacity + 1, tuple(sorted(exact))),
-            False: plan("a4", capacity, ()),
-        }
         self.capacity = capacity
         dev_ctx = (
             torch.accelerator.device_index(self.device.index)
@@ -573,30 +482,25 @@ class PrqLinearRuntime:
             else nullcontext()
         )
         with dev_ctx:
-            self.workspace_bytes = {
-                decode: max(
-                    api.workspace_size(c)
-                    for c in (getattr(p, "variants", None) or {0: p}).values()
-                )
-                for decode, p in self.plans.items()
-            }
+            variants = getattr(self.plan, "variants", None)
+            plans = variants.values() if variants else (self.plan,)
+            self.workspace_bytes = max(api.workspace_size(plan) for plan in plans)
 
         self.shared_workspace = (
-            _shared_expert_workspace(max(self.workspace_bytes.values()), self.device)
+            _shared_expert_workspace(self.workspace_bytes, self.device)
             if shared_expert
             else None
         )
 
-    def _run(self, x: torch.Tensor, bias, decode: bool, out) -> None:
+    def _run(self, x: torch.Tensor, bias, out) -> None:
         options: dict[str, Any] = {}
-        if size := self.workspace_bytes[decode]:
+        if size := self.workspace_bytes:
             workspace = self.shared_workspace
             if workspace is None:
                 workspace = _workspace_views((((size,), torch.uint8),), self.device)[0]
             options["workspace"] = workspace
-        if not decode:
-            options["activation_global_scale"] = self.activation_scale
-        self.api.mm(x, self.packed, out, plan=self.plans[decode], bias=bias, **options)
+
+        self.api.mm(x, self.packed, out, plan=self.plan, bias=bias, **options)
 
     def __call__(
         self,
@@ -614,13 +518,8 @@ class PrqLinearRuntime:
             return out
         source = x.reshape(-1, self.k)
         target = out.view(rows, self.outputs)
-        if rows <= self.decode_capacity:
-            self._run(_aligned_contiguous(source), bias, True, target)
-        else:
-            for piece in _pieces(rows, self.capacity):
-                self._run(
-                    _aligned_contiguous(source[piece]), bias, False, target[piece]
-                )
+        for piece in _pieces(rows, self.capacity):
+            self._run(_aligned_contiguous(source[piece]), bias, target[piece])
         return out
 
 
@@ -687,14 +586,13 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
                 ),
             )
         shards = tuple(getattr(layer, "shard_ids", (None,)))
-        for name in _OPTIONAL_SCALARS:
-            _register_scalar_buffer(layer, name, (), _copy_dense_scalar, shards)
+        _register_scalar_buffer(layer, "weight_scale_2", (), _copy_dense_scalar, shards)
         layer.weight_scale_2.prq_layer = self.prefix
         config = get_current_vllm_config()
         _check_parallel(config)
-        self.decode_capacity = _decode_capacity(config)
-        sizes = config.compilation_config.cudagraph_capture_sizes or ()
-        self.graph_sizes = tuple(m for m in sizes if m <= self.decode_capacity)
+        self.graph_sizes = tuple(
+            config.compilation_config.cudagraph_capture_sizes or ()
+        )
         # prq_linear_out finds the layer through the forward context, or without
         # one (a compiled multimodal encoder) by its prefix in this process.
         forward_context = config.compilation_config.static_forward_context
@@ -744,21 +642,13 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             capacity=_token_capacity(config),
             shared_expert=shared_expert,
             graph_sizes=self.graph_sizes,
-            decode_capacity=self.decode_capacity,
             codebook=self.recipe.codebook,
-            prefill_global=_load_scalar(
-                layer.prefill_global, f"{self.prefix}.prefill_global"
-            ),
-            input_scale=_load_scalar(
-                layer.input_scale, f"{self.prefix}.input_scale", kind="input_scale"
-            ),
             weight_scale_2=_load_scalar(
                 layer.weight_scale_2,
                 f"{self.prefix}.weight_scale_2",
-                kind="weight_scale_2",
             ),
         )
-        del layer.prefill_global, layer.input_scale, layer.weight_scale_2
+        del layer.weight_scale_2
         # The packed weight owns the storage; drop the loader parameters.
         del layer.weight, layer.weight_scale
         layer.register_buffer("prq2_seed_pairs", self.runtime.packed.values)
@@ -801,15 +691,7 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
 
 
 class PrqMoERuntime:
-    """Prepared B12X PRQ routed experts.
-
-    Both activation formats share the packed weights. A16 uses exact graph
-    sizes and power-of-two buckets for larger eager calls. A4 uses capacity
-    plans for short and long calls to avoid preparing new sessions. Prefill
-    chunks in `_STAGED_PREFILL_TOKENS` run the staged kernels where B12X
-    admits the shape."""
-
-    prefill_rows = 0  # the largest prefill call; 0: exact plans above 128 rows
+    """A16 routed experts with exact graph sizes and bucketed eager calls."""
 
     def __init__(
         self,
@@ -821,34 +703,25 @@ class PrqMoERuntime:
         recipe: PrqRecipe | None = None,
         layout: PrqMoELayout = PRQ_MOE_LAYOUTS[MoEActivation.RELU2_NO_MUL],
         graph_sizes: tuple[int, ...],
-        decode_capacity: int,
-        prefill_globals: tuple[torch.Tensor, torch.Tensor] | None = None,
-        input_scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+        capacity: int,
         weight_scales_2: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         recipe = recipe or PrqRecipe(PRQ2, 128, 128)
         moe = get_b12x_fused_moe()
         assert moe is not None
         self.moe = moe
-        self.codec, self.layout = recipe.codec, layout
-        self.staged_prefill_required = recipe.staged_prefill_required
+
         self.device = w13_seeds.device
         self.hidden = recipe.codec.in_features(w13_seeds.shape[2])
-        self.w2s = prefill_globals is not None
+
         self.graph_sizes = frozenset(graph_sizes)
-        self.decode_capacity = decode_capacity
-        self._pinned_executions: OrderedDict = OrderedDict()
-        self._executions: OrderedDict = OrderedDict()
-        self.prepared_calls = 0
+        self.capacity = capacity
+        self._executions: dict[tuple[int, int], tuple] = {}
         static = {}
-        if input_scales is not None:
-            static = {
-                "w13_input_scale": input_scales[0].to(self.device),
-                "w2_input_scale": input_scales[1].to(self.device),
-            }
+
         if weight_scales_2 is not None:
             # Per-expert weight scales (ModelOpt weight_scale_2), float32 [E].
-            static |= {
+            static = {
                 "w13_weight_scale_2": weight_scales_2[0].to(self.device),
                 "w2_weight_scale_2": weight_scales_2[1].to(self.device),
             }
@@ -857,113 +730,31 @@ class PrqMoERuntime:
             w13_scales=_aligned_contiguous(w13_scales),
             w2_seeds=_aligned_contiguous(w2_seeds),
             w2_scales=_aligned_contiguous(w2_scales),
-            # W2-s: per-expert FP32 prefill globals [E] (A4 only).
-            **(
-                {}
-                if prefill_globals is None
-                else {
-                    "w13_prefill_global": prefill_globals[0].to(self.device),
-                    "w2_prefill_global": prefill_globals[1].to(self.device),
-                }
-            ),
             **static,
         )
 
-        def prepare(a16_max_tokens):
-            plan = moe.plan_weights(
-                source=recipe.codec.moe_source(
-                    moe,
-                    recipe.group_size,
-                    recipe.w2_group_size,
-                    recipe.codebook,
-                    w2s=prefill_globals is not None,
-                    static_input=input_scales is not None,
-                ),
-                activation=moe.ActivationSpec(
-                    mode="a4",
-                    nonlinearity=layout.nonlinearity,
-                    io_dtype=torch.bfloat16,
-                    a16_max_tokens=a16_max_tokens,
-                ),
-                geometry=moe.MoEGeometry(
-                    num_experts=w13_seeds.shape[0],
-                    hidden_size=self.hidden,
-                    intermediate_size=w13_seeds.shape[1] // layout.w13_parts,
-                ),
-            )
-            return moe.prepare_weights(plan=plan, weights=weights)
-
-        self.experts = prepare(0)
-        self.decode_experts = prepare(decode_capacity)
-        for name in ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale"):
-            if (
-                getattr(self.decode_experts._impl, name).data_ptr()
-                != getattr(self.experts._impl, name).data_ptr()
-            ):
-                raise RuntimeError("PRQ A16 decode must share the A4 weights")
-
-    def _staged_geometry(self, top_k: int) -> bool:
-        """Whether B12X has staged prefill kernels for these experts (SM12x)."""
-        if torch.cuda.get_device_capability(self.device) not in ((12, 0), (12, 1)):
-            return False
-        from b12x.moe.fused_moe._tuning import _prq2_staged_prefill_geometry
-
-        geometry = self.experts.plan.geometry
-        return _prq2_staged_prefill_geometry(
-            geometry.num_experts, self.hidden, geometry.intermediate_size, top_k
+        # FlashInfer uses the row layout for G256. The inclusive A16 limit
+        # covers every call, including each chunk of an oversized input.
+        plan = moe.plan_weights(
+            source=recipe.codec.moe_source(
+                moe,
+                recipe.group_size,
+                recipe.w2_group_size,
+                recipe.codebook,
+            ),
+            activation=moe.ActivationSpec(
+                mode="a4",
+                nonlinearity=layout.nonlinearity,
+                io_dtype=torch.bfloat16,
+                a16_max_tokens=capacity,
+            ),
+            geometry=moe.MoEGeometry(
+                num_experts=w13_seeds.shape[0],
+                hidden_size=self.hidden,
+                intermediate_size=w13_seeds.shape[1] // layout.w13_parts,
+            ),
         )
-
-    def _prefill_chunk_limit(self, top_k: int) -> int:
-        from b12x.moe.fused_moe._impl import _dynamic_token_chunk_limit
-
-        geometry = self.experts.plan.geometry
-        limit = _dynamic_token_chunk_limit(
-            geometry.num_experts,
-            self.hidden,
-            geometry.intermediate_size,
-            top_k,
-            "nvfp4",
-        )
-        if self.layout.nonlinearity == "relu2":
-            limit = min(limit, _STAGED_PREFILL_TOKENS[1])
-        return limit
-
-    def check_long_prefill(self, top_k: int, max_rows: int) -> None:
-        """Fail at load, not at the first long prefill, when calls of up to
-        `max_rows` rows can exceed 128 and B12X has no A4 kernel above 128
-        tokens for these experts (PRQ1, PRQ3, G256/G64/G32/G16)."""
-        low, _ = _STAGED_PREFILL_TOKENS
-        if (
-            max_rows <= self.decode_capacity
-            or max_rows < low
-            or not self.staged_prefill_required
-        ):
-            return
-        group = self.experts.plan.source.prq2_group_size
-        if not self._staged_geometry(top_k):
-            raise ValueError(
-                f"{self.codec.quant_algo} with group_size {group}: prefill above "
-                "128 tokens needs a B12X staged geometry "
-                "(_prq2_staged_prefill_geometry) on SM12x"
-            )
-
-    def _staged_prefill_config(self, tokens: int, top_k: int):
-        low, high = _STAGED_PREFILL_TOKENS
-        # The staged override is ReLU2 only; for gated experts B12X picks its
-        # staged kernels itself.
-        if not low <= tokens <= high or self.layout.nonlinearity != "relu2":
-            return None
-        if not self._staged_geometry(top_k):
-            return None
-        return self.moe.MoeDecodeConfig(
-            backend="dynamic",
-            route_planner="internal",
-            max_active_clusters=None,
-            dynamic_tile_m=128,
-            dynamic_route_mode="grouped",
-            nvfp4_share_input=True,
-            nvfp4_materialize_intermediate=True,
-        )
+        self.experts = moe.prepare_weights(plan=plan, weights=weights)
 
     def _scratch_current(self, scratch) -> bool:
         """Whether `scratch` still views the current lane's workspace buffer."""
@@ -981,36 +772,17 @@ class PrqMoERuntime:
         fresh = _workspace_views(((t.shape, t.dtype) for t in scratch), self.device)
         return _storage(fresh) == _storage(scratch)
 
-    def _key(self, x, topk_ids, decode: bool) -> tuple[int, int, bool]:
-        """Execution key: (planned tokens, top_k, decode)."""
-        rows, top_k = x.shape[0], topk_ids.shape[1]
-        low, high = _STAGED_PREFILL_TOKENS
-        if not decode and rows < low:
-            rows = low - 1  # the fused A4 loop
-        elif not decode and rows <= high:
-            rows = max(rows, self._prefill_capacities(top_k)[1])  # the staged kernels
-        elif decode and rows not in self.graph_sizes:
-            warmed = [s for s in self.graph_sizes if rows <= s]
-            rows = (
-                min(warmed)
-                if warmed
-                else min(1 << (rows - 1).bit_length(), self.decode_capacity)
-            )
-        return (rows, top_k, decode)
-
-    def _prefill_capacities(self, top_k: int) -> tuple[int, int]:
-        low, high = _STAGED_PREFILL_TOKENS
-        return low - 1, min(self.prefill_rows, high, self._prefill_chunk_limit(top_k))
-
-    def _prepare(self, x, topk_ids, topk_weights, decode: bool):
+    def _prepare(self, x, topk_ids, topk_weights):
         from b12x.preparation import PreparationSession, PreparedCall
 
         moe = self.moe
-        key = self._key(x, topk_ids, decode)
-        pinned = decode or key[0] in self._prefill_capacities(key[1])
-        executions, capacity = (
-            (self._pinned_executions, None) if pinned else (self._executions, 3)
+        rows = x.shape[0]
+        tokens = min(
+            (size for size in self.graph_sizes if size >= rows),
+            default=min(1 << (rows - 1).bit_length(), self.capacity),
         )
+        key = (tokens, topk_ids.shape[1])
+        executions = self._executions
         cached = executions.get(key)
         if cached is not None and not self._scratch_current(cached[2]):
             if torch.cuda.is_current_stream_capturing():
@@ -1018,22 +790,17 @@ class PrqMoERuntime:
             executions.pop(key)[0].close()
             cached = None
         if cached is not None:
-            if capacity is not None:
-                executions.move_to_end(key)
             return cached
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(f"PRQ graph capture of {key} requires an eager call")
-        self.prepared_calls += 1
-        override = None if decode else self._staged_prefill_config(*key[:2])
+
         plan = moe.plan_execution(
-            experts=self.decode_experts if decode else self.experts,
+            experts=self.experts,
             capacity=moe.ExecutionCapacity(max_tokens=key[0], top_k=key[1]),
             invocation={"fast_math": False},
-            routing=moe.RoutingSpec(deterministic_output=key[0] > 1 and not decode),
-            override=override,
+            routing=moe.RoutingSpec(deterministic_output=False),
         )
-        if capacity is not None and len(executions) == capacity:
-            executions.popitem(last=False)[1][0].close()
+
         prepared_scratch = None
 
         def prepare_call(state):
@@ -1053,8 +820,7 @@ class PrqMoERuntime:
             binding = state.bind(
                 a=a, topk_ids=ids, topk_weights=weights, output=output, scratch=scratch
             )
-            if override is not None and state.config.to_dict() != override.to_dict():
-                raise RuntimeError("PRQ prefill selected a different B12X config")
+
             return PreparedCall(
                 run=lambda: state.run(binding), output=output, owners=(scratch, binding)
             )
@@ -1081,29 +847,19 @@ class PrqMoERuntime:
                 for runtime in list(state["runtimes"]):
                     runtime._drop_stale()
         if executions.get(key) is not entry:
-            return self._prepare(x, topk_ids, topk_weights, decode)
+            return self._prepare(x, topk_ids, topk_weights)
         return entry
 
     def _drop_stale(self) -> None:
-        """Close executions viewing a replaced buffer and re-warm graph decode
-        and <=128-row short prefill plans on the new buffer."""
-        short = _STAGED_PREFILL_TOKENS[0] - 1
-        rewarm_short = []
-        rewarm_graphs = []
-        for executions in (self._pinned_executions, self._executions):
-            for key, entry in list(executions.items()):
-                if not self._scratch_current(entry[2]):
-                    executions.pop(key)[0].close()
-                    if executions is not self._pinned_executions:
-                        continue
-                    if not key[2] and key[0] == short:
-                        rewarm_short.append(key[1])
-                    elif key[2] and key[0] in self.graph_sizes:
-                        rewarm_graphs.append((key[0], key[1]))
-        for tokens, top_k in rewarm_graphs:
-            self._run(*self._inputs(tokens, top_k), True)
-        for top_k in rewarm_short:
-            self._warm_short_prefill(top_k)
+        """Release stale workspace views and prepare graph sizes again."""
+        rewarm = []
+        for key, entry in list(self._executions.items()):
+            if not self._scratch_current(entry[2]):
+                self._executions.pop(key)[0].close()
+                if key[0] in self.graph_sizes:
+                    rewarm.append(key)
+        for tokens, top_k in rewarm:
+            self._run(*self._inputs(tokens, top_k))
 
     def _inputs(self, tokens: int, top_k: int):
         experts = self.experts.plan.geometry.num_experts
@@ -1114,29 +870,21 @@ class PrqMoERuntime:
         )
         return x, weights, (ids % experts).reshape(tokens, top_k)
 
-    def _warm_short_prefill(self, top_k: int) -> None:
-        x, weights, ids = self._inputs(1, top_k)
-        self._prepare(x, ids, weights, decode=False)
-
     def warmup(self, top_k: int) -> None:
-        """Prepare decode graph sizes and the short prefill plan during b12x
-        warm-up (after the profile run sizes the shared workspace)."""
+        """Prepare graph sizes after profiling sizes the workspace."""
         for tokens in sorted(self.graph_sizes):
-            self._run(*self._inputs(tokens, top_k), True)
-        if self.prefill_rows:
-            self._warm_short_prefill(top_k)
+            self._run(*self._inputs(tokens, top_k))
 
     def close(self) -> None:
-        entries = (*self._executions.values(), *self._pinned_executions.values())
-        self._executions.clear()
-        self._pinned_executions.clear()
+        entries = self._executions
+        self._executions = {}
         with ExitStack() as stack:
-            for session, _, _ in entries:
+            for session, _, _ in entries.values():
                 stack.callback(session.close)
 
-    def _run(self, x, topk_weights, topk_ids, decode: bool) -> torch.Tensor:
+    def _run(self, x, topk_weights, topk_ids) -> torch.Tensor:
         capturing = torch.cuda.is_current_stream_capturing()
-        session, execution, scratch = self._prepare(x, topk_ids, topk_weights, decode)
+        session, execution, scratch = self._prepare(x, topk_ids, topk_weights)
         output = torch.empty_like(x)
         with session.capture() if capturing else nullcontext():
             binding = self.moe.bind(
@@ -1163,15 +911,13 @@ class PrqMoERuntime:
         if topk_weights.dtype != torch.float32:
             topk_weights = topk_weights.float()
         topk_weights = topk_weights.contiguous()
-        if rows <= self.decode_capacity:
-            return self._run(x, topk_weights, topk_ids, True)
-        limit = self._prefill_chunk_limit(topk_ids.shape[1])
-        if rows <= limit:
-            return self._run(x, topk_weights, topk_ids, False)
+        if rows <= self.capacity:
+            return self._run(x, topk_weights, topk_ids)
+
         return torch.cat(
             [
-                self._run(x[r], topk_weights[r], topk_ids[r], False)
-                for r in _pieces(rows, limit)
+                self._run(x[r], topk_weights[r], topk_ids[r])
+                for r in _pieces(rows, self.capacity)
             ]
         )
 
@@ -1281,22 +1027,21 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
             # reports the parameter name, not the expert, as loaded.
             getattr(layer, name).prq_loaded = set()
         fc1_shards = tuple(s for s in self.layout.shard_ids if s != "w2")
-        for suffix in _OPTIONAL_SCALARS:
-            for prefix, shards in (("w13", fc1_shards), ("w2", ("w2",))):
-                _register_scalar_buffer(
-                    layer,
-                    f"{prefix}_{suffix}",
-                    (num_experts,),
-                    self.prefill_global_loader,
-                    shards,
-                )
+        for prefix, shards in (("w13", fc1_shards), ("w2", ("w2",))):
+            _register_scalar_buffer(
+                layer,
+                f"{prefix}_weight_scale_2",
+                (num_experts,),
+                self.weight_scale_2_loader,
+                shards,
+            )
         config = get_current_vllm_config()
         _check_parallel(config)
         if getattr(config, "lora_config", None) is not None:
             raise ValueError("PRQ routed experts do not support LoRA")
-        self.decode_capacity = _decode_capacity(config)
-        sizes = config.compilation_config.cudagraph_capture_sizes or ()
-        self.graph_sizes = tuple(m for m in sizes if m <= self.decode_capacity)
+        self.graph_sizes = tuple(
+            config.compilation_config.cudagraph_capture_sizes or ()
+        )
         layer._prq_no_reload = _PrqNoReload()
 
     def weight_loader(
@@ -1353,7 +1098,7 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         param.prq_loaded.add((expert_id, shard_id))
         return True if return_success else None
 
-    def prefill_global_loader(
+    def weight_scale_2_loader(
         self,
         param,
         loaded_weight,
@@ -1362,8 +1107,7 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         expert_id,
         return_success=False,
     ):
-        """One expert projection's W2-s prefill global (float32 scalar). Gated
-        experts run one FC1 global: gate and up must carry the same value."""
+        """Load one per-expert weight multiplier."""
         if not 0 <= expert_id < param.shape[0]:
             raise ValueError(f"invalid PRQ expert index: {expert_id}")
         _store_scalar(param, loaded_weight, shard_id, expert_id, weight_name)
@@ -1372,19 +1116,16 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
     def get_fused_moe_quant_config(self, layer):
         return None
 
-    def _pop_optional_pair(self, layer, suffix: str):
-        kind = "input_scale" if suffix == "input_scale" else "prefill_global"
-        n13, n2 = f"w13_{suffix}", f"w2_{suffix}"
-        v13 = _load_scalar(getattr(layer, n13), f"{self.prefix}.{n13}", kind=kind)
-        v2 = _load_scalar(getattr(layer, n2), f"{self.prefix}.{n2}", kind=kind)
-        delattr(layer, n13)
-        delattr(layer, n2)
-        if (v13 is None) != (v2 is None):
-            raise ValueError(f"PRQ {self.prefix}: {suffix} for FC1 or FC2 only")
+    def _pop_weight_scales(self, layer):
+        v13 = _load_scalar(
+            layer.w13_weight_scale_2, f"{self.prefix}.w13_weight_scale_2"
+        )
+        v2 = _load_scalar(layer.w2_weight_scale_2, f"{self.prefix}.w2_weight_scale_2")
+        del layer.w13_weight_scale_2, layer.w2_weight_scale_2
+        if v13 is None and v2 is None:
+            return None
         if v13 is None or v2 is None:
-            return None
-        if suffix == "weight_scale_2" and bool((v13 == 1).all() and (v2 == 1).all()):
-            return None
+            raise ValueError(f"PRQ {self.prefix}: weight_scale_2 for FC1 or FC2 only")
         return v13, v2
 
     def _check_coverage(self, layer) -> None:
@@ -1418,16 +1159,10 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
             recipe=self.recipe,
             layout=self.layout,
             graph_sizes=self.graph_sizes,
-            decode_capacity=self.decode_capacity,
-            prefill_globals=self._pop_optional_pair(layer, "prefill_global"),
-            input_scales=self._pop_optional_pair(layer, "input_scale"),
-            weight_scales_2=self._pop_optional_pair(layer, "weight_scale_2"),
+            capacity=_token_capacity(get_current_vllm_config()),
+            weight_scales_2=self._pop_weight_scales(layer),
         )
-        config = get_current_vllm_config()
-        self.runtime.prefill_rows = _prefill_rows(config)
-        self.runtime.check_long_prefill(
-            self.moe.experts_per_token, self.runtime.prefill_rows
-        )
+
         prepared = self.runtime.experts._impl.representation_for("nvfp4")
         # The prepared representation owns (or aliases) the storage; replace the
         # loader parameters with it.
@@ -1442,9 +1177,7 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
     def get_b12x_warmup_unit(
         self, layer, token_counts: tuple[int, ...], output_dtype: torch.dtype
     ) -> B12xWarmupUnit:
-        """One decode execution per graph size and the short prefill plan, on
-        the workspace that the profile run sized (a load-time warm-up would be
-        closed and prepared again when the profile run grows it)."""
+        """Prepare graph executions after the profile run sizes the workspace."""
         runtime = self.runtime
         return B12xWarmupUnit(
             name="PRQ routed experts",
