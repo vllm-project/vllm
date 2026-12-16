@@ -9,7 +9,12 @@ from typing import Any, TypeVar, cast, overload
 
 import msgspec
 
-from vllm.lora.load_event import LoRALoadEvent, LoRALoadTiming
+from vllm.lora.load_event import (
+    MAX_PENDING_LOAD_TIMINGS,
+    LoRALoadEvent,
+    LoRALoadTiming,
+    PendingLoRALoadEvent,
+)
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
 from vllm.v1.engine.utils import EngineZmqAddresses
@@ -29,7 +34,7 @@ def _engine_core(cls: type[_EngineCoreT]) -> _EngineCoreT: ...
 def _engine_core(cls: type[EngineCore] = EngineCore) -> EngineCore:
     """The engine core state the LoRA event methods use, without a model."""
     engine_core = object.__new__(cls)
-    engine_core._pending_lora_load_event = None
+    engine_core._pending_lora_load_event = PendingLoRALoadEvent()
     engine_core._lora_load_event = None
     engine_core._num_stale_lora_snapshots = 0
     engine_core.batch_queue = deque()
@@ -66,6 +71,27 @@ def test_pending_event_keeps_latest_snapshot_and_every_timing():
             LoRALoadTiming("beta", "activate", 0.1),
         ],
     )
+    assert engine_core.take_pending_lora_load_event() is None
+
+
+def test_pending_event_bounds_accumulated_timings():
+    engine_core = _engine_core()
+    total = MAX_PENDING_LOAD_TIMINGS + 10
+    for i in range(total):
+        engine_core._publish_lora_load_event(
+            LoRALoadEvent(
+                gpu_adapters=[f"adapter-{i}"],
+                cpu_adapters=[f"adapter-{i}"],
+                load_times=[LoRALoadTiming(f"adapter-{i}", "load", 0.1)],
+            )
+        )
+
+    event = engine_core.take_pending_lora_load_event()
+    assert event is not None
+    assert event.gpu_adapters == [f"adapter-{total - 1}"]
+    assert len(event.load_times) == MAX_PENDING_LOAD_TIMINGS
+    assert event.load_times[0].adapter_name == "adapter-10"
+    assert event.load_times[-1].adapter_name == f"adapter-{total - 1}"
     assert engine_core.take_pending_lora_load_event() is None
 
 

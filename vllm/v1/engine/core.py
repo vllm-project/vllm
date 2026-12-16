@@ -40,7 +40,7 @@ from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
-from vllm.lora.load_event import LoRALoadEvent
+from vllm.lora.load_event import LoRALoadEvent, PendingLoRALoadEvent
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.cache import (
     MultiModalCacheMissError,
@@ -285,7 +285,7 @@ class EngineCore:
         self._idle_state_callbacks: list[Callable] = []
 
         # In-process frontend only; EngineCoreProc sends to its clients instead.
-        self._pending_lora_load_event: LoRALoadEvent | None = None
+        self._pending_lora_load_event = PendingLoRALoadEvent()
         # The last LoRA snapshot sent, and how many of the queued batches took
         # their snapshot before a later adapter RPC took that one.
         self._lora_load_event: LoRALoadEvent | None = None
@@ -734,16 +734,10 @@ class EngineCore:
     def _send_lora_load_event(self, event: LoRALoadEvent) -> None:
         """Hold the event for the in-process frontend's next output. Snapshots
         replace each other; their timings accumulate."""
-        if self._pending_lora_load_event is not None:
-            event = msgspec.structs.replace(
-                event,
-                load_times=self._pending_lora_load_event.load_times + event.load_times,
-            )
-        self._pending_lora_load_event = event
+        self._pending_lora_load_event.update(event)
 
     def take_pending_lora_load_event(self) -> LoRALoadEvent | None:
-        event, self._pending_lora_load_event = self._pending_lora_load_event, None
-        return event
+        return self._pending_lora_load_event.take()
 
     def _should_throttle_prefills(self) -> bool:
         """Whether to defer prefills this step, to run them every Nth step.

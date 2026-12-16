@@ -12,7 +12,14 @@ from vllm.config import VllmConfig
 from vllm.config.lora import LoRAConfig
 from vllm.exceptions import LoRAAdapterNotFoundError
 from vllm.logger import init_logger
-from vllm.lora.load_event import LoRALoadEvent, LoRALoadTiming, LoRATransition
+from vllm.lora.load_event import (
+    MAX_PENDING_LOAD_TIMINGS as MAX_PENDING_LOAD_TIMINGS,
+)
+from vllm.lora.load_event import (
+    LoRALoadEvent,
+    LoRALoadTiming,
+    LoRATransition,
+)
 from vllm.lora.lora_model import LoRAModel
 from vllm.lora.model_manager import (
     LoRALoadedState,
@@ -26,8 +33,6 @@ from vllm.lora.utils import get_adapter_absolute_path
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 logger = init_logger(__name__)
-
-MAX_PENDING_LOAD_TIMINGS = 1024
 
 
 class WorkerLoRAManager:
