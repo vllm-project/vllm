@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Worker-owned FlashInfer ReplaySSM state and request lifecycle."""
+"""Worker-owned ReplaySSM state and request lifecycle."""
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -217,8 +217,9 @@ def _postprocess_replayssm_kernel(
     block_table = tl.load(block_table_ptrs + group_idx).to(tl.pointer_type(tl.int32))
     # Request trackers have a single writer per group. Paged trackers must
     # be committed to every layer's page.
-    first_layer = group_idx if REQUEST_SLOTS else tl.load(layer_offsets + group_idx)
-    group_layers = 1 if REQUEST_SLOTS else tl.load(num_layers + group_idx)
+    first_tracker = group_idx if REQUEST_SLOTS else tl.load(layer_offsets + group_idx)
+    group_layers = tl.load(num_layers + group_idx)
+    num_trackers = 1 if REQUEST_SLOTS else group_layers
     src_slots = tl.load(src_slots_ptrs + group_idx).to(tl.pointer_type(tl.int32))
     dst_slots = tl.load(dst_slots_ptrs + group_idx).to(tl.pointer_type(tl.int32))
     block_table_stride_req = tl.load(block_table_strides + group_idx)
@@ -296,7 +297,7 @@ def _postprocess_replayssm_kernel(
                 tl.where(materialize, dst_slot, PAD_SLOT_ID),
             )
     if prefilling:
-        if MATERIALIZE_PREFIXES:
+        if MATERIALIZE_PREFIXES and not REQUEST_SLOTS:
             first_col = computed_before // MAMBA_BLOCK_SIZE
             last_col = tl.maximum(
                 (computed_after + MAMBA_BLOCK_SIZE - 1) // MAMBA_BLOCK_SIZE - 1,
@@ -311,20 +312,20 @@ def _postprocess_replayssm_kernel(
                 _store_trackers(
                     tracker_ptrs,
                     tracker_slot_strides,
-                    first_layer,
-                    group_layers,
+                    first_tracker,
+                    num_trackers,
                     prefill_slot,
                     0,
                     0,
                     prefill_slot != PAD_SLOT_ID,
                 )
         else:
-            # Mode none has one live column, regardless of the prompt length.
+            # A prefill leaves no pending replay in the request slot.
             _store_trackers(
                 tracker_ptrs,
                 tracker_slot_strides,
-                first_layer,
-                group_layers,
+                first_tracker,
+                num_trackers,
                 tracker_slot,
                 0,
                 0,
@@ -335,7 +336,7 @@ def _postprocess_replayssm_kernel(
             tl.store(plan_flush_count + batch_idx, 0, mask=writes_plan)
     elif valid_live:
         live_row = _tracker_row(
-            tracker_ptrs, tracker_slot_strides, first_layer, tracker_slot
+            tracker_ptrs, tracker_slot_strides, first_tracker, tracker_slot
         )
         old_start = tl.load(live_row)
         old_committed = tl.load(live_row + 1)
@@ -346,17 +347,6 @@ def _postprocess_replayssm_kernel(
             old_start,
         )
         next_committed = tl.where(checkpointed, accepted, old_committed + accepted)
-        _store_trackers(
-            tracker_ptrs,
-            tracker_slot_strides,
-            first_layer,
-            group_layers,
-            tracker_slot,
-            next_start,
-            next_committed,
-            valid_live,
-        )
-
         if wants_materialize:
             tl.store(plan_ring_start + batch_idx, next_start, mask=writes_plan)
             tl.store(
@@ -365,19 +355,34 @@ def _postprocess_replayssm_kernel(
                 mask=writes_plan,
             )
 
-    # The published destination is canonical and therefore has no live replay.
-    # When dst_slot aliases live_slot, these stores intentionally supersede the
-    # live tracker update above: the newly published snapshot is canonical.
-    _store_trackers(
-        tracker_ptrs,
-        tracker_slot_strides,
-        first_layer,
-        group_layers,
-        dst_slot,
-        0,
-        0,
-        materialize,
-    )
+        if REQUEST_SLOTS and MATERIALIZE_PREFIXES:
+            # Only an in-place snapshot replaces the live checkpoint.
+            in_place = materialize & (dst_slot == live_slot)
+            next_start = tl.where(in_place, 0, next_start)
+            next_committed = tl.where(in_place, 0, next_committed)
+        _store_trackers(
+            tracker_ptrs,
+            tracker_slot_strides,
+            first_tracker,
+            num_trackers,
+            tracker_slot,
+            next_start,
+            next_committed,
+            valid_live,
+        )
+
+    if MATERIALIZE_PREFIXES and not REQUEST_SLOTS:
+        # A published page has no live replay, even if it aliases the source.
+        _store_trackers(
+            tracker_ptrs,
+            tracker_slot_strides,
+            first_tracker,
+            num_trackers,
+            dst_slot,
+            0,
+            0,
+            materialize,
+        )
 
 
 @triton.jit(do_not_specialize=["num_reqs"])
@@ -436,8 +441,8 @@ class ReplaySSMModelContext:
     ring_buffer_len: int
     request_slots: bool
     materialize_prefixes: bool
-    # Publishes all canonical prefix states in one launch; takes num_reqs.
-    materialize: Callable[[int], None] | None
+    # Publish all layers in one launch, optionally addressing rings by request.
+    materialize: Callable[[int, torch.Tensor | None], None] | None
 
     @classmethod
     def create(
@@ -455,8 +460,6 @@ class ReplaySSMModelContext:
             "ReplaySSM trackers require equal Mamba cache specs"
         )
         request_slots = first.request_replay_buffers is not None
-        if request_slots and materialize_prefixes:
-            raise ValueError("GDN request-slot replay cannot materialize prefixes")
 
         def geometry(mixer: MambaBase):
             states = (*mixer.kv_cache[1:], *(mixer.request_replay_buffers or ()))
@@ -505,7 +508,9 @@ class ReplaySSMModelContext:
         # Equal specs mean one layer type, which checks its layers' page layout
         # and supplies the launch.
         materialize = (
-            None if request_slots else first.make_replayssm_materializer(mixers, plan)
+            first.make_replayssm_materializer(mixers, plan)
+            if materialize_prefixes or not request_slots
+            else None
         )
         layer_offsets = [0]
         for group, _, _ in grouped:
@@ -570,8 +575,8 @@ class ReplaySSMModelContext:
 
         Run after the align pre-copy, which copies continuing slots' pages.
         """
-        assert not self.request_slots
-        if num_reqs == 0:
+        # Request trackers are reset on admission and survive page migration.
+        if self.request_slots or num_reqs == 0:
             return
         _reset_new_replayssm_slots_kernel[(num_reqs, len(self.block_tables))](
             idx_mapping,
@@ -643,7 +648,7 @@ class ReplaySSMModelContext:
             BLOCK_SIZE=triton.next_power_of_2(self.max_num_reqs),
         )
         assert self.materialize is not None
-        self.materialize(num_reqs)
+        self.materialize(num_reqs, idx_mapping)
 
 
 def _cuda_i64_ptrs(tensors: list[torch.Tensor]) -> torch.Tensor:

@@ -121,6 +121,22 @@ def test_qwen4_training_extraction_source(
             resolve_aux_hidden_state_source(spec)
 
 
+def test_qwen4_exp_replayssm_keeps_gdn_and_ple_page_layout(tmp_path) -> None:
+    Qwen4ExpConfig(
+        architectures=["Qwen4ExpForConditionalGeneration"],
+        text_config=_text_config().to_dict(),
+    ).save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(str(tmp_path), skip_tokenizer_init=True)
+    )
+    baseline = Qwen4ExpForCausalLM.get_mamba_specs_from_config(config)
+    config.cache_config.use_replayssm = True
+    gdn, ple = Qwen4ExpForCausalLM.get_mamba_specs_from_config(config)
+    assert (gdn, ple) == baseline
+    assert len(gdn.shapes) == len(gdn.dtypes) == 2
+    assert len(ple.shapes) == len(ple.dtypes) == 1
+
+
 def test_moe_sp_rejects_pipeline_parallel() -> None:
     """Automatic MoE SP must validate HC topology even without --enable-hc-sp."""
     config = SimpleNamespace(
