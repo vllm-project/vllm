@@ -10,7 +10,15 @@ class WeightTransferConfig:
     """Configuration for weight transfer during RL training."""
 
     backend: (
-        Literal["nccl", "ipc", "sparse_nccl", "sparse_disk", "sharded_rdt", "nccl_m2n"]
+        Literal[
+            "nccl",
+            "ipc",
+            "sparse_nccl",
+            "sparse_disk",
+            "sharded_rdt",
+            "nccl_m2n",
+            "inproc",
+        ]
         | str
     ) = "nccl"
     """The backend to use for weight transfer. Validated against the

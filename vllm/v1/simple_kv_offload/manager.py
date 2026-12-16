@@ -54,7 +54,7 @@ from vllm.v1.simple_kv_offload.metrics import (
     MetricName,
     SimpleCPUOffloadStats,
 )
-from vllm.v1.simple_kv_offload.sizing import gpu_total_bytes, num_offload_blocks
+from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -169,6 +169,9 @@ class SimpleCPUOffloadScheduler:
         self.cp_world_size = dcp_world_size
         self.block_size = scheduler_block_size
         self.hash_block_size = hash_block_size
+        self._sparse_retention = (
+            vllm_config.cache_config.prefix_cache_retention_interval is not None
+        )
         assert self.block_size % self.hash_block_size == 0
         # Derive a CPU KVCacheConfig from the GPU config and build a coordinator
         assert kv_cache_config is not None
@@ -213,7 +216,6 @@ class SimpleCPUOffloadScheduler:
             dcp_world_size=dcp_world_size,
             scheduler_block_size=self.block_size,
             hash_block_size=self.hash_block_size,
-            allow_partial_hash_hits=not lazy_offload,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
         self.group_block_sizes = self.cpu_coordinator.group_block_sizes
@@ -281,25 +283,14 @@ class SimpleCPUOffloadScheduler:
         cpu_capacity_bytes: int,
         num_cpu_blocks: int | None = None,
     ) -> "KVCacheConfig":
-        """Derive a CPU KVCacheConfig from the GPU config.
-        Same kv_cache_groups, num_blocks scaled by CPU/GPU memory ratio.
+        """Derive the CPU block pool's KVCacheConfig from the GPU config: the
+        same kv_cache_groups, and as many blocks as the capacity holds for the
+        pipeline stage with the largest blocks.
 
-        An explicit `num_cpu_blocks` is checked against local capacity."""
-        # Import here to avoid potential circular imports
-        from vllm.v1.kv_cache_interface import KVCacheTensor
-
-        assert len(gpu_config.kv_cache_tensors) > 0
-
-        num_gpu_blocks = gpu_config.num_blocks
-        local_capacity = (
-            num_gpu_blocks * cpu_capacity_bytes // gpu_total_bytes(gpu_config)
-        )
+        An explicit `num_cpu_blocks` is checked against that capacity."""
+        local_capacity = cpu_capacity_bytes // gpu_config.max_stage_bytes_per_block
         if num_cpu_blocks is None:
-            num_cpu_blocks = num_offload_blocks(
-                gpu_config,
-                cpu_capacity_bytes,
-                gpu_total_bytes(gpu_config) // num_gpu_blocks,
-            )
+            num_cpu_blocks = num_offload_blocks(gpu_config, cpu_capacity_bytes)
         elif (
             type(num_cpu_blocks) is not int or not 0 < num_cpu_blocks <= local_capacity
         ):
@@ -307,23 +298,7 @@ class SimpleCPUOffloadScheduler:
                 f"num_cpu_blocks={num_cpu_blocks!r} must be between 1 and "
                 f"local offload capacity {local_capacity}"
             )
-        # Create CPU kv_cache_tensors mirroring GPU by scaling size proportionally.
-        cpu_tensors = [
-            KVCacheTensor(
-                size=t.size // num_gpu_blocks * num_cpu_blocks,
-                layers=list(t.layers),
-                layer_stride=t.layer_stride,
-                block_stride=t.block_stride,
-                offset=t.offset,
-            )
-            for t in gpu_config.kv_cache_tensors
-        ]
-
-        return replace(
-            gpu_config,
-            num_blocks=num_cpu_blocks,
-            kv_cache_tensors=cpu_tensors,
-        )
+        return replace(gpu_config, num_blocks=num_cpu_blocks)
 
     @staticmethod
     def _estimate_lazy_target_blocks(
@@ -407,9 +382,18 @@ class SimpleCPUOffloadScheduler:
         max_hit_len = request.num_tokens - 1 - num_computed_tokens
         if max_hit_len <= 0:
             return 0, False
-        cpu_hit_blocks, hit_length, _ = self.cpu_coordinator.find_longest_cache_hit(
-            remaining_hashes, max_hit_len
+        cpu_hit_blocks, hit_length, num_uncached = (
+            self.cpu_coordinator.find_longest_cache_hit(remaining_hashes, max_hit_len)
         )
+        # Pin the junction where a sparse group cut the CPU hit, matching local
+        # lookup so recomputation retains and offloads state at the fork point.
+        junction = num_computed_tokens + hit_length + num_uncached
+        if (
+            num_uncached
+            and self._sparse_retention
+            and junction > request.shared_prefix_boundary
+        ):
+            request.shared_prefix_boundary = junction
 
         if hit_length > 0:
             pin_blocks = [
@@ -1203,7 +1187,7 @@ class SimpleCPUOffloadScheduler:
                             extra_keys=to_event_extra_keys(extra_keys and [extra_keys]),
                             group_idx=group_idx,
                             kv_cache_spec_kind=get_kv_cache_kind(
-                                group.manager_config, group.distinct_specs
+                                group.manager_config, group.kv_cache_specs.values()
                             ).value,
                             kv_cache_spec_sliding_window=getattr(
                                 group.manager_config.params, "sliding_window", None

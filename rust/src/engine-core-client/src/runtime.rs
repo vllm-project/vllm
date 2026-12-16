@@ -3,8 +3,8 @@
 
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{OnceLock, mpsc};
 
 use tokio::runtime::Runtime;
 
@@ -18,8 +18,38 @@ impl Drop for BackgroundShutdownRuntime {
     fn drop(&mut self) {
         // Safety: The runtime is only dropped once here.
         let runtime = unsafe { ManuallyDrop::take(&mut self.0) };
-        runtime.shutdown_background();
+        shutdown_in_background(runtime);
     }
+}
+
+/// Shut `runtime` down on a dedicated thread that joins its worker threads.
+///
+/// [`Runtime::shutdown_background`] detaches worker threads that are exiting at that
+/// moment, and glibc's `pthread_detach` can read the thread descriptor after the exiting
+/// thread has freed it and its stack has been unmapped, crashing the process with SIGSEGV.
+/// Dropping the runtime on a thread that never exits joins every worker instead.
+fn shutdown_in_background(runtime: Runtime) {
+    static REAPER: OnceLock<Option<mpsc::Sender<Runtime>>> = OnceLock::new();
+
+    let reaper = REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Runtime>();
+        std::thread::Builder::new()
+            .name("vllm-runtime-reaper".to_string())
+            .spawn(move || rx.into_iter().for_each(drop))
+            .ok()
+            .map(|_| tx)
+    });
+
+    // Fall back to detaching the workers if the reaper thread could not be spawned or
+    // has died.
+    let runtime = match reaper {
+        Some(tx) => match tx.send(runtime) {
+            Ok(()) => return,
+            Err(mpsc::SendError(runtime)) => runtime,
+        },
+        None => runtime,
+    };
+    runtime.shutdown_background();
 }
 
 impl Deref for BackgroundShutdownRuntime {

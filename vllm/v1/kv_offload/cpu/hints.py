@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
+from dataclasses import dataclass, field
+
+from vllm.logger import init_logger
+from vllm.v1.kv_hints import KvHintsEnvelope
+
+logger = init_logger(__name__)
+
+KV_HINTS_PROTOCOL_VERSION = "0.1"
+SUPPORTED_ACTION_MAJOR_VERSION = "1"
+RETAIN_ACTION_TYPE = "cpu.retain"
+RELEASE_ACTION_TYPE = "cpu.release"
+INVALIDATE_ACTION_TYPE = "cpu.invalidate"
+
+DEFAULT_RETENTION_TTL_S = 300.0
+MAX_RETENTION_TTL_S = 3600.0
+MAX_LEASE_ID_LEN = 256
+
+# Outcomes of `vllm:kv_offload_hint_actions`.
+OUTCOME_APPLIED = "applied"
+OUTCOME_IGNORED = "ignored"
+OUTCOME_REJECTED = "rejected"
+
+# Label of an action type this tier does not know. Caller-provided text never
+# becomes a metric label.
+UNKNOWN_ACTION_TYPE = "cpu.unknown"
+
+_KNOWN_ACTION_TYPES = frozenset(
+    {RETAIN_ACTION_TYPE, RELEASE_ACTION_TYPE, INVALIDATE_ACTION_TYPE}
+)
+
+
+def _outcome_action_type(action_type: str) -> str:
+    """Return the bounded `action_type` label of an action."""
+    return action_type if action_type in _KNOWN_ACTION_TYPES else UNKNOWN_ACTION_TYPE
+
+
+@dataclass(slots=True)
+class CPUActions:
+    releases: list[str] = field(default_factory=list)
+    # Leases whose keys are dropped from the cache, besides being released.
+    invalidations: list[str] = field(default_factory=list)
+    # lease_id -> ttl_s, granted when the request finishes.
+    retains: dict[str, float] = field(default_factory=dict)
+    # Whether the keys the request stored are dropped when it finishes.
+    invalidate_request: bool = False
+    # (action_type, outcome) -> count.
+    outcomes: dict[tuple[str, str], int] = field(default_factory=dict)
+
+    def record(self, action_type: str, outcome: str) -> None:
+        key = (_outcome_action_type(action_type), outcome)
+        self.outcomes[key] = self.outcomes.get(key, 0) + 1
+
+
+def parse_cpu_actions(envelope: KvHintsEnvelope, session_id: str | None) -> CPUActions:
+    """Parse the `cpu.*` actions of an envelope; invalid actions are skipped.
+
+    A `cpu.retain` or `cpu.release` without a `lease_id` in its payload falls
+    back to `session_id`, and is skipped when neither names a lease. An
+    invalidate still needs an explicit `lease_id` or `scope`. A release or
+    invalidate drops earlier retains of its lease.
+    """
+    actions = CPUActions()
+    if envelope.protocol_version != KV_HINTS_PROTOCOL_VERSION:
+        logger.debug("Ignoring KV hints with an unsupported protocol version")
+        for action in envelope.actions:
+            if action.action_type.startswith("cpu."):
+                actions.record(action.action_type, OUTCOME_IGNORED)
+        return actions
+    action_ids: set[str] = set()
+    for action in envelope.actions:
+        action_type = action.action_type
+        if not action_type.startswith("cpu."):
+            continue
+        if action_type not in _KNOWN_ACTION_TYPES:
+            logger.debug("Ignoring unknown KV hint action %s", action_type)
+            actions.record(action_type, OUTCOME_IGNORED)
+            continue
+        if action.action_version.split(".")[0] != SUPPORTED_ACTION_MAJOR_VERSION:
+            logger.debug("Ignoring %s with an unsupported version", action_type)
+            actions.record(action_type, OUTCOME_IGNORED)
+            continue
+        if action.action_id in action_ids:
+            logger.debug("Ignoring %s with a duplicate action_id", action_type)
+            actions.record(action_type, OUTCOME_IGNORED)
+            continue
+        action_ids.add(action.action_id)
+        if action_type == INVALIDATE_ACTION_TYPE and "scope" in action.payload:
+            if action.payload["scope"] != "request" or "lease_id" in action.payload:
+                logger.debug("Rejecting %s with an invalid scope", action_type)
+                actions.record(action_type, OUTCOME_REJECTED)
+                continue
+            actions.invalidate_request = True
+            actions.record(action_type, OUTCOME_APPLIED)
+            continue
+        lease_id = action.payload.get("lease_id")
+        if lease_id is None and action_type != INVALIDATE_ACTION_TYPE:
+            lease_id = session_id
+        if not isinstance(lease_id, str) or not 0 < len(lease_id) <= MAX_LEASE_ID_LEN:
+            logger.debug("Rejecting %s without a valid lease_id", action_type)
+            actions.record(action_type, OUTCOME_REJECTED)
+            continue
+        if action_type == RELEASE_ACTION_TYPE:
+            actions.retains.pop(lease_id, None)
+            actions.releases.append(lease_id)
+            actions.record(action_type, OUTCOME_APPLIED)
+            continue
+        if action_type == INVALIDATE_ACTION_TYPE:
+            actions.retains.pop(lease_id, None)
+            actions.invalidations.append(lease_id)
+            actions.record(action_type, OUTCOME_APPLIED)
+            continue
+        ttl_s = action.payload.get("ttl_s")
+        if ttl_s is None:
+            ttl_s = DEFAULT_RETENTION_TTL_S
+        if (
+            isinstance(ttl_s, bool)
+            or not isinstance(ttl_s, (int, float))
+            or not 0 < ttl_s < math.inf
+        ):
+            logger.debug("Rejecting %s with an invalid ttl_s", action_type)
+            actions.record(action_type, OUTCOME_REJECTED)
+            continue
+        ttl_s = float(min(ttl_s, MAX_RETENTION_TTL_S))
+        # Keep the longest TTL, as a refresh never shortens a lease.
+        actions.retains[lease_id] = max(ttl_s, actions.retains.get(lease_id, 0.0))
+        actions.record(action_type, OUTCOME_APPLIED)
+    return actions
