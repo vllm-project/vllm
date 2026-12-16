@@ -81,6 +81,26 @@ def test_loop_norm_preserves_stacked_reference_and_graph(tokens, broadcast):
             torch.testing.assert_close(out, reference(), atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not _is_rocm, reason="ROCm Mini controllers")
+@pytest.mark.parametrize("tokens", [8, 127, 512, 513, 1816])
+def test_mini_blend_matches_bmm(monkeypatch, tokens):
+    from vllm.models.inkling2.amd.ops import loop
+
+    if not loop.on_gfx950():
+        pytest.skip("requires gfx950")
+    torch.manual_seed(0)
+    d, rank = 2304, 64
+    dest = torch.randn(1, tokens, d, device=DEVICE).expand(3, -1, -1)
+    message = torch.randn(3, tokens, d, device=DEVICE)
+    h = torch.randn(3, tokens, rank, device=DEVICE, dtype=torch.bfloat16)
+    up = (torch.randn(3, 2 * d, rank, device=DEVICE) * 0.1).bfloat16()
+    norm = torch.randn(3, d, device=DEVICE, dtype=torch.bfloat16)
+    args = (dest, message, h, up, norm, 1e-6)
+    result = loop.blend_rms_norm(*args)
+    monkeypatch.setattr(loop, "on_gfx950", lambda: False)
+    torch.testing.assert_close(result, loop.blend_rms_norm(*args), atol=0, rtol=0)
+
+
 @pytest.mark.skipif(not _is_rocm, reason="CUDA runs flashinfer's fused_add_rmsnorm")
 @pytest.mark.parametrize("rows", [1, 37])
 def test_fused_add_rms_norm_matches_add_then_norm(rows):

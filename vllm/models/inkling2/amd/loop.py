@@ -128,8 +128,7 @@ class Inkling2LoopDecoderLayer(Inkling2DecoderLayer):
         down = self.controller_down[streams]
         up = self.controller_gain_forget[streams]
         hidden = torch.bmm(pair, down.transpose(1, 2))
-        gain_forget = torch.bmm(hidden, up.transpose(1, 2), out_dtype=torch.float32)
-        return blend_rms_norm(dest, message, gain_forget, norm_weight, norm_eps)
+        return blend_rms_norm(dest, message, hidden, up, norm_weight, norm_eps)
 
 
 class Inkling2LoopModel(Inkling2Model):
