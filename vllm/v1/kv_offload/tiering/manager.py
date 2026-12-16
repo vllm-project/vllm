@@ -61,6 +61,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.lazy import LazyStaging
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -113,6 +114,9 @@ class RequestState:
     plan_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
     # Commit pins held on readable chunks of the committed plan.
     commit_pins: set[OffloadKey] = field(default_factory=set)
+    # Secondary-only keys of the plan that the worker fetches (lazy_load):
+    # key -> secondary tier index.
+    lazy_hits: dict[OffloadKey, int] = field(default_factory=dict)
 
     # Promotion jobs submitted on account of this request.
     promotion_job_ids: set[JobId] = field(default_factory=set)
@@ -463,6 +467,8 @@ class TieringOffloadingManager(OffloadingManager):
         primary_tier: CPUPrimaryTierOffloadingManager,
         secondary_tiers: list[SecondaryTierManager] | None = None,
         tier_poll_interval_s: float = DEFAULT_TIER_POLL_INTERVAL_S,
+        lazy_store: bool = False,
+        lazy_load: bool = False,
     ):
         """Initialize the TieringOffloadingManager.
 
@@ -476,6 +482,10 @@ class TieringOffloadingManager(OffloadingManager):
                 tiers that set tolerates_off_thread_polling. Zero or negative
                 disables the thread, leaving those tiers serviced once per
                 engine step as before.
+            lazy_store: Let the connector worker take primary chunks for a
+                GPU->primary store only when its copy runs.
+            lazy_load: Let the connector worker fetch a request's secondary-only
+                hits in waves instead of promoting them all at once.
 
         """
         # Guards this manager and every tier it composes, the primary tier
@@ -486,6 +496,11 @@ class TieringOffloadingManager(OffloadingManager):
         self.secondary_tiers = secondary_tiers or []
 
         self._job_id_counter: int = 0
+        self.lazy = (
+            LazyStaging(self, lazy_store, lazy_load)
+            if lazy_store or lazy_load
+            else None
+        )
         # Job tracking: maps job_id to metadata for all in-flight transfers.
         # TransferJob.is_promotion distinguishes direction:
         #   True:  secondary → primary (promotion)
@@ -759,6 +774,10 @@ class TieringOffloadingManager(OffloadingManager):
         self._inflight_promotion_keys.difference_update(transfer_job.requested_keys)
 
         if not transfer_job.is_materialized():
+            if self.lazy:
+                self.lazy.on_fetched(
+                    (), transfer_job.requested_keys, transfer_job.req_context
+                )
             ## Promotion failed. lets not doom the request into a retry loop.
             req_id = transfer_job.req_context.req_id
             if req_id in self._req_state:
@@ -791,6 +810,8 @@ class TieringOffloadingManager(OffloadingManager):
                 True,
             )
             self._pin_for_plans(successful_keys)
+        if self.lazy:
+            self.lazy.on_fetched(successful_keys, failed_keys, transfer_job.req_context)
         if not failed_keys:
             assert completed_job.deferred_release is None
         elif completed_job.deferred_release is not None:
@@ -1014,6 +1035,9 @@ class TieringOffloadingManager(OffloadingManager):
                 )
                 if req_context.req_id in self._promotion_failed_requests:
                     return LookupResult.MISS
+                if self.lazy and self.lazy.load:
+                    # The worker fetches it, so it needs no promotion budget.
+                    return LookupResult.HIT
                 # Report only what the request's commit could promote, so the
                 # walk shrinks to a set the commit will accept.
                 state = self._req_state[req_context.req_id]
@@ -1072,6 +1096,8 @@ class TieringOffloadingManager(OffloadingManager):
         state.on_commit(wanted)
         for key in [k for k in state.plan_sources if k not in wanted]:
             del state.plan_sources[key]
+        for key in [k for k in state.lazy_hits if k not in wanted]:
+            del state.lazy_hits[key]
         # A key the re-commit dropped needs no protection.
         self._unpin(state, [k for k in state.commit_pins if k not in wanted])
 
@@ -1090,7 +1116,10 @@ class TieringOffloadingManager(OffloadingManager):
                 self._release_plan(req_id)
                 return None
 
-        if to_promote and not self._admit_promotions(
+        if to_promote and self.lazy and self.lazy.load:
+            self.lazy.commit(state, to_promote)
+            to_promote = []
+        elif to_promote and not self._admit_promotions(
             state, [key for _, key in to_promote]
         ):
             self._release_plan(req_id)
@@ -1148,6 +1177,7 @@ class TieringOffloadingManager(OffloadingManager):
         if state is not None:
             self._unpin(state, list(state.commit_pins))
             state.plan_sources.clear()
+            state.lazy_hits.clear()
 
     def _promotion_allocation(
         self,
@@ -1336,6 +1366,26 @@ class TieringOffloadingManager(OffloadingManager):
             return LookupResult.RETRY, None
         return LookupResult.HIT_PENDING, copy.tier_idx
 
+    def _start_fetch(
+        self, tier_idx: int, key: OffloadKey, req_context: ReqContext
+    ) -> bool:
+        """Submit a one-key promotion at once, for a lazy load; False if the
+        primary tier has no chunk for it."""
+        alloc = self._promotion_allocation(tier_idx, [key], req_context)
+        if alloc is None or not alloc[0]:
+            return False
+        job = TieringTransferJob(
+            job_id=self._next_job_id(),
+            req_context=req_context,
+            keys=alloc[0],
+            is_promotion=True,
+            alloc_fn=lambda _keys, _ctx: alloc,
+        )
+        self._inflight_promotion_keys.update(alloc[0])
+        self._register_job(job, tier_idx)
+        self.secondary_tiers[tier_idx].submit_load(job)
+        return True
+
     def _flush_pending_promotions(self) -> None:
         """Submit one batched submit_load() per (tier, request).
 
@@ -1382,8 +1432,12 @@ class TieringOffloadingManager(OffloadingManager):
             LoadStoreSpec for reading from primary tier.
 
         """
-        spec = self.primary_tier.prepare_load(keys, req_context)
-        self._record_req_context(req_context)
+        state = self._record_req_context(req_context)
+        spec = None
+        if self.lazy and self.lazy.load and state is not None and state.lazy_hits:
+            spec = self.lazy.prepare_load(state, keys, req_context)
+        if spec is None:
+            spec = self.primary_tier.prepare_load(keys, req_context)
         # The load now pins its own chunks; the plan's pins can go.
         self._release_plan(req_context.req_id)
         return spec
@@ -1399,6 +1453,8 @@ class TieringOffloadingManager(OffloadingManager):
             req_context: Per-request context.
 
         """
+        if self.lazy and self.lazy.load:
+            keys = self.lazy.unfetched(req_context.req_id, keys)
         self.primary_tier.complete_load(keys, req_context)
         self._record_req_context(req_context)
 
@@ -1453,9 +1509,12 @@ class TieringOffloadingManager(OffloadingManager):
         # Cascading of these newly-stored chunks to participating tiers
         # happens later in complete_store(), after the GPU→Primary transfer
         # completes.
-        primary_result = self.primary_tier.prepare_store(
-            keys, req_context, trigger=trigger, drain=drain
-        )
+        if self.lazy and self.lazy.store and not state.request_level_tiers:
+            primary_result = self.lazy.prepare_store(keys, req_context, trigger, drain)
+        else:
+            primary_result = self.primary_tier.prepare_store(
+                keys, req_context, trigger=trigger, drain=drain
+            )
 
         if primary_result is None:
             return None
@@ -1566,7 +1625,24 @@ class TieringOffloadingManager(OffloadingManager):
         """
         req_id = req_context.req_id
         state = self._get_req_state(req_context)
+        if not (self.lazy and self.lazy.store and self.lazy.end_store(keys)):
+            self._publish_and_cascade(keys, req_context, trigger, success)
 
+        # Note: The async transfers are now in flight. Their completion is
+        # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
+        assert state.pending_primary_stores > 0
+        state.pending_primary_stores -= 1
+        self._maybe_finalize_request(req_id)
+
+    def _publish_and_cascade(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        trigger: StoreTrigger,
+        success: bool,
+    ) -> None:
+        """Make stored chunks loadable and cascade them to the secondary tiers."""
+        state = self._get_req_state(req_context)
         # Step 1: Complete store in primary tier (makes chunks loadable)
         dropped_keys = self.primary_tier.complete_store(
             keys, req_context, trigger=trigger, success=success
@@ -1590,12 +1666,6 @@ class TieringOffloadingManager(OffloadingManager):
                 assert not claim.pending_keys and not claim.missing_keys
                 if claim.job is not None:
                     tier.submit_store(claim.job)
-
-        # Note: The async transfers are now in flight. Their completion is
-        # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
-        assert state.pending_primary_stores > 0
-        state.pending_primary_stores -= 1
-        self._maybe_finalize_request(req_id)
 
     def _quarantine_store(
         self, keys: Collection[OffloadKey], req_context: ReqContext

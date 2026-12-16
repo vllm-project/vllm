@@ -18,6 +18,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.lazy_pipeline import (
+    LazyPipeline,
+    LazyPipelineConfig,
+    LockedWorker,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -34,6 +39,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+from vllm.v1.kv_offload.tiering import lazy
 
 
 class _StoreJob(NamedTuple):
@@ -77,6 +83,34 @@ class OffloadingConnectorWorker:
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
+        self._lazy: LazyPipeline | None = None
+
+    def _lazy_pipeline(self) -> LazyPipeline:
+        """The pipeline of lazy_store / lazy_load, started on first use."""
+        if self._lazy is None:
+            staging = lazy.ACTIVE_STAGING
+            if staging is None:
+                raise RuntimeError(
+                    "lazy_store and lazy_load need the scheduler and the worker "
+                    "in one process (the uniproc executor)"
+                )
+            # The pipeline thread shares the worker from now on.
+            self.worker = LockedWorker(self.worker)
+            self._lazy = LazyPipeline(
+                self.worker,
+                self._kv_caches,
+                staging,
+                LazyPipelineConfig.from_extra(self.spec.extra_config),
+            )
+        return self._lazy
+
+    def _flush_lazy(self, job_ids: set[int]) -> set[int]:
+        """Wait for the lazy jobs among `job_ids`; return the other ones."""
+        if self._lazy is None:
+            return job_ids
+        lazy_ids = {j for j in job_ids if self._lazy.pending(j)}
+        self._lazy.flush(lazy_ids)
+        return job_ids - lazy_ids
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -276,8 +310,8 @@ class OffloadingConnectorWorker:
             for job in flushed + flushed_deferred:
                 self._submit_store(job)
             # This step's forward waits for the copies on the device, so the
-            # host does not sleep here.
-            self.worker.make_compute_wait(jobs_to_flush)
+            # host does not sleep here. A lazy job is waited for on the host.
+            self.worker.make_compute_wait(self._flush_lazy(set(jobs_to_flush)))
             for job in unflushed_deferred:
                 self._submit_store(job)
         else:
@@ -286,6 +320,9 @@ class OffloadingConnectorWorker:
 
     def _submit_store(self, job: _StoreJob) -> None:
         assert self.worker is not None
+        if isinstance(job.dst_spec, lazy.LazyStoreSpec):
+            self._lazy_pipeline().add_store(job.job_id, job.src_spec, job.dst_spec)
+            return
         device_ptrs = resolve_device_pointers(job.src_spec, self._kv_caches)
         if not self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec):
             self._connector_worker_meta.mark_completed(job.job_id, success=False)
@@ -301,6 +338,13 @@ class OffloadingConnectorWorker:
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
+            if isinstance(entry.src_spec, lazy.LazyLoadSpec):
+                # The pipeline fetches and copies it in waves.
+                if entry.sync:
+                    sync_job_ids.add(job_id)
+                self._load_jobs[job_id] = None if entry.sync else entry.req_id
+                self._lazy_pipeline().add_load(job_id, entry.src_spec, entry.dst_spec)
+                continue
             device_ptrs = resolve_device_pointers(entry.dst_spec, self._kv_caches)
             if entry.sync:
                 # Its request already runs this step: no finished_recving.
@@ -323,7 +367,7 @@ class OffloadingConnectorWorker:
             self._failed_recving.add(entry.req_id)
             self._rejected_loads.add(entry.req_id)
         if sync_job_ids:
-            self.worker.wait(sync_job_ids)
+            self.worker.wait(self._flush_lazy(sync_job_ids))
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for job_id, entry in metadata.store_jobs.items():
@@ -352,7 +396,13 @@ class OffloadingConnectorWorker:
         assert self.worker is not None
         finished_recving: set[str] = set(self._rejected_loads)
         self._rejected_loads.clear()
-        for transfer_result in self.worker.get_finished():
+        if self._lazy is not None:
+            # The pipeline thread polls the worker and hands back what is not
+            # its own.
+            results = self._lazy.drain()
+        else:
+            results = self.worker.get_finished()
+        for transfer_result in results:
             job_id = transfer_result.job_id
             is_load = job_id in self._load_jobs
             if transfer_result.fatal and is_load:
@@ -391,6 +441,10 @@ class OffloadingConnectorWorker:
 
         return set(), finished_recving
 
+    def take_load_error_blocks(self) -> set[int]:
+        """Drain the device blocks whose offloaded data could not be loaded."""
+        return self._lazy.take_load_errors() if self._lazy is not None else set()
+
     def take_failed_recving(self) -> set[ReqId]:
         """Drain the requests whose load failed since the last call."""
         failed_recving, self._failed_recving = self._failed_recving, set()
@@ -412,6 +466,8 @@ class OffloadingConnectorWorker:
         return meta
 
     def shutdown(self) -> None:
+        if self._lazy is not None:
+            self._lazy.shutdown()
         self._unsubmitted_store_jobs.clear()
         self._load_jobs.clear()
         self._failed_recving.clear()

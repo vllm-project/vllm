@@ -7,6 +7,7 @@ CUDA/ROCm/XPU do not need engine subclasses. Platform-specific copy functions,
 including CUDA's Triton fast path, live in `platforms/`.
 """
 
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -20,6 +21,10 @@ from vllm.v1.kv_offload.cpu.engines.base import (
     CopyEngine,
     CopyStream,
 )
+
+# Set by a thread that submits copies outside the compute thread: a copy waits
+# for this event instead of the thread's current stream.
+COMPUTE_WAIT_EVENT = threading.local()
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +50,11 @@ class TorchCopyStream(CopyStream):
         self._end = torch.Event(enable_timing=enable_timing)
 
     def wait_for_compute(self) -> None:
-        self._stream.wait_stream(torch.accelerator.current_stream())
+        event = getattr(COMPUTE_WAIT_EVENT, "event", None)
+        if event is not None:
+            self._stream.wait_event(event)
+        else:
+            self._stream.wait_stream(torch.accelerator.current_stream())
 
     def make_compute_wait(self) -> None:
         torch.accelerator.current_stream().wait_event(self._end)
