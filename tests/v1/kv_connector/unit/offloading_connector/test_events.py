@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
-from tests.v1.kv_connector.unit.utils import create_vllm_config
+from tests.v1.kv_connector.unit.utils import as_single_stage, create_vllm_config
 from vllm import SamplingParams
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_events import (
@@ -1104,7 +1104,7 @@ def test_partial_tail_pending_promotion_captures_payload_before_inventory(
 
     req_status = SimpleNamespace(
         req=req,
-        req_context=ctx,
+        make_req_context=lambda: ctx,
         register_boundary_key=lambda group_idx, b: key,
     )
     scheduler = SimpleNamespace(
@@ -1177,7 +1177,7 @@ def test_partial_tail_lookup_retry_does_not_record_metadata():
 
     req_status = SimpleNamespace(
         req=req,
-        req_context=ctx,
+        make_req_context=lambda: ctx,
         register_boundary_key=lambda group_idx, b: key,
     )
     scheduler = SimpleNamespace(
@@ -1212,7 +1212,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
     )
     req_status = SimpleNamespace(
         req=req,
-        req_context=ctx,
+        make_req_context=lambda: ctx,
         num_locally_computed_tokens=0,
         max_load_tokens=None,
         partial_tail_boundary=None,
@@ -1274,7 +1274,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
             fail_scheduler,
             SimpleNamespace(
                 req=req,
-                req_context=fail_ctx,
+                make_req_context=lambda: fail_ctx,
                 num_locally_computed_tokens=0,
                 max_load_tokens=None,
                 partial_tail_boundary=None,
@@ -1336,7 +1336,7 @@ def test_partial_tail_multigroup_hit_pending_before_miss_captures_payload():
 
     req_status = SimpleNamespace(
         req=req,
-        req_context=ctx,
+        make_req_context=lambda: ctx,
         register_boundary_key=lambda group_idx, b: key0 if group_idx == 0 else key1,
     )
     scheduler = SimpleNamespace(
@@ -1606,7 +1606,9 @@ def test_tiering_accepts_self_describing_kv_events():
         ],
     )
 
-    spec = TieringOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    spec = TieringOffloadingSpec(
+        build_offloading_config(vllm_config, as_single_stage(kv_cache_config))
+    )
     tracker = OffloadingEventsTracker(spec.kv_events_config)
 
     assert spec.kv_events_config.enable_kv_cache_events
@@ -1647,7 +1649,9 @@ def _build_tiering_spec(secondary_tiers, *, top_level_backpressure=None):
             )
         ],
     )
-    return TieringOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    return TieringOffloadingSpec(
+        build_offloading_config(vllm_config, as_single_stage(kv_cache_config))
+    )
 
 
 def test_partial_tier_backpressure_inherits_top_level_defaults():
