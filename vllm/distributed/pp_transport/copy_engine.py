@@ -120,7 +120,7 @@ def _views(
     return out
 
 
-def _device_bytes(ptr: int, nbytes: int) -> torch.Tensor:
+def device_bytes(ptr: int, nbytes: int) -> torch.Tensor:
     cai = dict(shape=(nbytes,), typestr="|u1", data=(ptr, False), version=3)
     return torch.as_tensor(SimpleNamespace(__cuda_array_interface__=cai), device="cuda")
 
@@ -229,7 +229,7 @@ class _CudaCopyEngines:
             self.write_remote_flag(stream, self.peer_full, seq, self.staging)
 
 
-def _ipc_share(nbytes: int) -> tuple[int, Any, Callable[[], None]]:
+def ipc_share(nbytes: int) -> tuple[int, Any, Callable[[], None]]:
     """A zeroed buffer on this GPU: its pointer, the handle a peer opens it
     with, and its release."""
     from vllm import _custom_ops as ops
@@ -238,7 +238,7 @@ def _ipc_share(nbytes: int) -> tuple[int, Any, Callable[[], None]]:
     return ptr, handle, lambda: ops.free_shared_buffer(ptr)
 
 
-def _ipc_open(handle: Any, nbytes: int) -> tuple[int, Callable[[], None]]:
+def ipc_open(handle: Any, nbytes: int) -> tuple[int, Callable[[], None]]:
     from vllm import _custom_ops as ops
 
     ptr = ops.open_mem_handle(handle)
@@ -272,7 +272,7 @@ def _fabric_unmap(ptr: int, size: int) -> None:
 
 
 def _fabric_share(nbytes: int) -> tuple[int, Any, Callable[[], None]]:
-    """As `_ipc_share`, through a FABRIC handle."""
+    """As `ipc_share`, through a FABRIC handle."""
     from cuda.bindings import driver as cu
 
     from vllm.utils.vmm_driver import imex_channel_available
@@ -309,7 +309,7 @@ def _fabric_share(nbytes: int) -> tuple[int, Any, Callable[[], None]]:
 
 
 def _fabric_open(handle: Any, nbytes: int) -> tuple[int, Callable[[], None]]:
-    """As `_ipc_open`, for a buffer from `_fabric_share`."""
+    """As `ipc_open`, for a buffer from `_fabric_share`."""
     from cuda.bindings import driver as cu
 
     exported, size = handle
@@ -344,7 +344,7 @@ class _ChainSetup:
             g for g in (get_tp_group(), get_pcp_group()) if g.world_size > 1
         ]
         self.one_node = all(in_the_same_node_as(pp_group.cpu_group, source_rank=0))
-        self.share, self.open_peer = _ipc_share, _ipc_open
+        self.share, self.open_peer = ipc_share, ipc_open
         if not self.one_node:
             self.share, self.open_peer = _fabric_share, _fabric_open
         # Releases this rank's buffers and peer mappings, in setup order.
@@ -388,7 +388,7 @@ class _ChainSetup:
     def allocate_local(self, nbytes: int) -> int:
         """A buffer on this GPU outside the torch allocator, so memory profiling
         counts it."""
-        ptr, _, release = _ipc_share(nbytes)
+        ptr, _, release = ipc_share(nbytes)
         self.releases.append(release)
         return ptr
 
@@ -485,7 +485,7 @@ class CopyEngineTransport(PPTransport):
             self.src = rank - 1
             self.persistent = persistent
             self.recv_layout = layout
-            self.recv_buf = _device_bytes(ptr + _DATA_OFFSET, _nbytes(layout))
+            self.recv_buf = device_bytes(ptr + _DATA_OFFSET, _nbytes(layout))
             self.full = ptr
             self.peer_empty = prev_ptr + 8
         if not pp_group.is_last_rank:
@@ -493,7 +493,7 @@ class CopyEngineTransport(PPTransport):
             self.dst = rank + 1
             self.send_layout = ranks[rank + 1][2]
             self.send_specs = ranks[rank + 1][5]
-            self.send_buf = _device_bytes(send_ptr, _nbytes(self.send_layout))
+            self.send_buf = device_bytes(send_ptr, _nbytes(self.send_layout))
             self.empty = ptr + 8
             self.stream = torch.cuda.Stream()
             self.seq = 0
@@ -606,10 +606,10 @@ class CopyEngineBroadcast(PPBroadcast):
         last_ptr, send_ptr, self.copiers = setup.step(connect)[rank]
         self.seq = 0
         if is_last:
-            self.send_buf = _device_bytes(send_ptr, _nbytes(self.layout))
+            self.send_buf = device_bytes(send_ptr, _nbytes(self.layout))
             self.empty = [ptr + _DATA_OFFSET + 8 * r for r in range(last)]
         else:
-            self.recv_buf = _device_bytes(ptr + _DATA_OFFSET, _nbytes(self.layout))
+            self.recv_buf = device_bytes(ptr + _DATA_OFFSET, _nbytes(self.layout))
             self.full = ptr
             self.peer_empty = last_ptr + _DATA_OFFSET + 8 * rank
             # Local staging for the empty flag written to another node.

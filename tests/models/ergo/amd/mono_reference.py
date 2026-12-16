@@ -101,7 +101,9 @@ def on_gfx950() -> bool:
 # ---------------------------------------------------------------- the model
 
 
-def engine_config(tp: int, quant: dict | None = None, ep: bool = True):
+def engine_config(
+    tp: int, quant: dict | None = None, ep: bool = True, max_tokens: int | None = None
+):
     from vllm.engine.arg_utils import EngineArgs
 
     model_dir = Path(tempfile.mkdtemp(prefix="ergo_mono_"))
@@ -117,6 +119,7 @@ def engine_config(tp: int, quant: dict | None = None, ep: bool = True):
         block_size=KV_BLOCK,
         monokernel=True,
         quantization_config=quant,
+        max_num_batched_tokens=max_tokens,
     ).create_engine_config()
     # The reference is vLLM's stock modules on their own weight layout: no
     # `amd_kernels` route repacks the weights the stock layer reads.
@@ -185,18 +188,21 @@ def _fill(name: str, t: torch.Tensor, rank: int, ep: bool = True) -> None:
         t.copy_(randn(0.02))
 
 
-def build_model(tp: int, rank: int, device, ep: bool = True):
+def build_model(
+    tp: int, rank: int, device, ep: bool = True, max_tokens: int | None = None
+):
     """(vllm config, `ErgoModel`, every MoE layer's MXFP4 experts as loaded:
     layer -> (w13, w13 scale, w2, w2 scale), `[experts, N, K / 2]` and
     `[experts, N, K / 32]` uint8) on this rank: with `ep` its whole experts,
     else its rows of every expert (w13 `r I / tp ..`, w2 `r H / tp ..`). Its
-    attention computes nothing (`stand_in_attention`)."""
+    attention computes nothing (`stand_in_attention`). `max_tokens`: the
+    scheduler's batched-token cap, vLLM's default if None."""
     from vllm.config import set_current_vllm_config
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
     from vllm.models.ergo.amd.model import ErgoModel
     from vllm.utils.torch_utils import set_default_torch_dtype
 
-    vc = engine_config(tp, ep=ep)
+    vc = engine_config(tp, ep=ep, max_tokens=max_tokens)
     with set_current_vllm_config(vc), set_default_torch_dtype(BF16), device:
         model = ErgoModel(vllm_config=vc, prefix="model")
     for name, p in model.named_parameters():
