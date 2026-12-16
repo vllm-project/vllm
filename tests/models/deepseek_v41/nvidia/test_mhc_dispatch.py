@@ -319,3 +319,53 @@ def test_sm90_fused_all_reduce_rows(capability, monkeypatch, over):
         reduce_results=True,
     )
     assert calls == (["all_reduce", "post_pre"] if over else ["fused"])
+
+
+@pytest.mark.parametrize(
+    ("extra", "tp", "ep", "explicit_attention", "fused_reduce", "draft", "supported"),
+    [
+        ({}, 8, True, False, False, None, False),
+        ({"shard_mhc_prefill": True}, 8, True, False, False, None, True),
+        ({"shard_mhc_prefill": True}, 4, True, False, False, None, False),
+        ({"shard_mhc_prefill": True}, 8, False, False, False, None, False),
+        ({"shard_mhc_prefill": True}, 8, True, True, False, None, False),
+        ({"shard_mhc_prefill": True}, 8, True, False, True, None, False),
+        ({"shard_mhc_prefill": True}, 8, True, False, False, ("dspark", True), True),
+        ({"shard_mhc_prefill": True}, 8, True, False, False, ("dspark", False), True),
+        ({"shard_mhc_prefill": True}, 8, True, False, False, ("mtp", False), False),
+    ],
+)
+def test_shard_prefill_mhc_eligibility(
+    extra, tp, ep, explicit_attention, fused_reduce, draft, supported, monkeypatch
+):
+    from vllm.config import ParallelConfig, VllmConfig
+    from vllm.config.attention import AttentionConfig
+    from vllm.models.deepseek_v41.nvidia.model import _can_shard_prefill_mhc
+    from vllm.platforms import current_platform
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    config = VllmConfig(
+        additional_config=extra,
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=tp,
+            enable_expert_parallel=ep,
+            distributed_executor_backend="mp",
+        ),
+        attention_config=AttentionConfig(
+            backend=AttentionBackendEnum.FLASHMLA_SPARSE if explicit_attention else None
+        ),
+    )
+    if draft is not None:
+        method, adaptive = draft
+        monkeypatch.setattr(
+            config,
+            "speculative_config",
+            SimpleNamespace(
+                use_dspark=lambda: method == "dspark",
+                enable_adaptive_verification=adaptive,
+                num_speculative_tokens=5,
+            ),
+        )
+    assert _can_shard_prefill_mhc(config, fused_reduce) is (
+        supported and current_platform.is_device_capability(90)
+    )
