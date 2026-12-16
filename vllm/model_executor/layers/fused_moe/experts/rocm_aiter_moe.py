@@ -1032,7 +1032,7 @@ class AiterMxfp4Experts(AiterExperts):
             rocm_aiter_ops.get_aiter_activation_type("relu2") is None
             or moe_config.in_dtype != torch.bfloat16
             or moe_config.has_bias
-            or cls.executed_activation_key(weight_key, activation_key) is not None
+            or cls.executed_activation_key(weight_key, activation_key) == kMxfp8Dynamic
         ):
             return False, "kernel supports ReLU² only with bf16 activations, no bias"
         if (
