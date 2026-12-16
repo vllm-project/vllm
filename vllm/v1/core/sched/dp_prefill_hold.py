@@ -134,9 +134,12 @@ class _Cost3D:
         return self.f + self.a * m_ktok + self.b * s_ktok
 
     def _rescale(self, m_bar: float, s_bar: float) -> None:
-        """Scale the fit to `mean_y`, preserving its ratios."""
+        """Scale the fit to `mean_y`, preserving its ratios; a zero fit has
+        none, so it becomes `F = mean_y`."""
         pred_bar = self.predict_ms(m_bar, s_bar)
-        if pred_bar > 1e-6 and self.mean_y > 0.0:
+        if pred_bar <= 1e-6:
+            self.f, self.a, self.b = max(0.0, self.mean_y), 0.0, 0.0
+        elif self.mean_y > 0.0:
             scale = self.mean_y / pred_bar
             self.f *= scale
             self.a *= scale

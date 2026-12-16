@@ -8,7 +8,8 @@ import pytest
 from tests.v1.core.utils import create_requests, create_scheduler
 from tests.v1.kv_connector.unit.utils import MockKVConfig
 from vllm.v1.core.sched import dp_prefill_hold as dph
-from vllm.v1.core.sched.dp_prefill_hold import PrefillHoldPolicy, _RankRow
+from vllm.v1.core.sched.dp_prefill_hold import PrefillHoldPolicy, _Cost3D, _RankRow
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.engine.llm_engine import LLMEngine
 from vllm.v1.executor import Executor
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -318,8 +319,9 @@ def _hold_scheduler(max_wait: float = T, **kwargs):
 
 def test_scheduler_updates_the_hold_without_dp():
     """Without DP the scheduler updates the hold from its own row before each
-    step and applies the decision in that step. Once every request has left the
-    hold resets, so the idle gap is not timed as a step."""
+    step and applies the decision in that step. Once it has no unfinished
+    request (all left, or the engine paused) the hold resets, so the idle gap is
+    not timed as a step."""
     scheduler = create_scheduler(enable_prefill_hold=True)
     hold = scheduler.prefill_hold
     assert hold is not None and hold.local
@@ -334,13 +336,35 @@ def test_scheduler_updates_the_hold_without_dp():
     output = scheduler.schedule()
     assert set(output.num_scheduled_tokens) == {"d"} and hold.hold
     _finish_step(scheduler, output)
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    assert not hold.hold and hold.policy._skip_sample
+    scheduler.set_pause_state(PauseState.UNPAUSED)
     hold.policy.ttft_weight = 1e4
     output = scheduler.schedule()
     assert "n" in output.num_scheduled_tokens and not hold.hold
     _finish_step(scheduler, output)
 
+    # With nothing queued, a negligible TTFT weight holds idle.
+    hold.policy.ttft_weight = 1e-9
+    _finish_step(scheduler, scheduler.schedule())
+    assert hold.hold
     scheduler.finish_requests(["d", "n"], RequestStatus.FINISHED_ABORTED)
-    assert not hold.hold and hold.local_row().done == 0
+    assert not hold.hold and hold.policy._skip_sample
+    assert hold.local_row().done == 0
+
+
+def test_zero_2d_fit_learns_a_cost_from_collinear_batches():
+    """A 2D fit of samples clipped to zero has no ratio to keep, so identical
+    batches that start to cost time still raise it (as `F`)."""
+    cost = _Cost3D()
+    for m_ktok in (1.0, 2.0, 3.0, 4.0):
+        cost.update(m_ktok, m_ktok, 0.0)
+    for _ in range(2500):
+        cost.update(8.0, 8.0, 0.0)
+    assert cost.has_2d and cost.predict_ms(8.0, 8.0) == 0.0
+    for _ in range(500):
+        cost.update(8.0, 8.0, 30.0)
+    assert cost.predict_ms(8.0, 8.0) == pytest.approx(30.0, rel=0.1)
 
 
 def test_single_rank_collinear_batches_keep_2d_fit():

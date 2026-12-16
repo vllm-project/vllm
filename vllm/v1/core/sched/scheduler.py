@@ -3304,6 +3304,7 @@ class Scheduler(SchedulerInterface):
 
         request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
         self.num_waiting_for_streaming_input += 1
+        self._reset_local_hold_if_idle()
         return False
 
     def _update_request_with_output(
@@ -3646,9 +3647,12 @@ class Scheduler(SchedulerInterface):
         self._free_request_blocks(request)
         del self.requests[request.request_id]
         self._kv_transfer_req_ids.discard(request.request_id)
+        self._reset_local_hold_if_idle()
+
+    def _reset_local_hold_if_idle(self) -> None:
+        # Do not time a step across the idle gap, as at a DP wave's end.
         hold = self.prefill_hold
-        if hold is not None and hold.local and not self.requests:
-            # Do not time a step across the idle gap, as at a DP wave's end.
+        if hold is not None and hold.local and not self.get_num_unfinished_requests():
             hold.reset()
 
     @property
@@ -3658,6 +3662,7 @@ class Scheduler(SchedulerInterface):
     def set_pause_state(self, pause_state: PauseState) -> None:
         logger.info("setting pause state to %s", pause_state.name)
         self._pause_state = pause_state
+        self._reset_local_hold_if_idle()
 
     def _request_blocks_can_be_freed(self, request: Request) -> bool:
         # We must defer freeing blocks if an async kv connector may
