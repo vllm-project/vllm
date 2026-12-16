@@ -271,6 +271,13 @@ class CudaGraphManager:
         if remainder or desc.uniform_token_count not in (None, uniform_token_count):
             return None
         parallel_config = self.vllm_config.parallel_config
+        if (
+            parallel_config.dbo_schedule == "all-reduce-overlap"
+            and parallel_config.data_parallel_size == 1
+        ):
+            # On one DP rank, all-reduce-overlap runs split steps eagerly and
+            # never dispatches two-microbatch CUDA graphs.
+            return None
         num_ubatches = get_num_ubatches(parallel_config)
         if desc.num_tokens < num_ubatches:
             return None
