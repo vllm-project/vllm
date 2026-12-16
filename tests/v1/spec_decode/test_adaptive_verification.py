@@ -15,6 +15,8 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import parallel_state
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.worker.gpu.async_utils import StepTimingSample
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification as adaptive_module
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
@@ -22,6 +24,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.states import RequestState
 
 
 def make_manager(
@@ -38,6 +41,7 @@ def make_manager(
     )
     manager.cost_tables = (np.zeros(num_reqs + 1), verify_cost_ms)
     manager._max_total_logits = 1 << 30
+    manager._dp_graph_caps = ()
     manager.num_bonus_tokens = 1
     return manager
 
@@ -336,6 +340,49 @@ def test_budget_stops_where_marginal_drafts_stop_paying_for_themselves():
         np.array([3, 1]), np.array([2, 0]), np.array([1, 0])
     )
     assert num_tokens == 3  # Two non-draft tokens and one admitted draft.
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_dp_graph_cap_limits_vote_and_allows_refill():
+    device = torch.device("cuda")
+    states = RequestState(24, 128, 192, 5, 1024, device)
+    manager = AdaptiveVerificationManager(
+        states,
+        torch.zeros(25, dtype=torch.int32, device=device),
+        num_bonus_tokens=1,
+        max_total_logits=192,
+        dp_graph_caps=((16, 40), (19, 48), (22, 64)),
+    )
+    slots = np.empty(24, dtype=np.intp)
+    for i in range(24):
+        req_id = str(i)
+        # The last request has a one-token prompt that has yet to be computed.
+        states.add_request(req_id, 1, [1], int(i < 23), 64)
+        slots[i] = states.req_id_to_index[req_id]
+        manager.add_request(int(slots[i]))
+
+    scheduled = np.full(24, 6, dtype=np.int32)
+    drafts = scheduled - 1
+    list(manager.batches_to_profile([48, 64]))
+    manager.set_cost_curves([(1, 1.0)], [(40, 1.0), (192, 1.0)])
+    assert manager.get_num_tokens(scheduled[:10], drafts[:10], slots[:10]) == 60
+
+    list(manager.batches_to_profile([40, 48, 64]))
+    for num_reqs, expected in ((10, 40), (17, 48), (20, 64), (23, 138)):
+        vote = manager.get_num_tokens(
+            scheduled[:num_reqs], drafts[:num_reqs], slots[:num_reqs]
+        )
+        assert vote == expected
+    vote = manager.get_num_tokens(scheduled[:10], drafts[:10], slots[:10])
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 64, 24, max_query_len=6)
+    sync = DPSyncState(torch.tensor([64, 64]), None, 6, False, 11)
+    assert (
+        manager.refill_draft_budget(desc, sync, vote, decode_graph_eligible=True) == 60
+    )
+
+    scheduled[9], drafts[9] = 1, 0
+    slots[9] = slots[-1]
+    assert manager.get_num_tokens(scheduled[:10], drafts[:10], slots[:10]) == 55
 
 
 def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):

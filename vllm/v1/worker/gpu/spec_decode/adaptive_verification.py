@@ -235,6 +235,8 @@ class AdaptiveVerificationManager:
         max_total_logits: int,
         copy_admitted_drafts_to_host: bool = False,
         max_concurrent_batches: int = 2,
+        *,
+        dp_graph_caps: tuple[tuple[int, int], ...] = (),
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
@@ -250,6 +252,8 @@ class AdaptiveVerificationManager:
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
+        self._dp_graph_caps = dp_graph_caps
+        self._captured_graph_sizes: set[int] = set()
         self._batch_budget: tuple[np.ndarray, np.ndarray, int] | None = None
         max_num_reqs = req_states.max_num_reqs
         # Current per-slot confidences
@@ -319,6 +323,7 @@ class AdaptiveVerificationManager:
         timings to set_initial_cost_curves."""
         max_num_tokens = self.req_states.max_num_batched_tokens
         size = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
+        self._captured_graph_sizes = set(capture_sizes)
         # Also profile beyond the capture limit: real steps run there
         # (piecewise/eager) and linear extrapolation badly underestimates
         # them. These runs double as JIT warmup for the piecewise shapes.
@@ -448,6 +453,21 @@ class AdaptiveVerificationManager:
             ]
         )
         draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
+        for max_reqs, graph_tokens in self._dp_graph_caps:
+            if num_reqs <= max_reqs:
+                # Keep all non-draft rows and leave mixed prefill batches alone.
+                # The DP-synced graph can still refill the original proposals.
+                if (
+                    graph_tokens in self._captured_graph_sizes
+                    and num_non_draft_tokens_total + draft_budget > graph_tokens
+                    and np.all(num_non_draft_tokens == 1)
+                    and np.all(
+                        self.req_states.num_computed_prefill_tokens[slots]
+                        >= self.req_states.prefill_len.np[slots]
+                    )
+                ):
+                    draft_budget = graph_tokens - num_non_draft_tokens_total
+                break
         # Rank-local confidences must not select different TP execution sizes.
         draft_budget = get_tp_group().broadcast_object(draft_budget, src=0)
         self._batch_budget = (scheduled_drafts, num_non_draft_tokens, draft_budget)
@@ -647,6 +667,29 @@ def maybe_create_adaptive_verification_manager(
             "speculative config, or use a backend that does."
         )
 
+    dp_graph_caps: dict[int, int] = {}
+    if (
+        (caps := envs.VLLM_ADAPTIVE_VERIFICATION_DP_GRAPH_CAPS)
+        and (spec := vllm_config.speculative_config) is not None
+        and spec.use_dspark()
+        and (parallel := vllm_config.parallel_config).data_parallel_size > 1
+        and parallel.enable_expert_parallel
+        and parallel.prefill_context_parallel_size == 1
+        and vllm_config.lora_config is None
+    ):
+        try:
+            for pair in caps.split(","):
+                max_reqs, graph_tokens = map(int, pair.split(":"))
+                if not 0 < max_reqs < graph_tokens or max_reqs in dp_graph_caps:
+                    raise ValueError
+                dp_graph_caps[max_reqs] = graph_tokens
+        except ValueError:
+            raise ValueError(
+                "VLLM_ADAPTIVE_VERIFICATION_DP_GRAPH_CAPS expects comma-separated "
+                "max_requests:graph_tokens pairs with unique positive request "
+                "counts and graph sizes greater than the request counts."
+            ) from None
+
     return AdaptiveVerificationManager(
         req_states,
         query_start_loc,
@@ -654,4 +697,5 @@ def maybe_create_adaptive_verification_manager(
         max_total_logits=max_total_logits,
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
         max_concurrent_batches=vllm_config.max_concurrent_batches,
+        dp_graph_caps=tuple(sorted(dp_graph_caps.items())),
     )
