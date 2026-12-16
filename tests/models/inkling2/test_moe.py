@@ -344,16 +344,22 @@ def test_bmm_matches_dequantized_matmul(
     elif _is_rocm:
         out = bmm_module.bmm(act, swizzle(act_scale), weight, weight_scale, tiles, plan)
     else:
+        operands = [act, swizzle(act_scale), row_scale]
         if use_sm100_kernels():
             bmm = bmm_module.bmm
             weight_in = shuffle_rows(weight)
             scale_in = swizzle_block_scales(shuffle_rows(weight_scale))
+            # Backed like production's operands (see test_gemm_operands_span_128kib).
+            operands = [
+                x
+                if x is None
+                else bmm_module.operand(*x.shape, dtype=x.dtype, device="cuda").copy_(x)
+                for x in operands
+            ]
         else:
             bmm, weight_in, scale_in = moe_sm120.bmm, weight, weight_scale
         out = bmm(
-            act,
-            swizzle(act_scale),
-            row_scale,
+            *operands,
             weight_in,
             scale_in,
             torch.ones(len(counts), device="cuda"),
@@ -650,6 +656,21 @@ def test_linear_k_groups_fp32(tokens: int, hidden: int):
     out = linear_k_groups(x, w)
     assert out.dtype == torch.float32
     torch.testing.assert_close(out, x.double() @ w.double().T, check_dtype=False)
+
+
+@pytest.mark.skipif(_is_rocm, reason="the ROCm linear_k_groups takes no bias")
+@pytest.mark.parametrize("tokens", [1, 33, 4000])
+@pytest.mark.parametrize("hidden", [64, 1152, 4608])
+def test_linear_k_groups_bias(tokens: int, hidden: int):
+    """The bias is added in fp32, before the output is rounded to bf16."""
+    from vllm.models.inkling2.nvidia.ops.linear import linear_k_groups
+
+    torch.manual_seed(0)
+    x = torch.randn(tokens, hidden, device="cuda").bfloat16()
+    w = (torch.randn(384, hidden, device="cuda") * 0.02).bfloat16()
+    bias = torch.randn(384, device="cuda").bfloat16()
+    out = linear_k_groups(x, w, torch.bfloat16, bias)
+    assert torch.equal(out, (linear_k_groups(x, w) + bias.float()).bfloat16())
 
 
 def _moe_reference(
