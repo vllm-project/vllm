@@ -1788,9 +1788,9 @@ def get_default_config(
             and K % block_shape[1] == 0
             and current_platform.is_rocm()
         ):
-            from vllm.platforms.rocm import on_gfx11, on_gfx12
+            from vllm.platforms.rocm import on_gfx11, on_gfx12x
 
-            if on_gfx12():
+            if on_gfx12x():
                 # One quantization group per K iteration (fast path in the
                 # kernel); tiles tuned per batch regime on gfx12.
                 config["BLOCK_SIZE_K"] = block_shape[1]

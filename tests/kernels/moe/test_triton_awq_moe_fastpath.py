@@ -10,6 +10,7 @@ import torch
 
 from vllm.model_executor.layers.fused_moe.fused_moe import (
     fused_moe_kernel_gptq_awq,
+    get_default_config,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
@@ -156,3 +157,59 @@ def test_awq_fused_moe_group_aligned_fast_path(
     )
     tol = 2e-2 if dtype == torch.float16 else 5e-2
     torch.testing.assert_close(c_out, ref, atol=tol, rtol=tol)
+
+
+def test_get_default_config_int4_w4a16_rocm_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm.platforms.rocm as rocm_platform
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+
+    monkeypatch.setattr(rocm_platform, "on_gfx12x", lambda: False)
+    monkeypatch.setattr(rocm_platform, "on_gfx11", lambda: True)
+    cfg_m16 = get_default_config(
+        M=16, E=8, N=192, K=256, topk=2, dtype="int4_w4a16", block_shape=[0, 128]
+    )
+    assert cfg_m16["BLOCK_SIZE_M"] == 16
+    assert cfg_m16["BLOCK_SIZE_N"] == 64
+    assert cfg_m16["BLOCK_SIZE_K"] == 128
+    assert cfg_m16["num_warps"] == 4
+    assert cfg_m16["num_stages"] == 1
+    assert "waves_per_eu" not in cfg_m16
+
+    cfg_m32 = get_default_config(
+        M=32, E=8, N=192, K=256, topk=2, dtype="int4_w4a16", block_shape=[0, 128]
+    )
+    assert cfg_m32["BLOCK_SIZE_M"] == 32
+    assert cfg_m32["BLOCK_SIZE_N"] == 64
+    assert cfg_m32["BLOCK_SIZE_K"] == 128
+    assert cfg_m32["waves_per_eu"] == 4
+
+    cfg_indivisible = get_default_config(
+        M=32, E=8, N=192, K=192, topk=2, dtype="int4_w4a16", block_shape=[0, 128]
+    )
+    assert "BLOCK_SIZE_K" not in cfg_indivisible
+
+    monkeypatch.setattr(rocm_platform, "on_gfx12x", lambda: True)
+    monkeypatch.setattr(rocm_platform, "on_gfx11", lambda: False)
+    cfg_g12_small = get_default_config(
+        M=16, E=8, N=192, K=256, topk=2, dtype="int4_w4a16", block_shape=[0, 128]
+    )
+    assert cfg_g12_small["BLOCK_SIZE_N"] == 128
+    assert cfg_g12_small["BLOCK_SIZE_K"] == 128
+    assert cfg_g12_small["num_stages"] == 1
+
+    cfg_g12_mid = get_default_config(
+        M=64, E=8, N=192, K=256, topk=2, dtype="int4_w4a16", block_shape=[0, 128]
+    )
+    assert cfg_g12_mid["BLOCK_SIZE_M"] == 16
+    assert cfg_g12_mid["BLOCK_SIZE_N"] == 256
+    assert cfg_g12_mid["BLOCK_SIZE_K"] == 128
+
+    cfg_g12_large = get_default_config(
+        M=2048, E=8, N=192, K=256, topk=2, dtype="int4_w4a16", block_shape=[0, 128]
+    )
+    assert cfg_g12_large["BLOCK_SIZE_M"] == 32
+    assert cfg_g12_large["BLOCK_SIZE_N"] == 128
+    assert cfg_g12_large["num_stages"] == 2
