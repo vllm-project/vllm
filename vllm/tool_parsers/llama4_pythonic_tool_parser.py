@@ -133,7 +133,9 @@ class Llama4PythonicToolParser(ToolParser):
                 current_text = current_text[len("<|python_start|>") :]
             if current_text.endswith("<|python_end|>"):
                 current_text = current_text[: current_text.rfind("<|python_end|>")]
-            valid_and_added_text = make_valid_python(current_text)
+            valid_and_added_text = make_valid_python(
+                current_text, delta_len=len(delta_text)
+            )
             if valid_and_added_text is None:
                 return None
             valid_text, added_text = valid_and_added_text

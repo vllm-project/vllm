@@ -185,6 +185,19 @@ def test_tool_call(
         assert actual.function == expected
 
 
+@pytest.mark.parametrize("parser_name", ["pythonic", "llama4_pythonic"])
+def test_completed_call_before_malformed_call(parser_name, default_tokenizer):
+    parser = ToolParserManager.get_tool_parser(parser_name)(default_tokenizer)
+    result = run_tool_extraction_streaming(
+        parser,
+        [
+            "[get_weather(city='San",
+            """ Francisco', metric='celsius'), broken(fmt="),", x=)]""",
+        ],
+    )
+    assert [call.function for call in result.tool_calls] == [SIMPLE_FUNCTION_CALL]
+
+
 def test_streaming_tool_call_with_large_steps(default_tokenizer: TokenizerLike):
     tool_parser: ToolParser = ToolParserManager.get_tool_parser("pythonic")(
         default_tokenizer

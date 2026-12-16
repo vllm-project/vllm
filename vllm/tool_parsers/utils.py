@@ -1024,11 +1024,12 @@ def _is_escaped(text: str, index: int) -> bool:
     return backslashes % 2 == 1
 
 
-def make_valid_python(text: str) -> tuple[str, str] | None:
+def make_valid_python(text: str, *, delta_len: int = 0) -> tuple[str, str] | None:
     """Attempt to close all open brackets/quotes to make partial Python valid.
 
     Used during streaming to parse incomplete tool call expressions by
-    appending the necessary closing characters.
+    appending the necessary closing characters. With delta_len, a newly
+    separated call can be emitted even if the next call is malformed.
 
     Returns:
         A tuple of (completed_text, added_suffix) if the text can be
@@ -1041,6 +1042,7 @@ def make_valid_python(text: str) -> tuple[str, str] | None:
 
     """
     bracket_stack: list[str] = []
+    last_separator = 0
     for index, char in enumerate(text):
         # Inside a string literal only an unescaped matching quote is
         # significant; brackets are literal text. Without this guard a bracket
@@ -1063,7 +1065,16 @@ def make_valid_python(text: str) -> tuple[str, str] | None:
                 raise UnexpectedAstError("Mismatched curly braces")
         elif char in {"'", '"'}:
             bracket_stack.append(char)
+        elif char == "," and index >= len(text) - delta_len and bracket_stack == ["["]:
+            last_separator = index
 
+    result = _complete_python(text, bracket_stack)
+    if result is None and last_separator:
+        return _complete_python(text[:last_separator], ["["])
+    return result
+
+
+def _complete_python(text: str, bracket_stack: list[str]) -> tuple[str, str] | None:
     text = text.rstrip()
     if text.endswith("=") or text.endswith(":"):
         return None
