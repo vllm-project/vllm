@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from json import JSONDecoder
 
 import regex as re
+from markdown_it import MarkdownIt
 from partial_json_parser.core.options import Allow
 
 from vllm.entrypoints.generate.base.protocol import (
@@ -30,13 +31,7 @@ from vllm.tool_parsers.utils import partial_json_loads
 
 
 class Granite20bFCToolParser(ToolParser):
-    """Tool call parser for the granite-20b-functioncalling model intended
-    for use with the examples/tool_chat_template_granite20b_fc.jinja
-    template.
-
-    Used when --enable-auto-tool-choice --tool-call-parser granite-20-fc
-    are all set
-    """
+    """Parse calls from examples/tool_chat_template_granite_20b_fc.jinja."""
 
     engine_based_streaming = True
 
@@ -45,8 +40,7 @@ class Granite20bFCToolParser(ToolParser):
 
         self.bot_token = "<function_call>"
         self._buffer = ""
-        self._code: tuple[str, bool | None] = ("", False)
-        self._initial = True
+        self._prose: list[str] = []
         self._after_call = False
         self.tool_start_token = self.bot_token
 
@@ -65,25 +59,32 @@ class Granite20bFCToolParser(ToolParser):
         content = None
         pos = 0
         calls = []
-        try:
-            while True:
-                marker, _ = self._next_marker(model_output, pos)
-                if marker.partial:
-                    break
-                if not calls:
-                    content = model_output[: marker.start()]
+        while True:
+            marker = self._next_marker(model_output, pos)
+            if marker.partial:
+                break
+            try:
                 call, pos = decoder.raw_decode(model_output, marker.end())
-                calls.append(
-                    ToolCall(
-                        type="function",
-                        function=FunctionCall(
-                            name=call["name"],
-                            arguments=json.dumps(call["arguments"], ensure_ascii=False),
-                        ),
-                    )
+            except (ValueError, RecursionError):
+                end = scan_json_object_end(model_output, marker.end())
+                if end is None:
+                    break
+                pos = end
+                continue
+            name = call.get("name")
+            args = call.get("arguments")
+            if not isinstance(name, str) or not name or not isinstance(args, dict):
+                continue
+            if not calls:
+                content = model_output[: marker.start()]
+            calls.append(
+                ToolCall(
+                    type="function",
+                    function=FunctionCall(
+                        name=name, arguments=json.dumps(args, ensure_ascii=False)
+                    ),
                 )
-        except (ValueError, TypeError, KeyError, RecursionError):
-            return result
+            )
 
         if calls:
             return ExtractedToolCallInformation(
@@ -114,11 +115,8 @@ class Granite20bFCToolParser(ToolParser):
         content = ""
         calls = []
         while self._buffer:
-            marker, self._code = self._next_marker(
-                self._buffer, code=self._code, initial=self._initial
-            )
+            marker = self._next_marker(self._buffer, prose=self._prose)
             prefix = self._buffer[: marker.start()]
-            self._initial = self._initial and marker.partial and not prefix
             # Retain the separator until the next call is confirmed.
             if self._after_call and not prefix.strip():
                 start = marker.end()
@@ -128,7 +126,10 @@ class Granite20bFCToolParser(ToolParser):
                 self._buffer = self._buffer[marker.start() :]
                 start = len(marker.group())
             if marker.partial:
+                if prefix and not self._after_call:
+                    self._prose.append(prefix)
                 break
+            self._prose.clear()
 
             try:
                 obj, end = self._parse_call(start)
@@ -170,56 +171,54 @@ class Granite20bFCToolParser(ToolParser):
             return DeltaMessage(content=content or None, tool_calls=calls)
         return None
 
-    _marker = re.compile(
-        r"(?P<indent>(?:\A|\n) {0,3})?(?P<ticks>`++|~{3,}+)(?=.)"
-        r"|(?P<escape>\\[\\`])|<function_call>\s*(?=\{)",
-        re.DOTALL,
-    )
-
-    _header_end = re.compile(r"[\n`]")
-    _fence_end = re.compile(r"\n {0,3}(?P<ticks>`+|~+)[ \t]*\r?(?=\n)")
+    _marker = re.compile(r"<function_call>\s*(?=\{)")
+    _markdown = MarkdownIt("commonmark", {"html": False}).disable("inline")
 
     @classmethod
     def _next_marker(
         cls,
         text: str,
         pos: int = 0,
-        code: tuple[str, bool | None] = ("", False),
-        initial: bool = True,
-    ) -> tuple[re.Match[str], tuple[str, bool | None]]:
-        """Skip Markdown examples, retaining partial delimiters across deltas."""
-        delimiter, fenced = code
+        prose: Sequence[str] = (),
+    ) -> re.Match[str]:
+        """Check Markdown context only when a candidate marker is complete."""
+        start = pos
         while True:
-            # A backtick in a fence's opening line makes it inline code.
-            if fenced is None:
-                header = cls._header_end.search(text, pos, partial=True)
-                assert header is not None
-                if header.partial:
-                    return header, (delimiter, None)
-                fenced = header[0] == "\n"
-                pos = header.start()
-            pattern = cls._fence_end if fenced else cls._marker
-            match = pattern.search(text, pos, partial=True)
+            match = cls._marker.search(text, pos, partial=True)
             assert match is not None
-            if match.partial:
-                return match, (delimiter, fenced)
-            if ticks := match["ticks"]:
-                if not delimiter:
-                    indent = match["indent"]
-                    fenced = (
-                        len(ticks) >= 3
-                        and indent is not None
-                        and (initial or indent.startswith("\n"))
-                    )
-                    if fenced and ticks.startswith("`"):
-                        fenced = None
-                    if fenced or ticks.startswith("`"):
-                        delimiter = ticks
-                elif ticks == delimiter or (fenced and ticks.startswith(delimiter)):
-                    delimiter, fenced = "", False
-            elif not delimiter and not match["escape"]:
-                return match, (delimiter, fenced)
+            if match.partial or not cls._literal_marker(
+                "".join(prose) + text[start : match.start()]
+            ):
+                return match
             pos = match.end()
+
+    @classmethod
+    def _literal_marker(cls, prefix: str) -> bool:
+        if (len(prefix) - len(prefix.rstrip("\\"))) % 2:
+            return True
+        if not re.search(r"[`~\t]| {4}", prefix):
+            return False
+        # Include the marker so a line of indentation isn't parsed as blank.
+        for token in reversed(cls._markdown.parse(prefix + "<function_call>")):
+            if token.type in ("fence", "code_block"):
+                return True
+            if token.type == "inline":
+                break
+        else:
+            return False
+
+        # Backslashes escape opening ticks, but are literal inside code spans.
+        delimiter = ""
+        escaped = -1
+        for run in re.finditer(r"\\+|`+", token.content):
+            if run[0].startswith("\\"):
+                if len(run[0]) % 2:
+                    escaped = run.end()
+            elif not delimiter:
+                delimiter = run[0][1:] if run.start() == escaped else run[0]
+            elif run[0] == delimiter:
+                delimiter = ""
+        return bool(delimiter)
 
     def _parse_call(self, start: int) -> tuple[dict, int | None]:
         try:

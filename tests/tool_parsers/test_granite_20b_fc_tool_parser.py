@@ -117,9 +117,18 @@ class TestGranite20bFcToolParser(ToolParserTests):
         assert call.function.name == "get_weather"
         assert call.function.arguments == '{"city": "Toky'
 
-    def test_literal_before_parallel_calls(self, tokenizer):
-        text = "Use <function_call> {bad} as an example. "
+    @pytest.mark.parametrize(
+        "literal", ["{bad}", "{}", '{"name":"f","arguments":"{}"}']
+    )
+    def test_literal_before_parallel_calls(self, tokenizer, literal):
+        text = f"Use <function_call> {literal} as an example. "
         call = '<function_call> {"name":"refresh","arguments":{}}'
+        request = ChatCompletionRequest(messages=[], tools=TOOLS)
+        _, content, calls = _parser(tokenizer, request).parse(
+            text + call + "\n" + call, request, enable_auto_tools=True
+        )
+        assert content == text
+        assert [c.name for c in calls] == ["refresh", "refresh"]
         result = _stream(tokenizer, text, call + "\n", call)
         assert result.other_content == text
         assert [t.function.name for t in result.tool_calls] == ["refresh", "refresh"]
@@ -145,7 +154,13 @@ class TestGranite20bFcToolParser(ToolParserTests):
             "Use ```foo```. ",
             "```foo``` is an inline example. ",
             "About ~~~ miles. ",
+            "Checking `C:\\`.\n",
+            "Escaped \\`.\n",
             'See\n  ~~~json\n<function_call> {"name":"refresh","arguments":{}}\n~~~\n',
+            'Example\n\n    <function_call> {"name":"refresh","arguments":{}}\n',
+            '> ~~~json\n> <function_call> {"name":"refresh","arguments":{}}\n> ~~~\n',
+            '- ~~~json\n  <function_call> {"name":"refresh","arguments":{}}\n  ~~~\n',
+            'Type \\<function_call> {"name":"refresh","arguments":{}}\n',
         ],
     )
     def test_call_after_markdown(self, tokenizer, test_config, prefix):
