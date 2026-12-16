@@ -504,22 +504,29 @@ Every quantization method in the model must support loading pre-processed weight
 | Quantization | Supported layers and conditions |
 | --- | --- |
 | Unquantized | Supported, except MoE layers on the MoonEP all2all backend. |
-| `fp8` checkpoints | Linear and MoE layers. This is the `fp8` quantization method, not compressed-tensors FP8. |
-| MXFP4 checkpoints | MoE layers, except GPT-OSS and checkpoints that store packed weights (`weight_packed`). Their linear layers are unquantized. |
-| ModelOpt NVFP4 | Linear and embedding layers. MoE layers on the TRT-LLM or vLLM CUTLASS backend. |
-| ModelOpt `FP8` and `FP8_PER_CHANNEL_PER_TOKEN` | Linear layers on the CUTLASS linear backend. |
-| ModelOpt `FP8_PB_WO` | Linear layers on the CUTLASS block-FP8 backend, on a GPU that it supports. |
-| ModelOpt `MXFP8` | Linear layers on an MXFP8 kernel that supports pre-processed weights. |
-| ModelOpt `INT8_PB_WO` | Linear layers on the Marlin backend with FP16 or BF16 activations. |
-| Online `fp8_per_tensor`, `fp8_per_channel` and `fp8_per_block` | Dense linear layers on the CUTLASS linear backend. The block variant needs a GPU that the CUTLASS block-FP8 kernel supports. |
-| Online `mxfp8` | Linear layers on an MXFP8 kernel that supports pre-processed weights, such as FlashInfer CUTLASS on Blackwell. |
-| AWQ and GPTQ | Linear layers on the Marlin backend with FP16 or BF16 activations. |
-| compressed-tensors W8A8 FP8 | Linear layers on the CUTLASS linear backend, including 128x128 block weights on the CUTLASS block-FP8 backend. |
-| compressed-tensors W8A8 INT8 | Linear layers with per-channel weights and dynamic, symmetric activations on the CUTLASS or Triton INT8 backend. |
-| compressed-tensors WNA16 | Linear layers on the Marlin backend with FP16 or BF16 activations. |
-| AutoRound MXFP8 | Linear layers on an MXFP8 kernel that supports pre-processed weights. |
+| `fp8` checkpoints | Linear and MoE layers. |
+| MXFP4 checkpoints | MoE layers on the FlashInfer TRT-LLM backend with MXFP8 activations (`FLASHINFER_TRTLLM_MXFP4_MXFP8`), except GPT-OSS and packed (`weight_packed`) checkpoints, such as compressed-tensors and AutoRound MXFP4. Their linear layers are unquantized. |
+| ModelOpt NVFP4 (W4A4 and W4A16) | Linear and embedding layers on any backend. MoE layers with `--moe-backend flashinfer_trtllm` or `--moe-backend cutlass`. |
+| ModelOpt `FP8` and `FP8_PER_CHANNEL_PER_TOKEN` | Linear layers with `--linear-backend cutlass`. ModelOpt `W8A16_FP8` and the MoE layers of these checkpoints are not supported. |
+| ModelOpt `FP8_PB_WO` | Linear layers with `--linear-backend cutlass`, on a GPU that the CUTLASS block-FP8 kernel supports. The block-FP8 MoE layers of mixed-precision checkpoints are supported too. |
+| ModelOpt `MXFP8` | Linear layers on an MXFP8 kernel that supports pre-processed weights: FlashInfer CUTLASS or CuTe-DSL on Blackwell, or AITER or the native kernel on ROCm gfx950. Marlin, the default below Blackwell, and FlashInfer TRT-LLM do not. |
+| ModelOpt `INT8_PB_WO` | Linear layers with `--linear-backend marlin` and an FP16 or BF16 model. |
+| Online `fp8_per_tensor`, `fp8_per_channel` and `fp8_per_block` | Linear layers of an unquantized checkpoint with `--linear-backend cutlass`. The block variant needs a GPU that the CUTLASS block-FP8 kernel supports. |
+| Online `mxfp8` | Linear layers of an unquantized checkpoint on an MXFP8 kernel that supports pre-processed weights, as for ModelOpt `MXFP8`. |
+| AWQ and GPTQ | Linear layers with `--linear-backend marlin` and an FP16 or BF16 model. Not supported on ROCm, which has no Marlin kernel. |
+| compressed-tensors W8A8 FP8 | Linear layers with `--linear-backend cutlass`, including 128x128 block weights on the CUTLASS block-FP8 kernel. |
+| compressed-tensors W8A8 INT8 | Linear layers with per-channel weights and dynamic, symmetric activations on the CUTLASS or Triton INT8 kernel. |
+| compressed-tensors WNA16 | Linear layers with `--linear-backend marlin` and an FP16 or BF16 model. |
+| AutoRound FP8 | Linear layers with block-quantized weights. |
+| AutoRound MXFP8 | Linear layers on an MXFP8 kernel that supports pre-processed weights, as for ModelOpt `MXFP8`. |
 
-Other methods, schemes and backends, including MoE layers that the table does not list, are not supported. Select the linear backend with `--linear-backend`, or per quantization scheme with `linear_backend_per_quant`, on both the daemon and the engine; see [Kernel Backends](quantization/kernels.md#selecting-a-backend). The backends are part of the fingerprint, so they must match. The engine reuses the quantized weights and scales without quantizing again. Online quantization of MoE layers and online conversion of an already quantized checkpoint are not supported.
+KV cache scales are supported with every method. Other methods and schemes, such as Quark, TorchAO and FBGEMM FP8, and MoE layers that the table does not list, are not supported.
+
+The support depends on the kernel that each layer actually selects, and automatic selection does not always pick a supported one: on Hopper it can pick Machete instead of Marlin, and on Blackwell FlashInfer instead of CUTLASS. Set the backend explicitly, as the table shows, on both the daemon and the engine, or per quantization scheme with `linear_backend_per_quant`; see [Kernel Backends](quantization/kernels.md#selecting-a-backend). The fingerprint compares the backend options as given, so `auto` on one side does not match `cutlass` on the other, even when both select CUTLASS.
+
+The daemon checks every layer's method when it starts, but not the MoE backend that the MXFP4 and ModelOpt NVFP4 rows require. If the MoE layers select another backend, the daemon caches the weights as usual, and the engine then fails when it maps them, without falling back to disk.
+
+The engine reuses the quantized weights and scales without quantizing again. Online quantization of MoE layers and online quantization of an already quantized checkpoint are not supported, so on a MoE model leave the MoE layers unquantized; see [Separate Schemes for Dense and MoE Layers](quantization/online.md#separate-schemes-for-dense-and-moe-layers).
 
 ## Multi-node and data parallelism
 
