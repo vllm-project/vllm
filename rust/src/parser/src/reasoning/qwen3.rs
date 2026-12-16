@@ -9,7 +9,7 @@ use crate::utils::Marker;
 
 use super::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
-    ReasoningParserContext, Result,
+    ReasoningParserContext, ReasoningTokenBoundaries, Result,
 };
 
 /// Reasoning parser for the Qwen3/Qwen3.5 family.
@@ -50,6 +50,10 @@ impl ReasoningParser for Qwen3ReasoningParser {
         visible: &Format,
     ) -> output_grammar::Result<Option<Format>> {
         Ok(Some(self.inner.wrap_visible_format(visible)))
+    }
+
+    fn reasoning_token_boundaries(&self) -> Option<ReasoningTokenBoundaries> {
+        Some(self.inner.token_boundaries())
     }
 
     fn push(&mut self, delta: DecodedText) -> Result<ReasoningDelta> {

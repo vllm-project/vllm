@@ -70,6 +70,18 @@ pub type DeepSeekV41ReasoningParser = DeepSeekV3ReasoningParser;
 /// MiMo V2 uses bare `<think>...</think>` delimiters.
 pub type MiMoReasoningParser = DeepSeekV3ReasoningParser;
 
+/// Token-level reasoning boundaries exposed for stop-string gating.
+///
+/// Parsers built on token-id delimiters can report these after
+/// [`ReasoningParser::initialize`] so the text decoder can keep client stop
+/// strings dormant while the model is still reasoning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReasoningTokenBoundaries {
+    pub start_token_id: u32,
+    pub end_token_id: u32,
+    pub in_reasoning: bool,
+}
+
 /// Result alias for reasoning parser operations.
 pub type Result<T> = std::result::Result<T, ReasoningError>;
 
@@ -148,6 +160,13 @@ pub trait ReasoningParser: Send {
     /// parsers need `skip_special_tokens = false` while parsing is enabled.
     fn preserve_special_tokens(&self) -> bool {
         false
+    }
+
+    /// Return token-level reasoning boundaries when this parser supports
+    /// token-id based reasoning tracking, for example to scope client stop
+    /// strings to visible content.
+    fn reasoning_token_boundaries(&self) -> Option<ReasoningTokenBoundaries> {
+        None
     }
 
     /// Prepend the reasoning phase implied by the initialized parser state.
