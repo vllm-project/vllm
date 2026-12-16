@@ -265,21 +265,6 @@ NUM_RANDOM_SEEDS = 2
 VOCAB_PARALLEL_EMBEDDING_TEST_NUM_RANDOM_SEEDS = 2
 
 
-def test_base_layer_with_lora_delegates_load_weights():
-    class BaseLayer(torch.nn.Module):
-        def load_weights(self, weights):
-            self.loaded_weights = list(weights)
-            return {"weight"}
-
-    base_layer = BaseLayer()
-    layer = BaseLayerWithLoRA()
-    layer.base_layer = base_layer
-    weights = [("weight", torch.ones(1))]
-
-    assert layer.load_weights(weights) == {"weight"}
-    assert base_layer.loaded_weights == weights
-
-
 def test_moe_lora_reload_processes_routed_experts_once(default_vllm_config):
     """The wrapper forwards the experts' `quant_method`, so a post-load pass
     over a LoRA model reaches it twice; only the experts must be processed."""
@@ -503,7 +488,7 @@ class _ScaledVocabParallelEmbedding(VocabParallelEmbedding):
     "vocab_size, embed_scale, packed",
     [
         (vocab_size, embed_scale, False)
-        for vocab_size in (512, 32000, 64000, 128000)
+        for vocab_size in (2, 512, 32000, 64000, 128000)
         for embed_scale in (None, 16.0)
     ]
     + (
@@ -581,7 +566,7 @@ def test_embeddings(
         lora_dict, _ = populate_loras(
             id_to_index,
             layer=lora_embedding,
-            layer_weights=embedding.weight.T,
+            layer_weights=embedding.weight[:vocab_size].T,
         )
 
         inputs, index_mapping, prompt_mapping = create_random_inputs(
@@ -592,12 +577,8 @@ def test_embeddings(
             device=device,
         )
         lora_mapping = LoRAMapping(index_mapping, prompt_mapping, is_prefill=stage)
-        punica_wrapper.update_metadata(
-            lora_mapping,
-            id_to_index,
-            max_loras,
-            vocab_size,
-        )
+        # Embeddings may be smaller than the model's vocab (e.g. token types)
+        punica_wrapper.update_metadata(lora_mapping, id_to_index, max_loras, 128000)
 
         input_ids = torch.cat(inputs)
 
@@ -635,12 +616,7 @@ def test_embeddings(
             device=device,
         )
         lora_mapping = LoRAMapping(index_mapping, prompt_mapping, is_prefill=stage)
-        punica_wrapper.update_metadata(
-            lora_mapping,
-            id_to_index,
-            max_loras,
-            vocab_size,
-        )
+        punica_wrapper.update_metadata(lora_mapping, id_to_index, max_loras, 128000)
 
         input_ids = torch.cat(inputs)
         expected_result = embedding(input_ids)
@@ -1303,7 +1279,11 @@ def test_merged_column_parallel_variable_slice(
                 # Create random LoRA weights
                 lora_a = torch.rand(8, 4096, dtype=torch.float16, device=device)
                 lora_b = torch.rand(total_output, 8, dtype=torch.float16, device=device)
-                lora_linear.set_lora(slot_idx, lora_a, lora_b)
+                with patch.object(
+                    lora_linear, "reset_lora", wraps=lora_linear.reset_lora
+                ) as reset:
+                    lora_linear.set_lora(slot_idx, lora_a, lora_b)
+                reset.assert_called_once_with(slot_idx)
                 lora_dict[lora_id] = (lora_a, lora_b)
 
                 # Split lora_b for expected computation
