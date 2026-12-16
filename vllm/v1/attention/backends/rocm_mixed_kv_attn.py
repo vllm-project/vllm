@@ -33,17 +33,28 @@ from vllm.v1.attention.ops.rocm_mixed_kv.attention import (
     restored_attention,
     write_native,
 )
-from vllm.v1.attention.ops.rocm_mixed_kv.integration import MixedKVWorkerState
+from vllm.v1.attention.ops.rocm_mixed_kv.integration import (
+    MixedKVWorkerState,
+    fused_workspace_bytes,
+)
 from vllm.v1.attention.ops.rocm_mixed_kv.restore import (
+    Tile,
     flash_restored_attention,
     plan_restoration,
 )
 from vllm.v1.attention.ops.triton_turboquant_store import triton_turboquant_store
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, KVQuantMode
 
+_RESTORE_PLAN_BYTES = 32 * 1024
+
 
 @dataclass
-class RocmMixedKVCaptureMetadata(TurboQuantMetadata):
+class RocmMixedKVMetadata(TurboQuantMetadata):
+    restore_tiles: tuple[Tile, ...] | None = None
+
+
+@dataclass
+class RocmMixedKVCaptureMetadata(RocmMixedKVMetadata):
     """Metadata for the fixed single-token decode capture."""
 
 
@@ -51,6 +62,10 @@ class RocmMixedKVMetadataBuilder(TurboQuantMetadataBuilder):
     _cudagraph_support: ClassVar[AttentionCGSupport] = (
         AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )
+
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        return RocmMixedKVMetadata(**vars(metadata))
 
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
@@ -161,6 +176,8 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
         self.mixed_worker_state: MixedKVWorkerState | None = None
         config = get_current_vllm_config()
         self.mixed_config = config.attention_config.rocm_mixed_kv
+        reserved_tile = self.mixed_config.restore_tile_tokens or 1024
+        self.restore_tile_budget = config.scheduler_config.max_num_seqs * reserved_tile
         self.adaptive_restore = (
             head_size == 128
             and config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
@@ -354,7 +371,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
         )
 
     def _restore(self, query, cache, out, md, layer, requests, tokens) -> None:
-        tile = self.mixed_config.restore_tile_tokens
+        tile = self.mixed_config.restore_tile_tokens or 1024
         args = (
             query,
             cache,
@@ -369,13 +386,45 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
             and md.seq_lens_cpu is not None
             and is_flash_attn_varlen_func_available()
         ):
-            query_offsets = md.query_start_loc_cpu[requests:] - tokens
-            tiles = plan_restoration(
-                query_offsets.tolist(),
-                md.seq_lens_cpu[requests:].tolist(),
-                tile,
-                query.device,
-            )
+            if (
+                self.mixed_config.restore_tile_tokens is None
+                and self.head_size == 128
+                and md.max_seq_len > tile
+                and 2 * seq_lens.numel() * tile <= self.restore_tile_budget
+            ):
+                # Tile buffers scale with the product of requests and tokens.
+                tile *= 2
+            if md.restore_tiles is None:
+                query_offsets = md.query_start_loc_cpu[requests:] - tokens
+                tiles = plan_restoration(
+                    query_offsets.tolist(),
+                    md.seq_lens_cpu[requests:].tolist(),
+                    tile,
+                    query.device,
+                )
+                # One request uses slice indices. At most 64 offset tensors
+                # occupy this reservation at the allocator's 512-byte granularity.
+                if (
+                    seq_lens.numel() == 1
+                    and tile >= 1024
+                    and md.max_seq_len <= 16 * tile
+                    and (
+                        tokens == 0
+                        or _RESTORE_PLAN_BYTES
+                        + fused_workspace_bytes(
+                            tokens,
+                            self.num_heads,
+                            self.head_size,
+                            self.max_num_kv_splits,
+                        )
+                        <= self.restore_tile_budget
+                        * (48 * self.num_kv_heads * self.head_size + 32)
+                    )
+                ):
+                    md.restore_tiles = tuple(tiles)
+                    tiles = md.restore_tiles
+            else:
+                tiles = md.restore_tiles
             out.copy_(
                 flash_restored_attention(
                     *args, seq_lens, layer._tq_centroids, self.scale, tiles, tile

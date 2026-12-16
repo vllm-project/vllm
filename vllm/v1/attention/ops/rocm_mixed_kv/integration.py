@@ -51,6 +51,13 @@ def _mixed_group(
     return mixed[0]
 
 
+def fused_workspace_bytes(tokens: int, heads: int, dim: int, splits: int) -> int:
+    # FP32 split partials, logits, output and the query rotation.
+    return (
+        4 * min(tokens, FUSED_QUERY_TILE) * heads * ((dim + 1) * splits + 4 * dim + 1)
+    )
+
+
 def plan_mixed_kv(
     config: "VllmConfig",
     groups: list["KVCacheGroup"],
@@ -88,8 +95,9 @@ def plan_mixed_kv(
             "ROCM_MIXED_KV requires P16 for D=128 and a P16 multiple for D=256"
         )
     mixed = config.attention_config.rocm_mixed_kv
+    tile = mixed.restore_tile_tokens or 1024
     if mixed.execution_mode == "restore" and (
-        mixed.restore_tile_tokens % spec.block_size
+        tile % spec.block_size
         or config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
     ):
         raise ValueError(
@@ -99,21 +107,14 @@ def plan_mixed_kv(
     num_layers = len(group.layer_names)
     dim = spec.head_size
     max_reqs = config.scheduler_config.max_num_seqs
-    fused_rows = min(config.scheduler_config.max_num_batched_tokens, FUSED_QUERY_TILE)
-    # FP32 split partials, logits, output and the query rotation.
-    fused_bytes = (
-        4
-        * fused_rows
-        * num_heads
-        * (
-            (dim + 1) * config.attention_config.tq_max_kv_splits_for_cuda_graph
-            + 4 * dim
-            + 1
-        )
+    fused_bytes = fused_workspace_bytes(
+        config.scheduler_config.max_num_batched_tokens,
+        num_heads,
+        dim,
+        config.attention_config.tq_max_kv_splits_for_cuda_graph,
     )
     # Eager restore tensor reservation includes reconstruction intermediates,
     # merge intermediates and masks. This includes all request rows in one tile.
-    tile = mixed.restore_tile_tokens
     restore_bytes = max_reqs * (
         48 * spec.num_kv_heads * tile * dim
         + 6 * 4 * num_heads * RESTORE_QUERY_TILE * (tile + dim)

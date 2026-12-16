@@ -54,8 +54,9 @@ class RocmMixedKVConfig:
     execution_mode: Literal["adaptive", "fused", "restore"] = "adaptive"
     """Consumer for cached context. Fresh prefill uses original BF16 KV."""
 
-    restore_tile_tokens: Literal[512, 1024, 2048] = 1024
-    """Maximum number of historical tokens restored at once per request."""
+    restore_tile_tokens: Literal[512, 1024, 2048] | None = None
+    """Maximum historical tokens restored per request in one tile. The default
+    allows larger tiles when fewer requests share the restore workspace."""
 
 
 @config

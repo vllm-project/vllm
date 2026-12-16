@@ -255,3 +255,51 @@ def test_mixed_attention_matches_reconstructed_cache(
         packed_only = fused_attention(*packed_args, num_splits=4)
         graph.replay()
         torch.testing.assert_close(graph_output, packed_only, atol=0.008, rtol=0.016)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires Triton GPU")
+@pytest.mark.parametrize("first", [True, False])
+def test_restore_merge_updates_ragged_token_indices(first):
+    from vllm.v1.attention.ops.rocm_mixed_kv.restore import _merge_restore_partial
+    from vllm.v1.attention.ops.triton_merge_attn_states import merge_attn_states
+
+    device = torch.device("cuda")
+    heads, dim, rows = 8, 128, 4
+    indices = torch.tensor([0, 3, 7], device=device, dtype=torch.long)
+    running = torch.randn(9, heads, dim, dtype=torch.bfloat16, device=device)
+    running_lse = torch.randn(heads, 9, dtype=torch.float32, device=device)
+    partial = torch.randn(3, heads, dim, dtype=running.dtype, device=device)
+    partial_lse = torch.randn(3, heads, device=device).T
+    partial_lse[0, 1] = running_lse[0, 3] = -torch.inf
+    expected, expected_lse = running.clone(), running_lse.clone()
+
+    prefix = torch.zeros_like(partial) if first else running[indices]
+    prefix_lse = (
+        torch.full_like(partial_lse, -torch.inf)
+        if first
+        else running_lse[:, indices].contiguous()
+    )
+    values, lse = torch.empty_like(partial), torch.empty_like(prefix_lse)
+    merge_attn_states(values, prefix, prefix_lse, partial, partial_lse, output_lse=lse)
+    expected[indices], expected_lse[:, indices] = values, lse
+
+    _merge_restore_partial[(6,)](
+        running,
+        running_lse,
+        partial,
+        partial_lse,
+        indices,
+        3,
+        0,
+        *partial.stride()[:2],
+        *partial_lse.stride(),
+        running_lse.stride(0),
+        HEADS=heads,
+        HEAD_DIM=dim,
+        ROWS=rows,
+        INDEXED=True,
+        FIRST=first,
+        num_warps=4,
+    )
+    torch.testing.assert_close(running, expected, atol=0.008, rtol=0.016)
+    torch.testing.assert_close(running_lse, expected_lse, atol=1e-6, rtol=0)

@@ -7,8 +7,8 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends import fa_utils
-from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.ops.triton_turboquant_decode import _tq_full_dequant_kv
 
 
@@ -95,6 +95,60 @@ def plan_restoration(
             yield Tile(tile_start, partitions)
 
 
+@triton.jit
+def _merge_restore_partial(
+    Running,
+    RunningLse,
+    Partial,
+    PartialLse,
+    Indices,
+    tokens,
+    start,
+    partial_token_stride,
+    partial_head_stride,
+    partial_lse_head_stride,
+    partial_lse_token_stride,
+    running_lse_head_stride,
+    HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROWS: tl.constexpr,
+    INDEXED: tl.constexpr,
+    FIRST: tl.constexpr,
+):
+    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    token = row // HEADS
+    head = row % HEADS
+    valid = token < tokens
+    target = tl.load(Indices + token, valid, 0) if INDEXED else token + start
+    dim = tl.arange(0, HEAD_DIM)
+    dst = (target * HEADS + head)[:, None] * HEAD_DIM + dim
+    lse_dst = head * running_lse_head_stride + target
+    suffix_offset = token * partial_token_stride + head * partial_head_stride
+    suffix = tl.load(Partial + suffix_offset[:, None] + dim, valid[:, None], 0)
+    suffix_lse = tl.load(
+        PartialLse + head * partial_lse_head_stride + token * partial_lse_token_stride,
+        valid,
+        -float("inf"),
+    )
+    suffix_lse = tl.where(suffix_lse == float("inf"), -float("inf"), suffix_lse)
+    if FIRST:
+        result = tl.where(suffix_lse[:, None] == -float("inf"), 0.0, suffix)
+        lse = suffix_lse
+    else:
+        prefix = tl.load(Running + dst, valid[:, None], 0)
+        prefix_lse = tl.load(RunningLse + lse_dst, valid, -float("inf"))
+        maximum = tl.maximum(prefix_lse, suffix_lse)
+        both_empty = maximum == -float("inf")
+        maximum = tl.where(both_empty, 0.0, maximum)
+        p = tl.exp(prefix_lse - maximum)
+        s = tl.exp(suffix_lse - maximum)
+        denom = tl.where(both_empty, 1.0, p + s)
+        result = prefix * (p / denom)[:, None] + suffix * (s / denom)[:, None]
+        lse = tl.where(both_empty, -float("inf"), tl.log(denom) + maximum)
+    tl.store(Running + dst, result, valid[:, None])
+    tl.store(RunningLse + lse_dst, lse, valid)
+
+
 def flash_restored_attention(
     query: torch.Tensor,
     packed_cache: torch.Tensor,
@@ -116,7 +170,7 @@ def flash_restored_attention(
     keys = torch.empty(shape, dtype=query.dtype, device=query.device)
     values = torch.empty_like(keys)
     native_k, native_v = native_kv if native_kv is not None else (None, None)
-    running = torch.zeros_like(query)
+    running = query.new_zeros(query.shape)
     running_lse = torch.full(
         (query.shape[1], query.shape[0]),
         -torch.inf,
@@ -171,17 +225,26 @@ def flash_restored_attention(
                 causal=part.causal,
                 return_attn_probs=True,
             )
-            previous_lse = running_lse[:, part.query_indices].contiguous()
-            merged = torch.empty_like(out)
-            merged_lse = torch.empty_like(previous_lse)
-            merge_attn_states(
-                merged,
-                running[part.query_indices],
-                previous_lse,
-                out.contiguous(),
-                lse.contiguous(),
-                output_lse=merged_lse,
+            indices = part.query_indices
+            indexed = isinstance(indices, torch.Tensor)
+            rows = 4
+            heads, dim = out.shape[1:]
+            _merge_restore_partial[(triton.cdiv(out.shape[0] * heads, rows),)](
+                running,
+                running_lse,
+                out,
+                lse,
+                indices if indexed else None,
+                out.shape[0],
+                0 if indexed else indices.start,
+                *out.stride()[:2],
+                *lse.stride(),
+                running_lse.stride(0),
+                HEADS=heads,
+                HEAD_DIM=dim,
+                ROWS=rows,
+                INDEXED=indexed,
+                FIRST=tile.start == 0,
+                num_warps=4,
             )
-            running[part.query_indices] = merged
-            running_lse[:, part.query_indices] = merged_lse
     return running
