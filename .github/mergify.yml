@@ -129,7 +129,7 @@ pull_request_rules:
       - files=vllm/pooling_params.py
       - files~=^vllm/v1/pool/
       - files~=^vllm/v1/worker/gpu/pool/
-      - files~=^tests/entrypoints/pooling/
+      - files~=^tests/entrypoints/(e2e|unit_tests)/pooling/
       - files~=^tests/models/(language|multimodal)/pooling(_mteb_test)?/
       - files~=^tests/model_executor/layers/test_pooler_.*\.py$
       - files=tests/test_pooling_params.py
@@ -439,7 +439,7 @@ pull_request_rules:
       - files=docs/features/structured_outputs.md
       - files~=^examples/features/structured_outputs/
       - files~=^tests/v1/structured_output/
-      - files=tests/entrypoints/llm/test_struct_output_generate.py
+      - files=tests/entrypoints/unit_tests/llm/test_struct_output_generate.py
       - files~=^vllm/v1/structured_output/
   actions:
     label:
@@ -535,11 +535,11 @@ pull_request_rules:
   conditions:
     - label != stale
     - or:
-      - files~=^tests/tool_use/
+      - files~=^tests/entrypoints/(e2e|unit_tests)/tool_use/
       - files~=^tests/tool_parsers/
       - files~=^tests/parser/
       - files~=^tests/reasoning/
-      - files~=^tests/entrypoints/openai/.*tool.*
+      - files~=^tests/entrypoints/(e2e|unit_tests)/openai/.*tool.*
       - files~=^vllm/tool_parsers/
       - files~=^vllm/parser/
       - files~=^vllm/reasoning/
@@ -605,7 +605,7 @@ pull_request_rules:
     - or:
       - files~=^vllm/model_executor/model_loader/tensorizer.py
       - files~=^vllm/model_executor/model_loader/tensorizer_loader.py
-      - files~=^tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
+      - files~=^tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py
       - files~=^tests/model_executor/model_loader/tensorizer_loader/
   actions:
     assign:

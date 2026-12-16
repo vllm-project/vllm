@@ -89,6 +89,26 @@ vllm serve <model> --ec-transfer-config '{
 4. A `NACK_NOT_READY` means the producer announced the encoding but its GPU→mmap save has not landed yet. The consumer releases the in-flight entry without recording a failure and re-requests the read on a later step, so a save that lands a few steps late costs latency rather than a recompute.
 5. On any other NACK (`NACK_MISSING`, `NACK_INCOMPAT`, `NACK_VERSION`, `NACK_INTERNAL`), ack timeout, read timeout, or peer disconnect, the consumer discards the in-flight entry and falls back to local encoding for that `mm_hash` — a P2P failure never blocks the request indefinitely.
 
+Before starting READs, the consumer reserves space for a request's remaining
+remote encodings, counting each shared encoding once. A request starts its
+remote transfer timeout after its first reservation. If it later needs to
+reacquire capacity, the consumer handles terminal READ failures and expired
+transfer budgets before trying to reserve again. Ready encodings in a reservation
+stay protected while the request needs them. If the required encodings exceed the
+entire CPU region, the consumer falls back when local input is available or fails
+the request when it only has placeholder metadata.
+
+Capacity waiters keep their FIFO positions. A waiting request can pass an earlier
+waiter when the scheduler's current LoRA slots prevent that waiter from running
+or its external KV lookup is pending. If capacity is insufficient, an eligible
+waiting request can reclaim reservations from non-running owners blocked for
+either reason. Reclaimed owners rejoin the capacity queue and may need to
+refetch an evicted encoding.
+
+A running request that loses a GPU encoder-cache hit can reclaim reservations from
+waiting requests. In-flight READs and H2D copies retain their blocks until their
+existing completion paths release them.
+
 ### Protocol
 
 - **Control plane**: ZMQ. By default, each producer binds a `ROUTER` socket on the local IP returned by vLLM's `get_ip()` with an OS-assigned port and advertises the bound port through `ec_transfer_params.peer_port`. Optional host and port overrides are listed below. Each consumer opens one `DEALER` connection per producer peer, with ZMQ heartbeating (2s interval, 4s timeout, 8s TTL) to detect a dead peer. `XferReq`/`XferAck` are `msgspec` msgpack structs, versioned by `EC_CONNECTOR_VERSION` (currently `1`) — a version mismatch is NACKed.

@@ -570,6 +570,12 @@ def _aiter_deferred_activation_key(
         )
     elif config.use_mxfp4_w4a4_dsv4:
         computed_key = kMxfp4Dynamic
+    elif config.activation == MoEActivation.RELU2_NO_MUL:
+        # BF16 only: the higher-precision fallback of a requested MXFP8, which
+        # VLLM_STRICT_QUANT_SCHEME forbids
+        if activation_key == kMxfp8Dynamic and not envs.VLLM_STRICT_QUANT_SCHEME:
+            return None
+        computed_key = None
     elif (
         activation_key == kMxfp8Dynamic
         and (backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8 or user_requested)
@@ -635,8 +641,7 @@ def _resolve_humming_activation_key(
         and current_platform.is_device_capability_family(90)
     ):
         logger.info_once(
-            "Running checkpoint MXFP8 MoE activations as block FP8 "
-            "(group 128) on Hopper."
+            "Running MXFP8 MoE activations as block FP8 (group 128) on Hopper."
         )
         return kFp8Dynamic128Sym
     return activation_key
