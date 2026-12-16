@@ -73,9 +73,9 @@ class _TimedIteration:
     is_dummy: bool
     start: torch.Event
     end: torch.Event
-    # Pinned host copy of the sampled EP dispatch and combine times in ns and
-    # the number of sampled layers, complete with `end`, and the MoE layers
-    # per forward pass to scale them to.
+    # Pinned host copy of the EP timer rows, complete with `end`: per
+    # microbatch the sampled dispatch and combine times in ns and the number
+    # of sampled layers. The MoE layers per forward pass scale them.
     ep_collective_ns: torch.Tensor | None = None
     ep_num_layers: int = 0
     # The DP sync made while the iteration ran, the same on every DP rank.
@@ -85,11 +85,13 @@ class _TimedIteration:
         """Read the elapsed time. Both events must have completed."""
         ep_ms: list[float | None] = [None, None]
         if self.ep_collective_ns is not None:
-            dispatch_ns, combine_ns, timed_layers = self.ep_collective_ns.tolist()
-            # None timed under dual batch overlap.
-            if timed_layers:
-                ns_to_ms = self.ep_num_layers / timed_layers / 1e6
-                ep_ms = [dispatch_ns * ns_to_ms, combine_ns * ns_to_ms]
+            # Microbatches add up; one that timed no layer is skipped.
+            rows = [row for row in self.ep_collective_ns.tolist() if row[2]]
+            if rows:
+                ep_ms = [
+                    sum(row[i] * self.ep_num_layers / row[2] for row in rows) / 1e6
+                    for i in (0, 1)
+                ]
         details = self.details
         return SchedulerIterationDetails(
             iteration_index=self.index,

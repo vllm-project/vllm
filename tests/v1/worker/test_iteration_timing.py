@@ -320,17 +320,17 @@ def test_logger_logs_every_iteration_record(gpu, monkeypatch):
 class FakeCollectiveTimer:
     """Reports `ns` in dispatch and half of it in combine for every iteration."""
 
-    def __init__(self, ns: int, num_layers: int, timed_layers: int):
+    def __init__(self, ns, num_layers, timed_layers, microbatches=1):
         self.ns, self.num_layers, self.timed_layers = ns, num_layers, timed_layers
+        self.microbatches = microbatches
         self.resets = 0
 
     def reset(self):
         self.resets += 1
 
     def snapshot(self):
-        return SimpleNamespace(
-            tolist=lambda: [self.ns, self.ns // 2, self.timed_layers]
-        )
+        row = [self.ns, self.ns // 2, self.timed_layers, 0]
+        return SimpleNamespace(tolist=lambda: [row] * self.microbatches)
 
 
 def test_record_carries_the_ep_collective_time(gpu):
@@ -349,8 +349,17 @@ def test_record_carries_the_ep_collective_time(gpu):
     assert timer.resets == 2
 
 
+def test_microbatch_ep_collective_times_add_up(gpu):
+    worker = FakeWorker()
+    worker.iteration_timer.ep_collective_timer = FakeCollectiveTimer(
+        1_000_000, num_layers=48, timed_layers=6, microbatches=2
+    )
+    worker.step()
+    (record,) = worker.completed()
+    assert record.ep_dispatch_ms == 16.0 and record.ep_combine_ms == 8.0
+
+
 def test_iteration_without_timed_layers_has_no_ep_collective_time(gpu):
-    # Dual batch overlap times no layer.
     worker = FakeWorker()
     worker.iteration_timer.ep_collective_timer = FakeCollectiveTimer(
         0, num_layers=48, timed_layers=0

@@ -493,7 +493,9 @@ class Worker(WorkerBase):
             return
         ep_group = get_ep_group()
         if ep_group.world_size > 1:
-            timer = EPCollectiveTimer(self.device)
+            timer = EPCollectiveTimer(
+                self.device, max(1, self.parallel_config.num_ubatches)
+            )
             ep_group.collective_timer = timer
             self.iteration_timer.ep_collective_timer = timer
             if self.parallel_config.data_parallel_size > 1:

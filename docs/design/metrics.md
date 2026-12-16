@@ -321,7 +321,8 @@ balancing. The values arrive one or two steps after the iteration ran.
 Only every 8th MoE layer is timed, and the sum is scaled by the layer count.
 The waits are a lower bound: the per-layer times are summed before the
 subtraction, so waits in different layers can cancel. The exchange covers
-model runner v2. Iterations that run with dual batch overlap are not timed.
+model runner v2. With dual batch overlap each microbatch is timed without the
+other one's work, and the iteration reports their sum.
 
 ### Metrics Publishing - Logging
 

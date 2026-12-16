@@ -36,14 +36,18 @@ def run_forward(timer: EPCollectiveTimer, forward, sleep_layers=(), sleep_in=0):
             timer.begin(opens_layer)
             if layer in sleep_layers and sleep_in == (0 if opens_layer else 1):
                 torch.cuda._sleep(SLEEP_CYCLES)
-            timer.end(opens_layer)
+            timer.end()
+
+
+def read_rows(timer: EPCollectiveTimer) -> list[list[int]]:
+    """Per microbatch: dispatch and combine ns and timed layers."""
+    host = timer.snapshot()
+    torch.accelerator.synchronize()
+    return [row[:3] for row in host.tolist()]
 
 
 def read(timer: EPCollectiveTimer) -> list[int]:
-    """Dispatch and combine ns and timed layers of the iteration."""
-    host = timer.snapshot()
-    torch.accelerator.synchronize()
-    return host.tolist()
+    return read_rows(timer)[0]
 
 
 def test_only_sampled_layers_are_timed(forward):
@@ -101,3 +105,38 @@ def test_timed_ep_collective_skips_local_prepare(forward, monkeypatch, crosses_r
             pass
     assert timer.num_layers == (NUM_LAYERS if crosses_ranks else 0)
     assert (read(timer)[0] > 0) == crosses_ranks
+
+
+def test_microbatches_exclude_each_others_work(forward, monkeypatch):
+    """Dual batch overlap: microbatch 0 yields inside its dispatch, then 1
+    dispatches and runs 0's receive hook."""
+    timer = EPCollectiveTimer(torch.device("cuda"), num_microbatches=2)
+    current = SimpleNamespace(ubatch=0)
+    monkeypatch.setattr(ep_timing, "dbo_current_ubatch_id", lambda: current.ubatch)
+    run_forward(timer, forward)  # compile the kernels
+    contexts = [FakeForwardContext(), FakeForwardContext()]
+    timer.reset()
+
+    def switch_to(ubatch):
+        current.ubatch = ubatch
+        forward.ctx = contexts[ubatch]
+
+    for _ in range(2):  # layer 1 is sampled
+        switch_to(0)
+        timer.begin(True)
+        timer.pause(0)
+        switch_to(1)
+        timer.begin(True)
+        torch.cuda._sleep(SLEEP_CYCLES)
+        timer.pause(1)
+        timer.resume(0)
+        torch.cuda._sleep(SLEEP_CYCLES // 10)  # 0's receive hook
+        timer.pause(0)
+        timer.resume(1)
+        timer.end()
+        switch_to(0)
+        timer.resume(0)
+        timer.end()
+    (dispatch0, _, timed0), (dispatch1, _, timed1) = read_rows(timer)
+    assert timed0 == timed1 == 1
+    assert dispatch1 > 5 * dispatch0 > 0
