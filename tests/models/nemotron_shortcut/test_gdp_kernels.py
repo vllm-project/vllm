@@ -86,9 +86,11 @@ def _step(mixer, state, q, k, v, a, b, l2norm: bool = True):
 @pytest.mark.parametrize("heads", [4, 10, 24])
 @pytest.mark.parametrize("width", [1, 4, 8, 16])
 @pytest.mark.parametrize("batch", [1, 8])
-def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads, dtype):
     """Decode and verify keep every accepted token's state snapshot, skip
-    unallocated (-1) slots and leave the other slots alone, also in a graph."""
+    unallocated (-1) slots and leave the other slots alone, also in a graph.
+    An FP16 pool rounds each stored snapshot to nearest."""
     from flashinfer.cake_gdp import cake_gated_delta_product_mtp
 
     mixer = _mixer(heads)
@@ -101,14 +103,15 @@ def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads):
     a = torch.randn(batch, width, heads, device=device, dtype=q.dtype)
     b = torch.randn(batch, width, n, heads, device=device, dtype=q.dtype)
     pool = torch.randn(batch * (width + 1) + 1, heads, VALUE, KEY, device=device)
+    pool = pool.to(dtype)
     original = pool.clone()
     read = torch.arange(1, batch + 1, device=device, dtype=torch.int32)
     slots = torch.arange(
         batch + 1, batch * (width + 1) + 1, device=device, dtype=torch.int32
     ).reshape(batch, width)
     slots[-1, -1] = -1  # an unallocated snapshot, as in a ragged window
-    state = original[read.long()].clone()
-    expected_pool = original.clone()
+    state = original[read.long()].float()
+    expected_pool = original.to(torch.float32, copy=True)
     expected = torch.empty_like(v[:, :, 0], dtype=torch.float32)
     for t in range(width):
         expected[:, t] = _step(
@@ -138,8 +141,10 @@ def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads):
     actual, returned_pool = run(out)
     assert actual.data_ptr() == out.data_ptr()
     assert returned_pool.data_ptr() == pool.data_ptr()
+    # FP16 adds the store's rounding, half a unit in the last place.
+    pool_tol = dict(atol=2e-4, rtol=2e-3 if dtype == torch.float32 else 3e-3)
     torch.testing.assert_close(actual.float(), expected, atol=2e-3, rtol=2e-2)
-    torch.testing.assert_close(pool, expected_pool, atol=2e-4, rtol=2e-3)
+    torch.testing.assert_close(pool.float(), expected_pool, **pool_tol)
     torch.testing.assert_close(pool[0], original[0], atol=0, rtol=0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -148,7 +153,7 @@ def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads):
     graph.replay()
     torch.accelerator.synchronize()
     torch.testing.assert_close(out.float(), expected, atol=2e-3, rtol=2e-2)
-    torch.testing.assert_close(pool, expected_pool, atol=2e-4, rtol=2e-3)
+    torch.testing.assert_close(pool.float(), expected_pool, **pool_tol)
 
 
 @pytest.mark.parametrize("drafts", [(3, 1, 0, 3), (0, 0)])
