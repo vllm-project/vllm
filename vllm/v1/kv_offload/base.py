@@ -172,7 +172,11 @@ class OffloadingParent(ABC):
 
 
 class StoreTrigger(Enum):
-    """Why the connector asks the manager to store the keys."""
+    """Why the connector asks the manager to store the keys.
+
+    Set with the store_trigger key of kv_connector_extra_config, by the
+    value of each trigger.
+    """
 
     # The chunks are complete. The eager store.
     ON_COMPUTE = "on_compute"
@@ -181,6 +185,9 @@ class StoreTrigger(Enum):
     ON_HANDOFF = "on_handoff"
     # The request is preempted and its GPU blocks are about to be freed.
     ON_PREEMPTION = "on_preemption"
+    # The block pool gives blocks of the chunks to new requests in this step.
+    # req_context is None, and the call can come after on_request_finished.
+    ON_OVERWRITE = "on_overwrite"
 
 
 class OffloadPolicy(Enum):
@@ -251,7 +258,8 @@ class CompletedTransfer:
     """A store or load job that every worker has finished."""
 
     keys: Collection[OffloadKey]
-    req_context: ReqContext
+    # None for a store that belongs to no request (StoreTrigger.ON_OVERWRITE).
+    req_context: ReqContext | None
     # The trigger given to prepare_store(), or None for a load.
     trigger: StoreTrigger | None
     # False if a worker reported the job as failed.
@@ -481,7 +489,7 @@ class OffloadingManager(ABC):
     def prepare_store(
         self,
         keys: Collection[OffloadKey],
-        req_context: ReqContext,
+        req_context: ReqContext | None,
         *,
         trigger: StoreTrigger,
         drain: bool = False,
@@ -492,7 +500,8 @@ class OffloadingManager(ABC):
 
         Args:
             keys: the keys identifying the blocks.
-            req_context: per-request context (e.g. kv_transfer_params).
+            req_context: per-request context (e.g. kv_transfer_params), or
+                None for StoreTrigger.ON_OVERWRITE.
             trigger: why the connector asks for the store.
             drain: whether the store continues a finished request's tail. A
                 manager that evicts should not evict the request's own chunks
