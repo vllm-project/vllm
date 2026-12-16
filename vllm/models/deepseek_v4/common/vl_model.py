@@ -111,6 +111,8 @@ class DeepseekV4ForConditionalGeneration(
     # starts with a compressor-alignment pad
     mm_prefix_clamp_sliding_window = True
     mm_prefix_span_leading_pad_modulus = COMPRESS_PAD_TO
+    # No engram lookback; read by the replay model state.
+    token_lookback_depth = 0
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -184,6 +186,9 @@ class DeepseekV4ForConditionalGeneration(
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
         )
+        # SWA bounded replay runs through the text model's model state.
+        if hasattr(self.language_model, "get_model_state_cls"):
+            self.get_model_state_cls = self.language_model.get_model_state_cls
 
         self.hf_to_vllm_mapper = _make_deepseek_v4_vl_weights_mapper(
             text_mapper, image_enabled

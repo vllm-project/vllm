@@ -180,6 +180,17 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         return False
 
     @classmethod
+    def requests_sliding_window_replay(
+        cls, kv_transfer_config: KVTransferConfig
+    ) -> bool:
+        # Opt-in (DeepSeek-V4): an engine's local prefix hits, e.g. a decoder's
+        # on a later turn, are then decided by the compressed KV alone, not by
+        # the sliding-window cache and compressor states too, which the replay
+        # rebuilds. The rebuilt window state is approximate, so off by default.
+        extra = kv_transfer_config.kv_connector_extra_config
+        return bool(extra.get("rebuild_sliding_window", False))
+
+    @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig):
         if vllm_config.model_config is None:
             logger.warning_once(

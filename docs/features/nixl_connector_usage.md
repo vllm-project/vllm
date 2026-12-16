@@ -196,6 +196,13 @@ See [KV cache checksums](disagg_prefill.md#kv-cache-checksums) for configuration
     - P and D must use the same value; in push mode the handshake rejects a mismatch, unless `enforce_handshake_compat` is `false`.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"mamba_checkpoint_backoff": true}}'`
 
+- `rebuild_sliding_window` (via `kv_connector_extra_config`): For DeepSeek-V4, keep the sliding-window cache and compressor states out of prefix caching and rebuild them after a prefix hit by recomputing the hit's last window, so a decoder's later turns can hit its own prefix cache. (Optional)
+    - Default: `false`
+    - Every local prefix hit of the engine, a prefiller's included, then recomputes the hit's last window, and the rebuilt window state is approximate.
+    - P and D must use the same value; in push mode the handshake rejects a mismatch, unless `enforce_handshake_compat` is `false`, and in pull mode the decoder loads only up to its own cut and logs a warning.
+    - Under `MultiConnector`, every child connector must set it.
+    - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"rebuild_sliding_window": true}}'`
+
 ## Bidirectional KV Transfer (Multi-turn)
 
 In standard disaggregated prefilling, KV cache flows in one direction: Prefill (P) computes the KV cache and Decode (D) reads from P. For multi-turn conversations this is wasteful — D already holds the KV cache corresponding to the generated tokens from prior turns, yet P must recompute it from scratch on every new turn. Bidirectional KV transfer lets P **pull** existing KV blocks from D via RDMA before computing only the new tokens, significantly reducing Time-To-First-Token (TTFT) for long-prefill such as **multi-turn heavy scenarios**.

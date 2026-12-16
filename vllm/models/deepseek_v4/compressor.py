@@ -42,15 +42,15 @@ logger = init_logger(__name__)
 def dsv4_swa_replay_enabled(vllm_config: VllmConfig) -> bool:
     """Whether DeepSeek-V4 rebuilds its sliding-window state by replay.
 
-    ROCm only, and only when the KV connector asks for it (UMBP with
-    `rebuild_sliding_window: true`): the SWA cache and compressor states then
-    stay out of prefix caching, so the connector stores just the compressed KV
-    and the scheduler recomputes the last window of every hit. The ROCm sparse
+    CUDA and ROCm only, and only when the KV connector asks for it (UMBP or
+    NIXL with `rebuild_sliding_window: true`): the SWA cache and compressor
+    states then stay out of prefix caching, so only the compressed KV decides a
+    hit and the scheduler recomputes the last window of every hit. The sparse
     SWA metadata clamps the window at `replay_start`. Unlike DeepSeek-V4.1,
     V4 needs about `sliding_window * num_layers` replayed tokens for an exact
     window state, so the one-window replay is an approximation.
     """
-    if not current_platform.is_rocm():
+    if not current_platform.is_cuda_alike():
         return False
     kv_transfer_config = vllm_config.kv_transfer_config
     if kv_transfer_config is None:
@@ -69,20 +69,27 @@ def dsv4_swa_replay_enabled(vllm_config: VllmConfig) -> bool:
         blockers.append("prefill context parallelism")
     if blockers:
         logger.warning_once(
-            "DeepSeek-V4 SWA bounded replay: disabled (%s); %s stores every "
-            "KV cache group, including the sliding-window cache and "
-            "compressor states.",
+            "DeepSeek-V4 SWA bounded replay: disabled (%s) although %s asks "
+            "for it; the sliding-window cache and compressor states stay in "
+            "prefix caching.",
             ", ".join(blockers),
             kv_transfer_config.kv_connector,
         )
         return False
     logger.info_once(
-        "DeepSeek-V4 SWA bounded replay: enabled; %s stores the compressed KV "
-        "only, and the sliding-window cache and compressor states stay out of "
-        "prefix caching and are rebuilt by recomputing each hit's last window.",
+        "DeepSeek-V4 SWA bounded replay: enabled for %s; the sliding-window "
+        "cache and compressor states stay out of prefix caching and are rebuilt "
+        "by recomputing each hit's last window.",
         kv_transfer_config.kv_connector,
     )
     return True
+
+
+def dsv4_swa_replay_model_state_cls():
+    """The model state that runs the replay (see `dsv4_swa_replay_enabled`)."""
+    from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+
+    return DeepseekV41ModelState
 
 
 def _prefer_two_stage_compressor() -> bool:
