@@ -662,7 +662,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         )
         self.impl = impl  # type: ignore[assignment]
         # ShardQ (see vllm.v1.attention.ops.shardq), if the impl supports it.
-        self.use_shardq = shardq_eligible and getattr(impl, "use_shardq", False)
+        self.use_shardq = shardq_eligible and impl.use_shardq
+        impl.use_shardq = self.use_shardq
         # Indexer cache bytes per token, for DCP ShardQ (0: no indexer).
         self.shardq_index_entry_bytes = 0
         if self.use_shardq:
@@ -941,6 +942,20 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     def writes_kv_cache(self) -> bool:
         return self.kv_sharing_target_layer_name is None or self.writes_shared_kv_cache
 
+    def reserve_profile_memory(self, like: torch.Tensor) -> None:
+        """Claim in the memory profile run, which skips attention, what a real
+        step allocates. A full chunk's `kv_b_proj` output and concatenated `k`
+        are alive together in `_compute_prefill_context`."""
+        shape = (self.chunked_prefill_workspace_size, self.num_heads)
+        kv_nope = like.new_empty((*shape, self.qk_nope_head_dim + self.v_head_dim))
+        k = like.new_empty((*shape, self.qk_nope_head_dim + self.qk_rope_head_dim))
+        del kv_nope, k
+        self.impl.reserve_workspace()
+        if self.use_shardq and self.impl.dcp_world_size > 1:
+            from vllm.v1.attention.ops.dcp_shardq.context import reserve_dcp_shardq
+
+            reserve_dcp_shardq(self, like.device)
+
     @property
     def chunked_prefill_workspace_size(self) -> int:
         if self._chunked_prefill_workspace_size is None:
@@ -1160,26 +1175,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
 
         if attn_metadata is None:
-            # During the profile run try to simulate to worse case output size
-            # for `self.kv_b_proj(kv_c_normed)` in `_compute_prefill_context`
-            # since this can be large
-            _ = torch.empty(
-                (
-                    self.chunked_prefill_workspace_size,
-                    self.num_heads,
-                    self.qk_nope_head_dim + self.v_head_dim,
-                ),
-                device=k_c_normed.device,
-                dtype=k_c_normed.dtype,
-            )
-            self.impl.reserve_workspace()
-            if self.use_shardq and self.impl.dcp_world_size > 1:
-                from vllm.v1.attention.ops.dcp_shardq.context import (
-                    reserve_dcp_shardq,
-                )
-
-                reserve_dcp_shardq(self, k_c_normed.device)
-
+            self.reserve_profile_memory(k_c_normed)
             # The zero fill is required when used with DP + EP
             # to ensure all ranks within a DP group compute the
             # same expert outputs.
