@@ -125,12 +125,7 @@ def _init_engram_groups(
 ):
     """Build rank 0's groups, with `node_local` DP replicas on each node."""
     config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            architecture=architecture,
-            is_moe=False,
-            # DeepSeek-V4.1-Flash: 24 hash heads a table.
-            hf_text_config=SimpleNamespace(engram_max_ngram_size=4, engram_n_heads=8),
-        ),
+        model_config=SimpleNamespace(architecture=architecture, is_moe=False),
         parallel_config=ParallelConfig(
             tensor_parallel_size=tp_size,
             data_parallel_size=dp_size,
@@ -181,21 +176,6 @@ def _init_engram_groups(
             [0, 1, 2, 3],
             [0, 1, 2, 3],
         ),
-        # So do host tables, unless dp_shared_memory shares them per node.
-        (
-            "DeepseekV41ForCausalLM",
-            {"embedding_across_dp": True, "dp_shared_memory": False},
-            1,
-            [0, 1, 2, 3],
-            [0, 1, 2, 3],
-        ),
-        (
-            "DeepseekV41ForCausalLM",
-            {"embedding_across_dp": True, "dp_shared_memory": True},
-            1,
-            [0, 1],
-            [0, 1, 2, 3],
-        ),
         ("Qwen4ExpForCausalLM", {}, 2, None, [0, 1]),
         # The offloaded Qwen4Exp PLE table is only shared over the group, so it
         # exists with dp_shared_memory unless the table is spread over DP.
@@ -231,29 +211,43 @@ def test_engram_group_creation_honors_model_and_options(
     assert (group is parallel_state._DP) == full_dp
 
 
+@pytest.mark.parametrize("span_nodes", [False, True])
 @pytest.mark.parametrize(
-    "tp_size,dp_size,node_local,edp_ranks",
+    # Groups only: the config checks that every TP x DP shard gets a hash head.
+    "tp_size,dp_size,node_local,node_local_ranks,all_dp_ranks",
     [
-        # Two 4-GPU nodes: 8 TP x DP shards of 3 heads.
-        (4, 2, 1, [0, 4]),
-        # Two 8-GPU nodes: 16 shards would leave 4 without heads, so DEP16
-        # keeps its node-local split and TP8 x DP2 its per-replica tables.
-        (1, 16, 8, list(range(8))),
-        (8, 2, 1, None),
+        # Several replicas per node: DEP8 on two 4-GPU nodes and DEP16 on two
+        # 8-GPU nodes.
+        (1, 8, 4, [0, 1, 2, 3], list(range(8))),
+        (1, 16, 8, list(range(8)), list(range(16))),
+        # One replica per node: TP4 x DP2 on two 4-GPU nodes and TP8 x DP2 on
+        # two 8-GPU nodes.
+        (4, 2, 1, None, [0, 4]),
+        (8, 2, 1, None, [0, 8]),
+        # One node: TP2 x DP2.
+        (2, 2, 2, [0, 2], [0, 2]),
     ],
 )
-def test_engram_host_tables_span_nodes_only_if_every_shard_gets_heads(
-    monkeypatch, tp_size, dp_size, node_local, edp_ranks
+def test_engram_host_tables_span_nodes_only_when_opted_in(
+    monkeypatch,
+    tp_size,
+    dp_size,
+    node_local,
+    node_local_ranks,
+    all_dp_ranks,
+    span_nodes,
 ):
+    options = {"embedding_across_dp": True, "dp_shared_memory": False}
+    if span_nodes:
+        options = {"embedding_across_dp": {"span_nodes": True}}
     group = _init_engram_groups(
-        monkeypatch,
-        "DeepseekV41ForCausalLM",
-        {"embedding_across_dp": True, "dp_shared_memory": False},
-        tp_size,
-        dp_size,
-        node_local,
+        monkeypatch, "DeepseekV41ForCausalLM", options, tp_size, dp_size, node_local
     )
+    edp_ranks = all_dp_ranks if span_nodes else node_local_ranks
     assert (group.ranks if group is not None else None) == edp_ranks
+    # A group with the DP group's ranks reuses its communicators.
+    full_dp = edp_ranks is not None and len(edp_ranks) == dp_size
+    assert (group is parallel_state._DP) == full_dp
 
 
 def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:

@@ -158,7 +158,7 @@ copy per replica.
 
 With `embedding_across_dp: true`, the hash heads are sharded across all
 TP × DP ranks into a single table copy. Each step gathers the hash ids of
-every DP replica, each rank looks up the heads it owns, and the
+every co-located DP replica, each rank looks up the heads it owns, and the
 rows are exchanged back. This trades per-step DP collectives for a much
 smaller table footprint:
 
@@ -168,13 +168,31 @@ vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
   --engram-config '{"embedding_across_dp": true}'
 ```
 
-For DP replicas on different nodes with CPU-offloaded tables, also set
-`dp_shared_memory: false`, which defaults to on and keeps one table copy per
-node instead. Each rank then holds its share of every table's heads, and the
-hash ids and rows cross nodes every step. Every rank needs at least one head:
-DeepSeek-V4.1-Flash's 24 heads split over 8, 12 or 24 ranks, for example, but
-over 16 or 32 ranks vLLM warns and splits the tables only among the replicas
-of a node.
+CPU-offloaded tables are split or shared only among the DP replicas of a
+node, which exchange no Engram traffic with other nodes, so replicas on
+different nodes keep separate copies. Where host memory is the limit, for
+example on RL rollout engines that share their nodes with a trainer,
+`embedding_across_dp: {"span_nodes": true}` splits the tables across all DP
+ranks instead, in any layout, and the nodes share one copy. It needs
+`cpu_offload`; `dp_shared_memory` then defaults to off, and setting it to
+true is an error. Every rank needs at least one head: DeepSeek-V4.1-Flash's
+24 heads split over 8, 12 or 24 ranks, for example, but over 16 or 32 ranks
+vLLM rejects the setting at startup.
+
+Splitting the tables across nodes costs collectives that cross nodes every
+step: an all-gather of the hash ids, and an exchange of the looked-up rows (an
+all-gather in each Engram layer, or at TP=1 with FP8 tables a single
+all-to-all for all layers). Both grow with the tokens in the step, and the
+all-gathers also with the number of DP ranks in the group, since every rank
+receives the ids and rows of the whole group; the all-to-all sends each rank
+only its own tokens' rows. At TP=8 and DP=2 on two 8-GPU H200 nodes over EFA,
+they added about 0.1 ms to a decode step with one or two requests in flight,
+stayed within the run-to-run spread with more, and did not slow prefill. That
+run used BF16 tables, dummy weights, `NCCL_PAT_ENABLE=0` (Ring instead of PAT,
+NCCL's default for these all-gathers), Python 3.12 and a patched vLLM 0.31.0
+that, among other changes, gives each rank one or two heads and turns sequence
+parallelism off. Larger groups, real weights, later vLLM versions and Python
+3.13.13+ or 3.14.4+ have not been measured.
 
 `embedding_across_dp` is not supported with elastic expert parallelism yet.
 Qwen4Exp PLE tables use ETP sharding by default. On NVIDIA they can also use

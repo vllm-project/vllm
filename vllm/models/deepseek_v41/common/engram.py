@@ -706,7 +706,7 @@ def engram_head_shard_rank() -> int:
 
 
 def engram_gathered_num_tokens() -> int:
-    """Per-replica token slot for the node-local Engram DP group."""
+    """Per-replica token slot for the Engram DP group."""
     dp_metadata = get_forward_context().dp_metadata
     if dp_metadata is None:
         raise RuntimeError("a DP-shared engram table needs DP token metadata")
@@ -1018,7 +1018,7 @@ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
 class ParallelEngramEmbedding(nn.Module):
     """Hash heads with FP8 or packed MXFP4 rows and per-block E8M0 scales.
 
-    Heads are TP-sharded, and additionally DP-sharded across a node-local
+    Heads are TP-sharded, and additionally DP-sharded across the Engram DP
     group unless the table lives in (DP-shared) pinned host memory or its rows
     are split over the DP group's HBM. MXFP4 rows are E2M1 values, two per
     byte (even column in the low nibble), stored as uint8 since torch has no

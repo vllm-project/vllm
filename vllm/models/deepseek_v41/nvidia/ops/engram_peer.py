@@ -128,7 +128,7 @@ class EngramPeerExchange:
             current_platform.is_device_capability_family(100)
             and group.world_size in (2, 4, 8)
             and layers[0].embed_tokens.n_hash_cols % group.world_size == 0
-            # Peers map each other's buffers; embedding_across_dp can span nodes.
+            # Peers map each other's buffers; with span_nodes the group can span nodes.
             and all(in_the_same_node_as(group.cpu_group, source_rank=0))
         ):
             return None

@@ -362,6 +362,7 @@ class WeightCacheKey:
     engram_cpu_offload: bool = False
     engram_dp_shared_memory: bool = False
     engram_embedding_across_dp: bool = False
+    engram_span_nodes: bool = False
     indexer_kv_dtype: str = "auto"
 
     @classmethod
@@ -383,6 +384,7 @@ class WeightCacheKey:
         engram_cpu_offload: bool = False,
         engram_dp_shared_memory: bool = False,
         engram_embedding_across_dp: bool = False,
+        engram_span_nodes: bool = False,
         indexer_kv_dtype: str = "auto",
     ) -> "WeightCacheKey":
         """Build the fingerprint for a model configuration.
@@ -443,6 +445,7 @@ class WeightCacheKey:
             engram_cpu_offload=engram_cpu_offload,
             engram_dp_shared_memory=engram_dp_shared_memory,
             engram_embedding_across_dp=engram_embedding_across_dp,
+            engram_span_nodes=engram_span_nodes,
             indexer_kv_dtype=indexer_kv_dtype,
         )
 

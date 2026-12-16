@@ -154,6 +154,7 @@ def build_weight_cache_key(
         engram_embedding_across_dp=bool(
             engram_config and engram_config.embedding_across_dp
         ),
+        engram_span_nodes=bool(engram_config and engram_config.span_nodes),
         indexer_kv_dtype=vllm_config.attention_config.indexer_kv_dtype,
     )
 
