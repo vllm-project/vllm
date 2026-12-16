@@ -28,7 +28,7 @@ def _rmsnorm_nw_kernel(
     RBLOCK: tl.constexpr,
 ):
     """Weight-free RMSNorm Triton kernel: out = x * rsqrt(mean(x², -1) + eps)."""
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, RBLOCK)
     mask = cols < D
 
