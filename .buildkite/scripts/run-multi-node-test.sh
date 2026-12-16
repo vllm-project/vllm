@@ -40,6 +40,7 @@ done
 
 STARTED_CONTAINERS=()
 NETWORK_CREATED=0
+OWNER_PID_NS=$(readlink /proc/self/ns/pid)
 RUN_DIR=$(mktemp -d)
 NETWORK_NAME="docker-net-${RUN_DIR##*/}"
 OWNER_PID="$$"
@@ -47,31 +48,6 @@ OWNER_LABEL="vllm.multi_node.owner_pid"
 OWNER_NS_LABEL="vllm.multi_node.owner_pid_ns"
 NETWORK_LABEL="vllm.multi_node.network"
 SUBNET="192.168.10.0/24"
-if [ -L /proc/self/ns/pid ]; then
-    OWNER_PID_NS=$(readlink /proc/self/ns/pid)
-else
-    OWNER_PID_NS="host:$(hostname)"
-fi
-
-owner_is_confirmed_dead() {
-    local pid=$1
-    if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
-        return 1
-    fi
-    if [ -d /proc ]; then
-        [ ! -d "/proc/$pid" ]
-        return $?
-    fi
-    # Non-Linux fallback (e.g. local macOS unit tests): exit 1 with empty output
-    # means no matching process; any other non-zero exit or error text fails closed.
-    local ps_out=""
-    local ps_rc=0
-    ps_out=$(ps -p "$pid" -o pid= 2>&1) || ps_rc=$?
-    if [ "$ps_rc" -eq 1 ] && [ -z "$ps_out" ]; then
-        return 0
-    fi
-    return 1
-}
 
 cleanup_stale_network() {
     local net=$1
@@ -83,35 +59,29 @@ cleanup_stale_network() {
 
     local owner_pid
     owner_pid=$(docker network inspect --format "{{with .Labels}}{{index . \"$OWNER_LABEL\"}}{{end}}" "$net") || return 1
-    local has_owner_label=0
-    if [ -n "$owner_pid" ] && [ "$owner_pid" != "<no value>" ]; then
-        has_owner_label=1
-        if [[ ! "$owner_pid" =~ ^[0-9]+$ ]]; then
-            echo "$net has malformed owner label '$owner_pid'; refusing to remove it." >&2
-            return 1
-        fi
-        local owner_ns
-        owner_ns=$(docker network inspect --format "{{with .Labels}}{{index . \"$OWNER_NS_LABEL\"}}{{end}}" "$net") || return 1
-        if [ "$owner_ns" != "$OWNER_PID_NS" ]; then
-            echo "$net belongs to a different PID namespace ('$owner_ns' != '$OWNER_PID_NS'); refusing to remove it." >&2
-            return 1
-        fi
-        if ! owner_is_confirmed_dead "$owner_pid"; then
-            echo "$net belongs to active or unverifiable run pid $owner_pid; refusing to remove it." >&2
-            return 1
-        fi
-    fi
-
     local container_ids
     container_ids=$(docker network inspect --format '{{range $id, $_ := .Containers}}{{println $id}}{{end}}' "$net") || return 1
+    # Keep the old cleanup rule only for the empty legacy network.
+    if [[ "$net" == docker-net && -z "$owner_pid" && -z "$container_ids" ]]; then
+        docker network rm "$net"
+        return $?
+    fi
+    if [[ ! "$owner_pid" =~ ^[1-9][0-9]*$ ]]; then
+        echo "$net has no valid owner PID; refusing to remove it." >&2
+        return 1
+    fi
+    local owner_ns
+    owner_ns=$(docker network inspect --format "{{with .Labels}}{{index . \"$OWNER_NS_LABEL\"}}{{end}}" "$net") || return 1
+    if [[ -z "$owner_ns" || "$owner_ns" != "$OWNER_PID_NS" || -d "/proc/$owner_pid" ]]; then
+        echo "$net belongs to another PID namespace or a live process; refusing to remove it." >&2
+        return 1
+    fi
+
+    # Check every attachment before deleting any of them.
     local verified_cids=()
     local cid
     while IFS= read -r cid; do
         [ -n "$cid" ] || continue
-        if [ "$has_owner_label" -eq 0 ]; then
-            echo "$net still has attached containers and no owner label; refusing to remove it." >&2
-            return 1
-        fi
         local container_owner
         container_owner=$(docker inspect --format "{{with .Config.Labels}}{{index . \"$OWNER_LABEL\"}}:{{index . \"$NETWORK_LABEL\"}}{{end}}" "$cid") || return 1
         if [ "$container_owner" != "${owner_pid}:${net}" ]; then
