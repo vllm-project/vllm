@@ -324,11 +324,15 @@ def KVCacheGroupSpec(layer_names, spec, **kwargs):
     return make_kv_cache_group(list(layer_names), spec, **kwargs)
 
 
-def as_single_stage(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
+def as_single_stage(
+    kv_cache_config: KVCacheConfig, *, force: bool = False
+) -> KVCacheConfig:
     """`kv_cache_config` as the only pipeline stage of its model, unless it has
     stages. A block takes the bytes its device tensors place per block, or
-    its groups' pages when it places none."""
-    if kv_cache_config.pipeline_stages:
+    its groups' pages when it places none.
+
+    `force` recomputes the stage after the caller changed the groups."""
+    if kv_cache_config.pipeline_stages and not force:
         return kv_cache_config
     groups = kv_cache_config.kv_cache_groups
     tensors = [t for t in kv_cache_config.kv_cache_tensors if not t.host_resident]

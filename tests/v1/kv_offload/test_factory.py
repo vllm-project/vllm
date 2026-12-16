@@ -22,6 +22,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingManager,
     OffloadingSpec,
     OffloadingWorker,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import (
     OffloadingGroupConfig,
@@ -402,6 +403,45 @@ def test_tiering_spec_aligns_row_size():
     assert spec.cpu_page_size_per_worker == 32
     assert spec.kv_bytes_per_chunk == alignment
     assert spec.num_chunks == 3
+
+
+def test_cpu_spec_gives_store_trigger_to_the_scheduler():
+    spec = _create_spec(extra_config={"store_trigger": "on_overwrite"})
+    assert spec.store_triggers == (StoreTrigger.ON_OVERWRITE,)
+
+
+def test_cpu_spec_stores_on_compute_by_default():
+    assert _create_spec().store_triggers == (StoreTrigger.ON_COMPUTE,)
+
+
+@pytest.mark.parametrize("store_trigger", ["fast", ["on_overwrite"], ""])
+def test_cpu_spec_rejects_an_unknown_store_trigger(store_trigger):
+    with pytest.raises(ValueError, match="store_trigger"):
+        _create_spec(extra_config={"store_trigger": store_trigger})
+
+
+def test_cpu_spec_rejects_a_late_store_with_on_overwrite():
+    """An ON_OVERWRITE store offers its chunk once, so a late store never comes."""
+    with pytest.raises(ValueError, match="ON_OVERWRITE"):
+        _create_spec(
+            extra_config={"store_trigger": "on_overwrite", "store_threshold": 2}
+        )
+
+
+def test_cpu_spec_rejects_a_trigger_it_cannot_serve():
+    """The layout adds on_handoff itself, so the config does not name it."""
+    with pytest.raises(ValueError, match="store_trigger"):
+        _create_spec(extra_config={"store_trigger": "on_handoff"})
+
+
+@pytest.mark.parametrize("store_trigger", ["on_overwrite", "on_handoff"])
+def test_tiering_spec_rejects_a_trigger_it_cannot_serve(store_trigger):
+    """The layout adds on_handoff itself, so the config does not name it."""
+    with pytest.raises(ValueError, match="store_trigger"):
+        _create_spec(
+            spec_name="TieringOffloadingSpec",
+            extra_config={"store_trigger": store_trigger},
+        )
 
 
 @pytest.mark.parametrize("world_size", [2, 4, 8])

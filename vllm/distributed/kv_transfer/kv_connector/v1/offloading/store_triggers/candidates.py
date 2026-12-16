@@ -26,6 +26,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     SupportsChunkSelection,
+    make_offload_key,
 )
 from vllm.v1.request import Request, RequestStatus
 
@@ -162,7 +163,7 @@ def select_store_candidates(
                 ):
                     continue
             new_offload_keys.append(group_state.offload_keys[abs_chunk_idx])
-            positions.append((abs_chunk_idx + 1) * group_config.tokens_per_chunk)
+            positions.append(chunk_position(group_config, abs_chunk_idx))
             new_offload_key_chunks.append(KeyChunk(config_group_idx, abs_chunk_idx))
 
     return StoreCandidates(
@@ -172,6 +173,19 @@ def select_store_candidates(
         new_offload_key_chunks,
         group_store_ranges,
     )
+
+
+def chunk_position(group_config: GroupOffloadConfig, chunk_idx: int) -> int:
+    """The end-token position of a chunk, from its index in a group."""
+    return (chunk_idx + 1) * group_config.tokens_per_chunk
+
+
+def block_key(
+    req: Request, group_config: GroupOffloadConfig, block_idx: int
+) -> OffloadKey:
+    """The key of the data in one GPU block of a request."""
+    hash_idx = (block_idx + 1) * group_config.hashes_per_block - 1
+    return make_offload_key(req.block_hashes[hash_idx], group_config.group_idx)
 
 
 @dataclass(slots=True)

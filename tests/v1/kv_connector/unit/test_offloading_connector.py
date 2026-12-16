@@ -721,6 +721,126 @@ def test_fs_offloading_rejects_canonical_layout(
         pass
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("cpu_block_size", [None, 64])
+def test_cpu_offloading_lazy_store(cpu_block_size: int | None) -> None:
+    """A lazy store saves the blocks that a new request takes over.
+
+    The lazy store mode saves a chunk only when the pool gives one of its
+    blocks to a request that writes different data there. So the prompt is run
+    on its own first, then filler prompts push its blocks out of the pool, and
+    only then is it loaded back from the CPU after the GPU cache is dropped.
+    A 64-token offloaded block holds four 16-token GPU blocks, so the
+    multi-block chunk path runs too.
+    """
+    extra_config = {
+        "cpu_bytes_to_use": 500 << 20,
+        "store_trigger": "on_overwrite",
+    }
+    if cpu_block_size is not None:
+        extra_config["block_size"] = cpu_block_size
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=extra_config,
+    )
+    llm = LLM(
+        model="meta-llama/Llama-3.2-1B-Instruct",
+        max_model_len=2048,
+        gpu_memory_utilization=0.5,
+        # A small pool, so a few filler requests evict the prompt's blocks.
+        num_gpu_blocks_override=32,
+        kv_transfer_config=kv_transfer_config,
+    )
+    try:
+        block_size = llm.llm_engine.vllm_config.cache_config.block_size
+        sampling_params = SamplingParams(max_tokens=16, temperature=0.0)
+        # The last token is left out of the reusable prefix, as a request must
+        # compute at least one token to get logits.
+        prefix_len = 8 * block_size
+        prompt = TokensPrompt(prompt_token_ids=list(range(1, prefix_len + 2)))
+
+        [cold] = llm.generate([prompt], sampling_params, use_tqdm=False)
+        assert cold.num_cached_tokens == 0
+
+        # Filler requests take the blocks of the cold run, which offers its
+        # chunks to the CPU cache. A rerun of the same prompt would not: a
+        # prefix hit keeps the data that the block already holds.
+        fillers = [
+            TokensPrompt(prompt_token_ids=list(range(1000 + 200 * i, 1150 + 200 * i)))
+            for i in range(4)
+        ]
+        llm.generate(fillers, sampling_params, use_tqdm=False)
+
+        # Drop the GPU prefix cache, so the next run must load from the CPU.
+        _wait_for_prefix_cache_reset(llm)
+
+        [warm] = llm.generate([prompt], sampling_params, use_tqdm=False)
+
+        assert warm.num_cached_tokens == prefix_len, (
+            "the prompt was not loaded from the CPU cache"
+        )
+        assert warm.outputs[0].token_ids == cold.outputs[0].token_ids
+    finally:
+        del llm
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_cpu_offloading_lazy_store_of_a_finished_request() -> None:
+    """A filler that takes the blocks of a finished request still triggers the
+    lazy store of its last chunks.
+
+    Async scheduling processes a finish one step after the tokens, so the
+    request is in `finished_req_ids` while the filler's prefill allocates its
+    freed blocks. The chunks must be recorded before the drain check drops a
+    reused block id.
+    """
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 500 << 20,
+            "store_trigger": "on_overwrite",
+        },
+    )
+    llm = LLM(
+        model="meta-llama/Llama-3.2-1B-Instruct",
+        max_model_len=2048,
+        gpu_memory_utilization=0.5,
+        # The filler needs the whole pool, so it takes the prompt's blocks as
+        # soon as the pool frees them.
+        num_gpu_blocks_override=24,
+        # Small batches keep the filler prefilling past the prompt's finish.
+        max_num_batched_tokens=64,
+        async_scheduling=True,
+        kv_transfer_config=kv_transfer_config,
+    )
+    try:
+        block_size = llm.llm_engine.vllm_config.cache_config.block_size
+        sampling_params = SamplingParams(max_tokens=16, temperature=0.0)
+        # The last token is left out of the reusable prefix, as a request must
+        # compute at least one token to get logits.
+        prefix_len = 6 * block_size
+        prompt = TokensPrompt(prompt_token_ids=list(range(1, prefix_len + 2)))
+        filler = TokensPrompt(
+            prompt_token_ids=list(range(1000, 1000 + 24 * block_size))
+        )
+
+        cold, _ = llm.generate([prompt, filler], sampling_params, use_tqdm=False)
+        assert cold.num_cached_tokens == 0
+
+        # Drop the GPU prefix cache, so the next run must load from the CPU.
+        _wait_for_prefix_cache_reset(llm)
+
+        [warm] = llm.generate([prompt], sampling_params, use_tqdm=False)
+        assert warm.num_cached_tokens == prefix_len, (
+            "the tail of the finished prompt was not stored"
+        )
+        assert warm.outputs[0].token_ids == cold.outputs[0].token_ids
+    finally:
+        del llm
+
+
 @pytest.mark.parametrize("multiprocessing", [True, False])
 def test_sleep_keeps_offloaded_blocks_unless_reset(
     monkeypatch: pytest.MonkeyPatch, multiprocessing: bool

@@ -70,7 +70,7 @@ class CachePolicy(ABC):
         key: OffloadKey,
         chunk: ChunkStatus,
         position: int | None,
-        req_context: ReqContext,
+        req_context: ReqContext | None,
     ) -> None:
         """Add a newly allocated chunk with the storing request's context.
 
@@ -84,10 +84,12 @@ class CachePolicy(ABC):
         """Remove a chunk (used to clean up after a failed store)."""
 
     def on_store_miss(
-        self, keys: Iterable[OffloadKey], req_context: ReqContext
+        self, keys: Iterable[OffloadKey], req_context: ReqContext | None
     ) -> None:
         """Observe store misses before their cache entries are inserted.
 
+        req_context is None for a store after the request finishes
+        (StoreTrigger.ON_OVERWRITE).
         Policies may override this hook when a miss has distinct semantics,
         such as ARC adapting to a ghost-list hit.
         """
@@ -97,7 +99,7 @@ class CachePolicy(ABC):
         self,
         keys: Iterable[OffloadKey],
         positions: Mapping[OffloadKey, int],
-        req_context: ReqContext,
+        req_context: ReqContext | None,
     ) -> None:
         """Observe first accesses without allocating new chunks.
 
@@ -105,6 +107,11 @@ class CachePolicy(ABC):
         maintain prefix order during a request without committing the
         frequency access handled by `on_request_finished`. `positions` holds
         the end-token positions the request has for these keys.
+
+        req_context is None for a request-free store, such as
+        `StoreTrigger.ON_OVERWRITE`, which runs when the KV cache hands a
+        block to a new owner, often after the storing request finished. Such a
+        store has no request rank.
         """
         return
 

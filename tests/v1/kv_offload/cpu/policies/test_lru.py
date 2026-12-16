@@ -96,7 +96,7 @@ class _HeapLRUReference(CachePolicy):
         key: OffloadKey,
         chunk: ChunkStatus,
         position: int | None,
-        req_context: ReqContext,
+        req_context: ReqContext | None,
     ) -> None:
         self.chunks[key] = chunk
         if position is None:
@@ -117,8 +117,10 @@ class _HeapLRUReference(CachePolicy):
         self,
         keys: Iterable[OffloadKey],
         positions: Mapping[OffloadKey, int],
-        req_context: ReqContext,
+        req_context: ReqContext | None,
     ) -> None:
+        if req_context is None:
+            return
         request_rank = self._get_request_rank(req_context)
         updated_evictable = []
         for key in keys:

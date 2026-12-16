@@ -52,18 +52,24 @@ _OFFLOAD_SYNC_TIMEOUT = 60
 
 
 def _kv_transfer_config(
-    connector: str, cpu_gib: int = 4, spec_name: str = "CPUOffloadingSpec"
+    connector: str,
+    cpu_gib: int = 4,
+    spec_name: str = "CPUOffloadingSpec",
+    store_trigger: str | None = None,
 ) -> str:
     if connector == "OffloadingConnector":
+        extra_config = {
+            "spec_name": spec_name,
+            "cpu_bytes_to_use": cpu_gib << 30,
+            "eviction_policy": "lru",
+        }
+        if store_trigger is not None:
+            extra_config["store_trigger"] = store_trigger
         return json.dumps(
             {
                 "kv_connector": "OffloadingConnector",
                 "kv_role": "kv_both",
-                "kv_connector_extra_config": {
-                    "spec_name": spec_name,
-                    "cpu_bytes_to_use": cpu_gib << 30,
-                    "eviction_policy": "lru",
-                },
+                "kv_connector_extra_config": extra_config,
             }
         )
     elif connector == "UMBPStoreConnector":
@@ -147,6 +153,8 @@ class OffloadingModelConfig:
     cpu_offload_gib: int = 4
     startup_timeout: int = 600
     spec_name: str = "CPUOffloadingSpec"
+    # `store_trigger` of the offloading connector, for example "on_overwrite".
+    store_trigger: str | None = None
     assert_reload: bool = False
     num_shots: int = NUM_FEWSHOT
     max_tokens: int = 256
@@ -219,6 +227,48 @@ MODELS = [
         cpu_offload_gib=8,
         startup_timeout=1200,
         spec_name="TieringOffloadingSpec",
+    ),
+    OffloadingModelConfig(
+        id="offloading-lazy-deepseek-v2-lite",
+        model="deepseek-ai/DeepSeek-V2-Lite",
+        connector="OffloadingConnector",
+        # Baseline 0.360/0.345 over two runs (measured on 2xA100), as for the
+        # eager tiering config.
+        accuracy_threshold=0.35,
+        # TP=2, like the eager config, so the lazy store runs on more than one
+        # rank.
+        extra_server_args=[
+            "--tensor-parallel-size",
+            "2",
+            # The lazy store needs a block to be reused before it stores, so
+            # the GPU KV cache is capped to force evictions during the run.
+            "--kv-cache-memory-bytes",
+            "2G",
+        ],
+        store_trigger="on_overwrite",
+        cpu_offload_gib=8,
+        # Lazy stores happen only when a block is reused, so a second run that
+        # skipped its reload must fail here.
+        assert_reload=True,
+        startup_timeout=1200,
+    ),
+    OffloadingModelConfig(
+        id="offloading-lazy-nemotron-h-8b",
+        model="nvidia/Nemotron-H-8B-Base-8K",
+        connector="OffloadingConnector",
+        # The Mamba `align` layout zeroes a new block. 12 shots fill a 1088
+        # block; scores 0.715-0.755 on H200, as in the eager config.
+        num_shots=12,
+        accuracy_threshold=0.68,
+        extra_server_args=[
+            # Same cap as the DeepSeek-V2-Lite lazy config, tightened for the
+            # 1088-token Mamba blocks.
+            "--kv-cache-memory-bytes",
+            "512M",
+        ],
+        store_trigger="on_overwrite",
+        cpu_offload_gib=1,
+        startup_timeout=1200,
     ),
     # ── SimpleCPUOffloadConnector ────────────────────────────────────
     OffloadingModelConfig(
@@ -332,7 +382,12 @@ def test_gsm8k_offloading_correctness(cfg: OffloadingModelConfig):
         "--enable-prefix-caching",
         "--no-disable-hybrid-kv-cache-manager",
         "--kv-transfer-config",
-        _kv_transfer_config(cfg.connector, cfg.cpu_offload_gib, cfg.spec_name),
+        _kv_transfer_config(
+            cfg.connector,
+            cfg.cpu_offload_gib,
+            cfg.spec_name,
+            cfg.store_trigger,
+        ),
         "--disable-uvicorn-access-log",
         *cfg.extra_server_args,
     ]

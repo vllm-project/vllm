@@ -251,11 +251,12 @@ def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
 
 
 class MockOffloadingSpec(OffloadingSpec):
+    extra_config_keys = OffloadingSpec.extra_config_keys | {"async_init"}
     STORE_TRIGGERS_ALLOWED = (
         StoreTrigger.ON_COMPUTE,
+        StoreTrigger.ON_OVERWRITE,
         StoreTrigger.ON_PREEMPTION,
     )
-    extra_config_keys = OffloadingSpec.extra_config_keys | {"async_init"}
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)

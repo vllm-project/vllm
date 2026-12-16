@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, ClassVar
 
 from typing_extensions import override
 
@@ -65,9 +65,10 @@ class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
     _shared_region_barrier = staticmethod(_all_workers_barrier)
-    STORE_TRIGGERS_ALLOWED = (
+    STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
         StoreTrigger.ON_COMPUTE,
         StoreTrigger.ON_PREEMPTION,
+        StoreTrigger.ON_OVERWRITE,
     )
     extra_config_keys = OffloadingSpec.extra_config_keys | {
         "async_init",
@@ -302,6 +303,14 @@ class CPUOffloadingSpec(OffloadingSpec):
             raise ValueError(
                 f"max_tracker_size must be >= 1 when store_threshold >= 2, "
                 f"got {self.max_tracker_size}"
+            )
+        # A late store (store_threshold >= 2) needs a second offer of a chunk,
+        # and an ON_OVERWRITE store offers its chunk once.
+        if StoreTrigger.ON_OVERWRITE in self.store_triggers and (
+            self.store_threshold >= 2
+        ):
+            raise ValueError(
+                "store_threshold >= 2 is not supported with ON_OVERWRITE stores"
             )
 
     @classmethod
