@@ -1246,7 +1246,12 @@ class _FakeSession:
         return SessionCloseResult(
             failed_jobs=self._close_jobs,
             failed_req_ids=self._close_req_ids,
-            failed_stores=self._close_stores,
+            stores=[
+                s
+                if isinstance(s, StoreResult)
+                else StoreResult(job_id=s, success=False)
+                for s in self._close_stores
+            ],
             failed_serves=self._close_failed_serves,
             retained=self._close_retained,
         )

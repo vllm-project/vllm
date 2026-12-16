@@ -1311,7 +1311,7 @@ class TestLookupFlow:
         closed = session.close()
         assert closed.failed_req_ids == ["stalled"]
         assert closed.failed_jobs == []
-        assert closed.failed_stores == []
+        assert closed.stores == []
 
     @pytest.mark.parametrize("action", ["resolve", "finish", "fetch"])
     def test_lookup_deadline_cleared_before_next_batch(self, lookup_clock, action):
@@ -3534,7 +3534,10 @@ class TestPendingSession:
         result = session.close()
         assert result.failed_jobs == []
         assert result.failed_req_ids == []
-        assert set(result.failed_stores) == {1, 2}
+        assert result.stores == [
+            StoreResult(job_id=1, success=False),
+            StoreResult(job_id=2, success=False),
+        ]
         assert result.failed_serves == []
 
 
@@ -3756,7 +3759,7 @@ class TestDisconnect:
         result = session.close()
         assert set(result.failed_jobs) == {1, 2}
         assert set(result.failed_req_ids) == {"req-1", "req-2"}
-        assert set(result.failed_stores) == {10}
+        assert result.stores == [StoreResult(job_id=10, success=False)]
         assert result.failed_serves == []
 
     def test_close_retains_running_transfer(self):
@@ -3780,7 +3783,7 @@ class TestDisconnect:
         assert data._cancel_calls == [([tid], "wait")]
         assert tid in data._transfers
         assert result.retained == {tid: frozenset({1})}
-        assert result.failed_stores == [2]
+        assert result.stores == [StoreResult(job_id=2, success=False)]
 
     def test_close_releases_stopped_transfer(self):
         """A transfer that has already stopped is released, not retained."""
@@ -3794,7 +3797,7 @@ class TestDisconnect:
 
         assert data._transfers == {}
         assert result.retained == {}
-        assert result.failed_stores == [1]
+        assert result.stores == [StoreResult(job_id=1, success=False)]
 
     def test_close_flushes_pending_store_results(self):
         """close() must return uncollected entries in `_pending_store_results`."""
@@ -3809,7 +3812,39 @@ class TestDisconnect:
 
         result = session.close()
 
-        assert result.failed_stores == [7]
+        assert result.stores == [StoreResult(job_id=7, success=False)]
+
+    def test_close_preserves_pending_store_success(self):
+        """close() must preserve success=True for uncollected results."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
+        # Terminal empty fetch outside collect_results() finalizes job 1 into
+        # _pending_store_results with success=True before the next poll drains it.
+        session._server.on_fetch("req-1", [], [])
+        session.add_stored_blocks("req-2", [OffloadKey(b"k2")], [1], job_id=2)
+
+        result = session.close()
+
+        assert result.stores == [
+            StoreResult(job_id=1, success=True),
+            StoreResult(job_id=2, success=False),
+        ]
+
+    def test_poll_without_conn_drains_pending_store_results(self):
+        """P2PSession.poll() with _conn is None must still drain queued results."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
+        session._server.on_fetch("req-1", [], [])
+        # Simulate transport/conn already dropped before close() while a
+        # deferred StoreResult sits in _pending_store_results.
+        session._conn = None
+
+        poll_result = session.poll()
+
+        assert poll_result.stores == [StoreResult(job_id=1, success=True)]
+        assert session._server._pending_store_results == []
 
     def test_drain_pending_aborts_returns_pending_store_results(self):
         """drain_pending_aborts() must return StoreResults finalized during drain."""
@@ -4566,7 +4601,7 @@ class TestPeerFaultEscalation:
 
         result = session.close()
         assert result.retained == {tid: frozenset({1})}
-        assert 1 not in result.failed_stores
+        assert 1 not in {sr.job_id for sr in result.stores}
         assert tid in transport._transfers
         assert all(mode == "wait" for _, mode in transport._cancel_calls)
 
