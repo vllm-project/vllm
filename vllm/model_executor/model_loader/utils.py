@@ -105,7 +105,17 @@ def initialize_model(
     if "vllm_config" in all_params and "prefix" in all_params:
         # new-style model class
         with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
+            provider = None
+            if model_config is vllm_config.model_config:
+                from vllm.model_executor.specialized_decode import (
+                    resolve_decode_provider,
+                )
+
+                # before any weight is allocated: refuses unsupported
+                # deployments of a requested specialized decode
+                provider = resolve_decode_provider(vllm_config)
             model = model_class(vllm_config=vllm_config, prefix=prefix)
+            model.decode_provider = provider
             build_target_embed_for_drafter(model, vllm_config, prefix)
             maybe_offload_embeddings(model, prefix)
             record_metadata_for_reloading(model)
