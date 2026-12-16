@@ -1200,11 +1200,13 @@ def test_rdna3_nvfp4_schedules():
     reason="requires gfx110x or gfx115x and FlyDSL",
 )
 @pytest.mark.parametrize("quant_method", ["NVFP4", "W4A16_NVFP4"])
-def test_rdna_nvfp4_preprocessed_modelopt(quant_method, dist_init):
+@pytest.mark.parametrize("strict", [False, True])
+def test_rdna_nvfp4_preprocessed_modelopt(quant_method, strict, monkeypatch, dist_init):
     """IPC transfers packed tensors but not the logical width or device metadata."""
     from vllm.model_executor.layers.linear import ReplicatedLinear
     from vllm.model_executor.utils import weights_already_processed
 
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
     config = VllmConfig(kernel_config=KernelConfig(linear_backend="flydsl"))
     quant = ModelOptNvFp4Config(
         quant_method=quant_method, is_checkpoint_nvfp4_serialized=True
@@ -1231,7 +1233,10 @@ def test_rdna_nvfp4_preprocessed_modelopt(quant_method, dist_init):
         with weights_already_processed():
             engine.quant_method.process_weights_after_loading(engine)
 
-        x = torch.ones(2, 128, dtype=torch.bfloat16)
+        # With a block maximum of 6, FP4 rounds 0.125 to zero.
+        x = torch.tensor([6.0, 0.125], dtype=torch.bfloat16).repeat(2, 64)
+        expected = 384 if strict and quant_method == "NVFP4" else 392
+        torch.testing.assert_close(source(x)[0], x.new_full((2, 96), expected))
         torch.testing.assert_close(engine(x)[0], source(x)[0], atol=0, rtol=0)
 
 
@@ -1580,7 +1585,7 @@ def test_rdna_nvfp4_lds_reuse(k, unroll, left_in_registers):
     ],
 )
 def test_rdna_nvfp4_linear_replays_checkpoint_semantics(
-    checkpoint_format, use_a16, dtype, n, k, rows, dist_init
+    checkpoint_format, use_a16, dtype, n, k, rows, dist_init, monkeypatch
 ):
     """Exercise load-time preparation and changing inputs in separate HIP graphs."""
     from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4 import (  # noqa: E501
@@ -1592,6 +1597,7 @@ def test_rdna_nvfp4_linear_replays_checkpoint_semantics(
     from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
     from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
     set_random_seed(113)
     key = "nvfp4_w4a16" if use_a16 else "nvfp4_w4a4"
     weight = torch.randint(256, (n, k // 2), device="cuda", dtype=torch.uint8)

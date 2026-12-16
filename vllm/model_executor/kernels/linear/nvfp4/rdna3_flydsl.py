@@ -7,8 +7,13 @@ from importlib.metadata import PackageNotFoundError, version
 import torch
 from packaging.version import Version
 
+import vllm.envs as envs
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
     ref_nvfp4_quant_dequant,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kNvfp4Dynamic,
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
@@ -174,6 +179,17 @@ direct_register_custom_op(
 class Rdna3FlydslNvFp4LinearKernel(NvFp4LinearKernel):
     """Dense software NVFP4 with fused half-precision matmul."""
 
+    def __init__(self, config: NvFp4LinearLayerConfig) -> None:
+        super().__init__(config)
+        requested = None if config.use_a16 else kNvfp4Dynamic
+        self.quantize_input = self.executed_activation_key(requested) is not None
+
+    @classmethod
+    def executed_activation_key(
+        cls, activation_quant_key: QuantKey | None
+    ) -> QuantKey | None:
+        return activation_quant_key if envs.VLLM_STRICT_QUANT_SCHEME else None
+
     @staticmethod
     def is_supported_device() -> bool:
         if not current_platform.is_rocm():
@@ -230,7 +246,7 @@ class Rdna3FlydslNvFp4LinearKernel(NvFp4LinearKernel):
         if x.dtype not in _SUPPORTED_ACTIVATION_DTYPES:
             raise ValueError("FlyDSL NVFP4 requires BF16 or FP16 activations")
         x_2d = x.reshape(-1, x.size(-1)).contiguous()
-        if not self.config.use_a16:
+        if self.quantize_input:
             x_2d = ref_nvfp4_quant_dequant(
                 x_2d, layer.input_global_scale_inv, NVFP4_GROUP_SIZE
             )

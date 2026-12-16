@@ -101,15 +101,14 @@ kernel reads the same repacked weights and lookup table to produce a temporary
 BF16 or FP16 matrix once per call. The backend can reuse that matrix across
 chunked or batched GEMMs.
 
-Both activation schemes compute with 16-bit activations.
+By default, FlyDSL passes BF16 or FP16 activations directly to the GEMM for
+both W4A16 (`nvfp4_w4a16`) and W4A4 (`nvfp4_w4a4`) checkpoints. For W4A4,
+vLLM warns once about this weight-only fallback. Skipping FP4 activation
+rounding can change model outputs.
 
-- **W4A16 (`nvfp4_w4a16`)** feeds BF16 or FP16 activations directly into the
-  GEMM with packed NVFP4 weights.
-- **W4A4 (`nvfp4_w4a4`)** emulates FP4 activation rounding by quantizing and
-  dequantizing the activations before the 16-bit GEMM.
-
-Both modes match their reference emulation paths within the tolerances checked
-by the kernel correctness tests.
+Set `VLLM_STRICT_QUANT_SCHEME=1` before starting vLLM to preserve W4A4
+rounding. FlyDSL then quantizes and dequantizes W4A4 activations before
+the 16-bit GEMM. W4A16 activations stay in their original dtype in both modes.
 
 Use the `nvfp4_w4a16` key to select FlyDSL for weight-only NVFP4 layers:
 
