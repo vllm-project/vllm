@@ -58,7 +58,8 @@ class MambaBase(AttentionLayerBase):
     @property
     def replayssm_buffers(self) -> tuple[torch.Tensor, ...]:
         """Three rings and (ring_start, num_committed), in the same slot space."""
-        if self.request_replay_buffers is not None:
+        if self.mamba_type == MambaAttentionBackendEnum.GDN_ATTN:
+            assert self.request_replay_buffers is not None
             return self.request_replay_buffers
         return self.kv_cache[-4:]
 
@@ -74,10 +75,10 @@ class MambaBase(AttentionLayerBase):
     # the runner's tracker code stays independent of the layer type.
     def make_replayssm_materializer(
         self, layers: Sequence[Self], plan: ReplaySSMPlan
-    ) -> Callable[[int], None]:
+    ) -> Callable[[int, torch.Tensor | None], None]:
         """Check `layers` (this layer first, all with its state geometry) and
         return the launch that publishes their canonical prefix states as
-        `plan` says. The launch takes the number of requests."""
+        `plan` says. The launch takes the request count and slot mapping."""
         raise NotImplementedError(
             f"{type(self).__name__} does not support ReplaySSM trackers"
         )

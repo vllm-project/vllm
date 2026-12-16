@@ -130,9 +130,7 @@ def _run_gdn_teacher_equivalence(
         num_state_slots, HV, V, K, device=device, dtype=state_dtype
     )
     state_dec = torch.zeros(num_state_slots, HV, V, K, device=device, dtype=state_dtype)
-    cache_dtype = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
-        act_dtype, "auto", str(state_dtype).removeprefix("torch."), use_replayssm=True
-    )[2]
+    cache_dtype = MambaStateDtypeCalculator.gdn_replay_dtypes(state_dtype)[0]
     d_cache = torch.zeros(
         num_state_slots, HV, max_cache_len, V, device=device, dtype=cache_dtype
     )
@@ -183,6 +181,7 @@ def _run_gdn_teacher_equivalence(
             g_cache=g_cache,
             out=out_d,
             ssm_state_indices=ssm_state_indices,
+            ring_indices=ssm_state_indices,
             write_pos=write_pos,
             is_flush=is_flush,
             use_qk_l2norm_in_kernel=True,

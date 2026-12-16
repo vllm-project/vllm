@@ -19,6 +19,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
     ShortConvAttentionMetadataBuilder,
 )
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -116,7 +117,7 @@ class MambaHybridModelState(DefaultModelState):
             else None
         )
         self._use_replayssm_trackers = vllm_config.use_replayssm_trackers
-        if vllm_config.use_gdn_replayssm_request_slots:
+        if self.cache_config.use_replayssm and not self.cache_config.use_kda_recoverssm:
             from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
                 QwenGatedDeltaNetAttention,
             )
@@ -147,24 +148,41 @@ class MambaHybridModelState(DefaultModelState):
                 self.max_num_reqs, dtype=torch.int32, device=self.device
             )
 
+    def _has_local_prefix_checkpoint(self, req: NewRequestData, state_idx: int) -> bool:
+        alignment = self.cache_config.cache_hit_alignment_tokens
+        if state_idx < 0 or alignment is None or req.num_computed_tokens % alignment:
+            return False
+
+        # Earlier columns may be evicted. Only the last matched column
+        # must hold a checkpoint in every Mamba group.
+        blocks = req.block_ids
+        return self._mamba_ctx is not None and all(
+            gid < len(blocks)
+            and state_idx < len(blocks[gid])
+            and blocks[gid][state_idx] > NULL_BLOCK_ID
+            for gid in self._mamba_ctx.mamba_group_ids
+        )
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        # A drafter can lower cache_config.block_size below the Mamba block size.
+        state_idx = -1
+        if self.prefix_caching:
+            block_size = self.cache_config.mamba_block_size
+            assert block_size is not None
+            state_idx = (new_req_data.num_computed_tokens - 1) // block_size
+
         if self._request_replay_trackers is not None:
-            if new_req_data.num_computed_tokens:
-                raise ValueError("GDN request-slot replay requires a fresh prefill")
+            if (
+                new_req_data.num_computed_tokens
+                and not self._has_local_prefix_checkpoint(new_req_data, state_idx)
+            ):
+                raise ValueError("GDN ReplaySSM requires a local prefix checkpoint")
             self._request_replay_trackers[req_index].zero_()
         super().add_request(req_index, new_req_data)
         # Must reset the speculative acceptance count in this idx which could be stale.
         self.num_accepted_tokens_gpu[req_index].fill_(1)
         if self.prefix_caching:
-            # Seed the running state block from the resumed/prefilled position.
-            # The column is in mamba blocks. cache_config.block_size is the
-            # min over prefix-cacheable groups, so a drafter group with its own
-            # smaller block (e.g. DFlash) pulls it below mamba_block_size.
-            mamba_block_size = self.cache_config.mamba_block_size
-            assert mamba_block_size is not None
-            self._mamba_state_idx_gpu[req_index].fill_(
-                (new_req_data.num_computed_tokens - 1) // mamba_block_size
-            )
+            self._mamba_state_idx_gpu[req_index].fill_(state_idx)
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables

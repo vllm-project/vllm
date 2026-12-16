@@ -573,6 +573,7 @@ def _create_replayssm_gdn_builder(
     enable_prefix_caching: bool = False,
     full_cuda_graph: bool = False,
     block_size: int = BLOCK_SIZE,
+    num_spec: int = 0,
 ) -> GDNAttentionMetadataBuilder:
     """Create a GDNAttentionMetadataBuilder with ReplaySSM cached decode on."""
     vllm_config = create_vllm_config(
@@ -581,6 +582,10 @@ def _create_replayssm_gdn_builder(
     )
     if full_cuda_graph:
         vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    if num_spec:
+        vllm_config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=num_spec
+        )
     # Enable after config construction so validate_mamba_cached_kernel (Triton
     # only) does not run; the builder reads the flags in __init__.
     vllm_config.cache_config.use_replayssm = True
@@ -646,9 +651,35 @@ def test_replayssm_first_token_prefill_stays_prefill():
     assert meta.write_pos_d is None
 
 
+@pytest.mark.parametrize("num_spec", [0, 3, 7])
+def test_replayssm_graph_reuses_slot_buffer_after_reorder_and_padding(num_spec):
+    builder = _create_replayssm_gdn_builder(full_cuda_graph=True, num_spec=num_spec)
+    q = num_spec + 1
+    common = _common_attn_metadata(builder, BatchSpec([32, 48, 64], [q] * 3))
+    capture = builder.build_for_cudagraph_capture(common)
+    if num_spec:
+        assert capture.spec_state_indices_tensor.shape == (3, 1)
+    slots = capture.spec_ring_indices if num_spec else capture.non_spec_ring_indices
+    assert slots is not None
+    for mapping in ([2, 1, 0], [0, 2]):
+        pad = 3 - len(mapping)
+        batch = BatchSpec([32, 48, 64], [q] * len(mapping) + [0] * pad)
+        meta = builder.build(
+            0,
+            _common_attn_metadata(builder, batch),
+            num_accepted_tokens=torch.ones(3, dtype=torch.int32),
+            num_decode_draft_tokens_cpu=torch.tensor(
+                [num_spec] * len(mapping) + [-1] * pad
+            ),
+            replay_request_indices=torch.tensor(mapping),
+        )
+        live = meta.spec_ring_indices if num_spec else meta.non_spec_ring_indices
+        assert live is not None and live.data_ptr() == slots.data_ptr()
+        assert slots.tolist() == [*mapping, *([-1] * pad)]
+
+
 def test_replayssm_request_slots_commit_one_token_prefill_tail():
-    builder = _create_gdn_builder(3)
-    builder.vllm_config.cache_config.enable_prefix_caching = False
+    builder = _create_replayssm_gdn_builder(num_spec=3)
     batch = BatchSpec(seq_lens=[65], query_lens=[1])
     common = _common_attn_metadata(builder, batch).replace(
         is_prefilling=torch.tensor([True])
@@ -665,8 +696,7 @@ def test_replayssm_request_slots_commit_one_token_prefill_tail():
 
 @pytest.mark.parametrize("num_spec", [0, 3])
 def test_replayssm_request_slots_follow_decode_rows_across_groups(num_spec):
-    builder = _create_gdn_builder(num_spec)
-    builder.vllm_config.cache_config.enable_prefix_caching = False
+    builder = _create_replayssm_gdn_builder(num_spec=num_spec)
     batch = BatchSpec(
         seq_lens=[28, 16, 19, 22],
         query_lens=[4, 8, 1, 2] if num_spec else [1, 1, 8, 2],
