@@ -2135,7 +2135,7 @@ async def test_knowline_trusted_request_template(
         chat_template_kwargs={
             "enable_thinking": "auto",
             "chat_template": "{{ 'MARKER-' ~ (6 * 7) ~ '-EVAL' }}"
-            + knowline_tokenizer.chat_template
+            + knowline_tokenizer.chat_template,
         },
     )
     response = await serving(engine, knowline_reader).create_decision(request)
