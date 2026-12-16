@@ -14,6 +14,9 @@ them.
   MXFP8 intermediate, a last-dim or a dim-0 gather of the routed rows. A row
   whose top-8 sits at a near tie in the reference may route differently; at
   most a quarter of a step's rows (one at fewer) may be set aside for that.
+- The shared expert's output with the `shared_ffn` route on its packed
+  weights, at the rows it serves and past them (the stock linears), against
+  a float64 reference of the all-reduced TP shards.
 """
 
 import pytest
@@ -24,6 +27,7 @@ from tests.models.common.specialized_decode.reference import bf16_rne, dequant_m
 from tests.models.ergo.amd import mono_reference as M
 from tests.utils import multi_process_parallel
 from vllm.models.ergo.amd.mono import layout as L
+from vllm.models.ergo.amd.ops.moe import RELU2_MLP_MAX_ROWS
 from vllm.models.ergo.amd.tp_experts import (
     GATHER_DIM0_MIN_TOKENS,
     MXFP8_MIN_ROUTES,
@@ -141,13 +145,56 @@ def _check_layer(tp: int, rank: int, device) -> None:
     assert not failures, failures
 
 
-def _remote(tp: int):
+def _check_shared_ffn(tp: int, rank: int, device) -> None:
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed import get_tp_group
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.models.ergo.amd.moe import ErgoMoE
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    vc = M.engine_config(tp, ep=False)
+    vc.kernel_config.amd_kernels.enabled = True
+    vc.kernel_config.amd_kernels.ergo_ffn_packed_weights = True
+    prefix = "model.layers.1.feed_forward"
+    with set_current_vllm_config(vc), set_default_torch_dtype(M.BF16), device:
+        moe = ErgoMoE(vc, vc.model_config.hf_config, prefix=prefix)
+    for name, p in moe.named_parameters():
+        M._fill(f"{prefix}.{name}", p.data, rank, ep=False)
+    with set_current_vllm_config(vc):
+        process_weights_after_loading(moe, vc.model_config, device)
+    assert moe.akr_shared is not None
+    up, down = (
+        lin.weight.to(F64) for lin in (moe.shared_up_proj, moe.shared_down_proj)
+    )
+    max_rows = RELU2_MLP_MAX_ROWS[L.si(tp)]
+    failures = []
+    for s in (1, 7, max_rows, max_rows + 1):
+        g = torch.Generator(device=device).manual_seed(s)  # alike on every rank
+        x = torch.randn(s, L.HIDDEN, generator=g, device=device).to(M.BF16)
+        with set_current_vllm_config(vc), set_forward_context(None, vc):
+            _, shared = moe(x)
+        act = bf16_rne(torch.relu(bf16_rne(x.to(F64) @ up.T)).square())
+        part = bf16_rne(act @ down.T)
+        parts = part.new_empty(tp, *part.shape)
+        torch.distributed.all_gather_into_tensor(
+            parts, part, group=get_tp_group().device_group
+        )
+        want = parts.sum(0).to(M.BF16)
+        assert M.same_on_every_rank(shared), s
+        c, r = M.cos(shared, want), M.rel(shared, want)
+        if not (c >= BOUND[0] and r < BOUND[1]):
+            failures.append((s, c, r))
+    assert not failures, failures
+
+
+def _remote(tp: int, *checks):
     @ray.remote(num_gpus=1, max_calls=1)
     def worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
         with monkeypatch.context() as m:
             device = M.init_worker(m, tp_size, pp_size, rank, distributed_init_port)
-            _check_loader(tp_size, rank, device)
-            _check_layer(tp_size, rank, device)
+            for check in checks:
+                check(tp_size, rank, device)
 
     return worker
 
@@ -157,4 +204,17 @@ def _remote(tp: int):
 def test_tp_experts_match_the_reference(monkeypatch: pytest.MonkeyPatch, tp: int):
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
-    multi_process_parallel(monkeypatch, tp, 1, _remote(tp))
+    multi_process_parallel(monkeypatch, tp, 1, _remote(tp, _check_loader, _check_layer))
+
+
+@pytest.mark.skipif(not M.on_gfx950(), reason="the route's kernel targets gfx950")
+@pytest.mark.parametrize(
+    # the TP sizes whose shared-expert shard the route has a kernel for
+    "tp",
+    [tp for tp in L.SUPPORTED_TPS if L.si(tp) in RELU2_MLP_MAX_ROWS],
+)
+def test_tp_shared_ffn_matches_the_reference(monkeypatch: pytest.MonkeyPatch, tp: int):
+    if torch.accelerator.device_count() < tp:
+        pytest.skip(f"needs {tp} GPUs")
+    pytest.importorskip("amd_kernels")
+    multi_process_parallel(monkeypatch, tp, 1, _remote(tp, _check_shared_ffn))
