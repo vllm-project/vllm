@@ -10,7 +10,11 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs.engine import MultiModalInput
 from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
-from vllm.renderers.chat_utils import ConversationMessage, load_chat_template
+from vllm.renderers.chat_utils import (
+    ConversationMessage,
+    load_chat_template,
+    parse_chat_messages,
+)
 from vllm.renderers.hf import (
     HfRenderer,
     _build_prompt_embeds_updates,
@@ -103,6 +107,77 @@ TEST_MESSAGES = [
     {"role": "user", "content": "What is the capital of"},
 ]
 ASSISTANT_MESSAGE_TO_CONTINUE = {"role": "assistant", "content": "The capital of"}
+
+
+@pytest.mark.parametrize(
+    ("content", "template", "continue_final_message", "expected"),
+    [
+        ("", "{{ messages[1].content[0].type }}", False, "text"),
+        (
+            "",
+            (
+                "{% for m in messages %}"
+                "{% if m.tool_calls %}{{ m.content | tojson }}"
+                "{% else %}{{ m.content | length }}:{{ m.content[0].type }}:"
+                "{{ m.content[0].text }}{% endif %}"
+                "{% endfor %}"
+            ),
+            False,
+            '1:text:""',
+        ),
+        (
+            "",
+            "{% if messages[1].tool_calls %}prefix{{ messages[1].content }}{% endif %}",
+            True,
+            "prefix",
+        ),
+        (
+            [{"type": "text", "text": "", "cache_control": {"type": "ephemeral"}}],
+            "{{ messages[1].content | tojson if messages[1].tool_calls }}",
+            False,
+            '""',
+        ),
+    ],
+    ids=["first-part", "with-and-without-calls", "continue-final", "extra-fields"],
+)
+def test_empty_assistant_content_with_tool_calls(
+    content: str | list[dict],
+    template: str,
+    continue_final_message: bool,
+    expected: str,
+) -> None:
+    """Only a tool-call turn needs a falsy string instead of an empty text part."""
+    model = "HuggingFaceTB/SmolVLM-256M-Instruct"
+    config = ModelConfig(model)
+    request = ChatCompletionRequest(
+        model=model,
+        messages=[
+            {"role": "assistant", "content": ""},
+            {
+                "role": "assistant",
+                "content": content,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "click", "arguments": "{}"},
+                    }
+                ],
+            },
+        ],
+    )
+    conversation, _, _ = parse_chat_messages(
+        request.messages, config, content_format="openai"
+    )
+    rendered = safe_apply_chat_template(
+        config,
+        get_tokenizer(model),
+        conversation,
+        chat_template=template,
+        continue_final_message=continue_final_message,
+        tokenize=False,
+    )
+    assert rendered == expected
 
 
 def test_apply_prompt_embeds_keeps_engine_token_ids_in_vocabulary() -> None:

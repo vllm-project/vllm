@@ -305,6 +305,34 @@ impl ContentCapabilities {
     }
 }
 
+/// Whether an assistant tool call adds the tool's name to the prompt,
+/// beyond any occurrences in the list of available tools. Python only checks
+/// the source for "tool_calls", which a comment can satisfy and a computed key
+/// can evade.
+pub(super) fn renders_tool_calls(
+    render: &impl Fn(TemplateContext<'_>) -> Result<String, TemplateError>,
+    ctx: &ProbeContext<'_>,
+) -> bool {
+    let tools = [probe_tool()];
+    let names = |messages: &[TemplateMessage<'_>]| {
+        render(TemplateContext {
+            messages,
+            add_generation_prompt: true,
+            tools: Some(&tools),
+            template_kwargs: ctx.template_kwargs,
+            special_tokens: ctx.special_tokens,
+            ..Default::default()
+        })
+        .ok()
+        .map(|prompt| prompt.matches(tools[0].function.name.as_str()).count())
+    };
+    let mut messages = tool_round_trip(text_parts(&[PROBE_TOOL]));
+    let with_call = names(&messages);
+    messages[1].tool_calls = None;
+    let without_call = names(&messages[..2]);
+    matches!((with_call, without_call), (Some(with), Some(without)) if with > without)
+}
+
 /// Whether the template renders `tool_reference` parts, as GLM-5.3's prints
 /// each referenced tool's definition from `tools`: a tool result referencing a
 /// deferred tool must print that tool's description more often than the same

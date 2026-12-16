@@ -177,3 +177,35 @@ async def test_tokenize_matches_render_for_multimodal_input(
 
     assert tokenize_data["tokens"] == render_data["token_ids"]
     assert tokenize_data["count"] == len(render_data["token_ids"])
+
+
+@pytest.mark.asyncio
+async def test_chat_completion_render_tool_call_empty_content(vision_client):
+    """A tool-call turn echoed back with `content: ""` renders like `null`."""
+
+    async def render(content):
+        response = await vision_client.post(
+            "/v1/chat/completions/render",
+            json={
+                "model": VISION_MODEL_NAME,
+                "messages": [
+                    {"role": "user", "content": "Click OK."},
+                    {
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "click", "arguments": "{}"},
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "call_1", "content": "Done."},
+                ],
+            },
+        )
+        assert response.status_code == 200
+        return response.json()["token_ids"]
+
+    assert await render("") == await render(None)
