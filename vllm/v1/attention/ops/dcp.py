@@ -14,7 +14,7 @@ import torch.distributed as dist
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
-from vllm.distributed import get_dcp_group
+from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.warmup.jit_warmup import (
     WarmupChoices,
@@ -1024,56 +1024,68 @@ def _dcp_a2a_unpack_combine(
     )
 
 
-def dcp_a2a_lse_reduce(
+def _packed_a2a_lse_reduce(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
-    cp_group: GroupCoordinator,
-    ctx: CPTritonContext | None = None,
+    scatter_group: GroupCoordinator | None,
+    reduce_group: GroupCoordinator | None,
     return_lse: bool = False,
     is_lse_base_on_e: bool = True,
     seq_lens: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Combine partial attention outputs across DCP ranks using All-to-All.
+    """Pack, scatter heads, gather KV contributions, and combine their LSEs.
 
-    The output and LSE are packed into a single output-dtype buffer, sent
-    with one All-to-All, then unpacked and combined with exact LSE weighting.
+    The output and LSE are packed into one output-dtype buffer. `scatter_group`
+    distributes head shards with All-to-All; `reduce_group` gathers the packed
+    KV contributions before exact LSE-weighted combining. If the scatter
+    collective already spans every contribution, pass no reduce group. A
+    missing scatter group keeps all local heads and skips All-to-All.
 
     Args:
-        cp_attn_out: [B, H, D] where B=num_tokens, H=total_heads, D=head_dim
+        cp_attn_out: [B, H, D] where B=num_tokens, H is the gathered head count
+            when scattering, and D=head_dim
         cp_attn_lse: [B, H] floating-point log-sum-exp values
-        cp_group: GroupCoordinator for DCP communication
-        ctx: CPTritonContext (unused, for signature compatibility)
+        scatter_group: GroupCoordinator that scatters heads, or None
+        reduce_group: GroupCoordinator whose ranks contribute KV shards, or
+            None when the scatter collective already spans them
         return_lse: If True, also return the combined global LSE
         is_lse_base_on_e: If True, LSE is base e; if False, base 2
         seq_lens: Local KV lengths. Empty shards contribute zero weight.
         query_start_loc: Cumulative query-token offsets for each request.
-        out: Optional [B, H/N, D] buffer the combined output is written to.
+        out: Optional [B, H/scatter_size, D] output buffer.
 
     Returns:
-        Combined output [B, H/N, D] (head-scattered)
-        If return_lse=True, also returns global_lse [B, H/N]
+        Combined output [B, H/scatter_size, D]
+        If return_lse=True, also returns global_lse [B, H/scatter_size]
 
     """
-    world_size = cp_group.world_size
-
-    if world_size == 1 and out is None:
+    scatter_size = scatter_group.world_size if scatter_group is not None else 1
+    B, H, D = cp_attn_out.shape
+    if H % scatter_size != 0:
+        raise ValueError(f"H={H} must be divisible by scatter size {scatter_size}.")
+    H_per_rank = H // scatter_size
+    reduce_size = reduce_group.world_size if reduce_group is not None else 1
+    if scatter_size * reduce_size <= 1 and out is None:
         if return_lse:
             return cp_attn_out, cp_attn_lse
         return cp_attn_out
 
-    B, H, D = cp_attn_out.shape
-    if H % world_size != 0:
-        raise ValueError(f"H={H} must be divisible by DCP world size {world_size}.")
-    H_per_rank = H // world_size
     lse_pack_dim = _dcp_a2a_lse_pack_dim(cp_attn_out.dtype)
 
-    send_buffer, recv_buffer = _dcp_a2a_send_recv_buffers(
-        (world_size, B, H_per_rank, D + lse_pack_dim),
-        device=cp_attn_out.device,
-        dtype=cp_attn_out.dtype,
-    )
+    buffer_shape = (scatter_size, B, H_per_rank, D + lse_pack_dim)
+    if scatter_group is not None and scatter_size > 1:
+        send_buffer, recv_buffer = _dcp_a2a_send_recv_buffers(
+            buffer_shape,
+            device=cp_attn_out.device,
+            dtype=cp_attn_out.dtype,
+        )
+    else:
+        send_buffer = torch.empty(
+            buffer_shape, device=cp_attn_out.device, dtype=cp_attn_out.dtype
+        )
+        recv_buffer = send_buffer
 
     # The empty-shard mask is fused into the pack kernel below rather than
     # applied as a separate pass: the mask is a pure function of seq_lens and
@@ -1087,19 +1099,23 @@ def dcp_a2a_lse_reduce(
         seq_lens,
         query_start_loc,
         has_mask=has_mask,
-        world_size=world_size,
+        world_size=scatter_size,
         h_per_rank=H_per_rank,
         head_dim=D,
         lse_pack_dim=lse_pack_dim,
     )
 
-    work = dist.all_to_all_single(
-        recv_buffer.view(-1),
-        send_buffer.view(-1),
-        group=cp_group.device_group,
-        async_op=True,
-    )
-    work.wait()
+    if scatter_group is not None and scatter_size > 1:
+        work = dist.all_to_all_single(
+            recv_buffer.view(-1),
+            send_buffer.view(-1),
+            group=scatter_group.device_group,
+            async_op=True,
+        )
+        work.wait()
+
+    if reduce_group is not None and reduce_size > 1:
+        recv_buffer = reduce_group.all_gather(recv_buffer, dim=0)
 
     if out is None:
         out = torch.empty(
@@ -1124,6 +1140,63 @@ def dcp_a2a_lse_reduce(
     if return_lse:
         return out, out_lse
     return out
+
+
+def dcp_a2a_lse_reduce(
+    cp_attn_out: torch.Tensor,
+    cp_attn_lse: torch.Tensor,
+    cp_group: GroupCoordinator,
+    ctx: CPTritonContext | None = None,
+    return_lse: bool = False,
+    is_lse_base_on_e: bool = True,
+    seq_lens: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Combine partial attention outputs across DCP ranks using All-to-All."""
+    if cp_group.world_size == 1 and out is None:
+        if return_lse:
+            return cp_attn_out, cp_attn_lse
+        return cp_attn_out
+    return _packed_a2a_lse_reduce(
+        cp_attn_out,
+        cp_attn_lse,
+        scatter_group=cp_group,
+        reduce_group=None,
+        return_lse=return_lse,
+        is_lse_base_on_e=is_lse_base_on_e,
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+        out=out,
+    )
+
+
+def dcp_pcp_a2a_lse_reduce(
+    cp_attn_out: torch.Tensor,
+    cp_attn_lse: torch.Tensor,
+    scatter_group: GroupCoordinator | None,
+    reduce_group: GroupCoordinator,
+    is_lse_base_on_e: bool = True,
+    seq_lens: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Combine PCP+DCP MLA outputs with TP head scatter and PCP gather.
+
+    Full TP×PCP DCP gathers Q over TP, scatters packed head shards over TP,
+    then gathers the still-partial KV contributions over PCP. For DCP=PCP,
+    heads are already TP-local and only the PCP gather is needed.
+    """
+    result = _packed_a2a_lse_reduce(
+        cp_attn_out,
+        cp_attn_lse,
+        scatter_group=scatter_group,
+        reduce_group=reduce_group,
+        is_lse_base_on_e=is_lse_base_on_e,
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+    )
+    assert isinstance(result, torch.Tensor)
+    return result
 
 
 # Below this many tokens, reading every head's W_UV costs more than the smaller
@@ -1684,10 +1757,27 @@ class MLADCPManager:
     ) -> None:
         parallel_config = vllm_config.parallel_config
         self.group = get_dcp_group()
+        self.use_a2a = parallel_config.dcp_comm_backend == "a2a"
+        self.pcp_group: GroupCoordinator | None = get_pcp_group() if use_pcp else None
+        self.a2a_scatter_group: GroupCoordinator | None = None
+        self.a2a_scatter_size = 1
+        if self.use_a2a and use_pcp:
+            assert self.pcp_group is not None
+            if self.group.world_size > self.pcp_group.world_size:
+                self.a2a_scatter_group = get_tp_group()
+                self.a2a_scatter_size = self.a2a_scatter_group.world_size
+            if self.a2a_scatter_size * self.pcp_group.world_size != (
+                self.group.world_size
+            ):
+                raise ValueError(
+                    "Packed PCP+DCP requires DCP=PCP or DCP=TP×PCP, got "
+                    f"TP={get_tp_group().world_size}, "
+                    f"PCP={self.pcp_group.world_size}, "
+                    f"DCP={self.group.world_size}."
+                )
         self.device = torch.device(device)
         self.num_ubatches = max(parallel_config.num_ubatches, 1)
         self.max_num_tokens = get_dcp_workspace_max_num_tokens(vllm_config)
-        self.use_a2a = parallel_config.dcp_comm_backend == "a2a"
         self.padded_num_heads = padded_num_heads
         self.max_num_seqs = vllm_config.scheduler_config.max_num_seqs
         self.num_heads = num_heads
@@ -1724,13 +1814,15 @@ class MLADCPManager:
                 < vllm_config.scheduler_config.max_num_batched_tokens
             )
         ):
-            # dcp_a2a_lse_reduce is the combine without a direct workspace,
-            # and otherwise the fallback for batches larger than it.
+            # Warm the packed combine used here or as the large-batch fallback.
             _dcp_a2a_pack_send.register_warmup(
                 output_dtype=output_dtype,
-                num_heads=num_heads * self.group.world_size,
+                num_heads=num_heads
+                * (self.a2a_scatter_size if use_pcp else self.group.world_size),
                 head_dim=output_head_dim,
-                world_size=self.group.world_size,
+                world_size=(
+                    self.a2a_scatter_size if use_pcp else self.group.world_size
+                ),
                 max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
             )
             _dcp_a2a_unpack_combine.register_warmup(
@@ -1770,7 +1862,7 @@ class MLADCPManager:
         use_pcp: bool,
     ) -> DCPCombine:
         direct_workspace = None
-        if self.use_a2a:
+        if self.use_a2a and not use_pcp:
             direct_workspace = get_direct_dcp_a2a_workspace(
                 self.group,
                 self.device,
@@ -1790,6 +1882,15 @@ class MLADCPManager:
             )
 
         # PCP regroups the merged heads before the up-projection.
+        if self.use_a2a and use_pcp:
+            assert self.pcp_group is not None
+            return functools.partial(
+                dcp_pcp_a2a_lse_reduce,
+                scatter_group=self.a2a_scatter_group,
+                reduce_group=self.pcp_group,
+                is_lse_base_on_e=is_lse_base_on_e,
+            )
+
         if self.use_a2a and not use_pcp:
             self.v_up_proj_combine = functools.partial(
                 dcp_a2a_v_up_proj_lse_reduce,
