@@ -24,17 +24,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
-from vllm.model_executor.model_loader.reload import (
-    record_metadata_for_reloading,
-    set_torchao_reload_attrs,
-)
-from vllm.model_executor.model_loader.weight_cache.protocol import (
-    TensorKind,
-    check_ipc_quant_support,
-)
-from vllm.model_executor.model_loader.weight_cache.utils import (
-    is_draft_model_cacheable,
-)
+from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
 from vllm.model_executor.model_loader.weight_tying import maybe_retie_word_embeddings
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.interfaces import SupportsQuant
@@ -42,11 +32,13 @@ from vllm.model_executor.utils import (
     is_weights_pre_processed,
     weights_already_processed,
 )
+from vllm.platforms import current_platform
+from vllm.preload.protocol import check_ipc_quant_support
+from vllm.preload.utils import is_draft_model_cacheable
 from vllm.tracing import instrument
-from vllm.utils.mem_utils import release_device_memory_under_pressure
+from vllm.utils.mem_utils import format_gib, release_device_memory_under_pressure
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import (
-    get_accelerator_view_from_cpu_tensor,
     set_default_torch_dtype,
 )
 
@@ -62,9 +54,9 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
     ):
         return speculative_config.draft_load_config
     load_config = vllm_config.load_config
-    if load_config is not None and load_config.load_format not in (
+    if load_config is None or load_config.load_format not in (
         "ipc_cache",
-        "peer_cache",
+        "model_share",
     ):
         return load_config
     kwargs = (
@@ -75,7 +67,8 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
                 "is_draft": True,
             }
         }
-        if is_draft_model_cacheable(speculative_config)
+        if load_config.load_format == "ipc_cache"
+        and is_draft_model_cacheable(speculative_config)
         # No daemon draft group for this method; load from disk instead of
         # hitting the target daemon with a mismatching fingerprint.
         else {"load_format": "auto", "model_loader_extra_config": {}}
@@ -100,6 +93,7 @@ def initialize_model(
     from vllm.model_executor.models.expert_substitution import (
         as_expert_substitution_model,
     )
+    from vllm.model_executor.models.utils import build_target_embed_for_drafter
 
     model_class = as_expert_substitution_model(model_class, model_config)
 
@@ -112,6 +106,8 @@ def initialize_model(
         # new-style model class
         with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
             model = model_class(vllm_config=vllm_config, prefix=prefix)
+            build_target_embed_for_drafter(model, vllm_config, prefix)
+            maybe_offload_embeddings(model, prefix)
             record_metadata_for_reloading(model)
             return model
 
@@ -144,9 +140,76 @@ def initialize_model(
         kwargs["scheduler_config"] = vllm_config.scheduler_config
     with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
         model = model_class(**kwargs)
+        maybe_offload_embeddings(model, prefix)
         record_metadata_for_reloading(model)
 
     return model
+
+
+def maybe_offload_embeddings(model: nn.Module, prefix: str) -> None:
+    """Offload the input embeddings `cpu_offload_params` selects through UVA.
+
+    Models build their embeddings directly, so `make_layers` never routes them
+    through the offloader. Output heads are never offloaded; a selected table
+    a registered head also reads (tied embeddings) is offloaded with a warning.
+    """
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        VocabParallelEmbedding,
+    )
+    from vllm.model_executor.offloader import UVAOffloader, get_offloader
+
+    offloader = get_offloader()
+    # The non-UVA fallback only onloads inside the module's own forward, which
+    # a tied head bypasses.
+    if not (
+        isinstance(offloader, UVAOffloader)
+        and offloader.uva_offloading
+        and offloader.cpu_offload_params
+    ):
+        return
+
+    def is_head(name: str, module: nn.Module) -> bool:
+        return (
+            isinstance(module, ParallelLMHead) or name.rpartition(".")[2] == "lm_head"
+        )
+
+    # Keep aliases: some models assign `lm_head = embed_tokens`.
+    modules = list(model.named_modules(prefix=prefix, remove_duplicate=False))
+    head_params = {p for n, m in modules if is_head(n, m) for p in m.parameters()}
+    for name, module in modules:
+        if not isinstance(module, VocabParallelEmbedding) or is_head(name, module):
+            continue
+        params = [
+            p
+            for n, p in module.named_parameters()
+            if offloader.targets(f"{name}.{n}")
+            and p.device.type not in ("cpu", "meta")
+            and not getattr(p, "_vllm_is_uva_offloaded", False)
+        ]
+        if not params:
+            continue
+        size = sum(p.nbytes for p in params)
+        remaining = offloader.cpu_offload_max_bytes - offloader.cpu_offload_bytes
+        if size > remaining:
+            # A table can be several GiB: never overshoot the budget with it.
+            logger.warning(
+                "Not offloading %s (%s): %s left in the CPU offload budget.",
+                name,
+                format_gib(size),
+                format_gib(max(remaining, 0)),
+            )
+            continue
+        offloader.wrap_modules((m for m in [module]), prefix=name)
+        if any(
+            p in head_params and getattr(p, "_vllm_is_uva_offloaded", False)
+            for p in params
+        ):
+            logger.warning(
+                "Offloaded %s is shared with the output head, which now reads "
+                "it from CPU memory on every decode step.",
+                name,
+            )
 
 
 def process_weights_after_loading(
@@ -174,7 +237,8 @@ def process_weights_after_loading(
     if direct_reload_enabled():
         record_checkpoint_layout(model)  # cold start only; reloads reuse it
 
-    for name, module in model.named_modules():
+    ckpt_modules = model.__dict__.get("_ckpt_modules")
+    for name, module in ckpt_modules.items() if ckpt_modules else model.named_modules():
         quant_method = getattr(module, "quant_method", None)
         if isinstance(quant_method, QuantizeMethodBase):
             if (
@@ -223,11 +287,6 @@ def process_weights_after_loading(
 
     finalize_model_weights(model, target_device)
 
-    # Needed for torchao model reloading via model.reload_weights
-    # @kylesayrs @jerryzh168 this can be removed if callers move to `reload_weights`
-    if model_config.quantization == "torchao":
-        set_torchao_reload_attrs(model, model_config)
-
 
 @contextmanager
 def device_loading_context(module: torch.nn.Module, target_device: torch.device | None):
@@ -271,7 +330,7 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
                 cpu_data = torch.empty_like(
                     p.data, device="cpu", pin_memory=use_pin_memory
                 ).copy_(p.data)
-                p.data = get_accelerator_view_from_cpu_tensor(cpu_data)
+                p.data = current_platform.get_accelerator_view_from_cpu_tensor(cpu_data)
                 p._vllm_is_uva_offloaded = True
 
 
@@ -290,14 +349,15 @@ def online_quantization_timing_context(
 
     assert isinstance(quant_method, (OnlineLinearBase, OnlineMoEMethodBase))
     quant_config = layer.quant_config
-    assert quant_config is not None
     online_quantization_config = (
         quant_config
-        if isinstance(quant_config, OnlineQuantizationConfig)
+        if quant_config is None or isinstance(quant_config, OnlineQuantizationConfig)
         else quant_config.online_quantization_config
     )
     # reload/layerwise.py's _layerwise_process calls this for experts_int8,
-    # whose online MoE method has no OnlineQuantizationConfig.
+    # whose online MoE method has no OnlineQuantizationConfig, and for layers
+    # built with an online method but no quant config (a drafter's own
+    # quantized lm_head).
     if online_quantization_config is None:
         yield
         return
@@ -317,8 +377,6 @@ _MODEL_ARCH_BY_HASH = dict[int, tuple[type[nn.Module], str]]()
 
 
 def _get_model_architecture(model_config: ModelConfig) -> tuple[type[nn.Module], str]:
-    from vllm.model_executor.models.adapters import as_embedding_model, as_seq_cls_model
-
     architectures = getattr(model_config.hf_config, "architectures", None) or []
 
     model_cls, arch = model_config.registry.resolve_model_cls(
@@ -336,6 +394,14 @@ def _get_model_architecture(model_config: ModelConfig) -> tuple[type[nn.Module],
                 arch,
             )
 
+    return convert_model_cls(model_cls, model_config), arch
+
+
+def convert_model_cls(
+    model_cls: type[nn.Module], model_config: ModelConfig
+) -> type[nn.Module]:
+    from vllm.model_executor.models.adapters import as_embedding_model, as_seq_cls_model
+
     convert_type = model_config.convert_type
     if convert_type == "none":
         pass
@@ -348,7 +414,7 @@ def _get_model_architecture(model_config: ModelConfig) -> tuple[type[nn.Module],
     else:
         assert_never(convert_type)
 
-    return model_cls, arch
+    return model_cls
 
 
 def get_model_architecture(model_config: ModelConfig) -> tuple[type[nn.Module], str]:
@@ -401,12 +467,45 @@ def configure_quant_config(
             quant_config.packed_modules_mapping = packed_mapping
 
 
+def log_layer_backends(
+    model: nn.Module, model_config: ModelConfig, load_failed: bool = False
+) -> None:
+    """Log the backends the layers of `model` selected. The individual
+    selections are logged at DEBUG where they are made.
+
+    The model runner calls this for each model it loads; the base loader only
+    when loading fails, as the runner never receives that model."""
+    from vllm.model_inspection import collect_layer_backends, format_layer_backends
+
+    # Only a log: nothing here may fail the load, or mask a load error.
+    try:
+        backends = collect_layer_backends(model)
+        if not backends:
+            return
+        # A draft model can share its class with the target: name the model.
+        logger.info_once(
+            "Backends selected for %s (%s)%s:\n%s",
+            type(model).__name__,
+            model_config.model,
+            " before loading failed" if load_failed else "",
+            format_layer_backends(backends),
+            scope="global",
+        )
+    except Exception as e:
+        logger.warning_once(
+            "Could not summarize the backends selected for %s (%r). Set "
+            "VLLM_LOGGING_LEVEL=DEBUG to log each selection.",
+            type(model).__name__,
+            e,
+        )
+
+
 def build_model_from_processed_weights(
     vllm_config: VllmConfig,
     model_config: ModelConfig,
     prefix: str,
     tensors: dict[str, torch.Tensor],
-    kinds: dict[str, TensorKind],
+    manifest: dict[str, Any],
     aliases: dict[str, str],
     attrs: dict[str, Any],
     load_config: LoadConfig,
@@ -421,7 +520,7 @@ def build_model_from_processed_weights(
                 prefix=prefix,
             )
         check_ipc_quant_support(model)
-        _register_processed_tensors(model, tensors, kinds, aliases)
+        _register_processed_tensors(model, tensors, manifest, aliases)
         # Flags that load_weights would have set (e.g. EAGLE ownership of
         # embed_tokens / lm_head); the source ran it, this process did not.
         for name, value in attrs.items():
@@ -453,7 +552,7 @@ def _load_device(
 def _register_processed_tensors(
     model: nn.Module,
     tensors: dict[str, torch.Tensor],
-    kinds: dict[str, TensorKind],
+    manifest: dict[str, Any],
     aliases: dict[str, str],
 ) -> None:
     """Replace the meta model's parameters and buffers, keeping ties."""
@@ -483,7 +582,7 @@ def _register_processed_tensors(
         registered[name] = obj
 
     for name, tensor in tensors.items():
-        _register(name, tensor, kinds[name] == "param")
+        _register(name, tensor, manifest["tensors"][name]["is_param"])
 
     for alias_name, canonical_name in aliases.items():
         obj = registered.get(canonical_name)
