@@ -26,14 +26,14 @@ from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
 )
 
 from .gdp_replay_reference import ReferenceTrackers
-from .utils import make_config, page_cursors, run_replay
+from .utils import make_config, run_replay
 
 HEADS, NUM_BLOCKS = 2, 12
 
 
 def _bound_trackers(num_blocks: int, conv_rows: int) -> GdpReplayTrackers:
     trackers = ReferenceTrackers()
-    trackers.bind(torch.zeros(num_blocks, conv_rows, 4), page_cursors(num_blocks))
+    trackers.bind(torch.zeros(num_blocks, conv_rows, 4))
     return trackers
 
 
@@ -52,16 +52,16 @@ def test_each_step_starts_without_the_last_steps_plans():
 
 def test_a_new_cache_binds_from_scratch():
     """The memory profiler binds a small cache before the real one: a bind
-    elsewhere sizes the trackers for the new cache, and a rebind in place (an
-    extensible cache's remap) keeps the buffers captured graphs hold."""
+    that does not fit sizes the trackers for the new cache, and a rebind that
+    fits (an extensible cache's remap) keeps the buffers captured graphs hold
+    and spans its blocks in the block copies."""
     trackers = _bound_trackers(4, 8)
-    cursors = page_cursors(NUM_BLOCKS)
-    trackers.bind(torch.zeros(NUM_BLOCKS, 8, 4), cursors)
-    assert trackers.capacity == trackers.step_slots.numel() == NUM_BLOCKS
+    trackers.bind(torch.zeros(NUM_BLOCKS, 8, 4))
+    assert trackers.base.numel() == trackers.step_slots.numel() == NUM_BLOCKS
     step_slots = trackers.step_slots
-    trackers.bind(torch.zeros(NUM_BLOCKS - 2, 8, 4), cursors[:-2])
+    trackers.bind(torch.zeros(NUM_BLOCKS - 2, 8, 4))
     assert trackers.step_slots is step_slots
-    assert trackers.trackers.shape == (4, NUM_BLOCKS - 2)
+    assert all(t.numel() == NUM_BLOCKS - 2 for t in trackers.block_copy_tensors())
 
 
 # --- The mixer -----------------------------------------------------------
@@ -228,19 +228,14 @@ def _mixer(
     )
     assert mixer.gdp_replay_trackers is not None
     if bind:
-        mixer.gdp_replay_trackers.bind(mixer.kv_cache[0], mixer.kv_cache[5])
+        mixer.gdp_replay_trackers.bind(mixer.kv_cache[0])
     return mixer
 
 
 def _bind(mixers: list[NemotronShortcutGDPMixer]) -> None:
-    """Bind as `bind_kv_cache` does: the first GDP layer's page holds the
-    cursors."""
     for mixer in mixers:
-        trackers = mixer.gdp_replay_trackers
-        assert trackers is not None
-        if mixer.gdp_replay_layer == 0:
-            trackers.bind(mixer.kv_cache[0], mixer.kv_cache[5])
-        trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache[:5])
+        assert mixer.gdp_replay_trackers is not None
+        mixer.gdp_replay_trackers.bind(mixer.kv_cache[0])
 
 
 def _replay_group(num_spec: int):

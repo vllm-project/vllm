@@ -27,12 +27,6 @@ def triton_compiles(kernel) -> int:
     return sum(len(cache[0]) for cache in kernel.device_caches.values())
 
 
-def page_cursors(num_blocks: int, device: str | torch.device = "cpu") -> torch.Tensor:
-    """Replay cursors laid out as in a replay page: int32 `[blocks, 4]` whose
-    blocks lie a page apart, as `GdpReplayTrackers.bind` takes them."""
-    return torch.zeros(num_blocks, 64, dtype=torch.int32, device=device)[:, 32:36]
-
-
 def make_config(**overrides) -> Nemotron4TextConfig:
     kwargs = dict(
         vocab_size=128,

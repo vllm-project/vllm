@@ -165,7 +165,7 @@ def gdp_replay_state_dtype(
     mamba_ssm_cache_dtype: MambaDType = "auto",
 ) -> tuple[torch.dtype, ...]:
     """Dtypes of the replay page, in `gdp_replay_state_shape` order: conv ring,
-    checkpoint, K ring, U ring, g ring, cursors. The op is fastest with an FP16
+    checkpoint, K ring, U ring, g ring. The op is fastest with an FP16
     checkpoint, so "auto" means FP16."""
     conv_state_dtype = get_kv_cache_torch_dtype(mamba_cache_dtype, model_dtype)
     if mamba_ssm_cache_dtype == "auto":
@@ -183,7 +183,6 @@ def gdp_replay_state_dtype(
         torch.float16,
         torch.float16,
         torch.float32,
-        torch.int32,
     )
 
 
@@ -202,7 +201,6 @@ def gdp_replay_state_shape(
     tuple[int, int, int, int, int],
     tuple[int, int, int, int, int],
     tuple[int, int, int],
-    tuple[int],
 ]:
     """The page of FlashInfer's `gdp_conv_replay`, one block per request:
 
@@ -213,9 +211,6 @@ def gdp_replay_state_shape(
        slots.
     3. U ring `(heads, 2, S, num_householder, head_v_dim)`.
     4. g ring `(heads, 2, S)`.
-    5. cursors `(4,)`: the request's replay cursors (`GdpReplayTrackers`), read
-       in the first GDP layer's page only, so that every copy of a block's
-       page carries them.
     """
     if is_conv_state_dim_first():
         raise ValueError(
@@ -240,7 +235,6 @@ def gdp_replay_state_shape(
         (heads, 2, ring, num_householder, head_k_dim),
         (heads, 2, ring, num_householder, head_v_dim),
         (heads, 2, ring),
-        (4,),
     )
 
 
@@ -724,10 +718,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         super().bind_kv_cache(kv_cache)
         if self.gdp_replay_trackers is None:
             return
-        *replay_states, cursors = self.kv_cache
         if self.gdp_replay_layer == 0:
-            self.gdp_replay_trackers.bind(replay_states[0], cursors)
-        self.gdp_replay_trackers.bind_pools(self.gdp_replay_layer, replay_states)
+            self.gdp_replay_trackers.bind(self.kv_cache[0])
+        self.gdp_replay_trackers.bind_pools(self.gdp_replay_layer, self.kv_cache)
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         assert self.model_config is not None and self.cache_config is not None
@@ -1079,7 +1072,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
         conv_start = self.value_dim
         gates_start = conv_start + self.conv_dim
-        conv_state, state, k_ring, u_ring, g_ring = self.kv_cache[:5]
+        conv_state, state, k_ring, u_ring, g_ring = self.kv_cache
         result = gdp_conv_replay(
             rows[:, conv_start:gates_start],
             rows[:, gates_start:],

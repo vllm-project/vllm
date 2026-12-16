@@ -4,9 +4,8 @@
 with `--use-replayssm` on a Gated DeltaProduct model.
 
 The op keeps, per mamba block, a checkpoint plus K / U / g history rings and
-never advances its own cursors. The model keeps them in the replay page's
-cursor state, read through one `GdpReplayTrackers` shared by every GDP layer,
-one set per request:
+never advances its own cursors. The model keeps them in one
+`GdpReplayTrackers`, shared by every GDP layer, one set per request:
 
 - `base`: conv ring cursor; wraps at the ring's row count.
 - `hist_len`: tokens replayed from the checkpoint; flushes at `FLUSH_MIN`.
@@ -16,10 +15,9 @@ one set per request:
 
 A request holds one mamba block in each KV-cache group, and every group sees
 the same requests and tokens each step, so the cursors are the same in every
-group. They are kept once, in the first GDP layer's page of the request's block
-in that layer's group; block ids are unique across groups, so that block
-belongs to the request alone. Living in the page, they move with every copy of
-it, such as a prefix-cache hit's copy-on-write.
+group. They are kept once, at the request's block in the first group (the
+group of the model's first GDP layer); block ids are unique across groups, so
+that column belongs to the request alone.
 
 Each step, one kernel plans the op inputs for every group (`GdpReplayStep`)
 and draws the step's stochastic-rounding seeds, one per GDP layer. The model
@@ -136,8 +134,8 @@ def _plan_step_kernel(
     slot_ptrs,
     slot_strides,
     loc_ptr,
-    cursors_ptr,
-    cursor_stride,
+    trackers_ptr,
+    capacity,
     plan_ptr,
     slots_out_ptr,
     out_stride,
@@ -189,17 +187,16 @@ def _plan_step_kernel(
         other=NULL_BLOCK_ID,
     )
     slot = slot.to(tl.int64)
-    cursors = cursors_ptr + slot * cursor_stride
-    base = tl.load(cursors, mask=live, other=0)
-    hist = tl.load(cursors + 1, mask=live, other=0)
-    bank = tl.load(cursors + 2, mask=live, other=0)
+    base = tl.load(trackers_ptr + slot, mask=live, other=0)
+    hist = tl.load(trackers_ptr + capacity + slot, mask=live, other=0)
+    bank = tl.load(trackers_ptr + 2 * capacity + slot, mask=live, other=0)
     tl.store(step_slots_ptr + rows, slot.to(tl.int32), mask=live)
     gather = live & (gather_rows != 0)
     batch_row = tl.load(batch_rows_ptr + rows, mask=gather, other=0)
     tl.store(step_rows_ptr + rows, tl.where(gather, batch_row, rows), mask=live)
     if tl.program_id(0) == 0:
         tl.store(step_batch_ptr, batch)
-    tl.store(cursors + 3, valid, mask=live)
+    tl.store(trackers_ptr + 3 * capacity + slot, valid, mask=live)
     tl.store(plan_ptr + rows, valid, mask=inside)
     tl.store(plan_ptr + out_stride + rows, base, mask=inside)
     tl.store(plan_ptr + 2 * out_stride + rows, hist, mask=inside)
@@ -230,8 +227,8 @@ def _commit_rows(
     step_slots_ptr,
     step_rows_ptr,
     num_sampled_ptr,
-    cursors_ptr,
-    cursor_stride,
+    trackers_ptr,
+    capacity,
     modulus,
     FLUSH_MIN: tl.constexpr,
 ):
@@ -239,25 +236,26 @@ def _commit_rows(
     row b = step_rows[r], which kept max(num_sampled[b], 1) tokens. A block
     commits once: its prev_query_len is cleared. Returns which rows
     committed, their batch rows, kept tokens and cursors after the commit."""
+    base_ptr, hist_ptr = trackers_ptr, trackers_ptr + capacity
+    bank_ptr, prev_ptr = trackers_ptr + 2 * capacity, trackers_ptr + 3 * capacity
     live = (rows < num_rows) & (rows < step_batch)
     slot = tl.load(step_slots_ptr + rows, mask=live, other=0).to(tl.int64)
     batch_row = tl.load(step_rows_ptr + rows, mask=live, other=0)
     live &= batch_row < num_rows
-    cursors = cursors_ptr + slot * cursor_stride
-    committed = live & (tl.load(cursors + 3, mask=live, other=0) > 0)
+    committed = live & (tl.load(prev_ptr + slot, mask=live, other=0) > 0)
     accepted = tl.load(num_sampled_ptr + batch_row, mask=committed, other=1)
     accepted = tl.maximum(accepted, 1)
-    base = tl.load(cursors, mask=committed, other=0)
-    hist = tl.load(cursors + 1, mask=committed, other=0)
-    bank = tl.load(cursors + 2, mask=committed, other=0)
+    base = tl.load(base_ptr + slot, mask=committed, other=0)
+    hist = tl.load(hist_ptr + slot, mask=committed, other=0)
+    bank = tl.load(bank_ptr + slot, mask=committed, other=0)
     flush = hist >= FLUSH_MIN
     base = tl.where(flush, (base + hist) % modulus, base)
     bank = tl.where(flush, bank ^ 1, bank)
     hist = tl.where(flush, 0, hist) + accepted
-    tl.store(cursors, base, mask=committed)
-    tl.store(cursors + 1, hist, mask=committed)
-    tl.store(cursors + 2, bank, mask=committed)
-    tl.store(cursors + 3, 0, mask=committed)
+    tl.store(base_ptr + slot, base, mask=committed)
+    tl.store(bank_ptr + slot, bank, mask=committed)
+    tl.store(hist_ptr + slot, hist, mask=committed)
+    tl.store(prev_ptr + slot, 0, mask=committed)
     return committed, batch_row, accepted, base, hist, bank
 
 
@@ -268,8 +266,8 @@ def _commit_sampled_kernel(
     step_slots_ptr,
     step_rows_ptr,
     step_batch_ptr,
-    cursors_ptr,
-    cursor_stride,
+    trackers_ptr,
+    capacity,
     modulus,
     FLUSH_MIN: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -282,8 +280,8 @@ def _commit_sampled_kernel(
         step_slots_ptr,
         step_rows_ptr,
         num_sampled_ptr,
-        cursors_ptr,
-        cursor_stride,
+        trackers_ptr,
+        capacity,
         modulus,
         FLUSH_MIN,
     )
@@ -299,8 +297,7 @@ def _commit_publish_kernel(
     step_slots_ptr,
     step_rows_ptr,
     step_batch_ptr,
-    cursors_ptr,
-    cursor_stride,
+    trackers_ptr,
     tables_ptr,
     layer_groups_ptr,
     table_stride,
@@ -331,6 +328,8 @@ def _commit_publish_kernel(
     ring_bank_ptr = prefix_ptr + capacity
     active_ptr = ring_bank_ptr + capacity
     num_active_ptr = active_ptr + capacity
+    base_ptr, hist_ptr = trackers_ptr, trackers_ptr + capacity
+    bank_ptr, prev_ptr = trackers_ptr + 2 * capacity, trackers_ptr + 3 * capacity
     step_batch = tl.load(step_batch_ptr)
     first_table = tl.load(tables_ptr).to(tl.pointer_type(tl.int32))
     published = tl.full((), 0, tl.int32)
@@ -343,8 +342,8 @@ def _commit_publish_kernel(
             step_slots_ptr,
             step_rows_ptr,
             num_sampled_ptr,
-            cursors_ptr,
-            cursor_stride,
+            trackers_ptr,
+            capacity,
             modulus,
             FLUSH_MIN,
         )
@@ -393,9 +392,11 @@ def _commit_publish_kernel(
                 )
         # Zero after the commit's stores: an in-place publish leaves the live
         # block canonical too.
-        dst_cursors = cursors_ptr + dst.to(tl.int64) * cursor_stride
-        for field in tl.static_range(4):
-            tl.store(dst_cursors + field, 0, mask=publish)
+        published_block = dst.to(tl.int64)
+        tl.store(base_ptr + published_block, 0, mask=publish)
+        tl.store(bank_ptr + published_block, 0, mask=publish)
+        tl.store(hist_ptr + published_block, 0, mask=publish)
+        tl.store(prev_ptr + published_block, 0, mask=publish)
         published += count
     tl.store(num_active_ptr, published)
 
@@ -409,8 +410,7 @@ def _migrate_select_kernel(
     tables_ptr,
     layer_groups_ptr,
     table_stride,
-    cursors_ptr,
-    cursor_stride,
+    trackers_ptr,
     moves_ptr,
     num_layers,
     capacity,
@@ -446,11 +446,9 @@ def _migrate_select_kernel(
         has_src = src != NULL_BLOCK_ID
         moves = (dst != NULL_BLOCK_ID) & (~has_src | (src != dst))
         carries = moves & has_src
-        src_cursors = cursors_ptr + src.to(tl.int64) * cursor_stride
-        dst_cursors = cursors_ptr + dst.to(tl.int64) * cursor_stride
-        for field in tl.static_range(4):
-            value = tl.load(src_cursors + field, mask=carries, other=0)
-            tl.store(dst_cursors + field, value, mask=moves)
+        for tracker in tl.static_range(4):
+            row = trackers_ptr + tracker * capacity
+            tl.store(row + dst, tl.load(row + src, mask=carries, other=0), mask=moves)
         flags = carries.to(tl.int32)
         count = tl.sum(flags, 0)
         if count > 0:
@@ -563,17 +561,16 @@ def _capture(launch: Callable[[], None]) -> torch.cuda.CUDAGraph | None:
 
 
 class GdpReplayTrackers:
-    """The replay cursors of every request, in the first GDP layer's replay
-    pages, and the step's stochastic-rounding seeds, one per GDP layer."""
+    """The replay cursors of every request, sized when the cache binds, and
+    the step's stochastic-rounding seeds, one per GDP layer."""
 
     def __init__(self, layers: Sequence[str] = ()) -> None:
         self.trackers = torch.empty(4, 0, dtype=torch.int32)
-        """base, hist_len, ring_bank and prev_query_len of every block, one row
-        each: a [4, blocks] view of the first GDP layer's cursor state."""
+        """base, hist_len, ring_bank and prev_query_len, one row each, so a
+        reset is one kernel."""
         self.base, self.hist_len, self.ring_bank, self.prev_query_len = self.trackers
-        self.capacity = 0
-        """The blocks of the cache's first bind, which sizes the step's
-        buffers; a later bind holds at most as many."""
+        self.num_blocks = 0
+        """The blocks of the cache's latest bind; the trackers may hold more."""
         self.seeds = torch.zeros(1, 2, dtype=torch.int64)
         """The step's stochastic-rounding seeds, one per GDP layer, each in
         its own 16-B slot (`[:, 0]`); drawn fresh every step (also under CUDA
@@ -629,7 +626,7 @@ class GdpReplayTrackers:
     def register(self, layer: str) -> int:
         """Add a GDP layer; returns its index into the step's seeds. Every
         layer registers when the model is built, before the cache binds."""
-        if self.capacity > 0:
+        if self.base.numel() > 0:
             raise RuntimeError(
                 f"GDP layer {layer} registered after the replay trackers bound "
                 "the cache; the seed table has no slot for it"
@@ -637,31 +634,21 @@ class GdpReplayTrackers:
         self.layers.append(layer)
         return len(self.layers) - 1
 
-    def bind(self, conv_state: torch.Tensor, cursors: torch.Tensor) -> None:
-        """Bind the first GDP layer's replay page: its conv ring `[blocks,
-        rows, channels]` and its cursor state, int32 `[blocks, 4]`. The first
-        bind allocates the step's buffers, which captured graphs hold. A rebind
-        that keeps the cursors' address and fits them (an extensible cache's
-        remap after CUDA graph capture) keeps them; any other is a new cache
-        (the real one after the memory profiler's) and starts over."""
+    def bind(self, conv_state: torch.Tensor) -> None:
+        """Size the trackers for the first GDP layer's conv ring `[blocks,
+        rows, channels]`. The first bind allocates them and the step's
+        buffers, which captured graphs hold. A rebind that fits them (an
+        extensible cache's remap after CUDA graph capture) keeps them; any
+        other is a new cache (the real one after the memory profiler's) and
+        starts over."""
         num_blocks, rows = conv_state.shape[:2]
-        if (
-            cursors.shape != (num_blocks, 4)
-            or cursors.dtype != torch.int32
-            or cursors.stride(1) != 1
-        ):
-            raise ValueError(
-                "GDP replay needs int32 [blocks, 4] cursors, one block per row; "
-                f"got {cursors.dtype} {tuple(cursors.shape)}"
-            )
-        if self.capacity > 0:
+        if self.base.numel() > 0:
             if (
-                self.capacity >= num_blocks
+                self.base.numel() >= num_blocks
+                and self.base.device == conv_state.device
                 and self.base_modulus == rows
-                and cursors.data_ptr() == self.trackers.data_ptr()
-                and cursors.stride(0) == self.trackers.stride(1)
             ):
-                self._bind_cursors(cursors)
+                self.num_blocks = num_blocks
                 return
             # Layers may bind their pools before the first layer binds this;
             # `bind_pools` drops what was built from pools that moved.
@@ -670,7 +657,8 @@ class GdpReplayTrackers:
             self.pools = pools
 
         device = conv_state.device
-        self._bind_cursors(cursors)
+        self.trackers = torch.zeros(4, num_blocks, dtype=torch.int32, device=device)
+        self.base, self.hist_len, self.ring_bank, self.prev_query_len = self.trackers
         num_seeds = max(1, len(self.layers))
         self.seeds = torch.zeros(num_seeds, 2, dtype=torch.int64, device=device)
         key = int(torch.randint(0, 2**31, (1,)))
@@ -680,12 +668,7 @@ class GdpReplayTrackers:
         self.step_rows = torch.zeros(num_blocks, dtype=torch.int32, device=device)
         self.step_batch = torch.zeros(1, dtype=torch.int32, device=device)
         self.base_modulus = rows
-        self.capacity = num_blocks
-
-    def _bind_cursors(self, cursors: torch.Tensor) -> None:
-        # A view: the kernels address block b's cursors at b * stride.
-        self.trackers = cursors.t()
-        self.base, self.hist_len, self.ring_bank, self.prev_query_len = self.trackers
+        self.num_blocks = num_blocks
 
     def bind_pools(self, layer: int, kv_cache: Sequence[torch.Tensor]) -> None:
         """Record GDP layer `layer`'s replay page. What the migration and the
@@ -715,6 +698,14 @@ class GdpReplayTrackers:
         self.group_ids = list(dict.fromkeys(groups))
         self.layer_groups = [self.group_ids.index(group) for group in groups]
         self._layer_groups_device = None
+
+    def block_copy_tensors(self) -> tuple[torch.Tensor, ...]:
+        """The cursors, one tensor per tracker indexed by block, for the
+        whole-block copies the scheduler asks for (a prefix-cache hit's
+        copy-on-write); the replay pages are among the cache's tensors. Each
+        spans the blocks of the latest bind, as the block copies require: an
+        extensible cache rebinds fewer blocks than the trackers hold."""
+        return tuple(self.trackers[:, : self.num_blocks])
 
     def seed(self, layer: int) -> torch.Tensor:
         """GDP layer `layer`'s stochastic-rounding seed this step, the op's
@@ -822,7 +813,7 @@ class GdpReplayTrackers:
             _odd_encoded(group_slots.stride(0) for group_slots in slots),
             loc,
             self.trackers,
-            self.trackers.stride(1),
+            self.base.numel(),
             out,
             out[4],
             row,
@@ -864,7 +855,7 @@ class GdpReplayTrackers:
         With `publish` (prefix caching), a row whose kept tokens reached a
         block boundary also publishes its state there into the boundary's
         block (`gdp_conv_replay_materialize`), whose trackers then read zero."""
-        if self.capacity == 0 or num_rows == 0:
+        if self.base.numel() == 0 or num_rows == 0:
             return
         if publish is None:
             _commit_sampled_kernel[(triton.cdiv(num_rows, _COMMIT_BLOCK),)](
@@ -902,19 +893,19 @@ class GdpReplayTrackers:
         its cursors along; a new one starts with zero cursors. Its block
         changes only when it crosses a block boundary, since a step's last
         token picks the block; a shorter step can move it back."""
-        if self.capacity == 0 or num_rows == 0:
+        if self.base.numel() == 0 or num_rows == 0:
             return
         tables = self._group_tables(block_tables)
         moves = self._migrate_moves
         if moves is None:
             moves = self._migrate_moves = torch.full(
-                (2 * len(self.layers) * self.capacity + 1,),
+                (2 * len(self.layers) * self.base.numel() + 1,),
                 NULL_BLOCK_ID,
                 dtype=torch.int32,
                 device=self.base.device,
             )
             moves[-1] = 0
-        fixed = (len(self.layers), self.capacity)
+        fixed = (len(self.layers), self.base.numel())
         _migrate_select_kernel[(1,)](
             idx_mapping,
             num_rows,
@@ -922,7 +913,6 @@ class GdpReplayTrackers:
             dst_cols,
             *self._table_args(tables),
             self.trackers,
-            self.trackers.stride(1),
             moves,
             *fixed,
             **_MIGRATE_CONSTANTS,
@@ -958,7 +948,7 @@ class GdpReplayTrackers:
             self.step_rows,
             self.step_batch,
             self.trackers,
-            self.trackers.stride(1),
+            self.base.numel(),
             self.base_modulus,
         )
 
@@ -976,17 +966,16 @@ class GdpReplayTrackers:
         step_slots through block_size, built once per set of block tables."""
         key = publish.block_tables
         if self._publish_fixed is None or self._publish_fixed[0] is not key:
-            *steps, cursors, stride, modulus = self._tracker_args()
+            *steps, trackers, capacity, modulus = self._tracker_args()
             self._publish_metadata()
             args = (
                 *steps,
-                cursors,
-                stride,
+                trackers,
                 *self._table_args(self._group_tables(key)),
                 self._publish_selection,
                 modulus,
                 len(self.layers),
-                self.capacity,
+                capacity,
                 publish.block_size,
             )
             self._publish_fixed = (key, args)
@@ -997,9 +986,9 @@ class GdpReplayTrackers:
         fixed address): src / dst block ids [layers, blocks] and their count
         [1]."""
         assert self._migrate_moves is not None, "no migration ran yet"
-        num_ids = len(self.layers) * self.capacity
+        num_ids = len(self.layers) * self.base.numel()
         src, dst, count = self._migrate_moves.split([num_ids, num_ids, 1])
-        shape = (len(self.layers), self.capacity)
+        shape = (len(self.layers), self.base.numel())
         return {"src": src.view(shape), "dst": dst.view(shape), "count": count}
 
     def _page_metadata(self) -> torch.Tensor:
@@ -1042,7 +1031,7 @@ class GdpReplayTrackers:
         [blocks], and their count [1]. A step has fewer rows than the cache
         has blocks."""
         if self._publish_selection is None:
-            capacity, layers = self.capacity, len(self.layers)
+            capacity, layers = self.base.numel(), len(self.layers)
             self._publish_selection = torch.full(
                 (2 * layers * capacity + 4 * capacity + 1,),
                 NULL_BLOCK_ID,

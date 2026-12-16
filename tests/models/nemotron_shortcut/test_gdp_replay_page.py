@@ -46,7 +46,6 @@ def test_replay_page_has_the_op_shapes(heads, tp_size, num_spec):
         (local, 2, ring, HOUSEHOLDER, KEY_DIM),
         (local, 2, ring, HOUSEHOLDER, VALUE_DIM),
         (local, 2, ring),
-        (4,),
     )
     assert conv_channels == 704 * local
 

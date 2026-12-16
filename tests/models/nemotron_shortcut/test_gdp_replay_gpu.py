@@ -34,13 +34,7 @@ from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 from vllm.v1.worker.mamba_utils import PrefixCachePublish
 
 from .gdp_replay_reference import ReferenceTrackers
-from .utils import (
-    make_config,
-    make_kv_cache_config,
-    page_cursors,
-    run_replay,
-    triton_compiles,
-)
+from .utils import make_config, make_kv_cache_config, run_replay, triton_compiles
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda()
@@ -252,7 +246,7 @@ def _replay_mixer(
     _load(mixer, weights)
     mixer.kv_cache = _caches(True, 1 + batch, heads)
     assert mixer.gdp_replay_trackers is not None
-    mixer.gdp_replay_trackers.bind(mixer.kv_cache[0], mixer.kv_cache[5])
+    mixer.gdp_replay_trackers.bind(mixer.kv_cache[0])
     return mixer
 
 
@@ -345,11 +339,8 @@ def test_plan_and_commit_kernels_match_the_reference(num_groups, tokens, padded)
     for layer in range(num_layers):
         kernel.register(f"layer{layer}")
         reference.register(f"layer{layer}")
-    kernel.bind(
-        torch.zeros(num_blocks, conv_rows, 1, device="cuda"),
-        page_cursors(num_blocks, "cuda"),
-    )
-    reference.bind(torch.zeros(num_blocks, conv_rows, 1), page_cursors(num_blocks))
+    kernel.bind(torch.zeros(num_blocks, conv_rows, 1, device="cuda"))
+    reference.bind(torch.zeros(num_blocks, conv_rows, 1))
     # Group g holds blocks 1 + g * batch + r; the cursors live at group 0's.
     slots = [
         torch.arange(1 + g * batch, 1 + (g + 1) * batch, dtype=torch.int32)
@@ -585,10 +576,7 @@ def _publish_case(seed: int, device: str, shuffled: bool = False):
     trackers = ReferenceTrackers() if device == "cpu" else GdpReplayTrackers()
     for layer in range(6):
         trackers.register(f"layer{layer}")
-    trackers.bind(
-        torch.zeros(num_blocks, conv_rows, 1, device=device),
-        page_cursors(num_blocks, device),
-    )
+    trackers.bind(torch.zeros(num_blocks, conv_rows, 1, device=device))
     trackers.initialize_kv_cache(_six_layers_in_three_groups())
     trackers.trackers.copy_(
         torch.stack(
@@ -754,9 +742,7 @@ def _migrate_case(seed: int, device: str):
     trackers = ReferenceTrackers() if device == "cpu" else GdpReplayTrackers()
     for layer in range(6):
         trackers.register(f"layer{layer}")
-    trackers.bind(
-        torch.zeros(num_blocks, 12, 1, device=device), page_cursors(num_blocks, device)
-    )
+    trackers.bind(torch.zeros(num_blocks, 12, 1, device=device))
     trackers.initialize_kv_cache(_six_layers_in_three_groups())
     trackers.trackers.copy_(ints(0, 50, (4, num_blocks)))
     pages = []
@@ -853,7 +839,7 @@ def test_a_hit_prefills_from_the_published_block(forward_context):
     mixer = _replay_mixer(HEADS, "gdp_hit", weights, 3)
     trackers = mixer.gdp_replay_trackers
     assert trackers is not None
-    trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache[:5])
+    trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache)
     trackers.initialize_kv_cache(make_kv_cache_config([mixer.prefix]))
     width = _width(HEADS)
 

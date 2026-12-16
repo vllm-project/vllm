@@ -26,6 +26,9 @@ class MambaStateManager(Protocol):
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """Record the layers' KV-cache groups."""
 
+    def block_copy_tensors(self) -> Sequence[torch.Tensor]:
+        """Per-block tensors that the scheduler's block copies also move."""
+
     def migrate(
         self,
         idx_mapping: torch.Tensor,

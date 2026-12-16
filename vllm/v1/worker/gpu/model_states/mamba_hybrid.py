@@ -155,6 +155,13 @@ class MambaHybridModelState(DefaultModelState):
                 (new_req_data.num_computed_tokens - 1) // mamba_block_size
             )
 
+    def block_copy_tensors(self) -> list[torch.Tensor]:
+        return [
+            tensor
+            for manager in self._state_managers
+            for tensor in manager.block_copy_tensors()
+        ]
+
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
