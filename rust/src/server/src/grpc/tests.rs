@@ -1534,7 +1534,7 @@ const TINY_PNG_MM_HASH: &str =
 
 /// The 1x1 test PNG as `raw_bytes` whose prompt tokens are already expanded at
 /// `[offset, offset + length)`.
-fn pre_expanded_png_media(
+fn png_media_at_placeholder(
     offset: usize,
     length: usize,
     is_embed: Vec<bool>,
@@ -1612,13 +1612,13 @@ async fn generate_on_multimodal_engine(
     (prompt_info, token_ids, features)
 }
 
-/// A multimodal model advertises pre-expanded media on `ModelInfo`.
+/// A multimodal model advertises media placeholders on `ModelInfo`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn multimodal_model_advertises_pre_expanded_media() {
+async fn multimodal_model_advertises_media_placeholder() {
     let (inference_service, control_service, engine_health, _engine_task) =
         setup_grpc_service_with_backend(
-            b"engine-grpc-pre-expanded-capability",
+            b"engine-grpc-media-placeholder-capability",
             default_stream_output_specs(),
             multimodal_backend(),
             |_| {},
@@ -1637,20 +1637,20 @@ async fn multimodal_model_advertises_pre_expanded_media() {
         .expect("get model info")
         .into_inner();
     assert!(model.supports_multimodal);
-    assert!(model.supports_pre_expanded_media);
+    assert!(model.supports_media_placeholder);
     server_task.abort();
 }
 
-/// Pre-expanded raw images keep `token_ids` untouched, verify `mm_hash` and
-/// the placeholder layout against the worker's own preprocessing, and come
-/// back through `prompt_media` as the features the worker's own expansion
-/// produces.
+/// Raw images at caller-expanded placeholders keep `token_ids` untouched,
+/// verify `mm_hash` and the placeholder layout against the worker's own
+/// preprocessing, and come back through `prompt_media` as the features the
+/// worker's own expansion produces.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn pre_expanded_raw_image_validates_without_re_expanding() {
+async fn raw_image_at_placeholder_validates_without_re_expanding() {
     let expected_hash = TINY_PNG_MM_HASH.to_string();
     let (_, expanded_tokens, baseline_features) = generate_on_multimodal_engine(
-        b"engine-grpc-pre-expanded-probe",
+        b"engine-grpc-media-placeholder-probe",
         default_ready_response(),
         media_generate_request(
             vec![11, QWEN_IMAGE_TOKEN_ID, 12],
@@ -1668,7 +1668,7 @@ async fn pre_expanded_raw_image_validates_without_re_expanding() {
     for stream in [false, true] {
         let request = media_generate_request(
             expanded_tokens.clone(),
-            vec![pre_expanded_png_media(
+            vec![png_media_at_placeholder(
                 span.offset,
                 span.length,
                 Vec::new(),
@@ -1676,7 +1676,7 @@ async fn pre_expanded_raw_image_validates_without_re_expanding() {
             )],
         );
         let (prompt_info, got_tokens, got_features) = generate_on_multimodal_engine(
-            b"engine-grpc-pre-expanded-run",
+            b"engine-grpc-media-placeholder-run",
             default_ready_response(),
             request,
             stream,
@@ -1696,12 +1696,12 @@ async fn pre_expanded_raw_image_validates_without_re_expanding() {
     }
 }
 
-/// Partial EC miss: metadata-only `features` (cache hit) and pre-expanded
-/// `raw_bytes` (cache miss) may be mixed in either order within one request
+/// Partial EC miss: metadata-only `features` (cache hit) and `raw_bytes` at a
+/// placeholder (cache miss) may be mixed in either order within one request
 /// without shifting `token_ids`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn pre_expanded_raw_image_can_mix_with_metadata_only_features() {
+async fn raw_image_at_placeholder_can_mix_with_metadata_only_features() {
     let expected_hash = TINY_PNG_MM_HASH.to_string();
     let (probe_info, _, baseline) = generate_on_multimodal_engine(
         b"engine-grpc-partial-ec-probe",
@@ -1726,7 +1726,7 @@ async fn pre_expanded_raw_image_can_mix_with_metadata_only_features() {
     prompt_tokens.push(13);
 
     let cached_feature = probe_info.media[0].clone();
-    let missed_raw = pre_expanded_png_media(
+    let missed_raw = png_media_at_placeholder(
         second_offset,
         span_len,
         Vec::new(),
@@ -1753,15 +1753,15 @@ async fn pre_expanded_raw_image_can_mix_with_metadata_only_features() {
     assert!(!got_features[1].is_metadata_only);
 }
 
-/// Every check on a pre-expanded item answers `INVALID_ARGUMENT`, each for its
+/// Every check on an item at a placeholder answers `INVALID_ARGUMENT`, each for its
 /// own reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn pre_expanded_raw_image_rejects_mismatched_hash_span_mask_and_tokens() {
+async fn raw_image_at_placeholder_rejects_mismatched_hash_span_mask_and_tokens() {
     // The worker's own expansion of the test PNG, which each case departs
     // from in one way.
     let (_, valid_tokens, baseline) = generate_on_multimodal_engine(
-        b"engine-grpc-pre-expanded-errors-probe",
+        b"engine-grpc-media-placeholder-errors-probe",
         default_ready_response(),
         media_generate_request(
             vec![11, QWEN_IMAGE_TOKEN_ID, 12],
@@ -1779,7 +1779,7 @@ async fn pre_expanded_raw_image_rejects_mismatched_hash_span_mask_and_tokens() {
     );
     let expected_hash = Some(TINY_PNG_MM_HASH.to_string());
     let valid =
-        |length, is_embed, mm_hash| pre_expanded_png_media(offset, length, is_embed, mm_hash);
+        |length, is_embed, mm_hash| png_media_at_placeholder(offset, length, is_embed, mm_hash);
 
     let mut wrong_tokens = valid_tokens.clone();
     wrong_tokens[offset + 1] = 999;
@@ -1794,13 +1794,13 @@ async fn pre_expanded_raw_image_rejects_mismatched_hash_span_mask_and_tokens() {
         ..valid(span_len, Vec::new(), expected_hash.clone())
     };
     let short_length = format!(
-        "placeholder length {} does not match expected {span_len}",
+        "placeholder[0] length {} does not match expected {span_len}",
         span_len - 1
     );
 
     let (inference_service, control_service, engine_health, _engine_task) =
         setup_grpc_service_with_backend(
-            b"engine-grpc-pre-expanded-errors",
+            b"engine-grpc-media-placeholder-errors",
             default_stream_output_specs(),
             multimodal_backend(),
             |_| {},
@@ -3350,7 +3350,7 @@ async fn control_reports_server_and_model_info() {
     assert!(model.supports_text_input);
     assert!(model.supports_token_ids_input);
     assert!(!model.supports_multimodal);
-    assert!(!model.supports_pre_expanded_media);
+    assert!(!model.supports_media_placeholder);
     assert!(model.reasoning_parser.is_empty());
     assert!(model.tool_call_parser.is_empty());
 

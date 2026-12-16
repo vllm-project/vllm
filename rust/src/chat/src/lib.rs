@@ -199,21 +199,21 @@ impl ChatRequestProcessor {
             .ok_or(Error::UnsupportedMultimodalRenderer)?;
         let multimodal::MultimodalInput {
             preprocessed,
-            pre_expanded_raw,
+            raw_at_placeholders,
             raw,
         } = media;
-        if !pre_expanded_raw.is_empty() && !raw.is_empty() {
+        if !raw_at_placeholders.is_empty() && !raw.is_empty() {
             return Err(Error::InvalidPreprocessedMultimodal {
-                message: "pre-expanded raw media cannot be mixed with unexpanded raw media"
+                message: "raw media with a placeholder cannot be mixed with raw media without one"
                     .to_owned(),
             });
         }
         let mut features = info.prepare_preprocessed(preprocessed, token_ids.len())?;
-        if !pre_expanded_raw.is_empty() {
+        if !raw_at_placeholders.is_empty() {
             let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
-            info.append_pre_expanded_raw(
+            info.append_raw_at_placeholders(
                 &mut features,
-                pre_expanded_raw,
+                raw_at_placeholders,
                 token_ids,
                 model_dtype,
                 self.max_model_len,
@@ -556,7 +556,7 @@ impl ChatLlm {
         if !self.supports_multimodal()
             && self.text.llm().info().allow_missing_mm_embeddings
             && media.raw.is_empty()
-            && media.pre_expanded_raw.is_empty()
+            && media.raw_at_placeholders.is_empty()
             && !media.preprocessed.is_empty()
             && media.preprocessed.iter().all(|feature| feature.is_metadata_only)
         {
