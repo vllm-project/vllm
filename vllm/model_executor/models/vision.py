@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Generic, Literal, Protocol, TypeAlias, TypeVar
 
 import torch
+import torch.nn.functional as F
 from transformers import PreTrainedConfig
 
 from vllm.config import MultiModalConfig, get_current_vllm_config_or_none
@@ -598,3 +599,31 @@ def run_dp_sharded_mrope_vision_model(
         "Found unassigned embeddings"
     )
     return out_embeddings
+
+
+def interpolate_cls_abs_pos(abs_pos: torch.Tensor, tgt_grid: int) -> torch.Tensor:
+    """Bicubic-interpolate 2-D patch embeddings while keeping a leading CLS token."""
+    dim = abs_pos.size(-1)
+    abs_pos_new = abs_pos.squeeze(0)
+    cls_token, old_pos_embed = abs_pos_new[:1], abs_pos_new[1:]
+    src_size = int(math.sqrt(abs_pos_new.shape[0] - 1))
+    old_pos_embed = (
+        old_pos_embed.view(1, src_size, src_size, dim)
+        .permute(0, 3, 1, 2)
+        .contiguous()
+        .to(torch.float32)
+    )
+    new_pos_embed = (
+        F.interpolate(
+            old_pos_embed,
+            size=(tgt_grid, tgt_grid),
+            mode="bicubic",
+            antialias=True,
+            align_corners=False,
+        )
+        .to(abs_pos.dtype)
+        .permute(0, 2, 3, 1)
+        .reshape(tgt_grid * tgt_grid, dim)
+    )
+    vision_pos_embed = torch.cat([cls_token, new_pos_embed], dim=0)
+    return vision_pos_embed.view(1, tgt_grid * tgt_grid + 1, dim)
