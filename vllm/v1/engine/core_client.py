@@ -50,6 +50,7 @@ from vllm.v1.engine import (
     EngineCoreRequest,
     EngineCoreRequestType,
     EngineHealthState,
+    KVCacheGroupMetadata,
     PauseMode,
     ReconfigureDistributedRequest,
     ReconfigureRankType,
@@ -193,6 +194,9 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
+        raise NotImplementedError
+
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         raise NotImplementedError
 
     def add_request(self, request: EngineCoreRequest) -> None:
@@ -349,7 +353,9 @@ class EngineCoreClient(ABC):
     async def is_sleeping_async(self) -> bool:
         raise NotImplementedError
 
-    async def checkpoint_prepare_async(self, mode: PauseMode) -> str | None:
+    async def checkpoint_prepare_async(
+        self, mode: PauseMode, release_weights: bool = False
+    ) -> str | None:
         raise NotImplementedError
 
     async def checkpoint_restore_async(self) -> None:
@@ -665,6 +671,7 @@ class MPClient(EngineCoreClient):
         self._renderer: BaseRenderer | None = renderer
         self._effective_attention_block_sizes: set[int | None] = set()
         self._kv_event_sources: dict[int, KVEventsConfig] = {}
+        self._kv_cache_groups: list[KVCacheGroupMetadata] = []
 
         # ZMQ setup.
         sync_ctx = zmq.Context(io_threads=2)
@@ -800,17 +807,22 @@ class MPClient(EngineCoreClient):
             ]
 
             # Wait for ready messages from each engine on the input socket.
+            # There is no deadline unless one is set explicitly: the launcher
+            # already aborts startup if a local engine exits.
+            ready_timeout_ms = (
+                envs.VLLM_ENGINE_READY_TIMEOUT_S * 1000
+                if envs.is_set("VLLM_ENGINE_READY_TIMEOUT_S")
+                else None
+            )
             identities = set(self.core_engines)
             sync_input_socket = zmq.Socket.shadow(self.input_socket)
             while identities:
-                if not sync_input_socket.poll(
-                    timeout=VLLM_ENGINE_READY_TIMEOUT_S * 1000  # convert to ms
-                ):
+                if not sync_input_socket.poll(timeout=ready_timeout_ms):
                     raise TimeoutError(
                         f"Timed out waiting for engine core processes to "
                         f"start. This is often caused by slow weight loading "
                         f"for large models. Waited "
-                        f"{VLLM_ENGINE_READY_TIMEOUT_S}s (configured by "
+                        f"{envs.VLLM_ENGINE_READY_TIMEOUT_S}s (configured by "
                         f"VLLM_ENGINE_READY_TIMEOUT_S). To increase the "
                         f"timeout, set the environment variable: "
                         f"VLLM_ENGINE_READY_TIMEOUT_S=<seconds>"
@@ -894,6 +906,9 @@ class MPClient(EngineCoreClient):
             target=monitor_engine_cores, daemon=True, name="MPClientEngineMonitor"
         ).start()
 
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
+        return self._kv_cache_groups
+
     def _apply_ready_response(self, payload: bytes) -> None:
         """Decode an EngineCoreReadyResponse and sync any post-initialization
         config changes (e.g. auto-fitted max_model_len) back to the frontend."""
@@ -912,6 +927,13 @@ class MPClient(EngineCoreClient):
         )
         if response is None:
             return
+        if groups := response.kv_cache_groups:
+            if not self._kv_cache_groups:
+                self._kv_cache_groups = groups
+            else:
+                assert groups == self._kv_cache_groups, (
+                    "DP engines reported different KV cache groups"
+                )
         vllm_config.model_config.max_model_len = min(
             vllm_config.model_config.max_model_len, response.max_model_len
         )
@@ -1455,8 +1477,12 @@ class AsyncMPClient(MPClient):
     async def is_sleeping_async(self) -> bool:
         return await self.call_utility_consensus_async("is_sleeping")
 
-    async def checkpoint_prepare_async(self, mode: PauseMode) -> str | None:
-        return await self.call_utility_async("checkpoint_prepare", mode)
+    async def checkpoint_prepare_async(
+        self, mode: PauseMode, release_weights: bool = False
+    ) -> str | None:
+        return await self.call_utility_async(
+            "checkpoint_prepare", mode, release_weights
+        )
 
     async def checkpoint_restore_async(self) -> None:
         await self.call_utility_async("checkpoint_restore")
@@ -1484,7 +1510,7 @@ class AsyncMPClient(MPClient):
         return await self.call_utility_consensus_async("get_weight_version")
 
     async def add_lora_async(self, lora_request: LoRARequest) -> bool:
-        return await self.call_utility_async("add_lora", lora_request)
+        return await self.call_utility_consensus_async("add_lora", lora_request)
 
     async def remove_lora_async(self, lora_id: int) -> bool:
         return await self.call_utility_async("remove_lora", lora_id)
@@ -1532,6 +1558,13 @@ class AsyncMPClient(MPClient):
         self, ft_request: FaultToleranceRequest
     ) -> FaultToleranceResult:
         status = self._engine_status[self.engine_ranks_managed[0]]
+        is_pause = ft_request.instruction == "pause"
+        if is_pause and status["status"] != "healthy":
+            return FaultToleranceResult(
+                request_id=ft_request.request_id,
+                success=False,
+                reason=f"cannot pause: status is {status['status'].upper()}",
+            )
 
         # Reject a second recovery while one is in flight
         if status.get("ft_state") == "recovering":
@@ -1541,9 +1574,10 @@ class AsyncMPClient(MPClient):
                 reason="another recovery is in progress",
             )
 
-        status["ft_state"] = "recovering"
-        status["last_ft_request_id"] = ft_request.request_id
-        status.pop("ft_error", None)
+        if not is_pause:
+            status["ft_state"] = "recovering"
+            status["last_ft_request_id"] = ft_request.request_id
+            status.pop("ft_error", None)
 
         try:
             res = await self.call_utility_async(FT_UTILITY_METHOD, ft_request)
@@ -1551,7 +1585,7 @@ class AsyncMPClient(MPClient):
         except Exception as e:
             result = FaultToleranceResult(ft_request.request_id, False, str(e))
 
-        if not result.success:
+        if not result.success and not is_pause:
             # Status pushes replace the cached entry; re-read before recording.
             status = self._engine_status[self.engine_ranks_managed[0]]
             status["ft_state"] = "failed"

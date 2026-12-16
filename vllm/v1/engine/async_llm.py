@@ -41,6 +41,7 @@ from vllm.exceptions import (
 )
 from vllm.inputs import EngineInput, PromptType
 from vllm.logger import configure_logging_if_needed, init_logger
+from vllm.lora.dp_manager import create_dp_lora_manager
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.outputs import STREAM_FINISHED, PoolingRequestOutput, RequestOutput
@@ -54,12 +55,13 @@ from vllm.tokenizers import TokenizerLike
 from vllm.tracing import init_tracer, log_tracing_disabled_warning
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
 from vllm.usage.usage_lib import UsageContext
-from vllm.utils.async_utils import cancel_task_threadsafe
+from vllm.utils.async_utils import cancel_task_threadsafe, run_in_loop
 from vllm.utils.collection_utils import as_list
 from vllm.v1.engine import (
     CheckpointState,
     EngineCoreRequest,
     EngineHealthState,
+    KVCacheGroupMetadata,
     PauseMode,
 )
 from vllm.v1.engine.admission_control import SharedAdmissionStats
@@ -216,6 +218,7 @@ class AsyncLLM(EngineClient):
             client_index=client_index,
             renderer=renderer,
         )
+        self._dp_lora_manager = create_dp_lora_manager(vllm_config, self.engine_core)
         self._health_probe_tasks: dict[int, asyncio.Task[EngineHealthState]] = {}
 
         # Loggers.
@@ -336,6 +339,13 @@ class AsyncLLM(EngineClient):
 
         handler = getattr(self, "output_handler", None)
         if handler is not None:
+            # The cancel can land before the handler reads the client's
+            # EngineDeadError, so fail in-flight requests here or they hang.
+            run_in_loop(
+                handler.get_loop(),
+                self.output_processor.propagate_error,
+                EngineDeadError(),
+            )
             cancel_task_threadsafe(handler)
 
     def get_num_unfinished_requests(self) -> int:
@@ -428,6 +438,9 @@ class AsyncLLM(EngineClient):
             self._supported_tasks = await self.engine_core.get_supported_tasks_async()
 
         return self._supported_tasks
+
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
+        return self.engine_core.get_kv_cache_group_metadata()
 
     async def add_request(
         self,
@@ -553,6 +566,7 @@ class AsyncLLM(EngineClient):
         if reasoning_parser_kwargs is not None:
             request.reasoning_parser_kwargs = reasoning_parser_kwargs
 
+        await self._dp_lora_manager.ensure_loaded(request.lora_request)
         self.input_processor.assign_request_id(request)
 
         # We start the output_handler on the first call to add_request() so
@@ -662,6 +676,7 @@ class AsyncLLM(EngineClient):
             params=sampling_params,
             **inputs,  # type: ignore[arg-type]
         )
+        await self._dp_lora_manager.ensure_loaded(final_req.lora_request)
         self.input_processor.assign_request_id(final_req)
         internal_req_id = final_req.request_id
 
@@ -1352,8 +1367,10 @@ class AsyncLLM(EngineClient):
 
         return fully_awake
 
-    async def checkpoint_prepare(self, mode: PauseMode = "wait") -> str | None:
-        refusal = await self.engine_core.checkpoint_prepare_async(mode)
+    async def checkpoint_prepare(
+        self, mode: PauseMode = "wait", release_weights: bool = False
+    ) -> str | None:
+        refusal = await self.engine_core.checkpoint_prepare_async(mode, release_weights)
         if refusal is None:
             # Preparing resets the engine's multimodal cache.
             await self.renderer.clear_mm_cache_async()
@@ -1373,11 +1390,11 @@ class AsyncLLM(EngineClient):
 
     async def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into the engine for future requests."""
-        return await self.engine_core.add_lora_async(lora_request)
+        return await self._dp_lora_manager.add_lora(lora_request)
 
     async def remove_lora(self, lora_id: int) -> bool:
         """Remove an already loaded LoRA adapter."""
-        return await self.engine_core.remove_lora_async(lora_id)
+        return await self._dp_lora_manager.remove_lora(lora_id)
 
     async def list_loras(self) -> set[int]:
         """List all registered adapters."""
