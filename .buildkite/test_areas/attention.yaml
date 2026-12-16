@@ -152,3 +152,49 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/v1/attention/test_attention_backends.py -k nvfp4_decode_correctness
+
+- label: ":amd: (Strix Halo) [Nightly] Attention"
+  key: amd-attention-strix-halo
+  automatic_shard: false
+  dind: false
+  device: gfx1151
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 30
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/attention/
+  - vllm/v1/attention
+  - vllm/model_executor/layers/attention
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/kernels/attention/
+  - tests/v1/attention/
+  commands:
+  - pytest -v -s tests/kernels/attention/test_rocm_aiter_unified_attn.py
+  - pytest -v -s tests/v1/attention/test_attention_backends.py -k "test_causal_backend_correctness or test_sliding_window_backend_correctness"
+
+- label: ":amd: (R9700) [Nightly] Attention"
+  key: amd-attention-r9700
+  automatic_shard: false
+  dind: false
+  device: gfx1201
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 30
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/attention/
+  - vllm/v1/attention
+  - vllm/model_executor/layers/attention
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/kernels/attention/
+  - tests/v1/attention/
+  commands:
+  - pytest -v -s tests/kernels/attention/test_rocm_aiter_unified_attn.py
+  - pytest -v -s tests/v1/attention/test_attention_backends.py -k "test_causal_backend_correctness or test_sliding_window_backend_correctness"
