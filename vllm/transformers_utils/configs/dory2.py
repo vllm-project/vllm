@@ -27,6 +27,8 @@ class Dory2Config(PreTrainedConfig):
     recurrent_kv_cache_mode: str = "per_loop"
     # Serve one loop count (n_recurrent_loops) with each loop's conditioning folded
     # into per-loop copies of the conditioned layers' first and last matrices.
+    # The copies are stored in the model dtype; with per_tensor_quantization they
+    # are built from the decoded matrices and are not packed again.
     fold_loop_conditioning: bool = False
     per_tensor_quantization: dict[str, Any] | None = None
     num_attention_heads: int = 24
@@ -125,13 +127,6 @@ class Dory2Config(PreTrainedConfig):
         ):
             raise ValueError(
                 "per_tensor_quantization requires version 1 and an allocation filename"
-            )
-
-    def validate_fold_loop_conditioning(self):
-        if self.fold_loop_conditioning and self.per_tensor_quantization is not None:
-            raise ValueError(
-                "fold_loop_conditioning needs BF16 matrices and cannot be combined "
-                "with per_tensor_quantization"
             )
 
     def get_num_loops(self, extra_args: dict[str, Any] | None) -> int:

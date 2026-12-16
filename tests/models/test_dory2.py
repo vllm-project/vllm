@@ -131,6 +131,55 @@ def test_folded_mlp_layer_matches_conditioned_layer(dist_init):
         )
 
 
+@torch.no_grad()
+def test_fold_reads_packed_and_split_matrices():
+    """The fold decodes a packed matrix through its kernel and reads a projection
+    that the loader split into separately packed parts part by part."""
+    from vllm.model_executor.models.dory2 import (
+        Dory2PackedLinear,
+        Dory2PackedMethod,
+        SplitProjection,
+        dense_weight,
+    )
+
+    class DecodingMethod(Dory2PackedMethod):
+        """Stands in for a packed kernel: applies the decoded matrix."""
+
+        def apply(self, layer, x, bias=None):
+            return F.linear(x, layer.decoded.to(x.dtype), bias)
+
+    def packed(n, k):
+        module = torch.nn.Linear(k, n, bias=False)
+        module.decoded = torch.randn(n, k).bfloat16()
+        module.weight.requires_grad_(False)
+        module.weight.data = torch.empty(n, k // 2, dtype=torch.uint8)
+        module.quant_method = DecodingMethod((n, k))
+        module.__class__ = Dory2PackedLinear
+        return module
+
+    plain = torch.nn.Linear(16, 8, bias=False)
+    assert dense_weight(plain) is plain.weight
+    module = packed(8, 16)
+    torch.testing.assert_close(dense_weight(module), module.decoded)
+
+    split = SplitProjection(("q_proj", "k_proj", "v_proj"), (4, 6, 2), 16)
+    split.parts["k_proj"] = packed(6, 16)
+    split.parts["v_proj"] = packed(2, 16)
+    expected = torch.cat(
+        [
+            split.parts["q_proj"].weight,
+            split.parts["k_proj"].decoded.float(),
+            split.parts["v_proj"].decoded.float(),
+        ]
+    )
+    actual = dense_weight(split)
+    assert actual.shape == (12, 16)
+    torch.testing.assert_close(actual.float(), expected)
+    # The split projection computes with the same matrix.
+    x = torch.randn(3, 16)
+    torch.testing.assert_close(split(x)[0], F.linear(x, expected), atol=1e-5, rtol=1e-5)
+
+
 def _cache_layout(model):
     from vllm.model_executor.layers.attention import Attention
     from vllm.model_executor.layers.mamba.abstract import MambaBase
