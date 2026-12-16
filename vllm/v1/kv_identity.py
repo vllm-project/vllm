@@ -37,8 +37,8 @@ MODEL_FACTORS_OUTSIDE_KV = frozenset(
     }
 )
 # Block size and layout place the KV bytes without changing them. NIXL checks
-# both, and offloading keeps files apart by block size and canonical pages by
-# format.
+# both, and offloading keeps files apart by block size, direct pages by layout
+# and canonical pages by format.
 CACHE_FACTORS_OUTSIDE_KV = frozenset(
     {
         "block_size",
