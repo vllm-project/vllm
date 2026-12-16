@@ -179,6 +179,64 @@ def build_compressed_token_map(tokenizer) -> tuple[list[int], int]:
     return lookup, len(key_to_new)
 
 
+def _compressed_vocab_mismatch_message(
+    tokenizer,
+    token_map: list[int],
+    built_vocab_size: int,
+    expected_vocab_size: int,
+    model_config,
+) -> str:
+    """Build a diagnostic message for a compressed-vocab size mismatch.
+
+    Keys are allocated in ascending token-id order, so any extra key sits at
+    the high end of the compressed id space. Dump the raw tokens behind the
+    last few compressed ids: comparing this block between P and D pinpoints
+    the token that produced the extra key.
+    """
+    from collections import defaultdict
+
+    import tokenizers as _tokenizers
+    import transformers as _transformers
+
+    backend = tokenizer.backend_tokenizer
+    added_vocab = tokenizer.get_added_vocab()
+    high_ids: dict[int, list[int]] = defaultdict(list)
+    for raw_id, compressed_id in enumerate(token_map):
+        if compressed_id >= built_vocab_size - 5:
+            high_ids[compressed_id].append(raw_id)
+
+    key_samples = []
+    for compressed_id in sorted(high_ids, reverse=True):
+        for raw_id in high_ids[compressed_id][:2]:
+            text = backend.decode([raw_id], skip_special_tokens=False)
+            key_samples.append(
+                f"compressed={compressed_id} raw_id={raw_id} "
+                f"id_to_token={backend.id_to_token(raw_id)!r} "
+                f"decoded={text[:120]!r}"
+            )
+
+    return (
+        f"Compressed vocab size mismatch: built {built_vocab_size} from the "
+        f"tokenizer, config expects {expected_vocab_size}; "
+        "every hash multiplier derives from it, so the engram tables "
+        "would be silently rehashed.\n"
+        f"[engram-diag] tokenizers={_tokenizers.__version__} "
+        f"transformers={_transformers.__version__}\n"
+        f"[engram-diag] model_config.tokenizer={model_config.tokenizer!r} "
+        f"name_or_path={getattr(tokenizer, 'name_or_path', None)!r}\n"
+        f"[engram-diag] revision={model_config.revision!r} "
+        f"tokenizer_revision={getattr(model_config, 'tokenizer_revision', None)!r} "
+        f"trust_remote_code={model_config.trust_remote_code!r}\n"
+        f"[engram-diag] len(tokenizer)={len(tokenizer)} "
+        f"len(added_vocab)={len(added_vocab)} "
+        f"backend={type(backend).__name__}\n"
+        f"[engram-diag] config source={getattr(model_config, 'hf_config_path', None)!r} "
+        f"model={model_config.model!r}\n"
+        "[engram-diag] highest compressed ids (compare P vs D):\n  "
+        + "\n  ".join(key_samples)
+    )
+
+
 def compute_hash_multipliers(
     layer_ids: tuple[int, ...], max_ngram_size: int, compressed_vocab_size: int
 ) -> torch.Tensor:
@@ -403,10 +461,10 @@ class NgramHashState(nn.Module):
         token_map, vocab_size = build_compressed_token_map(tokenizer)
         if vocab_size != layout.compressed_vocab_size:
             raise ValueError(
-                f"Compressed vocab size mismatch: built {vocab_size} from the "
-                f"tokenizer, config expects {layout.compressed_vocab_size}; "
-                "every hash multiplier derives from it, so the engram tables "
-                "would be silently rehashed."
+                _compressed_vocab_mismatch_message(
+                    tokenizer, token_map, vocab_size,
+                    layout.compressed_vocab_size, model_config,
+                )
             )
         self.pad_id = token_map[layout.pad_token_id]
         multipliers = compute_hash_multipliers(
