@@ -35,8 +35,11 @@ memoization:
 ## Solution
 
 Memoize `find_longest_cache_hit` results keyed by
-`(id(block_hashes), len(block_hashes), max_length)`, invalidated when the
-cached-block set may have changed.
+`(id(block_hashes), len(block_hashes), block_hashes_version, max_length)`,
+invalidated when the cached-block set may have changed. `block_hashes_version`
+is a per-request counter incremented on every `block_hashes` mutation, so
+same-length in-place mutations (e.g. `clear`+`extend`) cannot produce a stale
+memo hit.
 
 ### Design
 
@@ -56,7 +59,8 @@ given KV cache group.
 1. Reads `block_pool.cache_generation`.
 2. If it differs from the stored generation, clears the memo and updates the
    stored generation.
-3. Computes `_key = (id(block_hashes), len(block_hashes), max_length)`.
+3. Computes `_key = (id(block_hashes), len(block_hashes),
+   block_hashes_version, max_length)`.
 4. Returns the cached result if present.
 5. Otherwise runs the scan, stores `result = (computed_blocks, hit_length)` in
    the memo, and returns it.
@@ -66,6 +70,9 @@ given KV cache group.
 - `request.block_hashes` is a stable list object mutated in place
   (`extend`/`del`), so `id()` is stable per-request across steps.
 - `len(block_hashes)` catches content mutations (appends/removals).
+- `block_hashes_version` catches same-length in-place mutations
+  (e.g. `clear`+`extend`) that `id()`+`len()` alone cannot detect, so a
+  memo entry is never returned after `block_hashes` has been restructured.
 - The generation counter catches any change to the cached-block set
   (insert/remove/reset), so a memo entry is never returned after the cache
   state it was computed against has changed.
@@ -107,9 +114,11 @@ Benchmarking the redundant-call scenario (R = 2–10 scans per step) showed
 
 `id()` reuse: Python can reuse the `id()` of a garbage-collected list for a new
 list. A false memo hit would require the same `id()`, same length, same
-`max_length`, *and* an unchanged generation counter between the two uses. In
-practice the generation changes on every cache mutation (clearing the memo), so
-this is effectively not a concern. Existing tests that clear the cache via
+`block_hashes_version`, and same `max_length` between the two uses. The
+version counter increments on every `block_hashes` mutation, so same-length
+in-place mutations are distinguished. In practice the generation counter also
+changes on every cache mutation (clearing the memo), making this effectively
+not a concern. Existing tests that clear the cache via
 `cached_block_hash_to_block._cache.clear()` (which does not bump generation)
 always use fresh `block_hash` list objects per case, so `id()` differs and no
 cross-case memo hit occurs.

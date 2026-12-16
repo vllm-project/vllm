@@ -760,6 +760,7 @@ class SingleTypeKVCacheManager(ABC):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         num_request_tokens: int | None = None,
+        block_hashes_version: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         """Get the longest cache hit prefix of the blocks that is not longer than
         `max_length`. The prefix should be a common prefix hit for all the
@@ -780,6 +781,10 @@ class SingleTypeKVCacheManager(ABC):
             num_request_tokens: The length of the request being looked up, for
                 managers whose hit rule depends on where it ends. `None`
                 means `max_length`.
+            block_hashes_version: A request-level counter incremented on every
+                `block_hashes` mutation, used to key the memo so that same-length
+                in-place mutations cannot produce a stale hit. `None` disables
+                version-based differentiation.
 
         Returns:
             A tuple containing cached blocks and the exact cache-hit length in
@@ -891,6 +896,7 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         num_request_tokens: int | None = None,
+        block_hashes_version: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         if dcp_world_size > 1:
             # DCP shards each block's KV across ranks; hashes must be viewed at
@@ -1167,6 +1173,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         num_request_tokens: int | None = None,
+        block_hashes_version: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         assert isinstance(manager_config.params, SlidingWindowManager.Params), (
             "SlidingWindowManager can only be used for sliding window groups"
@@ -1178,12 +1185,19 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # the scheduler reconcile path, or per-waiting-request
         # get_num_cached_tokens re-scans across steps).  The memo lives on the
         # block pool because this is a classmethod with no instance state.
-        generation = block_pool.cache_generation
-        if block_pool._find_longest_cache_hit_generation != generation:
-            block_pool._find_longest_cache_hit_memo.clear()
+        # Duck-typed pools (e.g. mooncake's ExternalCachedBlockPool) may not
+        # carry the memo attributes; getattr defaults let them skip memoization
+        # and fall back to a plain scan.
+        memo = getattr(block_pool, "_find_longest_cache_hit_memo", None)
+        generation = getattr(block_pool, "cache_generation", 0)
+        memo_generation = getattr(block_pool, "_find_longest_cache_hit_generation", -1)
+        if memo is not None and memo_generation != generation:
+            memo.clear()
             block_pool._find_longest_cache_hit_generation = generation
-        _key = (id(block_hashes), len(block_hashes), max_length)
-        _cached = block_pool._find_longest_cache_hit_memo.get(_key)
+        # block_hashes_version distinguishes same-length in-place mutations of
+        # block_hashes (e.g. clear+extend) that id()+len() alone cannot detect.
+        _key = (id(block_hashes), len(block_hashes), block_hashes_version, max_length)
+        _cached = None if memo is None else memo.get(_key)
         if _cached is not None:
             return _cached
         # Sliding-window cache hits must stay at the group's physical block
@@ -1254,7 +1268,8 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
                     computed.pop()
         hit_length = len(computed_blocks[0]) * block_size
         result = (computed_blocks, hit_length)
-        block_pool._find_longest_cache_hit_memo[_key] = result
+        if memo is not None:
+            memo[_key] = result
         return result
 
     @classmethod
@@ -1493,6 +1508,7 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         num_request_tokens: int | None = None,
+        block_hashes_version: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         """Longest hit whose blocks in `[L - sliding_window + 1, hit)` are cached.
 
@@ -1663,6 +1679,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         num_request_tokens: int | None = None,
+        block_hashes_version: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         return tuple([] for _ in kv_cache_group_ids), 0
 
@@ -1737,6 +1754,7 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         num_request_tokens: int | None = None,
+        block_hashes_version: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         """For chunked local attention, we need to find the longest cache hit
         prefix of the blocks that is not longer than `max_length`. The prefix
@@ -1768,6 +1786,10 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
             alignment_tokens: The returned cache hit length (in tokens) should
                 be a multiple of this value (in tokens).
             num_request_tokens: Unused; see the base class.
+            block_hashes_version: A request-level counter incremented on every
+                `block_hashes` mutation, used to key the memo so that same-length
+                in-place mutations cannot produce a stale hit. `None` disables
+                version-based differentiation.
 
         Returns:
             A list of cached blocks
@@ -2018,6 +2040,7 @@ class MambaManager(SingleTypeKVCacheManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         num_request_tokens: int | None = None,
+        block_hashes_version: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         assert dcp_world_size == 1, "DCP not support mamba now."
         block_hashes = resolve_block_hashes(
@@ -2914,6 +2937,7 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         num_request_tokens: int | None = None,
+        block_hashes_version: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         # Cross-attention does not benefit from prefix caching since:
         # 1. Encoder states are unique per request (different audio/image
@@ -3128,6 +3152,7 @@ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         num_request_tokens: int | None = None,
+        block_hashes_version: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         return tuple([] for _ in kv_cache_group_ids), 0
 

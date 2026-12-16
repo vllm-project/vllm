@@ -408,7 +408,9 @@ class SimpleCPUOffloadScheduler:
         if max_hit_len <= 0:
             return 0, False
         cpu_hit_blocks, hit_length, _ = self.cpu_coordinator.find_longest_cache_hit(
-            remaining_hashes, max_hit_len
+            remaining_hashes,
+            max_hit_len,
+            block_hashes_version=request._block_hashes_version,
         )
 
         if hit_length > 0:
@@ -1460,7 +1462,9 @@ class SimpleCPUOffloadScheduler:
         if max_length is None:
             max_length = len(request.block_hashes) * self.hash_block_size
         hit, _, _ = self.cpu_coordinator.find_longest_cache_hit(
-            request.block_hashes, max_length
+            request.block_hashes,
+            max_length,
+            block_hashes_version=request._block_hashes_version,
         )
         blocks = [blk for grp in hit for blk in grp if not blk.is_null]
         self.cpu_block_pool.touch(blocks)

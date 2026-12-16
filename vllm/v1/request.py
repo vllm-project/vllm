@@ -241,6 +241,11 @@ class Request:
         # from the first block they don't cover. Hidden from the cyclic GC: it
         # only holds bytes, one per block.
         self.block_hashes: list[BlockHash] = gc_untrack(block_hashes or [])
+        # Version counter incremented on every block_hashes mutation
+        # (extend/truncate/clear). Used by KV cache managers to key memoized
+        # find_longest_cache_hit results so that same-length in-place
+        # mutations of block_hashes cannot produce a stale memo hit.
+        self._block_hashes_version: int = 0
         # Store the block hasher without binding self to avoid creating a
         # reference cycle (Request -> partial -> Request) that prevents
         # immediate garbage collection via reference counting.
@@ -306,6 +311,7 @@ class Request:
         """Compute block hashes for any new full blocks and append them."""
         if self._block_hasher is not None:
             self.block_hashes.extend(self._block_hasher(self))
+        self._block_hashes_version += 1
 
     def truncate_block_hashes(
         self, hash_block_size: int, num_hash_lookahead_tokens: int
@@ -315,6 +321,7 @@ class Request:
             max(0, self.num_tokens - num_hash_lookahead_tokens) // hash_block_size
         )
         del self.block_hashes[num_valid_hashes:]
+        self._block_hashes_version += 1
         self._prompt_embeds_per_block_hashes.clear()
 
     @property
