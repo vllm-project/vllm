@@ -177,50 +177,44 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         if not hasattr(self, "_push_writer_stop"):
             return super().shutdown()
 
-        # EngineCore drains (or aborts) requests. Even on abort, the worker
-        # must stop local users of the registered memory before freeing it.
         deadline = time.monotonic() + envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS
         self._push_writer_stop.set()
         self._push_writer_wake.set()
         writer = self._push_writer_thread
         if writer is not None and writer.is_alive():
-            # The writer publishes all ranks together, *after* posting.
-            # It still needs _sending_transfers_lock to do so.
+            # The writer needs _sending_transfers_lock to publish posted WRITEs.
             writer.join(timeout=max(0, deadline - time.monotonic()))
             if writer.is_alive():
                 raise TimeoutError("NIXL push writer still using registered KV memory")
 
-        # Only one caller may release handles. Wait outside the transfer lock.
+        # Concurrent callers share one drain.
         with self._sending_transfers_lock:
             previous = self._shutdown_future
             if previous is None:
-                self._shutdown_future = Future()
+                future: Future[None] = Future()
+                self._shutdown_future = future
         if previous is not None:
             return previous.result(timeout=max(0, deadline - time.monotonic()))
 
-        assert self._shutdown_future is not None
         drained = False
         try:
-            # The engine thread owns shutdown and the writer has exited.
-            # Seal submissions, then wait for the existing callbacks below.
             self._handshake_initiation_executor.shutdown(wait=False)
             self._drain_push_work(deadline)
             drained = True
             self._push_writer_thread = None
-            super().shutdown()
+            # Push receives notifications only. All local handles are drained.
+            self._finish_shutdown()
         except BaseException as exc:
-            self._shutdown_future.set_exception(exc)
-            # A later call may resume a drain, but must never repeat a
-            # partially executed base teardown.
+            future.set_exception(exc)
+            # A drain can resume. Partial deregistration cannot be repeated.
             if not drained:
                 with self._sending_transfers_lock:
                     self._shutdown_future = None
             raise
-        self._shutdown_future.set_result(None)
+        future.set_result(None)
 
     def _handshakes_pending(self) -> bool:
-        # A Future can be done while its callback is still installing agents.
-        # The callback removes it and publishes the agents under the same lock.
+        # The callback removes the future before installing agents under this lock.
         if not self._handshake_lock.acquire(blocking=False):
             return True
         try:
@@ -228,9 +222,28 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         finally:
             self._handshake_lock.release()
 
+    def _poll_push_write(self, req_id: ReqId, handle: TransferHandle) -> bool:
+        """Return whether NIXL released the handle during shutdown."""
+        record_failure = req_id not in self._send_failures
+        try:
+            state = self.nixl_wrapper.check_xfer_state(handle)
+        except Exception:
+            if record_failure:
+                logger.exception("Failed to poll NIXL WRITE for %s", req_id)
+            state = "ERR"
+
+        if state == "PROC":
+            return False
+        if state == "DONE":
+            released = self._try_release_xfer_handle(req_id, handle)
+            if not released and record_failure:
+                self._handle_failed_transfer(req_id, None, self._send_failures)
+            return released
+        return self._handle_failed_transfer(
+            req_id, handle, self._send_failures, record_failed_transfer=record_failure
+        )
+
     def _drain_push_work(self, deadline: float) -> None:
-        # Only the shutdown caller can now modify the handle lists. Keep
-        # polling active WRITEs so NIXL can deliver their completion notifs.
         delay = _PUSH_WRITER_POLL_INTERVAL_MS / 1000
         while True:
             for req_id, handles in list(self._sending_transfers.items()):
@@ -240,28 +253,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                             "NIXL WRITEs still own registered KV memory "
                             f"(pending requests: {len(self._sending_transfers)})"
                         )
-                    try:
-                        state = self.nixl_wrapper.check_xfer_state(handle)
-                    except Exception:
-                        if req_id not in self._send_failures:
-                            logger.exception("Failed to poll NIXL WRITE for %s", req_id)
-                        state = "ERR"
-                    if state == "PROC":
-                        continue
-                    if state == "DONE":
-                        released = self._try_release_xfer_handle(req_id, handle)
-                        if not released and req_id not in self._send_failures:
-                            self._handle_failed_transfer(
-                                req_id, None, self._send_failures
-                            )
-                    else:
-                        released = self._handle_failed_transfer(
-                            req_id,
-                            handle,
-                            self._send_failures,
-                            record_failed_transfer=req_id not in self._send_failures,
-                        )
-                    if released:
+                    if self._poll_push_write(req_id, handle):
                         handles.remove(handle)
                 if not handles:
                     del self._sending_transfers[req_id]
@@ -840,14 +832,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 dst_engine_id=dst_engine_id,
                 remote_rank=remote_rank,
             )
-            # On the P side this WRITE failure is purely outbound; we
-            # don't have a ``_recving_metadata`` entry to invalidate, so
-            # we just release the handle and let the engine reschedule
-            # via the lease / watchdog.
             with self._sending_transfers_lock:
                 self._send_failures.add(request_id)
-            if handle is not None and self._push_writer_stop.is_set():
-                # The post may have reached the backend before it raised.
+            if self._push_writer_stop.is_set():
+                # Let the drain poll a WRITE that may have been posted.
                 self._handle_failed_transfer(request_id, None)
                 return handle
             if not self._handle_failed_transfer(request_id, handle):
