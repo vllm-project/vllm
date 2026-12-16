@@ -367,6 +367,9 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
     int16_t* __restrict__ lru_slots,                  // [max_rows, hot_size]
     int32_t* __restrict__ slot_priorities,  // [max_rows, hot_size] or nullptr
     int32_t* __restrict__ request_steps,    // [max_rows] or nullptr
+    int64_t* __restrict__ state_owners,     // [max_rows] or nullptr
+    const int64_t* __restrict__ request_owner_ids,  // [num_requests] or
+                                                    // nullptr
     const int32_t rplru_initial_age, const bool advance_rplru_step,
     unsigned long long* __restrict__ stats,  // [2] hits,misses or nullptr
     const int32_t* __restrict__ request_state_indices,  // [num_requests] or
@@ -467,6 +470,25 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
   int32_t* row_priorities =
       use_rplru ? slot_priorities + static_cast<int64_t>(state_row) * hot_size
                 : nullptr;
+
+  // Takeover reset: this block is the state row's only writer, so the
+  // owner check needs no extra launches. device_global_indices is kept:
+  // leftover rows stay valid for prefix-cache hits and evict first.
+  if (use_rplru && advance_rplru_step && request_owner_ids != nullptr &&
+      request_row >= 0) {
+    const int64_t owner_id = request_owner_ids[request_row];
+    if (owner_id >= 0 && state_owners[state_row] != owner_id) {
+      for (int i = tid; i < hot_size; i += blockDim.x) {
+        row_priorities[i] = INT32_MIN;
+        row_lru[i] = static_cast<int16_t>(i);
+      }
+      if (tid == 0) {
+        request_steps[state_row] = 0;
+        state_owners[state_row] = owner_id;
+      }
+      __syncthreads();
+    }
+  }
 
   extern __shared__ char smem_raw[];
   int32_t* s_hash_keys = reinterpret_cast<int32_t*>(smem_raw);
@@ -1115,6 +1137,8 @@ void hisparse_resolve_residency(
     std::optional<torch::stable::Tensor> const& num_valid_rows,
     std::optional<torch::stable::Tensor> const& slot_priorities,
     std::optional<torch::stable::Tensor> const& request_steps,
+    std::optional<torch::stable::Tensor> const& state_owners,
+    std::optional<torch::stable::Tensor> const& request_owner_ids,
     int64_t rplru_initial_age, bool advance_rplru_step) {
   STD_TORCH_CHECK(host_cache.device().is_cpu(),
                   "host_cache must be CPU memory");
@@ -1156,9 +1180,16 @@ void hisparse_resolve_residency(
       "lru_slots must be contiguous with one row per request state");
   int32_t* slot_priorities_ptr = nullptr;
   int32_t* request_steps_ptr = nullptr;
+  int64_t* state_owners_ptr = nullptr;
+  const int64_t* request_owner_ids_ptr = nullptr;
   STD_TORCH_CHECK(slot_priorities.has_value() == request_steps.has_value(),
                   "slot_priorities and request_steps must be provided "
                   "together");
+  STD_TORCH_CHECK(state_owners.has_value() == request_owner_ids.has_value(),
+                  "state_owners and request_owner_ids must be provided "
+                  "together");
+  STD_TORCH_CHECK(!state_owners.has_value() || slot_priorities.has_value(),
+                  "state_owners requires slot_priorities");
   STD_TORCH_CHECK(rplru_initial_age >= 0 && rplru_initial_age <= INT32_MAX,
                   "rplru_initial_age must be a nonnegative int32");
   if (slot_priorities.has_value()) {
@@ -1180,6 +1211,28 @@ void hisparse_resolve_residency(
         "request state");
     slot_priorities_ptr = priorities.mutable_data_ptr<int32_t>();
     request_steps_ptr = steps.mutable_data_ptr<int32_t>();
+  }
+  if (state_owners.has_value()) {
+    auto const& owners = state_owners.value();
+    auto const& owner_ids = request_owner_ids.value();
+    STD_TORCH_CHECK(
+        owners.is_cuda() &&
+            owners.scalar_type() == torch::headeronly::ScalarType::Long &&
+            owners.dim() == 1 && owners.is_contiguous() &&
+            owners.numel() == lru_slots.size(0),
+        "state_owners must be contiguous int64 with one entry per "
+        "request state");
+    STD_TORCH_CHECK(
+        owner_ids.is_cuda() &&
+            owner_ids.scalar_type() == torch::headeronly::ScalarType::Long &&
+            owner_ids.dim() == 1 && owner_ids.is_contiguous() &&
+            owner_ids.numel() >= (request_state_indices.has_value()
+                                      ? request_state_indices->numel()
+                                      : num_rows),
+        "request_owner_ids must be contiguous int64 with one entry per "
+        "batch row");
+    state_owners_ptr = owners.mutable_data_ptr<int64_t>();
+    request_owner_ids_ptr = owner_ids.const_data_ptr<int64_t>();
   }
   STD_TORCH_CHECK(hot_cache.dim() == 3,
                   "hot_cache must be [num_blocks, block_size, row_width]");
@@ -1435,10 +1488,11 @@ void hisparse_resolve_residency(
       swap_counts_ptr, hot_indices.mutable_data_ptr<int32_t>(),
       attention_indices_ptr, device_global_indices.mutable_data_ptr<int32_t>(),
       lru_slots.mutable_data_ptr<int16_t>(), slot_priorities_ptr,
-      request_steps_ptr, static_cast<int32_t>(rplru_initial_age),
-      advance_rplru_step, stats_ptr, request_state_ptr, request_state_count,
-      host_rows, hot_block_table.stride(0), hot_block_size, top_k, hot_size,
-      hash_size, static_cast<int32_t>(max_union_rows), hot_buffer_stride,
+      request_steps_ptr, state_owners_ptr, request_owner_ids_ptr,
+      static_cast<int32_t>(rplru_initial_age), advance_rplru_step, stats_ptr,
+      request_state_ptr, request_state_count, host_rows,
+      hot_block_table.stride(0), hot_block_size, top_k, hot_size, hash_size,
+      static_cast<int32_t>(max_union_rows), hot_buffer_stride,
       attention_block_stride, host_bt_stride, host_num_reqs, host_num_blocks,
       static_cast<int32_t>(host_block_size), device_bt_stride, device_num_reqs,
       device_num_blocks, static_cast<int32_t>(device_block_size),
