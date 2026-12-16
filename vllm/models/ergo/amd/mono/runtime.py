@@ -535,7 +535,9 @@ class ErgoMono:
             self.ring = RingPool(experts, tp, hot, device)
             for i, t in self.tensors.items():
                 t |= self.ring.ext[i] | {"ring_tables": self.ring.tables}
-                model.layers[i].feed_forward.expert_storage_moved()
+                moe = model.layers[i].feed_forward
+                moe.expert_storage_moved()
+                moe.attach_ring(self.ring, i)
             logger.info(
                 "Ergo monokernel: ring, %d copies a block of rank r - 1's routed "
                 "experts (%d slots), %.1f GiB",
