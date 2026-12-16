@@ -52,7 +52,7 @@ from vllm.v1.core.snapshot_prefix_cache import (
     SnapshotNode,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
-from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
 pytestmark = pytest.mark.cpu_test
@@ -71,12 +71,14 @@ def _fa_group(block_size: int = BS, name: str = "attn") -> KVCacheGroup:
     )
 
 
-def _mamba_group(name: str = "mamba", block_size: int = BS) -> KVCacheGroup:
+def _mamba_group(
+    name: str = "mamba", block_size: int = BS, num_speculative_blocks: int = 0
+) -> KVCacheGroup:
     return new_kv_cache_group(
         [name],
         new_mamba_layer(
             enable_prefix_caching=True,
-            num_speculative_blocks=0,
+            num_speculative_blocks=num_speculative_blocks,
             block_size=block_size,
         ),
     )
@@ -147,8 +149,9 @@ def _kimi_groups() -> list[KVCacheGroup]:
 
 # Layouts every index scenario runs on. Window groups: sliding window (window
 # of 3 blocks), chunked local, a short-conv-like window of one block that a
-# request may not hit in the step that fills it (Inkling), and a sliding window
-# beside a Mamba state.
+# request may not hit in the step that fills it (Inkling), a sliding window
+# beside a Mamba state, and a sliding window that a hit replays instead of
+# caching (DeepSeek-V4.1's bounded replay).
 LAYOUTS = {
     "fa": lambda: [_fa_group()],
     "mamba": lambda: [_fa_group(), _mamba_group()],
@@ -164,6 +167,7 @@ LAYOUTS = {
     # The hash block (16) is below the Mamba block: hits inside it.
     "mamba32": lambda: [_fa_group(), _mamba_group(block_size=32)],
     "dflash": lambda: [_fa_group(), _dflash_group()],
+    "swa-replay": lambda: [_fa_group(), _swa_group(bounded_replay=True)],
 }
 
 
@@ -176,11 +180,12 @@ def _scheduler(
     dcp: int = 1,
     prefix_match_unit: int | None = None,
     mamba_shared_prefix_checkpoint: bool = False,
+    num_hash_lookahead_tokens: int = 0,
     **kwargs,
 ) -> Scheduler:
     """A scheduler over `groups`, built as `create_scheduler` and the engine
     core build one (DCP scales the sharded groups' blocks). Requests must
-    hash at `_hash_block_size(scheduler)`."""
+    hash at `_hash_block_size(scheduler)`, with its hash lookahead."""
     base = create_scheduler(
         enable_prefix_caching=True,
         block_size=BS,
@@ -196,6 +201,7 @@ def _scheduler(
         mamba_shared_prefix_checkpoint
     )
     vllm_config.parallel_config.decode_context_parallel_size = dcp
+    vllm_config.num_hash_lookahead_tokens = num_hash_lookahead_tokens
     if kv_transfer_config is not None:
         vllm_config.kv_transfer_config = kv_transfer_config
     block_sizes = [g.block_size * (dcp if g.dcp_sharded else 1) for g in groups]
@@ -241,6 +247,7 @@ def _request(
     priority: int = 0,
     hash_block_size: int = BS,
     cache_salt: str | None = None,
+    num_hash_lookahead_tokens: int = 0,
     **params,
 ) -> Request:
     return Request(
@@ -251,24 +258,40 @@ def _request(
         ),
         pooling_params=None,
         priority=priority,
-        block_hasher=get_request_block_hasher(hash_block_size, sha256),
+        block_hasher=get_request_block_hasher(
+            hash_block_size, sha256, num_hash_lookahead_tokens
+        ),
         cache_salt=cache_salt,
     )
 
 
 def _step(
-    scheduler: Scheduler, check: bool = True, **kv_connector_output
+    scheduler: Scheduler,
+    check: bool = True,
+    abort: Request | None = None,
+    **kv_connector_output,
 ) -> tuple[SchedulerOutput, dict[str, dict | None]]:
-    """Run one step; every request that reached its end samples token 7.
-    `kv_connector_output` fills the step's `KVConnectorOutput`. Returns the
-    scheduler output and the `kv_transfer_params` of each finished request."""
+    """Run one step; every request that reached its end samples token 7 and,
+    verifying drafts, accepts the first one only. Running requests then get
+    drafts of token 7. `abort` is aborted while the step runs, between
+    `schedule()` and `update_from_output()`. `kv_connector_output` fills the
+    step's `KVConnectorOutput`. Returns the scheduler output and the
+    `kv_transfer_params` of each finished request."""
+    check = check and isinstance(
+        scheduler.kv_cache_manager.coordinator, SnapshotKVCacheCoordinator
+    )
     output = scheduler.schedule()
+    if abort is not None:
+        scheduler.finish_requests(abort.request_id, RequestStatus.FINISHED_ABORTED)
+        if check:
+            _index(scheduler).check()
     req_ids = list(output.num_scheduled_tokens)
     sampled = []
     for req_id in req_ids:
-        request = scheduler.requests[req_id]
-        done = request.num_computed_tokens >= request.num_tokens
-        sampled.append([7] if done else [])
+        request = scheduler.requests.get(req_id)
+        done = request is not None and request.num_computed_tokens >= request.num_tokens
+        drafts = output.scheduled_spec_decode_tokens.get(req_id, ())
+        sampled.append([7] * min(2, 1 + len(drafts)) if done else [])
     finished = {}
     outputs = scheduler.update_from_output(
         output,
@@ -286,9 +309,11 @@ def _step(
         for out in eco.outputs:
             if out.finish_reason is not None:
                 finished[out.request_id] = out.kv_transfer_params
-    if check and isinstance(
-        scheduler.kv_cache_manager.coordinator, SnapshotKVCacheCoordinator
-    ):
+    if scheduler.num_spec_tokens:
+        running = [r.request_id for r in scheduler.running]
+        draft_ids = [[7] * scheduler.num_spec_tokens for _ in running]
+        scheduler.update_draft_token_ids(DraftTokenIds(running, draft_ids))
+    if check:
         _index(scheduler).check()
     return output, finished
 
@@ -347,26 +372,35 @@ def _hashed(scheduler: Scheduler) -> set[int]:
 # No dead KV.
 
 
-def test_no_dead_kv_after_abort_mid_prefill():
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_no_dead_kv_after_abort_mid_prefill(in_flight: bool):
     """A hybrid request aborted between prefill chunks hashed full-attention
     blocks but saved no state. Block mode keeps them cached although no
     request can resume from them; snapshot mode returns them uncached to the
-    queue head."""
+    queue head. In flight: the abort lands while the step computing the
+    chunk runs, and a KV-loading connector with overlapping steps (pipeline
+    parallelism) defers the free of its blocks until the step ends."""
     prompt = list(range(100))
     hashed = {}
     for mode in ("block", "snapshot"):
-        scheduler = _scheduler(
-            [_fa_group(), _mamba_group()],
+        scheduler = _load_scheduler(
+            True,
+            mode,
             num_blocks=64,
-            mode=mode,
             max_num_batched_tokens=48,
+            pipeline_parallel_size=2 if in_flight else 1,
         )
+        assert scheduler.defer_block_free == in_flight
         request = _request(prompt, max_tokens=4)
         scheduler.add_request(request)
-        _step(scheduler)
+        output, _ = _step(scheduler, abort=request if in_flight else None)
         assert request.num_computed_tokens == 48
-        table = list(scheduler.kv_cache_manager.get_block_ids(request.request_id)[0])
-        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+        (new_req,) = output.scheduled_new_reqs
+        table = list(new_req.block_ids[0])
+        if not in_flight:
+            scheduler.finish_requests(
+                request.request_id, RequestStatus.FINISHED_ABORTED
+            )
         hashed[mode] = _hashed(scheduler)
         if mode == "snapshot":
             _index(scheduler).check(quiescent=True)
@@ -782,23 +816,42 @@ CASES = [
 ]
 
 
-@pytest.mark.parametrize(("layout", "dcp", "pmu"), CASES)
+# MTP-style speculative decoding: two draft tokens, as many speculative Mamba
+# blocks, and a hash lookahead of one token.
+SPEC_LAYOUTS = {
+    "mamba+mtp": lambda: [_fa_group(), _mamba_group(num_speculative_blocks=2)],
+    "mamba32+mtp": lambda: [
+        _fa_group(),
+        _mamba_group(block_size=32, num_speculative_blocks=2),
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    ("layout", "dcp", "pmu"),
+    [*CASES, *((layout, 1, None) for layout in SPEC_LAYOUTS)],
+)
 @pytest.mark.parametrize("seed", [0, 1])
 def test_match_equals_block_mode_finder(
     layout: str, dcp: int, pmu: int | None, seed: int
 ):
     """On the snapshot pool, the hit and the shared-prefix junction equal those
-    of block mode's finder with the same partial hits."""
+    of block mode's finder with the same partial hits. With speculative
+    decoding, every decode step rejects a draft."""
     rng = random.Random(seed)
-    groups = LAYOUTS[layout]()
+    spec = layout in SPEC_LAYOUTS
+    groups = (SPEC_LAYOUTS if spec else LAYOUTS)[layout]()
     scheduler = _scheduler(
         groups,
         num_blocks=48 * len(groups) * dcp,
         max_num_batched_tokens=64,
         dcp=dcp,
         prefix_match_unit=pmu,
+        num_speculative_tokens=2 if spec else None,
+        num_hash_lookahead_tokens=int(spec),
     )
     hbs = _hash_block_size(scheduler)
+    lookahead = scheduler.num_hash_lookahead_tokens
     coordinator = scheduler.kv_cache_manager.coordinator
     assert isinstance(coordinator, SnapshotKVCacheCoordinator)
     oracle = _oracle(scheduler)
@@ -807,12 +860,19 @@ def test_match_equals_block_mode_finder(
         _run(
             scheduler,
             *(
-                _request(p, max_tokens=3, hash_block_size=hbs)
+                _request(
+                    p,
+                    max_tokens=9 if spec else 3,
+                    hash_block_size=hbs,
+                    num_hash_lookahead_tokens=lookahead,
+                )
                 for p in prompts[i : i + 3]
             ),
         )
         for probe in rng.sample(prompts, 8):
-            request = _request(probe + [1], hash_block_size=hbs)
+            request = _request(
+                probe + [1], hash_block_size=hbs, num_hash_lookahead_tokens=lookahead
+            )
             max_len = request.get_max_cache_hit_length()
             hashes = request.block_hashes
             _, expected, expected_junction = oracle.find_longest_cache_hit(
