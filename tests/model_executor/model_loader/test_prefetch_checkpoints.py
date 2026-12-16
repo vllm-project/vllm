@@ -58,10 +58,11 @@ def test_stop_prefetch_finishes_current_block_and_skips_pending_files(monkeypatc
 
     class BlockedFile(io.BytesIO):
         def read(self, size=-1):
-            reads.append(size)
             started.set()
             resume.wait(timeout=10)
-            return super().read(size)
+            data = super().read(size)
+            reads.append(data)
+            return data
 
     def open_file(path, mode):
         opened.append(path)
@@ -77,7 +78,47 @@ def test_stop_prefetch_finishes_current_block_and_skips_pending_files(monkeypatc
         assert thread.is_alive()
     finally:
         resume.set()
-    thread.join(timeout=10)
+        thread.join(timeout=10)
     assert not thread.is_alive()
     assert opened == FILES[:1]
-    assert reads == [2]
+    assert reads == [b"ab"]
+
+
+def test_stop_prefetch_waits_for_concurrent_opens(monkeypatch):
+    opening = threading.Barrier(3, timeout=10)
+    resume = threading.Event()
+    opened = []
+    reads = []
+
+    class Checkpoint(io.BytesIO):
+        def read(self, size=-1):
+            reads.append(size)
+            return b""
+
+    def open_file(path, mode):
+        if path in FILES[:2]:
+            opening.wait()
+            resume.wait(timeout=10)
+        opened.append(path)
+        return Checkpoint()
+
+    monkeypatch.setattr(weight_utils, "open", open_file, raising=False)
+    thread = weight_utils._prefetch_all_checkpoints(FILES, num_prefetch_threads=2)
+
+    def stop():
+        opening.wait()
+        thread.stop()
+
+    stopper = threading.Thread(target=stop)
+    stopper.start()
+    try:
+        assert thread.stop_event.wait(timeout=10)
+        assert stopper.is_alive()
+    finally:
+        resume.set()
+        stopper.join(timeout=10)
+        thread.join(timeout=10)
+    assert not stopper.is_alive()
+    assert not thread.is_alive()
+    assert sorted(opened) == FILES[:2]
+    assert not reads

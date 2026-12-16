@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 import filelock
 import huggingface_hub.constants
@@ -976,15 +976,32 @@ class _CheckpointPrefetch(threading.Thread):
     def __init__(self, target: Callable[[], None]) -> None:
         super().__init__(target=target, daemon=True)
         self.stop_event = threading.Event()
+        self._open_condition = threading.Condition()
+        self._opening = 0
 
     def stop(self) -> None:
-        """Request cancellation after the current block on each reader."""
-        self.stop_event.set()
+        """Prevent new opens and wait for pending opens. Use `join()` to drain reads."""
+        with self._open_condition:
+            self.stop_event.set()
+            self._open_condition.wait_for(lambda: self._opening == 0)
+
+    def open_checkpoint(self, path: str) -> BinaryIO | None:
+        with self._open_condition:
+            if self.stop_event.is_set():
+                return None
+            self._opening += 1
+        try:
+            return open(path, "rb")
+        finally:
+            with self._open_condition:
+                self._opening -= 1
+                if self._opening == 0:
+                    self._open_condition.notify_all()
 
 
 def _prefetch_checkpoint(
     file_path: str,
-    stop_event: threading.Event,
+    prefetch: _CheckpointPrefetch,
     block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
 ) -> None:
     """Prefetch a checkpoint file into the OS page cache.
@@ -995,10 +1012,11 @@ def _prefetch_checkpoint(
     if block_size < 1:
         raise ValueError("safetensors prefetch block size must be >= 1")
 
-    if stop_event.is_set():
+    f = prefetch.open_checkpoint(file_path)
+    if f is None:
         return
-    with open(file_path, "rb") as f:
-        while not stop_event.is_set() and f.read(block_size):
+    with f:
+        while not prefetch.stop_event.is_set() and f.read(block_size):
             pass
 
 
@@ -1073,7 +1091,7 @@ def _prefetch_all_checkpoints(
             nonlocal completed, next_log_pct
             try:
                 await loop.run_in_executor(
-                    executor, _prefetch_checkpoint, path, thread.stop_event, block_size
+                    executor, _prefetch_checkpoint, path, thread, block_size
                 )
                 if thread.stop_event.is_set():
                     return
