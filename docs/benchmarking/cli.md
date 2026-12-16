@@ -240,6 +240,14 @@ In this example, the benchmark observes two 40 ms ITL samples. The three tokens
 in the second streamed output do not create additional ITL samples, so mean ITL
 is 40 ms. TPOT is `(180 ms - 100 ms) / (5 - 1) = 20 ms/token`.
 
+To include the longest gap per request in the Python benchmark client's
+goodput calculation, use
+`--goodput tpot:25 max_itl:30`. A request counts toward goodput only if it
+meets every configured limit in milliseconds. The example above meets the
+25 ms TPOT limit but exceeds the 30 ms maximum gap between streamed outputs.
+A single streamed output has no gap and satisfies `max_itl`. Use `ttft` to
+bound the wait for the first output. By default, no gap limit applies.
+
 **Peak output token throughput** is the maximum over fixed, non-overlapping
 one-second buckets, with each streamed output weighted by its request's mean
 tokens per output. When chunk sizes vary, such as under speculative decoding,

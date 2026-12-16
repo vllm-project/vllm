@@ -12,6 +12,7 @@ token that renders as an empty string is still counted.
 Driven against a fake session and a scripted clock: no GPU, model, or socket.
 """
 
+import argparse
 import asyncio
 import importlib.util
 import json
@@ -31,7 +32,11 @@ from vllm.benchmarks.lib.endpoint_request_func import (
     async_request_openai_chat_completions,
     async_request_openai_completions,
 )
-from vllm.benchmarks.serve import _get_server_metrics_results
+from vllm.benchmarks.serve import (
+    _get_server_metrics_results,
+    calculate_metrics,
+    check_goodput_args,
+)
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -310,6 +315,40 @@ def test_server_metrics_tolerate_unavailable_values(data: dict[str, Any]) -> Non
 
     assert output.server_queue_time is None
     assert output.server_ttft is None
+
+
+@pytest.mark.parametrize(
+    ("goodput", "expected"),
+    [
+        (["max_itl:50"], 1.0),
+        (["max_itl:50", "ttft:100"], 0.5),
+        (["tpot:55"], 1.5),
+    ],
+)
+def test_max_itl_goodput(goodput: list[str], expected: float) -> None:
+    # Same TPOT, but only the second stream stays within the gap limit.
+    outputs = [
+        RequestFuncOutput(success=True, output_tokens=3, latency=0.1, itl=[0.01, 0.09]),
+        RequestFuncOutput(success=True, output_tokens=3, latency=0.1, itl=[0.05, 0.05]),
+        RequestFuncOutput(success=False),
+        RequestFuncOutput(success=True, output_tokens=1, latency=0.2, ttft=0.2),
+    ]
+    args = argparse.Namespace(goodput=goodput, backend="openai")
+    metrics, _ = calculate_metrics(
+        input_requests=[],
+        outputs=outputs,
+        dur_s=2.0,
+        tokenizer=None,
+        selected_percentiles=[99],
+        goodput_config_dict=check_goodput_args(args),
+    )
+    assert metrics.request_goodput == expected
+
+
+def test_max_itl_rejects_pooling() -> None:
+    args = argparse.Namespace(goodput=["max_itl:50"], backend="openai-embeddings")
+    with pytest.raises(ValueError, match="streaming generation"):
+        check_goodput_args(args)
 
 
 def test_server_metrics_results_preserve_alignment() -> None:

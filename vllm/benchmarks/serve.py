@@ -690,6 +690,7 @@ def calculate_metrics(
         else:
             actual_output_lens.append(0)
 
+    successful_outputs = [output for output in outputs if output.success]
     if goodput_config_dict:
         valid_metrics = []
         slo_values = []
@@ -703,6 +704,13 @@ def calculate_metrics(
             valid_metrics.append(all_tpots)
             slo_values.append(
                 goodput_config_dict["tpot"] / MILLISECONDS_TO_SECONDS_CONVERSION
+            )
+        if "max_itl" in goodput_config_dict:
+            valid_metrics.append(
+                [max(output.itl, default=0.0) for output in successful_outputs]
+            )
+            slo_values.append(
+                goodput_config_dict["max_itl"] / MILLISECONDS_TO_SECONDS_CONVERSION
             )
         if "e2el" in goodput_config_dict:
             valid_metrics.append(e2els)
@@ -727,7 +735,6 @@ def calculate_metrics(
     max_concurrent_requests = 0
 
     # Find the time range across all successful requests
-    successful_outputs = [output for output in outputs if output.success]
     failed_outputs = [output for output in outputs if not output.success]
 
     if len(failed_outputs) > 0:
@@ -1597,9 +1604,11 @@ async def benchmark(
 def check_goodput_args(args):
     # Check and parse goodput arguments
     goodput_config_dict = {}
-    VALID_NAMES = ["ttft", "tpot", "e2el"]
+    VALID_NAMES = ["ttft", "tpot", "e2el", "max_itl"]
     if args.goodput:
         goodput_config_dict = parse_goodput(args.goodput)
+        if "max_itl" in goodput_config_dict and args.backend in POOLING_BACKENDS:
+            raise ValueError("max_itl requires a streaming generation backend.")
         for slo_name, slo_val in goodput_config_dict.items():
             if slo_name not in VALID_NAMES:
                 raise ValueError(
@@ -1958,7 +1967,9 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "pairs, where the key is a metric name, and the value is in "
         'milliseconds. Multiple "KEY:VALUE" pairs can be provided, '
         "separated by spaces. Allowed request level metric names are "
-        '"ttft", "tpot", "e2el". For more context on the definition of '
+        '"ttft", "tpot", "e2el", "max_itl". For streaming generation, '
+        '"max_itl" bounds the longest gap between streamed outputs per request. '
+        "For more context on the definition of "
         "goodput, refer to DistServe paper: https://arxiv.org/pdf/2401.09670 "
         "and the blog: https://hao-ai-lab.github.io/blogs/distserve",
     )
