@@ -402,6 +402,26 @@ def has_flashinfer_comm() -> bool:
 
 
 @functools.cache
+def has_flashinfer_dcp_a2a_lse_reduce() -> bool:
+    """Return whether FlashInfer has the fused DCP A2A + LSE reduce with the
+    token mask and the `layout` argument (FlashInfer >= 0.7.6).
+
+    FlashInfer 0.7.1-0.7.5 export `decode_cp_a2a_lse_reduce` with a head-major
+    layout and no mask. Probe the signature rather than the version so dev
+    builds carry the gate.
+    """
+    if not has_flashinfer_comm():
+        return False
+    mod = _get_submodule("flashinfer.comm.dcp_lse_reduce")
+    reduce = getattr(mod, "decode_cp_a2a_lse_reduce", None)
+    return (
+        callable(reduce)
+        and callable(getattr(mod, "decode_cp_a2a_lse_reduce_create_workspace", None))
+        and {"mask", "layout"} <= inspect.signature(reduce).parameters.keys()
+    )
+
+
+@functools.cache
 def has_flashinfer_packed_fused_kda_decode() -> bool:
     """Return whether FlashInfer's packed fused KDA decode API is available."""
     if not has_flashinfer():
@@ -1412,6 +1432,11 @@ def has_flashinfer_fp8_blockscale_gemm() -> bool:
     )
 
 
+flashinfer_gemm_fp8_nt_groupwise = _lazy_import_wrapper(
+    "flashinfer.gemm", "gemm_fp8_nt_groupwise"
+)
+
+
 @functools.cache
 def is_flashinfer_fp8_blockscale_gemm_supported() -> bool:
     """Return `True` if FlashInfer block-scale FP8 GEMM is supported."""
@@ -1455,8 +1480,8 @@ _MIN_CUDNN_FP8 = 91701  # cuDNN >= 9.17.1 required for FP8 ViT attention
 def is_flashinfer_cudnn_fp8_prefill_attn_supported() -> bool:
     """Check if FP8 ViT attention is supported on this platform.
 
-    Requires Blackwell (SM 100) or newer, the FlashInfer cuDNN backend,
-    and cuDNN >= 9.17.1.
+    Requires data-center Blackwell (SM 100/103), the FlashInfer cuDNN
+    backend, and cuDNN >= 9.17.1.
 
     cuDNN's FP8 SDPA forward path with bf16/fp16 output (used by
     `MMEncoderAttention._forward_flashinfer`) gates internally on
@@ -1469,6 +1494,10 @@ def is_flashinfer_cudnn_fp8_prefill_attn_supported() -> bool:
 
     # cuDNN SDPA FP8 with bf16/fp16 output requires Blackwell (SM 100) or newer.
     if not current_platform.has_device_capability(100):
+        return False
+
+    # cuDNN has no FP8 SDPA engine for SM 12x (e.g. GB10).
+    if current_platform.is_device_capability_family(120):
         return False
 
     try:
@@ -1544,6 +1573,7 @@ __all__ = [
     "flashinfer_scaled_fp8_mm",
     "flashinfer_quant_nvfp4_8x4_sf_layout",
     "flashinfer_fp8_blockscale_gemm",
+    "flashinfer_gemm_fp8_nt_groupwise",
     "should_use_flashinfer_for_blockscale_fp8_gemm",
     "is_flashinfer_fp8_blockscale_gemm_supported",
     "is_flashinfer_cudnn_fp8_prefill_attn_supported",
