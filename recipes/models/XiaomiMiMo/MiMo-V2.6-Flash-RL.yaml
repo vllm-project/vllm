@@ -345,50 +345,10 @@ guide: |
 
   ## KV cache offloading
 
-  KV offloading requires vLLM 0.31.0+, the first release containing
-  [vllm-project/vllm#57145](https://github.com/vllm-project/vllm/pull/57145)
-  (validation used v0.34.0). Both tiers were validated with the default
-  MOPD checkpoint (`XiaomiMiMo/MiMo-V2.6-Flash-MOPD`) on 4×H100 (TP4),
-  the Python frontend, `--generation-config vllm`,
-  `--limit-mm-per-prompt '{"image":0,"video":0}'` (text-only scope),
-  `--enforce-eager`, `--max-model-len 16384` (overriding the base
-  `auto`), `--max-num-seqs 16` and `--max-num-batched-tokens 8192`,
-  driven through `/v1/chat/completions`. A ~5.6K-token prompt was evicted
-  from the GPU prefix cache by ~6.6M tokens of distinct traffic and
-  re-sent. In this run, eviction required ~6.6M tokens of distinct
-  traffic — roughly 11× the startup log's "GPU KV cache size" figure —
-  consistent with the ~6.1M tokens covered by the 48,076 `num_gpu_blocks`
-  (two KV-cache groups of 64- and 128-token blocks sharing one block
-  pool). We report that figure as an observation from this validation,
-  not a general sizing rule for the DiffKV layout. Stores flowed at
-  ~24.8 KB/token in this configuration, and the 192 GiB CPU tier below
-  was sized for this specific eviction workload — it had to retain the
-  pressure traffic for the reload to succeed — so scale the tier to the
-  retention your own traffic requires.
-
-  **CPU tier:** `TieringOffloadingSpec` with a 192 GiB total CPU tier,
-  `blocks_per_chunk: 1`, LRU eviction. The re-sent request was served
-  entirely from the CPU tier — `vllm:external_prefix_cache_hits_total` =
-  5,504 tokens (the full prompt minus its partial tail), ≈152 MB promoted
-  in `vllm:kv_offload_total_bytes{CPU_to_GPU}`. Reloaded responses
-  matched the cold output at temperature 0.
-
-  **Filesystem tier:** `TieringOffloadingSpec` with an 8 GiB CPU staging
-  tier and a filesystem secondary tier (`secondary_tiers` of type `fs`
-  with a persistent `root_dir` and eight read/write threads),
-  `PYTHONHASHSEED=0`. Under the same eviction pressure the staging tier
-  churns (~164 GB of stores through 8 GiB) and the re-sent prompt was
-  served by promotion from the filesystem tier with the full-prompt hit
-  and matching outputs; after restarting the server (empty GPU and CPU
-  tiers) three further re-sends again reloaded the full prompt from the
-  filesystem, with outputs matching the pre-restart cold output at
-  temperature 0.
-
-  The five-shot GSM8K diagnostic (3,072-token completion budget) scored
-  30/32; this is a small sample, not the full benchmark.
-  These results cover the MOPD checkpoint in this text-only configuration,
-  not the builder's larger tier/chunk defaults or the RL (original)
-  variant.
+  KV offloading requires vLLM 0.31.0+ (validation used v0.34.0 on the
+  default MOPD checkpoint, 4×H100 TP4, text-only requests). Sizing
+  observations from the validation runs are in
+  [#74653](https://github.com/vllm-project/vllm/pull/74653).
 
   ## References
 
