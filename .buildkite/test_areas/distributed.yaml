@@ -24,7 +24,6 @@ steps:
   - pytest -v -s tests/distributed/test_shm_buffer.py
   - pytest -v -s tests/distributed/test_shm_storage.py
   - pytest -v -s tests/distributed/test_pipeline_partition.py
-  - pytest -v -s tests/distributed/test_aiter_ag_rs_gate.py
   - pytest -v -s tests/distributed/aux_output_connector/test_object_store.py
   - pytest -v -s tests/distributed/aux_output_connector/test_store.py
   mirror:
@@ -48,7 +47,6 @@ steps:
       - pytest -v -s tests/distributed/test_shm_broadcast.py
       - pytest -v -s tests/distributed/test_shm_buffer.py
       - pytest -v -s tests/distributed/test_shm_storage.py
-      - pytest -v -s tests/distributed/test_aiter_ag_rs_gate.py
 
 - label: ":nvidia: (L4) Sharded RDT Weight Transfer"
   key: sharded-rdt-weight-transfer
@@ -718,6 +716,7 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/distributed/
+      - vllm/forward_context.py
       - vllm/model_executor/layers/fused_moe/
       - vllm/v1/attention/backends/
       - vllm/v1/attention/selector.py
