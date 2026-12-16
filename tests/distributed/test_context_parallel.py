@@ -452,7 +452,9 @@ def test_kimi_image_pcp_matches_unpartitioned(
         )
 
     prompt = make_prompt("What text is on the sign?")
-    sampling = SamplingParams(temperature=0, max_tokens=8, logprobs=5)
+    sampling = SamplingParams(
+        temperature=0, max_tokens=8, ignore_eos=compare_apc, logprobs=5
+    )
     max_num_batched_tokens = 128
 
     def run(
@@ -488,7 +490,10 @@ def test_kimi_image_pcp_matches_unpartitioned(
                 output.prompt_token_ids.count(media_token_id) > max_num_batched_tokens
             )
             completion = output.outputs[0]
-            assert completion.token_ids
+            if compare_apc:
+                assert len(completion.token_ids) == sampling.max_tokens
+            else:
+                assert completion.token_ids
             result = (list(completion.token_ids), completion.text, completion.logprobs)
             if not enable_prefix_caching:
                 assert output.num_cached_tokens == 0
@@ -504,7 +509,7 @@ def test_kimi_image_pcp_matches_unpartitioned(
             cold = runner.llm.generate(prompt, sampling)[0]
             assert cold.num_cached_tokens == 0
             ref = cold.outputs[0]
-            assert ref.token_ids
+            assert len(ref.token_ids) == sampling.max_tokens
             check_logprobs_close(
                 outputs_0_lst=[(list(ref.token_ids), ref.text, ref.logprobs)],
                 outputs_1_lst=[result],
