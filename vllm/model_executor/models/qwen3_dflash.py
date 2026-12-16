@@ -39,6 +39,7 @@ from vllm.model_executor.utils import (
     copy_weight_,
     refill_derived,
 )
+from vllm.platforms import current_platform
 from vllm.models.common.ops.draft_context_kv import (
     ContextKVWriter,
     shared_slot_mapping,
@@ -635,17 +636,34 @@ class DFlashQwen3Model(nn.Module):
             ]
         )
         if self.use_aux_hidden_state:
-            self.fc = ReplicatedLinear(
-                input_size=_get_dflash_fc_input_size(
-                    vllm_config,
-                ),
-                output_size=self.config.hidden_size,
-                bias=False,
-                params_dtype=vllm_config.model_config.dtype,
-                quant_config=self.quant_config,
-                prefix=maybe_prefix(prefix, "fc"),
-                return_bias=False,
-            )
+            fc_input_size = _get_dflash_fc_input_size(vllm_config)
+            tp_size = get_tensor_model_parallel_world_size()
+            if (
+                current_platform.is_rocm()
+                and tp_size > 1
+                and fc_input_size % tp_size == 0
+                and self.quant_config is None
+            ):
+                self.fc = RowParallelLinear(
+                    input_size=fc_input_size,
+                    output_size=self.config.hidden_size,
+                    bias=False,
+                    input_is_parallel=False,
+                    params_dtype=vllm_config.model_config.dtype,
+                    quant_config=self.quant_config,
+                    prefix=maybe_prefix(prefix, "fc"),
+                    return_bias=False,
+                )
+            else:
+                self.fc = ReplicatedLinear(
+                    input_size=fc_input_size,
+                    output_size=self.config.hidden_size,
+                    bias=False,
+                    params_dtype=vllm_config.model_config.dtype,
+                    quant_config=self.quant_config,
+                    prefix=maybe_prefix(prefix, "fc"),
+                    return_bias=False,
+                )
         self.hidden_norm = RMSNorm(
             self.config.hidden_size,
             eps=self.config.rms_norm_eps,

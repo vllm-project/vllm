@@ -33,7 +33,11 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.sequence import IntermediateTensors
-from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset, dbo_enabled
+from vllm.v1.worker.ubatching import (
+    dbo_current_ubatch_id,
+    dbo_current_ubatch_token_offset,
+    dbo_enabled,
+)
 
 from ..configs import ErgoConfig
 from .akr_glue import (
@@ -47,7 +51,13 @@ from .akr_spec import install_lm_head_method, model_state_cls, register_drafter
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
-from .ops.norm import AllReduceBoundary, residual_norm
+from .ops.norm import (
+    AllReduceBoundary,
+    get_sdma_comm,
+    init_sdma_comm,
+    residual_norm,
+    sdma_dbo_active,
+)
 
 logger = init_logger(__name__)
 
@@ -263,6 +273,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 if boundary is not None:
                     boundary.comms = comms
         self._warm_up_boundaries(layers[-1])
+        init_sdma_comm(device, self.config.hidden_size)
 
     @torch.inference_mode()
     def _warm_up_boundaries(self, layer: ErgoDecoderLayer) -> None:
@@ -388,10 +399,23 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         aux_rows, out_rows = self._staging(num_tokens)
         aux_hidden_states: list[torch.Tensor] = []
         hidden = self.config.hidden_size
+        sdma_active = sdma_dbo_active(residual)
+        sdma_comm = get_sdma_comm(residual.device) if sdma_active else None
         for layer_id, layer in enumerate(self.layers):
             # The aux state of layer i is the output of layer i - 1.
             if layer_id in self.aux_hidden_state_layers:
-                if aux_rows is None:
+                if sdma_comm is not None and layer_id > 0:
+                    gathered = sdma_comm.gather_owned_residual_bf16(
+                        dbo_current_ubatch_id(), residual
+                    )
+                    if aux_rows is None:
+                        aux_hidden_states.append(gathered)
+                    else:
+                        j = len(aux_hidden_states)
+                        aux = aux_rows[:, j * hidden : (j + 1) * hidden]
+                        aux.copy_(gathered)
+                        aux_hidden_states.append(aux)
+                elif aux_rows is None:
                     aux_hidden_states.append(residual.to(self.dtype))
                 else:
                     # amd_kernels route `ergo_aux_staging`
