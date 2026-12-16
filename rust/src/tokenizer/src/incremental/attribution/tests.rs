@@ -103,7 +103,13 @@ fn decoded(text: &str, token_ids: &[u32], anchors: &[TokenAnchor]) -> DecodedTex
             .iter()
             .copied()
             .zip(anchors.iter().copied())
-            .map(|(token_id, anchor)| TokenAttribution { token_id, anchor })
+            // The token ID doubles as the position, so a test can follow each
+            // record through splits and appends.
+            .map(|(token_id, anchor)| TokenAttribution {
+                token_id,
+                position: token_id,
+                anchor,
+            })
             .collect(),
     }
 }
@@ -376,8 +382,22 @@ fn run_attribution_case(case: AttributionCase<'_>) {
         chunks.push(remaining);
     }
 
-    assert_eq!(chunks, case.expected_chunks, "chunks");
-    assert_eq!(full, case.expected_full, "full output");
+    // Positions count the pushed tokens across chunks.
+    let mut expected_chunks = case.expected_chunks;
+    let mut expected_full = case.expected_full;
+    for attributions in [
+        expected_chunks
+            .iter_mut()
+            .flat_map(|chunk| &mut chunk.attributions)
+            .collect::<Vec<_>>(),
+        expected_full.attributions.iter_mut().collect(),
+    ] {
+        for (attribution, position) in attributions.into_iter().zip(0..) {
+            attribution.position = position;
+        }
+    }
+    assert_eq!(chunks, expected_chunks, "chunks");
+    assert_eq!(full, expected_full, "full output");
     assert_eq!(
         full.attributions.len(),
         case.token_ids.len(),
@@ -399,8 +419,8 @@ fn run_attribution_case(case: AttributionCase<'_>) {
         reconstructed_text.push_str(&chunk.text);
         reconstructed_attributions.extend(chunk.attributions.iter().map(|attribution| {
             TokenAttribution {
-                token_id: attribution.token_id,
                 anchor: attribution.anchor.offset_by(i64::from(chunk_start)),
+                ..*attribution
             }
         }));
     }

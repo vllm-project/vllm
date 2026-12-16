@@ -50,6 +50,9 @@ impl TokenAnchor {
 pub struct TokenAttribution {
     /// Token ID passed to [`super::IncrementalDecoder::push_token`].
     pub token_id: u32,
+    /// Index of this token among the tokens pushed to the decoder, which is
+    /// also the index of its sampled row.
+    pub position: u32,
     /// Position of the token in the decoded text.
     pub anchor: TokenAnchor,
 }
@@ -127,8 +130,8 @@ impl DecodedText {
                 prefix.attributions.push(attribution);
             } else {
                 self.attributions.push(TokenAttribution {
-                    token_id: attribution.token_id,
                     anchor: attribution.anchor.offset_by(-i64::from(len)),
+                    ..attribution
                 });
             }
         }
@@ -177,8 +180,8 @@ impl DecodedText {
                 .iter()
                 .filter(|attribution| attribution.anchor.is_before(len))
                 .map(|attribution| TokenAttribution {
-                    token_id: attribution.token_id,
                     anchor: attribution.anchor.offset_by(i64::from(byte_offset)),
+                    ..*attribution
                 }),
         );
     }
@@ -197,8 +200,8 @@ impl DecodedText {
         self.text.push_str(&other.text);
         self.attributions.extend(other.attributions.into_iter().map(|attribution| {
             TokenAttribution {
-                token_id: attribution.token_id,
                 anchor: attribution.anchor.offset_by(i64::from(byte_offset)),
+                ..attribution
             }
         }));
     }
@@ -326,12 +329,14 @@ impl AttributedTextBuffer {
         let chunk_start_u32 = offset_as_u32(chunk_start);
         let attributions = self.attributions[self.emitted_attribution_count..attribution_end]
             .iter()
-            .map(|attribution| {
+            .zip(self.emitted_attribution_count..)
+            .map(|(attribution, position)| {
                 let PendingAnchor::Resolved(anchor) = attribution.anchor else {
                     unreachable!("ready attributions must be resolved")
                 };
                 TokenAttribution {
                     token_id: attribution.token_id,
+                    position: offset_as_u32(position),
                     anchor: anchor.offset_by(-i64::from(chunk_start_u32)),
                 }
             })
@@ -348,12 +353,14 @@ impl AttributedTextBuffer {
         let last_chunk = self.take_ready(self.text.len());
         let attributions = take(&mut self.attributions)
             .into_iter()
-            .map(|attribution| {
+            .zip(0..)
+            .map(|(attribution, position)| {
                 let PendingAnchor::Resolved(anchor) = attribution.anchor else {
                     unreachable!("finish requires every attribution to be resolved")
                 };
                 TokenAttribution {
                     token_id: attribution.token_id,
+                    position,
                     anchor,
                 }
             })

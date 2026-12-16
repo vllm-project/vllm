@@ -320,12 +320,14 @@ fn harmony_reasoning_tokens_of_a_call_follow_its_last_delta() {
                     attributions: [
                         TokenAttribution {
                             token_id: 123,
+                            position: 32,
                             anchor: ZeroWidth {
                                 byte_offset: 0,
                             },
                         },
                         TokenAttribution {
                             token_id: 125,
+                            position: 33,
                             anchor: ZeroWidth {
                                 byte_offset: 0,
                             },

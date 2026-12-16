@@ -717,6 +717,7 @@ fn stripped_reasoning_whitespace_keeps_its_tokens() {
             text: c.to_string(),
             attributions: [TokenAttribution {
                 token_id: u32::try_from(index).unwrap(),
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             }]
             .into_iter()
