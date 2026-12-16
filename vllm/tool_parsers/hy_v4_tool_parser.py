@@ -7,6 +7,7 @@ import ast
 import copy
 import json
 from collections.abc import Sequence
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.parse import unquote
 
@@ -90,6 +91,7 @@ class StreamDelta(TypedDict):
 
 # NOTE: mirrored in ``vllm.reasoning.hy_v4_reasoning_parser`` (same pattern as
 # ``gemma4_utils``) so neither package depends on the other.
+@lru_cache
 def detect_token_suffix(tokenizer: TokenizerLike) -> str:
     """Detect the per-checkpoint suffix used by Hunyuan structural tokens.
 

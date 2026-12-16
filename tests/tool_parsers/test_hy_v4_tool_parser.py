@@ -7,6 +7,7 @@ import pytest
 import regex as re
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.reasoning.hy_v4_reasoning_parser import HYV4ReasoningParser
 from vllm.sampling_params import StructuredOutputsParams
 from vllm.tool_parsers.hy_v4_tool_parser import HYV4ToolParser
 from vllm.tool_parsers.structural_tag_registry import get_model_structural_tag
@@ -187,3 +188,23 @@ def test_whitespace_argument_state_resets_between_calls(suffix, chunking):
         suffix,
         chunking,
     )
+
+
+@pytest.mark.parametrize("parser_cls", [HYV4ReasoningParser, HYV4ToolParser])
+def test_vocab_is_scanned_once_per_tokenizer(parser_cls, suffix):
+    """Parsers are built per request, so they must not rescan the vocabulary."""
+
+    class CountingVocab(dict):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+    tokenizer = _StubTokenizer(suffix)
+    tokenizer.vocab = CountingVocab(
+        {f"<think{suffix}>": 100, f"</think{suffix}>": 101, **tokenizer.vocab}
+    )
+    for _ in range(2):
+        parser_cls(tokenizer)
+    assert tokenizer.vocab.scans == 1
