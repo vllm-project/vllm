@@ -20,6 +20,7 @@ from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.kv_cache_utils import resolve_none_hash_seed
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadHandshake
 
@@ -91,6 +92,8 @@ def allocate_shared_offload(
     kv_cache_config: KVCacheConfig,
     gpu_caches: dict[str, torch.Tensor],
     blocks_per_rank: int,
+    *,
+    pin_memory: bool = False,
 ) -> tuple[SharedOffloadRegion, dict[str, torch.Tensor], SimpleCPUOffloadHandshake]:
     """Allocate one layer-major mmap shared by the DP workers on each node."""
     group = get_dp_group()
@@ -137,7 +140,15 @@ def allocate_shared_offload(
         cpu_page_size=0,
         barrier=group.barrier,
         populate_shard=(local_rank, local_size),
+        registrar=get_device_runtime() if pin_memory else None,
     )
+    if pin_memory:
+        region.is_pinned = region.registrar.register_host(
+            region.base_tensor.data_ptr(), region.total_size_bytes
+        )
+        if not region.is_pinned:
+            region.cleanup()
+            raise RuntimeError("Failed to pin the shared CPU KV cache.")
     cpu_caches = {
         name: region.create_next_canonical_view(num_blocks * tensor[0].nbytes)
         .view(tensor.dtype)

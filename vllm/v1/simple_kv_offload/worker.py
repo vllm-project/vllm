@@ -267,11 +267,9 @@ class SimpleCPUOffloadWorker:
                 self.kv_cache_config,
                 gpu_caches,
                 self.num_cpu_blocks,
+                pin_memory=pin_memory,
             )
         )
-        if pin_memory:
-            pin_tensor(self.shared_region.base_tensor)
-            self.shared_region.is_pinned = True
 
     def shutdown(self) -> None:
         """Stop the copy thread and unregister the pinned CPU caches.

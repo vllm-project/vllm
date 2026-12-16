@@ -836,6 +836,26 @@ def test_shared_pool_respects_release_eviction_priority(shared_schedulers, evict
     pool.free_blocks(allocated)
 
 
+def test_shared_reset_reuses_empty_slots_before_deprioritized_blocks(shared_schedulers):
+    """A peer's released slots become uncached when the owner resets."""
+    writer, reader = shared_schedulers
+    pool = writer.scheduler.cpu_block_pool
+    request = make_request(num_blocks=2)
+    _store_and_finish(writer, request, 2)
+    assert reader.scheduler.get_num_new_matched_tokens(request, 0)[0] == 2 * BLOCK_SIZE
+    assert pool.get_num_free_blocks() == 0
+    reader.scheduler.request_finished(request, [])
+    assert writer.scheduler.reset()
+
+    fresh = make_request(num_blocks=1)
+    _store_and_finish(writer, fresh, 1)
+    blocks = pool.get_cached_block(fresh.block_hashes[0], [0])
+    assert blocks is not None
+    pool.deprioritize_blocks(blocks)
+    _store_and_finish(writer, make_request(num_blocks=1), 1)
+    assert _cpu_hit_tokens(reader.scheduler, fresh) == BLOCK_SIZE
+
+
 def test_shared_dp_hit_is_published_after_store_completion(shared_schedulers):
     """An engine with an empty GPU pool can restore a different DP's prefix."""
     writer, reader = shared_schedulers
