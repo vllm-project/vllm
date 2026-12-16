@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Ergo's routed experts without expert parallelism on ROCm with AITER's MXFP4
+experts (`vllm/models/ergo/amd/tp_experts.py`), at the checkpoint's shapes on
+CDNA4: each rank holds every expert's w1 rows `r I / tp ..` and w2 rows
+`r H / tp ..` with the whole intermediate, and the stock MoE layer runs on
+them.
+
+- The loader puts each expert's checkpoint rows where the rank's slices say.
+- The MoE layer's routed output against a float64 reference of the same
+  experts that rounds where the layer stores: stage 1's bf16 ReLU² rows, the
+  intermediate in MXFP8 where the layer gathers it so, each route's bf16 row,
+  each pick's bf16 normed row. At row counts over each branch: a bf16 or an
+  MXFP8 intermediate, a last-dim or a dim-0 gather of the routed rows. A row
+  whose top-8 sits at a near tie in the reference may route differently; at
+  most a quarter of a step's rows (one at fewer) may be set aside for that.
+"""
+
+import pytest
+import ray
+import torch
+
+from tests.models.common.specialized_decode.reference import bf16_rne, dequant_mxfp4
+from tests.models.ergo.amd import mono_reference as M
+from tests.utils import multi_process_parallel
+from vllm.models.ergo.amd.mono import layout as L
+from vllm.models.ergo.amd.tp_experts import (
+    GATHER_DIM0_MIN_TOKENS,
+    MXFP8_MIN_ROUTES,
+)
+
+F64 = torch.float64
+# a decode step, a verify step, the fewest rows of an MXFP8 intermediate and
+# the fewest of a dim-0 gather of the routed rows
+ROWS = (1, 7, MXFP8_MIN_ROUTES // L.TOPK, GATHER_DIM0_MIN_TOKENS)
+# (cosine at least, relative L2 error below): fp32 accumulation order, and a
+# bf16 / MXFP8 rounding the reference may take on the other side
+BOUND = (0.9999, 6e-3)
+
+
+def _gather_last(t: torch.Tensor) -> torch.Tensor:
+    """Every rank's `t` side by side along the last dim, in rank order."""
+    from vllm.distributed import get_tp_group
+
+    group = get_tp_group()
+    out = t.new_empty(group.world_size, *t.shape)
+    torch.distributed.all_gather_into_tensor(
+        out, t.contiguous(), group=group.device_group
+    )
+    return torch.cat(out.unbind(0), dim=-1)
+
+
+def _reference(x, moe, experts, tp: int, rank: int, mxfp8: bool):
+    """(the routed output bf16 `[S, H]`, the rows clear of a routing tie)
+    from every rank's rows of the experts `experts` (as loaded)."""
+    from vllm.distributed import get_tp_group
+
+    w13, w13s, w2, w2s = experts
+    ids, weights, clear = M.route(x, moe)
+    s, k = ids.shape
+    xs = x.to(F64)
+    h = torch.zeros(s, k, L.INTER // tp, dtype=F64, device=x.device)
+    for e in ids.unique().tolist():
+        t, j = (ids == e).nonzero(as_tuple=True)
+        h[t, j] = bf16_rne(
+            torch.relu(xs[t] @ dequant_mxfp4(w13[e], w13s[e]).T).square()
+        )
+    h = _gather_last(h)
+    if mxfp8:
+        h = M.dequant_mxfp8(*M.mxfp8(h.view(s * k, -1))).view(s, k, -1)
+    y = torch.zeros(s, k, L.HIDDEN // tp, dtype=F64, device=x.device)
+    for e in ids.unique().tolist():
+        t, j = (ids == e).nonzero(as_tuple=True)
+        y[t, j] = bf16_rne(h[t, j] @ dequant_mxfp4(w2[e], w2s[e]).T)
+    ssq = y.square().sum(-1)
+    torch.distributed.all_reduce(ssq, group=get_tp_group().device_group)
+    cols = slice(rank * L.HIDDEN // tp, (rank + 1) * L.HIDDEN // tp)
+    scale = moe.experts.routed_experts.expert_output_norm_scale.to(F64)[:, cols]
+    rstd = torch.rsqrt(ssq / L.HIDDEN + moe.eps).unsqueeze(-1)
+    terms = bf16_rne(y * rstd * scale[ids])
+    mine = bf16_rne((terms * weights.unsqueeze(-1)).sum(1))
+    return _gather_last(mine).to(torch.bfloat16), clear
+
+
+def _check_loader(tp: int, rank: int, device) -> None:
+    """The checkpoint rows of two experts through the routed experts' own
+    weight loader: w13 rows `r I / tp ..`, w2 rows `r H / tp ..`, every column,
+    weights and block scales alike."""
+    from vllm.config import set_current_vllm_config
+    from vllm.models.ergo.amd.moe import ErgoMoE
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    vc = M.engine_config(tp, ep=False)
+    with set_current_vllm_config(vc), set_default_torch_dtype(M.BF16), device:
+        moe = ErgoMoE(vc, vc.model_config.hf_config, prefix="loader.feed_forward")
+    routed = moe.experts.routed_experts
+    assert moe.hsplit
+    g = torch.Generator(device=device).manual_seed(0)  # alike on every rank
+    h, i = L.HIDDEN, L.INTER
+    for e in (0, L.EXPERTS - 1):
+        for name, shard, shape in (
+            ("w13_weight", "w1", (i, h // 2)),
+            ("w13_weight_scale", "w1", (i, h // 32)),
+            ("w2_weight", "w2", (h, i // 2)),
+            ("w2_weight_scale", "w2", (h, i // 32)),
+        ):
+            full = torch.randint(
+                0, 256, shape, generator=g, device=device, dtype=torch.uint8
+            )
+            param = getattr(routed, name)
+            assert param.weight_loader(
+                param, full, f"experts.{name}", shard, e, return_success=True
+            )
+            n = shape[0] // tp
+            got = param.data[e].view(torch.uint8)
+            assert torch.equal(got, full[rank * n : (rank + 1) * n]), (name, e)
+
+
+def _check_layer(tp: int, rank: int, device) -> None:
+    from vllm.config import set_current_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm.models.ergo.amd.tp_experts import HsplitExperts
+
+    vc, model, experts = M.build_model(tp, rank, device, ep=False)
+    i = M.MOE_LAYERS[0]
+    moe = model.layers[i].feed_forward
+    fused = moe.experts.routed_experts.quant_method.moe_kernel.fused_experts
+    assert isinstance(fused.hsplit_experts, HsplitExperts)
+    failures = []
+    for s in ROWS:
+        g = torch.Generator(device=device).manual_seed(s)  # alike on every rank
+        x = torch.randn(s, L.HIDDEN, generator=g, device=device).to(M.BF16)
+        with set_current_vllm_config(vc), set_forward_context(None, vc):
+            routed, _ = moe(x)
+        mxfp8 = moe.mxfp8_activations and s * L.TOPK >= MXFP8_MIN_ROUTES
+        want, clear = _reference(x, moe, experts[i], tp, rank, mxfp8)
+        assert M.same_on_every_rank(routed), s
+        c, r = M.cos(routed[clear], want[clear]), M.rel(routed[clear], want[clear])
+        if int((~clear).sum()) > max(1, s // 4) or not (c >= BOUND[0] and r < BOUND[1]):
+            failures.append((s, int((~clear).sum()), c, r))
+    assert not failures, failures
+
+
+def _remote(tp: int):
+    @ray.remote(num_gpus=1, max_calls=1)
+    def worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+        with monkeypatch.context() as m:
+            device = M.init_worker(m, tp_size, pp_size, rank, distributed_init_port)
+            _check_loader(tp_size, rank, device)
+            _check_layer(tp_size, rank, device)
+
+    return worker
+
+
+@pytest.mark.skipif(not M.on_gfx950(), reason="AITER's MXFP4 experts on gfx950")
+@pytest.mark.parametrize("tp", L.SUPPORTED_TPS)
+def test_tp_experts_match_the_reference(monkeypatch: pytest.MonkeyPatch, tp: int):
+    if torch.accelerator.device_count() < tp:
+        pytest.skip(f"needs {tp} GPUs")
+    multi_process_parallel(monkeypatch, tp, 1, _remote(tp))
