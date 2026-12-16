@@ -82,7 +82,12 @@ class CUDAGraphLogging:
             limits.append(
                 f"{mixed_mode.name} prefill graphs up to {max_prefill_tokens} tokens"
             )
-        if decode_mode == CUDAGraphMode.FULL and max_decode_requests:
+        # Shared routines use token-keyed graphs for both batch kinds.
+        if (
+            mode.separate_routine()
+            and decode_mode == CUDAGraphMode.FULL
+            and max_decode_requests
+        ):
             budget = compilation_config.max_decode_cudagraph_capture_tokens
             limits.append(
                 f"FULL decode graphs up to {max_decode_requests} requests"
