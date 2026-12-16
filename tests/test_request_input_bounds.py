@@ -188,6 +188,7 @@ def test_routed_experts_offset_validated_before_engine_submission(offset):
     request = InputProcessor.process_inputs(
         processor, "valid", prompt, params, ("generate",)
     )
+    assert request.sampling_params is not None
     assert (
         request.sampling_params.routed_experts_prompt_start
         == params.routed_experts_prompt_start
@@ -687,10 +688,13 @@ def test_encode_messages_preserves_small_chat_prompt(encoding_module):
         thinking_mode="chat",
     )
 
-    assert prompt == (
+    expected = (
         "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>"
         "Hi<｜end▁of▁sentence｜>Again<｜end▁of▁sentence｜>"
     )
+    if encoding_module is deepseek_v32_encoding:
+        expected += "<｜Assistant｜></think>"
+    assert prompt == expected
 
 
 @pytest.mark.parametrize(

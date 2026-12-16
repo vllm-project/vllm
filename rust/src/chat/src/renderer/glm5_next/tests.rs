@@ -9,9 +9,12 @@ use serde_json::{Value, json};
 use vllm_text::Prompt;
 use vllm_tokenizer::{DynTokenizer, HuggingFaceTokenizer};
 
-use super::writer::{ControlTokenizer, Glm5PromptWriter};
 use super::{Glm5NextChatRenderer, encoding};
 use crate::renderer::hf::{ChatTemplateContentFormatOption, HfChatRenderer, MultimodalRenderInfo};
+use crate::renderer::prompt_writer::{PromptWriter, SpecialTokenizer};
+use crate::renderer::test_utils::{
+    assert_tool_search_keeps_prompt_prefix, loaded_tool_search_request,
+};
 use crate::request::{
     ChatContentPart, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode, ResolvedToolContext,
 };
@@ -298,12 +301,9 @@ fn tool_references_expand_like_existing_hf_renderer() {
     let mut request = tool_request(1);
     request.messages[3] =
         ChatMessage::tool_response(vec![ChatContentPart::tool_reference("lookup")], "call_0");
-    for tools in [
-        &mut request.tool_context.initial_tools,
-        &mut request.tool_context.effective_tools,
-    ] {
-        tools[0].defer_loading = Some(true);
-    }
+    let mut tools = request.listed_tools().to_vec();
+    tools[0].defer_loading = Some(true);
+    request.tool_context = ResolvedToolContext::new(&request.messages, tools, None, true).unwrap();
     for (name, template) in CHECKPOINT_TEMPLATES {
         let prompt = native.render(&request).unwrap().prompt;
         for content_format in [
@@ -324,6 +324,31 @@ fn tool_references_expand_like_existing_hf_renderer() {
             prompt.contains("<tool_response><tools>\n{\"name\": \"lookup\""),
             "{name}: {prompt}"
         );
+    }
+}
+
+/// A tool that a search loaded reaches the template as a deferred tool: it is
+/// not listed up front, and the result's reference expands to its definition,
+/// as the checkpoint templates render a declared deferred tool.
+#[test]
+fn tools_loaded_by_tool_search_expand_like_declared_deferred_tools() {
+    let native = Glm5NextChatRenderer::default();
+    let prompt = assert_tool_search_keeps_prompt_prefix(|request| {
+        native.render(request).unwrap().prompt.into_text().unwrap()
+    });
+    assert!(
+        prompt.contains("<tool_response><tools>\n{\"name\": \"get_weather\""),
+        "{prompt}"
+    );
+
+    let mut declared = loaded_tool_search_request(true);
+    let mut tools = declared.callable_tools().to_vec();
+    tools[1].defer_loading = Some(true);
+    declared.tool_context =
+        ResolvedToolContext::new(&declared.messages, tools, None, true).unwrap();
+    for (name, template) in CHECKPOINT_TEMPLATES {
+        let hf = hf_renderer(template).render(&declared).unwrap().prompt;
+        assert_eq!(prompt, hf.into_text().unwrap(), "{name}");
     }
 }
 
@@ -352,6 +377,140 @@ fn non_object_tool_call_arguments_match_existing_hf_renderer() {
             );
         }
     }
+}
+
+#[test]
+fn developer_messages_match_existing_hf_renderer() {
+    use crate::renderer::MediaPartSource;
+    use crate::request::ChatContentPart;
+    let mut request = ChatRequest {
+        messages: vec![
+            ChatMessage::system("You are a helpful assistant."),
+            ChatMessage::developer("Reply in French.", None),
+            ChatMessage::user("Hi"),
+            ChatMessage::assistant_text("Bonjour !"),
+            ChatMessage::developer("Be brief.", None),
+            ChatMessage::user("Thanks"),
+        ],
+        ..ChatRequest::for_test()
+    };
+    let native = Glm5NextChatRenderer::default().render(&request).unwrap();
+    for (name, template) in CHECKPOINT_TEMPLATES {
+        assert_eq!(
+            native.prompt,
+            hf_renderer(template).render(&request).unwrap().prompt,
+            "{name}"
+        );
+    }
+    expect_test::expect![[r#"
+        [gMASK]<sop><|system|>Reasoning Effort: Max<|system|>You are a helpful assistant.
+
+        Reply in French.<|user|>Hi<|assistant|><think></think>Bonjour !<|system|>Be brief.<|user|>Thanks<|assistant|><think>"#]].assert_eq(&native.prompt.into_text().unwrap());
+
+    // Media after the merged leading turn keeps its message index.
+    request.messages.push(ChatMessage::user(vec![ChatContentPart::image_url(
+        "unused",
+    )]));
+    let native = Glm5NextChatRenderer::default().with_multimodal(true).render(&request).unwrap();
+    let hf = hf_renderer(CHECKPOINT_TEMPLATES[1].1)
+        .with_multimodal(Some(MultimodalRenderInfo {
+            image_token: Some("<|image|>".into()),
+            video_token: Some("<|video|>".into()),
+            audio_token: None,
+        }))
+        .render(&request)
+        .unwrap();
+    assert_eq!(native.prompt, hf.prompt);
+    assert_eq!(
+        native.media_order.unwrap(),
+        vec![MediaPartSource {
+            message_index: 6,
+            content_part_index: 0
+        }]
+    );
+}
+
+#[test]
+fn empty_developer_messages_merge_like_existing_hf_renderer() {
+    let empty = || vec![ChatContentPart::text("")];
+    let conversations = [
+        vec![
+            ChatMessage::system("You are a helpful assistant."),
+            ChatMessage::developer(empty(), None),
+            ChatMessage::user("Hi"),
+        ],
+        vec![
+            ChatMessage::developer(empty(), None),
+            ChatMessage::system("You are a helpful assistant."),
+            ChatMessage::user("Hi"),
+        ],
+    ];
+    for messages in conversations {
+        let request = ChatRequest {
+            messages,
+            ..ChatRequest::for_test()
+        };
+        let native = Glm5NextChatRenderer::default().render(&request).unwrap();
+        for (name, template) in CHECKPOINT_TEMPLATES {
+            assert_eq!(
+                native.prompt,
+                hf_renderer(template).render(&request).unwrap().prompt,
+                "{name}"
+            );
+        }
+        expect_test::expect![[r#"
+            [gMASK]<sop><|system|>Reasoning Effort: Max<|system|>You are a helpful assistant.<|user|>Hi<|assistant|><think>"#]]
+        .assert_eq(&native.prompt.into_text().unwrap());
+    }
+}
+
+#[test]
+fn media_in_merged_leading_turn_keeps_source_indices() {
+    use crate::renderer::MediaPartSource;
+    let request = ChatRequest {
+        messages: vec![
+            ChatMessage::system(vec![
+                ChatContentPart::image_url("unused"),
+                ChatContentPart::text("You are a helpful assistant."),
+            ]),
+            ChatMessage::developer(
+                vec![
+                    ChatContentPart::text("Reply in French."),
+                    ChatContentPart::image_url("unused"),
+                ],
+                None,
+            ),
+            ChatMessage::user("Hi"),
+        ],
+        ..ChatRequest::for_test()
+    };
+    let native = Glm5NextChatRenderer::default().with_multimodal(true).render(&request).unwrap();
+    let hf = hf_renderer(CHECKPOINT_TEMPLATES[1].1)
+        .with_multimodal(Some(MultimodalRenderInfo {
+            image_token: Some("<|image|>".into()),
+            video_token: Some("<|video|>".into()),
+            audio_token: None,
+        }))
+        .render(&request)
+        .unwrap();
+    assert_eq!(native.prompt, hf.prompt);
+    assert_eq!(
+        native.media_order.unwrap(),
+        vec![
+            MediaPartSource {
+                message_index: 0,
+                content_part_index: 0
+            },
+            MediaPartSource {
+                message_index: 1,
+                content_part_index: 1
+            },
+        ]
+    );
+    expect_test::expect![[r#"
+        [gMASK]<sop><|system|>Reasoning Effort: Max<|system|><|begin_of_image|><|image|><|end_of_image|>You are a helpful assistant.
+
+        Reply in French.<|begin_of_image|><|image|><|end_of_image|><|user|>Hi<|assistant|><think>"#]].assert_eq(&native.prompt.into_text().unwrap());
 }
 
 #[test]
@@ -513,7 +672,8 @@ fn fixture_token_ids_decode_to_rendered_prompts() {
     let fixtures: TestCases =
         serde_json::from_str(include_str!("fixtures/test_cases.json")).unwrap();
     for tokenizer in tokenizers(dir.path()) {
-        let control = ControlTokenizer::new(tokenizer.clone()).unwrap();
+        let control =
+            SpecialTokenizer::new(tokenizer.clone(), &encoding::CONTROL_TOKENS, &[]).unwrap();
         for case in fixtures.cases.iter().filter(|case| case.expected.is_some()) {
             let mode = if case.continue_final_message {
                 GenerationPromptMode::ContinueFinalAssistant
@@ -522,7 +682,7 @@ fn fixture_token_ids_decode_to_rendered_prompts() {
             } else {
                 GenerationPromptMode::NoGenerationPrompt
             };
-            let mut out = Glm5PromptWriter::new(Some(&control));
+            let mut out = PromptWriter::new(Some(&control));
             encoding::render_into(
                 &mut out,
                 &case.messages,
