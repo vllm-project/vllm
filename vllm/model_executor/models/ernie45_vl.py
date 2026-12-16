@@ -913,6 +913,7 @@ class Ernie4_5_VLProcessingInfo(BaseProcessingInfo):
         do_resize: bool = True,
         image_processor: BaseImageProcessor,
         mm_kwargs: Mapping[str, object],
+        modality: str | None = None,
     ) -> tuple[ImageSize, int]:
         hf_config = self.get_hf_config()
         vision_config = hf_config.vision_config
@@ -923,7 +924,7 @@ class Ernie4_5_VLProcessingInfo(BaseProcessingInfo):
 
         if do_resize:
             min_pixels, max_pixels = self._get_image_pixel_limits(
-                image_processor, mm_kwargs
+                image_processor, mm_kwargs, modality
             )
             resized_height, resized_width = smart_resize(
                 height=image_height,
@@ -958,6 +959,7 @@ class Ernie4_5_VLProcessingInfo(BaseProcessingInfo):
             image_height=image_height,
             image_processor=image_processor,
             mm_kwargs=mm_kwargs,
+            modality="image",
         )
         return num_image_tokens
 
@@ -976,6 +978,7 @@ class Ernie4_5_VLProcessingInfo(BaseProcessingInfo):
             num_frames=num_frames,
             image_processor=image_processor,
             mm_kwargs=mm_kwargs,
+            modality="video",
         )
         return num_video_tokens
 
@@ -983,6 +986,7 @@ class Ernie4_5_VLProcessingInfo(BaseProcessingInfo):
         self,
         image_processor: BaseImageProcessor,
         mm_kwargs: Mapping[str, object],
+        modality: str | None = "image",
     ) -> tuple[int, int]:
         if self.ctx.model_config.trust_remote_code:
             # The HF Hub processor resizes images with these limits, not with
@@ -990,7 +994,7 @@ class Ernie4_5_VLProcessingInfo(BaseProcessingInfo):
             hf_processor = self.get_hf_processor(**mm_kwargs)
             return hf_processor.image_min_pixels, hf_processor.image_max_pixels
 
-        mm_kwargs = self.ctx.get_merged_mm_kwargs(mm_kwargs)
+        mm_kwargs = self.ctx.get_modality_mm_kwargs(mm_kwargs, modality)
         size = image_processor.size
         if override_size := mm_kwargs.get("size"):
             size = size | override_size
