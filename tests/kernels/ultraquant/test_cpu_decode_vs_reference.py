@@ -161,6 +161,35 @@ def test_decode_in_backend_precision(head_dim):
     )
 
 
+@pytest.mark.parametrize("lens", [[4000], [4000, 700], [3000, 0]])
+def test_decode_kv_split_matches_unsplit(lens):
+    """With fewer (seq, KV head) items than threads each context is split
+    across threads; merging the chunks must reproduce the single pass."""
+    set_random_seed(0x5B17)
+    prev = torch.get_num_threads()
+    torch.set_num_threads(16)
+    try:
+        num_kv_heads, group, head_dim = 2, 3, 128
+        num_q_heads = num_kv_heads * group
+        query = torch.randn(len(lens), num_q_heads, head_dim).bfloat16()
+        key = torch.randn(len(lens), max(lens), num_kv_heads, head_dim)
+        kv_cache, block_table = _build_paged_cache(key, torch.randn_like(key), 32)
+        seq_lens = torch.tensor(lens, dtype=torch.int32)
+        sinks = torch.randn(num_q_heads)
+        outs = []
+        for split in (False, True):
+            out = torch.empty(query.shape, dtype=torch.float32)
+            ops.ultraquant_decode_attention(
+                query, kv_cache, block_table, seq_lens, out, 0.1, sinks, split
+            )
+            outs.append(out)
+    finally:
+        torch.set_num_threads(prev)
+    torch.testing.assert_close(outs[1], outs[0], atol=1e-5, rtol=1e-4)
+    if 0 in lens:
+        assert not outs[1][lens.index(0)].any()
+
+
 def test_decode_reads_strided_query_and_writes_bf16():
     """The backend hands over a view into the fused QKV projection and its
     own bf16 output; neither may change the result beyond bf16 rounding."""

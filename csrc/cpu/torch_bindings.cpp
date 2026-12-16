@@ -446,7 +446,8 @@ void ultraquant_decode_attention(const torch::Tensor& query,
                                  const torch::Tensor& block_table,
                                  const torch::Tensor& seq_lens,
                                  torch::Tensor& out, const double scale,
-                                 const std::optional<torch::Tensor>& sinks);
+                                 const std::optional<torch::Tensor>& sinks,
+                                 const bool enable_kv_split);
 
 void init_cpu_memory_env(std::vector<int64_t> node_ids);
 
@@ -690,7 +691,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def(
       "ultraquant_decode_attention(Tensor query, Tensor kv_cache, "
       "Tensor block_table, Tensor seq_lens, Tensor(a4!) out, float scale, "
-      "Tensor? sinks) -> ()");
+      "Tensor? sinks, bool enable_kv_split) -> ()");
   ops.impl("ultraquant_decode_attention", torch::kCPU,
            &ultraquant_decode_attention);
 

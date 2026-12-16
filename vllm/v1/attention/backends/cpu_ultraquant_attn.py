@@ -544,5 +544,12 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
         output: torch.Tensor,
     ) -> None:
         ops.ultraquant_decode_attention(
-            query, kv_cache, block_table, seq_lens, output, self.scale, self.sinks
+            query,
+            kv_cache,
+            block_table,
+            seq_lens,
+            output,
+            self.scale,
+            self.sinks,
+            envs.VLLM_CPU_ATTN_SPLIT_KV,
         )

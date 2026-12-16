@@ -1086,9 +1086,10 @@ def ultraquant_decode_attention(
     out: torch.Tensor,
     scale: float,
     sinks: torch.Tensor | None,
+    enable_kv_split: bool = True,
 ) -> None:
     torch.ops._C.ultraquant_decode_attention(
-        query, kv_cache, block_table, seq_lens, out, scale, sinks
+        query, kv_cache, block_table, seq_lens, out, scale, sinks, enable_kv_split
     )
 
 

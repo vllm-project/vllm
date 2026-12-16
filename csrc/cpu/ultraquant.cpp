@@ -27,6 +27,8 @@ namespace {
 
 constexpr int kGroupSize = 32;
 constexpr int kUE8M0Bias = 127;
+// Below this many tokens per chunk, the merge costs more than the split saves.
+constexpr int64_t kMinSplitTokens = 512;
 
 // Midpoints between consecutive sorted FP4 levels, ascending. A value's sorted
 // index is the count of midpoints below it; index 7 is zero, and the offset
@@ -502,7 +504,8 @@ void ultraquant_dequant(const torch::Tensor&, const torch::Tensor&,
 void ultraquant_decode_attention(const torch::Tensor&, const torch::Tensor&,
                                  const torch::Tensor&, const torch::Tensor&,
                                  torch::Tensor&, const double,
-                                 const std::optional<torch::Tensor>&) {
+                                 const std::optional<torch::Tensor>&,
+                                 const bool) {
   TORCH_CHECK(false, kNoKernel);
 }
 
@@ -639,7 +642,8 @@ void ultraquant_decode_attention(
     const torch::Tensor& block_table,  // [num_seqs, max_blocks] int32
     const torch::Tensor& seq_lens,     // [num_seqs] int32
     torch::Tensor& out,                // [num_seqs, Hq, D] fp32/bf16
-    const double scale, const std::optional<torch::Tensor>& sinks) {
+    const double scale, const std::optional<torch::Tensor>& sinks,
+    const bool enable_kv_split) {
   TORCH_CHECK_EQ(query.dim(), 3);
   TORCH_CHECK_EQ(kv_cache.dim(), 4);
   TORCH_CHECK(kv_cache.scalar_type() == at::ScalarType::Byte,
@@ -697,10 +701,66 @@ void ultraquant_decode_attention(
   const float* __restrict__ sinkp =
       sinks.has_value() ? sinks_f.data_ptr<float>() : nullptr;
   const float sc = static_cast<float>(scale);
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+
+  // Too few (seq, KV head) items to occupy every thread: split each context
+  // into whole-block chunks and merge their partial softmax states after.
+  const int64_t items = num_seqs * num_kv_heads;
+  const int64_t nthreads = omp_get_max_threads();
+  int64_t max_ctx = 0;
+  for (int64_t s = 0; s < num_seqs; ++s)
+    max_ctx = std::max<int64_t>(max_ctx, slp[s]);
+  int64_t nsplit = 1;
+  if (enable_kv_split && items > 0 && items < nthreads) {
+    const int64_t by_threads = (nthreads + items - 1) / items;
+    const int64_t by_ctx = (max_ctx + kMinSplitTokens - 1) / kMinSplitTokens;
+    nsplit = std::max<int64_t>(1, std::min(by_threads, by_ctx));
+  }
+  // Per row of each partial: acc[head_dim], then m, then l.
+  const int64_t part_row = head_dim + 2;
+  const torch::Tensor part =
+      nsplit > 1 ? torch::empty({items * nsplit * q_per_kv * part_row},
+                                torch::TensorOptions().dtype(at::kFloat))
+                 : torch::Tensor();
+  float* __restrict__ partp = nsplit > 1 ? part.data_ptr<float>() : nullptr;
+
+  auto write_zeros = [&](int64_t out_off) {
+    for (int64_t d = 0; d < q_per_kv * head_dim; ++d) {
+      if (out_is_bf16)
+        outb[out_off + d] = c10::BFloat16(0.0f);
+      else
+        outp[out_off + d] = 0.0f;
+    }
+  };
+
+  auto finalize = [&](float* acc, const float* m, float* l, int64_t h0,
+                      int64_t out_off) {
+    for (int64_t j = 0; j < q_per_kv; ++j) {
+      float* a = acc + j * head_dim;
+      // A sink joins the denominator and the max but contributes no value.
+      if (sinkp != nullptr) {
+        const float m_new = std::max(m[j], sinkp[h0 + j]);
+        const float corr = std::exp(m[j] - m_new);
+        for (int64_t d = 0; d < head_dim; ++d) a[d] *= corr;
+        l[j] = l[j] * corr + std::exp(sinkp[h0 + j] - m_new);
+      }
+      const float inv = l[j] > 0.0f ? 1.0f / l[j] : 0.0f;
+      const int64_t o = out_off + j * head_dim;
+      for (int64_t g = 0; g < lay.num_groups; ++g) {
+        const int64_t gb = g * kGroupSize;
+        for (int64_t i = 0; i < kGroupSize; ++i) {
+          const float v = a[gb + i] * inv;
+          if (out_is_bf16)
+            outb[o + gb + perm_elem(i)] = c10::BFloat16(v);
+          else
+            outp[o + gb + perm_elem(i)] = v;
+        }
+      }
+    }
+  };
 
   #pragma omp parallel
   {
-    const float neg_inf = -std::numeric_limits<float>::infinity();
     std::vector<float> acc(q_per_kv * head_dim);
     std::vector<float> qrow(head_dim);
     std::vector<uint16_t> qbf16(q_per_kv * head_dim);
@@ -710,86 +770,120 @@ void ultraquant_decode_attention(
 
     // Keyed on KV head, not query head: the GQA group shares one slot, so
     // dequantizing per query head would repeat the work q_per_kv times.
-  #pragma omp for collapse(2) schedule(static)
+  #pragma omp for collapse(3) schedule(static)
     for (int64_t s = 0; s < num_seqs; ++s) {
       for (int64_t kvh = 0; kvh < num_kv_heads; ++kvh) {
-        const int64_t ctx = slp[s];
-        const int64_t h0 = kvh * q_per_kv;
-        const int64_t out_off = (s * num_q_heads + h0) * head_dim;
-        if (ctx <= 0) {
-          for (int64_t d = 0; d < q_per_kv * head_dim; ++d) {
-            if (out_is_bf16)
-              outb[out_off + d] = c10::BFloat16(0.0f);
+        for (int64_t p = 0; p < nsplit; ++p) {
+          const int64_t ctx = slp[s];
+          const int64_t h0 = kvh * q_per_kv;
+          const int64_t out_off = (s * num_q_heads + h0) * head_dim;
+          float* prow = nsplit > 1
+                            ? partp + ((s * num_kv_heads + kvh) * nsplit + p) *
+                                          q_per_kv * part_row
+                            : nullptr;
+          const int64_t nblk =
+              (std::max<int64_t>(ctx, 0) + block_size - 1) / block_size;
+          const int64_t per = (nblk + nsplit - 1) / nsplit;
+          const int64_t tok0 = std::min(p * per, nblk) * block_size;
+          const int64_t tok1 = std::min((p + 1) * per * block_size, ctx);
+          if (tok0 >= tok1) {
+            if (nsplit == 1)
+              write_zeros(out_off);
             else
-              outp[out_off + d] = 0.0f;
+              for (int64_t j = 0; j < q_per_kv; ++j)
+                prow[j * part_row + head_dim] = neg_inf;
+            continue;
           }
-          continue;
-        }
 
-        // The format's query treatment, once per KV head: the K rotation,
-        // then FP8 E4M3, laid out in the order the dequant emits.
-        for (int64_t j = 0; j < q_per_kv; ++j) {
-          const int64_t src = s * q_seq_stride + (h0 + j) * q_head_stride;
-          for (int64_t d = 0; d < head_dim; ++d) {
-            if (q_is_bf16) {
-              const uint32_t bits = static_cast<uint32_t>(qbf[src + d]) << 16;
-              std::memcpy(&qrow[d], &bits, sizeof(bits));
-            } else {
-              qrow[d] = qp[src + d];
+          // The format's query treatment, once per KV head: the K rotation,
+          // then FP8 E4M3, laid out in the order the dequant emits.
+          for (int64_t j = 0; j < q_per_kv; ++j) {
+            const int64_t src = s * q_seq_stride + (h0 + j) * q_head_stride;
+            for (int64_t d = 0; d < head_dim; ++d) {
+              if (q_is_bf16) {
+                const uint32_t bits = static_cast<uint32_t>(qbf[src + d]) << 16;
+                std::memcpy(&qrow[d], &bits, sizeof(bits));
+              } else {
+                qrow[d] = qp[src + d];
+              }
+            }
+            fwht(qrow.data(), head_dim);
+            for (int64_t gb = 0; gb < head_dim; gb += kGroupSize) {
+              for (int64_t i = 0; i < kGroupSize; ++i)
+                qbf16[j * head_dim + gb + i] =
+                    e4m3_as_bf16(qrow[gb + perm_elem(i)]);
             }
           }
-          fwht(qrow.data(), head_dim);
-          for (int64_t gb = 0; gb < head_dim; gb += kGroupSize) {
-            for (int64_t i = 0; i < kGroupSize; ++i)
-              qbf16[j * head_dim + gb + i] =
-                  e4m3_as_bf16(qrow[gb + perm_elem(i)]);
+          const uint16_t* qbase = qbf16.data();
+          std::fill(acc.begin(), acc.end(), 0.0f);
+          std::fill(m.begin(), m.end(), neg_inf);
+          std::fill(l.begin(), l.end(), 0.0f);
+
+          // Block at a time: one block for one KV head is block_size * slot
+          // bytes, so the K pass leaves V in L1 for the second pass.
+          for (int64_t base = tok0; base < tok1; base += block_size) {
+            const int64_t ntok = std::min(block_size, tok1 - base);
+            const uint8_t* blk =
+                cache + btp[s * bt_stride + base / block_size] * block_stride +
+                kvh * head_stride;
+
+            qk_dots_block(blk, bsz_stride, lay.k_scales(), qbase, ntok,
+                          q_per_kv, head_dim, sc, logits.data(), block_size);
+
+            apply_block_softmax(logits.data(), prob.data(), acc.data(),
+                                m.data(), l.data(), q_per_kv, ntok, block_size,
+                                head_dim);
+
+            pv_accum_block(blk, bsz_stride, lay.v_codes(), lay.v_scales(),
+                           prob.data(), block_size, ntok, q_per_kv, head_dim,
+                           acc.data());
+          }
+
+          if (nsplit == 1) {
+            finalize(acc.data(), m.data(), l.data(), h0, out_off);
+            continue;
+          }
+          for (int64_t j = 0; j < q_per_kv; ++j) {
+            float* r = prow + j * part_row;
+            std::memcpy(r, acc.data() + j * head_dim, head_dim * sizeof(float));
+            r[head_dim] = m[j];
+            r[head_dim + 1] = l[j];
           }
         }
-        const uint16_t* qbase = qbf16.data();
-        std::fill(acc.begin(), acc.end(), 0.0f);
-        std::fill(m.begin(), m.end(), neg_inf);
-        std::fill(l.begin(), l.end(), 0.0f);
+      }
+    }
 
-        // Block at a time: one block for one KV head is block_size * slot
-        // bytes, so the K pass leaves V in L1 for the second pass.
-        for (int64_t base = 0; base < ctx; base += block_size) {
-          const int64_t ntok = std::min(block_size, ctx - base);
-          const uint8_t* blk =
-              cache + btp[s * bt_stride + base / block_size] * block_stride +
-              kvh * head_stride;
-
-          qk_dots_block(blk, bsz_stride, lay.k_scales(), qbase, ntok, q_per_kv,
-                        head_dim, sc, logits.data(), block_size);
-
-          apply_block_softmax(logits.data(), prob.data(), acc.data(), m.data(),
-                              l.data(), q_per_kv, ntok, block_size, head_dim);
-
-          pv_accum_block(blk, bsz_stride, lay.v_codes(), lay.v_scales(),
-                         prob.data(), block_size, ntok, q_per_kv, head_dim,
-                         acc.data());
-        }
-
-        for (int64_t j = 0; j < q_per_kv; ++j) {
-          float* a = acc.data() + j * head_dim;
-          // A sink joins the denominator and the max but contributes no value.
-          if (sinkp != nullptr) {
-            const float m_new = std::max(m[j], sinkp[h0 + j]);
-            const float corr = std::exp(m[j] - m_new);
-            for (int64_t d = 0; d < head_dim; ++d) a[d] *= corr;
-            l[j] = l[j] * corr + std::exp(sinkp[h0 + j] - m_new);
+    if (nsplit > 1) {
+  #pragma omp for collapse(2) schedule(static)
+      for (int64_t s = 0; s < num_seqs; ++s) {
+        for (int64_t kvh = 0; kvh < num_kv_heads; ++kvh) {
+          const int64_t h0 = kvh * q_per_kv;
+          const int64_t out_off = (s * num_q_heads + h0) * head_dim;
+          if (slp[s] <= 0) {
+            write_zeros(out_off);
+            continue;
           }
-          const float inv = l[j] > 0.0f ? 1.0f / l[j] : 0.0f;
-          const int64_t o = out_off + j * head_dim;
-          for (int64_t g = 0; g < lay.num_groups; ++g) {
-            const int64_t gb = g * kGroupSize;
-            for (int64_t i = 0; i < kGroupSize; ++i) {
-              const float v = a[gb + i] * inv;
-              if (out_is_bf16)
-                outb[o + gb + perm_elem(i)] = c10::BFloat16(v);
-              else
-                outp[o + gb + perm_elem(i)] = v;
+          const float* base =
+              partp + (s * num_kv_heads + kvh) * nsplit * q_per_kv * part_row;
+          std::fill(acc.begin(), acc.end(), 0.0f);
+          for (int64_t j = 0; j < q_per_kv; ++j) {
+            float mx = neg_inf;
+            for (int64_t p = 0; p < nsplit; ++p)
+              mx = std::max(mx, base[(p * q_per_kv + j) * part_row + head_dim]);
+            float* a = acc.data() + j * head_dim;
+            float sum = 0.0f;
+            for (int64_t p = 0; p < nsplit; ++p) {
+              const float* r = base + (p * q_per_kv + j) * part_row;
+              // An empty chunk leaves acc and l unwritten, so skip it.
+              if (r[head_dim] == neg_inf) continue;
+              const float w = std::exp(r[head_dim] - mx);
+              sum += r[head_dim + 1] * w;
+              for (int64_t d = 0; d < head_dim; ++d) a[d] += r[d] * w;
             }
+            m[j] = mx;
+            l[j] = sum;
           }
+          finalize(acc.data(), m.data(), l.data(), h0, out_off);
         }
       }
     }
