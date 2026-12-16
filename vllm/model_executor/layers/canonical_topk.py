@@ -53,6 +53,8 @@ def deterministic_sparse_topk() -> bool:
 
 
 _BLOCK = 2048
+# Blocks summed per step when a block looks up the counts of its row.
+_CHUNK = 256
 # Largest key, above any score's: marks empty slots when taking the minimum.
 _EMPTY_KEY = 2**33
 
@@ -74,7 +76,9 @@ def _key(x):
     return tl.where(bits >= 2147483648, 4294967295 - bits, bits + 2147483648)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize_on_alignment=["row_ends_ptr", "idx_ptr"],
+)
 def _threshold_kernel(
     logits_ptr,
     stride_row,
@@ -88,7 +92,7 @@ def _threshold_kernel(
     EMPTY: tl.constexpr,
 ):
     """Per row: the smallest key among the selected candidates, and their count."""
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)  # row * stride can pass 2**31
     slots = tl.arange(0, K_POW2)
     idx = tl.load(idx_ptr + row * stride_idx + slots, mask=slots < K, other=-1)
     # An index outside the row is an empty slot, so garbage never reaches a load.
@@ -99,7 +103,10 @@ def _threshold_kernel(
     tl.store(num_valid_ptr + row, tl.sum(valid.to(tl.int32), 0))
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["num_blocks"],
+    do_not_specialize_on_alignment=["row_ends_ptr"],
+)
 def _count_kernel(
     logits_ptr,
     stride_row,
@@ -110,7 +117,7 @@ def _count_kernel(
     BLOCK: tl.constexpr,
 ):
     """Per (row, block): candidates above the threshold key and tied with it."""
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)  # row * stride can pass 2**31
     blk = tl.program_id(1)
     cols = blk * BLOCK + tl.arange(0, BLOCK)
     in_row = cols < tl.load(row_ends_ptr + row)
@@ -122,7 +129,10 @@ def _count_kernel(
     tl.store(base + 1, tl.sum((in_row & (key == t)).to(tl.int32), 0))
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["num_blocks"],
+    do_not_specialize_on_alignment=["row_ends_ptr", "out_ptr"],
+)
 def _write_kernel(
     logits_ptr,
     stride_row,
@@ -136,32 +146,40 @@ def _write_kernel(
     K: tl.constexpr,
     K_POW2: tl.constexpr,
     BLOCK: tl.constexpr,
-    NB_POW2: tl.constexpr,
+    CHUNK: tl.constexpr,
 ):
     """Per (row, block): write the kept candidates at their ascending positions."""
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)  # row * stride can pass 2**31
     blk = tl.program_id(1)
     num_valid = tl.load(num_valid_ptr + row)
-    # Counts of the whole row and of the blocks before this one.
-    b = tl.arange(0, NB_POW2)
-    in_range = b < num_blocks
-    row_counts = counts_ptr + row * num_blocks * 2 + b * 2
-    above_b = tl.load(row_counts, mask=in_range, other=0)
-    tied_b = tl.load(row_counts + 1, mask=in_range, other=0)
-    need = num_valid - tl.sum(above_b, 0)
+    # Counts of the whole row and of the blocks before this one, in fixed-size
+    # chunks so the kernel does not specialize on the row width.
+    above_all = 0
+    tied_all = 0
+    above_before = 0
+    tied_before = 0
+    for start in range(0, num_blocks, CHUNK):
+        b = start + tl.arange(0, CHUNK)
+        in_range = b < num_blocks
+        row_counts = counts_ptr + (row * num_blocks + b) * 2
+        above_b = tl.load(row_counts, mask=in_range, other=0)
+        tied_b = tl.load(row_counts + 1, mask=in_range, other=0)
+        above_all += tl.sum(above_b, 0)
+        tied_all += tl.sum(tied_b, 0)
+        before = b < blk
+        above_before += tl.sum(tl.where(before, above_b, 0), 0)
+        tied_before += tl.sum(tl.where(before, tied_b, 0), 0)
+    need = num_valid - above_all
     if blk == 0:
         # The kept candidates fill [0, kept); clear the rest. kept == num_valid
         # for an exact top-k; on other input (e.g. duplicates) no slot keeps it.
-        kept = tl.sum(above_b, 0) + tl.maximum(tl.minimum(need, tl.sum(tied_b, 0)), 0)
+        kept = above_all + tl.maximum(tl.minimum(need, tied_all), 0)
         slots = tl.arange(0, K_POW2)
         tl.store(
             out_ptr + row * stride_out + slots,
             tl.full([K_POW2], -1, tl.int32),
             mask=(slots >= kept) & (slots < K),
         )
-    before = b < blk
-    above_before = tl.sum(tl.where(before, above_b, 0), 0)
-    tied_before = tl.sum(tl.where(before, tied_b, 0), 0)
 
     cols = blk * BLOCK + tl.arange(0, BLOCK)
     in_row = cols < tl.load(row_ends_ptr + row)
@@ -240,5 +258,5 @@ def canonicalize_topk_(
         K=k,
         K_POW2=k_pow2,
         BLOCK=_BLOCK,
-        NB_POW2=triton.next_power_of_2(num_blocks),
+        CHUNK=_CHUNK,
     )

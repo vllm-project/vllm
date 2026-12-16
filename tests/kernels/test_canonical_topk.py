@@ -214,3 +214,19 @@ def test_require_turns_the_canonical_topk_on(monkeypatch: pytest.MonkeyPatch):
     canonical_topk.require_deterministic_sparse_topk("a replication switch")
     assert canonical_topk.deterministic_sparse_topk()
     assert not fused.use_fused_mqa_topk(**eligible)
+
+
+def test_offsets_past_int32():
+    """Rows past element 2**31 of the logits (#67044 review: illegal memory
+    access with 32-bit row offsets), at the shape that hit it."""
+    rows, cols, k = 16400, 131072, 8
+    if torch.accelerator.get_memory_info()[0] < rows * cols * 2 + (1 << 30):
+        pytest.skip("not enough free GPU memory")
+    logits = torch.zeros(rows, cols, dtype=torch.bfloat16, device=DEVICE)
+    picked = torch.tensor([5, 7, 100, 4096, 70000, cols - 1, 11, 13], device=DEVICE)
+    logits[:, picked] = 1.0
+    row_ends = torch.full((rows,), cols, dtype=torch.int32, device=DEVICE)
+    indices = picked.flip(0).to(torch.int32).expand(rows, k).contiguous()
+    canonicalize_topk_(logits, indices, row_ends)
+    expect = picked.sort().values.to(torch.int32).expand(rows, k)
+    assert torch.equal(indices, expect)
