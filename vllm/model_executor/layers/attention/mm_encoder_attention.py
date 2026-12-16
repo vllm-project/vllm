@@ -41,6 +41,7 @@ from vllm.v1.attention.ops.vit_attn_wrappers import (
     vit_aiter_fp8_attn_wrapper,
     vit_flash_attn_wrapper,
     vit_flashinfer_wrapper,
+    vit_rdna_attn_wrapper,
     vit_torch_sdpa_wrapper,
     vit_triton_attn_wrapper,
 )
@@ -49,6 +50,10 @@ if TYPE_CHECKING:
     from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphPaddingLogic
 
 logger = init_logger(__name__)
+
+# Backends whose wrappers plan on the host from the segment lengths: they get
+# cu_seqlens on the CPU from maybe_recompute_cu_seqlens.
+_HOST_CU_SEQLENS_BACKENDS = frozenset({AttentionBackendEnum.ROCM_RDNA_ATTN})
 
 _, _FP8_MAX = get_fp8_min_max()
 _FP8_AMAX_HISTORY_LEN = 16
@@ -279,6 +284,7 @@ class MMEncoderAttention(CustomOp):
                 AttentionBackendEnum.FLASH_ATTN,
                 AttentionBackendEnum.ROCM_AITER_FA,
                 AttentionBackendEnum.TRITON_ATTN,
+                AttentionBackendEnum.ROCM_RDNA_ATTN,
                 AttentionBackendEnum.FLASHINFER,
             )
             and len(cu_seqlens) >= 2
@@ -317,6 +323,12 @@ class MMEncoderAttention(CustomOp):
         device: torch.device,
         fp8_padded_hidden_size: int | None = None,
     ) -> torch.Tensor:
+        """cu_seqlens as the backend's wrapper takes it; pass the result only
+        to MMEncoderAttention.
+
+        Backend-specific: FLASHINFER gets scaled offsets, and
+        `_HOST_CU_SEQLENS_BACKENDS` get a CPU tensor instead of one on `device`.
+        """
         if (oot_class := maybe_get_oot_by_class(cls)) is not cls:
             return oot_class.maybe_recompute_cu_seqlens(  # type: ignore[attr-defined]
                 attn_backend,
@@ -357,6 +369,8 @@ class MMEncoderAttention(CustomOp):
                 )
                 cu_seqlens = np.concatenate([cu_seqlens_qko, cu_seqlens_v])
 
+        if attn_backend in _HOST_CU_SEQLENS_BACKENDS:
+            return torch.tensor(cu_seqlens, device="cpu")
         cu_seqlens = async_tensor_h2d(cu_seqlens, device=device)
         return cu_seqlens
 
@@ -431,6 +445,17 @@ class MMEncoderAttention(CustomOp):
             _get_flashinfer_workspace_buffer()
 
         logger.debug_once(f"Using {self.attn_backend} for MMEncoderAttention.")
+        if self.attn_backend == AttentionBackendEnum.ROCM_RDNA_ATTN:
+            from vllm.v1.attention.ops.rocm_rdna_hip import encoder_unsupported
+
+            why = encoder_unsupported(
+                self.num_heads, self.num_kv_heads, self.head_size, dtype
+            )
+            if why is not None:
+                logger.warning_once(
+                    "ROCM_RDNA_ATTN: MMEncoderAttention runs on TRITON_ATTN (%s).",
+                    why,
+                )
 
         self._init_fp8_state()
 
@@ -735,6 +760,36 @@ class MMEncoderAttention(CustomOp):
             output = output.reshape(bsz, q_len, -1)
         return output
 
+    def _forward_rdna(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """ROCM_RDNA_ATTN's kernels; TRITON_ATTN's for shapes they cannot
+        serve, and TORCH_SDPA's when K and V have their own number of tokens
+        (cross-attention). Input shapes as _forward_triton."""
+        bsz, q_len = query.size()[:2]
+        kv_len = key.size(1)
+        if kv_len != q_len:
+            return self._forward_sdpa(query, key, value, cu_seqlens)
+        is_reshaped = query.dim() != 4
+        query, key, value = self.view_qkv_to_4d(query, key, value, bsz, q_len, kv_len)
+        output = vit_rdna_attn_wrapper(
+            q=query,
+            k=key,
+            v=value,
+            batch_size=bsz,
+            scale=self.scale,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+        )
+        if is_reshaped:
+            output = output.reshape(bsz, q_len, -1)
+        return output
+
     @torch.no_grad()
     def _record_amax_and_update_scales(
         self,
@@ -912,6 +967,8 @@ class MMEncoderAttention(CustomOp):
             return self._forward_triton(
                 query, key, value, cu_seqlens, max_seqlen, sequence_lengths
             )
+        elif self.attn_backend == AttentionBackendEnum.ROCM_RDNA_ATTN:
+            return self._forward_rdna(query, key, value, cu_seqlens, max_seqlen)
         elif self.attn_backend == AttentionBackendEnum.FLASHINFER:
             return self._forward_flashinfer(
                 query, key, value, cu_seqlens, max_seqlen, sequence_lengths

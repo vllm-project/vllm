@@ -11,6 +11,7 @@ latencies by ~7% (see qwen2_5_vl for example usage)
 To use these ops, you must have a recent version of PyTorch installed (>= 2.4.0)
 """
 
+import functools
 from typing import Any
 
 import einops
@@ -21,7 +22,7 @@ from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import async_tensor_h2d, direct_register_custom_op
 
 
 def flash_attn_maxseqlen_wrapper(
@@ -247,6 +248,89 @@ def vit_triton_attn_wrapper(
         cu_seqlens,
         max_seqlen,
         sequence_lengths,
+    )
+
+
+@functools.lru_cache(maxsize=128)
+def _rdna_triton_fallback_inputs(
+    bounds: tuple[int, ...], dtype: torch.dtype, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """cu_seqlens on the device and its launch bound, per list of segments."""
+    max_seqlen = max((b - a for a, b in zip(bounds, bounds[1:])), default=0)
+    return (
+        async_tensor_h2d(list(bounds), device, dtype),
+        torch.tensor(max_seqlen, dtype=torch.int32, device="cpu"),
+    )
+
+
+def rdna_attn_wrapper(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    batch_size: int,
+    scale: float | None = None,
+    cu_seqlens: torch.Tensor | None = None,
+    max_seqlen: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """ROCM_RDNA_ATTN's kernels, else triton_attn_wrapper."""
+    from vllm.v1.attention.ops import rocm_rdna_hip
+
+    # The ROCm platform refuses cudagraph_mm_encoder with this backend: its
+    # launches follow the host's segment lengths, which a graph would replay
+    # unchanged.
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("ROCM_RDNA_ATTN cannot run under CUDA graph capture")
+
+    if scale is None:
+        scale = q.shape[-1] ** -0.5
+    qf, kf, vf = (einops.rearrange(x, "b s ... -> (b s) ...") for x in (q, k, v))
+    bounds: list[int] | None = None
+    if cu_seqlens is not None:
+        # The plan follows the host: MMEncoderAttention.maybe_recompute_cu_seqlens
+        # keeps cu_seqlens on the CPU for this backend, so this reads no GPU
+        # memory; a cu_seqlens on the GPU is read back on every call.
+        with gpu_sync_allowed():
+            bounds = cu_seqlens.tolist()
+    # MMEncoderAttention warns of the shapes without a build when it is built.
+    if rocm_rdna_hip.encoder_unsupported(
+        qf.shape[1], kf.shape[1], qf.shape[2], q.dtype
+    ):
+        if cu_seqlens is not None and bounds is not None:
+            # The device copy and the launch bound, from the host's lengths:
+            # towers pass max_seqlen only to the backends they know take it.
+            device_cu_seqlens, max_seqlen = _rdna_triton_fallback_inputs(
+                tuple(bounds), cu_seqlens.dtype, q.device
+            )
+            if cu_seqlens.is_cpu:
+                cu_seqlens = device_cu_seqlens
+        return triton_attn_wrapper(q, k, v, batch_size, scale, cu_seqlens, max_seqlen)
+    seg_lens = (
+        [q.size(1)] * batch_size
+        if bounds is None
+        else [b - a for a, b in zip(bounds, bounds[1:])]
+    )
+    output = rocm_rdna_hip.encoder_forward(qf, kf, vf, seg_lens, scale)
+    return einops.rearrange(output, "(b s) h d -> b s h d", b=batch_size)
+
+
+direct_register_custom_op(
+    op_name="rdna_attn_wrapper",
+    op_func=rdna_attn_wrapper,
+    fake_impl=triton_attn_wrapper_fake,
+)
+
+
+def vit_rdna_attn_wrapper(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    batch_size: int,
+    scale: float | None = None,
+    cu_seqlens: torch.Tensor | None = None,
+    max_seqlen: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return torch.ops.vllm.rdna_attn_wrapper(
+        q, k, v, batch_size, scale, cu_seqlens, max_seqlen
     )
 
 

@@ -8,15 +8,22 @@ build, with its shape and launch knobs as compile-time constants; those of
 family: gfx1151's (1536 VGPRs a SIMD lane), gfx1150's (1024), which gfx1152
 and gfx1153 also use, and RDNA4's gfx1201's, which gfx1200 also uses.
 `_rocm_C` lists the builds of the current device's tables.
+
+The non-causal prefill builds serve MMEncoderAttention (`encoder_forward`): an
+encoder's segments, each token seeing every key of its segment, in one launch
+on Q, K and V in place.
 """
 
 import contextlib
 import enum
 import functools
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import numpy as np
 import torch
+
+from vllm.utils.torch_utils import async_tensor_h2d
 
 
 class KVLayout(enum.IntEnum):
@@ -310,6 +317,8 @@ PREFILL_CONFIG_FIELDS = (
     "key_waves",
     "max_segments",
     "head_group",
+    "causal",
+    "row_tiles",
 )
 
 
@@ -332,6 +341,10 @@ class PrefillVariant:
     max_segments: int
     head_group: int
     dtype: torch.dtype = torch.float16
+    # 0: every query token sees every key of its sequence; a build of its own.
+    causal: int = 1
+    # 16-row tiles per wave, 1 or (non-causal) 2.
+    row_tiles: int = 1
 
     @property
     def name(self) -> str:
@@ -341,7 +354,9 @@ class PrefillVariant:
     @property
     def block_rows(self) -> int:
         """Query rows per workgroup."""
-        return self.waves // (self.head_dim_split * self.key_waves) * 16
+        return (
+            self.waves // (self.head_dim_split * self.key_waves) * 16 * self.row_tiles
+        )
 
     def scratch_rows(self, device: torch.device) -> int:
         """Most split-KV partial rows a launch may write."""
@@ -365,9 +380,17 @@ def _prefill_builds() -> list[PrefillVariant]:
     ]
 
 
+def has_non_causal_builds(head_size: int, dtype: torch.dtype) -> bool:
+    """Whether _rocm_C carries a non-causal (encoder) build of this head size."""
+    return any(
+        not v.causal and v.head_size == head_size and v.dtype == dtype
+        for v in _prefill_builds()
+    )
+
+
 @functools.cache
 def _prefill_table() -> dict[tuple, list[PrefillVariant]]:
-    """The builds by M per (Hq, Hkv, D, page, window, dtype)."""
+    """The builds by M per (Hq, Hkv, D, page, window, dtype, causal)."""
     table: dict[tuple, list[PrefillVariant]] = {}
     for v in _prefill_builds():
         key = (
@@ -377,6 +400,7 @@ def _prefill_table() -> dict[tuple, list[PrefillVariant]]:
             v.page_size,
             v.window,
             v.dtype,
+            v.causal,
         )
         table.setdefault(key, []).append(v)
     for by_m in table.values():
@@ -391,10 +415,12 @@ def prefill_variants(
     page_size: int,
     window: int,
     dtype: torch.dtype,
+    causal: bool = True,
 ) -> list[PrefillVariant]:
     """Every row of one shape, sorted by M."""
     return _prefill_table().get(
-        (num_q_heads, num_kv_heads, head_size, page_size, window, dtype), []
+        (num_q_heads, num_kv_heads, head_size, page_size, window, dtype, int(causal)),
+        [],
     )
 
 
@@ -407,12 +433,13 @@ def prefill_variant_for(
     window: int,
     dtype: torch.dtype,
     num_tokens: int,
+    causal: bool = True,
 ) -> PrefillVariant | None:
     """The row for num_tokens query tokens, or None."""
     if layout != KVLayout.HND or num_tokens < PREFILL_MIN_M:
         return None
     rows = prefill_variants(
-        num_q_heads, num_kv_heads, head_size, page_size, window, dtype
+        num_q_heads, num_kv_heads, head_size, page_size, window, dtype, causal
     )
     served = [v for v in rows if v.min_query_len <= num_tokens]
     return served[-1] if served else (rows[0] if rows else None)
@@ -434,6 +461,7 @@ PREFILL_BATCH_CONFIG_FIELDS = (
     "min_keys",
     "min_query_len",
     "head_group",
+    "causal",
 )
 # The cells' lower bounds.
 PREFILL_BATCH_MEAN_M = (1, 16, 64, 256, 1024, 4096)
@@ -441,7 +469,10 @@ PREFILL_BATCH_KEYS = (0, 512, 2048, 8192)
 
 
 def prefill_batch_features(
-    query_start_loc: np.ndarray, seq_lens: np.ndarray, window: int
+    query_start_loc: np.ndarray,
+    seq_lens: np.ndarray,
+    window: int,
+    causal: bool = True,
 ) -> tuple[float, float]:
     """(mean query tokens, mean keys per token) of a batch, padding left out."""
     q_lens = np.diff(query_start_loc.astype(np.int64))
@@ -451,7 +482,7 @@ def prefill_batch_features(
     tokens = int(q_lens.sum())
     if not tokens:
         return 0.0, 0.0
-    keys = seq_lens - q_lens + (q_lens + 1) / 2
+    keys = seq_lens - q_lens + (q_lens + 1) / 2 if causal else seq_lens
     if window:
         keys = np.minimum(keys, window)
     return tokens / q_lens.shape[0], float((q_lens * keys).sum() / tokens)
@@ -459,7 +490,7 @@ def prefill_batch_features(
 
 @functools.cache
 def _prefill_batch_table() -> dict[tuple, list[tuple[int, int, int, int]]]:
-    """Per (Hq, Hkv, D, page, window), its cells (min mean M, min keys,
+    """Per (Hq, Hkv, D, page, window, causal), its cells (min mean M, min keys,
     min_query_len, head group)."""
     table: dict[tuple, list[tuple[int, int, int, int]]] = {}
     for f in _built_fields("rdna_prefill_batch_configs", PREFILL_BATCH_CONFIG_FIELDS):
@@ -469,6 +500,7 @@ def _prefill_batch_table() -> dict[tuple, list[tuple[int, int, int, int]]]:
             f["head_size"],
             f["page_size"],
             f["window"],
+            f["causal"],
         )
         table.setdefault(key, []).append(
             (f["min_mean_m"], f["min_keys"], f["min_query_len"], f["head_group"])
@@ -484,10 +516,11 @@ def prefill_batch_cell(
     window: int,
     mean_m: float,
     keys: float,
+    causal: bool = True,
 ) -> tuple[int, int] | None:
     """(min_query_len, head group) of the cell a batch falls in, or None."""
     cells = _prefill_batch_table().get(
-        (num_q_heads, num_kv_heads, head_size, page_size, window)
+        (num_q_heads, num_kv_heads, head_size, page_size, window, int(causal))
     )
     if not cells:
         return None
@@ -509,15 +542,16 @@ def prefill_batch_variant_for(
     dtype: torch.dtype,
     query_start_loc: np.ndarray,
     seq_lens: np.ndarray,
+    causal: bool = True,
 ) -> tuple[PrefillVariant | None, int]:
     """The build and head group for a prefill batch: its cell's, else the
     build of its tokens."""
-    mean_m, keys = prefill_batch_features(query_start_loc, seq_lens, window)
+    mean_m, keys = prefill_batch_features(query_start_loc, seq_lens, window, causal)
     cell = prefill_batch_cell(
-        num_q_heads, num_kv_heads, head_size, page_size, window, mean_m, keys
+        num_q_heads, num_kv_heads, head_size, page_size, window, mean_m, keys, causal
     )
     rows = prefill_variants(
-        num_q_heads, num_kv_heads, head_size, page_size, window, dtype
+        num_q_heads, num_kv_heads, head_size, page_size, window, dtype, causal
     )
     if cell is not None and layout == KVLayout.HND:
         row = next((v for v in rows if v.min_query_len == cell[0]), None)
@@ -533,6 +567,7 @@ def prefill_batch_variant_for(
         window,
         dtype,
         max(tokens, PREFILL_MIN_M),
+        causal,
     )
     return v, 0
 
@@ -560,7 +595,7 @@ def plan_prefill(
         query_start_loc: The batch's query starts.
         seq_lens: Each sequence's length, or an upper bound.
         variant: The build that runs the launch.
-        window: Sliding window in keys, 0 for full causal.
+        window: Sliding window in keys, 0 for full causal (or non-causal).
         target_workgroups: One per SIMD (prefill_target_workgroups).
         head_group: Kv heads to interleave (0: the build's).
 
@@ -582,7 +617,8 @@ def plan_prefill(
     tile = np.repeat(starts + tiles - 1, tiles) - np.arange(seq.shape[0])
     first = tile * rows // g
     last = np.minimum(q_lens[seq] - 1, ((tile + 1) * rows - 1) // g)
-    key_end = context[seq] + last + 1
+    # Non-causal: every token sees its whole sequence.
+    key_end = context[seq] + last + 1 if variant.causal else context[seq] + q_lens[seq]
     key_begin = (
         np.maximum(0, context[seq] + first - window + 1) // key_tile * key_tile
         if window
@@ -660,6 +696,29 @@ class _BuiltinPrefill:
             head_group=head_group,
         )
 
+    def encoder_attn(
+        self,
+        q,
+        k,
+        v,
+        out,
+        *scratch_and_args,
+        plan=None,
+        query_start_loc=None,
+        head_group=0,
+    ):
+        torch.ops._rocm_C.rdna_encoder_attn(
+            self.index,
+            q,
+            k,
+            v,
+            out,
+            *scratch_and_args,
+            plan=plan,
+            query_start_loc=query_start_loc,
+            head_group=head_group,
+        )
+
 
 _prefill_loaded: dict[PrefillVariant, _BuiltinPrefill | None] = {}
 
@@ -688,3 +747,148 @@ def make_prefill_scratch(
             prefill_target_workgroups(device), dtype=torch.int32, device=device
         ),
     )
+
+
+# Per (shape, causal, device): prefill scratch, sized for every build of the
+# shape.
+_PREFILL_SCRATCH: dict[tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def prefill_scratch(
+    shape: tuple,
+    variant: PrefillVariant,
+    device: torch.device,
+    causal: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The scratch of `shape` (prefill_variants' arguments), for `variant`."""
+    key = (shape, causal, device)
+    scratch = _PREFILL_SCRATCH.get(key)
+    if scratch is None or scratch[1].numel() < 2 * variant.scratch_rows(device):
+        scratch = make_prefill_scratch(
+            [*prefill_variants(*shape, causal=causal), variant], device
+        )
+        _PREFILL_SCRATCH[key] = scratch
+    return scratch
+
+
+# ---------------------------------------------------------------- encoder
+
+# The page size of the non-causal builds, which read no pages.
+ENCODER_PAGE_SIZE = 16
+
+
+@functools.cache
+def encoder_unsupported(
+    num_q_heads: int, num_kv_heads: int, head_size: int, dtype: torch.dtype
+) -> str | None:
+    """Why the non-causal builds cannot serve an encoder shape, or None."""
+    if dtype not in (torch.float16, torch.bfloat16):
+        return f"dtype {dtype}"
+    if num_q_heads % num_kv_heads:
+        return "q heads must divide evenly over kv heads"
+    if not prefill_variants(
+        num_q_heads, num_kv_heads, head_size, ENCODER_PAGE_SIZE, 0, dtype, False
+    ):
+        return (
+            f"no non-causal build for {num_q_heads}/{num_kv_heads}/{head_size} {dtype}"
+        )
+    return None
+
+
+class _EncoderLayout(NamedTuple):
+    """How one list of segment lengths runs, on the device."""
+
+    variant: PrefillVariant
+    seq_lens: torch.Tensor
+    # The plan and query starts; None for one segment.
+    plan: torch.Tensor | None
+    query_starts: torch.Tensor | None
+    head_group: int
+    longest: int
+
+
+# A video gives a list per clip shape; the entries are a few small tensors.
+@functools.lru_cache(maxsize=128)
+def _encoder_layout(
+    seg_lens: tuple[int, ...],
+    hq: int,
+    hkv: int,
+    d: int,
+    dtype: torch.dtype,
+    dev: torch.device,
+) -> _EncoderLayout:
+    def to_dev(x: np.ndarray) -> torch.Tensor:
+        return async_tensor_h2d(np.ascontiguousarray(x), dev, torch.int32)
+
+    lens = np.asarray(seg_lens, dtype=np.int64)
+    shape = (hq, hkv, d, ENCODER_PAGE_SIZE)
+    if len(lens) == 1:
+        # The first row also serves fewer than PREFILL_MIN_M tokens.
+        variant = prefill_variant_for(
+            *shape,
+            KVLayout.HND,
+            0,
+            dtype,
+            max(int(lens[0]), PREFILL_MIN_M),
+            causal=False,
+        )
+        assert variant is not None, "encoder_unsupported() checks the builds"
+        return _EncoderLayout(variant, to_dev(lens), None, None, 0, int(lens[0]))
+    starts = np.concatenate([[0], np.cumsum(lens)])
+    variant, head_group = prefill_batch_variant_for(
+        *shape, KVLayout.HND, 0, dtype, starts, lens, causal=False
+    )
+    assert variant is not None, "encoder_unsupported() checks the builds"
+    plan, head_group = plan_prefill(
+        starts, lens, variant, 0, prefill_target_workgroups(dev), head_group
+    )
+    return _EncoderLayout(
+        variant, to_dev(lens), to_dev(plan), to_dev(starts), head_group,
+        int(lens.max()),
+    )  # fmt: skip
+
+
+def _in_place(x: torch.Tensor) -> torch.Tensor:
+    """x, or a copy with each token's heads contiguous."""
+    return x if x.stride(2) == 1 and x.stride(1) == x.shape[2] else x.contiguous()
+
+
+def encoder_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    seg_lens: list[int],
+    scale: float,
+) -> torch.Tensor:
+    """Attention of each segment's tokens over its keys, no mask.
+
+    Args:
+        q: (tokens, Hq, D), the segments one after the other.
+        k: (tokens, Hkv, D).
+        v: (tokens, Hkv, D).
+        seg_lens: Each segment's tokens, on the host.
+        scale: Softmax scale.
+
+    Returns:
+        (tokens, Hq, D). `encoder_unsupported` must have returned None.
+
+    """
+    dev, dtype = q.device, q.dtype
+    out = torch.empty(q.shape, dtype=dtype, device=dev)
+    if not seg_lens:
+        return out
+    hq, d, hkv = q.shape[1], q.shape[2], k.shape[1]
+    lay = _encoder_layout(tuple(seg_lens), hq, hkv, d, dtype, dev)
+    q, k, v = _in_place(q), _in_place(k), _in_place(v)
+    prefill = load_prefill(lay.variant)
+    assert prefill is not None
+    scratch = prefill_scratch(
+        (hq, hkv, d, ENCODER_PAGE_SIZE, 0, dtype), lay.variant, dev, causal=False
+    )
+    if lay.plan is None or lay.plan.shape[0]:
+        prefill.encoder_attn(
+            q, k, v, out, *scratch, lay.seq_lens, lay.longest, scale,
+            plan=lay.plan, query_start_loc=lay.query_starts,
+            head_group=lay.head_group,
+        )  # fmt: skip
+    return out

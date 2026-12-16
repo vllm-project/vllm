@@ -926,12 +926,37 @@ class RocmPlatform(Platform):
 
     @classmethod
     def get_supported_vit_attn_backends(cls) -> list["AttentionBackendEnum"]:
-        return [
+        backends = [
             AttentionBackendEnum.FLASH_ATTN,
             AttentionBackendEnum.ROCM_AITER_FA,
             AttentionBackendEnum.TRITON_ATTN,
             AttentionBackendEnum.TORCH_SDPA,
         ]
+        # The RDNA kernels: the default on gfx115x (get_vit_attn_backend), on
+        # request on RDNA4. Calls they cannot serve run on TRITON_ATTN.
+        # gfx1152 and gfx1153 share gfx1150's tables and gfx1200 gfx1201's,
+        # but they are not tested yet.
+        if on_gfx115x() or on_rdna4():
+            backends.append(AttentionBackendEnum.ROCM_RDNA_ATTN)
+        return backends
+
+    @classmethod
+    def _rdna_vit_attn_by_default(cls, head_size: int, dtype: torch.dtype) -> bool:
+        """ROCM_RDNA_ATTN serves the encoder by default on gfx115x when it has
+        builds for the head size, unless encoder CUDA graphs are on (its
+        launches follow the host's segment lengths)."""
+        if not on_gfx115x():
+            return False
+        from vllm.config import get_current_vllm_config_or_none
+        from vllm.v1.attention.ops.rocm_rdna_hip import has_non_causal_builds
+
+        vllm_config = get_current_vllm_config_or_none()
+        if (
+            vllm_config is not None
+            and vllm_config.compilation_config.cudagraph_mm_encoder
+        ):
+            return False
+        return has_non_causal_builds(head_size, dtype)
 
     @classmethod
     def get_vit_attn_backend(
@@ -959,6 +984,10 @@ class RocmPlatform(Platform):
         ):
             logger.debug_once("Using AITER Flash Attention backend for ViT model.")
             return AttentionBackendEnum.ROCM_AITER_FA
+
+        if cls._rdna_vit_attn_by_default(head_size, dtype):
+            logger.debug_once("Using ROCM_RDNA_ATTN backend for ViT model.")
+            return AttentionBackendEnum.ROCM_RDNA_ATTN
 
         if (
             (on_cdna() or on_gfx1x())
@@ -1198,6 +1227,20 @@ class RocmPlatform(Platform):
                 "with multimodal-bidirectional attention."
             )
             scheduler_config.disable_chunked_mm_input = True
+
+        if (
+            model_config is not None
+            and model_config.multimodal_config is not None
+            and model_config.multimodal_config.mm_encoder_attn_backend
+            == AttentionBackendEnum.ROCM_RDNA_ATTN
+            and compilation_config.cudagraph_mm_encoder
+        ):
+            raise ValueError(
+                "--mm-encoder-attn-backend ROCM_RDNA_ATTN is incompatible with "
+                "cudagraph_mm_encoder=True: its kernels are planned on the host "
+                "from each call's segment lengths, which a CUDA graph would "
+                "replay unchanged. Please disable one of them."
+            )
 
         _maybe_default_dsv4_mxfp4_indexer(vllm_config)
 
