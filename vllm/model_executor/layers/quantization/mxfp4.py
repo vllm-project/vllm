@@ -549,13 +549,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
     _allow_pre_processed_weights = True
 
-    @property
-    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        return (
-            self._allow_pre_processed_weights
-            and self.mxfp4_backend in _PRE_PROCESSED_MXFP4_MOE_BACKENDS
-        )
-
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe)
         self.weight_dtype = "mxfp4"
@@ -563,6 +556,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.activation_key = _resolve_activation_key(activation_key)
         self.is_k3_situ_aiter = False
         self.mxfp4_backend, self.experts_cls = self._select_backend()
+        self.supports_pre_processed_weights = (
+            self._allow_pre_processed_weights
+            and self.mxfp4_backend in _PRE_PROCESSED_MXFP4_MOE_BACKENDS
+        )
         if self.mxfp4_backend == Mxfp4MoeBackend.HUMMING:
             # Experts trained against quantized activations run on them when
             # the checkpoint declares none.
