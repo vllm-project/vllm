@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Sequence
 
 import torch
 import torch.distributed as dist
@@ -9,6 +10,7 @@ from torch.distributed import ProcessGroup
 import vllm.envs as envs
 from vllm.logger import init_logger
 
+from ..utils import StatelessProcessGroup
 from .base_device_communicator import DeviceCommunicatorBase
 
 logger = init_logger(__name__)
@@ -18,6 +20,24 @@ logger = init_logger(__name__)
 _BATCH_INVARIANT_GATHER_MAX_BYTES = 4 * 1024 * 1024
 
 
+def batch_send_recv(
+    group: ProcessGroup, ops: Sequence[tuple[bool, torch.Tensor, int]]
+) -> None:
+    """Coalesced device P2P; each op is (is_send, tensor, group-local peer).
+
+    Same as `torch.distributed.batch_isend_irecv`, but also works on stateless
+    process groups, which `torch.distributed.P2POp` rejects because they are
+    not in torch.distributed's group table.
+    """
+    if not ops:
+        return
+    device = ops[0][1].device
+    group._start_coalescing(device)
+    for is_send, tensor, peer in ops:
+        (group.send if is_send else group.recv)([tensor], peer, 0)
+    group._end_coalescing(device).wait()
+
+
 class XpuCommunicator(DeviceCommunicatorBase):
     def __init__(
         self,
@@ -25,10 +45,19 @@ class XpuCommunicator(DeviceCommunicatorBase):
         device: torch.device | None = None,
         device_group: ProcessGroup | None = None,
         unique_name: str = "",
+        global_ranks: list[int] | None = None,
+        global_world_size: int | None = None,
+        tcp_store_group: StatelessProcessGroup | None = None,
         use_all2all: bool = False,
     ):
         super().__init__(
-            cpu_group, device, device_group, unique_name, use_all2all=use_all2all
+            cpu_group,
+            device,
+            device_group,
+            unique_name,
+            global_ranks,
+            global_world_size,
+            use_all2all=use_all2all,
         )
         self.ca_comm: None = None
         if self.use_all2all:
@@ -47,7 +76,9 @@ class XpuCommunicator(DeviceCommunicatorBase):
             elif self.all2all_backend == "mooncake_ep":
                 from .mooncake_ep import MooncakeEPAll2AllManager
 
-                self.all2all_manager = MooncakeEPAll2AllManager(self.cpu_group)
+                self.all2all_manager = MooncakeEPAll2AllManager(
+                    self.cpu_group, tcp_store_group
+                )
                 logger.info("Using Mooncake EP manager on XPU device.")
 
             else:  # type: ignore[has-type]
@@ -363,6 +394,14 @@ class XpuCommunicator(DeviceCommunicatorBase):
 
     def broadcast(self, input_: torch.Tensor, src: int = 0) -> None:
         dist.broadcast(input_, src=src, group=self.device_group)
+
+    def batch_isend_irecv(self, p2p_ops: list):
+        # Elastic EP weight transfer passes ops that carry only op, tensor and a
+        # group-local peer, on a possibly stateless device group.
+        batch_send_recv(
+            self.device_group,
+            [(op.op is dist.isend, op.tensor, op.group_peer) for op in p2p_ops],
+        )
 
     def dispatch_router_logits(
         self,

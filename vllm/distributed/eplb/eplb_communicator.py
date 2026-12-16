@@ -291,9 +291,11 @@ class TorchDistXCCLStagedEplbCommunicator(EplbCommunicator):
         self,
         ep_group: ProcessGroup,
         stream: torch.Stream | None = None,
+        stateless: bool = False,
     ) -> None:
         self._ep_group = ep_group
         self._stream = stream
+        self._stateless = stateless
         self._ops: list[tuple[str, torch.Tensor, int]] = []
         self._log_initialized()
 
@@ -317,6 +319,19 @@ class TorchDistXCCLStagedEplbCommunicator(EplbCommunicator):
 
     def execute(self) -> None:
         if not self._ops:
+            return
+
+        if self._stateless:
+            # Elastic EP groups are not in torch.distributed's group table, so
+            # P2POp rejects them.
+            from vllm.distributed.device_communicators.xpu_communicator import (
+                batch_send_recv,
+            )
+
+            ops = [(op == "send", tensor, peer) for op, tensor, peer in self._ops]
+            self._ops.clear()
+            with device_stream(self._stream):
+                batch_send_recv(self._ep_group, ops)
             return
 
         p2p_ops: list[P2POp] = []
@@ -985,6 +1000,8 @@ def create_eplb_communicator(
             ) from exc
 
     is_stateless = isinstance(group_coordinator, StatelessGroupCoordinator)
+    if is_stateless and backend == "torch_xccl":
+        return TorchDistXCCLStagedEplbCommunicator(ep_group=torch_group, stateless=True)
     if is_stateless and backend != "nixl":
         if backend not in ("torch_nccl", "pynccl"):
             raise ValueError(
