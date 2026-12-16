@@ -8,6 +8,7 @@ import os
 import pickle
 import secrets
 import shutil
+import stat
 import sys
 import threading
 import time
@@ -287,20 +288,42 @@ def _unlink_overflow_shm(shm_name: str) -> None:
         resource_tracker.unregister("/" + shm_name, "shared_memory")
 
 
-def _cleanup_overflow_shms(overflow_shms: dict[int, str]) -> None:
-    while overflow_shms:
-        _unlink_overflow_shm(overflow_shms.popitem()[1])
+def _cleanup_overflow_shms(overflow_shms: dict[int, str], lock: threading.Lock) -> None:
+    with lock:
+        names = list(overflow_shms.values())
+        overflow_shms.clear()
+    for shm_name in names:
+        _unlink_overflow_shm(shm_name)
+
+
+def _uncommitted_shm_bytes(shm_path: str = SHM_PATH) -> int:
+    """Bytes promised by sparse regular files in `shm_path` (e.g.
+    `ShmRingBuffer` / `ShmTensorArena`) not yet backed by tmpfs pages."""
+    uncommitted = 0
+    with os.scandir(shm_path) as entries:
+        for entry in entries:
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                uncommitted += max(0, st.st_size - st.st_blocks * 512)
+    return uncommitted
 
 
 def _write_overflow_shm(
     all_buffers: list["SizedBuffer"],
     payload_bytes: int,
+    max_chunk_bytes: int,
 ) -> str | None:
     if sys.platform != "linux" or payload_bytes < _OVERFLOW_SHM_MIN_BYTES:
         return None
     shm_name = f"vllm_mq_{os.getpid()}_{secrets.token_hex(8)}"
+    if 2 + len(shm_name) > max_chunk_bytes or len(shm_name) > 255:
+        return None
     try:
-        if shutil.disk_usage(SHM_PATH).free < payload_bytes:
+        free_bytes = shutil.disk_usage(SHM_PATH).free - _uncommitted_shm_bytes(SHM_PATH)
+        if free_bytes < payload_bytes:
             return None
         iov: list[SizedBuffer] = [to_bytes_big(len(all_buffers), 2)]
         for buf in all_buffers:
@@ -681,7 +704,10 @@ class MessageQueue:
         self._is_remote_reader = False
         self._pending_overflow = False
         self._overflow_shms: dict[int, str] = {}
-        weakref.finalize(self, _cleanup_overflow_shms, self._overflow_shms)
+        self._overflow_lock = threading.Lock()
+        weakref.finalize(
+            self, _cleanup_overflow_shms, self._overflow_shms, self._overflow_lock
+        )
 
         self.handle = Handle(
             local_reader_ranks=local_reader_ranks,
@@ -830,14 +856,16 @@ class MessageQueue:
     def _reclaim_overflow_shms(self) -> None:
         if not self._overflow_shms or self.buffer is None:
             return
-        memory_fence()
-        for slot_idx in list(self._overflow_shms):
-            with self.buffer.get_metadata(slot_idx) as metadata_buffer:
-                if (
-                    metadata_buffer[0]
-                    and sum(metadata_buffer[1:]) == self.buffer.n_reader
-                ):
-                    _unlink_overflow_shm(self._overflow_shms.pop(slot_idx))
+        to_unlink: list[str] = []
+        with self._overflow_lock:
+            for slot_idx in list(self._overflow_shms):
+                with self.buffer.get_metadata(slot_idx) as metadata_buffer:
+                    if metadata_buffer[0]:
+                        memory_fence()
+                        if sum(metadata_buffer[1:]) == self.buffer.n_reader:
+                            to_unlink.append(self._overflow_shms.pop(slot_idx))
+        for shm_name in to_unlink:
+            _unlink_overflow_shm(shm_name)
 
     @contextmanager
     def acquire_write(self, timeout: float | None = None):
@@ -884,8 +912,11 @@ class MessageQueue:
 
                 # mark the block as not written
                 metadata_buffer[0] = 0
-                if shm_name := self._overflow_shms.pop(self.current_idx, None):
-                    _unlink_overflow_shm(shm_name)
+                if self._overflow_shms:
+                    with self._overflow_lock:
+                        shm_name = self._overflow_shms.pop(self.current_idx, None)
+                    if shm_name is not None:
+                        _unlink_overflow_shm(shm_name)
                 # let caller write to the buffer
                 with self.buffer.get_data(self.current_idx) as buf:
                     yield buf
@@ -1115,13 +1146,17 @@ class MessageQueue:
             if payload_bytes >= self.buffer.max_chunk_bytes:
                 shm_name: str | None = None
                 with self.acquire_write(timeout) as buf:
-                    shm_name = _write_overflow_shm(all_buffers, payload_bytes)
+                    if self.n_local_reader > 1:
+                        shm_name = _write_overflow_shm(
+                            all_buffers, payload_bytes, self.buffer.max_chunk_bytes
+                        )
                     if shm_name is not None:
                         name_bytes = shm_name.encode("ascii")
                         buf[0] = _MSG_OVERFLOW_SHM
                         buf[1] = len(name_bytes)
                         buf[2 : 2 + len(name_bytes)] = name_bytes
-                        self._overflow_shms[self.current_idx] = shm_name
+                        with self._overflow_lock:
+                            self._overflow_shms[self.current_idx] = shm_name
                     else:
                         buf[0] = _MSG_OVERFLOW_ZMQ
                 if shm_name is None:
@@ -1158,15 +1193,23 @@ class MessageQueue:
             if self.tensor_arena is not None:
                 self.tensor_arena.flush_releases()
             if not self._pending_overflow:
+                overflow_shm: str | None = None
+                slot_idx = self.current_idx
                 with self.acquire_read(timeout, indefinite) as buf:
                     msg_type = buf[0]
                     if msg_type == _MSG_INLINE:
                         obj = _unpack_buffers(buf, offset=1)
                     elif msg_type == _MSG_OVERFLOW_SHM:
-                        shm_name = bytes(buf[2 : 2 + buf[1]]).decode("ascii")
-                        obj = _read_overflow_shm(shm_name)
+                        overflow_shm = bytes(buf[2 : 2 + buf[1]]).decode("ascii")
+                        obj = _read_overflow_shm(overflow_shm)
                     else:
                         self._pending_overflow = True
+                if overflow_shm is not None:
+                    assert self.buffer is not None
+                    with self.buffer.get_metadata(slot_idx) as metadata_buffer:
+                        if sum(metadata_buffer[1:]) == self.buffer.n_reader:
+                            with suppress(FileNotFoundError):
+                                os.unlink(os.path.join(SHM_PATH, overflow_shm))
             if self._pending_overflow:
                 obj = MessageQueue.recv(self.local_socket, timeout)
                 self._pending_overflow = False
