@@ -76,7 +76,8 @@ steps:
       source_file_dependencies:
       - vllm/models/hy_v4/
       - vllm/models/glm5next/amd/sparse_indexer.py
-      - vllm/models/glm5next/common/sparse_indexer.py
+      - vllm/models/glm5next/common/attention.py
+      - vllm/models/glm5next/common/model.py
       - vllm/config/
       - vllm/v1/worker/
       - vllm/v1/attention/ops/
