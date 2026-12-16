@@ -4,7 +4,7 @@ meta:
   provider: "MiniMax"
   description: "MiniMax M3.1-Flash vision-language MoE (~428B total / 23B active) with MSA sparse attention throughout and a built-in DSpark draft; quantization-aware trained, MXFP8 dense layers and NVFP4 experts. Served TP4 on NVIDIA Blackwell or AMD MI355X, prefill/decode disaggregated as TP4 + TP4 on MI355X or DEP2 + DEP4 on GB200/GB300, and TP8 on NVIDIA Hopper."
   date_added: 2026-10-23
-  date_updated: 2026-12-04
+  date_updated: 2026-12-09
   tasks:
     - text
     - multimodal
@@ -408,6 +408,9 @@ strategy_overrides:
           extra_env:
             CUDA_VISIBLE_DEVICES: "0,1,2,3"
             VLLM_KV_CACHE_LAYOUT: "BLHNC"
+
+kv_offload_support:
+  umbp: verified
 
 presets:
   # GB300 AgentX under Dynamo: aggregated TP4 workers, and DEP4 prefill
@@ -1573,6 +1576,207 @@ presets:
       | 16 | 529 / 367 | 29,734 | 0.12 s |
       | 32 | 395 / 245 | 63,707 | 0.16 s |
       | 64 | 166 / 114 | 113,237 | 0.19 s |
+
+  mi355x_agentx_umbp_ssd:
+    label: AgentX TP4 UMBP SSD
+    hardware: mi355x
+    strategy: single_node_tp
+    variants:
+      - mxfp4
+    workload: Agentic (InferenceX AgentX)
+    description: TP4 with a 64 GB UMBP DRAM pool and 2 TB lazy or 6 TB eager SSD offloading.
+    source:
+      label: 'InferenceX #5474'
+      href: https://github.com/SemiAnalysisAI/InferenceX/pull/5474
+      key: minimaxm31flash-fp4-mi355x-vllm-agentic-dspark-umbp-ssd
+      revision: c3ca8842bb8db120837f74f1311ef7b6075b7220
+    image: vllm/vllm-openai-rocm:m31flash-dda6553@sha256:83e2de6ab5fe7b72d2c1e16ffb27f7e0a2c36737271c9219b4f79058c2988d7d
+    tp: 4
+    select:
+      kv_offload: umbp
+      features:
+        text_only: true
+        spec_decoding: true
+    args:
+      - '--served-model-name'
+      - amd/MiniMax-M3.1-Flash-Quark-MXFP4
+      - '--trust-remote-code'
+      - '--reasoning-parser'
+      - minimax_m3
+      - '--tool-call-parser'
+      - minimax_m3
+      - '--enable-auto-tool-choice'
+      - '--attention-config'
+      - '{"indexer_kv_dtype":"nvfp4","indexer_decode_cp":true}'
+      - '--enable-prefix-caching'
+      - '--max-model-len'
+      - '1048576'
+      - '--max-num-batched-tokens'
+      - '32768'
+      - '--enable-dbo'
+      - '--dbo-prefill-token-threshold'
+      - '16384'
+      - '--dbo-decode-token-threshold'
+      - '32768'
+      - '--compilation-config'
+      - '{"max_cudagraph_capture_size":2048}'
+      - '--renderer-num-workers'
+      - '8'
+      - '--enable-batch-sharded-sampling'
+      - '--enable-prompt-tokens-details'
+      - '--disable-uvicorn-access-log'
+    env:
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      VLLM_USE_BREAKABLE_CUDAGRAPH: '1'
+      DEBUG_HIP_DYNAMIC_QUEUES: '0'
+      DEBUG_HIP_IGNORE_STREAM_PRIORITY: '0'
+      PYTHONHASHSEED: '0'
+      PYTHONNOUSERSITE: '1'
+      PYTHONUNBUFFERED: '1'
+      VLLM_ENGINE_READY_TIMEOUT_S: '7200'
+      VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '900'
+      VLLM_KV_CACHE_LAYOUT: BLHNC
+    json_args:
+      '--speculative-config':
+        num_speculative_tokens: 3
+        rejection_sample_method: block
+      '--kv-transfer-config':
+        kv_connector: UMBPStoreConnector
+        kv_role: kv_both
+        kv_load_failure_policy: recompute
+        kv_connector_extra_config:
+          mode: standalone
+          endpoint: unix:///dev/shm/umbp/standalone.grpc.sock
+          lazy_offload: true
+          lookup_async: true
+          load_async: true
+          lazy_recheck_async: true
+    companion_overrides:
+      kv_offload:umbp:
+        description: >-
+          SSD-tiered UMBP server for this lane: a 64 GB DRAM pool over local NVMe.
+          Run it inside the preset's pinned image with all node GPUs, --ipc=host,
+          the NVMe filesystem mounted and --ulimit memlock=-1:-1; wait for
+          `[StandaloneServer] listening` before starting vllm serve.
+        env:
+          UMBP_DRAM_CAPACITY: '64000000000'
+          UMBP_SSD_EVICTED_TRACK_KEYS: '2000000'
+          SSD_BYTES: '2000000000000'
+          STAGING_SLOTS: '262144'
+          SSD_ROOT: /mnt/nvme/umbp
+          SHARD_COUNT: '8'
+          SOCKET_DIR: /dev/shm/umbp
+        command: |
+          # SSD_ROOT must be a dedicated directory on local NVMe (not tmpfs); SSD_BYTES
+          # is the total across all shards. Remove only this run's cache.* directory
+          # after both processes stop.
+          set -eo pipefail
+          mkdir -p "$SSD_ROOT" "$SOCKET_DIR"
+          test "$(df -T "$SSD_ROOT" | awk 'NR==2 {print $2}')" != tmpfs
+          test "$(df -B1 --output=avail "$SSD_ROOT" | tail -1)" -ge "$SSD_BYTES"
+          CACHE_DIR=$(mktemp -d "$SSD_ROOT/cache.XXXXXXXX")
+          SHARDS=""
+          for ((i=0; i<SHARD_COUNT; i++)); do
+            mkdir -p "$CACHE_DIR/s$i"
+            SHARDS+="${SHARDS:+,}$CACHE_DIR/s$i"
+          done
+          printf '{"backends":{"dram":{"type":"dram","capacity":"%sB"},"ssd":{"type":"ssd","capacity":"%sB","path":"%s","staging_slots":%s}},"tiers":[{"name":"hot","backends":{"dram":1},"offload_to":["ssd"],"offload_trigger":"on_evict","high_watermark":0.95,"low_watermark":0.9},{"name":"cold","backends":{"ssd":1},"high_watermark":0.95,"low_watermark":0.9}]}' \
+            "$UMBP_DRAM_CAPACITY" "$SSD_BYTES" "$SHARDS" "$STAGING_SLOTS" > "$SOCKET_DIR/policy.json"
+          export UMBP_BACKEND_POLICY="$SOCKET_DIR/policy.json"
+          export UMBP_STANDALONE_ADDRESS="unix://$SOCKET_DIR/standalone.grpc.sock"
+          export UMBP_DRAM_USE_HUGEPAGES=0 UMBP_SSD_ENABLED=0
+          export UMBP_EMBEDDED_DRAM_PAGE_SIZE=65536 UMBP_DISTRIBUTED_DRAM_PAGE_SIZE=65536
+          export UMBP_SSD_SEGMENT_SIZE=67108864 UMBP_SSD_DURABILITY=relaxed UMBP_SSD_DIRECT_IO=1 UMBP_SSD_VERIFY_CRC=1
+          export UMBP_DISTRIBUTED_CACHE_REMOTE_FETCHES=0 UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH=0 MORI_UMBP_LOG_LEVEL=INFO
+          MORI_DIR=$(python3 -c 'import mori, os; print(os.path.dirname(mori.__file__))')
+          export LD_LIBRARY_PATH="$MORI_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          "$MORI_DIR/umbp_standalone_server" "$UMBP_STANDALONE_ADDRESS"
+    points:
+      c32_2tb:
+        label: 32 (2 TB, lazy)
+        concurrency: 32
+        args:
+          - '--gpu-memory-utilization'
+          - '0.85'
+          - '--max-num-seqs'
+          - '64'
+        env:
+          UMBP_COALESCE_RANGES: '1'
+        json_args:
+          '--speculative-config':
+            num_speculative_tokens: 7
+      c64_2tb:
+        label: 64 (2 TB, lazy)
+        concurrency: 64
+        args:
+          - '--gpu-memory-utilization'
+          - '0.9'
+          - '--max-num-seqs'
+          - '128'
+        env:
+          UMBP_COALESCE_RANGES: '1'
+      c96_2tb:
+        label: 96 (2 TB, lazy)
+        concurrency: 96
+        args:
+          - '--gpu-memory-utilization'
+          - '0.9'
+          - '--max-num-seqs'
+          - '192'
+          - '--compilation-config'
+          - >-
+            {"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256,272,288,304,320,336,352,368,384,400,416,432,448,464,480,496,512],"decode_cudagraph_capture_request_sizes":[1,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128]}
+        env:
+          UMBP_COALESCE_RANGES: '1'
+          UMBP_TORCH_CAP_RESERVE_GIB: '4'
+        companion_overrides:
+          kv_offload:umbp:
+            env:
+              STAGING_SLOTS: '1048576'
+      c96_6tb:
+        label: 96 (6 TB, eager)
+        concurrency: 96
+        args:
+          - '--max-num-seqs'
+          - '192'
+          - '--gpu-memory-utilization'
+          - '0.9'
+          - '--compilation-config'
+          - >-
+            {"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256,272,288,304,320,336,352,368,384,400,416,432,448,464,480,496,512],"decode_cudagraph_capture_request_sizes":[1,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128]}
+        json_args:
+          '--kv-transfer-config':
+            kv_connector_extra_config:
+              lazy_offload: false
+              lazy_recheck_async: null
+        companion_overrides:
+          kv_offload:umbp:
+            env:
+              SSD_BYTES: '6000000000000'
+              STAGING_SLOTS: '1048576'
+              UMBP_SSD_EVICTED_TRACK_KEYS: null
+    runbook: |
+      These points passed the [InferenceX sweep](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/48256787494).
+      The pinned image includes the UMBP allocator-cap fix and its ROCm memory-query dependency.
+      The memory-utilization limits reserve headroom for this image's offload and graph allocations.
+      Serving uses real DSpark block verification; the throughput sweep used golden acceptance.
+
+      The points are measured examples, not a concurrency restriction. Pool capacity and staging size
+      are independent server parameters; lazy/eager mode is an engine parameter in `--kv-transfer-config`.
+      All measured points use a shared 64 GB DRAM pool and 64 KiB pages. Staging memory is additional
+      pinned host memory, and SSD capacity is the total across all shard directories.
+
+      | Point | SSD bytes | Staging slots | Staging memory | Offload |
+      | --- | ---: | ---: | ---: | --- |
+      | c32_2tb / c64_2tb | 2000000000000 | 262144 | 16 GiB | lazy |
+      | c96_2tb | 2000000000000 | 1048576 | 64 GiB | lazy |
+      | c96_6tb | 6000000000000 | 1048576 | 64 GiB | eager |
+
+      Each point's UMBP Server tab sets these values. The measured lazy runs exported
+      `UMBP_SSD_EVICTED_TRACK_KEYS=2000000` and the eager run left it unset; it controls evicted-key
+      tracking, not the engine's lazy/eager mode. `UMBP_SSD_ENABLED=0` disables the legacy SSD setup;
+      the backend policy enables the SSD tier. The cache uses relaxed durability, so start each run
+      in a fresh `cache.*` directory, as the server tab does.
 
   # MI355X AgentX 1P2D: one TP4 prefill engine feeds two TP4 decode engines over Mooncake
   # RDMA, on the image and engine settings of mi355x_agentx above.

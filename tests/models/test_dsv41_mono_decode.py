@@ -353,8 +353,10 @@ def test_index_consumer_has_one_chain(select):
 def test_index_qx_bytes_sit_last_in_the_scratch(tp, tuned, rows):
     """K1's QX8B region (an index source's E8M0 qr scale bytes) sits after
     every other region."""
-    from vllm.models.deepseek_v41.amd.mono.layer import scratch_layout
+    from vllm.models.deepseek_v41.amd.mono.layer import GFX942, scratch_layout
 
+    if GFX942:
+        pytest.skip("QX8B is gfx950-only")
     layout = scratch_layout(rows, tp, tuned=tuned, front=tuned)
     off, nbytes = layout["qx8b"]
     assert nbytes == rows * 1280 // 32
