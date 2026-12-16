@@ -39,6 +39,7 @@ from vllm.multimodal.video import (
     VideoTargetMetadata,
 )
 from vllm.transformers_utils.processors.minimax_m3 import (
+    MIN_PIXELS,
     MiniMaxM3VLImageProcessor,
     MiniMaxM3VLVideoProcessor,
     MiniMaxVLProcessor,
@@ -133,6 +134,13 @@ class MiniMaxM3VLProcessingInfo(BaseProcessingInfo):
         max_long_side_pixel = merged.get(
             "max_long_side_pixel", getattr(image_processor, "max_long_side_pixel", None)
         )
+        smart = bool(merged.get("smart", getattr(image_processor, "smart", False)))
+        min_pixels = merged.get(
+            "min_pixels", getattr(image_processor, "min_pixels", None)
+        )
+        max_pixels = merged.get(
+            "max_pixels", getattr(image_processor, "max_pixels", None)
+        )
         resolved_long_side = resolve_max_long_side_pixel(
             detail, max_long_side_pixel, modality=modality
         )
@@ -143,7 +151,10 @@ class MiniMaxM3VLProcessingInfo(BaseProcessingInfo):
             image_height,
             image_width,
             factor,
+            min_pixels=min_pixels if smart else MIN_PIXELS,
+            max_pixels=max_pixels,
             max_long_side_pixel=resolved_long_side,
+            smart=smart,
         )
         grid_h = new_h // patch_size
         grid_w = new_w // patch_size
