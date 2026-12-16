@@ -38,6 +38,7 @@ Native offload core
 | `OffloadingConnectorWorker` | Executes scheduler metadata: submits loads/stores, reports completions. Common code lives in `worker.py`; platform code sits behind an abstraction. | Eviction, hit policy, request scheduling. |
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
+| `OffloadingParent` | The connector-side hooks a manager calls back for work only the adapter can do: refresh a deferred lookup, check the device for keys, and request stores of device copies on demand. | GPU bytes, tier internals. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
 | CPU endpoint | Host rows, per-direction group refs, registration and host setup. | Scheduling, eviction, request state. |
 | CPU primary tier manager | Physical slot pool, key refcounts, prepare/complete; a key owns one or more slots, with eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
@@ -46,7 +47,7 @@ Native offload core
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
 | `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across a process boundary, heavy scheduler-thread work. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
-| Store triggers (`on_compute`, `on_hit`, `on_handoff`, `on_preemption`) | When finished/prompt/hit/preempted chunks become store jobs. | Other triggers, transfer backends. |
+| Store triggers (`on_compute`, `on_hit`, `on_handoff`, `on_preemption`) | When finished/prompt/hit/preempted chunks become store jobs. `ON_DEMAND` is issued by the connector scheduler for a parent's `request_store`; it is not a configurable trigger. | Other triggers, transfer backends. |
 | FS thread pool | Generic priority executor for disk I/O. | Domain types such as `JobId`. |
 | `canonical_mapping` | Derives canonical byte mappings from vLLM KV layout. Lives in the adapter. | Policy. `kv_offload` imports it today; add no new imports. |
 
@@ -57,8 +58,9 @@ Native offload core
    only shared entry point. No I/O, construction, or blocking wait on that
    thread; background drains and off-thread polling only where the tier opts in.
    The tier-poll thread may invoke the connector's in-process `refresh_request`
-   only when every readable secondary tier opts into off-thread polling; that
-   call holds the manager lock and must never cross a process boundary.
+   and `lookup` only when every readable secondary tier opts into off-thread
+   polling; those calls hold the manager lock and must never cross a process
+   boundary.
 2. **Bytes.** Only `OffloadingWorker` touches device memory. Managers deal in
    keys, block ids, specs, and pointers; a secondary tier moves bytes only
    between the primary tier and its own medium, through async jobs.

@@ -47,7 +47,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    make_block_hash_with_group_id,
+)
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
@@ -323,6 +326,18 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
                 return block_ids
 
             self.connector_scheduler.bind_cached_block_ids(cached_block_ids)
+
+            def cached_block_position(
+                block_hash: BlockHash, group_id: int, block_id: int
+            ) -> int | None:
+                info = kv_cache_manager.get_block_hash_info(block_id)
+                if info.block_hash != make_block_hash_with_group_id(
+                    block_hash, group_id
+                ):
+                    return None
+                return info.num_tokens
+
+            self.connector_scheduler.bind_cached_block_position(cached_block_position)
 
     def reset_cache(self) -> bool | None:
         assert self.connector_scheduler is not None

@@ -652,8 +652,9 @@ class OffloadingEventsTracker:
                         "OffloadingEventsTracker: no event metadata for "
                         "offload key during BlockStored emission; emitting a "
                         "placeholder payload. Expected for windowed attention "
-                        "chunks with no captured store and for promotions not "
-                        "observed as a primary-tier hit before translation."
+                        "chunks with no captured store, for promotions not "
+                        "observed as a primary-tier hit before translation, "
+                        "and for on-demand stores of device copies."
                     )
                 yield self._placeholder_stored(
                     key, event.medium, locality, event.ownership
