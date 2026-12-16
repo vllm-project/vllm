@@ -9,6 +9,8 @@ ends up with exactly its shard, and that every prefill rank holding the
 request is released as many times as it waits for.
 """
 
+import dataclasses
+import queue
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +28,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio import (
     moriio_connector,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
+    HandshakeError,
     MoRIIOAgentMetadata,
     MoRIIOConfig,
     MoRIIOConnectorMetadata,
@@ -120,6 +123,7 @@ def _make_reader(
     consumer: Rank,
     producers: list[Rank] | dict[int, list[Rank]],
     backend: str,
+    monkeypatch: pytest.MonkeyPatch,
     fail: bool = False,
     prewarmed: dict[str, int] | None = None,
     dp_rank: int = 0,
@@ -177,7 +181,7 @@ def _make_reader(
     worker.moriio_config = SimpleNamespace(
         backend=backend, transfer_timeout=30.0, recv_abort_timeout=600.0
     )
-    worker._get_built_session = get_built_session
+    monkeypatch.setattr(worker, "_get_built_session", get_built_session)
     worker.moriio_wrapper = SimpleNamespace(
         lock=threading.Lock(),
         read_remote_data=read_remote_data,
@@ -191,8 +195,9 @@ def _make_reader(
     worker._recving_transfers_callback_addr = {}
     worker._recving_local_blocks = {}
     worker._reads_issued_this_step = []
-    worker._mamba_reads_this_step = []
     worker._invalid_block_ids = set()
+    worker._unzeroed_read_block_ids = set()
+    worker._failed_read_block_ids_to_zero = set()
     consumer.sent = read_from
     return released
 
@@ -224,10 +229,11 @@ def _prewarm(consumer: Rank, meta: ReqMeta, monkeypatch) -> dict[str, int]:
         )
         return set()
 
-    worker._moriio_handshake = handshake
+    monkeypatch.setattr(worker, "_moriio_handshake", handshake)
     worker._handshake_initiation_executor = ThreadPoolExecutor(1)
     worker._handshake_lock = threading.Lock()
     worker._eager_handshaked_engines = set()
+    worker._handshake_cooldowns = {}
     worker._remote_agents = {}
     worker.layer_name_to_remote_kv_cache_metadata = {}
     worker.tp_group = SimpleNamespace(cpu_group=None)
@@ -253,7 +259,14 @@ def _ranks(model, producer_tp, consumer_tp, hma, layouts, state):
 
 
 def _read_all(
-    model, producer_tp, consumer_tp, hma, layouts, backend="xgmi", advertised_tp=None
+    model,
+    producer_tp,
+    consumer_tp,
+    hma,
+    layouts,
+    monkeypatch,
+    backend="xgmi",
+    advertised_tp=None,
 ):
     """Run every decode rank's READ; return the releases per prefill rank.
 
@@ -268,7 +281,7 @@ def _read_all(
     producers, consumers = _ranks(model, producer_tp, consumer_tp, hma, layouts, state)
     releases: dict[int, list] = defaultdict(list)
     for consumer in consumers:
-        released = _make_reader(consumer, producers, backend)
+        released = _make_reader(consumer, producers, backend, monkeypatch)
         consumer.worker._read_blocks_for_req("req", _meta(groups, advertised_tp))
         assert consumer.worker._pop_done_transfers() == {"t"}
         for p, message_type, fields in released:
@@ -328,9 +341,9 @@ def _conv_dim_first(monkeypatch):
         if hma or "hybrid" not in model
     ],
 )
-def test_equal_tp_read_lands_every_byte(model, hma, tp, layouts):
+def test_equal_tp_read_lands_every_byte(model, hma, tp, layouts, monkeypatch):
     """Prefill and decode may lay heads and tokens out differently."""
-    _assert_released(_read_all(model, tp, tp, hma, layouts), tp)
+    _assert_released(_read_all(model, tp, tp, hma, layouts, monkeypatch), tp)
 
 
 @pytest.mark.parametrize("local_dp_rank", [0, 1])
@@ -388,6 +401,7 @@ def test_dp2_tp2_read_uses_remote_dp1_and_releases_its_holders(
             consumer,
             {0: other_producers, 1: producers},
             "xgmi",
+            monkeypatch,
             dp_rank=local_dp_rank,
             session_keys=session_keys,
         )
@@ -457,9 +471,13 @@ def test_dp2_tp2_read_uses_remote_dp1_and_releases_its_holders(
 @pytest.mark.parametrize("layouts", LAYOUTS, ids=LAYOUT_IDS)
 @pytest.mark.parametrize("tp", [1, 2])
 @pytest.mark.parametrize("model", list(MODELS))
-def test_read_without_advertised_prefill_tp_is_homogeneous(model, tp, layouts):
+def test_read_without_advertised_prefill_tp_is_homogeneous(
+    model, tp, layouts, monkeypatch
+):
     """A request without the prefill TP size (0) reads as equal TP."""
-    _assert_released(_read_all(model, tp, tp, True, layouts, advertised_tp=0), tp)
+    _assert_released(
+        _read_all(model, tp, tp, True, layouts, monkeypatch, advertised_tp=0), tp
+    )
 
 
 @pytest.mark.parametrize("layouts", LAYOUTS, ids=LAYOUT_IDS)
@@ -473,10 +491,10 @@ def test_read_without_advertised_prefill_tp_is_homogeneous(model, tp, layouts):
     ],
 )
 def test_replicated_read_releases_every_holder(
-    model, producer_tp, consumer_tp, layouts
+    model, producer_tp, consumer_tp, layouts, monkeypatch
 ):
     """In fan-in each decode rank reads one copy and releases every holder."""
-    releases = _read_all(model, producer_tp, consumer_tp, True, layouts)
+    releases = _read_all(model, producer_tp, consumer_tp, True, layouts, monkeypatch)
     _assert_released(releases, producer_tp)
 
 
@@ -489,7 +507,9 @@ def test_flexible_mirror_spreads_reads_and_releases_every_holder(monkeypatch):
     consumer.worker.moriio_config = SimpleNamespace(backend="rdma")
     prewarmed = _prewarm(consumer, _meta(["full"], 4), monkeypatch)
     assert sorted(prewarmed.values()) == [0, 1, 2, 3]
-    released = _make_reader(consumer, producers, "rdma", prewarmed=prewarmed)
+    released = _make_reader(
+        consumer, producers, "rdma", monkeypatch, prewarmed=prewarmed
+    )
     picked = []
     for _ in range(4):
         consumer.sent.clear()
@@ -511,7 +531,9 @@ def test_xgmi_mirror_reads_the_fixed_source(monkeypatch):
     consumer.worker.moriio_config = SimpleNamespace(backend="xgmi")
     prewarmed = _prewarm(consumer, _meta(["full"], 4), monkeypatch)
     assert len(prewarmed) == 1
-    released = _make_reader(consumer, producers, "xgmi", prewarmed=prewarmed)
+    released = _make_reader(
+        consumer, producers, "xgmi", monkeypatch, prewarmed=prewarmed
+    )
     for _ in range(3):
         consumer.sent.clear()
         released.clear()
@@ -525,14 +547,16 @@ def test_xgmi_mirror_reads_the_fixed_source(monkeypatch):
     ("producer_tp", "consumer_tp", "advertised_tp"),
     [(4, 2, 4), (2, 4, 2), (2, 2, 0)],
 )
-def test_aborted_read_releases_every_holder(producer_tp, consumer_tp, advertised_tp):
+def test_aborted_read_releases_every_holder(
+    producer_tp, consumer_tp, advertised_tp, monkeypatch
+):
     heads, layers = MODELS["mla"]
     state = _global_state(layers, heads)
     producers, consumers = _ranks(
         "mla", producer_tp, consumer_tp, True, LAYOUTS[0], state
     )
     for consumer in consumers:
-        released = _make_reader(consumer, producers, "xgmi")
+        released = _make_reader(consumer, producers, "xgmi", monkeypatch)
         consumer.worker._read_blocks(
             local_block_ids=[],
             remote_block_ids=[PREFILL_BLOCKS["full"]],
@@ -550,16 +574,195 @@ def test_aborted_read_releases_every_holder(producer_tp, consumer_tp, advertised
         assert consumer.sent == []
 
 
-def test_failed_read_releases_every_holder():
+def test_failed_read_releases_every_holder(monkeypatch):
     heads, layers = MODELS["mla"]
     state = _global_state(layers, heads)
     producers, (consumer,) = _ranks("mla", 2, 1, True, LAYOUTS[0], state)
-    released = _make_reader(consumer, producers, "xgmi", fail=True)
+    released = _make_reader(consumer, producers, "xgmi", monkeypatch, fail=True)
     consumer.worker._read_blocks_for_req("req", _meta(["full"], 2))
     # A failed read is a load error, not a completion.
     assert consumer.worker._pop_done_transfers() == set()
     assert sorted(p for p, _, _ in released) == [0, 1]
     assert consumer.worker._invalid_block_ids == set(DECODE_BLOCKS["full"])
+
+
+def _fail_handshakes_to(worker, bad_host: str, monkeypatch) -> None:
+    def handshake(host, port, tp_size, engine_id, dp_rank, tp_rank):
+        if host == bad_host:
+            raise HandshakeError("unexpected frame")
+        return set()
+
+    worker._moriio_handshake = handshake
+    worker._handshake_initiation_executor = ThreadPoolExecutor(1)
+    worker._handshake_lock = threading.Lock()
+    worker._eager_handshaked_engines = set()
+    worker._handshake_cooldowns = {}
+    worker._remote_agents = {}
+    worker.layer_name_to_remote_kv_cache_metadata = {}
+    worker.tp_group = SimpleNamespace(cpu_group=None)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *a, **k: None)
+
+
+def test_failed_handshake_fails_only_its_requests(monkeypatch):
+    """A failed prefill handshake turns that engine's requests into released
+    load errors; other engines' requests are still read, and the failed
+    engine is retried next step instead of failing the whole decode step."""
+    heads, layers = MODELS["mla"]
+    state = _global_state(layers, heads)
+    producers, (consumer,) = _ranks("mla", 2, 1, True, LAYOUTS[0], state)
+    worker = consumer.worker
+    _make_reader(consumer, producers, "xgmi", monkeypatch)
+    _fail_handshakes_to(worker, "bad", monkeypatch)
+    sent = []
+    worker.moriio_wrapper.send_notify = lambda transfer_id, host, port, **_: (
+        sent.append((transfer_id, host, int(port) - NOTIFY_PORT))
+    )
+    worker.moriio_wrapper.waiting_for_transfer_complete = lambda *a, **k: None
+    worker._ready_requests = queue.Queue()
+    worker.load_ready_flag = {}
+    metadata = MoRIIOConnectorMetadata()
+    metadata.reqs_to_recv["req-bad"] = dataclasses.replace(
+        _meta(["full"], 2),
+        transfer_id="t-bad",
+        remote_host="bad",
+        local_block_ids=[[90, 91]],
+    )
+    metadata.reqs_to_recv["req-ok"] = _meta(["full"], 2)
+
+    worker.start_load_kv(metadata)
+    worker._handshake_initiation_executor.shutdown()
+
+    assert worker._invalid_block_ids == {90, 91}
+    assert sorted(s for s in sent if s[0] == "t-bad") == [
+        ("t-bad", "bad", 0),
+        ("t-bad", "bad", 1),
+    ]
+    # start_load_kv released the readable request once its read completed.
+    assert sorted(s for s in sent if s[0] == "t") == [
+        ("t", "prefill", 0),
+        ("t", "prefill", 1),
+    ]
+    assert worker._eager_handshaked_engines == {"prefill:0"}
+
+
+def test_tp_vote_fails_an_engine_another_rank_could_not_reach(monkeypatch):
+    """This rank's handshake succeeds but a peer rank's fails: the vote makes
+    this rank skip the reads too. The engine is not handshaked again for its
+    next few references, since a timed-out handshake stalls the whole batch,
+    and then it is retried."""
+    heads, layers = MODELS["mla"]
+    state = _global_state(layers, heads)
+    producers, (consumer,) = _ranks("mla", 1, 1, True, LAYOUTS[0], state)
+    worker = consumer.worker
+    _make_reader(consumer, producers, "xgmi", monkeypatch)
+    _fail_handshakes_to(worker, "bad", monkeypatch)
+    handshakes = []
+    succeed = worker._moriio_handshake
+
+    def record_handshake(*a):
+        handshakes.append(a)
+        return succeed(*a)
+
+    worker._moriio_handshake = record_handshake
+    released = []
+    worker.moriio_wrapper.send_notify = lambda transfer_id, *a, **k: released.append(
+        transfer_id
+    )
+    worker.moriio_wrapper.waiting_for_transfer_complete = lambda *a, **k: None
+    worker._ready_requests = queue.Queue()
+    worker.load_ready_flag = {}
+
+    def step(req_id, vote):
+        monkeypatch.setattr(
+            torch.distributed, "all_reduce", lambda t, *a, **k: t.fill_(vote)
+        )
+        metadata = MoRIIOConnectorMetadata()
+        meta = _meta(["full"], 1)
+        metadata.reqs_to_recv[req_id] = meta
+        worker._invalid_block_ids.clear()
+        worker.start_load_kv(metadata)
+        return meta
+
+    meta = step("req-0", vote=0)
+    assert worker._invalid_block_ids == set(meta.local_block_ids[0])
+    assert worker._pop_done_transfers() == set()
+    assert worker._eager_handshaked_engines == set()
+
+    for i in range(MoRIIOConstants.HANDSHAKE_FAILURE_COOLDOWN):
+        meta = step(f"req-cooldown-{i}", vote=2)
+        assert worker._invalid_block_ids == set(meta.local_block_ids[0])
+    assert len(handshakes) == 1
+
+    released.clear()
+    step("req-retry", vote=2)
+    worker._handshake_initiation_executor.shutdown()
+    assert len(handshakes) == 2
+    assert worker._invalid_block_ids == set()
+    # start_load_kv released the request once its read completed.
+    assert released == ["t"]
+    assert worker._pop_done_transfers() == set()
+    assert worker._eager_handshaked_engines == {"prefill:0"}
+    assert worker._handshake_cooldowns == {}
+
+
+def test_release_to_a_failing_engine_skips_the_handshake(monkeypatch):
+    """A release carries no blocks and only notifies prefill, so it neither
+    handshakes nor counts toward a failed engine's cooldown."""
+    heads, layers = MODELS["mla"]
+    state = _global_state(layers, heads)
+    producers, (consumer,) = _ranks("mla", 1, 1, True, LAYOUTS[0], state)
+    worker = consumer.worker
+    _make_reader(consumer, producers, "xgmi", monkeypatch)
+    _fail_handshakes_to(worker, "bad", monkeypatch)
+    handshakes = []
+    fail = worker._moriio_handshake
+
+    def record_handshake(*a):
+        handshakes.append(a)
+        return fail(*a)
+
+    worker._moriio_handshake = record_handshake
+    sent = []
+    worker.moriio_wrapper.send_notify = lambda transfer_id, host, port, **_: (
+        sent.append(transfer_id)
+    )
+    worker.moriio_wrapper.waiting_for_transfer_complete = lambda *a, **k: None
+    worker._ready_requests = queue.Queue()
+    worker.load_ready_flag = {}
+    metadata = MoRIIOConnectorMetadata()
+    metadata.reqs_to_recv["req-release"] = dataclasses.replace(
+        _meta(["full"], 1),
+        transfer_id="t-release",
+        remote_host="bad",
+        local_block_ids=[[]],
+    )
+
+    worker.start_load_kv(metadata)
+    worker._handshake_initiation_executor.shutdown()
+
+    assert handshakes == []
+    assert sent == ["t-release"]
+    assert worker._invalid_block_ids == set()
+    assert worker._handshake_cooldowns == {}
+
+
+@pytest.mark.parametrize("model", ["mla_hybrid", "sliding"])
+def test_failed_handshake_still_fails_the_step_without_block_recovery(
+    model, monkeypatch
+):
+    """With several KV cache groups or recurrent state the scheduler cannot
+    recover a load error, so a failed handshake still fails the step."""
+    heads, layers = MODELS[model]
+    state = _global_state(layers, heads)
+    _, (consumer,) = _ranks(model, 1, 1, True, LAYOUTS[0], state)
+    worker = consumer.worker
+    worker.moriio_config = SimpleNamespace(backend="xgmi")
+    _fail_handshakes_to(worker, "prefill", monkeypatch)
+    metadata = MoRIIOConnectorMetadata()
+    metadata.reqs_to_recv["req"] = _meta(["full"], 1)
+    with pytest.raises(HandshakeError, match="per block"):
+        worker._eager_handshake_all_dp_ranks(metadata)
+    worker._handshake_initiation_executor.shutdown()
 
 
 def _mixed_layout_pair():
