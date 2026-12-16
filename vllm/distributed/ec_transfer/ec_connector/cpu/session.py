@@ -129,7 +129,6 @@ class ConsumerXfer:
         """Return False on a NACK or a rejected READ."""
         if ack.status != XferStatus.OK or not self.matches_block_count(ack):
             return False
-        remote_indices = ack.src_block_indices
         # notif_msg encodes both session_id and mm_hash so the producer can
         # do a direct (session_id, mm_hash) → ProducerXfer lookup on completion.
         notif_msg = f"{self.consumer_session_id}:{self.mm_hash}".encode()
@@ -137,16 +136,12 @@ class ConsumerXfer:
             self.transfer_handle = self.data.post_read(
                 self.block_indices,
                 agent_name,
-                remote_indices,
+                ack.src_block_indices,
                 notif_msg=notif_msg,
             )
-        except ValueError:
-            logger.warning(
-                "EC consumer: rejected NIXL READ mm_hash=%s local_blocks=%d "
-                "remote_blocks=%d",
-                self.mm_hash,
-                len(self.block_indices),
-                len(remote_indices),
+        except Exception:
+            logger.exception(
+                "EC Connector: post_read failed for mm_hash=%s", self.mm_hash
             )
             return False
         self.deadline = time.monotonic() + _CONSUMER_READ_TIMEOUT_S
@@ -630,6 +625,8 @@ class ConsumerSession:
                 self._addr[1],
             )
             self._data.remove_remote_peer(self._nixl_agent_name)
+            self._nixl_agent_name = None
+            self._nixl_metadata_bytes = None
         agent_name = self._data.add_remote_peer(metadata, mem_descriptor)
         self._nixl_agent_name = agent_name
         self._nixl_metadata_bytes = metadata

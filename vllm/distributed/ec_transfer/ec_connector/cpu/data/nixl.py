@@ -12,11 +12,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
     deserialize_region_layout,
     serialize_region_layout,
 )
-from vllm.distributed.nixl_utils import (
-    NixlWrapper,
-    nixl_agent_config,
-    nixlInvalidParamError,
-)
+from vllm.distributed.nixl_utils import NixlWrapper, nixl_agent_config
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -140,22 +136,19 @@ class NixlDataTransport(DataTransport):
         remote_handle, num_blocks = self._peer_handles[agent_name]
         if any(not 0 <= i < num_blocks for i in remote_indices):
             raise ValueError("EC: remote block index outside registered descriptors")
+        handle = self._nixl.make_prepped_xfer(
+            "READ",
+            self._local_xfer_handle,
+            local_indices,
+            remote_handle,
+            remote_indices,
+            notif_msg=notif_msg,
+        )
         try:
-            handle = self._nixl.make_prepped_xfer(
-                "READ",
-                self._local_xfer_handle,
-                local_indices,
-                remote_handle,
-                remote_indices,
-                notif_msg=notif_msg,
-            )
-        except Exception as error:
-            if nixlInvalidParamError is not None and isinstance(
-                error, nixlInvalidParamError
-            ):
-                raise ValueError("NIXL rejected the EC READ descriptors") from error
+            self._nixl.transfer(handle)
+        except Exception:
+            self.release_xfer_handle(handle)
             raise
-        self._nixl.transfer(handle)
         return handle
 
     def get_new_notifs(self) -> dict[str, list[bytes]]:

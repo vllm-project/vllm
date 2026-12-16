@@ -8,8 +8,9 @@ import time
 import uuid
 import weakref
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
+import msgspec
 import pytest
 import torch
 
@@ -26,6 +27,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
     XferStatus,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+    ConsumerSession,
     ConsumerXfer,
     XferState,
 )
@@ -62,11 +64,9 @@ def _make_transport(nixl_mock=None, base_ptr=0, num_blocks=4, block_size=64):
         patch(f"{_NIXL_PATH}.NixlWrapper", return_value=mock),
         patch(f"{_NIXL_PATH}.nixl_agent_config", return_value=MagicMock()),
     ):
-        t = NixlDataTransport(
+        return NixlDataTransport(
             "agent", base_ptr, num_blocks, block_size, num_blocks * block_size
         )
-    t._nixl = mock
-    return t
 
 
 def _make_recording_nixl_mock() -> MagicMock:
@@ -270,22 +270,54 @@ def test_post_read_checks_each_remote_index_before_preparation(index):
     nixl.transfer.assert_not_called()
 
 
-def test_post_read_reports_nixl_invalid_descriptors_before_submission():
-    class InvalidParameterError(RuntimeError):
-        pass
+def _poll_nixl_reads(nixl: MagicMock, *peer_metadata: bytes):
+    nixl.check_xfer_state.return_value = "DONE"
+    session = ConsumerSession(
+        addr=("host", 1234),
+        zmq_conn=MagicMock(),
+        transport=MagicMock(),
+        data=_make_transport(nixl),
+        compat_hash="hash-abc",
+    )
+    for i, metadata in enumerate(peer_metadata):
+        session.start_xfer(str(i), [i], deadline=time.monotonic() + 10)
+        ack = XferAck(
+            mm_hash=str(i),
+            status=XferStatus.OK,
+            src_block_indices=[0],
+            agent_metadata=metadata,
+            mem_descriptor=serialize_region_layout((0, 1, 64, 0)),
+        )
+        session.poll([msgspec.msgpack.encode(ack)], time.monotonic())
+    return session.take_results()
 
-    transport = _make_transport()
-    descriptor = serialize_region_layout((0, 1, 64, 0))
-    agent = transport.add_remote_peer(b"meta", descriptor)
-    transport._nixl.make_prepped_xfer.side_effect = InvalidParameterError
 
-    with (
-        patch(f"{_NIXL_PATH}.nixlInvalidParamError", InvalidParameterError),
-        pytest.raises(ValueError, match="NIXL rejected the EC READ descriptors"),
-    ):
-        transport.post_read([0], agent, [0], notif_msg=b"sid")
+@pytest.mark.parametrize(
+    ("prepare", "submit", "released"),
+    [
+        ([RuntimeError("prepare"), 2], [None], [call(2)]),
+        ([1, 2], [RuntimeError("submit"), None], [call(1), call(2)]),
+    ],
+    ids=["prepare", "submit"],
+)
+def test_failed_nixl_read_releases_only_prepared_handles(prepare, submit, released):
+    nixl = _make_nixl_mock()
+    nixl.make_prepped_xfer.side_effect = prepare
+    nixl.transfer.side_effect = submit
 
-    transport._nixl.transfer.assert_not_called()
+    results = _poll_nixl_reads(nixl, b"meta", b"meta")
+    assert results.tombstoned == {"0"}
+    assert results.completed == {"1"}
+    assert nixl.release_xfer_handle.call_args_list == released
+
+
+def test_failed_nixl_reregistration_forgets_removed_peer():
+    nixl = _make_nixl_mock(prep_side_effect=[77, 88, 99])
+    nixl.add_remote_agent.side_effect = ["agent", RuntimeError(), "agent"]
+
+    results = _poll_nixl_reads(nixl, b"old", b"new", b"old")
+    assert results.tombstoned == {"1"}
+    assert results.completed == {"0", "2"}
 
 
 # ── release_xfer_handle / deregister ─────────────────────────────────────────
