@@ -109,6 +109,8 @@ def stream_delta_message_generator(
         f"<think>Maybe {TAGGED_CALL}",
         f"<think>First</think><think>{TAGGED_CALL}</think>Done.",
         f"Example:\n```xml\n{TAGGED_CALL}\n```",
+        f"````markdown\n```xml\n{TAGGED_CALL}\n```\n````",
+        f"```xml\nLiteral ``` ticks\n{TAGGED_CALL}\n```",
         f"Use `{TAGGED_CALL}` as an example.",
         'Before<tool_call>{"name":"weather"}</tool_call>After',
         'Before<tool_call>{"name":"weather","arguments":null}</tool_call>After',
@@ -123,6 +125,23 @@ def test_extract_tool_calls_no_tools(xlam_tool_parser, model_output):
     assert not extracted_tool_calls.tools_called
     assert extracted_tool_calls.tool_calls == []
     assert extracted_tool_calls.content == model_output
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        r"Use \` for inline code. ",
+        "Use the ` character. ",
+        f"~~~~xml\n{TAGGED_CALL}\n~~~~~\n",
+    ],
+)
+def test_tagged_array_after_markdown(xlam_tool_parser, prefix):
+    tagged = '<tool_call>[{"name":"time","arguments":{}}]</tool_call>'
+    result = xlam_tool_parser.extract_tool_calls(prefix + tagged, request=None)
+    assert result.content == prefix.rstrip()
+    (call,) = result.tool_calls
+    assert call.function.name == "time"
+    assert json.loads(call.function.arguments) == {}
 
 
 def test_array_after_reasoning_example(xlam_tool_parser):

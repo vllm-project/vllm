@@ -127,13 +127,31 @@ class xLAMToolParser(ToolParser):
         # If no tool calls found, return the original output as content
         return model_output, None
 
-    # Treat each reasoning block, code fence and XML payload as an opaque span.
+    _fence_start = r"^ {0,3}(?P<fence>`{3,}+(?=[^`\n]*$)|~{3,})"
     _tagged_blocks = re.compile(
-        r"<think>.*?(?:</think>|\Z)|</think>"
-        r"|(?P<fence>```|~~~|``|`).*?(?:(?P=fence)|\Z)"
-        r"|(?P<tag><tool_call>)\s*",
-        re.DOTALL,
+        _fence_start + r"|<think>.*?(?:</think>|\Z)|</think>"
+        r"|\\[\\`]|(?P<ticks>`+)|(?P<tag><tool_call>)\s*",
+        re.DOTALL | re.MULTILINE,
     )
+    _fence_ends = re.compile(r"^ {0,3}(`{3,}+|~{3,}+)[ \t]*\r?$", re.MULTILINE)
+    _inline_markers = re.compile(
+        _fence_start + r"|^[ \t]*\r?$|(?P<ticks>`+)", re.MULTILINE
+    )
+
+    @classmethod
+    def _inline_code_ends(cls, text: str) -> dict[int, int]:
+        # Pair equal-length runs without rescanning after unmatched backticks.
+        ends: dict[int, int] = {}
+        previous: dict[int, int] = {}
+        for run in cls._inline_markers.finditer(text):
+            if not run["ticks"]:
+                previous.clear()
+                continue
+            length = len(run[0])
+            if length in previous:
+                ends[previous[length]] = run.end()
+            previous[length] = run.start()
+        return ends
 
     @staticmethod
     def _valid_tagged_call(call: object) -> bool:
@@ -152,9 +170,21 @@ class xLAMToolParser(ToolParser):
         calls: list[dict] = []
         content: list[str] = []
         decoder = json.JSONDecoder()
+        inline_ends = self._inline_code_ends(model_output)
         start = pos = 0
         while match := self._tagged_blocks.search(model_output, pos):
             pos = match.end()
+            if fence := match["fence"]:
+                for closing in self._fence_ends.finditer(model_output, pos):
+                    if closing[1].startswith(fence):
+                        pos = closing.end()
+                        break
+                else:
+                    break
+                continue
+            if match["ticks"]:
+                pos = inline_ends.get(match.start(), pos)
+                continue
             if match[0] == "</think>":
                 # The prompt may already contain the opening <think>.
                 calls.clear()
