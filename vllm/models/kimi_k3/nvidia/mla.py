@@ -46,11 +46,13 @@ from vllm.config import (
 )
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import (
     _init_kv_cache_quant,
     set_default_quant_scales,
     should_load_quant_weights,
+)
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_transfer_kv_layer,
 )
 from vllm.model_executor.layers.attention.mla_attention import (
     _get_kv_b_proj_input_dtype,
@@ -104,8 +106,9 @@ from vllm.v1.attention.backends.mla.prefill import get_mla_prefill_backend
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.selector import get_attn_backend
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    KVCacheSpec,
+    KVCacheLayerConfig,
     MLAAttentionSpec,
     get_kv_quant_mode,
     is_quantized_kv_cache,
@@ -114,7 +117,6 @@ from vllm.v1.kv_cache_interface import (
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 
-logger = init_logger(__name__)
 
 # Below this conservative threshold, overlap the gate projection with attention
 # on the auxiliary stream.
@@ -423,12 +425,12 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, vllm_config.model_config
         )
         # TODO: Remove this mypy workaround once the K3 PR is fully merged.
-        return MLAAttentionSpec(  # type: ignore[call-arg]
+        spec = MLAAttentionSpec(  # type: ignore[call-arg]
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
             max_tp_shards=1,
@@ -438,8 +440,8 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
             # fp8_ds_mla: 656-byte custom layout; see flashmla_sparse.py.
             state_content_bytes=656 if self.kv_cache_dtype == "fp8_ds_mla" else None,
-            non_causal_multi_token_decode=self.non_causal_multi_token_decode,
         )
+        return FullAttentionManager.layer_config(spec)
 
     def process_weights_after_loading(self) -> None:
         """Absorb `kv_b_proj` into decode-time `W_UK_T` / `W_UV` bmm weights.
@@ -543,7 +545,9 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
-        self._attention(positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out)
+        self._attention(
+            positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out, self.layer_name
+        )
         return attn_out
 
     def _forward_q_lora(
@@ -615,7 +619,9 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
-        self._attention(positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out)
+        self._attention(
+            positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out, self.layer_name
+        )
 
         gate = self.g_proj(hidden_states)[0] if self.g_proj is not None else None
         return attn_out, gate
@@ -639,6 +645,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         return self.o_proj(attn_out)[0]
 
     @eager_break_during_capture
+    @maybe_transfer_kv_layer
     def _attention(
         self,
         positions: torch.Tensor,
@@ -646,6 +653,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         kv_c_normed: torch.Tensor,
         k_pe: torch.Tensor,
         attn_out: torch.Tensor,
+        layer_name: str,
     ) -> None:
         forward_context = get_forward_context()
         attn_metadata_by_layer = forward_context.attn_metadata

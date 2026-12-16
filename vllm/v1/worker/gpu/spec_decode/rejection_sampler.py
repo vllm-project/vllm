@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 import numpy as np
@@ -41,6 +41,11 @@ def unconditional_to_conditional_rates(rates: list[float]) -> list[float]:
 
 def get_max_chunk_logits(vocab_size: int) -> int:
     """Largest number of logits rows one verification chunk may hold."""
+    if vocab_size == 0:
+        # Pooling-only models (e.g. Terratorch) have no vocabulary;
+        # adaptive verification is never enabled for them so this value
+        # is never used, but we must not divide by zero.
+        return 1
     return max(1, MAX_CHUNK_BYTES // (vocab_size * _FP32_BYTES))
 
 
@@ -79,7 +84,7 @@ def _flatten_sampled_kernel(
         tl.store(flat_sampled_ptr + start_idx + i, token_id)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_logits"])
 def _gather_draft_sampled_kernel(
     # [num_logits]
     draft_sampled_ptr,
@@ -179,6 +184,9 @@ class RejectionSampler:
                 dtype=torch.float32,
                 device=device,
             )
+            # Optional FLy cost overlay: entropy is computed but never defers.
+            if spec_config.fly_window_size is not None:
+                self.fly_window_size = spec_config.fly_window_size
         elif rejection_sample_method == "block":
             self.use_block_verification = True
         elif rejection_sample_method == "fly":
@@ -280,31 +288,51 @@ class RejectionSampler:
             expanded_local_pos,
             seq_lens_upper_bound_np,
         )
-        sampled, num_sampled = rejection_sample(
-            processed_logits,
-            draft_logits,
-            draft_sampled,
-            cu_num_logits,
-            pos,
-            idx_mapping,
-            expanded_idx_mapping,
-            expanded_local_pos,
-            self.sampler.sampling_states.temperature.gpu,
-            self.sampler.sampling_states.seeds.gpu,
-            self.num_speculative_steps,
-            self.synthetic_conditional_rates,
-            use_fp64=self.sampler.use_fp64_gumbel,
-            use_block_verification=self.use_block_verification,
-            fly_window_size=self.fly_window_size,
-            fly_entropy_threshold=self.fly_entropy_threshold,
-            fly_entropy_top_k=self.fly_entropy_top_k,
-            skip_masked_vocab_blocks=bool(
-                np.any(self.sampler.may_mask_logits[idx_mapping_np])
-            ),
-            **self._watermarking_kwargs(
+        temperature = self.sampler.sampling_states.temperature.gpu
+        restore_logits: Callable[[], None] | None = None
+        watermarking_kwargs: dict[str, Any] = {}
+        if draft_logits is not None:
+            watermarking_kwargs = self._watermarking_kwargs(
                 draft_sampled, expanded_idx_mapping, expanded_local_pos
-            ),
-        )
+            )
+        elif self.watermark_key is not None:
+            assert isinstance(self.sampler, GPUWatermarkSampler)
+            temperature, restore_logits = self.sampler.set_watermarked_sample_as_argmax(
+                processed_logits,
+                expanded_idx_mapping,
+                idx_mapping_np,
+                pos,
+                draft_sampled,
+                expanded_local_pos,
+            )
+        try:
+            sampled, num_sampled = rejection_sample(
+                processed_logits,
+                draft_logits,
+                draft_sampled,
+                cu_num_logits,
+                pos,
+                idx_mapping,
+                expanded_idx_mapping,
+                expanded_local_pos,
+                temperature,
+                self.sampler.sampling_states.seeds.gpu,
+                self.num_speculative_steps,
+                self.synthetic_conditional_rates,
+                draft_temperature=self.sampler.sampling_states.draft_temperature.gpu,
+                use_fp64=self.sampler.use_fp64_gumbel,
+                use_block_verification=self.use_block_verification,
+                fly_window_size=self.fly_window_size,
+                fly_entropy_threshold=self.fly_entropy_threshold,
+                fly_entropy_top_k=self.fly_entropy_top_k,
+                skip_masked_vocab_blocks=bool(
+                    np.any(self.sampler.may_mask_logits[idx_mapping_np])
+                ),
+                **watermarking_kwargs,
+            )
+        finally:
+            if restore_logits is not None:
+                restore_logits()
         if self.sampler.trace_replay_state is not None:
             self.sampler.trace_replay_state.apply_trace_to_verified(
                 sampled, num_sampled, draft_sampled, cu_num_logits, idx_mapping

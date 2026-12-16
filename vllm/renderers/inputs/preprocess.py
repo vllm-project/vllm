@@ -239,11 +239,23 @@ class PromptComponents(NamedTuple):
 
 
 def extract_target_prompt(model_config: "ModelConfig", prompt: object):
-    return (
-        parse_enc_dec_prompt(prompt)["encoder_prompt"]
-        if model_config.is_encoder_decoder
-        else parse_dec_only_prompt(prompt)
-    )
+    if not model_config.is_encoder_decoder:
+        return parse_dec_only_prompt(prompt)
+
+    enc_dec_prompt = parse_enc_dec_prompt(prompt)
+    enc_prompt = enc_dec_prompt["encoder_prompt"]
+    dec_prompt = enc_dec_prompt["decoder_prompt"]
+
+    # `build_enc_dec_input` moves a text-only input to the decoder
+    if (
+        isinstance(prompt, dict)
+        and prompt.get("type") == "enc_dec"
+        and dec_prompt is not None
+        and enc_prompt.get("prompt_token_ids") == []
+    ):
+        return dec_prompt
+
+    return enc_prompt
 
 
 def extract_prompt_components(
