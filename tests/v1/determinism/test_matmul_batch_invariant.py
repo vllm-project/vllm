@@ -353,3 +353,78 @@ def test_bmm_graph_replay_preserves_tile_invariance(dtype):
         actual = out.clone()
         eager = bmm_batch_invariant(x, weights)
         assert torch.equal(actual.contiguous().view(bit_dtype), eager.view(bit_dtype))
+
+
+@pytest.fixture
+def split_k_table(monkeypatch):
+    """Route (768, 2048) through split-K with two-pass decode up to M=64."""
+
+    def install(split_k):
+        mc = bi_configs._MatmulMConfig
+        table = {
+            (768, 2048): bi_configs._MatmulShapeConfig(
+                block_k=64,
+                m_buckets=(
+                    (16, mc(16, 64, 4, 3)),
+                    (64, mc(32, 64, 4, 3)),
+                    (8192, mc(64, 128, 4, 3)),
+                ),
+                split_k=split_k,
+            )
+        }
+        monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", True)
+        monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_FOR_DEVICE", table)
+
+    return install
+
+
+@skip_unsupported
+@pytest.mark.parametrize("split_k", [2, 4])
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_split_k_matmul_batch_invariance(split_k_table, split_k, has_bias):
+    split_k_table(split_k)
+    torch.manual_seed(0)
+    x = torch.randn(8192, 2048, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    w = torch.randn(768, 2048, dtype=torch.bfloat16, device=DEVICE_TYPE) * 0.02
+    bias = (
+        torch.randn(768, dtype=torch.bfloat16, device=DEVICE_TYPE) if has_bias else None
+    )
+    full = bi.linear_batch_invariant(x, w, bias)
+    # M <= 64 takes the two-pass kernels, larger M the persistent kernel.
+    for m in (1, 2, 3, 7, 16, 17, 31, 32, 33, 63, 64, 65, 127, 255, 1024, 5000):
+        assert torch.equal(bi.linear_batch_invariant(x[:m], w, bias), full[:m]), m
+    row = x[5:6]
+    for pos in (0, 9, 40, 200):
+        xs = x[:256].clone()
+        xs[pos] = row
+        assert torch.equal(bi.linear_batch_invariant(xs, w, bias)[pos], full[5])
+    ref = x.float() @ w.float().t() + (bias.float() if has_bias else 0)
+    torch.testing.assert_close(full.float(), ref, rtol=2e-2, atol=2e-2)
+
+
+@skip_unsupported
+def test_split_k_changes_bits(split_k_table):
+    # The test above could not fail if split-K were silently disabled.
+    torch.manual_seed(0)
+    x = torch.randn(64, 2048, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    w = torch.randn(768, 2048, dtype=torch.bfloat16, device=DEVICE_TYPE) * 0.02
+    split_k_table(1)
+    no_split = bi.linear_batch_invariant(x, w)
+    split_k_table(4)
+    assert not torch.equal(bi.linear_batch_invariant(x, w), no_split)
+
+
+@skip_unsupported
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA graphs")
+def test_split_k_matmul_cuda_graph(split_k_table):
+    split_k_table(4)
+    torch.manual_seed(0)
+    w = torch.randn(768, 2048, dtype=torch.bfloat16, device=DEVICE_TYPE) * 0.02
+    for m in (16, 256):
+        x = torch.randn(m, 2048, dtype=torch.bfloat16, device=DEVICE_TYPE)
+        eager = bi.linear_batch_invariant(x, w)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = bi.linear_batch_invariant(x, w)
+        graph.replay()
+        assert torch.equal(out, eager)
