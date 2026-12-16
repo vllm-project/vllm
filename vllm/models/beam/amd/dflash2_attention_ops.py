@@ -109,13 +109,15 @@ def _dflash2_split_kv_partial(
     if FP8_KV:
         qk_scale = scale_log2 * tl.load(K_SCALE)
 
+    # Head-major caches can overflow int32 even if the head stride fits.
+    kv_head_offset = kv_head.to(tl.int64) * stride_kvh
     for t in range(tile_begin, tile_end):
         pos = lo + t * TILE_N + offs_n
         kv_ok = pos < hi
         block = tl.load(bt_row + pos // PAGE_SIZE, mask=kv_ok, other=0).to(tl.int64)
         base = (
             block * stride_kvb
-            + kv_head * stride_kvh
+            + kv_head_offset
             + (pos % PAGE_SIZE).to(tl.int64) * stride_kvn
         )
         kv_mask = kv_ok[:, None] & d_ok[None, :]

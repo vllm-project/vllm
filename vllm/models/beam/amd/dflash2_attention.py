@@ -159,10 +159,6 @@ class BeamDFlash2AttentionBackend(AttentionBackend):
     def supports_sliding_window(cls) -> bool:
         return True
 
-    @classmethod
-    def supports_attn_type(cls, attn_type: str) -> bool:
-        return attn_type == AttentionType.DECODER
-
     @staticmethod
     def get_impl_cls() -> type["BeamDFlash2AttentionImpl"]:
         return BeamDFlash2AttentionImpl
