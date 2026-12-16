@@ -12,6 +12,7 @@
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
@@ -29,17 +30,16 @@ NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
     }
 )
 @triton.autotune(
-    # The 2-warp BK=BV=128 tile keeps the output tile in local memory (11,744
-    # bytes per thread on an A100) and ran about 20x slower than the winner.
-    # Benchmarking it on a cold autotune cache lowered the memory available
-    # for the KV cache by about 2.2 GiB on an A100.
+    # The 2-warp BK=BV=128 tile spills to local memory. Benchmarking it on a
+    # cold autotune cache lowered the KV cache budget by about 2.2 GiB (A100).
     configs=[
         triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
         for BK in BKV_LIST
         for BV in BKV_LIST
         for num_warps in NUM_WARPS
         for num_stages in [2, 3, 4]
-        if torch.version.hip or not (BK == 128 and BV == 128 and num_warps == 2)
+        if not current_platform.is_cuda()
+        or not (BK == 128 and BV == 128 and num_warps == 2)
     ],
     key=["H", "K", "V", "BT"],
 )
