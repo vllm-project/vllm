@@ -46,7 +46,7 @@ def _plan_layer(V: np.ndarray, num_slots: int, num_gpus: int) -> np.ndarray:
         (-peak[e] / nrep[e], e) for e in range(num_experts) for _ in range(nrep[e])
     )
     load = np.zeros((num_gpus, V.shape[0]))
-    held: list[list[int]] = [[] for _ in range(num_gpus)]
+    held: list[set[int]] = [set() for _ in range(num_gpus)]
     for _, e in order:
         w = V[:, e] / nrep[e]
         best, best_key = -1, None
@@ -55,8 +55,55 @@ def _plan_layer(V: np.ndarray, num_slots: int, num_gpus: int) -> np.ndarray:
                 key = ((load[g] + w).max(), (load[g] + w).sum())
                 if best_key is None or key < best_key:
                     best, best_key = g, key
-        held[best].append(e)
-        load[best] += w
+        if best != -1:
+            held[best].add(e)
+            load[best] += w
+            continue
+        # Every underfilled GPU already holds `e`. Since `nrep[e] <= num_gpus`,
+        # some full GPU lacks `e`, and each underfilled GPU holds `e` plus at
+        # most `slots_per_gpu - 2` other experts; relocating one absent expert
+        # from a full GPU to an underfilled GPU always frees a valid slot.
+        free_gpus = [g for g in range(num_gpus) if len(held[g]) < slots_per_gpu]
+        best_free: dict[int, tuple[int, np.ndarray, float, float] | None] = {}
+        best_move: tuple[int, int, int, np.ndarray] | None = None
+        best_move_key = None
+        for g_full in range(num_gpus):
+            if e in held[g_full]:
+                continue
+            for x in sorted(held[g_full]):
+                if x not in best_free:
+                    wx = V[:, x] / nrep[x]
+                    target = None
+                    target_key = None
+                    for g_free in free_gpus:
+                        if x not in held[g_free]:
+                            lf = load[g_free] + wx
+                            f_key = (float(lf.max()), float(lf.sum()))
+                            if target_key is None or f_key < target_key:
+                                target = (g_free, wx, f_key[0], f_key[1])
+                                target_key = f_key
+                    best_free[x] = target
+                found = best_free[x]
+                if found is None:
+                    continue
+                g_free, wx, free_max, free_sum = found
+                new_full = load[g_full] - wx + w
+                full_max, full_sum = float(new_full.max()), float(new_full.sum())
+                m_key = (
+                    max(full_max, free_max),
+                    full_max + free_max,
+                    full_sum + free_sum,
+                )
+                if best_move_key is None or m_key < best_move_key:
+                    best_move = (g_full, x, g_free, wx)
+                    best_move_key = m_key
+        assert best_move is not None
+        g_full, x, g_free, wx = best_move
+        held[g_full].remove(x)
+        held[g_full].add(e)
+        load[g_full] = load[g_full] - wx + w
+        held[g_free].add(x)
+        load[g_free] += wx
     return np.array([e for h in held for e in sorted(h)], dtype=np.int64)
 
 
