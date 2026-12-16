@@ -927,30 +927,26 @@ class KVCacheManager:
         """Get the block ids of a request."""
         return self.get_blocks(request_id).get_block_ids()
 
-    def get_block_ids_for_computed_tokens(
-        self,
-        request_id: str,
-        num_computed_tokens: int,
-    ) -> tuple[list[int], ...]:
-        """Get block ids covering the request's computed tokens."""
-        block_ids = self.get_block_ids(request_id)
-        clipped_block_ids: list[list[int]] = []
-        for group, manager, ids in zip(
+    def acquire_blocks_for_connector(self, request: Request) -> tuple[list[int], ...]:
+        """Return block IDs for transfer. The request holds any reacquired
+        blocks until normal request cleanup releases them.
+        """
+        block_ids: list[list[int]] = []
+        for group, manager in zip(
             self.kv_cache_config.kv_cache_groups,
             self.coordinator.single_type_managers,
-            block_ids,
         ):
+            blocks = manager.acquire_blocks_for_connector(request)
             is_attention = all(
                 isinstance(spec, AttentionSpec)
                 for spec in group.kv_cache_specs.values()
             )
-            if not is_attention or issubclass(group.manager_cls, CrossAttentionManager):
-                clipped_block_ids.append(ids)
-                continue
-
-            num_valid_blocks = cdiv(num_computed_tokens, manager.block_size)
-            clipped_block_ids.append(ids[:num_valid_blocks])
-        return tuple(clipped_block_ids)
+            if is_attention and not issubclass(
+                group.manager_cls, CrossAttentionManager
+            ):
+                blocks = blocks[: cdiv(request.num_computed_tokens, manager.block_size)]
+            block_ids.append([block.block_id for block in blocks])
+        return tuple(block_ids)
 
     def estimate_cached_tokens(self, request: Request) -> int:
         """Estimate the number of tokens cached by the request."""

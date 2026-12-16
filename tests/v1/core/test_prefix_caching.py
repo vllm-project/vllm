@@ -2459,7 +2459,8 @@ def test_block_ids_for_computed_tokens_use_dcp_block_size(dcp):
     (block_ids,) = manager.get_block_ids("0")
     num_computed_blocks = cdiv(62, block_size)
     assert len(block_ids) == num_computed_blocks + 1
-    assert manager.get_block_ids_for_computed_tokens("0", 62) == (
+    req.num_computed_tokens = 62
+    assert manager.acquire_blocks_for_connector(req) == (
         block_ids[:num_computed_blocks],
     )
 
@@ -4873,7 +4874,7 @@ def test_emit_cached_block_events():
 
     pool.emit_cached_block_events(
         request=req,
-        block_indices=range(num_cached_blocks),
+        block_range=range(num_cached_blocks),
         block_size=block_size,
         kv_cache_group_id=kv_cache_group_id,
     )
@@ -4922,7 +4923,7 @@ def test_emit_cached_block_events_disabled():
 
     pool.emit_cached_block_events(
         request=req,
-        block_indices=range(3),
+        block_range=range(3),
         block_size=block_size,
         kv_cache_group_id=0,
     )
@@ -4948,7 +4949,7 @@ def test_emit_cached_block_events_zero_cached():
 
     pool.emit_cached_block_events(
         request=req,
-        block_indices=range(0),
+        block_range=range(0),
         block_size=block_size,
         kv_cache_group_id=0,
     )
@@ -6947,6 +6948,36 @@ def test_retired_decode_state_is_evictable():
     assert all(b.ref_cnt == 1 for b in live)
     pool.free_blocks(held)
     pool.free_blocks(retired[:1])
+    manager.free(req)
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+
+
+@pytest.mark.parametrize("state", ["pending", "cached", "evicted"])
+def test_finished_decode_state_for_connector(state):
+    """Only a committed state can be handed off and held through a delayed free."""
+    manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
+    pool = manager.block_pool
+    req = make_request("a", list(range(16)), 16, sha256)
+    req.append_output_token_ids(list(range(16, 35)))
+    assert manager.allocate_slots(req, 34) is not None
+    req.num_computed_tokens = 34
+    req.status = RequestStatus.FINISHED_STOPPED
+    # The request skipped the state at 32, but another request cached it.
+    assert manager.get_blocks("a").blocks[1][1].is_null
+    blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(req, blocks, 1, 2, 16, 1)
+    pool.free_blocks(blocks)
+    if state != "pending":
+        pool.new_step_starts()
+    if state == "evicted":
+        pool.evict_blocks({blocks[1].block_id})
+
+    ids = manager.acquire_blocks_for_connector(req)
+    assert ids[1][1] == (blocks[1].block_id if state == "cached" else 0)
+    if state == "cached":
+        held = pool.get_new_blocks(pool.get_num_free_blocks())
+        assert blocks[1] not in held
+        pool.free_blocks(held)
     manager.free(req)
     assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
 

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from itertools import islice, pairwise
+from collections.abc import Callable, Iterable, Sequence
+from itertools import islice
 from typing import Any
 
 from vllm.distributed.kv_events import (
@@ -35,18 +35,6 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
-
-
-def _contiguous_ranges(indices: Sequence[int]) -> Iterator[range]:
-    """Split sorted block indices at gaps in the cache."""
-    if not indices:
-        return
-    start = indices[0]
-    for prev, curr in pairwise(indices):
-        if curr != prev + 1:
-            yield range(start, prev + 1)
-            start = curr
-    yield range(start, indices[-1] + 1)
 
 
 class BlockHashToBlockMap:
@@ -265,16 +253,20 @@ class BlockPool:
             request.block_hashes, self.hash_block_size, block_size
         )
 
-        event_indices: list[int] | None = [] if self.enable_kv_cache_events else None
+        event_ranges: list[range] | None = [] if self.enable_kv_cache_events else None
+        start = num_cached_blocks
         # Appended per block below: much cheaper than packing the group id each time.
         group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
-        for i, blk in enumerate(new_full_blocks):
-            # Some blocks may be null or masked out when enabling sparse attention
-            # like sliding window attention, or Mamba models with prefix caching.
-            # We skip null blocks here.
-            if blk.is_null or (block_mask is not None and not block_mask[i]):
+        for idx, blk in enumerate(new_full_blocks, num_cached_blocks):
+            # Each gap in sparse retention starts a new BlockStored event.
+            if blk.is_null or (
+                block_mask is not None and not block_mask[idx - num_cached_blocks]
+            ):
+                if event_ranges is not None:
+                    if start < idx:
+                        event_ranges.append(range(start, idx))
+                    start = idx + 1
                 continue
-            idx = num_cached_blocks + i
             block_hash = block_hashes[idx]
             num_hash_tokens = (idx + 1) * block_size
 
@@ -295,13 +287,15 @@ class BlockPool:
             )
             if not materialized:
                 self._unmaterialized_block_ids.add(blk.block_id)
-            if event_indices is not None:
-                event_indices.append(idx)
 
-        if event_indices:
-            self.emit_cached_block_events(
-                request, event_indices, block_size, kv_cache_group_id
-            )
+        if event_ranges is not None:
+            end = num_cached_blocks + len(new_full_blocks)
+            if start < end:
+                event_ranges.append(range(start, end))
+            for block_range in event_ranges:
+                self.emit_cached_block_events(
+                    request, block_range, block_size, kv_cache_group_id
+                )
 
     def generate_event_extra_keys(
         self, request: Request, start: int, end: int, start_mm_idx: int
@@ -321,67 +315,67 @@ class BlockPool:
     def emit_cached_block_events(
         self,
         request: Request,
-        block_indices: Sequence[int],
+        block_range: range,
         block_size: int,
         kv_cache_group_id: int,
     ) -> None:
-        """Emit BlockStored events without changing the cached blocks.
+        """Emit one BlockStored event for a contiguous range of cached blocks.
 
         In full reporting mode, external consumers such as a gateway also
-        need to learn about blocks reused from the prefix cache. Sparse
-        retention can leave gaps in `block_indices`, so each contiguous run
-        gets its own event and parent hash.
+        need to learn about blocks reused from the prefix cache. Each range
+        has its own parent hash, even when sparse retention skipped that parent.
         """
-        if not self.enable_kv_cache_events or not block_indices:
+        if not self.enable_kv_cache_events or not block_range:
             return
 
         hashes = resolve_block_hashes(
             request.block_hashes, self.hash_block_size, block_size
         )
         curr_mm_idx = 0
-        if request.mm_features and block_indices[0]:
-            start = block_indices[0] * block_size
+        if request.mm_features and block_range.start:
+            start = block_range.start * block_size
             curr_mm_idx, _ = get_mm_features_in_window(
                 request.mm_features, start, start + block_size
             )
 
         lora = request.lora_request
-        for run in _contiguous_ranges(block_indices):
-            block_hashes: list[ExternalBlockHash] = []
-            extra_keys: list[tuple[Any, ...] | None] = []
-            lookahead: list[list[int]] | None = (
-                [] if self.num_hash_lookahead_tokens else None
+        block_hashes: list[ExternalBlockHash] = []
+        extra_keys: list[tuple[Any, ...] | None] = []
+        lookahead: list[list[int]] | None = (
+            [] if self.num_hash_lookahead_tokens else None
+        )
+        for idx in block_range:
+            end = (idx + 1) * block_size
+            block_hashes.append(maybe_convert_block_hash(hashes[idx]))
+            keys, curr_mm_idx = self.generate_event_extra_keys(
+                request, idx * block_size, end, curr_mm_idx
             )
-            for idx in run:
-                end = (idx + 1) * block_size
-                block_hashes.append(maybe_convert_block_hash(hashes[idx]))
-                keys, curr_mm_idx = self.generate_event_extra_keys(
-                    request, idx * block_size, end, curr_mm_idx
-                )
-                extra_keys.append(keys)
-                if lookahead is not None:
-                    lookahead.append(self.get_lookahead_token_ids(request, end))
+            extra_keys.append(keys)
+            if lookahead is not None:
+                lookahead.append(self.get_lookahead_token_ids(request, end))
 
-            parent = (
-                maybe_convert_block_hash(hashes[run.start - 1]) if run.start else None
+        parent = (
+            maybe_convert_block_hash(hashes[block_range.start - 1])
+            if block_range.start
+            else None
+        )
+        self.kv_event_queue.append(
+            BlockStored(
+                block_hashes=block_hashes,
+                parent_block_hash=parent,
+                token_ids=request.all_token_ids[
+                    block_range.start * block_size : block_range.stop * block_size
+                ],
+                block_size=block_size,
+                lora_id=lora.adapter_id if lora else None,
+                medium=self.medium,
+                lora_name=lora.name if lora else None,
+                extra_keys=to_event_extra_keys(extra_keys),
+                group_idx=kv_cache_group_id,
+                session_id=request.session_id,
+                lookahead_token_ids=lookahead,
             )
-            self.kv_event_queue.append(
-                BlockStored(
-                    block_hashes=block_hashes,
-                    parent_block_hash=parent,
-                    token_ids=request.all_token_ids[
-                        run.start * block_size : run.stop * block_size
-                    ],
-                    block_size=block_size,
-                    lora_id=lora.adapter_id if lora else None,
-                    medium=self.medium,
-                    lora_name=lora.name if lora else None,
-                    extra_keys=to_event_extra_keys(extra_keys),
-                    group_idx=kv_cache_group_id,
-                    session_id=request.session_id,
-                    lookahead_token_ids=lookahead,
-                )
-            )
+        )
 
     def cache_partial_block(
         self,
@@ -436,7 +430,7 @@ class BlockPool:
             self._unmaterialized_block_ids.add(block.block_id)
         if self.enable_kv_cache_events:
             self.emit_cached_block_events(
-                request, [idx], self.hash_block_size, kv_cache_group_id
+                request, range(idx, idx + 1), self.hash_block_size, kv_cache_group_id
             )
         return key
 

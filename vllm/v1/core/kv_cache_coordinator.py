@@ -623,26 +623,32 @@ class KVCacheCoordinator:
         computed_blocks: tuple[list[KVCacheBlock], ...],
         num_computed_tokens: int,
     ) -> None:
+        # Hits contain a contiguous suffix per group. Use the same bounds as
+        # lookup to skip null padding without scanning the reused blocks.
+        first_block = [0] * len(computed_blocks)
+        for group in self.limited_context_groups:
+            first, _ = group.get_required_context_block_range(
+                num_computed_tokens, request.num_tokens
+            )
+            for gid in group.group_ids:
+                first_block[gid] = first
+
         for group_idx, blocks in enumerate(computed_blocks):
-            if not blocks:
+            first = first_block[group_idx]
+            if first >= len(blocks):
                 continue
             manager = self.single_type_managers[group_idx]
             pool = manager.block_pool
             num_full, tail = divmod(num_computed_tokens, manager.block_size)
-            indices = [
-                i
-                for i, block in enumerate(blocks)
-                if i < num_full and not block.is_null
-            ]
             pool.emit_cached_block_events(
-                request, indices, manager.block_size, group_idx
+                request, range(first, num_full), manager.block_size, group_idx
             )
             if tail:
                 idx = num_computed_tokens // pool.hash_block_size - 1
                 # A complete block may cover the tail without a partial hash.
                 if pool.get_cached_block(request.block_hashes[idx], [group_idx]):
                     pool.emit_cached_block_events(
-                        request, [idx], pool.hash_block_size, group_idx
+                        request, range(idx, idx + 1), pool.hash_block_size, group_idx
                     )
 
     def reset_prefix_cache(self) -> bool:

@@ -1279,20 +1279,12 @@ def test_connector_finish_registers_partial_tail_before_cleanup():
     scheduler.vllm_config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(is_kv_producer=True)
     )
-    scheduler.kv_cache_manager = MagicMock()
-    scheduler.kv_cache_manager.finalize_partial_tail_offloads.return_value = [
-        (1, 9, 12)
-    ]
-    scheduler.kv_cache_manager.get_block_ids_for_computed_tokens.return_value = (
-        [3],
-        [9],
-    )
-    request = SimpleNamespace(
-        request_id="0",
-        num_computed_tokens=12,
-        num_in_flight_tokens=0,
-        num_prompt_tokens=12,
-    )
+    manager = make_full_mamba_manager(dcp_world_size=1, full_block_size=2)
+    scheduler.kv_cache_manager = manager
+    request = make_request("0", list(range(7)), 2, sha256)
+    assert manager.allocate_slots(request, 6) is not None
+    request.num_computed_tokens = 6
+    source = manager.get_blocks("0").blocks[1][1]
 
     delay_free, kv_xfer_params = scheduler._connector_finished(request)
 
@@ -1300,10 +1292,12 @@ def test_connector_finish_registers_partial_tail_before_cleanup():
     assert kv_xfer_params is None
     assert connector.registered == (
         request,
-        ([3], [9]),
-        [(1, 9, 12)],
+        manager.get_block_ids("0"),
+        [(1, source.block_id, 6)],
     )
-    scheduler.kv_cache_manager.remove_skipped_blocks.assert_called_once()
+    assert source.ref_cnt == 1
+    manager.free(request)
+    assert source.ref_cnt == 0
 
 
 def test_boundary_state_offload_dropped_when_request_freed_before_drain():

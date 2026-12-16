@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
@@ -656,6 +656,15 @@ class SingleTypeKVCacheManager:
             if block.block_hash_num_tokens:
                 return block.block_hash_num_tokens
         return 0
+
+    def acquire_blocks_for_connector(self, request: Request) -> list[KVCacheBlock]:
+        """Release skipped blocks up to the last completed token before transfer."""
+        self.remove_skipped_blocks(
+            request.request_id,
+            max(0, request.num_computed_tokens - request.num_in_flight_tokens),
+            request.num_prompt_tokens,
+        )
+        return self.req_to_blocks.get(request.request_id, [])
 
     def take_pending_boundary_state_offloads(
         self,
@@ -2330,6 +2339,31 @@ class MambaManager(SingleTypeKVCacheManager):
     ) -> None:
         if start_block not in self._mid_block_states.get(request.request_id, ()):
             super().cache_decode_blocks(request, start_block, end_block)
+
+    def acquire_blocks_for_connector(self, request: Request) -> list[KVCacheBlock]:
+        blocks = super().acquire_blocks_for_connector(request)
+        if not self.prefix_caching or self.retention_interval != 0:
+            return blocks
+
+        # Decode may have released the last complete checkpoint from the table.
+        boundary = round_down(
+            request.num_computed_tokens - request.num_in_flight_tokens,
+            self.scheduler_block_size,
+        )
+        hashed = len(request.block_hashes) * self.block_pool.hash_block_size
+        if not request.num_prompt_tokens < boundary <= hashed:
+            return blocks
+
+        idx = boundary // self.block_size - 1
+        if idx >= len(blocks) or not blocks[idx].is_null:
+            return blocks
+
+        cached = self.get_cached_blocks(request.block_hashes, idx, boundary, request)
+        if cached and not self.has_unmaterialized_hit(cached, boundary):
+            # Keep the state alive through delayed transfers until request cleanup.
+            self.block_pool.touch(cached)
+            blocks[idx] = cached[0]
+        return blocks
 
     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
         if block.block_hash is None or block.block_hash_num_tokens is None:

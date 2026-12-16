@@ -3978,20 +3978,7 @@ class Scheduler(SchedulerInterface):
                 self.kv_cache_manager.finalize_partial_tail_offloads(request)
             )
 
-        # Free any out-of-window prefix blocks before we hand the block table to
-        # the connector, on the processed-token basis (see `allocate_slots`).
-        self.kv_cache_manager.remove_skipped_blocks(
-            request_id=request.request_id,
-            processed_computed_tokens=max(
-                0, request.num_computed_tokens - request.num_in_flight_tokens
-            ),
-            num_prompt_tokens=request.num_prompt_tokens,
-        )
-
-        block_ids = self.kv_cache_manager.get_block_ids_for_computed_tokens(
-            request_id=request.request_id,
-            num_computed_tokens=request.num_computed_tokens,
-        )
+        block_ids = self.kv_cache_manager.acquire_blocks_for_connector(request)
         partial_tail_delay = False
         if finished_partial_tails:
             partial_tail_delay = self.connector.register_finished_partial_tail(

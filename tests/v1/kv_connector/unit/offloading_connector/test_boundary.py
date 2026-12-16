@@ -24,7 +24,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boun
     collect_finished_decode_states,
 )
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
@@ -144,27 +143,3 @@ def test_collect_finished_decode_states(
         assert states == []
     else:
         assert states == [(1, blocks[boundary // block_size - 1], boundary)]
-
-
-@pytest.mark.cpu_test
-def test_finished_decode_state_released_by_request():
-    """Only a completed, still cached state can replace an empty request slot."""
-    config = _hybrid_scheduler_config(attn_block_size=16, mamba_block_size=16, dcp=1)
-    request = create_request(num_tokens=48, block_size=16)
-    _finish_request(request, computed_tokens=107, tokens_per_hash=16)
-    request.status = RequestStatus.FINISHED_STOPPED
-    status = _req_status(config, request)
-    pool = BlockPool(num_gpu_blocks=7, enable_caching=True, hash_block_size=16)
-    blocks = pool.get_new_blocks(6)
-    pool.cache_full_blocks(request, blocks, 5, 6, block_size=16, kv_cache_group_id=1)
-    block_ids = ([], [0] * 7)
-    assert collect_finished_decode_states(config, status, block_ids, pool) == []
-
-    pool.new_step_starts()
-    pool.free_blocks(blocks)
-    assert collect_finished_decode_states(config, status, block_ids, pool) == [
-        (1, blocks[5].block_id, 96)
-    ]
-
-    pool.evict_blocks({blocks[5].block_id})
-    assert collect_finished_decode_states(config, status, block_ids, pool) == []

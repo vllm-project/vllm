@@ -16,7 +16,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreJobSink,
 )
 from vllm.utils.math_utils import round_down
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.kv_offload.base import GPULoadStoreSpec
 from vllm.v1.request import RequestStatus
 
@@ -25,7 +24,6 @@ def collect_finished_decode_states(
     config: SchedulerOffloadConfig,
     req_status: RequestOffloadState,
     block_ids: tuple[list[int], ...],
-    block_pool: BlockPool | None = None,
 ) -> list[tuple[int, int, int]]:
     """Select recurrent block states at the last common-grid decode boundary."""
     request = req_status.req
@@ -41,7 +39,8 @@ def collect_finished_decode_states(
     ):
         return []
 
-    # Tokens still in flight have no finalized state.
+    # Same processed-token basis as Core's `cache_blocks_on_free`: tokens that
+    # are still in flight have no finalized state yet.
     confirmed_tokens = max(
         0, request.num_computed_tokens - request.num_in_flight_tokens
     )
@@ -59,16 +58,7 @@ def collect_finished_decode_states(
             continue
         group_blocks = block_ids[group.group_idx]
         block_idx = boundary // group.tokens_per_block - 1
-        if block_idx >= len(group_blocks):
-            continue
-        block_id = group_blocks[block_idx]
-        if not block_id and block_pool is not None:
-            # Decode can release the request's reference before its checkpoint.
-            key = request.block_hashes[boundary // config.tokens_per_hash - 1]
-            cached = block_pool.get_cached_block(key, [group.group_idx])
-            if cached and not block_pool.is_block_unmaterialized(cached[0]):
-                block_id = cached[0].block_id
-        if block_id:
+        if block_idx < len(group_blocks) and (block_id := group_blocks[block_idx]):
             states.append((group.group_idx, block_id, boundary))
     return states
 

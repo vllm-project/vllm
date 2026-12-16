@@ -45,7 +45,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boun
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -301,7 +300,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
-        # Sparse retention can leave the last decode state outside the store mask.
+        # Core keeps the latest common-grid decode state only when retention
+        # is 0. Snapshot that block in request_finished, before it is freed.
         self._store_finished_decode = (
             vllm_config.cache_config.enable_prefix_caching
             and self.config.retention_interval == 0
@@ -2057,7 +2057,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self,
         request: Request,
         block_ids: tuple[list[int], ...],
-        block_pool: BlockPool | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
         """Called when a request has finished, before its blocks are freed.
 
@@ -2092,9 +2091,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 # Save the exact sources before Core drops the request block
                 # table.
                 req_status.finished_boundary_state_offloads = (
-                    collect_finished_decode_states(
-                        self.config, req_status, block_ids, block_pool
-                    )
+                    collect_finished_decode_states(self.config, req_status, block_ids)
                 )
 
             # Keep req_status alive: the store handlers process finished_req_ids
