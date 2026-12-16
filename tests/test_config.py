@@ -483,6 +483,13 @@ def test_sampling_replay_config(config, message):
         ("NixlConnector", {"transfer_mode": "push"}, "kv_producer", 0, False),
         ("NixlPushConnector", {}, "kv_consumer", 0, False),
         ("NixlConnector", {"bidirectional_kv_xfer": True}, "kv_producer", 0, False),
+        (
+            "MultiConnector",
+            {"connectors": [{"kv_connector": "NixlConnector", "kv_role": "kv_both"}]},
+            "kv_both",
+            0,
+            False,
+        ),
         ("ExampleConnector", {}, "kv_consumer", 0, False),
     ],
 )
@@ -518,6 +525,21 @@ def test_gdn_replayssm_nixl_config_validation(
         assert config.use_replayssm_trackers == bool(num_spec)
 
 
+def test_gdn_replayssm_rejects_external_nixl_connector():
+    transfer = KVTransferConfig(
+        kv_connector="NixlPullConnector",
+        kv_connector_module_path="vllm.distributed.kv_transfer.kv_connector.v1.nixl",
+        kv_role="kv_consumer",
+    )
+    with pytest.raises(ValueError, match="KV connectors"):
+        VllmConfig(
+            model_config=ModelConfig(model="Qwen/Qwen3.5-0.8B", max_model_len=2048),
+            cache_config=CacheConfig(use_replayssm=True),
+            kv_transfer_config=transfer,
+            device_config=DeviceConfig("cpu"),
+        )
+
+
 def test_kda_recoverssm_derivation_is_revalidated():
     config = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -527,6 +549,7 @@ def test_kda_recoverssm_derivation_is_revalidated():
             replayssm_buffer_len=16,
         ),
         num_speculative_tokens=3,
+        speculative_config=None,
         model_config=SimpleNamespace(
             supports_replayssm=True,
             architecture="KimiLinearForCausalLM",

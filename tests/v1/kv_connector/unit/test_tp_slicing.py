@@ -8,6 +8,8 @@ have written itself, for prefill/decode engines with different TP sizes and
 layouts.
 """
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -20,6 +22,7 @@ from tests.v1.kv_connector.unit.utils import (
     transfer_kv,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import byte_view, pair_shards
+from vllm.model_executor.layers.mamba.gdn.base import gdn_state_spec
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
@@ -239,22 +242,42 @@ def test_hetero_tp_transfer_assembles_real_layer_states(p_tp, d_tp, name):
 
 
 @pytest.mark.parametrize("num_spec", [0, 3])
+def test_gdn_replayssm_components_preserve_layout(num_spec):
+    spec = gdn_replayssm_spec(BLOCK_SIZE, tp=2, num_spec=num_spec)
+    original = replace(spec, component_specs=())
+    assert spec.page_size_bytes == original.page_size_bytes
+    cache = torch.empty(NUM_BLOCKS, 1, 1, spec.page_size_bytes + 64, dtype=torch.int8)
+    before, after = original.split_states(cache), spec.split_states(cache)
+    assert len(after) == 6
+    for default, sharded in zip(before, after, strict=True):
+        assert sharded.dtype == default.dtype
+        assert sharded.is_set_to(default)
+
+
+@pytest.mark.parametrize("replay_on_decode", [True, False])
+def test_plain_and_replayssm_gdn_pages_do_not_pair(replay_on_decode):
+    replay = gdn_replayssm_spec(BLOCK_SIZE, tp=1, num_spec=0)
+    plain = gdn_state_spec(
+        replace(
+            replay,
+            shapes=replay.shapes[:2],
+            dtypes=replay.dtypes[:2],
+            component_specs=(),
+        )
+    )
+    src, dst = (plain, replay) if replay_on_decode else (replay, plain)
+    with pytest.raises(NotImplementedError, match="checkpoint|temporal"):
+        pair_shards(_views(dst), 1, 0, _views(src), 1, receiving=True)
+
+
+@pytest.mark.parametrize("num_spec", [0, 3])
 def test_gdn_replayssm_nixl_transfer_same_tp(num_spec):
     """Pull live history, then a materialized checkpoint into the same D slot."""
     tp = 2
     spec = gdn_replayssm_spec(block_size=64, tp=tp, num_spec=num_spec)
     size = spec.unpadded_page_size_bytes
-    stride = size + 64
-    dst = torch.full((3, 1, 1, stride), -1, dtype=torch.int8)
+    dst = torch.full((3, 1, 1, size + 64), -1, dtype=torch.int8)
     states = spec.split_states(dst)
-    offset = 0
-    assert len(states) == 6
-    for state, shape, dtype in zip(states, spec.shapes, spec.dtypes, strict=True):
-        assert state.shape == (3, *shape) and state.dtype == dtype
-        assert state.storage_offset() * state.element_size() == offset
-        assert state.stride(0) * state.element_size() == stride
-        offset += state[0].nbytes
-    assert offset == size
 
     def page(cache, slot):
         block = cache[slot : slot + 1, ..., :size]

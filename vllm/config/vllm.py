@@ -105,6 +105,11 @@ _QWEN3_5_ARCHITECTURES = frozenset(
     }
 )
 
+_GDN_REPLAYSSM_ARCHITECTURES = _QWEN3_5_ARCHITECTURES | {
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+}
+
 DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "AliceAIForCausalLM",
@@ -415,6 +420,32 @@ OPTIMIZATION_LEVEL_TO_CONFIG = {
 
 # top_k values the pinned FlashInfer NVLinkOneSidedAlltoAll accepts.
 _ONE_SIDED_SUPPORTED_TOP_K = frozenset({1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 18, 22})
+
+
+def _target_model_config(config: "VllmConfig") -> ModelConfig | None:
+    """Draft configs inherit the target's communication and cache settings."""
+    spec = config.speculative_config
+    if spec is not None and config.model_config is spec.draft_model_config:
+        return spec.target_model_config
+    return config.model_config
+
+
+def _supports_gdn_replayssm_transfer(
+    model: ModelConfig | None, transfer: KVTransferConfig
+) -> bool:
+    if (
+        model is None
+        or model.architecture not in _GDN_REPLAYSSM_ARCHITECTURES
+        or transfer.kv_connector_module_path is not None
+        or transfer.get_from_extra_config("bidirectional_kv_xfer", False)
+    ):
+        return False
+
+    # The NixlConnector alias can resolve to either pull or push.
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlPullConnector
+
+    return KVConnectorFactory.get_connector_class(transfer) is NixlPullConnector
 
 
 def _has_heterogeneous_moe_layers(model_config: "ModelConfig") -> bool:
@@ -1716,15 +1747,7 @@ class VllmConfig:
 
     def _resolve_and_verify_engram_config(self) -> None:
         """Resolve defaults and validate n-gram embedding settings."""
-        model_config = self.model_config
-        speculative_config = self.speculative_config
-        # Draft configs inherit the target's communication groups and settings.
-        # Validate the target because the draft may disable n-gram embeddings.
-        if (
-            speculative_config is not None
-            and model_config is speculative_config.draft_model_config
-        ):
-            model_config = speculative_config.target_model_config
+        model_config = _target_model_config(self)
         if (
             model_config is not None
             and model_config.architecture
@@ -4347,21 +4370,10 @@ class VllmConfig:
             # stock Mamba page (the verify records are kept outside the KV
             # cache), so KV connectors transfer it as usual.
             and not self.cache_config.use_kda_recoverssm
+            and not _supports_gdn_replayssm_transfer(
+                _target_model_config(self), transfer
+            )
         ):
-            # NIXL Pull reshards the GDN states and copies each slot's tracker.
-            if (
-                self.model_config is not None
-                and (
-                    self.model_config.architecture in _QWEN3_5_ARCHITECTURES
-                    or self.model_config.architecture
-                    in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
-                )
-                and transfer.kv_connector_module_path is None
-                and transfer.kv_connector in ("NixlConnector", "NixlPullConnector")
-                and transfer.get_from_extra_config("transfer_mode", "pull") == "pull"
-                and not transfer.get_from_extra_config("bidirectional_kv_xfer", False)
-            ):
-                return self
             raise ValueError(
                 "--use-replayssm is incompatible with KV connectors except "
                 "for KDA RecoverSSM and Qwen GDN with NIXL Pull"
