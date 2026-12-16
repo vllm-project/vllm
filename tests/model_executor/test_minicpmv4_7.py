@@ -211,6 +211,28 @@ def test_canvas_mrope_newline_between_video_frames():
     assert delta == -1
 
 
+def test_canvas_mrope_inter_frame_newline_is_text_with_buffer():
+    tokens = [
+        _TEXT,
+        _IM_START,
+        _VIDEO_PAD,
+        _IM_END,
+        _NEWLINE,
+        _IM_START,
+        _VIDEO_PAD,
+        _IM_END,
+        _TEXT,
+    ]
+    positions, delta = _canvas_positions(tokens, [[4, 4], [4, 4]])
+
+    assert positions == [
+        [0, 1, 1, 1, 3, 5, 5, 5, 7],
+        [0, 0, 1, 2, 3, 4, 5, 6, 7],
+        [0, 0, 1, 2, 3, 4, 5, 6, 7],
+    ]
+    assert delta == -1
+
+
 def test_canvas_mrope_thumbnail_matches_reference():
     # <text> <image> PAD </image> <text>; 16x turns a 4x4 patch grid into 1 token.
     tokens = [_TEXT, _IM_START, _IMAGE_PAD, _IM_END, _TEXT]
