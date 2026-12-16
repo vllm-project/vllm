@@ -50,6 +50,7 @@ from .video_kwargs import KNOWN_PER_VIDEO_KWARGS, VideoKwargScope
 
 if TYPE_CHECKING:
     from ..cache import BaseMultiModalProcessorCache
+    from ..cache.base import MultiModalProcessorCacheInItem
 else:
     BaseMultiModalProcessorCache = object
 
@@ -1744,36 +1745,53 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             for item_hash in hashes:
                 cache.touch_sender_cache_item(item_hash)
 
-        mm_missing_next_idx = defaultdict[str, int](lambda: 0)
+        merged_kwargs: dict[str, list[MultiModalKwargsItem | None]] = {
+            modality: [None] * len(hashes)
+            for modality, hashes in mm_hashes.items()
+            if hashes
+        }
+        merged_prompt_updates: dict[str, list[Sequence[ResolvedPromptUpdate]]] = {
+            modality: [()] * len(hashes)
+            for modality, hashes in mm_hashes.items()
+            if hashes
+        }
 
-        merged_kwargs = defaultdict[str, list[MultiModalKwargsItem | None]](list)
-        merged_prompt_updates = defaultdict[str, list[Sequence[ResolvedPromptUpdate]]](
-            list
-        )
+        def merge_item(
+            modality: str,
+            item_idx: int,
+            item_hash: str,
+            item: "MultiModalProcessorCacheInItem",
+        ) -> None:
+            kwargs, updates = cache.get_and_update_item(item, item_hash)
+            merged_kwargs[modality][item_idx] = kwargs
+            merged_prompt_updates[modality][item_idx] = [
+                self._recompute_cached_prompt_update(update, item_idx)
+                for update in updates
+            ]
+
+        # Serve the hits before inserting the misses. A request can be larger
+        # than the cache, and an insert may evict any entry -- including one
+        # this request was promised as a hit but has not read yet. Reading hits
+        # first removes that window without changing the order in which the
+        # request's misses are cached.
         for modality, hashes in mm_hashes.items():
-            missing_kwargs = mm_missing_kwargs.get(modality, [])
-            missing_prompt_updates = mm_missing_prompt_updates.get(modality, [])
-
             for item_idx, item_hash in enumerate(hashes):
-                item = cached_items.get(item_hash)
+                if mm_is_cached[modality][item_idx]:
+                    merge_item(
+                        modality,
+                        item_idx,
+                        item_hash,
+                        cached_items.get(item_hash),
+                    )
+
+        for modality, hashes in mm_hashes.items():
+            missing_items = zip(
+                mm_missing_kwargs.get(modality, []),
+                mm_missing_prompt_updates.get(modality, []),
+            )
+            for item_idx, item_hash in enumerate(hashes):
                 if not mm_is_cached[modality][item_idx]:
-                    missing_next_idx = mm_missing_next_idx[modality]
-                    missing_kwargs_item = missing_kwargs[missing_next_idx]
-                    missing_updates_item = missing_prompt_updates[missing_next_idx]
-
-                    mm_missing_next_idx[modality] += 1
-
-                    item = missing_kwargs_item, missing_updates_item
-
-                kwargs, updates = cache.get_and_update_item(item, item_hash)
-
-                merged_kwargs[modality].append(kwargs)
-                merged_prompt_updates[modality].append(
-                    [
-                        self._recompute_cached_prompt_update(update, item_idx)
-                        for update in updates
-                    ]
-                )
+                    merge_item(modality, item_idx, item_hash, next(missing_items))
 
         mm_kwargs = MultiModalKwargsItems(merged_kwargs)
         mm_prompt_updates = dict(merged_prompt_updates)
