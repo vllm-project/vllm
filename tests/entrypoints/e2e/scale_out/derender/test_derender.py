@@ -3,6 +3,8 @@
 
 """Tests for the /derender endpoints (postprocessing counterpart to /render)."""
 
+import json
+
 import httpx
 import pytest
 import pytest_asyncio
@@ -1208,11 +1210,11 @@ PARSER_MODEL = "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
 
 
 @pytest.fixture(scope="module")
-def parser_server():
+def parser_server(request):
     args = [
         "--enable-auto-tool-choice",
         "--tool-call-parser",
-        "hermes",
+        getattr(request, "param", "hermes"),
         "--reasoning-parser",
         "deepseek_r1",
     ]
@@ -1482,6 +1484,7 @@ async def test_e2e_parsed_logprobs_follow_include_reasoning(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("parser_server", ["hermes", "xlam"], indirect=True)
 async def test_e2e_parsed_tool_call(parser_client, parser_tokenizer):
     """<tool_call> extracted into tool_calls field."""
     messages = [{"role": "user", "content": "Weather in Paris?"}]
@@ -1516,8 +1519,9 @@ async def test_e2e_parsed_tool_call(parser_client, parser_tokenizer):
     )
     assert resp.status_code == 200, resp.text
     choice = resp.json()["choices"][0]
-    assert choice["message"]["tool_calls"]
-    assert choice["message"]["tool_calls"][0]["function"]["name"] == "get_weather"
+    (call,) = choice["message"]["tool_calls"]
+    assert call["function"]["name"] == "get_weather"
+    assert json.loads(call["function"]["arguments"]) == {"city": "Paris"}
 
 
 @pytest.mark.asyncio

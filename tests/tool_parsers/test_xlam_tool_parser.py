@@ -97,8 +97,16 @@ def stream_delta_message_generator(
         read_offset = new_read_offset
 
 
-def test_extract_tool_calls_no_tools(xlam_tool_parser):
-    model_output = "This is a test"
+@pytest.mark.parametrize(
+    "model_output",
+    [
+        "This is a test",
+        '```json\n{"name":"weather","arguments":{}}\n```',
+        '<tool_call>{"name":"weather"}</tool_call>',
+        '<think><tool_call>{"name":"weather","arguments":{}}</tool_call></think>Done.',
+    ],
+)
+def test_extract_tool_calls_no_tools(xlam_tool_parser, model_output):
     extracted_tool_calls = xlam_tool_parser.extract_tool_calls(
         model_output, request=None
     )
@@ -107,8 +115,16 @@ def test_extract_tool_calls_no_tools(xlam_tool_parser):
     assert extracted_tool_calls.content == model_output
 
 
+def test_untagged_object_after_thinking(xlam_tool_parser):
+    obj = '{"name":"weather","arguments":{}}'
+    output = f"<think><tool_call>{obj}</tool_call></think>{obj}"
+    result = xlam_tool_parser.extract_tool_calls(output, request=None)
+    assert not result.tools_called
+
+
 @pytest.mark.parametrize(
     ids=[
+        "single_object_with_tool_call_xml_tags",
         "parallel_tool_calls",
         "single_tool_with_think_tag",
         "single_tool_with_json_code_block",
@@ -117,6 +133,20 @@ def test_extract_tool_calls_no_tools(xlam_tool_parser):
     ],
     argnames=["model_output", "expected_tool_calls", "expected_content"],
     argvalues=[
+        (
+            (
+                'Checking.<tool_call>{"name":"weather","arguments":{"city":"Dallas"}}'
+                "</tool_call>"
+            ),
+            [
+                ToolCall(
+                    function=FunctionCall(
+                        name="weather", arguments='{"city": "Dallas"}'
+                    )
+                )
+            ],
+            "Checking.",
+        ),
         (
             """[{"name": "get_current_weather", "arguments": {"city": "Dallas", "state": "TX", "unit": "fahrenheit"}}, {"name": "get_current_weather", "arguments": {"city": "Orlando", "state": "FL", "unit": "fahrenheit"}}]""",  # noqa: E501
             [

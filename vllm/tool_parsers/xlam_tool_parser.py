@@ -69,40 +69,35 @@ class xLAMToolParser(ToolParser):
         Returns:
             Tuple of (content, potential_tool_calls_json)
         """
-        # Check for thinking tag
         thinking_match = re.search(self.thinking_tag_pattern, model_output)
+        search_text = model_output
+        content = None
         if thinking_match:
-            content = model_output[: thinking_match.start() + len("</think>")].strip()
-            thinking_content = thinking_match.group(1).strip()
-
-            # Try to parse the thinking content as JSON
+            content = model_output[: thinking_match.start(1)].strip()
+            search_text = thinking_match.group(1).strip()
             try:
-                json.loads(thinking_content)
-                return content, thinking_content
+                json.loads(search_text)
+                return content, search_text
             except json.JSONDecodeError:
-                # If can't parse as JSON, look for JSON code blocks
-                for json_pattern in self.json_code_block_patterns:
-                    json_matches = re.findall(json_pattern, thinking_content)
-                    if json_matches:
-                        for json_str in json_matches:
-                            try:
-                                json.loads(json_str)
-                                return content, json_str
-                            except json.JSONDecodeError:
-                                continue
+                pass
 
-        # Check for JSON code blocks in the entire output
-        for json_pattern in self.json_code_block_patterns:
-            json_matches = re.findall(json_pattern, model_output)
-            if json_matches:
-                for json_str in json_matches:
-                    try:
-                        json.loads(json_str)
-                        # Extract content by removing the JSON code block
-                        content = re.sub(json_pattern, "", model_output).strip()
-                        return content, json_str
-                    except json.JSONDecodeError:
-                        continue
+        for pattern in self.json_code_block_patterns:
+            for match in re.finditer(pattern, search_text):
+                json_str = match.group(1)
+                try:
+                    value = json.loads(json_str)
+                except json.JSONDecodeError:
+                    continue
+                if (
+                    search_text.startswith("<tool_call>", match.start())
+                    and isinstance(value, dict)
+                    and "name" in value
+                    and "arguments" in value
+                ):
+                    json_str = f"[{json_str}]"
+                if content is None:
+                    content = re.sub(pattern, "", model_output).strip()
+                return content, json_str
 
         # If the entire output is a valid JSON array or looks like one, treat it as tool calls
         if model_output.strip().startswith("["):
