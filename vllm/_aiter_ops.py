@@ -4765,13 +4765,13 @@ class rocm_aiter_ops:
             if row_is_padding is None:
                 scale = torch.empty(1, dtype=torch.float32, device=x.device)
             else:
-                # Max over non-padding rows only. masked_amax_scale is a
-                # possible Triton follow-up (needs get_fp8_min_max divisor).
+                # masked_fill keeps the shape, so this stays on the gpu (no cpu sync).
                 rows = x.reshape(num_tokens, x.shape[-1])
-                real_rows = rows[~row_is_padding]
                 fp8_max = get_fp8_min_max()[1]
                 amax = (
-                    real_rows.abs().amax() if real_rows.numel() > 0 else x.new_zeros(())
+                    rows.masked_fill(row_is_padding.unsqueeze(-1), 0.0)
+                    .abs()
+                    .amax()
                 )
                 amax = amax.to(torch.float32)
                 scale = (amax / fp8_max).reshape(1)
