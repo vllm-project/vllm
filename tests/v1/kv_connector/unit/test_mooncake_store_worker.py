@@ -7115,9 +7115,9 @@ def test_hybrid_mla_disagg_keys_and_put_ownership(
             req = ReqMeta(
                 "boundary",
                 token_len,
-                ([0], [0]),
+                ([1], [1]),
                 hashes,
-                boundary_puts=[BoundaryPut(g, 0, token_len) for g in range(2)],
+                boundary_puts=[BoundaryPut(g, 1, token_len) for g in range(2)],
             )
             for key, _, _, metadata in sender._boundary_puts(req):
                 boundary[metadata.group_id].update([key])
