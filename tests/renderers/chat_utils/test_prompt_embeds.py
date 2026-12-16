@@ -365,6 +365,139 @@ async def test_omitted_reasoning_embed_does_not_shift_content_embed(
         renderer.shutdown()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_value_dependent_template_ordering_preserves_embed_alignment(
+    tokenizer, is_async
+):
+    """Value-dependent template sorting must keep each embedding with its message."""
+    user_embed = torch.full((2, _MOCK_HIDDEN_SIZE), 1.0)
+    assistant_embed = torch.full((3, _MOCK_HIDDEN_SIZE), 2.0)
+    request = ChatCompletionRequest(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "prompt_embeds", "data": _encode_tensor(user_embed)}
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "prompt_embeds", "data": _encode_tensor(assistant_embed)}
+                ],
+            },
+        ]
+    )
+    mc = _make_mock_model_config()
+    mc.renderer_num_workers = 1
+    mc.supports_multimodal_inputs = False
+    mc.hf_config = SimpleNamespace(model_type="gpt2", use_unified_vision_chunk=False)
+    renderer = HfRenderer(
+        SimpleNamespace(
+            model_config=mc,
+            parallel_config=SimpleNamespace(_api_process_rank=0),
+        ),
+        tokenizer,
+    )
+    template = (
+        "{% for m in messages|sort(attribute='content', reverse=true) %}"
+        "{{ m['role'] }}={{ m['content'] }};{% endfor %}"
+    )
+    params = ChatParams(
+        chat_template=template,
+        chat_template_content_format="string",
+        chat_template_kwargs={"tokenize": True},
+    )
+    try:
+        render = (
+            renderer.render_messages_async if is_async else renderer.render_messages
+        )
+        conversation, prompt = await _maybe_await(render, request.messages, params)
+        assert [m["content"] for m in conversation] == [
+            PROMPT_EMBEDS_PLACEHOLDER_TOKEN,
+            PROMPT_EMBEDS_PLACEHOLDER_TOKEN,
+        ]
+
+        token_ids = prompt["prompt_token_ids"]
+        is_token_ids = prompt["prompt_is_token_ids"]
+        embeds = prompt["prompt_embeds"]
+
+        paired: dict[str, torch.Tensor] = {}
+        idx = 0
+        while idx < len(token_ids):
+            text_start = idx
+            while idx < len(token_ids) and is_token_ids[idx]:
+                idx += 1
+            if idx >= len(token_ids):
+                break
+            embed_start = idx
+            while idx < len(token_ids) and not is_token_ids[idx]:
+                idx += 1
+            prefix = tokenizer.decode(token_ids[text_start:embed_start])
+            role = "assistant" if "assistant" in prefix else "user"
+            paired[role] = embeds[embed_start:idx]
+
+        assert set(paired) == {"user", "assistant"}
+        assert torch.equal(paired["user"], user_embed)
+        assert torch.equal(paired["assistant"], assistant_embed)
+    finally:
+        renderer.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tokenize", [False, True], ids=["text", "tokens"])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_omitted_all_prompt_embeds_respects_tokenize_flag(
+    tokenizer, tokenize, is_async
+):
+    """When a template drops all embeddings, honor the caller's `tokenize` flag."""
+    dropped = torch.full((2, _MOCK_HIDDEN_SIZE), 1.0)
+    request = ChatCompletionRequest(
+        messages=[
+            {
+                "role": "assistant",
+                "content": "hello",
+                "reasoning": {
+                    "type": "prompt_embeds",
+                    "data": _encode_tensor(dropped),
+                },
+            }
+        ]
+    )
+    mc = _make_mock_model_config()
+    mc.renderer_num_workers = 1
+    mc.supports_multimodal_inputs = False
+    mc.hf_config = SimpleNamespace(model_type="gpt2", use_unified_vision_chunk=False)
+    renderer = HfRenderer(
+        SimpleNamespace(
+            model_config=mc,
+            parallel_config=SimpleNamespace(_api_process_rank=0),
+        ),
+        tokenizer,
+    )
+    template = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
+    params = ChatParams(
+        chat_template=template,
+        chat_template_content_format="string",
+        chat_template_kwargs={"tokenize": tokenize},
+    )
+    try:
+        render = (
+            renderer.render_messages_async if is_async else renderer.render_messages
+        )
+        _, prompt = await _maybe_await(render, request.messages, params)
+        assert "prompt_embeds" not in prompt
+        if tokenize:
+            assert prompt["prompt_token_ids"] == tokenizer.encode(
+                "hello", add_special_tokens=False
+            )
+        else:
+            assert prompt["prompt"] == "hello"
+    finally:
+        renderer.shutdown()
+
+
 # Each layout entry is one content part:
 #   ("text", "A")  -> {"type": "text", "text": "A"}
 #   ("embed", N)   -> {"type": "prompt_embeds", "data": <base64 of (N, H) tensor>}
