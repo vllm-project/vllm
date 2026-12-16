@@ -20,7 +20,7 @@ first one):
 - `triton`: `TRITON_ATTN` with its own kernel (FlashAttention path disabled).
 - `triton_fa`: `TRITON_ATTN` as shipped; it hands these batches to
   FlashAttention-2 on SM 8.x and FlashAttention-3 on SM 9.x.
-- `flashinfer`: `FLASHINFER` with native mm-prefix ranges (#46558).
+- `flashinfer`: `FLASHINFER` with native mm-prefix ranges.
 
 Example (a Qwen3.5-9B full-attention layer), from benchmarks/attention_benchmarks:
 
@@ -45,6 +45,7 @@ from runner import (
 )
 
 from vllm.config import set_current_vllm_config
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import (
     get_supported_kv_cache_layouts,
     resolve_kv_cache_layout,
@@ -102,6 +103,8 @@ def run(
     block_size = config.block_size
     max_blocks = int(table.max()) + 1
     vllm_config = _create_vllm_config(config, max_blocks, max(kv_lens))
+    # FlashInfer picks its native mm-prefix path only when it is the chosen backend.
+    vllm_config.attention_config.backend = AttentionBackendEnum[config.backend]
     # Builders size their staging buffers by the step budget.
     scheduler = vllm_config.scheduler_config
     budget = max(scheduler.max_num_batched_tokens, sum(q_lens))
@@ -113,6 +116,7 @@ def run(
         backend_class, impl, layer = _create_backend_impl(
             _get_backend_config(config.backend), config, device, dtype
         )
+        layer.use_mm_prefix = True
         supported = get_supported_kv_cache_layouts([backend_class])
         layout = resolve_kv_cache_layout(vllm_config, [[m.name for m in supported]])
         common = _build_common_attn_metadata(q_lens, kv_lens, block_size, device)

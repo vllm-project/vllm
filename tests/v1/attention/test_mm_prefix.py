@@ -40,34 +40,8 @@ requires_fa4 = pytest.mark.skipif(
     not _fa4_available(), reason="FA4 mm_prefix mask_mod requires FA4"
 )
 
-# Imported conditionally because these pull in CuTe / FA4 build artifacts that
-# are absent wherever requires_fa4 skips.
-if _fa4_available():
-    from types import MethodType
-
-    from tests.v1.attention.test_attention_backends import (
-        MockAttentionLayer,
-        create_and_prepopulate_kv_cache,
-    )
-    from tests.v1.attention.utils import (
-        BatchSpec,
-        create_common_attn_metadata,
-        create_standard_kv_cache_spec,
-        create_vllm_config,
-    )
-    from vllm.config import set_current_vllm_config
-    from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
-    from vllm.v1.attention.backends.flash_attn import (
-        FlashAttentionImpl,
-        FlashAttentionMetadataBuilder,
-        _make_mm_prefix_mask_mod,
-    )
-    from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
-    from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
-
 
 def _prefix_lm_fa_available() -> bool:
-    """The Triton backend's FlashAttention PrefixLM path: FA2 on SM 8.x, FA3 on 9.x."""
     if not current_platform.is_cuda():
         return False
     from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
@@ -84,7 +58,9 @@ requires_prefix_lm_fa = pytest.mark.skipif(
     reason="Triton PrefixLM fast path needs FA2 on SM 8.x or FA3 on SM 9.x",
 )
 
-if _prefix_lm_fa_available() and not _fa4_available():
+# Imported conditionally because these pull in CuTe / FA4 build artifacts that
+# are absent wherever requires_fa4 skips.
+if _fa4_available() or _prefix_lm_fa_available():
     from types import MethodType
 
     from tests.v1.attention.test_attention_backends import (
@@ -94,10 +70,20 @@ if _prefix_lm_fa_available() and not _fa4_available():
     from tests.v1.attention.utils import (
         BatchSpec,
         create_common_attn_metadata,
+        create_standard_kv_cache_spec,
         create_vllm_config,
     )
     from vllm.config import set_current_vllm_config
     from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
+
+if _fa4_available():
+    from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
+    from vllm.v1.attention.backends.flash_attn import (
+        FlashAttentionImpl,
+        FlashAttentionMetadataBuilder,
+        _make_mm_prefix_mask_mod,
+    )
+    from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
 
 if _prefix_lm_fa_available():
     from vllm.v1.attention.backends.triton_attn import (
@@ -932,26 +918,18 @@ PREFIX_LM_MM_RANGES = {
 
 @requires_prefix_lm_fa
 @pytest.mark.parametrize("head_size", [128, 256])
-@pytest.mark.parametrize("with_decode", [False, True])
-@pytest.mark.parametrize("sliding_window", [None, 32])
+@pytest.mark.parametrize("case", ["prefill", "decode", "window", "causal_layer"])
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
 def test_triton_prefix_lm_matches_dense_reference(
     head_size: int,
-    with_decode: bool,
-    sliding_window: int | None,
+    case: str,
     layout: KVCacheLayout,
     monkeypatch,
 ):
-    """A PrefixLM prefill takes the FlashAttention path, anything else Triton.
-
-    The batch is built from real metadata and a real `TritonAttentionImpl`.
-    The decode row has a query outside every range, so it must leave the fast
-    path off. A sliding-window layer must keep Triton too: FlashAttention would
-    let query 200 of request 0 see key 0, outside its 32-token window. Without
-    a window the output is checked against the dense reference; with one it
-    must equal the Triton kernel's own output, because this path leaves such
-    layers unchanged.
-    """
+    """Only a PrefixLM prefill takes FlashAttention. With a 32-token window it
+    would let query 200 of request 0 see key 0, so window layers keep Triton."""
+    with_decode = case == "decode"
+    sliding_window = 32 if case == "window" else None
     import vllm.v1.attention.backends.fa_utils as fa_utils
 
     fa_calls = []
@@ -1039,7 +1017,8 @@ def test_triton_prefix_lm_matches_dense_reference(
             kv_cache_dtype="auto",
         )
         layer = MockAttentionLayer(DEVICE)
-        impl.do_kv_cache_update(layer, key, value, kv_cache, attn_metadata.slot_mapping)
+        layer.use_mm_prefix = case != "causal_layer"
+        impl.do_kv_cache_update(layer, key, value, kv_cache, common.slot_mapping)
         actual = impl.forward(
             layer,
             query,
@@ -1051,8 +1030,14 @@ def test_triton_prefix_lm_matches_dense_reference(
         )
 
     assert (attn_metadata.prefix_lm_fa is not None) is (not with_decode)
-    takes_fa = not with_decode and sliding_window is None
-    assert bool(fa_calls) is takes_fa
+    fa_version = 2 if current_platform.is_device_capability_family(80) else 3
+    assert fa_calls == ([fa_version] if case == "prefill" else [])
+
+    ref_args = (query, k_fulls, v_fulls, query_lens, seq_lens)
+    if case == "causal_layer":
+        expected = _dense_reference(*ref_args, {}, None, scale)
+        torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
+        return
 
     if sliding_window is not None:
         with set_current_vllm_config(vllm_config):
@@ -1068,7 +1053,6 @@ def test_triton_prefix_lm_matches_dense_reference(
         torch.testing.assert_close(actual, triton_only, atol=0, rtol=0)
         return
 
-    ref_args = (query, k_fulls, v_fulls, query_lens, seq_lens)
     expected = _dense_reference(*ref_args, mm_ranges, None, scale)
     torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
 

@@ -124,9 +124,10 @@ A query in range `[start, end]` attends to keys `0..end`, so each
 path also requires:
 
 - the FA2 or FA3 build to be available;
-- a decoder layer with head size 256 or less (equal for keys and values) and
-  no sliding window, chunked local attention, R-SWA, ALiBi, logits soft cap or
-  sinks;
+- a decoder layer that uses the multimodal-prefix mask (`use_mm_prefix`), with
+  a head size that is a multiple of 8 and at most 256 (equal for keys and
+  values), and no sliding window, chunked local attention, R-SWA, ALiBi, logits
+  soft cap or sinks;
 - an unquantized KV cache and an FP16 or BF16 query;
 - `VLLM_BATCH_INVARIANT` off, since the choice depends on the whole batch.
 

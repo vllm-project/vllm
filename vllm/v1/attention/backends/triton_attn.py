@@ -5,6 +5,7 @@
 from dataclasses import dataclass, replace
 from typing import ClassVar, NamedTuple
 
+import numpy as np
 import torch
 
 import vllm.envs as envs
@@ -30,7 +31,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
-from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+from vllm.v1.attention.backends import fa_utils
 from vllm.v1.attention.backends.utils import (
     compute_mm_prefix_range_tensor,
     get_num_attention_heads_from_layers,
@@ -69,7 +70,7 @@ class PrefixLMFASegments(NamedTuple):
     block_table: torch.Tensor
     max_seqlen_q: int
     max_seqlen_k: int
-    fa_version: int = 2
+    fa_version: int
 
 
 @dataclass
@@ -230,13 +231,8 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             dtype=torch.float32,
             device=device,
         )
-        # PrefixLM prefill on FlashAttention: FA2 on Ampere and Ada, FA3 on
-        # Hopper. Newer GPUs stay on the Triton kernel here: vLLM's FA2/FA3
-        # builds have no SM 12.x code, and on SM 10.x FA4 and FlashInfer apply
-        # the PrefixLM mask natively in their own backends.
-        # The choice depends on the whole batch, so it is off when results must
-        # not depend on batching. Layer-level limits (sliding window, ALiBi,
-        # softcap, sinks) are checked by TritonAttentionImpl.
+        # FA2 on SM 8.x, FA3 on SM 9.x (no SM 12.x cubins; SM 10.x has FA4 and
+        # FlashInfer). Off when batch invariant: dispatch depends on the batch.
         self.prefix_lm_fa_version: int | None = None
         if (
             current_platform.is_cuda()
@@ -244,33 +240,22 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             and model_config.rswa_window is None
             and kv_cache_spec.kv_quant_mode == KVQuantMode.NONE
             and kv_cache_spec.head_size <= 256
+            and kv_cache_spec.head_size % 8 == 0
             and kv_cache_spec.head_size_v in (None, kv_cache_spec.head_size)
         ):
             if current_platform.is_device_capability_family(
                 80
-            ) and is_fa_version_supported(2):
+            ) and fa_utils.is_fa_version_supported(2):
                 self.prefix_lm_fa_version = 2
             elif current_platform.is_device_capability_family(
                 90
-            ) and is_fa_version_supported(3):
+            ) and fa_utils.is_fa_version_supported(3):
                 self.prefix_lm_fa_version = 3
-        self.prefix_lm_fa = self.prefix_lm_fa_version is not None
-        if self.prefix_lm_fa:
-            # Persistent staging so build() does not allocate. A batch with more
-            # (request, range) pieces than this keeps the Triton kernel.
-            self.prefix_lm_max_segments = 4 * vllm_config.scheduler_config.max_num_seqs
-            n = self.prefix_lm_max_segments
-            self.prefix_lm_cu_seqlens_q = CpuGpuBuffer(
-                n + 1, dtype=torch.int32, device=device
-            )
-            self.prefix_lm_seqused_k = CpuGpuBuffer(n, dtype=torch.int32, device=device)
-            self.prefix_lm_rows = CpuGpuBuffer(n, dtype=torch.int64, device=device)
-            self.prefix_lm_block_table: torch.Tensor | None = None
-            # build() refills the page-locked staging arrays and copies them to
-            # the GPU asynchronously. With async scheduling or pipeline
-            # parallelism several steps are in flight, so wait for the previous
-            # step's copies before overwriting the arrays (as in #64165).
-            self.prefix_lm_copied = torch.cuda.Event(blocking=True)
+        # A batch with more (request, range) pieces than this keeps Triton.
+        self.prefix_lm_max_segments = 4 * vllm_config.scheduler_config.max_num_seqs
+        self.prefix_lm_staging: tuple[CpuGpuBuffer, CpuGpuBuffer, CpuGpuBuffer] | None
+        self.prefix_lm_staging = None
+        self.prefix_lm_block_table: torch.Tensor | None = None
         self.rswa_window = model_config.rswa_window
         # R-SWA restages prefix lengths in build(), which the no-op
         # update_draft_decode_metadata() does not refresh.
@@ -343,7 +328,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         mm_ranges = common_attn_metadata.mm_req_doc_ranges
         if mm_ranges is not None:
             attn_metadata.mm_prefix_range = mm_ranges
-            if self.prefix_lm_fa:
+            if self.prefix_lm_fa_version is not None:
                 attn_metadata.prefix_lm_fa = self._build_prefix_lm_fa(
                     common_attn_metadata, mm_ranges
                 )
@@ -369,23 +354,15 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         common_attn_metadata: CommonAttentionMetadata,
         mm_ranges: dict[int, list[tuple[int, int]]],
     ) -> PrefixLMFASegments | None:
-        """Split each request's queries by bidirectional range.
-
-        A query in range `[start, end]` attends to keys `0..end`, which is
-        plain non-causal attention over `end + 1` keys, so every
-        (request, range) piece is one FlashAttention sequence. Returns None
-        unless every query token lies in a range, as in a PrefixLM prefill.
-        """
         seq_lens = common_attn_metadata.seq_lens_cpu_upper_bound
         if seq_lens is None:
             return None
         query_start_loc = common_attn_metadata.query_start_loc_cpu.tolist()
-        self.prefix_lm_copied.synchronize()
-        cu_seqlens_q = self.prefix_lm_cu_seqlens_q.np
-        seqused_k = self.prefix_lm_seqused_k.np
-        rows = self.prefix_lm_rows.np
-        cu_seqlens_q[0] = 0
-        n = max_q = max_k = 0
+        # A query in range [start, end] sees keys 0..end: one non-causal FA
+        # sequence per (request, range) piece, if ranges cover every query.
+        q_lens: list[int] = []
+        k_lens: list[int] = []
+        rows: list[int] = []
         for req_idx in range(common_attn_metadata.num_reqs):
             query_len = query_start_loc[req_idx + 1] - query_start_loc[req_idx]
             seq_len = int(seq_lens[req_idx])
@@ -395,16 +372,34 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 first, last = max(start, context_len), min(end + 1, seq_len)
                 if start >= end or first >= last:
                     continue
-                if n == self.prefix_lm_max_segments:
+                if len(rows) == self.prefix_lm_max_segments:
                     return None
-                cu_seqlens_q[n + 1] = cu_seqlens_q[n] + last - first
-                seqused_k[n] = last
-                rows[n] = req_idx
-                max_q, max_k = max(max_q, last - first), max(max_k, last)
+                q_lens.append(last - first)
+                k_lens.append(last)
+                rows.append(req_idx)
                 covered += last - first
-                n += 1
             if covered != query_len:
                 return None
+        n = len(rows)
+        if n == 0:
+            return None
+        if self.prefix_lm_staging is None:
+            m = self.prefix_lm_max_segments
+            self.prefix_lm_staging = (
+                CpuGpuBuffer(m + 1, dtype=torch.int32, device=self.device),
+                CpuGpuBuffer(m, dtype=torch.int32, device=self.device),
+                CpuGpuBuffer(m, dtype=torch.int64, device=self.device),
+            )
+            self.prefix_lm_copied = torch.cuda.Event(blocking=True)
+        else:
+            # Steps in flight (async scheduling, PP) may still be copying from
+            # the pinned staging arrays.
+            self.prefix_lm_copied.synchronize()
+        cu_seqlens_q, seqused_k, row_buf = self.prefix_lm_staging
+        cu_seqlens_q.np[0] = 0
+        np.cumsum(q_lens, out=cu_seqlens_q.np[1 : n + 1])
+        seqused_k.np[:n] = k_lens
+        row_buf.np[:n] = rows
         block_table = common_attn_metadata.block_table_tensor
         out = self.prefix_lm_block_table
         if out is None or out.shape[1] != block_table.shape[1]:
@@ -413,19 +408,18 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 dtype=block_table.dtype,
                 device=block_table.device,
             )
-        torch.index_select(
-            block_table, 0, self.prefix_lm_rows.copy_to_gpu(n), out=out[:n]
-        )
-        cu_seqlens_q_gpu = self.prefix_lm_cu_seqlens_q.copy_to_gpu(n + 1)
-        seqused_k_gpu = self.prefix_lm_seqused_k.copy_to_gpu(n)
+        torch.index_select(block_table, 0, row_buf.copy_to_gpu(n), out=out[:n])
+        cu_seqlens_q_gpu = cu_seqlens_q.copy_to_gpu(n + 1)
+        seqused_k_gpu = seqused_k.copy_to_gpu(n)
         self.prefix_lm_copied.record()
+        assert self.prefix_lm_fa_version is not None
         return PrefixLMFASegments(
             cu_seqlens_q=cu_seqlens_q_gpu,
             seqused_k=seqused_k_gpu,
             block_table=out[:n],
-            max_seqlen_q=max_q,
-            max_seqlen_k=max_k,
-            fa_version=self.prefix_lm_fa_version or 2,
+            max_seqlen_q=max(q_lens),
+            max_seqlen_k=max(k_lens),
+            fa_version=self.prefix_lm_fa_version,
         )
 
     def update_draft_decode_metadata(self, _metadata: TritonAttentionMetadata) -> None:
@@ -721,8 +715,6 @@ class TritonAttentionImpl(AttentionImpl):
                     "tensor-descriptor path is XPU-only."
                 )
         self._set_kv_ptr_range = current_platform.is_rocm()
-        # The FlashAttention PrefixLM path applies no window, chunking,
-        # ALiBi, softcap or sinks, so layers with any of them keep Triton.
         self.prefix_lm_fa = (
             alibi_slopes is None
             and not logits_soft_cap
@@ -840,12 +832,11 @@ class TritonAttentionImpl(AttentionImpl):
         if (
             segments is not None
             and self.prefix_lm_fa
+            and layer.use_mm_prefix
             and output_scale is None
             and query.dtype in (torch.bfloat16, torch.float16)
         ):
-            from vllm.v1.attention.backends.fa_utils import flash_attn_varlen_func
-
-            flash_attn_varlen_func(
+            fa_utils.flash_attn_varlen_func(
                 q=query[:num_actual_tokens],
                 k=key_cache,
                 v=value_cache,
