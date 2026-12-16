@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
 
-from vllm.utils.argparse_utils import FlexibleArgumentParser
+from vllm.utils.argparse_utils import FlexibleArgumentParser, human_readable_int
 from ..utils import flat_product
 
 
@@ -74,6 +74,10 @@ def test_with_int_value(parser):
     assert args.batch_size == 32
     args = parser.parse_args(["--batch-size", "32"])
     assert args.batch_size == 32
+
+
+def test_human_readable_int_preserves_decimal_precision():
+    assert human_readable_int("9007199254740.993k") == 9007199254740993
 
 
 def test_with_bool_flag(parser):
