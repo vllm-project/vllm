@@ -611,18 +611,43 @@ def test_hybrid_write_attention_uses_its_own_group_not_the_first_group():
     assert plan.sess_idx == 5
 
 
-def test_write_skips_blocks_the_consumer_prefix_cache_already_holds():
+@pytest.mark.parametrize(
+    ("local_block_ids", "block_notify_list", "num_skip_blocks", "group", "written"),
+    [
+        # D's tail block past P's prompt gets no write.
+        ([[10, 11, 12]], [40, 41, 42, 43], 2, 0, ([12], [42])),
+        # D backs only the window's last two blocks (0 = null block).
+        (
+            [[10, 11], [20, 21, 22, 23, 24]],
+            [[40, 41], [0, 0, 0, 53, 54]],
+            0,
+            1,
+            ([23, 24], [53, 54]),
+        ),
+        # D also backs a margin block that P freed below its window.
+        (
+            [[10, 11], [0, 0, 0, 23, 24]],
+            [[40, 41], [0, 0, 52, 53, 54]],
+            0,
+            1,
+            ([23, 24], [53, 54]),
+        ),
+    ],
+)
+def test_write_skips_blocks_the_consumer_prefix_cache_already_holds(
+    local_block_ids, block_notify_list, num_skip_blocks, group, written
+):
     worker = SimpleNamespace(
         _has_mamba=False,
         kv_caches={"dense": torch.empty((8, 2, 4, 2, 3))},
-        layer_to_group={"dense": 0},
+        layer_to_group={"dense": group},
         _region_session_indices=lambda _: [0],
         _check_peer_block_size=lambda layer_name, remote_moriio_meta: None,
         _compute_block_transfer_offsets=Mock(return_value=([1], [2], [3])),
     )
     writer = make_moriio_writer(worker)
     task = _write_task("dense")
-    task.local_block_ids = [[10, 11, 12]]
+    task.local_block_ids = local_block_ids
     set_role(ROLE.PRODUCER)
     wrapper = _wrapper_for_messages()
     wrapper._handle_message(
@@ -630,8 +655,8 @@ def test_write_skips_blocks_the_consumer_prefix_cache_already_holds():
             {
                 "type": "remote_blocks",
                 "transfer_id": "xfer",
-                "block_notify_list": [40, 41, 42, 43],
-                "num_skip_blocks": 2,
+                "block_notify_list": block_notify_list,
+                "num_skip_blocks": num_skip_blocks,
             }
         )
     )
@@ -640,7 +665,7 @@ def test_write_skips_blocks_the_consumer_prefix_cache_already_holds():
         task, wrapper.done_remote_allocate_req_dict["xfer"], meta
     )
     worker._compute_block_transfer_offsets.assert_called_once_with(
-        "dense", [12], [42, 43], meta, remote_engine_id=task.dst_engine_id
+        "dense", *written, meta, remote_engine_id=task.dst_engine_id
     )
 
 

@@ -107,6 +107,8 @@ class _FakeScheduler(moriio_connector.MoRIIOConnectorScheduler):  # type: ignore
         self.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
         for k, v in attrs.items():
             setattr(self, k, v)
+        if not hasattr(self, "_recompute_last_token"):
+            self._recompute_last_token = getattr(self, "_has_mamba", False)
 
 
 class _FakeConnector(moriio_connector.MoRIIOConnector):  # type: ignore[name-defined]

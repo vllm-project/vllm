@@ -133,7 +133,6 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     MambaSpec,
-    MLAAttentionSpec,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -753,20 +752,17 @@ class MoRIIOConnectorScheduler:
                     f"cache group manager(s): {sorted(set(unsupported))}. Pass "
                     "--disable-hybrid-kv-cache-manager to run without HMA."
                 )
-            # Sliding-window MLA slots are MLA latents — WRITE handles them.
-            if self.mode == MoRIIOMode.WRITE and any(
+        # P stops one prompt token short and D recomputes it. A Mamba state
+        # must be h(N-1). In WRITE, D lays a sliding window out for the token
+        # after what it loads, so loading N tokens would drop the oldest
+        # position the recomputed token N-1 attends to.
+        self._recompute_last_token = self._has_mamba or (
+            self.mode == MoRIIOMode.WRITE
+            and any(
                 issubclass(g.manager_cls, SlidingWindowManager)
-                and not any(
-                    isinstance(spec, MLAAttentionSpec)
-                    for spec in g.kv_cache_specs.values()
-                )
                 for g in kv_cache_config.transfer_groups
-            ):
-                raise NotImplementedError(
-                    "MoRIIO WRITE mode does not support sliding-window "
-                    "cache groups. Use READ mode, or pass "
-                    "--disable-hybrid-kv-cache-manager."
-                )
+            )
+        )
 
         sw_sizes_tokens: list[tuple[int, int]] = [
             (p.sliding_window, g.block_size)
@@ -968,9 +964,8 @@ class MoRIIOConnectorScheduler:
         if not params.get("do_remote_prefill"):
             return 0, False
         if self.mode == MoRIIOMode.WRITE:
-            if self._has_mamba:
-                # P pushes h(N-1). Do not publish it under the N-token hash
-                # when the scheduler caches a completed asynchronous load.
+            if self._recompute_last_token:
+                # P computes N-1 tokens; D recomputes the last one.
                 num_external_tokens = max(num_external_tokens - 1, 0)
             return num_external_tokens, num_external_tokens > 0
 
@@ -992,15 +987,15 @@ class MoRIIOConnectorScheduler:
         the full length. On a full hit that leaves `num_computed_tokens ==
         num_tokens` and trips the scheduler's `num_new_tokens > 0` assert.
         """
-        if not (self.is_producer and self._has_mamba):
+        if not (self.is_producer and self._recompute_last_token):
             return
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_decode"):
             self._truncate_mamba_request_for_prefill(request)
 
     def _truncate_mamba_request_for_prefill(self, request: "Request") -> None:
-        """P-side only: drop the last prompt token so the prefiller computes
-        h(N-1) instead of h(N).
+        """P-side only: drop the last prompt token so the prefiller stops at
+        N-1 tokens: h(N-1) for Mamba, a window laid out for token N-1.
 
         The decoder recomputes the last token locally to derive h(N) correctly
         (see the READ len-1 accounting in get_num_new_matched_tokens). Guarded
