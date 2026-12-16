@@ -277,6 +277,9 @@ is enabled and `draft_tensor_parallel_size` is `1`, prefill context parallelism
 or data parallelism must also be greater than `1`.
 Draft EPLB for DSpark is not supported with Elastic EP; set
 `speculative_config.draft_enable_eplb=false` to disable EPLB for the draft.
+On ROCm, DeepSeek-V4.1 DSpark draft EPLB runs on the AITER MegaMoE experts
+(`--moe-backend aiter_mega_moe`); a draft moved to another MoE backend with
+`speculative_config.moe_backend` needs `draft_enable_eplb=false`.
 
 ### EPLB Parameters
 
@@ -290,7 +293,7 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `num_redundant_experts` | Additional experts needed to make the total divisible by EP size; computed when unset | `auto` |
 | `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
-| `policy` | The policy type for expert parallel load balancing | `"default"` |
+| `policy` | The policy type for expert parallel load balancing: `"default"` or `"lpt_2d"` (see [Decode and prefill aware incremental policy](#decode-and-prefill-aware-incremental-policy)) | `"default"` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
 | `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
 | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
@@ -324,6 +327,16 @@ vllm serve <target-moe-model> \
   --enable-eplb \
   --eplb-config '{"num_redundant_experts":2,"draft_num_redundant_experts":2}' \
   --speculative-config '{"method":"draft_model","model":"<draft-moe-model>","num_speculative_tokens":5}'
+```
+
+### Decode and prefill aware incremental policy
+
+`"policy": "lpt_2d"` balances, per MoE layer, the expert load of decode steps and that of steps that schedule prefill tokens as two objectives: the two kinds of steps route tokens to different experts, and each step waits for its busiest rank. A layer far from balance (as at startup) is placed from scratch; afterwards each rearrangement moves at most a few replicas per layer, and a new placement is kept only if the imbalance of the decode and the prefill load, counted apart, drops by at least 1%. Use it with redundant experts and a short `step_interval`, since every rearrangement moves little:
+
+```bash
+vllm serve <moe-model> \
+  --enable-eplb \
+  --eplb-config '{"policy":"lpt_2d","num_redundant_experts":8,"window_size":1000,"step_interval":1000}'
 ```
 
 ### Static expert placement
@@ -603,3 +616,8 @@ they resume after successful recovery.
 Scale-down restores service with fewer ranks; it does not restart the removed
 engines or restore their capacity. The previous `/fault_tolerance/apply`
 endpoint is no longer registered.
+
+With EPLB enabled, an async EPLB worker error is also a fault. `retry` resumes
+rebalancing unless an earlier `scale_down` disabled it. A failed EPLB policy
+process is not restarted: the fault returns at each rearrangement until the
+deployment restarts.
