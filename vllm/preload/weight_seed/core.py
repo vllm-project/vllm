@@ -125,24 +125,25 @@ class WeightMover(ABC):
             buffers[i].zero_()
         torch.accelerator.synchronize()
         async_seed = self.slice_seed(seed, async_idx)
+        async_storages = [storages[i] for i in async_idx]
+        async_buffers = [buffers[i] for i in async_idx]
+
+        def _copy_async() -> float:
+            self.copy_into(async_storages, async_seed, async_buffers)
+            return time.perf_counter() - started
+
         executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix=f"vllm-{self.name}-async-load",
         )
-        future = executor.submit(
-            self.copy_into,
-            [storages[i] for i in async_idx],
-            async_seed,
-            [buffers[i] for i in async_idx],
-        )
+        future = executor.submit(_copy_async)
 
         def _wait() -> None:
             try:
-                future.result()
+                elapsed = future.result()
             finally:
                 executor.shutdown(wait=True)
             torch.accelerator.synchronize()
-            elapsed = time.perf_counter() - started
             total_gib = manifest_nbytes(manifest) / 1024**3
             logger.info(
                 "Mirrored %.2f GiB in %d storage(s) over %s in %.2fs (%.1f GiB/s)",
