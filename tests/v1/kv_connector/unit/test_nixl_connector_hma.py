@@ -1747,7 +1747,7 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
     assert worker.block_stride_per_layer == [physical_page_bytes] * 2
     # NIXL registers the device allocation and the host pool's whole pinned
     # range, which extends past the host blocks to a page boundary.
-    device_allocation, _ = caches.memory.allocations
+    device_base, _ = caches.memory.base_tensors
     registered = host_pool.registered
     assert registered is not None and registered.nbytes > host_pool.backing.nbytes
     ((ranges, mem_type),) = (
@@ -1756,7 +1756,7 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
     assert mem_type == "DRAM"
     assert sorted(ranges) == sorted(
         [
-            (device_allocation.data_ptr(), device_allocation.nbytes, 0, ""),
+            (device_base.data_ptr(), device_base.nbytes, 0, ""),
             (registered.data_ptr(), registered.nbytes, 0, ""),
         ]
     )

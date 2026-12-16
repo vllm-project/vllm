@@ -63,7 +63,7 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCaches
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 
 logger = init_logger(__name__)
 
@@ -152,7 +152,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
     # --- Lifecycle ----------------------------------------------------- #
 
-    def register_kv_caches(self, kv_caches: "KVCaches"):
+    def register_kv_caches(self, kv_caches: "KVCacheViews"):
         super().register_kv_caches(kv_caches)
         if self._mixed_mem_types:
             raise NotImplementedError(

@@ -52,8 +52,8 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheLayout,
-    KVCaches,
     KVCacheSpec,
+    KVCacheViews,
     MLAAttentionSpec,
 )
 from vllm.v1.simple_kv_offload.copy_backend import DmaCopyBackend
@@ -110,7 +110,7 @@ def _allocate(
     spec: KVCacheSpec = _PAGE_SPEC,
     layout: KVCacheLayout = KVCacheLayout.LBNHC,
     padding: int = 0,
-) -> tuple[KVCacheConfig, KVCaches]:
+) -> tuple[KVCacheConfig, KVCacheViews]:
     """`names` in one cache group of `spec`, in one dense allocation laid out by
     `layout`; `padding` spare bytes follow the last layer."""
     size = len(names) * num_blocks * spec.page_size_bytes + padding
@@ -156,7 +156,7 @@ def active_cpu_offload_connector(dist_init):
         ),
     )
     cache_config, kv_caches = _allocate(["k"], NUM_BLOCKS)
-    gpu = kv_caches.memory.allocations[0].view(NUM_BLOCKS, BLOCK_BYTES)
+    gpu = kv_caches.memory.base_tensors[0].view(NUM_BLOCKS, BLOCK_BYTES)
     ensure_kv_transfer_initialized(config, cache_config)
     connector = get_kv_transfer_group()
     assert isinstance(connector, SimpleCPUOffloadConnector)
@@ -407,7 +407,7 @@ def test_register_shared_kv_cache_storage(monkeypatch, layout: KVCacheLayout):
     )
     worker = _make_worker(
         kv_cache_config=as_single_stage(kv_cache_config),
-        cpu_capacity_bytes=kv_caches.memory.allocations[0].nbytes,
+        cpu_capacity_bytes=kv_caches.memory.base_tensors[0].nbytes,
     )
     worker._backend = MagicMock()
     monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
@@ -506,7 +506,7 @@ def test_register_separate_kv_head_groups(monkeypatch):
     )
     worker = _make_worker(
         kv_cache_config=as_single_stage(kv_cache_config),
-        cpu_capacity_bytes=kv_caches.memory.allocations[0].nbytes,
+        cpu_capacity_bytes=kv_caches.memory.base_tensors[0].nbytes,
     )
     worker._backend = MagicMock()
     monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
@@ -807,7 +807,7 @@ def test_cpu_caches_round_trip_on_pinned_host_buffer(hugepages, hugepage_with_fr
     """Store then load returns the same bytes on ordinary or HugeTLB pages."""
     num_layers, num_blocks = 2, 4
     config, caches = _allocate([f"layer.{i}" for i in range(num_layers)], num_blocks)
-    (raw,) = caches.memory.allocations
+    (raw,) = caches.memory.base_tensors
     raw.copy_(torch.arange(raw.numel(), device="cuda") % 127)
     page = hugepage_with_free(1) if hugepages else None
     worker = SimpleCPUOffloadWorker(

@@ -41,12 +41,12 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheBlockSpan,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
-    KVCacheRegion,
+    KVCacheMemory,
     KVCacheSpec,
-    KVMemory,
     KVQuantMode,
     MambaSpec,
     ManagerConfig,
@@ -532,14 +532,14 @@ def element_byte_addrs(view: torch.Tensor) -> list[int]:
     return [base + offset + i for offset in byte_offsets for i in range(esize)]
 
 
-def region_bytes(
-    memory: KVMemory, regions: tuple[KVCacheRegion, ...], block: int
+def span_bytes(
+    memory: KVCacheMemory, spans: tuple[KVCacheBlockSpan, ...], block: int
 ) -> set[int]:
-    """Absolute byte addresses `regions` hold in `block`."""
+    """Absolute byte addresses `spans` hold in `block`."""
     return {
-        memory.address(region) + block * region.block_stride + i
-        for region in regions
-        for i in range(region.length)
+        memory.address(span) + block * span.block_stride + i
+        for span in spans
+        for i in range(span.length)
     }
 
 

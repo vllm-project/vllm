@@ -45,9 +45,9 @@ from vllm.utils.vmm_driver import (
 from vllm.v1.hisparse.binding import rebind_hisparse_device_caches
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
-    KVCaches,
+    KVCacheMemory,
     KVCacheTensor,
-    KVMemory,
+    KVCacheViews,
     create_kv_cache_views,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -153,8 +153,9 @@ class ExtensibleKVCache:
     ) -> tuple[list[int], list[int]]:
         """Offsets and block strides of the device pool's segments, which must
         tile the allocation, possibly padded apart."""
-        all_segments, _ = kv_cache_config.placement(layout)
-        segments = [segment for segment in all_segments if segment.pool == 0]
+        segments = [
+            segment for segment in kv_cache_config.segments(layout) if segment.pool == 0
+        ]
         end = 0
         for segment in segments:
             if segment.offset < end:
@@ -225,7 +226,9 @@ class ExtensibleKVCache:
         for tensor in kv_cache_config.kv_cache_tensors:
             if tensor.host_resident:
                 continue
-            group_id, spec = kv_cache_config.layer_spec_for_tensor(tensor)
+            first_layer = tensor.layers[0]
+            group_id = kv_cache_config.group_id_by_layer[first_layer]
+            spec = kv_cache_config.kv_cache_groups[group_id].kv_cache_specs[first_layer]
             if not spec.has_layer_views:
                 # Laid out by the layer itself over the raw buffer, as at
                 # allocation, now over just the committed blocks.
@@ -249,13 +252,13 @@ class ExtensibleKVCache:
                 kv_caches[layer_name] = view
         return kv_caches
 
-    def committed_memory(self, memory: KVMemory) -> KVMemory:
+    def committed_memory(self, memory: KVCacheMemory) -> KVCacheMemory:
         """`memory`, whose device pool `allocate` returned, once committed:
         each segment's committed bytes back the device pool."""
         segments = map(self.buffer.segment_view, range(self.buffer.num_segments))
         return replace(
             memory,
-            registration_ranges=(tuple(segments), *memory.registration_ranges[1:]),
+            registration_tensors=(tuple(segments), *memory.registration_tensors[1:]),
         )
 
     def record_transient_peak(self) -> dict[str, Any]:
@@ -342,7 +345,9 @@ class ExtensibleKVCache:
             if tensor.host_resident:
                 committed.append(tensor)
                 continue
-            _, spec = kv_cache_config.layer_spec_for_tensor(tensor)
+            first_layer = tensor.layers[0]
+            group_id = kv_cache_config.group_id_by_layer[first_layer]
+            spec = kv_cache_config.kv_cache_groups[group_id].kv_cache_specs[first_layer]
             for layer_idx, layer_name in enumerate(tensor.layers):
                 start = tensor.offset + layer_idx * tensor.layer_stride
                 segment, offset = self._locate(start)
@@ -608,7 +613,7 @@ def extend_kv_cache(
             cache for cache in views.values() if cache.device == runner.device
         ]
     kernel_block_sizes = runner.kv_caches_by_layer.kernel_block_sizes
-    runner.kv_caches_by_layer = KVCaches(views, memory, kernel_block_sizes)
+    runner.kv_caches_by_layer = KVCacheViews(views, memory, kernel_block_sizes)
     runner.kv_connector = get_kv_connector(
         runner.vllm_config,
         runner.kv_cache_config,

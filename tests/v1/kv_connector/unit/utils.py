@@ -69,9 +69,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
-    KVCaches,
     KVCacheSpec,
     KVCacheStage,
+    KVCacheViews,
     MambaSpec,
     ManagerConfig,
     MultiComponentSpec,
@@ -160,7 +160,7 @@ def allocate_kv_caches(
     kv_cache_groups: list[KVCacheGroup],
     num_blocks: int,
     device: str | None = None,
-) -> tuple[KVCacheConfig, KVCaches]:
+) -> tuple[KVCacheConfig, KVCacheViews]:
     """Place `kv_cache_groups` as the engine core does and allocate them as a
     worker does, with the resolved layout of `vllm_config`."""
     kv_cache_config = get_kv_cache_config_from_groups(

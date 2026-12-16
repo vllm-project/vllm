@@ -19,9 +19,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheBlockSpan,
     KVCacheConfig,
-    KVCacheRegion,
-    KVCaches,
+    KVCacheViews,
     MambaSpec,
 )
 from vllm.v1.kv_offload.base import (
@@ -83,7 +83,7 @@ class OffloadingConnectorWorker:
         self.worker = self.spec.get_worker(kv_caches)
         self.worker.start_deferred_setup()
 
-    def register_kv_caches(self, kv_caches: KVCaches):
+    def register_kv_caches(self, kv_caches: KVCacheViews):
         kv_cache_config = self.kv_cache_config
         memory = kv_caches.memory
         selected_group_ids = get_offloading_group_ids(kv_cache_config)
@@ -91,9 +91,9 @@ class OffloadingConnectorWorker:
             self.vllm_config, kv_cache_config, kv_caches
         )
 
-        # layer_name -> each region of its page, as a (num_blocks, bytes) tensor
+        # layer_name -> each span of its page, as a (num_blocks, bytes) tensor
         tensors_per_block: dict[str, tuple[torch.Tensor, ...]] = {}
-        # layer_name -> size of the (un-padded) page in bytes, per region
+        # layer_name -> size of the (un-padded) page in bytes, per span
         unpadded_page_size_bytes: dict[str, int] = {}
         for group_id in selected_group_ids:
             kv_cache_group = kv_cache_config.kv_cache_groups[group_id]
@@ -111,23 +111,21 @@ class OffloadingConnectorWorker:
                         f"into kernel blocks (layer {layer_name}). Use an "
                         "attention backend that takes the full block size."
                     )
-                regions = memory.layer_regions[layer_name]
+                spans = memory.layer_spans[layer_name]
                 tensors_per_block[layer_name] = tuple(
-                    memory.region_view(
-                        region, kv_cache_config.pool_num_blocks(region.pool)
-                    )
-                    for region in regions
+                    memory.span_view(span, kv_cache_config.pool_num_blocks(span.pool))
+                    for span in spans
                 )
-                unpadded_page_size_bytes[layer_name] = unpadded // len(regions)
+                unpadded_page_size_bytes[layer_name] = unpadded // len(spans)
 
         # Packed layouts (e.g. DSv4) place several layers' pages in the block
         # slots of the only segment. Offload the whole slot as one transfer region.
-        pages = {r for n in tensors_per_block for r in memory.layer_regions[n]}
+        pages = {s for n in tensors_per_block for s in memory.layer_spans[n]}
         segments = memory.segments
         if len(segments) == 1 and len(pages) > 1:
             (segment,) = segments
             stride = segment.block_stride
-            packed = memory.region_view(
+            packed = memory.span_view(
                 segment, kv_cache_config.pool_num_blocks(segment.pool)
             )
             self._init_worker(
@@ -141,10 +139,12 @@ class OffloadingConnectorWorker:
         block_tensors: list[CanonicalKVCacheTensor] = []
         block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
         # Layers that alias the same bytes (cache groups overlay each other) have
-        # equal regions and share one transfer region.
-        aliased_layers: dict[tuple[KVCacheRegion, ...], list[str]] = defaultdict(list)
+        # equal spans and share one transfer region.
+        aliased_layers: dict[tuple[KVCacheBlockSpan, ...], list[str]] = defaultdict(
+            list
+        )
         for layer_name in tensors_per_block:
-            aliased_layers[memory.layer_regions[layer_name]].append(layer_name)
+            aliased_layers[memory.layer_spans[layer_name]].append(layer_name)
 
         for tensor_layer_names in aliased_layers.values():
             first_layer_name = tensor_layer_names[0]

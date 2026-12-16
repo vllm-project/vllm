@@ -106,8 +106,8 @@ from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
-    KVCaches,
     KVCacheSpec,
+    KVCacheViews,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
@@ -1464,7 +1464,7 @@ class NixlBaseConnectorWorker:
 
         fut.add_done_callback(request_ready)
 
-    def register_kv_caches(self, kv_caches: KVCaches):
+    def register_kv_caches(self, kv_caches: KVCacheViews):
         """Register the KV Cache data in nixl."""
         # Regions are arrays of the kernel blocks the attention kernels split a
         # cache group's blocks into (hybrid MLA+SSM splits attention, not SSM).
@@ -1572,14 +1572,14 @@ class NixlBaseConnectorWorker:
                 num_blocks = cache.shape[0]
                 contiguous = True
             else:
-                # A page of several runs (heads apart) starts at its first.
-                page_regions = memory.layer_regions[layer_name]
-                pool = page_regions[0].pool
-                base_addr = memory.address(page_regions[0])
-                block_stride = page_regions[0].block_stride // physical_blocks
-                block_len = sum(r.length for r in page_regions) // physical_blocks
+                # A page of several spans (heads apart) starts at its first.
+                page_spans = memory.layer_spans[layer_name]
+                pool = page_spans[0].pool
+                base_addr = memory.address(page_spans[0])
+                block_stride = page_spans[0].block_stride // physical_blocks
+                block_len = sum(s.length for s in page_spans) // physical_blocks
                 num_blocks = config.pool_num_blocks(pool) * physical_blocks
-                contiguous = len(page_regions) == 1
+                contiguous = len(page_spans) == 1
             if cache.device.type == "cpu":
                 mem_type = "DRAM"
             else:
@@ -1621,15 +1621,15 @@ class NixlBaseConnectorWorker:
                 "Mixed-device KV registration is only supported for MLA "
                 "models without Mamba layers."
             )
-        # Each separately backed range once: our own staging copy of each
-        # layer, or the registration ranges of the layers' block pools.
+        # Each separately backed tensor once: our own staging copy of each
+        # layer, or the registration tensors of the layers' block pools.
         if self.use_host_buffer:
             backed = [xfer_buffers[name] for names in region_layers for name in names]
         else:
             pools = dict.fromkeys(
-                memory.layer_regions[names[0]][0].pool for names in region_layers
+                memory.layer_spans[names[0]][0].pool for names in region_layers
             )
-            backed = [r for pool in pools for r in memory.registration_ranges[pool]]
+            backed = [t for pool in pools for t in memory.registration_tensors[pool]]
         registration_ranges: dict[str, list[tuple[int, int, int, str]]] = {}
         for tensor in backed:
             mem_type = "DRAM" if tensor.device.type == "cpu" else self.nixl_memory_type

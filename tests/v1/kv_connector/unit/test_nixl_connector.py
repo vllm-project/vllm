@@ -2845,7 +2845,7 @@ def test_register_kv_caches(
         assert mock_wrapper_instance.get_reg_descs.called
         caches_data, _ = mock_wrapper_instance.get_reg_descs.call_args[0]
         ((base_addr, size, _tp_rank, _),) = caches_data
-        (allocation,) = kv_caches.memory.allocations
+        (allocation,) = kv_caches.memory.base_tensors
         assert (base_addr, size) == (allocation.data_ptr(), allocation.nbytes)
 
         # Every contiguous byte run a block of each region holds, expanded to

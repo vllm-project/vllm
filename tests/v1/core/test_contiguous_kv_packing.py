@@ -20,8 +20,8 @@ from tests.v1.core.utils import (
     element_byte_addrs,
     full_layer,
     new_kv_cache_group,
-    region_bytes,
     sliding_window_layer,
+    span_bytes,
 )
 from vllm.config import CacheConfig
 from vllm.model_executor.layers.mamba.abstract import MambaBase
@@ -310,20 +310,20 @@ def test_placement_covers_exactly_what_the_views_address(groups, layout, num_blo
     kv_caches = _bind(config, layout.name)
     memory = kv_caches.memory
     pages = _pages(groups)
-    assert memory.layer_regions.keys() == pages.keys()
-    for name, regions in memory.layer_regions.items():
+    assert memory.layer_spans.keys() == pages.keys()
+    for name, spans in memory.layer_spans.items():
         for block in (0, num_blocks - 1):
             viewed = set(element_byte_addrs(kv_caches[name][block]))
-            held = region_bytes(memory, regions, block)
+            held = span_bytes(memory, spans, block)
             assert min(held) == min(viewed) and viewed <= held
             assert len(held) == pages[name]
-        for region in regions:
+        for span in spans:
             slots = [
                 s
                 for s in memory.segments
-                if (s.pool, s.block_stride) == (region.pool, region.block_stride)
-                and s.offset <= region.offset
-                and region.offset + region.length <= s.offset + s.block_stride
+                if (s.pool, s.block_stride) == (span.pool, span.block_stride)
+                and s.offset <= span.offset
+                and span.offset + span.length <= s.offset + s.block_stride
             ]
             assert len(slots) == 1
     # Segments are disjoint runs of whole block slots.
@@ -332,7 +332,7 @@ def test_placement_covers_exactly_what_the_views_address(groups, layout, num_blo
         assert segment.length == segment.block_stride
         assert segment.offset >= end
         end = segment.offset + num_blocks * segment.block_stride
-    assert end <= memory.allocations[0].numel()
+    assert end <= memory.base_tensors[0].numel()
 
 
 MAIN_KV_PAGE_BYTES = 2_048

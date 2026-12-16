@@ -25,7 +25,7 @@ from vllm.v1.simple_kv_offload.metadata import (
 from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCaches
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 
 logger = init_logger(__name__)
 
@@ -93,7 +93,7 @@ class SimpleCPUOffloadWorker:
         # Completed store events to report via build_connector_worker_meta
         self._completed_store_events: dict[int, int] = {}
 
-    def register_kv_caches(self, kv_caches: "KVCaches") -> None:
+    def register_kv_caches(self, kv_caches: "KVCacheViews") -> None:
         """Register GPU KV caches and allocate pinned CPU tensors.
 
         Args:
@@ -102,19 +102,19 @@ class SimpleCPUOffloadWorker:
 
         """
         memory = kv_caches.memory
-        if not memory.allocations:
+        if not memory.base_tensors:
             logger.warning("No KV caches to offload.")
             return
 
-        self.device = memory.allocations[0].device
+        self.device = memory.base_tensors[0].device
 
         # The DMA backend copies blocks as base + block_id * stride(0), so every
-        # region is a [num_blocks, block_bytes] view of one segment.
+        # entry is a [num_blocks, block_bytes] view of one segment.
         assert self.kv_cache_config is not None
         num_blocks = self.kv_cache_config.pool_num_blocks(0)
         device_segments = [s for s in memory.segments if s.pool == 0]
         unique_gpu_caches = {
-            str(index): memory.region_view(segment, num_blocks)
+            str(index): memory.span_view(segment, num_blocks)
             for index, segment in enumerate(device_segments)
         }
 
