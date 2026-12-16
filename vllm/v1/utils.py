@@ -214,17 +214,15 @@ class APIServerProcessManager:
             )
 
         dplb_prefill_tokens_shared = None
-        dp_size = getattr(args, "data_parallel_size", 1) or 1
         if (
             num_servers > 1
-            and dp_size > 1
-            and not getattr(args, "data_parallel_external_lb", False)
             and getattr(args, "data_parallel_lb_mode", "req_count") == "prefill_tokens"
+            and args.data_parallel_size > 1
         ):
             from vllm.v1.engine.dplb_prefill_tokens import SharedPrefillTokenState
 
             dplb_prefill_tokens_shared = SharedPrefillTokenState.create(
-                spawn_context, dp_size
+                spawn_context, args.data_parallel_size
             )
         # Keep the shared lock/array alive in the parent so spawned workers can
         # open the POSIX semaphore before it is unlinked on GC.
