@@ -174,8 +174,6 @@ class XPUHiSparseBackend(HiSparseBackend):  # unref: ignore[unused-class]
 
     def allocate_host_pool(self, size: int) -> torch.Tensor:
         # Kernels read the pool directly, so it must be USM host memory.
-        # pin_memory=True would round the size up to a power of two and keep
-        # the block cached after release.
         return torch.ops._C.xpu_host_alloc(size).view(torch.int8)
 
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
