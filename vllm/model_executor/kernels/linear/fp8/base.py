@@ -27,6 +27,8 @@ class Fp8LinearLayerConfig(MMLinearLayerConfig):
     weight_shape: tuple[int, int]
     input_dtype: torch.dtype
     out_dtype: torch.dtype
+    # Round dynamic activation scales up to powers of two (UE8M0).
+    activation_scale_ue8m0: bool = False
 
 
 _FP8ParamsT = tuple[

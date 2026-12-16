@@ -650,6 +650,8 @@ steps:
       - vllm/models/kimi_k3/amd/dsa.py
       - vllm/models/kimi_k3/amd/ops/fp4_indexer_prefill.py
       - vllm/models/kimi_k3/common/dsa_cache.py
+      - vllm/v1/attention/backends/mla/indexer.py
+      - vllm/v1/attention/ops/shardq.py
       - vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
       - vllm/model_executor/kernels/attention/dsa/dcp_indexer_rocm.py
       - vllm/model_executor/layers/sparse_attn_indexer.py
@@ -960,6 +962,8 @@ steps:
   - vllm/model_executor/layers/fusion/
   - vllm/model_executor/kernels/linear/nvfp4/
   - vllm/model_executor/kernels/linear/mxfp8/flashinfer.py
+  - vllm/model_executor/kernels/linear/fp8/flashinfer.py
+  - vllm/model_executor/kernels/linear/cute_dsl/
   - vllm/model_executor/layers/fused_moe/experts/cutlass_moe.py
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_batched_moe.py
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
