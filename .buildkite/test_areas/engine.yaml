@@ -246,8 +246,12 @@ steps:
     - vllm/v1/kv_cache_interface.py
     - vllm/config/cache.py
     - vllm/config/vllm.py
+    - vllm/config/mamba.py
+    - vllm/engine/arg_utils.py
     - vllm/model_executor/layers/mamba/
-    - vllm/model_executor/models/nemotron_h.py
+    - vllm/model_executor/models/config.py
+    - vllm/model_executor/models/interfaces.py
+    - vllm/models/nemotron_h/
     - vllm/model_executor/models/qwen3_5.py
     - vllm/models/qwen3_5/
     - vllm/models/qwen4_exp/
@@ -267,7 +271,15 @@ steps:
       VLLM_TEST_REQUIRE_REPLAYSSM=1 VLLM_TEST_REPLAYSSM_NUM_GPUS=1
       pytest -v -s tests/v1/e2e/test_replayssm_decode.py
       -k "matches_baseline and not prefix_cache and not tp2"
-    - VLLM_TEST_REQUIRE_REPLAYSSM=1 VLLM_TEST_REPLAYSSM_NUM_GPUS=1 pytest -v tests/kernels/mamba/test_ssu_dispatch.py::test_replayssm_materializes_only_accepted_boundary_with_compacted_rows tests/kernels/mamba/test_ssu_dispatch.py::test_replayssm_postprocess_commits_staged_transition
+    - >-
+      VLLM_TEST_REQUIRE_REPLAYSSM=1 VLLM_TEST_REPLAYSSM_NUM_GPUS=1 pytest -v
+      tests/kernels/mamba/test_ssu_dispatch.py::test_replayssm_materializes_only_accepted_boundary_with_compacted_rows
+      tests/kernels/mamba/test_ssu_dispatch.py::test_replayssm_postprocess_commits_staged_transition
+      tests/kernels/mamba/test_ssu_dispatch.py::test_shared_prefill_selected_slots_and_reuse
+      tests/kernels/mamba/test_ssu_dispatch.py::test_shared_int8_prefill_tiny_rows_keep_valid_scales
+      tests/kernels/mamba/test_ssu_dispatch.py::test_shared_fp8_prefill_tiny_rows_keep_valid_scales
+      tests/kernels/mamba/test_ssu_dispatch.py::test_shared_graph_mixed_flush_checkpoint_bytes
+      tests/kernels/mamba/test_ssu_dispatch.py::test_mamba2_8bit_state_copies_scale_page
   mirror:
     amd:
       automatic_shard: true
@@ -302,7 +314,7 @@ steps:
     - vllm/config/cache.py
     - vllm/config/vllm.py
     - vllm/model_executor/layers/mamba/
-    - vllm/model_executor/models/nemotron_h.py
+    - vllm/models/nemotron_h/
     - vllm/model_executor/models/qwen3_5.py
     - vllm/models/qwen3_5/
     - vllm/models/qwen4_exp/
@@ -358,8 +370,12 @@ steps:
     - vllm/v1/kv_cache_interface.py
     - vllm/config/cache.py
     - vllm/config/vllm.py
+    - vllm/config/mamba.py
+    - vllm/engine/arg_utils.py
     - vllm/model_executor/layers/mamba/
-    - vllm/model_executor/models/nemotron_h.py
+    - vllm/model_executor/models/config.py
+    - vllm/model_executor/models/interfaces.py
+    - vllm/models/nemotron_h/
     - vllm/model_executor/models/qwen3_5.py
     - vllm/models/qwen3_5/
     - vllm/models/qwen4_exp/
@@ -416,7 +432,7 @@ steps:
     - vllm/config/cache.py
     - vllm/config/vllm.py
     - vllm/model_executor/layers/mamba/
-    - vllm/model_executor/models/nemotron_h.py
+    - vllm/models/nemotron_h/
     - vllm/model_executor/models/qwen3_5.py
     - vllm/models/qwen3_5/
     - vllm/models/qwen4_exp/
