@@ -945,7 +945,7 @@ class Scheduler(SchedulerInterface):
                 [] if self.is_mm_encoder_only else None
             )
             evictions: list[tuple[str, int]] = []
-            new_encoder_compute_budget = encoder_compute_budget
+            encoder_compute_cost = 0
             new_cache_hits: list[int] | None = None
             if request.has_encoder_inputs:
                 new_cache_hits = []
@@ -964,6 +964,9 @@ class Scheduler(SchedulerInterface):
                     shift_computed_tokens=self.num_prefill_lookahead,
                     publication_inputs=publication_inputs,
                     new_cache_hits=new_cache_hits,
+                )
+                encoder_compute_cost = (
+                    encoder_compute_budget - new_encoder_compute_budget
                 )
 
             num_new_tokens = self._clip_prefill_chunk_end(
@@ -1059,6 +1062,9 @@ class Scheduler(SchedulerInterface):
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+                            self.kv_cache_manager.evict_uncomputed_blocks(
+                                preempted_req_id, preempted_req.num_computed_tokens
+                            )
                             if preempted_encoder_inputs:
                                 del scheduled_encoder_inputs[preempted_req_id]
                                 # Restore encoder compute budget if the preempted
@@ -1145,7 +1151,7 @@ class Scheduler(SchedulerInterface):
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
-                encoder_compute_budget = new_encoder_compute_budget
+                encoder_compute_budget -= encoder_compute_cost
             if encoder_inputs_to_schedule or external_load_encoder_input:
                 self._allocate_encoder_inputs(
                     request,
