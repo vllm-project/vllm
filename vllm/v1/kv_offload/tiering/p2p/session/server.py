@@ -44,7 +44,7 @@ _CANCEL_DRAIN_TIMEOUT_S = 10.0
 # attempt calls into NIXL on the scheduler thread, so an unconfirmed
 # cancellation is retried at this rate instead of on every poll tick.
 _CANCEL_RETRY_INTERVAL_S = 0.1
-_LOOKUP_PENDING_TIMEOUT_S = 5.0
+_PENDING_SERVE_TIMEOUT_S = 5.0
 
 
 class StoreResult(NamedTuple):
@@ -389,6 +389,10 @@ class ServerRole:
             raise ValueError(
                 f"duplicate fetch for kv_request_id={kv_request_id} round={round_seq}"
             )
+        if keys and len(set(keys)) != len(keys):
+            raise ValueError(
+                f"duplicate keys for kv_request_id={kv_request_id} round={round_seq}"
+            )
         st = self._get_or_create_request(kv_request_id)
         req = st.outbound.get(round_seq)
         if req is None:
@@ -396,16 +400,12 @@ class ServerRole:
         req.demand_received = True
         req.remaining = len(keys)
         if keys and req.lookup_hits is not None:
-            if (
-                req.finishing
-                or not req.lookup_hits.issuperset(keys)
-                or len(set(keys)) != len(keys)
-            ):
+            if req.finishing or not req.lookup_hits.issuperset(keys):
                 self._finalize_outbound(kv_request_id, round_seq, success=False)
                 return
             req.lookup_hits.clear()
             self._pending_fetches[kv_request_id, round_seq] = _PendingFetch(
-                keys, block_indexes, time.monotonic() + _LOOKUP_PENDING_TIMEOUT_S
+                keys, block_indexes, time.monotonic() + _PENDING_SERVE_TIMEOUT_S
             )
             return
         result = req.add_fetch_demand(keys, block_indexes)
@@ -609,7 +609,7 @@ class ServerRole:
             ctx=ctx,
             round_seq=round_seq,
             keys=list(keys),
-            deadline=enqueued_at + _LOOKUP_PENDING_TIMEOUT_S,
+            deadline=enqueued_at + _PENDING_SERVE_TIMEOUT_S,
         )
 
         # Open per-request bookkeeping for this synthetic ctx before the
@@ -932,6 +932,10 @@ class ServerRole:
         self._slow_aborts.clear()
         self._finished_lookup_ctxs.clear()
         return failed_stores, failed_serves, retained
+
+    @property
+    def has_pending_fetches(self) -> bool:
+        return bool(self._pending_fetches)
 
     @property
     def has_pending_results(self) -> bool:

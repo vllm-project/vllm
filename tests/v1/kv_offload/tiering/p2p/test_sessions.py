@@ -2844,6 +2844,17 @@ class TestServerFlows:
         assert session.poll().stores == []
         assert sum(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent) == 1
 
+    def test_duplicate_fetch_keys_disconnect_peer(self):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        _send_lookup(conn, "req-1", [b"hA"])
+        session.poll()
+        _serve(session, FakeParent(stored={OffloadKey(b"hA"): 7}))
+        _fetch(conn, "req-1", [b"hA", b"hA"], [20, 21])
+        session.poll()
+        assert not session.alive
+        assert any(m[TYPE_KEY] == DisconnectMsg.TYPE for m in conn._sent)
+
     def test_fetch_cannot_claim_a_key_outside_the_lookup(self):
         parent = FakeParent(stored={OffloadKey(b"hA"): 7, OffloadKey(b"hB"): 8})
         session, conn, transport = _make_session()

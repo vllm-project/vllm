@@ -3716,8 +3716,12 @@ def test_peer_hit_can_be_evicted_before_fetch(manager_lock):
         )
         assert replacement is not None and replacement.evicted_keys == [key]
         consumer.submit_load(_job_metadata(7, [key], [0], ctx.kv_transfer_params))
+        producer = tiering.secondary_tiers[0]
+        assert not list(producer.get_finished_jobs())
+        assert producer.has_pending_work()
         tiering.on_schedule_end(ScheduleEndContext([], (), ()))
         assert list(consumer.get_finished_jobs()) == [JobResult(7, False)]
+        assert not producer.has_pending_work()
     finally:
         tiering.shutdown()
         consumer.shutdown()
