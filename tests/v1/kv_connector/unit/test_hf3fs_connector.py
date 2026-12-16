@@ -4,6 +4,7 @@
 - TestHf3fsMockClient      : file-backed mock client I/O correctness
 - TestHF3FSKVConnectorStats: metric collection, aggregation, serialisation
 - test_ptrs_to_int64        : pointers >= 2**63 survive the int64 storage
+- test_prefix_hash_*        : the prefix hash runs on a FIPS-enabled host
 """
 
 import os
@@ -14,6 +15,7 @@ import pytest
 import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector import (
+    HF3FSKVConnector,
     HF3FSKVConnectorStats,
     _ptrs_to_int64,
 )
@@ -501,3 +503,22 @@ def test_batched_scatter_large_cache_offset():
         layer.stride(),
     )
     assert torch.equal(layer[-1], source[0])
+
+
+@pytest.mark.cpu_test
+def test_prefix_hash_on_a_fips_host(monkeypatch):
+    """hashlib.md5 raises ValueError on a FIPS-enabled host unless it is
+    called with usedforsecurity=False. The keys must not change."""
+    import hashlib
+
+    real_md5 = hashlib.md5
+
+    def fips_md5(*args, usedforsecurity=True, **kwargs):
+        if usedforsecurity:
+            raise ValueError("[digital envelope routines] unsupported")
+        return real_md5(*args, usedforsecurity=False, **kwargs)
+
+    monkeypatch.setattr(hashlib, "md5", fips_md5)
+    expected = real_md5(b"prev_[1, 2, 3]", usedforsecurity=False).hexdigest()
+    # The method does not use self, so no connector needs to be built.
+    assert HF3FSKVConnector._compute_prefix_hash(None, [1, 2, 3], "prev") == expected
