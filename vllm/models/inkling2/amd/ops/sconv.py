@@ -692,6 +692,8 @@ def _kv_conv_tile(
         dyn_ptr = dk_ptr
         stride_x = stride_k
         stride_dyn = stride_dk
+    starts = tl.load(qstart_ptr + toff, t_mask, other=0)
+    tile_reads_cache = tl.max(starts, 0) > tl.program_id(0) * BT - (W - 1)
     y = _conv(
         x_ptr,
         stride_x,
@@ -719,6 +721,8 @@ def _kv_conv_tile(
         dyn_ptr if DYNAMIC else None,
         stride_dyn,
         D,
+        SKIP_IDLE_CACHE=True,
+        tile_reads_cache=tile_reads_cache,
     )
     y = y.to(k_ptr.dtype.element_ty).to(tl.float32)
     sum_sq = tl.sum(y * y, axis=1)
