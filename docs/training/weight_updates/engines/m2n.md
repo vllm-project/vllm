@@ -18,8 +18,8 @@ The backend imports the runtime lazily, so vLLM is unaffected unless you select 
 
 ## How It Works
 
-1. **Init:** trainers declare their source ownership and layouts. All ranks agree on the source plan, ordered route unique IDs and runtime readiness before creating the communicators. Each transfer route joins one ordered source group to all inference workers. Workers refuse inference pipeline parallelism, models that `check_plannable` rejects, and parameters with no placement on the declared mesh within M2N limits. Init does not touch the model.
-2. **First update:** workers plan destinations from the model's own loaders, and all ranks agree one placement per parameter on the declared mesh. Later updates reuse the plan.
+1. **Init:** trainers declare their source ownership and layouts. All ranks agree on the source plan, ordered route unique IDs and runtime readiness before creating the communicators. Each transfer route joins one ordered source group to all inference workers. Workers refuse inference pipeline parallelism, models that `check_plannable` rejects, and parameters with no destination layout within M2N limits. Init does not touch the model.
+2. **First update:** workers plan destinations from the model's own loaders, and all ranks agree on one destination mesh and placement per parameter. Later updates reuse the plan.
 3. **Updates:** `trainer_init` performs the first full update before returning. Every update streams weights in declaration order between `start_reload` and `finish_reload`.
 
 **Pause generation during weight updates, including the initial sync in `trainer_init`.**
@@ -41,9 +41,9 @@ All declared names keep their place in the collective sequence. A worker that ne
 
 Routes transfer concurrently, each on its own stream, in one round-robin order shared by every worker. Only fallbacks wait for their transfer; they keep global declaration order within one lazy loader call.
 
-The destination mesh is common to every parameter. `M2NTrainerInitInfo.dst_mesh_dims` declares it, with axis 0 replicating and axis 1 sharding; omitted, it is `(num_workers, 1)`. Parameters can use different placements on that mesh or replicated receives. Per-parameter destination meshes and automatic mesh factorization are not supported.
+`M2NTrainerInitInfo.dst_mesh_dims` fixes the destination mesh for sharded receives. Axis 0 replicates and axis 1 shards. The default is `(num_workers, 1)`. With that default, each TP rank receives the full tensor for a TP-sharded weight. To enable direct TP-sharded receives on a fixed mesh, pass `dst_mesh_dims=(dp, tp)`.
 
-With the default `(num_workers, 1)` mesh every TP rank receives full tensors through staging; pass `dst_mesh_dims=(dp, tp)` for direct TP-sharded receives.
+Set `auto_dst_mesh=True` on `M2NTrainerInitInfo` to select a mesh per parameter from the workers' load plans. Each mesh covers the same ordered workers. For example, on four workers a dense TP2 weight can use `(2, 2)` and an EP4 weight can use `(1, 4)` on the same transfer route. Replicated receives cover every worker. `auto_dst_mesh` and explicit `dst_mesh_dims` are mutually exclusive.
 
 ## Configuration
 
@@ -110,6 +110,9 @@ For pipeline-parallel trainers, every trainer supplies the same global metadata,
 
 !!! note "M2N v4 migration"
     Replace `nccl_unique_id_b64=uid` with `nccl_unique_ids_b64=[uid]` when supplying a pre-shared UID for a single route. Custom clients sending worker init JSON must make the same field change.
+
+!!! note "M2N v5 migration"
+    Trainers and workers must use wire schema v5 together. Custom clients using automatic destination meshes send `auto_dst_mesh: true` and `dst_mesh_dims: [num_workers, 1]` in worker init JSON.
 
 See [`examples/rl/rlhf_m2n.py`](../../../../examples/rl/rlhf_m2n.py) for a runnable FSDP → TP example.
 

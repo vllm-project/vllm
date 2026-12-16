@@ -45,15 +45,16 @@ from vllm.distributed.weight_transfer.m2n_common import (
     M2NMesh,
     M2NParamMeta,
     M2NWireParam,
-    agree_destination_placements,
+    agree_destination_layouts,
     build_m2n_param_routes,
     build_m2n_transfer_routes,
-    candidate_placements,
+    candidate_layouts,
     check_complete_plan_agreement,
     check_data_plane_agreement,
     check_plan_limits,
     check_runtime_ready_agreement,
     check_source_plan_agreement,
+    complete_plan_digest,
     create_m2n_communicator,
     decode_route_unique_ids,
     expected_local_shape,
@@ -70,7 +71,7 @@ from vllm.distributed.weight_transfer.m2n_engine import (
 )
 from vllm.distributed.weight_transfer.m2n_layout import (
     M2NDestination,
-    accepted_placements,
+    accepted_layouts,
     plan_destination,
 )
 from vllm.distributed.weight_transfer.m2n_trainer import (
@@ -114,7 +115,7 @@ def test_shutdown_releases_resources_once(monkeypatch, engine_type, group_attrib
     if engine_type is M2NWeightTransferEngine:
         engine._parameter_destinations = [Mock()]
     else:
-        engine._dst_placements = [REPLICATED]
+        engine._dst_layouts = [M2NLayout(M2NMesh((1, 1), 1), REPLICATED)]
 
     engine.shutdown()
     engine.shutdown()
@@ -129,7 +130,7 @@ def test_shutdown_releases_resources_once(monkeypatch, engine_type, group_attrib
     if engine_type is M2NWeightTransferEngine:
         assert engine._parameter_destinations == []
     else:
-        assert engine._dst_placements is None
+        assert engine._dst_layouts is None
 
 
 @pytest.mark.parametrize(
@@ -491,26 +492,21 @@ class TestPreflightAgreement:
             check_complete_plan_agreement(
                 group,
                 "source",
-                M2NMesh((1, 1), 1),
-                [REPLICATED],
+                [M2NLayout(M2NMesh((1, 1), 1), REPLICATED)],
             )
 
     def test_complete_plan_digest_must_match(self):
         group = Mock(world_size=2)
+        layout = M2NLayout(M2NMesh((2, 2), 1), (REPLICATE, 0))
+        peer_layout = M2NLayout(M2NMesh((1, 4), 1), layout.placements)
 
         def gather(envelope):
-            peer = dict(envelope)
-            peer["digest"] = "different"
+            peer = dict(envelope, digest=complete_plan_digest("source", [peer_layout]))
             return [envelope, peer]
 
         group.all_gather_obj.side_effect = gather
         with pytest.raises(RuntimeError, match="complete-plan digest disagrees"):
-            check_complete_plan_agreement(
-                group,
-                "source",
-                M2NMesh((1, 1), 1),
-                [REPLICATED],
-            )
+            check_complete_plan_agreement(group, "source", [layout])
 
 
 class TestWireTypes:
@@ -787,7 +783,7 @@ class TestWireTypes:
         source = M2NLayout(M2NMesh((1, 32), 0), (REPLICATE, 0))
         meta = M2NParamMeta("w", torch.float32, (32, 8), source)
         with pytest.raises(ValueError, match=r"parameter 'w'.*MAX_SOURCES=16"):
-            validate_transfer_plan([meta], M2NMesh((1, 4), 32), [placement])
+            validate_transfer_plan([meta], [M2NLayout(M2NMesh((1, 4), 32), placement)])
 
     def test_update_preflights_all_names_before_reshard(self, monkeypatch):
         engine = object.__new__(M2NWeightTransferEngine)
@@ -836,15 +832,17 @@ class TestWireTypes:
             M2NParamMeta(
                 name,
                 torch.float32,
-                (1,),
-                M2NLayout(M2NMesh((1, 1), 0), REPLICATED),
+                (2,) if name == "direct" else (1,),
+                M2NLayout(M2NMesh((2, 1), 0), REPLICATED),
             )
             for name in engine._index
         ]
+        full = M2NLayout(M2NMesh((4, 1), 3), REPLICATED)
+        sharded = M2NLayout(M2NMesh((2, 2), 3), (REPLICATE, 0))
         engine._parameter_destinations = [
-            M2NDestination("fallback"),
-            M2NDestination("direct", tensor=direct),
-            M2NDestination("fallback"),
+            M2NDestination("fallback", full),
+            M2NDestination("direct", sharded, tensor=direct),
+            M2NDestination("fallback", full),
         ]
         engine._plan = LoadPlan(
             entries={"direct": Entry("direct", (1,), torch.float32, (), ())},
@@ -852,21 +850,22 @@ class TestWireTypes:
         )
         engine._next_parameter_index = 0
         params = [
-            M2NWireParam(name, "float32", (1,), (1, 1), None) for name in engine._index
+            M2NWireParam(meta.name, "float32", meta.shape, (2, 1), None, owners=(1, 2))
+            for meta in engine._metas
         ]
         engine._routes = build_m2n_transfer_routes(
-            params, num_trainer_ranks=1, world_size=2, dst_mesh_dims=(1, 1)
+            params, num_trainer_ranks=3, world_size=7, dst_mesh_dims=(4, 1)
         )
         engine._param_routes = (0, 0, 0)
         engine._ordered = frozenset({0, 2})
         engine._staging, engine._staging_bytes = {}, {}
         for destination in engine._parameter_destinations:
             destination.shape = (1,)
-        reshard_order = []
+        receives = []
 
         def reshard(comm, stream, mesh, meta, placements, buffer):
-            reshard_order.append(meta.name)
-            buffer.fill_(len(reshard_order))
+            receives.append((comm, meta.name, mesh, placements))
+            buffer.fill_(len(receives))
 
         monkeypatch.setattr(engine, "_reshard", reshard)
         stream = Mock()
@@ -876,7 +875,8 @@ class TestWireTypes:
         event = Mock()
         monkeypatch.setattr(torch.cuda, "Event", lambda: event)
         engine._route_streams = {0: stream}
-        engine._model_update_groups = {0: object()}
+        comm = object()
+        engine._model_update_groups = {0: comm}
 
         engine.receive_weights(
             M2NWeightTransferUpdateInfo(names=["pair.weight", "direct", "pair.scale"])
@@ -886,7 +886,11 @@ class TestWireTypes:
         assert [name for name, _ in model.loaded] == ["pair.weight", "pair.scale"]
         assert [tensor.item() for _, tensor in model.loaded] == [1, 3]
         assert direct.item() == 2
-        assert reshard_order == ["pair.weight", "direct", "pair.scale"]
+        assert receives == [
+            (comm, "pair.weight", M2NMesh((4, 1), 2), REPLICATED),
+            (comm, "direct", M2NMesh((2, 2), 2), (REPLICATE, 0)),
+            (comm, "pair.scale", M2NMesh((4, 1), 2), REPLICATED),
+        ]
         assert event.synchronize.call_count == 2
 
     def test_trainer_rank_must_be_a_trainer_rank(self):
@@ -924,6 +928,17 @@ class TestWireTypes:
         )
         assert info.destination_mesh_dims == (4, 1)
 
+    def test_automatic_destination_mesh_rejects_fixed_dims(self):
+        with pytest.raises(ValueError, match="cannot be combined"):
+            M2NTrainerInitInfo(
+                master_address="127.0.0.1",
+                master_port=1234,
+                world_size=5,
+                rank=0,
+                dst_mesh_dims=(2, 2),
+                auto_dst_mesh=True,
+            )
+
     def test_sender_is_trainer_rank_zero(self):
         """Trainer rank 0 drives the inference control plane."""
         info = M2NTrainerInitInfo(
@@ -960,20 +975,22 @@ class TestTrainerSourceContract:
         return ParamMeta(name, torch.float32, (4,))
 
     @staticmethod
-    def _engine(source, rank=0, trainers=1):
+    def _engine(source, rank=0, trainers=1, workers=1):
         engine = M2NTrainerWeightTransferEngine(
             client=Mock(), source=source, is_sender=False, rank=rank
         )
         engine._m2n = _fake_m2n()
         engine._handle = Mock()
         engine._prepare_source_plan(source, num_trainer_ranks=trainers)
-        engine._dst_mesh = M2NMesh((1, 1), trainers)
-        engine._dst_placements = [REPLICATED] * len(engine._metas)
+        engine._dst_mesh = M2NMesh((workers, 1), trainers)
+        engine._dst_layouts = [M2NLayout(engine._dst_mesh, REPLICATED)] * len(
+            engine._metas
+        )
         engine._routes = build_m2n_transfer_routes(
             engine._wire_params,
             num_trainer_ranks=trainers,
-            world_size=trainers + 1,
-            dst_mesh_dims=(1, 1),
+            world_size=trainers + workers,
+            dst_mesh_dims=engine._dst_mesh.dims,
         )
         joined = [
             index
@@ -1182,8 +1199,10 @@ class TestTrainerSourceContract:
 
     def test_shard_is_resharded_and_recorded_on_the_send_stream(self, monkeypatch):
         shard = _shard()
-        source = _StaticSource([self._meta()], [("weight", shard)])
-        engine = self._engine(source)
+        meta = replace(self._meta(), owners=(1,))
+        source = _StaticSource([meta], [("weight", shard)])
+        engine = self._engine(source, rank=1, trainers=2, workers=4)
+        engine._dst_layouts = [M2NLayout(M2NMesh((2, 2), 2), (REPLICATE, 0))]
         stream = Mock()
         monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
         monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
@@ -1194,6 +1213,7 @@ class TestTrainerSourceContract:
         engine._send()
 
         assert engine._m2n.reshard.call_args.args[0] is shard
+        assert engine._m2n.reshard.call_args.kwargs["dst_mesh"] == ((2, 2), 1)
         assert shard.recorded == [stream]
         stream.synchronize.assert_called_once_with()
 
@@ -1609,21 +1629,30 @@ class _ReceiveModel(torch.nn.Module):
         return loaded
 
 
-def _destination_envelope(mesh, masks=None):
-    return {"phase": "destination", "mesh": mesh.dims, "masks": masks, "error": None}
+def _destination_envelope(mesh, masks=None, *, auto_dst_mesh=False):
+    return {
+        "phase": "destination",
+        "mesh": mesh.dims,
+        "auto_dst_mesh": auto_dst_mesh,
+        "masks": masks,
+        "error": None,
+    }
 
 
 class TestPlannedDestinations:
-    def test_parameters_keep_the_declared_destination_mesh(self):
+    @pytest.mark.parametrize("auto_dst_mesh", [False, True], ids=["fixed", "auto"])
+    def test_destination_layouts_follow_the_configured_mesh_mode(self, auto_dst_mesh):
         meta = M2NParamMeta(
             "w",
             torch.float32,
             (8, 4),
             M2NLayout(M2NMesh((1, 2), 0), (REPLICATE, 0)),
         )
-        mesh = M2NMesh((2, 2), 2)
-        options = candidate_placements(meta, mesh)
-        gathered = [_destination_envelope(mesh) for _ in range(2)]
+        mesh = M2NMesh((4, 1) if auto_dst_mesh else (2, 2), 2)
+        options = candidate_layouts(meta, mesh, auto_dst_mesh=auto_dst_mesh)
+        gathered = [
+            _destination_envelope(mesh, auto_dst_mesh=auto_dst_mesh) for _ in range(2)
+        ]
         for rank in range(4):
             masks = []
             for shards in (2, 4, 1):
@@ -1634,18 +1663,22 @@ class TestPlannedDestinations:
                     ),
                     (0, 4),
                 )
-                masks.append(accepted_placements((box,), meta, mesh, options, rank))
-            gathered.append(_destination_envelope(mesh, masks))
+                masks.append(accepted_layouts((box,), meta, options, rank))
+            gathered.append(
+                _destination_envelope(mesh, masks, auto_dst_mesh=auto_dst_mesh)
+            )
         group = Mock(world_size=6)
         group.all_gather_obj.return_value = gathered
-        # EP4 boxes cannot use a separate (1, 4) mesh: receive replicas instead.
-        assert agree_destination_placements(group, [meta] * 3, mesh, [options] * 3) == [
-            (REPLICATE, 0),
-            REPLICATED,
-            REPLICATED,
+        full = M2NLayout(M2NMesh((4, 1), 2), REPLICATED)
+        assert agree_destination_layouts(
+            group, [meta] * 3, mesh, [options] * 3, auto_dst_mesh=auto_dst_mesh
+        ) == [
+            M2NLayout(M2NMesh((2, 2), 2), (REPLICATE, 0)),
+            M2NLayout(M2NMesh((1, 4), 2), (REPLICATE, 0)) if auto_dst_mesh else full,
+            full,
         ]
 
-    @pytest.mark.parametrize("mutation", ["coordinate", "mesh", "mask"])
+    @pytest.mark.parametrize("mutation", ["coordinate", "mesh", "mode", "mask"])
     def test_worker_disagreement_resolves_safely_or_rejects(self, mutation):
         meta = M2NParamMeta(
             "w",
@@ -1654,15 +1687,9 @@ class TestPlannedDestinations:
             M2NLayout(M2NMesh((1, 1), 0), REPLICATED),
         )
         mesh = M2NMesh((1, 2), 1)
-        options = candidate_placements(meta, mesh)
+        options = candidate_layouts(meta, mesh)
         masks = [
-            accepted_placements(
-                (((rank * 2, rank * 2 + 2),),),
-                meta,
-                mesh,
-                options,
-                rank,
-            )
+            accepted_layouts((((rank * 2, rank * 2 + 2),),), meta, options, rank)
             for rank in range(2)
         ]
         envelopes = [
@@ -1671,22 +1698,22 @@ class TestPlannedDestinations:
             _destination_envelope(mesh, [masks[1]]),
         ]
         if mutation == "coordinate":
-            envelopes[2]["masks"] = [
-                accepted_placements((((0, 2),),), meta, mesh, options, 1)
-            ]
+            envelopes[2]["masks"] = [accepted_layouts((((0, 2),),), meta, options, 1)]
         elif mutation == "mesh":
             envelopes[2]["mesh"] = (2, 1)
+        elif mutation == "mode":
+            envelopes[2]["auto_dst_mesh"] = True
         else:
             envelopes[2]["masks"] = ["bad"]
         group = Mock(world_size=3)
         group.all_gather_obj.return_value = envelopes
         if mutation == "coordinate":
-            assert agree_destination_placements(group, [meta], mesh, [options]) == [
-                REPLICATED
+            assert agree_destination_layouts(group, [meta], mesh, [options]) == [
+                M2NLayout(M2NMesh((2, 1), 1), REPLICATED)
             ]
         else:
             with pytest.raises(RuntimeError, match="destination"):
-                agree_destination_placements(group, [meta], mesh, [options])
+                agree_destination_layouts(group, [meta], mesh, [options])
 
     def test_cast_and_strided_targets_are_staged(self):
         meta = M2NParamMeta(
@@ -1695,10 +1722,10 @@ class TestPlannedDestinations:
             (4, 4),
             M2NLayout(M2NMesh((1, 1), 0), REPLICATED),
         )
-        mesh = M2NMesh((1, 1), 1)
+        layout = M2NLayout(M2NMesh((1, 1), 1), REPLICATED)
         box = ((0, 4), (0, 4))
         for target in (torch.empty(4, 4, dtype=torch.float16), torch.empty(4, 4).t()):
-            dst = plan_destination(REPLICATED, [(box, target)], meta, mesh, 0)
+            dst = plan_destination(layout, [(box, target)], meta, 0)
             assert dst.kind == "staged"
 
 
@@ -1838,7 +1865,14 @@ class _PlanSource(WeightSource):
 
 @ray.remote(num_gpus=1)
 def _plan_trainer(
-    master_port, source_port, trainers, workers, rank, all_direct, partitioned
+    master_port,
+    source_port,
+    trainers,
+    workers,
+    rank,
+    all_direct,
+    partitioned,
+    auto_dst_mesh,
 ):
     import torch.distributed as dist
 
@@ -1858,7 +1892,8 @@ def _plan_trainer(
             world_size=trainers + workers,
             num_trainer_ranks=trainers,
             rank=rank,
-            dst_mesh_dims=(1, workers),
+            dst_mesh_dims=None if auto_dst_mesh else (1, workers),
+            auto_dst_mesh=auto_dst_mesh,
         ),
         client=_NoopClient(),
         source=source,
@@ -1873,7 +1908,9 @@ def _plan_trainer(
 
 
 @ray.remote(num_gpus=1)
-def _plan_worker(master_port, trainers, workers, rank, all_direct, partitioned):
+def _plan_worker(
+    master_port, trainers, workers, rank, all_direct, partitioned, auto_dst_mesh
+):
     from vllm.config import ModelConfig, set_current_vllm_config
 
     device = _assigned_device()
@@ -1920,7 +1957,8 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct, partitioned):
                 master_port=master_port,
                 world_size=trainers + workers,
                 rank_offset=trainers,
-                dst_mesh_dims=[1, workers],
+                dst_mesh_dims=[workers, 1] if auto_dst_mesh else [1, workers],
+                auto_dst_mesh=auto_dst_mesh,
                 source_digest=source_plan_digest(params),
                 params=[param.to_dict() for param in params],
             )
@@ -1943,8 +1981,11 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct, partitioned):
                 engine.start_weight_update()
                 with pytest.raises(RuntimeError, match="did not load"):
                     engine.finish_weight_update()
-        destinations = engine._parameter_destinations
-        kinds = {name: dst.kind for name, dst in zip(names, destinations)}
+        destinations = dict(zip(names, engine._parameter_destinations))
+        kinds = {name: dst.kind for name, dst in destinations.items()}
+        if auto_dst_mesh:
+            assert destinations["left"].layout.mesh.dims == (1, workers)
+            assert destinations["fallback"].layout.mesh.dims == (workers, 1)
         engine.shutdown()
     assert kinds["left"] == kinds["right"] == "direct"
     assert set(kinds.values()) == (
@@ -1960,13 +2001,14 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct, partitioned):
 
 
 @pytest.mark.parametrize(
-    "trainers,workers,all_direct,partitioned",
+    "trainers,workers,all_direct,partitioned,auto_dst_mesh",
     [
-        (1, 1, True, False),
-        (1, 1, False, False),
+        (1, 1, True, False, False),
+        (1, 1, False, False, False),
         pytest.param(
             2,
             2,
+            False,
             False,
             False,
             marks=pytest.mark.skipif(
@@ -1979,6 +2021,19 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct, partitioned):
             2,
             False,
             True,
+            False,
+            marks=pytest.mark.skipif(
+                torch.accelerator.device_count() < 4,
+                reason="Needs four transfer GPUs",
+            ),
+        ),
+        pytest.param(
+            2,
+            2,
+            False,
+            True,
+            True,
+            id="partitioned-auto-mesh",
             marks=pytest.mark.skipif(
                 torch.accelerator.device_count() < 4,
                 reason="Needs four transfer GPUs",
@@ -1987,7 +2042,7 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct, partitioned):
     ],
 )
 def test_m2n_repeated_updates_replay_the_same_cuda_graph(
-    trainers, workers, all_direct, partitioned, monkeypatch
+    trainers, workers, all_direct, partitioned, auto_dst_mesh, monkeypatch
 ):
     """Changed weights reach one pre-existing graph, including after a failed finish."""
     pytest.importorskip("nccl.m2n")
@@ -1996,13 +2051,20 @@ def test_m2n_repeated_updates_replay_the_same_cuda_graph(
     master_port, source_port = get_open_port(), get_open_port()
     senders = [
         _plan_trainer.remote(
-            master_port, source_port, trainers, workers, rank, all_direct, partitioned
+            master_port,
+            source_port,
+            trainers,
+            workers,
+            rank,
+            all_direct,
+            partitioned,
+            auto_dst_mesh,
         )
         for rank in range(trainers)
     ]
     receivers = [
         _plan_worker.remote(
-            master_port, trainers, workers, rank, all_direct, partitioned
+            master_port, trainers, workers, rank, all_direct, partitioned, auto_dst_mesh
         )
         for rank in range(workers)
     ]
@@ -2067,9 +2129,9 @@ class _LLMTrainer:
         # after workers started the update.
         reject = patch.object(
             m2n_trainer,
-            "agree_destination_placements",
+            "agree_destination_layouts",
             side_effect=partial(
-                m2n_trainer.agree_destination_placements,
+                m2n_trainer.agree_destination_layouts,
                 local_error="initial sync rejected",
             ),
         )

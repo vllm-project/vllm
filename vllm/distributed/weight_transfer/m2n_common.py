@@ -47,7 +47,7 @@ MAX_SOURCE_SHARDS = 16
 MAX_DEST_SHARDS = 64
 
 # Increment when the initialization protocol changes incompatibly.
-M2N_WIRE_SCHEMA_VERSION = 4
+M2N_WIRE_SCHEMA_VERSION = 5
 
 _MULTI_COMM_LAUNCH_ENV = "NCCL_LAUNCH_ORDER_IMPLICIT"
 
@@ -370,16 +370,14 @@ def check_plan_limits(
 
 def validate_transfer_plan(
     metas: Sequence["M2NParamMeta"],
-    dst_mesh: M2NMesh,
-    dst_placements: Sequence[Placements | None],
+    dst_layouts: Sequence[M2NLayout],
 ) -> None:
     """Validate the complete ordered source-to-destination transfer plan."""
-    if len(dst_placements) != len(metas):
+    if len(dst_layouts) != len(metas):
         raise ValueError(
-            f"destination plan has {len(dst_placements)} parameters, expected "
-            f"{len(metas)}"
+            f"destination plan has {len(dst_layouts)} parameters, expected {len(metas)}"
         )
-    for meta, placement in zip(metas, dst_placements):
+    for meta, layout in zip(metas, dst_layouts):
         check_transferable(meta.name, meta.dtype, meta.shape)
         src = resolve_layout(
             meta.source_layout.mesh,
@@ -388,8 +386,8 @@ def validate_transfer_plan(
         )
         validate_layout(*src, meta.shape, f"parameter '{meta.name}' source layout")
         dst = resolve_layout(
-            dst_mesh,
-            placement,
+            layout.mesh,
+            layout.placements,
             f"parameter '{meta.name}' destination placements",
         )
         validate_layout(*dst, meta.shape, f"parameter '{meta.name}' destination layout")
@@ -540,8 +538,7 @@ def source_plan_digest(params: Sequence[M2NWireParam]) -> str:
 
 def complete_plan_digest(
     source_digest: str,
-    dst_mesh: M2NMesh,
-    dst_placements: Sequence[Placements | None],
+    dst_layouts: Sequence[M2NLayout],
 ) -> str:
     """Return a digest of the agreed source and destination plan."""
     if not isinstance(source_digest, str) or not source_digest:
@@ -550,13 +547,13 @@ def complete_plan_digest(
         {
             "schema_version": M2N_WIRE_SCHEMA_VERSION,
             "source_digest": source_digest,
-            "destination_mesh": {
-                "dims": list(dst_mesh.dims),
-                "start_rank": dst_mesh.start_rank,
-            },
-            "destination_placements": [
-                None if placement is None else list(placement)
-                for placement in dst_placements
+            "destination_layouts": [
+                {
+                    "dims": layout.mesh.dims,
+                    "start_rank": layout.mesh.start_rank,
+                    "placements": layout.placements,
+                }
+                for layout in dst_layouts
             ],
         },
         sort_keys=True,
@@ -655,8 +652,7 @@ class M2NAgreementRejected(RuntimeError):
 def check_complete_plan_agreement(
     group: "StatelessProcessGroup",
     source_digest: str,
-    dst_mesh: M2NMesh,
-    dst_placements: Sequence[Placements | None],
+    dst_layouts: Sequence[M2NLayout],
     local_error: str | None = None,
     ordered: Sequence[int] = (),
 ) -> frozenset[int]:
@@ -666,7 +662,7 @@ def check_complete_plan_agreement(
     digest: str | None = None
     if prepared_error is None:
         try:
-            digest = complete_plan_digest(source_digest, dst_mesh, dst_placements)
+            digest = complete_plan_digest(source_digest, dst_layouts)
         except Exception as exc:
             prepared_error = f"{type(exc).__name__}: {exc}"
     elif not isinstance(prepared_error, str) or not prepared_error:
@@ -846,39 +842,52 @@ def to_placements(m2n: Any, placements: Placements) -> list[Any]:
     ]
 
 
-def candidate_placements(meta: M2NParamMeta, mesh: M2NMesh) -> list[Placements | None]:
-    """Supported placements over the session's declared destination mesh."""
-    shards = mesh.dims[DESTINATION_SHARD_AXIS]
-    choices: list[Placements | None] = [
-        (REPLICATE, dim)
-        for dim, extent in enumerate(meta.shape)
-        if shards > 1 and extent % shards == 0
-    ]
-    choices.append(REPLICATED)
+def candidate_layouts(
+    meta: M2NParamMeta, mesh: M2NMesh, *, auto_dst_mesh: bool = False
+) -> list[M2NLayout]:
+    """Supported destination layouts, in descending shard-count order."""
+    shard_counts = (
+        range(mesh.size, 1, -1)
+        if auto_dst_mesh
+        else (mesh.dims[DESTINATION_SHARD_AXIS],)
+    )
+    choices = []
+    for shards in shard_counts:
+        if shards == 1 or mesh.size % shards:
+            continue
+        sharded_mesh = M2NMesh((mesh.size // shards, shards), mesh.start_rank)
+        choices.extend(
+            M2NLayout(sharded_mesh, (REPLICATE, dim))
+            for dim, extent in enumerate(meta.shape)
+            if extent % shards == 0
+        )
+    choices.append(M2NLayout(M2NMesh((mesh.size, 1), mesh.start_rank), REPLICATED))
     accepted = []
-    for placement in choices:
+    for layout in choices:
         try:
-            validate_transfer_plan([meta], mesh, [placement])
+            validate_transfer_plan([meta], [layout])
         except ValueError:
             continue
-        accepted.append(placement)
+        accepted.append(layout)
     return accepted
 
 
-def agree_destination_placements(
+def agree_destination_layouts(
     group: "StatelessProcessGroup",
     metas: Sequence[M2NParamMeta],
     mesh: M2NMesh,
-    candidates: Sequence[Sequence[Placements | None]],
+    candidates: Sequence[Sequence[M2NLayout]],
     masks: Sequence[int] | None = None,
     local_error: str | None = None,
-) -> list[Placements | None]:
-    """Gather every worker's accepted-placement masks and pick, per weight, the
-    first placement all workers accept."""
+    *,
+    auto_dst_mesh: bool = False,
+) -> list[M2NLayout]:
+    """Pick the first destination layout that every worker accepts per weight."""
     gathered = group.all_gather_obj(
         {
             "phase": "destination",
             "mesh": mesh.dims,
+            "auto_dst_mesh": auto_dst_mesh,
             "masks": masks,
             "error": local_error,
         }
@@ -890,7 +899,7 @@ def agree_destination_placements(
     for rank, item in enumerate(gathered):
         if (
             not isinstance(item, Mapping)
-            or set(item) != {"phase", "mesh", "masks", "error"}
+            or set(item) != {"phase", "mesh", "auto_dst_mesh", "masks", "error"}
             or item["phase"] != "destination"
         ):
             errors.append(f"rank {rank}: invalid destination envelope")
@@ -898,8 +907,8 @@ def agree_destination_placements(
         if item["error"] is not None:
             errors.append(f"rank {rank}: {item['error']}")
             continue
-        if item["mesh"] != mesh.dims:
-            errors.append(f"rank {rank}: destination mesh disagrees")
+        if item["mesh"] != mesh.dims or item["auto_dst_mesh"] is not auto_dst_mesh:
+            errors.append(f"rank {rank}: destination mesh configuration disagrees")
         bits = item["masks"]
         if rank < mesh.start_rank:
             if bits is not None:
@@ -930,8 +939,8 @@ def agree_destination_placements(
             common &= bits[index]
         if not common:
             raise M2NAgreementRejected(
-                f"nccl_m2n: no placement of '{meta.name}' on destination mesh "
-                f"{mesh.dims} fits every worker within the M2N limits"
+                f"nccl_m2n: no destination layout of '{meta.name}' fits every "
+                "worker within the M2N limits"
             )
         chosen.append(options[(common & -common).bit_length() - 1])
     return chosen
