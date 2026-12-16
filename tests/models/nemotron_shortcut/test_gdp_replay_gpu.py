@@ -327,8 +327,9 @@ def test_plan_and_commit_kernels_match_the_reference(num_groups, tokens, padded)
     reference over many steps with flushes, ragged windows and padding rows:
     the cursors at the first group's blocks, every group's slots read as a
     block-table column, the ragged-window map, a fresh seed per GDP layer
-    every step (11 groups take a second launch), and two trailing batch rows
-    that stand for prefill rows."""
+    every step (11 groups take a second launch), and two batch rows that
+    stand for prefill rows: trailing, or on some steps among the plan's rows,
+    as when a decode that drafted nothing sorts after a prefill chunk."""
     generator = torch.Generator().manual_seed(tokens)
     num_layers, conv_rows, batch = 6, 12, min(padded, 3)
     num_blocks = 1 + num_groups * batch
@@ -355,8 +356,24 @@ def test_plan_and_commit_kernels_match_the_reference(num_groups, tokens, padded)
         loc[1:] = valid.cumsum(0)
         num_rows = int(loc[-1])
         groups = [SimpleNamespace() for _ in range(num_groups)]
-        steps = kernel.plan_step(groups, columns, loc.cuda(), tokens, padded, num_rows)
-        expected = reference.plan_step(groups, slots, loc, tokens, padded, num_rows)
+        batch_rows = None
+        if step_index % 4 >= 2:
+            batch_rows = torch.randperm(batch + 2, generator=generator)[:batch]
+            batch_rows = batch_rows.sort().values.to(torch.int32)
+        steps = kernel.plan_step(
+            groups,
+            columns,
+            loc.cuda(),
+            tokens,
+            padded,
+            num_rows,
+            None if batch_rows is None else batch_rows.cuda(),
+        )
+        expected = reference.plan_step(
+            groups, slots, loc, tokens, padded, num_rows, batch_rows
+        )
+        assert steps[0].rows_lead == (batch_rows is None)
+        assert torch.equal(kernel.step_rows[:batch].cpu(), reference.step_rows[:batch])
         for step, want in zip(steps, expected):
             for name in ("slots", "valid_len", "base", "hist_len", "ring_bank"):
                 assert torch.equal(getattr(step, name).cpu(), getattr(want, name))
@@ -365,7 +382,10 @@ def test_plan_and_commit_kernels_match_the_reference(num_groups, tokens, padded)
         else:
             assert steps[0].dst is not None
             assert steps[0].dst.cpu().tolist() == _ragged_dst(loc, tokens)
-        sampled = torch.cat([kept, torch.full((2,), 7)]).to(torch.int32)
+        sampled = torch.full((batch + 2,), 7, dtype=torch.int32)
+        sampled[torch.arange(batch) if batch_rows is None else batch_rows.long()] = (
+            kept.to(torch.int32)
+        )
         # Every other step from a view one element in: the kernel is compiled
         # once and must not assume an aligned `num_sampled`.
         offset = step_index % 2
@@ -427,7 +447,9 @@ def test_a_mixed_step_in_place_matches_the_gathered_one(forward_context):
     """A spec + prefill step with the spec requests first reads views of its
     rows, writes its outputs in place, and pads the op's batch with the
     prefill's rows. It must give the bytes of the gather / scatter path, which
-    pads with zero rows: the op does not read a padding request's rows."""
+    pads with zero rows: the op does not read a padding request's rows. The
+    gathered step's sampled counts are in its batch order (the prefill first),
+    so each spec request must commit its own."""
     torch.manual_seed(0)
     prompt, steps = 37, 3
     weights = _shared_weights(HEADS)
@@ -470,7 +492,12 @@ def test_a_mixed_step_in_place_matches_the_gathered_one(forward_context):
             finally:
                 torch.cuda.set_sync_debug_mode(0)
             assert mixer.gdp_replay_trackers is not None
-            mixer.gdp_replay_trackers.commit_sampled(accepted[step], BATCH)
+            # The prefill row samples its prompt's next token.
+            prefill = torch.ones(1, dtype=torch.int32, device="cuda")
+            sampled = (
+                (accepted[step], prefill) if in_place else (prefill, accepted[step])
+            )
+            mixer.gdp_replay_trackers.commit_sampled(torch.cat(sampled), BATCH + 1)
             outs.append(out)
         runs.append((outs, [t.clone() for t in mixer.kv_cache]))
     (in_place_outs, in_place_cache), (gathered_outs, gathered_cache) = runs
@@ -499,13 +526,15 @@ def _with_an_attention_table(tables: list[torch.Tensor]) -> list[torch.Tensor]:
     return [attention, *tables]
 
 
-def _publish_case(seed: int, device: str):
+def _publish_case(seed: int, device: str, shuffled: bool = False):
     """A planned step of 300 decode rows (three 128-row chunks of the one
     program), the last 20 past the plan and some uncommitted, six GDP layers
     in three KV-cache groups, 8-token windows over blocks of 16 tokens.
     Cursors are random at every block, so zeroed ones show; a fifth of the
     boundary blocks are unallocated; a quarter of the rows land exactly on a
-    boundary in their live block (an in-place publish)."""
+    boundary in their live block (an in-place publish). `shuffled` puts plan
+    row r at a random batch row, with its sampled count, request and block
+    table row there; the step is otherwise the same."""
     generator = torch.Generator().manual_seed(seed)
 
     def ints(low, high, size):
@@ -552,32 +581,47 @@ def _publish_case(seed: int, device: str):
     trackers.step_slots[:batch] = slots.to(device)
     trackers.step_batch[0] = batch - 20
     idx_mapping = torch.randperm(batch, generator=generator).to(torch.int32)
+    # Batch row of each plan row.
+    at = torch.randperm(batch, generator=torch.Generator().manual_seed(seed + 1))
+    at = at if shuffled else rows
+    trackers.step_rows[:batch] = at.to(torch.int32).to(device)
+    in_batch_order = torch.empty_like(ids)
+    in_batch_order[:, at] = ids
+    batch_idx_mapping = torch.empty_like(idx_mapping)
+    batch_idx_mapping[at] = idx_mapping
+    batch_accepted = torch.empty_like(accepted)
+    batch_accepted[at] = accepted
     computed = torch.zeros(batch, dtype=torch.int32)
     live_cols = torch.zeros(batch, dtype=torch.int32)
     computed[idx_mapping.long()] = (before + accepted).to(torch.int32)
     live_cols[idx_mapping.long()] = live_col.to(torch.int32)
+    idx_mapping = batch_idx_mapping
     if device == "cuda" and seed % 2:
         # A view one element in: the compiled kernel must not assume alignment.
         buffer = torch.zeros(batch + 1, dtype=torch.int32)
         buffer[1:] = idx_mapping
         idx_mapping = buffer.to(device)[1:]
+    tables = [in_batch_order[g].to(device) for g in range(3)]
     publish = PrefixCachePublish(
         idx_mapping=idx_mapping.to(device),
         num_computed_tokens=computed.to(device),
         live_cols=live_cols.to(device),
-        block_tables=_with_an_attention_table([ids[g].to(device) for g in range(3)]),
+        block_tables=_with_an_attention_table(tables),
         block_size=block_size,
     )
-    return trackers, publish, accepted.to(torch.int32).to(device), batch
+    return trackers, publish, batch_accepted.to(torch.int32).to(device), batch
 
 
 @pytest.mark.parametrize("seed", range(2))
-def test_the_publish_kernel_matches_the_reference(seed, monkeypatch):
+@pytest.mark.parametrize("shuffled", [False, True])
+def test_the_publish_kernel_matches_the_reference(seed, shuffled, monkeypatch):
     """The commit kernel's publish plan against the CPU reference: the
     trackers (commits, and the zeroed boundary blocks), the rows to publish in
-    batch order and their count, cursors, prefix lengths, and each layer's
-    block ids. FlashInfer's materialize is not run here."""
-    kernel, publish, num_sampled, batch = _publish_case(seed, "cuda")
+    plan order and their count, cursors, prefix lengths, and each layer's
+    block ids. With the plan's rows at shuffled batch rows, each row still
+    commits and publishes its own request: the result is the in-order step's.
+    FlashInfer's materialize is not run here."""
+    kernel, publish, num_sampled, batch = _publish_case(seed, "cuda", shuffled)
     reference, cpu_publish, cpu_sampled, _ = _publish_case(seed, "cpu")
     monkeypatch.setattr(kernel, "_materialize", lambda: None)
 

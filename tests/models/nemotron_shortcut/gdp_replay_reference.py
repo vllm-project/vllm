@@ -24,12 +24,16 @@ class ReferenceTrackers(GdpReplayTrackers):
     """`GdpReplayTrackers` with its plan, commit and migration kernels done
     in PyTorch; the publish is planned but not materialized."""
 
-    def _launch_plan(self, slots, loc, out, row, dst, tokens, batch, padded):
+    def _launch_plan(
+        self, slots, loc, out, row, dst, batch_rows, tokens, batch, padded
+    ):
         valid = (loc[1:] - loc[:-1]).to(torch.int32)
         index = slots[0].long()
         committed = (self.base[index], self.hist_len[index], self.ring_bank[index])
         self.prev_query_len[index] = valid
         self.step_slots[:batch] = slots[0]
+        rows = torch.arange(batch) if batch_rows is None else batch_rows
+        self.step_rows[:batch] = rows.to(torch.int32)
         self.step_batch[0] = batch
         out.zero_()
         for tensor, live in zip(out[:4], (valid, *committed), strict=True):
@@ -59,10 +63,11 @@ class ReferenceTrackers(GdpReplayTrackers):
             return
         batch = min(num_rows, int(self.step_batch[0]))
         index = self.step_slots[:batch].long()
-        committed = self.prev_query_len[index] > 0
+        batch_rows = self.step_rows[:batch].long()
+        committed = (self.prev_query_len[index] > 0) & (batch_rows < num_rows)
         rows = torch.arange(batch)[committed]
-        index = index[committed]
-        accepted = num_sampled[:batch][committed].clamp_min(1).to(torch.int32)
+        index, batch_rows = index[committed], batch_rows[committed]
+        accepted = num_sampled[batch_rows].clamp_min(1).to(torch.int32)
         hist_len = self.hist_len[index]
         flush = hist_len >= FLUSH_MIN
         base = torch.where(
@@ -76,7 +81,7 @@ class ReferenceTrackers(GdpReplayTrackers):
         self.prev_query_len[index] = 0
         if publish is None:
             return
-        request = publish.idx_mapping[rows].long()
+        request = publish.idx_mapping[batch_rows].long()
         computed = publish.num_computed_tokens[request].to(torch.int32)
         boundary = computed // publish.block_size * publish.block_size
         crossed = boundary > computed - accepted
@@ -85,7 +90,7 @@ class ReferenceTrackers(GdpReplayTrackers):
         groups = self._group_tables(publish.block_tables)
         tables = [groups[group] for group in self.layer_groups]
         dst = torch.where(
-            crossed, tables[0][rows, dst_col.clamp_min(0)], NULL_BLOCK_ID
+            crossed, tables[0][batch_rows, dst_col.clamp_min(0)], NULL_BLOCK_ID
         ).to(torch.int32)
         prefix = hist_len - (computed - boundary)
         go = (
@@ -94,15 +99,15 @@ class ReferenceTrackers(GdpReplayTrackers):
             & ((live_col != dst_col) | (prefix == hist_len))
         )
         buffers = self._publish_metadata()
-        published = rows[go]
+        published, published_rows = rows[go], batch_rows[go]
         buffers["active"][: published.numel()] = published.to(torch.int32)
         buffers["num_active"][0] = published.numel()
         buffers["ring_start"][published] = base[go]
         buffers["prefix"][published] = prefix[go]
         buffers["ring_bank"][published] = ring_bank[go]
         for layer, table in enumerate(tables):
-            buffers["src"][layer, published] = table[published, live_col[go]]
-            buffers["dst"][layer, published] = table[published, dst_col[go]]
+            buffers["src"][layer, published] = table[published_rows, live_col[go]]
+            buffers["dst"][layer, published] = table[published_rows, dst_col[go]]
         self.trackers[:, dst[go].long()] = 0
 
     def migrate(

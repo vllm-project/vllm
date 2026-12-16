@@ -985,10 +985,16 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             assert md.spec_query_start_loc is not None
             batch, tokens = md.num_spec_decodes, self.num_spec + 1
             loc, num_rows = md.spec_query_start_loc, md.num_spec_decode_tokens
-            # Read from the host masks: whether the spec requests lead the
-            # batch, so their tokens are the step's first rows.
+            # From the host masks: each spec request's batch row, unless they
+            # lead the batch. A decode that drafted nothing sorts after
+            # prefill chunks as long as a verify window.
             masks = md.spec_sequence_masks_cpu
-            rows_lead = masks is not None and bool(masks[:batch].all())
+            assert masks is not None
+            batch_rows = None
+            if not bool(masks[:batch].all()):
+                batch_rows = async_tensor_h2d(
+                    masks.nonzero().flatten().tolist(), loc.device, torch.int32
+                )
 
             def slots_of(group: Any) -> torch.Tensor:
                 assert group.spec_state_indices_tensor is not None
@@ -997,7 +1003,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         elif md.num_decodes > 0:
             assert md.non_spec_state_indices_tensor is not None
             batch, tokens, num_rows = md.num_decodes, 1, md.num_decode_tokens
-            rows_lead = True
+            batch_rows = None
             device = md.non_spec_state_indices_tensor.device
             loc = torch.arange(batch + 1, dtype=torch.int32, device=device)
 
@@ -1023,7 +1029,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             tokens,
             padded,
             num_rows,
-            rows_lead,
+            batch_rows,
         )
         return next(step for group, step in zip(groups, steps) if group is md)
 

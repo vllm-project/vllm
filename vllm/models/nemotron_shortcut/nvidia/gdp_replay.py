@@ -111,7 +111,8 @@ def _copy_slots(
     do_not_specialize=[
         "sp0", "sp1", "sp2", "sp3", "sp4", "sp5", "sp6", "sp7",
         "st0", "st1", "st2", "st3", "st4", "st5", "st6", "st7", "loc_ptr",
-        "capacity", "out_stride", "batch", "padded", "write_dst",
+        "capacity", "out_stride", "batch", "padded", "write_dst", "batch_rows_ptr",
+        "gather_rows",
     ]
 )  # fmt: skip
 def _plan_step_kernel(
@@ -128,7 +129,10 @@ def _plan_step_kernel(
     rng_ptr,
     seeds_ptr,
     step_slots_ptr,
+    step_rows_ptr,
     step_batch_ptr,
+    batch_rows_ptr,
+    gather_rows,
     batch,
     padded,
     NUM_GROUPS: tl.constexpr,
@@ -144,9 +148,10 @@ def _plan_step_kernel(
     are sp0..sp7 (strides st0..st7). With FIRST_CHUNK (the first 8 groups),
     it also writes the shared plan rows (valid_len, base, hist_len, ring_bank)
     at plan_ptr, the ragged-window map if `write_dst`, and the step's NUM_SEEDS
-    seeds, and records the step's rows at step_slots_ptr / step_batch_ptr for
-    the commit after sampling (`commit_sampled`). Group g's slots go to
-    slots_out_ptr + g * out_stride."""
+    seeds, and records the step's rows at step_slots_ptr / step_rows_ptr /
+    step_batch_ptr for the commit after sampling (`commit_sampled`): plan row
+    r is batch row r, or batch_rows_ptr[r] if `gather_rows`. Group g's slots
+    go to slots_out_ptr + g * out_stride."""
     rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = rows < batch
     inside = rows < padded
@@ -168,6 +173,9 @@ def _plan_step_kernel(
         hist = tl.load(trackers_ptr + capacity + slot, mask=live, other=0)
         bank = tl.load(trackers_ptr + 2 * capacity + slot, mask=live, other=0)
         tl.store(step_slots_ptr + rows, slot.to(tl.int32), mask=live)
+        gather = live & (gather_rows != 0)
+        batch_row = tl.load(batch_rows_ptr + rows, mask=gather, other=0)
+        tl.store(step_rows_ptr + rows, tl.where(gather, batch_row, rows), mask=live)
         if tl.program_id(0) == 0:
             tl.store(step_batch_ptr, batch)
         tl.store(trackers_ptr + 3 * capacity + slot, valid, mask=live)
@@ -218,23 +226,26 @@ def _commit_rows(
     num_rows,
     step_batch,
     step_slots_ptr,
+    step_rows_ptr,
     num_sampled_ptr,
     trackers_ptr,
     capacity,
     modulus,
     FLUSH_MIN: tl.constexpr,
 ):
-    """`GdpReplayTrackers.commit_sampled` of batch `rows`: row r
-    of the step's plan is batch row r (decoding rows come first), and kept
-    max(num_sampled[r], 1) tokens. A block commits once: its prev_query_len
-    is cleared. Returns which rows committed, their kept tokens and their
-    cursors after the commit."""
+    """`GdpReplayTrackers.commit_sampled` of plan `rows`: plan row r is batch
+    row b = step_rows[r], which kept max(num_sampled[b], 1) tokens. A block
+    commits once: its prev_query_len is cleared. Returns which rows
+    committed, their batch rows, kept tokens and cursors after the commit."""
     base_ptr, hist_ptr = trackers_ptr, trackers_ptr + capacity
     bank_ptr, prev_ptr = trackers_ptr + 2 * capacity, trackers_ptr + 3 * capacity
     live = (rows < num_rows) & (rows < step_batch)
     slot = tl.load(step_slots_ptr + rows, mask=live, other=0).to(tl.int64)
+    batch_row = tl.load(step_rows_ptr + rows, mask=live, other=0)
+    live &= batch_row < num_rows
     committed = live & (tl.load(prev_ptr + slot, mask=live, other=0) > 0)
-    accepted = tl.maximum(tl.load(num_sampled_ptr + rows, mask=committed, other=1), 1)
+    accepted = tl.load(num_sampled_ptr + batch_row, mask=committed, other=1)
+    accepted = tl.maximum(accepted, 1)
     base = tl.load(base_ptr + slot, mask=committed, other=0)
     hist = tl.load(hist_ptr + slot, mask=committed, other=0)
     bank = tl.load(bank_ptr + slot, mask=committed, other=0)
@@ -246,7 +257,7 @@ def _commit_rows(
     tl.store(bank_ptr + slot, bank, mask=committed)
     tl.store(hist_ptr + slot, hist, mask=committed)
     tl.store(prev_ptr + slot, 0, mask=committed)
-    return committed, accepted, base, hist, bank
+    return committed, batch_row, accepted, base, hist, bank
 
 
 # The after-sampling kernels launch every step on the host's critical path:
@@ -254,14 +265,15 @@ def _commit_rows(
 # Triton's JIT dispatch, so no argument may specialize the compiled code.
 @triton.jit(
     do_not_specialize=[
-        "num_sampled_ptr", "num_rows", "step_slots_ptr", "step_batch_ptr",
-        "trackers_ptr", "capacity", "modulus",
+        "num_sampled_ptr", "num_rows", "step_slots_ptr", "step_rows_ptr",
+        "step_batch_ptr", "trackers_ptr", "capacity", "modulus",
     ]
 )  # fmt: skip
 def _commit_sampled_kernel(
     num_sampled_ptr,
     num_rows,
     step_slots_ptr,
+    step_rows_ptr,
     step_batch_ptr,
     trackers_ptr,
     capacity,
@@ -275,6 +287,7 @@ def _commit_sampled_kernel(
         num_rows,
         tl.load(step_batch_ptr),
         step_slots_ptr,
+        step_rows_ptr,
         num_sampled_ptr,
         trackers_ptr,
         capacity,
@@ -286,9 +299,9 @@ def _commit_sampled_kernel(
 @triton.jit(
     do_not_specialize=[
         "num_sampled_ptr", "idx_mapping_ptr", "computed_ptr", "live_cols_ptr",
-        "num_rows", "step_slots_ptr", "step_batch_ptr", "trackers_ptr",
-        "tables_ptr", "layer_groups_ptr", "table_stride", "selection_ptr",
-        "modulus", "num_layers", "capacity", "block_size",
+        "num_rows", "step_slots_ptr", "step_rows_ptr", "step_batch_ptr",
+        "trackers_ptr", "tables_ptr", "layer_groups_ptr", "table_stride",
+        "selection_ptr", "modulus", "num_layers", "capacity", "block_size",
     ]
 )  # fmt: skip
 def _commit_publish_kernel(
@@ -298,6 +311,7 @@ def _commit_publish_kernel(
     live_cols_ptr,
     num_rows,
     step_slots_ptr,
+    step_rows_ptr,
     step_batch_ptr,
     trackers_ptr,
     tables_ptr,
@@ -317,7 +331,8 @@ def _commit_publish_kernel(
     block boundary, as Mamba-2's ReplaySSM postprocess does: the state at the
     boundary goes from the live block to the boundary's block, whose trackers
     then read zero (a canonical state). One program, so the rows to publish
-    are listed in batch order, with their count. The selection
+    are listed in plan order, with their count; a row's request and block
+    table are its batch row's. The selection
     (`_PUBLISH_BUFFERS`) is one buffer; its src / dst are [num_layers,
     capacity]: each layer takes its block ids from its group's block table
     (tables_ptr holds each group's address, layer_groups_ptr each layer's
@@ -336,24 +351,25 @@ def _commit_publish_kernel(
     published = tl.full((), 0, tl.int32)
     for start in range(0, num_rows, BLOCK):
         rows = start + tl.arange(0, BLOCK)
-        committed, accepted, base, hist, bank = _commit_rows(
+        committed, batch_row, accepted, base, hist, bank = _commit_rows(
             rows,
             num_rows,
             step_batch,
             step_slots_ptr,
+            step_rows_ptr,
             num_sampled_ptr,
             trackers_ptr,
             capacity,
             modulus,
             FLUSH_MIN,
         )
-        request = tl.load(idx_mapping_ptr + rows, mask=committed, other=0)
+        request = tl.load(idx_mapping_ptr + batch_row, mask=committed, other=0)
         computed = tl.load(computed_ptr + request, mask=committed, other=0)
         # The last block boundary at or before the new token count, and
         # whether this step's kept tokens reached it.
         boundary = computed // block_size * block_size
         crossed = committed & (boundary > computed - accepted)
-        row_start = rows.to(tl.int64) * table_stride
+        row_start = batch_row.to(tl.int64) * table_stride
         dst_col = boundary // block_size - 1
         live_col = tl.load(live_cols_ptr + request, mask=crossed, other=0)
         dst = tl.load(
@@ -601,6 +617,8 @@ class GdpReplayTrackers:
         self._no_dst = torch.empty(1, dtype=torch.int64)
         self.step_slots = torch.zeros(0, dtype=torch.int32)
         """The last plan's slot per row (first group), for `commit_sampled`."""
+        self.step_rows = torch.zeros(0, dtype=torch.int32)
+        """The last plan's batch row per row."""
         self.step_batch = torch.zeros(1, dtype=torch.int32)
         """The last plan's live rows."""
         self._compiled: dict[tuple, Any] = {}
@@ -676,6 +694,7 @@ class GdpReplayTrackers:
         self.rng = torch.tensor([key, 0], dtype=torch.int64, device=device)
         self._no_dst = torch.empty(1, dtype=torch.int64, device=device)
         self.step_slots = torch.zeros(num_blocks, dtype=torch.int32, device=device)
+        self.step_rows = torch.zeros(num_blocks, dtype=torch.int32, device=device)
         self.step_batch = torch.zeros(1, dtype=torch.int32, device=device)
         self.base_modulus = rows
         self.num_blocks = num_blocks
@@ -770,13 +789,14 @@ class GdpReplayTrackers:
         tokens: int,
         padded: int,
         num_rows: int,
-        rows_lead: bool = True,
+        batch_rows: torch.Tensor | None = None,
     ) -> list[GdpReplayStep]:
         """Plan this step's op inputs for every KV-cache group, `padded` rows
         of `tokens`-wide windows over `num_rows` scheduled tokens; group g's
-        slots are `slots[g]` (the first group's hold the cursors). Called once
-        per step, by the model's planning op; each group's layers find its
-        plan with `step_of`."""
+        slots are `slots[g]` (the first group's hold the cursors). Row r is
+        batch row `batch_rows[r]`, or batch row r if None (the replay rows
+        lead the batch). Called once per step, by the model's planning op;
+        each group's layers find its plan with `step_of`."""
         num_groups = len(slots)
         batch = slots[0].size(0)
         loc = query_start_loc[: batch + 1].contiguous()
@@ -790,7 +810,7 @@ class GdpReplayTrackers:
         dst = (
             torch.empty(num_rows, dtype=torch.int64, device=device) if ragged else None
         )
-        self._launch_plan(slots, loc, out, row, dst, tokens, batch, padded)
+        self._launch_plan(slots, loc, out, row, dst, batch_rows, tokens, batch, padded)
         valid_len, base, hist_len, ring_bank = out[:4, :padded]
         steps = []
         for metadata, group_slots in zip(metadatas, out[4:, :padded], strict=True):
@@ -804,13 +824,15 @@ class GdpReplayTrackers:
                 tokens=tokens,
                 padded=padded,
                 dst=dst,
-                rows_lead=rows_lead,
+                rows_lead=batch_rows is None,
             )
             self._steps[id(metadata)] = step
             steps.append(step)
         return steps
 
-    def _launch_plan(self, slots, loc, out, row, dst, tokens, batch, padded):
+    def _launch_plan(
+        self, slots, loc, out, row, dst, batch_rows, tokens, batch, padded
+    ):
         """`_plan_step_kernel` over every group: one launch for up to 8
         groups, one more per further 8."""
         block = 128
@@ -836,7 +858,10 @@ class GdpReplayTrackers:
                 self.rng,
                 self.seeds,
                 self.step_slots,
+                self.step_rows,
                 self.step_batch,
+                self.step_rows if batch_rows is None else batch_rows,
+                0 if batch_rows is None else 1,
                 batch,
                 padded,
             )
@@ -999,6 +1024,7 @@ class GdpReplayTrackers:
         modulus."""
         return (
             self.step_slots,
+            self.step_rows,
             self.step_batch,
             self.trackers,
             self.base.numel(),
@@ -1019,11 +1045,10 @@ class GdpReplayTrackers:
         step_slots through block_size, built once per set of block tables."""
         key = publish.block_tables
         if self._publish_fixed is None or self._publish_fixed[0] is not key:
-            step_slots, step_batch, trackers, capacity, modulus = self._tracker_args()
+            *steps, trackers, capacity, modulus = self._tracker_args()
             self._publish_metadata()
             args = (
-                step_slots,
-                step_batch,
+                *steps,
                 trackers,
                 *self._table_args(self._group_tables(key)),
                 self._publish_selection,

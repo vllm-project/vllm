@@ -290,6 +290,32 @@ def test_the_planner_resets_the_blocks_a_step_prefills(forward_context):
     assert step is not None and step.base.tolist()[:2] == [1, 0]
 
 
+def test_spec_rows_behind_a_prefill_chunk_keep_their_batch_rows(forward_context):
+    """A decode that drafted nothing sorts after a prefill chunk as long as a
+    verify window (batch rows: spec, prefill, spec). The plan records each
+    spec row's batch row, so the commit after sampling and the publish read
+    that row's request, not the prefill's."""
+    first, _ = _replay_group(num_spec=3)
+    trackers = first.gdp_replay_trackers
+    metadata = _spec_metadata([5, 7], [4, 1], [1, 1], num_spec=3)
+    masks = torch.tensor([True, False, True])
+    metadata.spec_sequence_masks = metadata.spec_sequence_masks_cpu = masks
+    metadata.num_actual_tokens += 4
+    metadata.num_prefills = 1
+    metadata.non_spec_query_start_loc = torch.tensor([0, 4], dtype=torch.int32)
+    metadata.non_spec_state_indices_tensor = torch.tensor([9], dtype=torch.int32)
+    metadata.has_initial_state = torch.zeros(1, dtype=torch.bool)
+    first._gdn_metadata = lambda: metadata
+
+    first.plan_replay_step()
+
+    step = trackers.step_of(metadata)
+    assert step is not None and not step.rows_lead
+    assert trackers.step_rows[:2].tolist() == [0, 2]
+    trackers.commit_sampled(torch.tensor([3, 0, 1], dtype=torch.int32), 3)
+    assert trackers.hist_len[[5, 7]].tolist() == [3, 1]
+
+
 def test_ragged_windows_are_padded_for_the_op(forward_context, fake_op):
     first, _ = _replay_group(num_spec=3)
     metadata = _spec_metadata([5, 7], [4, 1], [1, 1], num_spec=3)
