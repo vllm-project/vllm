@@ -19,12 +19,15 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 from threading import Barrier
 from typing import Any
 
+import psutil
 import pytest
 import requests
 from PIL import Image
@@ -179,6 +182,28 @@ def _keep_pause_with_waiting_image_request(cache_root: Path) -> None:
     assert output.outputs[0].text == first.outputs[0].text
 
 
+def _stop(process: multiprocessing.process.BaseProcess) -> None:
+    assert process.pid is not None
+    children = psutil.Process(process.pid).children(recursive=True)
+    regions: list[str] = []
+    for child in children:
+        with suppress(psutil.Error):
+            regions += [
+                file.path
+                for file in child.open_files()
+                if file.path.startswith("/dev/shm/vllm_ec_")
+            ]
+    os.kill(process.pid, signal.SIGINT)
+    process.join(timeout=60)
+    kill_process_tree(process.pid)
+    process.join()
+    for child in children:
+        with suppress(psutil.Error):
+            child.kill()
+    for region in regions:
+        Path(region).unlink(missing_ok=True)
+
+
 def test_keep_pause_completes_while_an_image_request_waits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -194,8 +219,7 @@ def test_keep_pause_completes_while_an_image_request_waits(
     process.start()
     process.join(timeout=600)
     if process.is_alive():
-        kill_process_tree(process.pid)
-        process.join()
+        _stop(process)
         pytest.fail("pause and resume did not finish within 600 seconds")
     assert process.exitcode == 0
 
