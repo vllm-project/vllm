@@ -139,12 +139,44 @@ class TestGranite20bFcToolParser(ToolParserTests):
         assert call.function.name == "test_function"
         assert json.loads(call.function.arguments) == {"x": expected}
 
-    def test_newline_before_trailing_prose(self, tokenizer, test_config):
-        result = _stream(
-            tokenizer, "Hi.", test_config.single_tool_call_output, "\n", "Next."
+    @pytest.mark.parametrize(
+        "prefix",
+        [
+            "Use ```foo```. ",
+            "```foo``` is an inline example. ",
+            "About ~~~ miles. ",
+            'See\n  ~~~json\n<function_call> {"name":"refresh","arguments":{}}\n~~~\n',
+        ],
+    )
+    def test_call_after_markdown(self, tokenizer, test_config, prefix):
+        text = prefix + test_config.single_tool_call_output
+        request = ChatCompletionRequest(messages=[], tools=TOOLS)
+        _, content, calls = _parser(tokenizer, request).parse(
+            text, request, enable_auto_tools=True
         )
-        assert result.other_content == "Hi.\nNext."
+        assert content == prefix
+        assert [call.name for call in calls] == ["get_weather"]
+        result = _stream(tokenizer, *text)
+        assert result.other_content == prefix
+        assert [call.function.name for call in result.tool_calls] == ["get_weather"]
+
+    @pytest.mark.parametrize(
+        "suffix", ["Next.", "<function_call> {}", "<function_call> {bad}"]
+    )
+    def test_newline_before_trailing_prose(self, tokenizer, test_config, suffix):
+        result = _stream(
+            tokenizer, "Hi.", test_config.single_tool_call_output, "\n", *suffix
+        )
+        assert result.other_content == "Hi.\n" + suffix
         assert len(result.tool_calls) == 1
+
+    def test_extract_without_request(self, tool_parser, test_config):
+        result = tool_parser.extract_tool_calls(
+            test_config.surrounding_text_output, request=None
+        )
+        assert result.content == "Let me check the weather for you.\n"
+        (call,) = result.tool_calls
+        assert call.function.name == "get_weather"
 
     @pytest.mark.parametrize("tools", [TOOLS, None])
     def test_disabled_tools_preserve_text(self, tokenizer, test_config, tools):

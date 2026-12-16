@@ -45,17 +45,20 @@ class Granite20bFCToolParser(ToolParser):
 
         self.bot_token = "<function_call>"
         self._buffer = ""
-        self._code = ""
+        self._code: tuple[str, bool | None] = ("", False)
+        self._initial = True
         self._after_call = False
         self.tool_start_token = self.bot_token
 
     def extract_tool_calls(
-        self, model_output: str, request: ChatCompletionRequest
+        self, model_output: str, request: ChatCompletionRequest | None
     ) -> ExtractedToolCallInformation:
         result = ExtractedToolCallInformation(
             tools_called=False, tool_calls=[], content=model_output
         )
-        if request.tool_choice == "none" or self.tool_start_token not in model_output:
+        if self.tool_start_token not in model_output or (
+            request is not None and request.tool_choice == "none"
+        ):
             return result
 
         decoder = JSONDecoder()
@@ -111,21 +114,22 @@ class Granite20bFCToolParser(ToolParser):
         content = ""
         calls = []
         while self._buffer:
-            marker, self._code = self._next_marker(self._buffer, code=self._code)
+            marker, self._code = self._next_marker(
+                self._buffer, code=self._code, initial=self._initial
+            )
             prefix = self._buffer[: marker.start()]
-            # Only whitespace separating consecutive calls is structural.
-            if self._after_call and prefix and not prefix.strip():
-                if marker.partial:
-                    break
+            self._initial = self._initial and marker.partial and not prefix
+            # Retain the separator until the next call is confirmed.
+            if self._after_call and not prefix.strip():
+                start = marker.end()
             else:
                 content += prefix
-                if prefix:
-                    self._after_call = False
-            self._buffer = self._buffer[marker.start() :]
+                self._after_call = False
+                self._buffer = self._buffer[marker.start() :]
+                start = len(marker.group())
             if marker.partial:
                 break
 
-            start = len(marker.group())
             try:
                 obj, end = self._parse_call(start)
                 raw_args = extract_json_member_object(
@@ -137,6 +141,7 @@ class Granite20bFCToolParser(ToolParser):
                     break
                 if not self.current_tool_name_sent:
                     content += self._buffer[:end]
+                self._after_call = False
                 self.current_tool_name_sent = False
                 self._buffer = self._buffer[end:]
                 continue
@@ -147,12 +152,14 @@ class Granite20bFCToolParser(ToolParser):
                 if end is None:
                     break
                 content += self._buffer[:end]
+                self._after_call = False
             elif end is not None or (raw_args and (args or raw_args.endswith("}"))):
                 # An escaped member name is only recognizable after JSON decoding.
                 if raw_args is None:
                     raw_args = json.dumps(args, ensure_ascii=False)
                 delta = self._tool_delta(name, raw_args, complete=end is not None)
-                self._after_call = end is not None
+                if end is not None:
+                    self._after_call = True
                 if delta:
                     calls.append(delta)
             if end is None:
@@ -164,31 +171,54 @@ class Granite20bFCToolParser(ToolParser):
         return None
 
     _marker = re.compile(
-        r"(?P<ticks>`++|~{3,}+)(?=.)|(?P<escape>\\[\\`])|<function_call>\s*(?=\{)",
+        r"(?P<indent>(?:\A|\n) {0,3})?(?P<ticks>`++|~{3,}+)(?=.)"
+        r"|(?P<escape>\\[\\`])|<function_call>\s*(?=\{)",
         re.DOTALL,
     )
 
+    _header_end = re.compile(r"[\n`]")
     _fence_end = re.compile(r"\n {0,3}(?P<ticks>`+|~+)[ \t]*\r?(?=\n)")
 
     @classmethod
     def _next_marker(
-        cls, text: str, pos: int = 0, code: str = ""
-    ) -> tuple[re.Match[str], str]:
+        cls,
+        text: str,
+        pos: int = 0,
+        code: tuple[str, bool | None] = ("", False),
+        initial: bool = True,
+    ) -> tuple[re.Match[str], tuple[str, bool | None]]:
         """Skip Markdown examples, retaining partial delimiters across deltas."""
+        delimiter, fenced = code
         while True:
-            fenced = len(code) >= 3
+            # A backtick in a fence's opening line makes it inline code.
+            if fenced is None:
+                header = cls._header_end.search(text, pos, partial=True)
+                assert header is not None
+                if header.partial:
+                    return header, (delimiter, None)
+                fenced = header[0] == "\n"
+                pos = header.start()
             pattern = cls._fence_end if fenced else cls._marker
             match = pattern.search(text, pos, partial=True)
             assert match is not None
             if match.partial:
-                return match, code
+                return match, (delimiter, fenced)
             if ticks := match["ticks"]:
-                if not code:
-                    code = ticks
-                elif ticks == code or (fenced and ticks.startswith(code)):
-                    code = ""
-            elif not code and not match["escape"]:
-                return match, code
+                if not delimiter:
+                    indent = match["indent"]
+                    fenced = (
+                        len(ticks) >= 3
+                        and indent is not None
+                        and (initial or indent.startswith("\n"))
+                    )
+                    if fenced and ticks.startswith("`"):
+                        fenced = None
+                    if fenced or ticks.startswith("`"):
+                        delimiter = ticks
+                elif ticks == delimiter or (fenced and ticks.startswith(delimiter)):
+                    delimiter, fenced = "", False
+            elif not delimiter and not match["escape"]:
+                return match, (delimiter, fenced)
             pos = match.end()
 
     def _parse_call(self, start: int) -> tuple[dict, int | None]:
