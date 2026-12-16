@@ -77,10 +77,10 @@ impl UnifiedParserState {
                 self.open_call_index = None;
 
                 let recovered = self.parser.reset();
-                if recovered.is_empty() && events.is_empty() {
+                if recovered.text.is_empty() && events.is_empty() {
                     push_text_delta(&mut events, AssistantBlockKind::Text, fallback_text);
                 } else {
-                    push_text_delta(&mut events, AssistantBlockKind::Text, recovered);
+                    push_text_delta(&mut events, AssistantBlockKind::Text, recovered.text);
                 }
                 Ok(events)
             }
@@ -112,7 +112,7 @@ impl UnifiedParserState {
                 self.parser_failed = true;
                 self.open_call_index = None;
                 let recovered = self.parser.reset();
-                push_text_delta(&mut events, AssistantBlockKind::Text, recovered);
+                push_text_delta(&mut events, AssistantBlockKind::Text, recovered.text);
             }
         }
 
@@ -129,7 +129,7 @@ impl UnifiedParserState {
             match event {
                 UnifiedParserEvent::Text(delta) => {
                     self.open_call_index = None;
-                    push_text_delta(events, AssistantBlockKind::Text, delta);
+                    push_text_delta(events, AssistantBlockKind::Text, delta.text);
                 }
                 UnifiedParserEvent::Reasoning(piece) => {
                     self.open_call_index = None;
@@ -408,8 +408,8 @@ mod tests {
             Ok(self.finish_output.take().unwrap_or_default())
         }
 
-        fn reset(&mut self) -> String {
-            std::mem::take(&mut self.reset_text)
+        fn reset(&mut self) -> DecodedText {
+            DecodedText::unattributed(std::mem::take(&mut self.reset_text))
         }
     }
 
@@ -454,7 +454,7 @@ mod tests {
 
     fn text(delta: &str) -> UnifiedParserOutput {
         let mut output = UnifiedParserOutput::default();
-        output.push_text(delta.to_string());
+        output.push_text(DecodedText::unattributed(delta));
         output
     }
 

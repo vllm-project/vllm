@@ -180,7 +180,7 @@ fn message(events: &[UnifiedParserEvent]) -> Value {
     let mut calls: BTreeMap<usize, (String, String)> = BTreeMap::new();
     for event in events {
         match event {
-            UnifiedParserEvent::Text(text) => content.push_str(text),
+            UnifiedParserEvent::Text(piece) => content.push_str(&piece.text),
             UnifiedParserEvent::Reasoning(piece) => reasoning.push_str(&piece.text),
             UnifiedParserEvent::ToolCall(delta) => {
                 let call = calls.entry(delta.tool_index).or_default();
@@ -446,7 +446,10 @@ fn gemma4_streams_text_and_starts_calls_at_the_opener() {
                 "<channel|>Sure",
                 [
                     Text(
-                        "Sure",
+                        DecodedText {
+                            text: "Sure",
+                            attributions: [],
+                        },
                     ),
                 ],
             ),
@@ -454,7 +457,10 @@ fn gemma4_streams_text_and_starts_calls_at_the_opener() {
                 ". <|tool_call>call:get_weather",
                 [
                     Text(
-                        ".",
+                        DecodedText {
+                            text: ".",
+                            attributions: [],
+                        },
                     ),
                 ],
             ),
@@ -746,7 +752,7 @@ fn reset_returns_uncommitted_text() {
             &mut output,
         )
         .unwrap();
-    assert_eq!(parser.reset(), "<|tool_call>call:f{a:<|\"|>x");
+    assert_eq!(parser.reset().text, "<|tool_call>call:f{a:<|\"|>x");
 }
 
 #[test]

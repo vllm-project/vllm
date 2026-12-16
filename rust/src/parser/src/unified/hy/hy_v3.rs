@@ -65,7 +65,7 @@ impl UnifiedParser for HyV3UnifiedParser {
         self.inner.finish()
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.inner.reset()
     }
 }
@@ -144,7 +144,7 @@ mod tests {
                 UnifiedParserEvent::Reasoning(
                     decode_chunks(tokenizer.as_ref(), &["reasoning"]).remove(0),
                 ),
-                UnifiedParserEvent::Text("answer".to_string()),
+                UnifiedParserEvent::Text(decode_chunks(tokenizer.as_ref(), &["answer"]).remove(0)),
                 UnifiedParserEvent::ToolCall(crate::tool::ToolCallDelta {
                     tool_index: 0,
                     name: Some("get_weather".to_string()),

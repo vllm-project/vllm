@@ -56,7 +56,7 @@ impl MiniMaxM3ReasoningParser {
                 Ok(end_len) => {
                     self.at_response_start = false;
                     // The dropped marker span keeps its tokens out of any count.
-                    let _ = buffered.drain_prefix(end_len);
+                    buffered.discard_prefix(end_len);
                     return self.inner.push(buffered);
                 }
                 // The dedicated closer may still be arriving.
