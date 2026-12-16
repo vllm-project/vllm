@@ -989,13 +989,19 @@ def test_undeclared_mamba_state_is_unverified_across_tp_sizes(caplog_vllm):
     assert "a group holds other layers, dtypes or states" in caplog_vllm.text
 
 
+def _producer_scheduler(num_speculative_tokens: int | None = None):
+    config = create_vllm_config(
+        kv_role="kv_producer", num_speculative_tokens=num_speculative_tokens
+    )
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.enable_kv_checksum = True
+    return create_scheduler(config, num_blocks=NUM_BLOCKS)
+
+
 @pytest.mark.cpu_test
 def test_resumed_producers_checksum_current_prompt_blocks():
     """One producer recomputes the prompt and the other reuses it after preemption."""
-    config = create_vllm_config(kv_role="kv_producer")
-    assert config.kv_transfer_config is not None
-    config.kv_transfer_config.enable_kv_checksum = True
-    scheduler = create_scheduler(config, num_blocks=32)
+    scheduler = _producer_scheduler()
     requests = [
         create_request(
             num_tokens=BLOCK_SIZE, common_prefix_len=BLOCK_SIZE, max_tokens=3
@@ -1027,43 +1033,33 @@ def test_resumed_producers_checksum_current_prompt_blocks():
     assert scheduler.schedule().kv_checksum_scheduled is None
 
 
-@_NEEDS_TRITON
-def test_resumed_nixl_producer_checksum_payload(vllm_runner, monkeypatch):
-    """A producer that replays a sampled token still checksums just the prompt."""
-    from vllm import SamplingParams
-    from vllm.config import KVTransferConfig
+@pytest.mark.cpu_test
+def test_producer_checksum_excludes_speculative_padding():
+    """A prefix hit leaves one prompt token and three speculative slots."""
+    scheduler = _producer_scheduler(num_speculative_tokens=3)
+    prefix = 2 * BLOCK_SIZE
+    warmup = create_request(num_tokens=prefix, common_prefix_len=prefix, max_tokens=1)
+    scheduler.add_request(warmup)
+    prefill = scheduler.schedule()
+    scheduler.update_from_output(prefill, create_model_runner_output([warmup]))
 
-    from .test_nixl_connector import FakeNixlWrapper
-
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setattr(
-        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
-        FakeNixlWrapper,
+    request = create_request(
+        num_tokens=prefix + 1, common_prefix_len=prefix, do_remote_decode=True
     )
-    with vllm_runner(
-        "Qwen/Qwen3-0.6B",
-        max_model_len=128,
-        gpu_memory_utilization=0.2,
-        enforce_eager=True,
-        async_scheduling=False,
-        kv_transfer_config=KVTransferConfig(
-            kv_connector="NixlConnector", kv_role="kv_producer", enable_kv_checksum=True
-        ),
-    ) as runner:
-        engine = runner.llm.llm_engine
-        params = SamplingParams(
-            temperature=0,
-            max_tokens=2,
-            ignore_eos=True,
-            extra_args={"kv_transfer_params": {"do_remote_decode": True}},
-        )
-        engine.add_request("producer", {"prompt_token_ids": [42] * BLOCK_SIZE}, params)
-        engine.step()
-        assert engine.reset_prefix_cache(reset_running_requests=True)
-        (output,) = engine.step()
-        assert output.finished
-        data = base64.b64decode(output.kv_transfer_params[KV_TRANSFER_PARAMS_KEY])
-        assert KVChecksumPayload.from_bytes(data).num_tokens == BLOCK_SIZE
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    req_id = request.request_id
+    assert output.num_scheduled_tokens[req_id] == 4
+    assert len(output.scheduled_spec_decode_tokens[req_id]) == 3
+
+    group = KVChecksumGroup(0, [(1, 0)], np.ones((3, 1), dtype=np.uint64))
+    record = KVChecksumRecord((0, 0, 0), {req_id: {0: group}}, frozenset(), {0: 7})
+    result = create_model_runner_output([request])
+    result.kv_connector_output = KVConnectorOutput(kv_checksums=[record])
+    (finished,) = scheduler.update_from_output(output, result)[0].outputs
+    assert finished.kv_transfer_params is not None
+    data = base64.b64decode(finished.kv_transfer_params[KV_TRANSFER_PARAMS_KEY])
+    assert KVChecksumPayload.from_bytes(data).num_tokens == request.num_prompt_tokens
 
 
 @_NEEDS_TRITON
