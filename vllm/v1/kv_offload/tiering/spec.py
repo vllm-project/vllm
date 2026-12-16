@@ -66,6 +66,8 @@ from vllm.v1.kv_offload.base import (
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingMetricMetadata,
+    OffloadingParent,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
@@ -108,6 +110,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     SHARED_REGION_PER_RANK = False
     # create_worker certifies every layer for canonical offload.
     supports_canonical_layout = True
+    STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE,)
     extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
         "backpressure",
         "secondary_tiers",
@@ -147,8 +150,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         )
         metrics[TieringOffloadingMetrics.LOOKUP_SYNC_TIME] = OffloadingCounterMetadata(
             documentation=(
-                "Total blocking time spent in tier lookup calls, whatever their "
-                "result, in seconds, labeled by tier."
+                "Total blocking time spent in tier lookup calls, whatever "
+                "their result, in seconds, labeled by tier."
             ),
             labelnames=(TIER_LABEL,),
         )
@@ -432,7 +435,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         self._engine_id = config.engine_id
 
     @override
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(
+        self, offloading_parent: OffloadingParent | None
+    ) -> OffloadingManager:
         """Get the TieringOffloadingManager.
 
         Creates a TieringOffloadingManager with:
@@ -498,6 +503,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
+                    offloading_parent=offloading_parent,
                 )
                 self._manager = tiering_manager
             except Exception:
