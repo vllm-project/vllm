@@ -250,8 +250,10 @@ def test_only_the_output_rank_times_iterations():
         ({"is_mm_encoder_only": True}, False),
         ({"backend": "uni"}, True),
         ({"backend": "ray"}, False),
-        # The frontend then logs no iteration details, but Prometheus records.
-        ({"api_servers": 2}, True),
+        # The frontend then logs no iteration details.
+        ({"api_servers": 2}, False),
+        # But with DP+EP Prometheus records the EP waits.
+        ({"api_servers": 2, "dp": 2, "ep": True}, True),
         # The in-process engine does not publish the records of dummy batches.
         ({"multiprocessing": False}, False),
     ],
@@ -264,6 +266,8 @@ def test_gpu_iteration_timing_conditions(change, expected, monkeypatch):
         "is_mm_encoder_only": False,
         "backend": "mp",
         "api_servers": 1,
+        "dp": 1,
+        "ep": False,
         "multiprocessing": True,
     } | change
     # Not through the environment: an engine created earlier in this process
@@ -283,6 +287,8 @@ def test_gpu_iteration_timing_conditions(change, expected, monkeypatch):
         parallel_config=SimpleNamespace(
             distributed_executor_backend=case["backend"],
             _api_process_count=case["api_servers"],
+            data_parallel_size=case["dp"],
+            enable_expert_parallel=case["ep"],
         ),
     )
 
@@ -314,21 +320,24 @@ def test_logger_logs_every_iteration_record(gpu, monkeypatch):
 class FakeCollectiveTimer:
     """Reports `ns` in dispatch and half of it in combine for every iteration."""
 
-    def __init__(self, ns: int, scale: float):
-        self.ns, self.scale, self.resets = ns, scale, 0
+    def __init__(self, ns: int, num_layers: int, timed_layers: int):
+        self.ns, self.num_layers, self.timed_layers = ns, num_layers, timed_layers
+        self.resets = 0
 
     def reset(self):
         self.resets += 1
 
     def snapshot(self):
-        return SimpleNamespace(tolist=lambda: [self.ns, self.ns // 2])
+        return SimpleNamespace(
+            tolist=lambda: [self.ns, self.ns // 2, self.timed_layers]
+        )
 
 
 def test_record_carries_the_ep_collective_time(gpu):
     worker = FakeWorker()
     # 1 ms dispatch and 0.5 ms combine over the sampled layers, 48 layers
     # sampled as 6
-    timer = FakeCollectiveTimer(1_000_000, 8.0)
+    timer = FakeCollectiveTimer(1_000_000, num_layers=48, timed_layers=6)
     worker.iteration_timer.ep_collective_timer = timer
 
     worker.step()
@@ -338,6 +347,17 @@ def test_record_carries_the_ep_collective_time(gpu):
     assert real.ep_dispatch_ms == dummy.ep_dispatch_ms == 8.0
     assert real.ep_combine_ms == dummy.ep_combine_ms == 4.0
     assert timer.resets == 2
+
+
+def test_iteration_without_timed_layers_has_no_ep_collective_time(gpu):
+    # Dual batch overlap times no layer.
+    worker = FakeWorker()
+    worker.iteration_timer.ep_collective_timer = FakeCollectiveTimer(
+        0, num_layers=48, timed_layers=0
+    )
+    worker.step()
+    (record,) = worker.completed()
+    assert record.ep_dispatch_ms is None and record.ep_combine_ms is None
 
 
 def test_record_without_expert_parallelism_has_no_ep_collective_time(gpu):
@@ -425,3 +445,25 @@ def test_ep_wait_drains_a_backlog():
             exchange.add(dp_sync_number, ep_record(1.0, 1.0))
     dp_sync(ranks)
     assert len(waits(ranks[0])) == EPWaitExchange.SLOTS
+
+
+def test_ep_wait_ranks_agree_on_the_sync_number_after_a_restart():
+    ranks = [EPWaitExchange() for _ in range(2)]
+    ranks[0].num_syncs = 100  # rank 1 restarted and counts from 0
+    ranks[0].add(100, ep_record(2.0, 1.0))
+    dp_sync(ranks)
+    assert ranks[0].num_syncs == ranks[1].num_syncs == 101
+    for exchange, times in zip(ranks, [(3.0, 1.0), (1.0, 1.0)]):
+        exchange.add(exchange.num_syncs, ep_record(*times))
+    # Rank 1 never had iteration 100, so it goes out without a wait, and 101
+    # matches once both ranks share it first.
+    dp_sync(ranks)
+    dp_sync(ranks)
+    assert [waits(r) for r in ranks] == [[(None, None), (2.0, 0.0)], [(0.0, 0.0)]]
+
+
+def test_ep_wait_backlog_is_bounded():
+    exchange = EPWaitExchange()
+    for dp_sync_number in range(EPWaitExchange.MAX_UNSHARED + 1):
+        exchange.add(dp_sync_number, ep_record(1.0, 1.0))
+    assert waits(exchange) == [(None, None)]

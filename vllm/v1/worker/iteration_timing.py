@@ -73,21 +73,23 @@ class _TimedIteration:
     is_dummy: bool
     start: torch.Event
     end: torch.Event
-    # Pinned host copy of the sampled EP dispatch and combine times in ns,
-    # complete with `end`, and the factor from the sampled MoE layers to all.
+    # Pinned host copy of the sampled EP dispatch and combine times in ns and
+    # the number of sampled layers, complete with `end`, and the MoE layers
+    # per forward pass to scale them to.
     ep_collective_ns: torch.Tensor | None = None
-    ep_collective_scale: float | None = None
+    ep_num_layers: int = 0
     # The DP sync made while the iteration ran, the same on every DP rank.
     dp_sync: int = 0
 
     def read(self) -> SchedulerIterationDetails:
         """Read the elapsed time. Both events must have completed."""
         ep_ms: list[float | None] = [None, None]
-        if self.ep_collective_ns is not None and self.ep_collective_scale is not None:
-            ep_ms = [
-                ns * self.ep_collective_scale / 1e6
-                for ns in self.ep_collective_ns.tolist()
-            ]
+        if self.ep_collective_ns is not None:
+            dispatch_ns, combine_ns, timed_layers = self.ep_collective_ns.tolist()
+            # None timed under dual batch overlap.
+            if timed_layers:
+                ns_to_ms = self.ep_num_layers / timed_layers / 1e6
+                ep_ms = [dispatch_ns * ns_to_ms, combine_ns * ns_to_ms]
         details = self.details
         return SchedulerIterationDetails(
             iteration_index=self.index,
@@ -126,11 +128,15 @@ class EPWaitExchange:
     # Iterations shared per sync. More than the one a step finishes, so a
     # backlog drains.
     SLOTS = 2
-    # Rows added to the DP all-reduce: per slot the iteration's sync number
-    # (-1 for none), its dispatch time and its combine time, in us.
-    NUM_ROWS = 3 * SLOTS
+    # Rows added to the DP all-reduce: the rank's sync number, then per slot
+    # the iteration's sync number (-1 for none), its dispatch time and its
+    # combine time, in us.
+    NUM_ROWS = 1 + 3 * SLOTS
     # Sync numbers wrap so they fit the all-reduce's int32 rows.
     _SYNC_MASK = 2**31 - 1
+    # Iterations kept waiting for the other ranks. Past this the oldest goes
+    # out without a wait.
+    MAX_UNSHARED = 64
 
     def __init__(self, records_max_wait: bool = False) -> None:
         self.records_max_wait = records_max_wait
@@ -141,64 +147,79 @@ class EPWaitExchange:
     def add(self, dp_sync: int, record: SchedulerIterationDetails) -> None:
         if record.ep_dispatch_ms is None or record.ep_combine_ms is None:
             self._finished.append(record)
-        else:
-            self._unshared.append((dp_sync, record))
+            return
+        if len(self._unshared) >= self.MAX_UNSHARED:
+            logger.warning_once(
+                "DP ranks did not share EP times for %d iterations; reporting "
+                "them without an EP wait.",
+                self.MAX_UNSHARED,
+                scope="process",
+            )
+            self._finished.append(self._unshared.popleft()[1])
+        self._unshared.append((dp_sync, record))
 
     def take_finished(self) -> list[SchedulerIterationDetails]:
         finished, self._finished = self._finished, []
         return finished
 
+    @classmethod
+    def share_nothing(cls, column: torch.Tensor) -> None:
+        """Fill the column of a rank that does not share EP times."""
+        column[:] = -1
+
     def share(self, column: torch.Tensor) -> None:
         """Fill this rank's column of the rows before the all-reduce."""
         self.num_syncs = (self.num_syncs + 1) & self._SYNC_MASK
-        column[: self.SLOTS] = -1
+        column[0] = self.num_syncs
+        column[1 : 1 + self.SLOTS] = -1
         for slot, (dp_sync, record) in zip(range(self.SLOTS), self._unshared):
             assert record.ep_dispatch_ms is not None
             assert record.ep_combine_ms is not None
-            column[slot] = dp_sync
-            column[self.SLOTS + slot] = round(record.ep_dispatch_ms * 1000)
-            column[2 * self.SLOTS + slot] = round(record.ep_combine_ms * 1000)
+            column[1 + slot] = dp_sync
+            column[1 + self.SLOTS + slot] = round(record.ep_dispatch_ms * 1000)
+            column[1 + 2 * self.SLOTS + slot] = round(record.ep_combine_ms * 1000)
 
     def receive(self, rows: torch.Tensor) -> None:
         """Set the waits of the iterations every rank shared.
 
         `rows` holds the reduced rows, one column per live DP rank.
         """
-        syncs, dispatch, combine = rows.view(3, self.SLOTS, -1)
-        min_dispatch_us: dict[int, int] = {}
-        min_combine_us: dict[int, int] = {}
-        max_dispatch_us: dict[int, int] = {}
-        max_combine_us: dict[int, int] = {}
+        values = rows.tolist()
+        # Ranks that disagree on the sync number (a rank that restarted) adopt
+        # the highest, so their next iterations match again.
+        self.num_syncs = max(values[0])
+        syncs = values[1 : 1 + self.SLOTS]
+        dispatch = values[1 + self.SLOTS : 1 + 2 * self.SLOTS]
+        combine = values[1 + 2 * self.SLOTS :]
+        # Per shared iteration: the fastest and the slowest rank's times in us.
+        shared: dict[int, tuple[int, int, int, int]] = {}
         for slot in range(self.SLOTS):
-            dp_sync = int(syncs[slot, 0])
-            if dp_sync >= 0 and bool(torch.all(syncs[slot] == dp_sync)):
-                min_dispatch_us[dp_sync] = int(dispatch[slot].min())
-                min_combine_us[dp_sync] = int(combine[slot].min())
-                max_dispatch_us[dp_sync] = int(dispatch[slot].max())
-                max_combine_us[dp_sync] = int(combine[slot].max())
+            dp_sync = syncs[slot][0]
+            if dp_sync >= 0 and all(sync == dp_sync for sync in syncs[slot]):
+                shared[dp_sync] = (
+                    min(dispatch[slot]),
+                    max(dispatch[slot]),
+                    min(combine[slot]),
+                    max(combine[slot]),
+                )
         # An iteration older than another rank's oldest can no longer match:
         # that rank dropped it, so it goes out without a wait.
-        newest_oldest = int(syncs[0].max())
+        newest_oldest = max(syncs[0])
         while self._unshared:
             dp_sync, record = self._unshared[0]
-            if dp_sync in min_dispatch_us:
+            if dp_sync in shared:
                 assert record.ep_dispatch_ms is not None
                 assert record.ep_combine_ms is not None
+                min_dispatch, max_dispatch, min_combine, max_combine = shared[dp_sync]
                 dispatch_us = round(record.ep_dispatch_ms * 1000)
                 combine_us = round(record.ep_combine_ms * 1000)
-                record.ep_dispatch_wait_ms = (
-                    dispatch_us - min_dispatch_us[dp_sync]
-                ) / 1000
-                record.ep_combine_wait_ms = (
-                    combine_us - min_combine_us[dp_sync]
-                ) / 1000
+                record.ep_dispatch_wait_ms = (dispatch_us - min_dispatch) / 1000
+                record.ep_combine_wait_ms = (combine_us - min_combine) / 1000
                 if self.records_max_wait:
                     record.ep_dispatch_max_wait_ms = (
-                        max_dispatch_us[dp_sync] - min_dispatch_us[dp_sync]
+                        max_dispatch - min_dispatch
                     ) / 1000
-                    record.ep_combine_max_wait_ms = (
-                        max_combine_us[dp_sync] - min_combine_us[dp_sync]
-                    ) / 1000
+                    record.ep_combine_max_wait_ms = (max_combine - min_combine) / 1000
             elif dp_sync >= newest_oldest:
                 break
             self._finished.append(record)
@@ -253,7 +274,7 @@ class IterationTimer:
                     start,
                     end,
                     ep_ns,
-                    None if ep_timer is None else ep_timer.scale,
+                    0 if ep_timer is None else ep_timer.num_layers,
                     0 if self.ep_waits is None else self.ep_waits.num_syncs,
                 )
             )

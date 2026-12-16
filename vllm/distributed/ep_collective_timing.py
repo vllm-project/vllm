@@ -23,7 +23,7 @@ of MoE layers that do not use a modular kernel.
 
 import weakref
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 
 import torch
 
@@ -42,27 +42,30 @@ FIRST_TIMED_LAYER = 1
 
 
 # Device state: ns accumulated this iteration in dispatch [0] and combine [1],
-# and [2] the open collective's start (a literal in the kernels, which cannot
-# read Python globals).
-DISPATCH, COMBINE, START = 0, 1, 2
+# [2] the layers timed this iteration and [3] the open collective's start
+# (literals in the kernels, which cannot read Python globals). One start is
+# enough: a worker's collectives run one at a time on one stream.
+DISPATCH, COMBINE, START = 0, 1, 3
 
 
 @triton.jit
 def _begin_kernel(state):
-    tl.store(state + 2, tl.extra.cuda.globaltimer())
+    tl.store(state + 3, tl.extra.cuda.globaltimer())
 
 
 @triton.jit
 def _end_kernel(state, total: tl.constexpr):
-    elapsed = tl.extra.cuda.globaltimer() - tl.load(state + 2)
+    elapsed = tl.extra.cuda.globaltimer() - tl.load(state + 3)
     tl.store(state + total, tl.load(state + total) + elapsed)
+    if total == 0:
+        tl.store(state + 2, tl.load(state + 2) + 1)
 
 
 class EPCollectiveTimer:
     """Per-iteration EP collective time of one worker, read without waiting."""
 
     def __init__(self, device: torch.device) -> None:
-        self._state = torch.zeros(3, dtype=torch.int64, device=device)
+        self._state = torch.zeros(START + 1, dtype=torch.int64, device=device)
         self._forward = lambda: None  # weak reference to the current forward
         self._layer = 0
         self._timed = False
@@ -87,39 +90,40 @@ class EPCollectiveTimer:
         if self._timed:
             _end_kernel[(1,)](self._state, DISPATCH if opens_layer else COMBINE)
 
-    @property
-    def scale(self) -> float | None:
-        """Factor from the sampled layers to all layers; None if none sampled."""
-        sampled = len(range(FIRST_TIMED_LAYER, self.num_layers, LAYER_STRIDE))
-        return self.num_layers / sampled if sampled else None
-
     def reset(self) -> None:
         """Start a new iteration, on the stream the iteration runs on."""
         self._state[:START].zero_()
 
     def snapshot(self) -> torch.Tensor:
-        """Copy the iteration's sampled dispatch and combine totals in ns to the
-        host, ordered after its work. Valid once an event recorded after this
-        call has completed.
+        """Copy the iteration's sampled dispatch and combine totals in ns and
+        its number of timed layers to the host, ordered after its work. Valid
+        once an event recorded after this call has completed.
         """
         host = torch.empty(START, dtype=torch.int64, pin_memory=True)
         host.copy_(self._state[:START], non_blocking=True)
         return host
 
 
+_UNTIMED = nullcontext()
+
+
 @contextmanager
+def _timed(timer: EPCollectiveTimer, opens_layer: bool) -> Generator[None]:
+    timer.begin(opens_layer)
+    yield
+    timer.end(opens_layer)
+
+
 def timed_ep_collective(
     opens_layer: bool, crosses_ranks: bool = True
-) -> Generator[None]:
+) -> AbstractContextManager[None]:
     """Times the enclosed dispatch (`opens_layer`) or combine on a worker that
     times iterations. `crosses_ranks` is False when it stays on this rank.
-    Dual batch overlap is not timed: its microbatches would interleave stamps.
+    Dual batch overlap is not timed: its microbatches would interleave stamps,
+    and its iterations report no EP time.
     """
     ep_group = parallel_state._EP
     timer = ep_group.collective_timer if ep_group is not None else None
     if timer is None or not crosses_ranks or dbo_enabled():
-        yield
-        return
-    timer.begin(opens_layer)
-    yield
-    timer.end(opens_layer)
+        return _UNTIMED
+    return _timed(timer, opens_layer)

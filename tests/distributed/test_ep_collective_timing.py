@@ -40,7 +40,7 @@ def run_forward(timer: EPCollectiveTimer, forward, sleep_layers=(), sleep_in=0):
 
 
 def read(timer: EPCollectiveTimer) -> list[int]:
-    """Dispatch and combine ns of the iteration."""
+    """Dispatch and combine ns and timed layers of the iteration."""
     host = timer.snapshot()
     torch.accelerator.synchronize()
     return host.tolist()
@@ -51,15 +51,17 @@ def test_only_sampled_layers_are_timed(forward):
     run_forward(timer, forward)  # first launches load the kernels between stamps
     timer.reset()
     run_forward(timer, forward, sleep_layers=(0, 2, 3))
-    unsampled = sum(read(timer))
+    unsampled = sum(read(timer)[:2])
     timer.reset()
     run_forward(timer, forward, sleep_layers=(1,))
-    sampled = sum(read(timer))
+    *totals, timed_layers = read(timer)
+    sampled = sum(totals)
+    assert timed_layers == 2
 
-    assert timer.num_layers == NUM_LAYERS and timer.scale == NUM_LAYERS / 2
+    assert timer.num_layers == NUM_LAYERS
     assert sampled > 10 * unsampled
     timer.reset()
-    assert read(timer) == [0, 0]
+    assert read(timer) == [0, 0, 0]
 
 
 @pytest.mark.parametrize("sleep_in", [0, 1])
@@ -80,7 +82,7 @@ def test_cuda_graph_replay_accumulates(forward):
         run_forward(timer, forward, sleep_layers=(9,))
     timer.reset()
     graph.replay()
-    (once, _) = read(timer)
+    (once, _, _) = read(timer)
     graph.replay()
     assert read(timer)[0] > once > 0
 
