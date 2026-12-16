@@ -82,6 +82,21 @@ before the server starts; other commands and `frontend --dry-run` do not
 initialize the extension or its logging. Dry-run retains its JSON stdout verdict.
 Set `VLLM_RUST_FRONTEND_PATH` to the extension binary when launching from Python.
 
+The [frontend extension example](src/cmd/examples/frontend_extension.rs) adds
+`GET /extension` and an `x-frontend-extension: enabled` response header. It leaves
+logging and shutdown handling to the runner. From `rust/`:
+
+```bash
+cargo build -p vllm-cmd --example frontend_extension
+VLLM_USE_RUST_FRONTEND=1 \
+VLLM_RUST_FRONTEND_PATH="$PWD/target/debug/examples/frontend_extension" \
+vllm serve <model>
+```
+
+Once the server is ready, `curl -i http://localhost:8000/extension` returns
+`extension ready` with the response header. The header also applies to the
+upstream routes.
+
 ### gRPC health checks
 
 The gRPC listener also serves `grpc.health.v1.Health`. Kubernetes probes should

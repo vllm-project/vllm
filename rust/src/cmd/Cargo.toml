@@ -42,6 +42,7 @@ vllm-text.workspace = true
 vllm-tracing.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 expect-test.workspace = true
 libc.workspace = true
 reqwest = { workspace = true, features = ["json"] }
