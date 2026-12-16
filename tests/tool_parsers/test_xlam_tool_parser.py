@@ -114,6 +114,7 @@ def stream_delta_message_generator(
         f"````markdown\n```xml\n{TAGGED_CALL}\n```\n````",
         f"```xml\nLiteral ``` ticks\n{TAGGED_CALL}\n```",
         f"Use `{TAGGED_CALL}` as an example.",
+        f"# The ` character\nUse `{TAGGED_CALL}` here.",
         'Before<tool_call>{"name":"weather"}</tool_call>After',
         'Before<tool_call>{"name":"weather","arguments":null}</tool_call>After',
         '<tool_call>{"name":"weather","arguments":"invalid"}</tool_call>',
@@ -165,6 +166,23 @@ def test_empty_tagged_array_with_legacy_calls(xlam_tool_parser):
 def test_legacy_calls_take_precedence_over_tagged_call(xlam_tool_parser, output):
     result = xlam_tool_parser.extract_tool_calls(output, request=None)
     assert result.content == TAGGED_CALL
+    (call,) = result.tool_calls
+    assert call.function.name == "time"
+
+
+@pytest.mark.parametrize(
+    ("prefix", "legacy"),
+    [
+        ("[TOOL_CALLS][]\n" + TAGGED_CALL, "[TOOL_CALLS]{}"),
+        (f"```xml\n{TAGGED_CALL}\n```", "```json\n{}\n```"),
+        (f"    {TAGGED_CALL}", "[TOOL_CALLS]{}"),
+    ],
+)
+def test_legacy_array_preserves_examples(xlam_tool_parser, prefix, legacy):
+    calls = '[{"name":"time","arguments":{}}]'
+    output = prefix + "\n" + legacy.format(calls)
+    result = xlam_tool_parser.extract_tool_calls(output, request=None)
+    assert result.content == prefix
     (call,) = result.tool_calls
     assert call.function.name == "time"
 

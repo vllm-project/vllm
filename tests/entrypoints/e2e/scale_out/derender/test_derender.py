@@ -141,6 +141,7 @@ def test_derender_xlam_single_tagged_call(tokenizer):
             f"```text\nDemo\n```\n    {tag}",
             f"> ~~~xml\n> {tag}\n> ~~~",
             f"- ~~~xml\n  {tag}\n  ~~~",
+            f"# The ` character\nUse `{tag}` here.",
         ):
             literal = derender(server, example)
             assert literal["finish_reason"] == "stop", example
@@ -154,6 +155,7 @@ def test_derender_xlam_single_tagged_call(tokenizer):
             (f"{indented}\n\n{real}", indented, "Tokyo"),
             (f"\n    {tag}\n\n{real}", f"\n    {tag}", "Tokyo"),
             (f"{legacy}\n{tag}", tag, "London"),
+            (f"[TOOL_CALLS][]\n{tag}\n{legacy}", f"[TOOL_CALLS][]\n{tag}", "London"),
             (f"[TOOL_CALLS][]\n{real}", "[TOOL_CALLS][]", "Tokyo"),
         ):
             choice = derender(server, text)

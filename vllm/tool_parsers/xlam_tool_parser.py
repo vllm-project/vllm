@@ -3,6 +3,7 @@
 # ruff: noqa
 import json
 from collections.abc import Sequence
+from itertools import accumulate
 from typing import Any, Optional, Union
 
 import regex as re
@@ -76,6 +77,19 @@ class xLAMToolParser(ToolParser):
         patterns = (
             self.streaming_patterns if streaming else self.json_code_block_patterns
         )
+        mixed = not streaming and "<tool_call>" in model_output
+
+        def usable(payload: str) -> bool:
+            try:
+                data = json.loads(payload)
+            except json.JSONDecodeError:
+                return False
+            # Only an array containing a call can take priority over explicit tags.
+            return not mixed or (
+                isinstance(data, list)
+                and any(self._valid_tagged_call(call) for call in data)
+            )
+
         # Check for thinking tag
         thinking_match = re.search(self.thinking_tag_pattern, model_output)
         if thinking_match:
@@ -83,48 +97,34 @@ class xLAMToolParser(ToolParser):
             thinking_content = thinking_match.group(1).strip()
 
             # Try to parse the thinking content as JSON
-            try:
-                json.loads(thinking_content)
+            if usable(thinking_content):
                 return content, thinking_content
-            except json.JSONDecodeError:
-                # If can't parse as JSON, look for JSON code blocks
-                for json_pattern in patterns:
-                    json_matches = re.findall(json_pattern, thinking_content)
-                    if json_matches:
-                        for json_str in json_matches:
-                            try:
-                                json.loads(json_str)
-                                return content, json_str
-                            except json.JSONDecodeError:
-                                continue
+            for json_pattern in patterns:
+                for match in re.finditer(json_pattern, thinking_content):
+                    if usable(match[1]):
+                        return content, match[1]
 
         # Check for JSON code blocks in the entire output
         for json_pattern in patterns:
-            json_matches = re.findall(json_pattern, model_output)
-            if json_matches:
-                for json_str in json_matches:
-                    try:
-                        json.loads(json_str)
-                        # Extract content by removing the JSON code block
-                        content = re.sub(json_pattern, "", model_output).strip()
-                        return content, json_str
-                    except json.JSONDecodeError:
-                        continue
+            for match in re.finditer(json_pattern, model_output):
+                if not usable(match[1]):
+                    continue
+                if mixed:
+                    # Remove just the selected array, leaving other examples intact.
+                    content = (
+                        model_output[: match.start()] + model_output[match.end() :]
+                    )
+                    if not match.start():
+                        content = content.removeprefix("\n")
+                    return content.rstrip(), match[1]
+                return re.sub(json_pattern, "", model_output).strip(), match[1]
 
         # If the entire output is a valid JSON array or looks like one, treat it as tool calls
         if model_output.strip().startswith("["):
-            try:
-                json.loads(model_output)
+            if usable(model_output):
                 return None, model_output
-            except json.JSONDecodeError:
-                # Even if it's not valid JSON yet, it might be a tool call in progress
-                if (
-                    streaming
-                    and "{" in model_output
-                    and "name" in model_output
-                    and "arguments" in model_output
-                ):
-                    return None, model_output
+            if streaming and all(k in model_output for k in ("{", "name", "arguments")):
+                return None, model_output
 
         # If no tool calls found, return the original output as content
         return model_output, None
@@ -135,34 +135,32 @@ class xLAMToolParser(ToolParser):
         r"|\\[\\`]|(?P<ticks>`+)|(?P<tag><tool_call>)",
         re.DOTALL,
     )
-    _inline_markers = re.compile(r"^[ \t]*\r?$|(?P<ticks>`+)", re.MULTILINE)
+    _ticks = re.compile(r"`+")
 
     @classmethod
-    def _mask_code_blocks(cls, text: str) -> str:
+    def _markdown_context(cls, text: str) -> tuple[str, dict[int, int]]:
         if not re.search(r"[\r\n`~]|\A[ \t]", text):
-            return text
+            return text, {}
         # Keep character offsets for JSON decoding and slicing the original output.
         lines = re.split(r"(?<=\n)|(?<=\r)(?!\n)", text)
-        for token in cls._markdown.parse(text):
-            if token.type in ("code_block", "fence") and token.map:
-                for i in range(*token.map):
-                    lines[i] = "\n" * len(lines[i])
-        return "".join(lines)
-
-    @classmethod
-    def _inline_code_ends(cls, text: str) -> dict[int, int]:
-        # Pair equal-length runs without rescanning after unmatched backticks.
+        offsets = list(accumulate(map(len, lines), initial=0))
         ends: dict[int, int] = {}
-        previous: dict[int, int] = {}
-        for run in cls._inline_markers.finditer(text):
-            if not run["ticks"]:
-                previous.clear()
+        for token in cls._markdown.parse(text):
+            if not token.map:
                 continue
-            length = len(run[0])
-            if length in previous:
-                ends[previous[length]] = run.end()
-            previous[length] = run.start()
-        return ends
+            start, end = token.map
+            if token.type in ("code_block", "fence"):
+                for i in range(start, end):
+                    lines[i] = "\n" * len(lines[i])
+            elif token.type == "inline":
+                # Equal-length backticks can pair only within one Markdown block.
+                previous: dict[int, int] = {}
+                for run in cls._ticks.finditer(text, offsets[start], offsets[end]):
+                    length = len(run[0])
+                    if length in previous:
+                        ends[previous[length]] = run.end()
+                    previous[length] = run.start()
+        return "".join(lines), ends
 
     @staticmethod
     def _valid_tagged_call(call: object) -> bool:
@@ -181,8 +179,7 @@ class xLAMToolParser(ToolParser):
         calls: list[dict] = []
         content: list[str] = []
         decoder = json.JSONDecoder()
-        visible = self._mask_code_blocks(model_output)
-        inline_ends = self._inline_code_ends(visible)
+        visible, inline_ends = self._markdown_context(model_output)
         start = pos = 0
         while match := self._tagged_blocks.search(visible, pos):
             pos = match.end()
@@ -233,9 +230,7 @@ class xLAMToolParser(ToolParser):
             tool_calls_data = json.loads(payload) if payload else None
             if not isinstance(tool_calls_data, list):
                 content, tool_calls_data = model_output, []
-            if "<tool_call>" in model_output and not any(
-                self._valid_tagged_call(call) for call in tool_calls_data
-            ):
+            if "<tool_call>" in model_output and not tool_calls_data:
                 content, tool_calls_data = self._parse_tagged_calls(model_output)
 
             tool_calls: list[ToolCall] = []
