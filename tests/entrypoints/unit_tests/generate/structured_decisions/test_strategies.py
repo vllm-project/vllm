@@ -24,7 +24,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from starlette.datastructures import State
 
-from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.config import DeviceConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.structured_decisions.api_router import (
     register_structured_decisions_api_router,
@@ -750,7 +750,7 @@ async def test_joint_schema_reads_media_before_the_state(
     image_pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
     rendered: dict[str, Any] = {}
 
-    async def process_for_engine_async(prompt, arrival_time):
+    async def process_for_engine_async(prompt, arrival_time, **kwargs):
         rendered.update(prompt)
         # The image's placeholder expands to three tokens.
         ids = [
@@ -823,7 +823,7 @@ async def test_joint_schema_video_audio_follows_model_modalities(
 
     strategy.__dict__["_connector"] = FakeConnector()
 
-    async def process_for_engine_async(prompt, arrival_time):
+    async def process_for_engine_async(prompt, arrival_time, **kwargs):
         rendered.clear()
         rendered.update(prompt)
         return mm_input(prompt["prompt_token_ids"], {}, {}, {})
@@ -870,6 +870,66 @@ async def test_joint_schema_video_audio_follows_model_modalities(
     )
     assert isinstance(response, ErrorResponse)
     assert response.error.code == 400
+
+
+@pytest.fixture
+def qwen3_5_joint_schema(knowline_tokenizer, request):
+    def build(strategy_cls):
+        model_config = ModelConfig(
+            model="Qwen/Qwen3.5-0.8B",
+            dtype="float32",
+            max_model_len=8192,
+        )
+        vllm_config = VllmConfig(
+            model_config=model_config, device_config=DeviceConfig("cpu")
+        )
+        renderer = HfRenderer(vllm_config, knowline_tokenizer)
+        request.addfinalizer(renderer.shutdown)
+        online_renderer = OnlineRenderer(model_config, renderer, request_logger=None)
+        engine = make_engine(online_renderer)
+
+        async def encode(prompt, params, request_id, **kwargs):
+            n = sum(params.extra_kwargs["joint_schema"]["option_counts"])
+            yield PoolingRequestOutput(
+                request_id,
+                PoolingOutput(torch.full((n,), 0.5)),
+                prompt["prompt_token_ids"],
+                0,
+                True,
+            )
+
+        engine.encode.side_effect = encode
+        strategy = strategy_cls(ReadContext(engine, online_renderer))
+        return serving(engine, strategy), engine
+
+    return build
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy_cls", [JointSchemaStrategy, ClefFlashStrategy])
+async def test_joint_schema_rejected_encode_does_not_poison_mm_cache(
+    qwen3_5_joint_schema, strategy_cls
+):
+    serving, engine = qwen3_5_joint_schema(strategy_cls)
+    strategy = serving.strategy
+    buffer = BytesIO()
+    Image.new("RGB", (32, 32), "red").save(buffer, format="PNG")
+    image = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+    body = dict(JOINT_SCHEMA_REQUEST, images=[image])
+
+    saved_max_length = strategy.max_length
+    strategy.max_length = 50
+    rejected = await serving.create_decision(StructuredDecisionRequest(**body))
+    assert isinstance(rejected, ErrorResponse) and rejected.error.code == 400
+    engine.encode.assert_not_called()
+
+    strategy.max_length = saved_max_length
+    response = await serving.create_decision(StructuredDecisionRequest(**body))
+    assert isinstance(response, StructuredDecisionResponse), response
+    engine_input = engine.encode.call_args.args[0]
+    assert engine_input.get("skip_mm_cache") is True
+    item = engine_input["mm_kwargs"]["image"][0]
+    assert item is not None and item["pixel_values"].data is not None
 
 
 D3_TEMPERATURE = 2.0
