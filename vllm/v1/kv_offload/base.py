@@ -142,6 +142,25 @@ class LookupResult(Enum):
     RETRY = auto()
 
 
+class OffloadingParent(ABC):
+    """The connector-side layer above the offloading manager.
+
+    The manager calls it for operations it cannot perform itself. A call is a
+    request, not a completion barrier: the caller may not depend on the work
+    having finished when it returns.
+    """
+
+    @abstractmethod
+    def refresh_request(self, req_id: str) -> None:
+        """Ask for a deferred lookup on this request to be retried.
+
+        The implementation retries the deferred lookup and commits the
+        resulting load plan. It does not report completion; the caller may not
+        assume the work has run when it returns. Requests with no deferred
+        lookup are skipped.
+        """
+
+
 class StoreTrigger(Enum):
     """Why the connector asks the manager to store the keys."""
 
@@ -371,12 +390,20 @@ class OffloadingManager(ABC):
         return nullcontext()
 
     @abstractmethod
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext,
+        *,
+        record_sync: bool = True,
+    ) -> LookupResult:
         """Checks whether a single block is offloaded and ready to be read.
 
         Args:
             key: the key identifying the block to lookup.
             req_context: per-request context (e.g. kv_transfer_params).
+            record_sync: record blocking lookup time and queried keys. False
+                for an off-step refresh, which does not block the scheduler.
 
         Returns:
             HIT if the block is offloaded and ready, MISS if not found,
@@ -923,10 +950,19 @@ class OffloadingSpec(ABC):
         self.blocks_per_chunk = config.cache.blocks_per_chunk
 
     @abstractmethod
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(
+        self, offloading_parent: OffloadingParent | None
+    ) -> OffloadingManager:
         """Get an OffloadingManager that will be used
         by the scheduler-side offloading connector to track
         offloaded blocks and manage evictions.
+
+        Args:
+            offloading_parent: The object the manager calls for operations it
+                cannot perform itself. A manager that needs asynchronous
+                lookups stores it and calls `refresh_request()` at a safe
+                point.
+
         """
         pass
 
