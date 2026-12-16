@@ -24,6 +24,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 logger = init_logger(__name__)
 
@@ -319,6 +320,26 @@ def _cpu_gdn_attention_nonspec(
             num_decodes : num_decodes + num_prefills
         ]
 
+        checkpoint_offsets = checkpoint_slots = None
+        checkpoint = attn_metadata_i.checkpoint
+        if checkpoint is not None:
+            assert checkpoint.offsets is not None
+            prefill_rows = slice(num_decodes, num_decodes + num_prefills)
+            checkpoint_slots = checkpoint.state_indices[prefill_rows]
+            # Non-final chunks can have an offset but no allocated checkpoint.
+            checkpoint_offsets = checkpoint.checkpoint_offsets[
+                prefill_rows
+            ].masked_fill(checkpoint_slots == NULL_BLOCK_ID, 0)
+            state_len = layer.conv_kernel_size - 1
+            for row, offset in enumerate(checkpoint.offsets[prefill_rows]):
+                if offset:
+                    slot = int(checkpoint_slots[row])
+                    if slot == NULL_BLOCK_ID:
+                        continue
+                    end = int(prefill_query_start_loc[row]) + offset
+                    window = prefill_mixed_qkv[end - state_len : end]
+                    conv_state[slot].copy_(window.T)
+
         if use_cpp_conv:
             prefill_mixed_qkv = _causal_conv1d_fwd_cpu(
                 x=prefill_mixed_qkv.transpose(0, 1),
@@ -366,6 +387,8 @@ def _cpu_gdn_attention_nonspec(
             head_first=False,
             use_qk_l2norm_in_kernel=True,
             initial_state_indices=prefill_state_indices,
+            checkpoint_offsets=checkpoint_offsets,
+            checkpoint_slots=checkpoint_slots,
         )
         core_attn_out[prefill_token_start:prefill_token_end] = attn_out.squeeze(0)
 

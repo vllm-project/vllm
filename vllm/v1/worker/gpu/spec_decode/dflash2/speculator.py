@@ -8,6 +8,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
+from vllm.v1.watermarking.spec_decode import DraftWatermarker
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.draft_logits import (
@@ -139,27 +140,40 @@ class CandidateSampler:
         draft_tokens: torch.Tensor,
         draft_logits: DraftLogitsCache | None,
         use_fp64: bool,
+        draft_watermarker: DraftWatermarker | None = None,
     ) -> None:
         candidate_ids = candidate_ids.contiguous()
         sample_pos = sample_pos.contiguous()
         idx_mapping = idx_mapping.contiguous()
-        block_k = triton.next_power_of_2(self.top_k)
-        _selector_walk_kernel[(num_reqs,)](
-            scores.contiguous(),
-            candidate_ids.contiguous(),
-            sample_pos,
-            idx_mapping,
-            temperature,
-            seeds,
-            draft_tokens,
-            self.scores,
-            num_steps=self.num_steps,
-            top_k=self.top_k,
-            BLOCK_K=block_k,
-            SAMPLE_PROBABILISTIC=draft_logits is not None,
-            USE_FP64=use_fp64,
-            num_warps=1,
-        )
+        if draft_logits is not None and draft_watermarker is not None:
+            draft_watermarker.sample_candidates(
+                candidate_ids,
+                scores.contiguous(),
+                idx_mapping,
+                temperature,
+                seeds,
+                sample_pos,
+                draft_tokens,
+                self.scores,
+                use_fp64=use_fp64,
+            )
+        else:
+            _selector_walk_kernel[(num_reqs,)](
+                scores.contiguous(),
+                candidate_ids,
+                sample_pos,
+                idx_mapping,
+                temperature,
+                seeds,
+                draft_tokens,
+                self.scores,
+                num_steps=self.num_steps,
+                top_k=self.top_k,
+                BLOCK_K=triton.next_power_of_2(self.top_k),
+                SAMPLE_PROBABILISTIC=draft_logits is not None,
+                USE_FP64=use_fp64,
+                num_warps=1,
+            )
 
         if draft_logits is not None:
             self._cache_draft_logits(
@@ -220,25 +234,14 @@ class DFlash2Speculator(DFlashSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
-        last_hidden_states = self._run_model(
+        model_output = self._run_model(
             num_tokens_padded,
             attn_metadata,
             slot_mappings,
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         )
-        num_sample = num_reqs * self.num_speculative_steps
-        hidden_states = last_hidden_states[self.sample_indices[:num_sample]].view(
-            num_reqs, self.num_speculative_steps, -1
-        )
-        candidate_ids, unary_logits = self.model.compute_candidates(
-            hidden_states.flatten(0, 1)
-        )
-        candidate_ids = candidate_ids.view(
-            num_reqs, self.num_speculative_steps, self.top_k
-        )
-        unary_logits = unary_logits.view_as(candidate_ids)
-        scores = self._score_candidates(candidate_ids, unary_logits, hidden_states)
+        candidate_ids, scores = self._prepare_candidates(model_output, num_reqs)
         self.candidate_sampler.sample(
             candidate_ids,
             scores,
@@ -250,13 +253,31 @@ class DFlash2Speculator(DFlashSpeculator):
             self.draft_tokens,
             self.draft_logits,
             self.use_fp64_gumbel,
+            self.draft_watermarker,
         )
         if self.enable_adaptive_verification:
+            num_sample = num_reqs * self.num_speculative_steps
             self._maybe_predict_acceptance(
                 self.candidate_sampler.scores[:num_reqs].flatten(0, 1),
                 self.sample_idx_mapping[:num_sample],
                 self.sample_col[:num_sample],
             )
+
+    def _prepare_candidates(self, model_output, num_reqs):
+        num_sample = num_reqs * self.num_speculative_steps
+        hidden_states = model_output[self.sample_indices[:num_sample]].view(
+            num_reqs, self.num_speculative_steps, -1
+        )
+        candidate_ids, unary_logits = self.model.compute_candidates(
+            self.to_head_dtype(hidden_states.flatten(0, 1))
+        )
+        candidate_ids = candidate_ids.view(
+            num_reqs, self.num_speculative_steps, self.top_k
+        )
+        scores = self._score_candidates(
+            candidate_ids, unary_logits.view_as(candidate_ids), hidden_states
+        )
+        return candidate_ids, scores
 
     def _score_candidates(
         self,
