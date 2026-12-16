@@ -17,6 +17,7 @@ use thiserror_ext::AsReport as _;
 use tokio::sync::watch;
 use tokio::time::sleep;
 use tokio_util::task::AbortOnDropHandle;
+use tonic::metadata::MetadataMap;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status};
 use tonic_health::ServingStatus;
@@ -49,6 +50,7 @@ pub struct GrpcLlm {
     readiness: watch::Receiver<bool>,
     _readiness_task: AbortOnDropHandle<()>,
     channel: Channel,
+    request_metadata: fn() -> MetadataMap,
     info: LlmInfo,
     health: watch::Sender<bool>,
     /// Whether the worker matches stop strings, which needs a tokenizer. Read
@@ -129,12 +131,19 @@ impl GrpcLlm {
         });
         Self {
             channel,
+            request_metadata: MetadataMap::new,
             readiness,
             _readiness_task: AbortOnDropHandle::new(readiness_task),
             info,
             health: watch::channel(true).0,
             worker_matches_stop_strings,
         }
+    }
+
+    /// Supply per-request metadata for GenerateStream calls.
+    pub fn with_request_metadata(mut self, metadata: fn() -> MetadataMap) -> Self {
+        self.request_metadata = metadata;
+        self
     }
 }
 
@@ -179,12 +188,16 @@ impl Llm for GrpcLlm {
         let external_request_id = std::mem::take(&mut request.request_id);
         let data_parallel_rank = request.data_parallel_rank.take();
         let rpc_request_id = Uuid::new_v4();
-        let mut grpc_request =
-            tonic::Request::new(convert::to_grpc_request(rpc_request_id, request)?);
+        let mut metadata = (self.request_metadata)();
         if let Some(rank) = data_parallel_rank {
             // The worker checks the rank against its engines.
-            grpc_request.metadata_mut().insert(DATA_PARALLEL_RANK_METADATA_KEY, rank.into());
+            metadata.insert(DATA_PARALLEL_RANK_METADATA_KEY, rank.into());
         }
+        let grpc_request = tonic::Request::from_parts(
+            metadata,
+            Default::default(),
+            convert::to_grpc_request(rpc_request_id, request)?,
+        );
         let mut client = InferenceClient::new(self.channel.clone())
             .max_decoding_message_size(MAX_RESPONSE_MESSAGE_BYTES);
         let response = client.generate_stream(grpc_request).await.map_err(status_to_llm_error)?;

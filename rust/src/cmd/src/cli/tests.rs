@@ -74,6 +74,38 @@ fn frontend_config(
 }
 
 #[test]
+fn forward_request_header_rejects_invalid_usage() {
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(
+            ["vllm-rs", "serve", "org/model"].into_iter().chain(args.iter().copied()),
+        )
+    };
+    let missing_url = parse(&["--forward-request-header=x-route"]).unwrap_err();
+    assert!(missing_url.to_string().contains("--remote-generation-url"));
+    let remote = [
+        "--remote-generation-url=http://worker:50051",
+        "--max-model-len=512",
+    ];
+    for name in [
+        "*",
+        "grpc-timeout",
+        "trace-bin",
+        "Authorization",
+        "cookie",
+        "x-api-key",
+        "connection",
+        "X-Render-Fingerprint",
+        "x-data-parallel-rank",
+    ] {
+        let args = [remote.as_slice(), &["--forward-request-header", name]].concat();
+        assert_eq!(
+            parse(&args).unwrap_err().kind(),
+            clap::error::ErrorKind::ValueValidation
+        );
+    }
+}
+
+#[test]
 fn remote_generation_requires_the_worker_context_limit() {
     let args = [
         "vllm-rs",
@@ -402,6 +434,7 @@ fn serve_args_forward_python_flags_with_separator() {
                     uds: None,
                     grpc_port: None,
                     remote_generation_url: None,
+                    forward_request_header: [],
                     logging: LoggingArgs {
                         log_level: None,
                         logging_config: None,
@@ -4376,6 +4409,7 @@ fn serve_args_accept_handshake_aliases() {
                     uds: None,
                     grpc_port: None,
                     remote_generation_url: None,
+                    forward_request_header: [],
                     logging: LoggingArgs {
                         log_level: None,
                         logging_config: None,
@@ -4754,6 +4788,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
+                forward_request_headers: [],
                 api_server_options: ApiServerOptions {
                     enable_log_requests: false,
                     log_outputs: OutputLogConfig {
@@ -4921,6 +4956,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
+                forward_request_headers: [],
                 api_server_options: ApiServerOptions {
                     enable_log_requests: false,
                     log_outputs: OutputLogConfig {
@@ -5194,6 +5230,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
+                forward_request_headers: [],
                 api_server_options: ApiServerOptions {
                     enable_log_requests: false,
                     log_outputs: OutputLogConfig {

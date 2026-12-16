@@ -46,7 +46,10 @@ expect-test.workspace = true
 libc.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 tempfile.workspace = true
+tokio-stream = { workspace = true, features = ["net"] }
+tonic.workspace = true
 vllm-engine-core-client = { workspace = true, features = ["test-util"] }
+vllm-proto.workspace = true
 zeromq.workspace = true
 
 [lints]
