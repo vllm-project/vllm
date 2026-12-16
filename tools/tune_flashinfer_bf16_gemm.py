@@ -821,8 +821,17 @@ def write_tuning_file(path: str, data: dict) -> None:
     source = json.dumps(ordered, sort_keys=True, separators=(",", ":")).encode()
     ordered["_generation"] = hashlib.sha256(source).hexdigest()
     with open(f"{path}.tmp", "w") as f:
-        json.dump(ordered, f, indent=2)
+        dump_one_entry_per_line(ordered, f)
     os.replace(f"{path}.tmp", path)
+
+
+def dump_one_entry_per_line(data: dict, f) -> None:
+    """Write a JSON object with each top-level entry on its own line.
+
+    Tuning files hold thousands of entries; `indent=2` would spread each
+    tactic over a dozen lines."""
+    lines = [f"  {json.dumps(k)}: {json.dumps(v)}" for k, v in data.items()]
+    f.write("{\n" + ",\n".join(lines) + "\n}\n")
 
 
 def record_verdicts(path: str, verdicts: list[tuple[str, list, bool]]) -> None:
@@ -848,7 +857,7 @@ def drop_entries(path: str, keys: set[str]) -> None:
     for key in keys:
         data.pop(key, None)
     with open(f"{path}.tmp", "w") as f:
-        json.dump(data, f, indent=2)
+        dump_one_entry_per_line(data, f)
     os.replace(f"{path}.tmp", path)
 
 
