@@ -627,6 +627,24 @@ def test_registry_expands_requests_and_deduplicates_owner_keys() -> None:
     ]
 
 
+def test_registry_warmup_required_skips_optional_kernels() -> None:
+    class RequiredToyKernel(RecordingToyKernel):
+        required_warmup = True
+
+    registry = JitWarmupRegistry(_config())
+    optional, required = RecordingToyKernel(), RequiredToyKernel()
+    with registry.activate():
+        optional.register_warmup(1, _config())
+        required.register_warmup(1, _config())
+
+    registry.warmup_required()
+
+    assert optional.compiled == []
+    assert required.compiled == [
+        ToyKernel.CompileKey(1, 1, 1, ("base", "default", -1, 1, 1), True)
+    ]
+
+
 def test_registry_passes_vllm_config_to_default_requests() -> None:
     class ConfigKernel(VllmJitKernel["ConfigKernel.CompileKey"]):
         @dataclass(frozen=True, slots=True)
