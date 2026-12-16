@@ -44,11 +44,18 @@ def tree_path(out: Path, group: str, path: Path) -> Path:
 
 def test_split_moves_each_file_to_its_group(tmp_path):
     site = make_install(tmp_path / "prefix")
+    third_party = site / "vllm" / "third_party"
+    third_party.mkdir()
+    for name in ("kernel.cuh", "cuda.h", "cutlass.hpp", "tile.inl", "wrapper.py"):
+        (third_party / name).write_text(name)
     out = tmp_path / "split"
 
     result = run_split(out, site)
 
     assert result.returncode == 0, result.stderr
+    for name in ("kernel.cuh", "cuda.h", "cutlass.hpp", "tile.inl"):
+        assert tree_path(out, "native", third_party / name).read_text() == name
+    assert tree_path(out, "python", third_party / "wrapper.py").is_file()
     pkg = site / "vllm"
     assert tree_path(out, "native", pkg / "_C.abi3.so").read_text() == "native"
     assert tree_path(out, "rust", pkg / "vllm-rs").read_text() == "rust"

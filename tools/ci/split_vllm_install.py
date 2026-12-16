@@ -3,7 +3,7 @@
 """Move the installed vllm distribution out of site-packages into three trees
 that mirror the filesystem root, so the CI test image (docker/Dockerfile, test
 stage) can add each one as its own layer:
-  <out>/native  compiled C++/CUDA extensions; change only with csrc/
+  <out>/native  compiled C++/CUDA extensions and bundled kernel headers
   <out>/rust    Rust frontend, relinked with every commit's version
   <out>/python  everything else: Python sources, metadata, console scripts
 Hosts that already have a commit's image then pull only the trees that differ
@@ -33,6 +33,10 @@ def group_of(rel_path: str) -> str:
         return "rust"
     if rel_path.startswith("vllm/_rust_") and rel_path.endswith(".so"):
         return "rust"
+    if rel_path.startswith("vllm/third_party/") and rel_path.endswith(
+        (".h", ".hpp", ".cuh", ".inl")
+    ):
+        return "native"
     if rel_path.endswith(".so"):
         return "native"
     return "python"
