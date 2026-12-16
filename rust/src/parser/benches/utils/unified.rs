@@ -12,7 +12,7 @@ use vllm_tokenizer::{DecodedText, Tokenizer};
 ///
 /// The whole text is encoded with special tokens and run through the
 /// incremental decoder once before splitting, so a marker cut by a chunk
-/// boundary keeps its special-token anchor. Prepare chunks outside the measured
+/// boundary keeps its marker-token anchor. Prepare chunks outside the measured
 /// routine.
 pub fn attributed_chunks(
     tokenizer: &dyn Tokenizer,

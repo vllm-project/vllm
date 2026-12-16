@@ -295,9 +295,12 @@ def _fp4_indexer(
     out[: q.shape[0]].fill_(-1)
     if m.num_prefills:
         assert m.prefill is not None
+        prefill_q, prefill_weights = q, weights
+        if (indices := m.prefill.shardq_gather_indices) is not None:
+            prefill_q, prefill_weights = q[indices], weights[indices]
         prefill_chunks(
-            q,
-            weights,
+            prefill_q,
+            prefill_weights,
             cache,
             out,
             m.prefill,
@@ -712,13 +715,8 @@ class KimiK3DSAAttention(nn.Module):
         # attention softmax, independent of rotary application); nvidia/dsa.py
         # applies it identically.
         rope_parameters: dict = dict(getattr(config, "rope_parameters", None) or {})
-        rope_scaling = (
-            rope_parameters
-            if rope_parameters.get("rope_type") not in (None, "default")
-            else None
-        )
-        if rope_scaling:
-            mscale_all_dim = rope_scaling.get("mscale_all_dim", False)
+        if rope_parameters.get("rope_type") not in (None, "default"):
+            mscale_all_dim = rope_parameters.get("mscale_all_dim", False)
             scaling_factor = rope_parameters["factor"]
             mscale = yarn_get_mscale(scaling_factor, float(mscale_all_dim))
             self.scaling = self.scaling * mscale * mscale
@@ -818,7 +816,10 @@ class KimiK3DSAAttention(nn.Module):
             cache_config,
             quant_config,
             prefix,
+            shardq_eligible=True,
         )
+        if self.mla_attn.mla_attn.use_shardq:
+            self.dsa_indexer.k_cache.use_shardq = True
 
     def get_input_quant_key(self) -> None:
         # The generic MLA wrapper also feeds these activations to the gate.

@@ -7,7 +7,7 @@ mailbox (DSV4.1's `AllReduceMHC` protocol). One cluster of CTAs per token
 then
 
 1. polls its fragments of every rank's contribution (lane `r` of each
-   four-lane group reads rank `r`) and sums them,
+   four-lane group reads ranks `r, r + 4, ...`) and sums them,
 2. post-mixes the four residual streams (lane `j` owns stream `j`),
 3. reduces the 24-way prenorm GEMV and the sum of squares over the cluster
    through distributed shared memory,
@@ -160,14 +160,17 @@ class _BoundaryDeviceKernel:
         rms_eps: float,
         pre_eps: float,
         norm_eps: float,
+        fp32_post_max_tokens: int = 0,
     ) -> None:
-        if tp != HC:
-            raise ValueError("one rank lane per hc stream: tp must be 4")
+        if tp not in (HC, 2 * HC):
+            raise ValueError("TP must be 4 or 8")
         fragments = hidden // VEC_BF16
         if fragments % cluster_size:
             raise ValueError("hidden fragments must split evenly over the cluster")
         self.hidden = hidden
         self.tp = tp
+        self.rank_groups = tp // HC
+        self.rank_stride = HC * capacity_m * hidden
         self.capacity_m = capacity_m
         self.cluster_size = cluster_size
         self.threads = fragments // cluster_size * HC
@@ -179,6 +182,7 @@ class _BoundaryDeviceKernel:
         self.rms_eps = rms_eps
         self.pre_eps = pre_eps
         self.norm_eps = norm_eps
+        self.fp32_post_max_tokens = fp32_post_max_tokens
 
     def smem_size_in_bytes(self) -> int:
         first = (self.warps + self.cluster_size + 1) * self.values
@@ -263,6 +267,42 @@ class _BoundaryDeviceKernel:
         cute.arch.cluster_arrive()
         cute.arch.cluster_wait()
 
+    @cute.jit
+    def _load_partials(self, mailbox: cute.Tensor, slot: Int64, packed: cute.Tensor):
+        dirty = False
+        for group in cutlass.range_constexpr(self.rank_groups):
+            # TP4 one time, TP8 two times
+            ptr = _gmem_ptr(mailbox, slot + group * self.rank_stride, 16)
+            loaded = load_global_u32x4(ptr, volatile=True)
+            dirty = dirty | fragment_has_negative_zero(loaded)
+            packed[group, None].store(loaded)
+        return dirty
+
+    @cute.jit
+    def _reset_partials(self, mailbox: cute.Tensor, slot: Int64) -> None:
+        # clear mailbox
+        for group in cutlass.range_constexpr(self.rank_groups):
+            ptr = mailbox.iterator + slot + group * self.rank_stride
+            store_lamport_sentinel_u32x4(Int64(ptr.toint()))
+
+    @cute.jit
+    def _reduce_tp(self, packed: cute.Tensor):
+        partial = packed_u32x4_to_bf16x8(packed[0, None].load()).to(Float32)
+        for rank_group in cutlass.range_constexpr(1, self.rank_groups):
+            # tp4 do nothing, tp8 add second partial to the first
+            partial = partial + packed_u32x4_to_bf16x8(
+                packed[rank_group, None].load()
+            ).to(Float32)
+        reduced = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
+        reduced.store(partial)
+        for offset in cutlass.range_constexpr(2):
+            for k in cutlass.range_constexpr(VEC_BF16):
+                # warp shuffle, 0+1 2+3 at first round, then warp shuffle again
+                reduced[k] = reduced[k] + cute.arch.shuffle_sync_bfly(
+                    reduced[k], offset=1 << offset, mask=-1, mask_and_clamp=31
+                )
+        return reduced.load().to(BFloat16)
+
     @cute.kernel
     def kernel(
         self,
@@ -325,19 +365,13 @@ class _BoundaryDeviceKernel:
             (Int64(active_stage) * self.tp + Int64(lane)) * self.capacity_m
             + Int64(token)
         ) * hidden + column
-        packed = cute.make_rmem_tensor(cute.make_layout((4,)), Uint32)
+        packed = cute.make_rmem_tensor(
+            cute.make_layout((self.rank_groups, 4), stride=(4, 1)), Uint32
+        )
         dirty = True
         while dirty:
-            loaded = load_global_u32x4(_gmem_ptr(mailbox, slot, 16), volatile=True)
-            dirty = fragment_has_negative_zero(loaded)
-            packed.store(loaded)
-        reduced = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
-        reduced.store(packed_u32x4_to_bf16x8(packed.load()).to(Float32))
-        for offset in cutlass.range_constexpr(2):
-            for k in cutlass.range_constexpr(VEC_BF16):
-                reduced[k] = reduced[k] + cute.arch.shuffle_sync_bfly(
-                    reduced[k], offset=1 << offset, mask=-1, mask_and_clamp=31
-                )
+            dirty = self._load_partials(mailbox, slot, packed)
+        reduced = self._reduce_tp(packed)
 
         if token == 0 and cluster_rank == 0 and tidx == 0:
             store_global_u32(
@@ -345,10 +379,10 @@ class _BoundaryDeviceKernel:
                 (active_stage + Uint32(1)) % Uint32(LAMPORT_GENERATIONS),
             )
         cute.arch.griddepcontrol_launch_dependents()
-        store_lamport_sentinel_u32x4(Int64((mailbox.iterator + slot).toint()))
+        self._reset_partials(mailbox, slot)
 
         # The all-reduced sublayer output is BF16, as the collective returns it.
-        x = reduced.load().to(BFloat16).to(Float32)
+        x = reduced.to(Float32)
         mixed = x * post_mix
         for source in cutlass.range_constexpr(HC):
             mixed = mixed + streams[source, None].load().to(Float32) * comb_mix[source]
@@ -359,6 +393,10 @@ class _BoundaryDeviceKernel:
             bf16x8_to_packed_u32x4(stream_bf16),
         )
         stream_values = stream_bf16.to(Float32)
+        # TileLang's small-batch projection consumes the unrounded post.
+        if cutlass.const_expr(self.fp32_post_max_tokens > 0):  # noqa: SIM102
+            if cute.arch.grid_dim()[0] <= Int32(self.fp32_post_max_tokens):
+                stream_values = mixed
 
         partial = cute.make_rmem_tensor(cute.make_layout((self.values,)), Float32)
         for row in cutlass.range_constexpr(MIX):
@@ -412,11 +450,14 @@ class _BoundaryDeviceKernel:
                     collapse[k], offset=1 << offset, mask=-1, mask_and_clamp=31
                 )
         prenorm = collapse.load().to(BFloat16).to(Float32)
+        variance_values = prenorm
+        if cutlass.const_expr(self.fp32_post_max_tokens > 0):
+            variance_values = collapse.load()
 
         square = cute.make_rmem_tensor(cute.make_layout((1,)), Float32)
         square[0] = Float32(0.0)
         if lane == 0:
-            square[0] = (prenorm * prenorm).reduce(
+            square[0] = (variance_values * variance_values).reduce(
                 cute.ReductionOp.ADD, init_val=Float32(0.0), reduction_profile=0
             )
         self._block_reduce_to_cluster(
@@ -674,32 +715,30 @@ class _GroupBoundaryDeviceKernel(_BoundaryDeviceKernel):
         # before the reset below.
         active_stage = load_volatile_u32(stage_state.iterator + ACTIVE_STAGE)
         stage_base = Int64(active_stage) * self.tp + Int64(lane)
-        kept = cute.make_rmem_tensor(
-            cute.make_layout((tokens, 4), stride=(4, 1)), Uint32
+        partials = cute.make_rmem_tensor(
+            cute.make_layout(
+                (tokens, self.rank_groups, 4), stride=(4 * self.rank_groups, 4, 1)
+            ),
+            Uint32,
         )
+        kept = partials[None, 0, None]
         dirty = True
         while dirty:
             dirty = False
             for t in cutlass.range_constexpr(tokens):
                 token = cutlass.min(first + t, last)
                 slot = (stage_base * self.capacity_m + Int64(token)) * hidden + column
-                loaded = load_global_u32x4(_gmem_ptr(mailbox, slot, 16), volatile=True)
-                dirty = dirty | fragment_has_negative_zero(loaded)
-                kept[t, None].store(loaded)
+                dirty = dirty | self._load_partials(
+                    mailbox, slot, partials[t, None, None]
+                )
         # Lanes leave the poll at different times; without reconverging, every
         # shuffle below takes the divergent-warp path.
         cute.arch.sync_warp()
-        reduced = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
         for t in cutlass.range_constexpr(tokens):
-            reduced.store(packed_u32x4_to_bf16x8(kept[t, None].load()).to(Float32))
-            for offset in cutlass.range_constexpr(2):
-                for k in cutlass.range_constexpr(VEC_BF16):
-                    reduced[k] = reduced[k] + cute.arch.shuffle_sync_bfly(
-                        reduced[k], offset=1 << offset, mask=-1, mask_and_clamp=31
-                    )
             # The all-reduced sublayer output is BF16, as the collective
             # returns it.
-            kept[t, None].store(bf16x8_to_packed_u32x4(reduced.load().to(BFloat16)))
+            reduced = self._reduce_tp(partials[t, None, None])
+            kept[t, None].store(bf16x8_to_packed_u32x4(reduced))
 
         if group == 0 and cluster_rank == 0 and tidx == 0:
             store_global_u32(
@@ -710,7 +749,7 @@ class _GroupBoundaryDeviceKernel(_BoundaryDeviceKernel):
         for t in cutlass.range_constexpr(tokens):
             token = cutlass.min(first + t, last)
             slot = (stage_base * self.capacity_m + Int64(token)) * hidden + column
-            store_lamport_sentinel_u32x4(Int64((mailbox.iterator + slot).toint()))
+            self._reset_partials(mailbox, slot)
 
         for t in cutlass.range_constexpr(tokens):
             token = cutlass.min(first + t, last)
@@ -734,10 +773,34 @@ class _GroupBoundaryDeviceKernel(_BoundaryDeviceKernel):
             store_global_u32x4(
                 Int64((residual_output.iterator + output).toint()), words
             )
-            partial = [
-                _dot_bf16x8(fn_rows[row, None].load(), words) for row in range(MIX)
-            ]
-            partial.append(_dot_bf16x8(words, words))
+            if cutlass.const_expr(self.fp32_post_max_tokens > 0):
+                # hopper specialized code
+                stream_values = stream_bf16.to(Float32)
+                if m <= Int32(self.fp32_post_max_tokens):
+                    stream_values = mixed
+                partial = [
+                    (
+                        packed_u32x4_to_bf16x8(fn_rows[row, None].load()).to(Float32)
+                        * stream_values
+                    ).reduce(
+                        cute.ReductionOp.ADD,
+                        init_val=Float32(0.0),
+                        reduction_profile=0,
+                    )
+                    for row in range(MIX)
+                ]
+                partial.append(
+                    (stream_values * stream_values).reduce(
+                        cute.ReductionOp.ADD,
+                        init_val=Float32(0.0),
+                        reduction_profile=0,
+                    )
+                )
+            else:
+                partial = [
+                    _dot_bf16x8(fn_rows[row, None].load(), words) for row in range(MIX)
+                ]
+                partial.append(_dot_bf16x8(words, words))
             for _ in cutlass.range_constexpr(WARP_SIZE - values):
                 partial.append(Float32(0.0))
             total = _warp_reduce_scatter(partial)
@@ -820,7 +883,10 @@ class _GroupBoundaryDeviceKernel(_BoundaryDeviceKernel):
                     )
             prenorm = collapse.load().to(BFloat16)
             kept[t, None].store(bf16x8_to_packed_u32x4(prenorm))
-            square = (prenorm.to(Float32) * prenorm.to(Float32)).reduce(
+            variance_values = prenorm.to(Float32)
+            if cutlass.const_expr(self.fp32_post_max_tokens > 0):
+                variance_values = collapse.load()
+            square = (variance_values * variance_values).reduce(
                 cute.ReductionOp.ADD, init_val=Float32(0.0), reduction_profile=0
             )
             squares.append(
@@ -1043,6 +1109,13 @@ class AllReduceMhcBoundary:
                 )
                 for dtype in (torch.float32, torch.bfloat16)
             }
+            fp32_post_max_tokens = 0
+            if torch.cuda.get_device_capability(device)[0] == 9:
+                from vllm.model_executor.kernels.mhc.tilelang_kernels import (
+                    _FUSED_POST_PRE_MAX_TOKENS,
+                )
+
+                fp32_post_max_tokens = _FUSED_POST_PRE_MAX_TOKENS
             boundary = dict(
                 hidden=hidden,
                 tp=tp,
@@ -1051,6 +1124,7 @@ class AllReduceMhcBoundary:
                 rms_eps=rms_eps,
                 pre_eps=hc_eps,
                 norm_eps=norm_eps,
+                fp32_post_max_tokens=fp32_post_max_tokens,
             )
             self.cluster_tokens = dict(cluster_tokens or {})
             self._boundary = {}
