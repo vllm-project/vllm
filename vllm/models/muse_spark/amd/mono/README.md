@@ -15,13 +15,28 @@ cover run vLLM's stock path.
   no PP / DP / DCP / PCP, Quark OCP-MXFP4 W4A4 experts on `AITER_MXFP4_MXFP4`
   (shuffled weights and scales), the fused QK-norm / RoPE / KV insert,
   `ROCM_AITER_FA` with a bf16 or fp8 (`--kv-cache-dtype fp8` / `fp8_e4m3`)
-  KV cache in the LBHNC layout (block size 16),
-  DSpark with 7 draft tokens, no LoRA, sleep mode or weight transfer, no KV
-  connector or offloading.
+  KV cache in the LBHNC layout (block size 16: the default under
+  `--monokernel`; another `--block-size` raises), DSpark with 7 draft tokens,
+  no LoRA, sleep mode or weight transfer. KV connectors only without per-layer
+  hooks: `OffloadingConnector` (`--kv-offloading-size`),
+  `SimpleCPUOffloadConnector`, `UMBPStoreConnector`, or a `MultiConnector` of
+  them. The kernels read KV only through the block table and below each
+  request's length, so blocks a connector loads are read like any other.
 - Steps (checked every forward; anything else runs stock): uniform decode
   verify batches of 1-16 requests x 8 tokens, FULL CUDA graph or eager.
   8 / 16 rows run K3 (S = 8 / 16); 24-128 rows run HA + HM + HB with the rows
   padded up to S = 32 / 64 / 96 / 128 (`nrows` = the real rows).
+  `--additional-config '{"monokernel_requests": [1, 2]}'` limits the kernels
+  to steps of those request counts (and their builds); the others run stock.
+  `--additional-config '{"monokernel_ep_ring1": true}'`: at load every rank
+  receives a copy of rank r + 1's routed experts (w13, w2 and their scales,
+  about 48 GiB a rank, so the KV cache shrinks by as much). Each K3 launch then
+  computes one placement from the step's routing, identical on every rank:
+  rank r runs the highest-indexed used experts of rank r + 1 that minimize the
+  largest per-rank expert count. A weight refresh re-sends the copies. With
+  `--expert-replica-config '{"placement": "ring1"}'` the regular path already
+  holds those copies: the kernels view them (no extra memory) and the option
+  defaults to on.
 
 ## Launches (layer i, 1 <= i <= 60)
 
