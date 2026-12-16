@@ -85,41 +85,58 @@ class ErgoAttention(nn.Module):
             else None,
             prefix=f"{prefix}.attn",
         )
-        # The QK-norm/RoPE kernel can also write K/V to the cache. One flag
-        # drives both forward and the backend's prefill workspace allocation.
+        vllm_config = get_current_vllm_config()
         backend = self.attn.attn_backend
-        self.attn.kv_cache_update_bypass = (
-            backend.supports_kv_cache_update_bypass
+        # The QK-norm/RoPE kernel can also write K/V to the cache. Off under
+        # `--monokernel`, whose launches write K/V themselves and whose stock
+        # steps keep the separate insert. Its own flag: `--monokernel` sets
+        # kv_cache_update_bypass for cache dtypes this kernel cannot write.
+        self.fuse_kv_insert = (
+            not vllm_config.kernel_config.monokernel
+            and backend.supports_kv_cache_update_bypass
             and not backend.forward_includes_kv_cache_update
             and self.attn.kv_cache_dtype in ("auto", "bfloat16", "fp8", "fp8_e4m3")
-            and get_current_vllm_config().parallel_config.decode_context_parallel_size
-            == 1
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
         )
+        self.attn.kv_cache_update_bypass = self.fuse_kv_insert
+        # `--monokernel`: the launch of the MoE layer before this one writes
+        # this layer's k / v to the cache and runs attention with key=None
+        # (`mono.runtime`), where the backend supports a model-written cache.
+        if vllm_config.kernel_config.monokernel:
+            from .mono.runtime import launch_writes_kv
+
+            self.attn.kv_cache_update_bypass = (
+                launch_writes_kv(config, layer_id)
+                and backend.supports_kv_cache_update_bypass
+                and not backend.forward_includes_kv_cache_update
+            )
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        qkv, _ = self.wqkv(x)
-        if self.attn.kv_cache_update_bypass:
-            self._qk_norm_rope_kv_insert(qkv, positions)
-            output = self.attn(qkv[:, : self.q_size], None, None)
-        else:
-            rope = self.rotary_emb
-            ops.fused_qk_norm_rope(
-                qkv,
-                self.wqkv.num_heads,
-                self.wqkv.num_kv_heads,
-                self.wqkv.num_kv_heads,
-                self.head_dim,
-                self.eps,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                None if rope is None else rope.cos_sin_cache,
-                False,
-                None if rope is None else positions,
-            )
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-            output = self.attn(q, k, v)
-        output, _ = self.wo(output)
+        output, _ = self.wo(self.core(positions, x))
         return output
+
+    def core(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """The attention output before `wo` (its input)."""
+        qkv, _ = self.wqkv(x)
+        if self.fuse_kv_insert:
+            self._qk_norm_rope_kv_insert(qkv, positions)
+            return self.attn(qkv[:, : self.q_size], None, None)
+        rope = self.rotary_emb
+        ops.fused_qk_norm_rope(
+            qkv,
+            self.wqkv.num_heads,
+            self.wqkv.num_kv_heads,
+            self.wqkv.num_kv_heads,
+            self.head_dim,
+            self.eps,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            None if rope is None else rope.cos_sin_cache,
+            False,
+            None if rope is None else positions,
+        )
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        return self.attn(q, k, v)
 
     def _qk_norm_rope_kv_insert(
         self, qkv: torch.Tensor, positions: torch.Tensor

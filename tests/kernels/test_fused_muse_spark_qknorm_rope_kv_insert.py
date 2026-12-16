@@ -617,26 +617,38 @@ def test_norm_weights_match_qk_norm_rope_then_cache(num_tokens, use_rope):
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend gate")
 @pytest.mark.parametrize(
-    "layer_id,backend_bypass,kv_cache_dtype,bypass",
+    "layer_id,backend_bypass,kv_cache_dtype,monokernel,fused,bypass",
     [
-        (0, True, "auto", True),
-        (3, True, "auto", True),
-        (0, False, "auto", False),
-        (0, True, "fp8", True),
+        (0, True, "auto", False, True, True),
+        (3, True, "auto", False, True, True),
+        (0, False, "auto", False, False, False),
+        (0, True, "fp8", False, True, True),
         # The ROCm KV-dtype dispatch has no E5M2 case.
-        (0, True, "fp8_e5m2", False),
+        (0, True, "fp8_e5m2", False, False, False),
+        # `--monokernel` writes K/V in its own launches and sets the bypass;
+        # its stock steps keep passing K/V to the attention layer.
+        (3, True, "auto", True, False, True),
+        (3, True, "fp8_e5m2", True, False, True),
     ],
-    ids=["swa", "global", "no-bypass", "fp8", "fp8_e5m2"],
+    ids=["swa", "global", "no-bypass", "fp8", "fp8_e5m2", "mono", "mono-fp8_e5m2"],
 )
 def test_rocm_ergo_attention_takes_the_fused_kv_insert(
-    monkeypatch, dist_init, layer_id, backend_bypass, kv_cache_dtype, bypass
+    monkeypatch,
+    dist_init,
+    layer_id,
+    backend_bypass,
+    kv_cache_dtype,
+    monokernel,
+    fused,
+    bypass,
 ):
     """Ergo's AMD attention writes K/V in the fused op and passes attention no
-    K/V, unless the backend keeps its own KV write or the cache dtype is one
-    the fused op cannot write."""
+    K/V, unless the backend keeps its own KV write, the cache dtype is one
+    the fused op cannot write, or `--monokernel` writes K/V itself."""
     from tests.v1.attention.utils import create_vllm_config
     from vllm.config import set_current_vllm_config
     from vllm.models.ergo.amd import attention as ergo_attention
+    from vllm.models.ergo.amd.mono import runtime as mono_runtime
     from vllm.models.ergo.configs import ErgoConfig
     from vllm.utils.torch_utils import set_default_torch_dtype
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -648,6 +660,8 @@ def test_rocm_ergo_attention_takes_the_fused_kv_insert(
     vllm_config = create_vllm_config(dtype="bfloat16")
     vllm_config.attention_config.backend = AttentionBackendEnum.ROCM_AITER_FA
     vllm_config.cache_config.cache_dtype = kv_cache_dtype
+    vllm_config.kernel_config.monokernel = monokernel
+    monkeypatch.setattr(mono_runtime, "launch_writes_kv", lambda config, layer_id: True)
     config = ErgoConfig(hidden_size=256, num_attention_heads=8, num_key_value_heads=1)
     with (
         set_current_vllm_config(vllm_config),
@@ -693,9 +707,10 @@ def test_rocm_ergo_attention_takes_the_fused_kv_insert(
     x = torch.randn(num_tokens, config.hidden_size, device="cuda", dtype=torch.bfloat16)
     layer(positions, x)
 
+    assert layer.fuse_kv_insert is fused
     assert layer.attn.kv_cache_update_bypass is bypass
     ((key, value),) = attended
-    if bypass:
+    if fused:
         (kwargs,) = inserts
         assert kwargs["kv_cache"] is kv_cache and kwargs["slot_mapping"] is slots
         assert key is None and value is None
