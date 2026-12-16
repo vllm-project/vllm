@@ -20,6 +20,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.nccl import pin_nccl_env
 from vllm.utils.platform_utils import num_compute_units
+from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 
 def _matmul_launch_metadata(
@@ -402,7 +403,37 @@ def _matmul_split_k_two_pass(a, b, c, bias, config, split_k):
     return c
 
 
-def matmul_persistent(
+_FP32_SMALL_TILE_MAX_M = 256
+_FP32_SMALL_TILE_MAX_N = 384
+
+
+def _get_fp32_matmul_config(M: int, N: int) -> dict[str, int]:
+    # Keep BLOCK_SIZE_K fixed at 32 so small-tile (16x16) and large-tile
+    # (128x128) IEEE FP32 FMA paths share the exact same K-reduction order.
+    if (
+        current_platform.is_cuda()
+        and M <= _FP32_SMALL_TILE_MAX_M
+        and N <= _FP32_SMALL_TILE_MAX_N
+    ):
+        return {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 16,
+            "BLOCK_SIZE_K": 32,
+            "GROUP_SIZE_M": 1 if M <= 16 else 8,
+            "num_stages": 4,
+            "num_warps": 2,
+        }
+    return {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": _fp32_block_size_n if N == 1 else 128,
+        "BLOCK_SIZE_K": 32,
+        "GROUP_SIZE_M": 8,
+        "num_stages": _fp32_num_stages if N == 1 else 3,
+        "num_warps": 8,
+    }
+
+
+def _matmul_persistent_impl(
     a: torch.Tensor,
     b: torch.Tensor,
     bias: torch.Tensor | None = None,
@@ -450,14 +481,7 @@ def matmul_persistent(
             "num_stages": 3,
             "num_warps": 8,
         },
-        torch.float32: {
-            "BLOCK_SIZE_M": 128,
-            "BLOCK_SIZE_N": _fp32_block_size_n if N == 1 else 128,
-            "BLOCK_SIZE_K": 32,
-            "GROUP_SIZE_M": 8,
-            "num_stages": _fp32_num_stages if N == 1 else 3,
-            "num_warps": 8,
-        },
+        torch.float32: _get_fp32_matmul_config(M, N),
     }
     config = _get_matmul_config(M, N, K, dtype, configs[dtype])
     split_k, two_pass = _get_matmul_split_k(M, N, K, dtype)
@@ -487,6 +511,49 @@ def matmul_persistent(
         **config,
     )
     return c
+
+
+def _batch_invariant_fp32_matmul_impl(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return _matmul_persistent_impl(a, b, bias=bias)
+
+
+def _batch_invariant_fp32_matmul_fake(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return a.new_empty((a.shape[0], b.shape[1]), dtype=a.dtype)
+
+
+# Wrapped in a custom op so torch.compile does not freeze M at trace time
+# (e.g. profile_run's max_num_batched_tokens) and drop the small-tile branch.
+direct_register_custom_op(
+    op_name="batch_invariant_fp32_matmul",
+    op_func=_batch_invariant_fp32_matmul_impl,
+    fake_impl=_batch_invariant_fp32_matmul_fake,
+)
+_batch_invariant_fp32_matmul_op = eager_bypass_custom_op(
+    "batch_invariant_fp32_matmul", _batch_invariant_fp32_matmul_impl
+)
+
+
+def matmul_persistent(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+):
+    if (
+        a.dtype == torch.float32
+        and (out_dtype is None or out_dtype == torch.float32)
+        and current_platform.is_cuda()
+    ):
+        return _batch_invariant_fp32_matmul_op(a, b, bias)
+    return _matmul_persistent_impl(a, b, bias=bias, out_dtype=out_dtype)
 
 
 @triton.jit
