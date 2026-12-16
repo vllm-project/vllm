@@ -55,10 +55,33 @@ def _maybe_dequant(tile):
             is_pure=True,
             pack=4,
         )
-    elif tile.dtype == tl.float8e4nv:
+    elif tile.dtype == tl.float8e4nv or tile.dtype == tl.int8:
         return tile.to(tl.float16)
     else:
         return tile
+
+
+# int8_per_token_head: each head's K and V row is followed by its fp32 scale,
+# padded to 16 bytes so rows stay 16-byte aligned for vectorized loads (an
+# unpadded 4-byte scale makes the int8 kernel several times slower).
+QSA_INT8_SCALE_SLOT_BYTES = 16
+
+
+def qsa_kv_cache_views(
+    kv_cache: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Split a `[blocks, heads, page, 2 * row]` cache into K/V data views
+    `[blocks, page, heads, head_dim]` and, for int8, fp32 scale views
+    `[blocks, page, heads]`."""
+    key_cache, value_cache = kv_cache.transpose(1, 2).chunk(2, dim=-1)
+    if kv_cache.dtype != torch.int8:
+        return key_cache, value_cache, None, None
+    head_dim = key_cache.shape[-1] - QSA_INT8_SCALE_SLOT_BYTES
+    k_scale, v_scale = (
+        cache[..., head_dim : head_dim + 4].view(torch.float32).squeeze(-1)
+        for cache in (key_cache, value_cache)
+    )
+    return key_cache[..., :head_dim], value_cache[..., :head_dim], k_scale, v_scale
 
 
 @lru_cache(maxsize=1)
@@ -129,6 +152,12 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_N: tl.constexpr,
     PHYSICAL_BLOCK_STRIDE: tl.constexpr,
     launch_pdl: tl.constexpr = False,
+    k_scale_ptr=None,
+    v_scale_ptr=None,
+    stride_scale_block=0,
+    stride_scale_token=0,
+    stride_scale_head=0,
+    PER_TOKEN_HEAD_SCALES: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -221,7 +250,9 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         # sm_90/sm_100 have FP8 MMAs only via wgmma/tcgen05, whose tiles are
         # larger than BLOCK_M here, so Triton upcasts both to fp16 (exact).
         # Below sm_89, dequant K to fp16 to match the upcast Q.
-        if keys.dtype != query.dtype:
+        if keys.dtype == tl.int8:
+            keys = keys.to(query.dtype)
+        elif keys.dtype != query.dtype:
             keys = _maybe_dequant(keys)
         values = tl.load(
             v_cache_ptr
@@ -239,16 +270,30 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         scores = tl.dot(query, keys)
         # Scaling scores avoids re-quantizing a scaled query to BF16; for fp8
         # caches the K dequant scale is already folded into softmax_scale on the
-        # host.
-        scores *= score_scale
+        # host. Per-token-head scales vary by column, so they scale the columns
+        # of S (K) and of P (V) instead of dequantizing the K/V tiles.
+        if PER_TOKEN_HEAD_SCALES:
+            scale_offsets = (
+                safe_page * stride_scale_block
+                + page_offset * stride_scale_token
+                + kv_head * stride_scale_head
+            )
+            k_scales = tl.load(k_scale_ptr + scale_offsets, mask=valid, other=0.0)
+            v_scales = tl.load(v_scale_ptr + scale_offsets, mask=valid, other=0.0)
+            scores *= score_scale * k_scales[None, :]
+        else:
+            scores *= score_scale
         scores = tl.where(valid[None, :], scores, -1.0e20)
         next_max = tl.maximum(max_value, tl.max(scores, axis=1))
         alpha = tl.math.exp2(max_value - next_max)
         probabilities = tl.where(
             valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
         )
+        weights = probabilities
+        if PER_TOKEN_HEAD_SCALES:
+            weights = probabilities * v_scales[None, :]
         accumulator = tl.dot(
-            probabilities.to(values.dtype),
+            weights.to(values.dtype),
             values,
             acc=accumulator * alpha[:, None],
         )
@@ -726,12 +771,16 @@ def qsa_sparse_paged_attention(
     positions: torch.Tensor | None = None,
     compress_ratio: int = 0,
     valid_counts: torch.Tensor | None = None,
+    k_scale_cache: torch.Tensor | None = None,
+    v_scale_cache: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches.
+    """Run sparse GQA directly over paged BF16, FP8-e4m3 or int8 K/V caches.
 
     An fp8 cache is a native e4m3 view on sm_89+ and the raw uint8 storage
     below sm_89 (no Triton fp8e4nv pointer type there); the kernel dequantizes
-    either on load. k_scale/v_scale are the layer's per-tensor dequant scales
+    either on load. An int8 cache carries per-token-head fp32 scales in
+    k_scale_cache/v_scale_cache (see qsa_kv_cache_views); otherwise
+    k_scale/v_scale are the layer's per-tensor dequant scales
     as host floats (e.g. layer._k_scale_float/_v_scale_float): k_scale is
     pre-multiplied into the softmax scale and v_scale becomes the kernel's
     output scale, so the kernel needs no device scale buffers.
@@ -772,8 +821,9 @@ def qsa_sparse_paged_attention(
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
     assert k_cache.dtype == v_cache.dtype
-    is_fp8 = k_cache.dtype != torch.bfloat16
-    if is_fp8:
+    is_int8 = k_cache.dtype == torch.int8
+    assert is_int8 == (k_scale_cache is not None) == (v_scale_cache is not None)
+    if k_cache.dtype not in (torch.bfloat16, torch.int8):
         assert k_scale is not None and v_scale is not None
         # Host pre-multiply: fold the K dequant scale into the attention scale
         # and pass V's dequant scale as the kernel's output scale.
@@ -794,6 +844,9 @@ def qsa_sparse_paged_attention(
         assert q.dtype == torch.bfloat16
         softmax_scale = head_dim**-0.5
         output_scale = 1.0
+    if is_int8:
+        assert k_scale_cache.shape == v_scale_cache.shape == k_cache.shape[:3]
+        assert k_scale_cache.stride() == v_scale_cache.stride()
     assert indices.dtype == block_table.dtype == torch.int32
     assert token_to_req.dtype == torch.int32
     assert q.device == k_cache.device == v_cache.device
@@ -847,6 +900,23 @@ def qsa_sparse_paged_attention(
         positions=positions,
         compress_ratio=compress_ratio,
         valid_counts=valid_counts,
+        k_scale_cache=k_scale_cache,
+        v_scale_cache=v_scale_cache,
+    )
+
+
+def _scale_cache_args(k_scale_cache, v_scale_cache) -> dict:
+    """Split-K kernel kwargs for per-token-head scale caches (none if absent)."""
+    if k_scale_cache is None:
+        return {}
+    stride_block, stride_token, stride_head = k_scale_cache.stride()
+    return dict(
+        k_scale_ptr=k_scale_cache,
+        v_scale_ptr=v_scale_cache,
+        stride_scale_block=stride_block,
+        stride_scale_token=stride_token,
+        stride_scale_head=stride_head,
+        PER_TOKEN_HEAD_SCALES=True,
     )
 
 
@@ -866,9 +936,11 @@ def _qsa_sparse_paged_splitk(
     positions: torch.Tensor | None,
     compress_ratio: int,
     valid_counts: torch.Tensor | None,
+    k_scale_cache: torch.Tensor | None = None,
+    v_scale_cache: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The split-K kernel (and merge) at _select_config's config."""
-    is_fp8 = k_cache.dtype != torch.bfloat16
+    is_fp8 = k_cache.dtype not in (torch.bfloat16, torch.int8)
     group_size = q.shape[1] // k_cache.shape[2]
     block_m = triton.next_power_of_2(group_size)
     physical_indices = valid_counts is not None
@@ -954,6 +1026,7 @@ def _qsa_sparse_paged_splitk(
         num_warps=partial_warps,
         num_stages=2,
         launch_pdl=use_pdl,
+        **_scale_cache_args(k_scale_cache, v_scale_cache),
     )
     if num_splits == 1:
         return out
@@ -990,8 +1063,8 @@ def warmup_qsa_sparse_paged_attention(
 ) -> tuple[tuple[int | str, ...], ...]:
     """Warm split-K/merge and, for logical indices, the Blackwell FP8 kernel."""
     selection_width = qsa_selection_width(block_topk, compress_ratio)
-    head_dim = kv_cache.shape[-1] // 2
-    key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
+    key_cache, value_cache, k_scale_cache, v_scale_cache = qsa_kv_cache_views(kv_cache)
+    head_dim = key_cache.shape[-1]
     # An fp8 cache is allocated as uint8 storage; warm the dtype the impl hands
     # over: an e4m3 view on sm_89+, the raw bytes below.
     is_fp8 = kv_cache.dtype == torch.uint8
@@ -1041,6 +1114,14 @@ def warmup_qsa_sparse_paged_attention(
         shape=tuple(value_cache.shape),
         strides=tuple(value_cache.stride()),
     )
+    scale_cache_ptrs = [
+        None
+        if cache is None
+        else TritonWarmupTensor(
+            torch.float32, shape=tuple(cache.shape), strides=tuple(cache.stride())
+        )
+        for cache in (k_scale_cache, v_scale_cache)
+    ]
     if physical_indices:
         indices_width = selection_width
         indices_ptr = TritonWarmupTensor(torch.int32, shape=(num_rows, indices_width))
@@ -1132,6 +1213,7 @@ def warmup_qsa_sparse_paged_attention(
             num_stages=2,
             launch_pdl=use_pdl,
             grid=(num_rows, num_kv_heads, num_splits),
+            **_scale_cache_args(*scale_cache_ptrs),
         )
         if num_splits > 1:
             _qsa_merge_splitk_kernel.warmup(
@@ -1310,6 +1392,7 @@ def qsa_compress_groups_with_ratio(
 
 __all__ = [
     "qsa_compress_groups_with_ratio",
+    "qsa_kv_cache_views",
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",
     "warmup_qsa_sparse_paged_attention",

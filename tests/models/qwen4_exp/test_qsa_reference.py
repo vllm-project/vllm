@@ -30,8 +30,12 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+    triton_reshape_and_cache_flash_per_token_head_quant,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVQuantMode,
     MLAAttentionSpec,
 )
 from vllm.v1.worker.utils import clear_layer_kv_caches
@@ -2077,6 +2081,10 @@ def test_qsa_block_expansion_correctness() -> None:
         # dominant keys (peaky softmax).
         pytest.param(32, 6, 1, 800, True, 5, "fp8_hard", id="tp4_r32_fp8_hard"),
         pytest.param(128, 24, 2, 1568, True, 7, "fp8_hard", id="tp1_r128_fp8_hard"),
+        # int8_per_token_head K/V caches with inline fp32 scales.
+        pytest.param(1, 24, 2, 1600, True, 2, "int8", id="tp1_r1_int8"),
+        pytest.param(32, 6, 1, 800, True, 5, "int8", id="tp4_r32_int8"),
+        pytest.param(128, 24, 2, 1568, True, 7, "int8", id="tp1_r128_int8"),
     ],
 )
 def test_qsa_sparse_paged_attention_correctness(
@@ -2092,7 +2100,8 @@ def test_qsa_sparse_paged_attention_correctness(
 
     The fp8 cases cast Q and the K/V cache to e4m3 (with a per-tensor K/V scale
     pair); the reference reads the same Q and cache, so it also covers the
-    host-side scale folding.
+    host-side scale folding. The int8 cases quantize the cache with the
+    per-token-head writer; the reference reads the dequantized K/V.
     """
     torch.manual_seed(2)
     # One QSA attention problem: bf16 Q and paged K/V, a packed selection with
@@ -2171,7 +2180,33 @@ def test_qsa_sparse_paged_attention_correctness(
 
     scale = head_dim**-0.5
 
-    if kv != "bf16":
+    scale_caches = {}
+    if kv == "int8":
+        # Same `[blocks, heads, page, 2 * row]` layout the backend allocates.
+        row = head_dim + qsa_ops.QSA_INT8_SCALE_SLOT_BYTES
+        backing = torch.empty(
+            num_cache_blocks,
+            num_kv_heads,
+            page_size,
+            2 * row,
+            device="cuda",
+            dtype=torch.int8,
+        )
+        k_int8, v_int8, k_scales, v_scales = qsa_ops.qsa_kv_cache_views(backing)
+        triton_reshape_and_cache_flash_per_token_head_quant(
+            k_cache.reshape(-1, num_kv_heads, head_dim),
+            v_cache.reshape(-1, num_kv_heads, head_dim),
+            k_int8,
+            v_int8,
+            k_scales,
+            v_scales,
+            torch.arange(num_cache_blocks * page_size, device="cuda"),
+            KVQuantMode.INT8_PER_TOKEN_HEAD,
+        )
+        k_cache, v_cache = k_int8, v_int8
+        scale_caches = dict(k_scale_cache=k_scales, v_scale_cache=v_scales)
+        k_scale, v_scale = 1.0, 1.0
+    elif kv != "bf16":
         # A fixed non-unit pair (k != v) exercises the host-side scale folding
         # and catches a k/v swap; scales are host floats, as the layer exposes
         # them. Stored values are the scaled ones, as reshape_and_cache does.
@@ -2202,7 +2237,11 @@ def test_qsa_sparse_paged_attention_correctness(
         output_gate=output_gate,
         positions=query_positions,
         compress_ratio=indexer_compress_ratio,
+        **scale_caches,
     )
+    if kv == "int8":
+        k_cache = k_cache.float() * k_scales.unsqueeze(-1)
+        v_cache = v_cache.float() * v_scales.unsqueeze(-1)
     expected = _qsa_sparse_paged_attention_reference(
         q,
         k_cache,
