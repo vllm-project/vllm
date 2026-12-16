@@ -1497,12 +1497,9 @@ class VllmRunner:
         from vllm.platforms import current_platform
 
         try:
-            # Give the engine core time to run its own graceful shutdown
-            # (model_executor teardown + empty_cache + process-group destroy)
-            # before the process manager SIGKILLs it at the default 5s. On ROCm
-            # a hard kill leaves the whole allocation for the driver's slow async
-            # VRAM reclamation, which starves the next test's startup.
-            shutdown_timeout = 60.0 if current_platform.is_rocm() else None
+            # A forced exit can leave VRAM in use when the next model loads.
+            # Allow CUDA and ROCm workers to finish their own teardown.
+            shutdown_timeout = 60.0 if current_platform.is_cuda_alike() else None
             self.llm.llm_engine.engine_core.shutdown(timeout=shutdown_timeout)
         except Exception:
             # Don't fail the test on shutdown errors since cleanup will still
