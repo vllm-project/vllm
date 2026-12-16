@@ -161,15 +161,40 @@ def test_mixed_attention_matches_reconstructed_cache(head_dim, selected_pages):
         scale,
     )
     fused = fused_attention(*args, num_splits=4, block_kv=8, query_tile_tokens=3)
+    decode_queries = query[[0, 6]].contiguous()
+    decode_offsets = torch.arange(3, dtype=torch.int32, device=device)
+    uniform = fused_attention(
+        decode_queries,
+        packed,
+        native_kv,
+        native_map,
+        table,
+        decode_offsets,
+        seq_lens,
+        rotation,
+        centroids,
+        scale,
+        num_splits=4,
+        block_kv=8,
+        query_tile_tokens=1,
+        uniform_decode=True,
+    )
+    torch.testing.assert_close(uniform, fused[[0, 6]], atol=0, rtol=0)
     if not selected_pages:
         packed_args = (query, packed, None, None, *args[4:])
         predicted = fused_attention(*packed_args, num_splits=4)
         torch.testing.assert_close(predicted, expected, atol=0.008, rtol=0.016)
     if len(selected_pages) == 4:
-        decode_queries = query[[0, 6]].contiguous()
         decoded = torch.empty_like(decode_queries)
         native_decode(
-            decode_queries, native_kv, native_map, table, seq_lens, scale, 4, decoded
+            decode_queries,
+            native_kv,
+            native_map[table],
+            seq_lens,
+            scale,
+            4,
+            decoded,
+            torch.ones((), dtype=torch.float32, device=device),
         )
         torch.testing.assert_close(decoded, expected[[0, 6]], atol=0.008, rtol=0.016)
     restored = restored_attention(
