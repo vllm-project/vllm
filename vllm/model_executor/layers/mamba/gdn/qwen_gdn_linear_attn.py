@@ -1208,9 +1208,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # one per draft token, deferring the rest to the next step. This needs
         # an FP32 state, for exactness, no prefix caching, which reads the
         # per-token states, and room in one state slot for the draft records.
+        # ReplaySSM verifies the drafts through its own kernel.
         self.defer_gdn_spec_state = (
             self.gdn_decode_kernel == "triton"
             and self.num_spec > 0
+            and not self.use_replayssm
             and not self.cache_config.enable_prefix_caching
             and self.get_state_dtype()[1] == torch.float32
             and deferred_spec_state_fits(
