@@ -401,8 +401,8 @@ class AkrExperts:
             return False
         kernel = importlib.import_module(f"{host.__package__}.kernel")
         layout = ("T_PHASE", "T_MASK", "T_SLOT", "T_COUNT", "T_WORDS")
-        return kernel.RING_LAYERS == RP.LAYERS and all(
-            getattr(kernel, n) == getattr(RP, n) for n in layout
+        return getattr(kernel, "RING_LAYERS", None) == RP.LAYERS and all(
+            getattr(kernel, n, None) == getattr(RP, n) for n in layout
         )
 
     def attach_ring(self, pool: Any, layer: int) -> None:

@@ -311,7 +311,7 @@ steps:
   - pytest -v -s tests/models/ergo/amd/test_mono_numerics.py
   # a whole step of ErgoModel.forward with the launch against the stock layers
   - pytest -v -s tests/models/ergo/amd/test_mono_layers.py
-  # the engine: greedy decodes with --monokernel on and off
+  # the engine: greedy decodes without --monokernel, with it, and on the ring placement
   - pytest -v -s tests/models/ergo/amd/test_mono_model.py
 
 - label: ":amd: (MI355) MiniMax M3 MonoKernel"
