@@ -277,7 +277,7 @@ class MockOffloadingSpec(OffloadingSpec):
 
         _cm.resolve_device_pointers = _tracking_resolve
 
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(self, offloading_parent) -> OffloadingManager:
         return self.manager
 
     def get_worker(self, _: CanonicalKVCaches) -> OffloadingWorker:
@@ -326,6 +326,7 @@ class RequestRunner:
         worker_count: int = 1,
         retention_interval: int | None = None,
         speculative_config: Any | None = None,
+        enable_prefix_caching: bool = True,
     ):
         assert blocks_per_chunk == 1 or all(
             group.block_size == block_size for group in kv_cache_groups or ()
@@ -346,6 +347,7 @@ class RequestRunner:
         vllm_config.scheduler_config.async_scheduling = async_scheduling
         vllm_config.parallel_config.world_size = worker_count
         vllm_config.cache_config.prefix_cache_retention_interval = retention_interval
+        vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
         if speculative_config is not None:
             vllm_config.speculative_config = speculative_config
 
@@ -414,6 +416,7 @@ class RequestRunner:
                 num_blocks=num_gpu_blocks,
                 kv_cache_tensors=kv_cache_tensors,
                 kv_cache_groups=kv_cache_groups,
+                prefix_cache_retention_interval=retention_interval,
             )
         )
         vllm_config.cache_config.num_gpu_blocks = num_gpu_blocks
@@ -844,6 +847,7 @@ def request_runner():
         worker_count=1,
         retention_interval=None,
         speculative_config=None,
+        enable_prefix_caching=True,
     ):
         runner = RequestRunner(
             block_size=block_size,
@@ -855,6 +859,7 @@ def request_runner():
             worker_count=worker_count,
             retention_interval=retention_interval,
             speculative_config=speculative_config,
+            enable_prefix_caching=enable_prefix_caching,
         )
         runners.append(runner)
         return runner
