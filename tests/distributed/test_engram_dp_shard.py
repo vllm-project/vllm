@@ -266,7 +266,7 @@ def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:
             dp_shared_memory,
         ), n_heads, sequence_parallel, packed_fp4 in product(
             [(False, False), (True, False), (True, True)],
-            [8, 7, 1],
+            [8, 7, 6, 1],
             [False, True] if tp_size > 1 else [False],
             [False, True],
         ):
@@ -292,7 +292,9 @@ def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:
                     packed_fp4=packed_fp4,
                 )
         if tp_size == 1:
-            _check_fp8_batch(vllm_config)
+            # 6 heads over 4 shards hold 2, 2, 1 and 1: the exchange reorders.
+            for head_sizes in (HEAD_SIZES, HEAD_SIZES[:6]):
+                _check_fp8_batch(vllm_config, head_sizes)
     finally:
         cleanup_dist_env_and_memory()
 
@@ -498,7 +500,7 @@ def test_engram_pool_proxy_stops_on_failed_completion():
         proxy._check(wc, 2, "gather")
 
 
-def _check_fp8_batch(vllm_config):
+def _check_fp8_batch(vllm_config, head_sizes):
     """MXFP8 staging matches the tables across peer/all-to-all slots, idle
     replicas and graph replays."""
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
@@ -506,11 +508,12 @@ def _check_fp8_batch(vllm_config):
     dp_rank = vllm_config.parallel_config.data_parallel_rank
     layers = []
     for index in range(2):
-        weight, scale = _full_table(sum(HEAD_SIZES))
+        weight, scale = _full_table(sum(head_sizes))
         weight = (weight.float() * (1 - 2 * index)).to(torch.float8_e4m3fn)
-        table = ParallelEngramEmbedding(
-            sum(HEAD_SIZES), DIM, HEAD_SIZES, cpu_offload=True
-        )
+        with torch.device("cuda"):
+            table = ParallelEngramEmbedding(
+                sum(head_sizes), DIM, head_sizes, cpu_offload=True
+            )
         table.weight.weight_loader(table.weight, weight)
         table.weight_scale_inv.weight_loader(table.weight_scale_inv, scale)
         staged = torch.empty(0, device="cuda")
@@ -532,7 +535,7 @@ def _check_fp8_batch(vllm_config):
     for counts in ((7, 0, 5, 1), (127,) * 4, (128,) * 4, (257, 0, 129, 1)):
         tokens = counts[dp_rank]
         seed = 700 + 10 * dp_rank
-        ids = torch.stack([_make_ids(HEAD_SIZES, tokens, seed + i) for i in (0, 1)], 1)
+        ids = torch.stack([_make_ids(head_sizes, tokens, seed + i) for i in (0, 1)], 1)
         with set_forward_context(
             None,
             vllm_config,
@@ -554,7 +557,7 @@ def _check_fp8_batch(vllm_config):
                         batch.prepare_embeddings(ids)
                 torch.cuda.current_stream().wait_stream(warmup)
                 for step in (2, 3):
-                    replay_ids = _make_ids(HEAD_SIZES, tokens, seed + step)
+                    replay_ids = _make_ids(head_sizes, tokens, seed + step)
                     ids.copy_(torch.stack([replay_ids] * 2, 1))
                     graph.replay()
                     check(ids)

@@ -134,10 +134,12 @@ def test_fused_engram_post_wkv_matches_reference(
     module.eps = eps
     module.clamp_value = clamp_value
     module.use_sequence_parallel = use_sequence_parallel
-    module.embed_tokens = torch.nn.Identity()
+    module.embed_tokens = ParallelEngramEmbedding.__new__(ParallelEngramEmbedding)
+    torch.nn.Module.__init__(module.embed_tokens)
     # `forward` reads rows staged by `prepare_embeddings`, so inject kv there.
     module.embed_tokens.tp_size = module.embed_tokens.n_hash_cols = 1
     module.embed_tokens.dp_size = 1
+    module.embed_tokens.gathered_head_order = None
     module.staged_rows = kv.unsqueeze(1)
     if use_sequence_parallel:
         padded = torch.nn.functional.pad(kv, (0, 0, 0, (-num_kv_tokens) % tp_size))
@@ -716,6 +718,7 @@ def _make_embedding(cpu_offload, rows=4096, dim=256, block=32, packed_fp4=False)
     layer.dp_size = 1
     layer.n_hash_cols = layer.part_n_hash_cols = 24
     layer.head_start = 0
+    layer.gathered_head_order = None
     layer.cpu_offload = cpu_offload
     layer.dp_shared_memory = False
     layer.peer_rows = 0
@@ -825,36 +828,57 @@ def test_engram_layerwise_reload_preserves_storage(
 
 
 @pytest.mark.parametrize(
-    "tp_size,dp_size,n_heads,cpu_offload,dp_shared_memory,use_thp",
+    "tp_size,dp_size,n_heads,cpu_offload,dp_shared_memory,use_thp,nodes",
     [
         # GPU tables at TP1 shard rows across DP instead of heads.
-        (1, 4, 5, True, False, False),
-        (2, 2, 5, True, False, False),
-        (4, 1, 6, False, False, False),
-        (8, 1, 6, True, False, True),
-        (2, 2, 1, True, True, False),
-        # DeepSeek-V4.1-Flash's 24 heads at TP16, TP32 and TP8 x Engram DP2.
-        (16, 1, 24, True, False, False),
-        (32, 1, 24, False, False, False),
-        (8, 2, 24, True, False, False),
+        (1, 8, 5, True, False, False, 1),
+        (2, 4, 5, True, False, False, 1),
+        (4, 1, 3, False, False, False, 1),
+        (8, 1, 6, True, False, True, 1),
+        (2, 2, 1, True, True, False, 1),
+        # DeepSeek-V4.1-Flash's 24 heads over 32 shards on four nodes: TP32,
+        # TP8 x Engram DP4 and TP1 x Engram DP32.
+        (32, 1, 24, False, False, False, 4),
+        (32, 1, 24, True, False, True, 4),
+        (8, 4, 24, True, False, False, 4),
+        (1, 32, 24, True, False, False, 4),
+        (1, 32, 24, True, False, True, 4),
     ],
 )
 def test_engram_empty_head_shards_zero_pad_lookup(
-    tp_size, dp_size, n_heads, cpu_offload, dp_shared_memory, use_thp, monkeypatch
+    tp_size,
+    dp_size,
+    n_heads,
+    cpu_offload,
+    dp_shared_memory,
+    use_thp,
+    nodes,
+    monkeypatch,
 ):
-    """Shards past the last head allocate, load and read nothing, and look up
+    """Shards that hold no head allocate, load and read nothing, and look up
     the zeros the kernel writes for heads other shards own."""
     monkeypatch.setattr(
         engram_ops, "get_tensor_model_parallel_world_size", lambda: tp_size
     )
     monkeypatch.setattr(engram_ops, "get_engram_dp_size", lambda: dp_size)
-    # The last shard, which owns no head.
+    ranks_per_node = tp_size * dp_size // nodes
+
+    def shard_nodes(dp):
+        return [
+            (d * tp_size + t) // ranks_per_node
+            for t in range(tp_size)
+            for d in range(dp)
+        ]
+
+    monkeypatch.setattr(engram_ops, "engram_head_shard_nodes", shard_nodes)
+    # The first shard that owns no head; at TP32 and TP1 x Engram DP32, shards
+    # that own heads follow it.
+    dp = 1 if dp_shared_memory else dp_size
+    shard = engram_ops.engram_head_counts(n_heads, shard_nodes(dp)).index(0)
     monkeypatch.setattr(
-        engram_ops, "get_tensor_model_parallel_rank", lambda: tp_size - 1
+        engram_ops, "get_tensor_model_parallel_rank", lambda: shard // dp
     )
-    monkeypatch.setattr(
-        engram_ops, "engram_head_shard_rank", lambda: tp_size * dp_size - 1
-    )
+    monkeypatch.setattr(engram_ops, "engram_head_shard_rank", lambda: shard)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(
         torch.cuda,
@@ -888,6 +912,65 @@ def test_engram_empty_head_shards_zero_pad_lookup(
     out = torch.full((3, layer.part_n_hash_cols, 64), float("nan"))
     layer.lookup(ids, out)
     assert torch.count_nonzero(out) == 0
+
+
+@pytest.mark.parametrize(
+    "tp_size,dp_size,nodes",
+    [
+        (16, 1, 2),
+        (32, 1, 4),
+        (8, 2, 2),
+        (8, 4, 4),
+        (1, 16, 2),
+        (1, 32, 4),
+        (8, 1, 1),
+        (2, 4, 2),
+    ],
+)
+def test_engram_head_shards_balance_ranks_and_nodes(
+    tp_size, dp_size, nodes, monkeypatch
+):
+    """DeepSeek-V4.1-Flash's 24 heads over TP x Engram DP shards, ranks placed
+    on nodes in order: every shard holds floor or ceil of 24 / shards and every
+    node 24 / nodes, with consecutive heads in shard order."""
+    shards = tp_size * dp_size
+    monkeypatch.setattr(parallel_state, "_WORLD", SimpleNamespace(world_size=shards))
+    monkeypatch.setattr(parallel_state, "_NODE_COUNT", nodes)
+    monkeypatch.setattr(engram_ops, "is_uva_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1),
+    )
+    per_node, end = [0] * nodes, 0
+    for t in range(tp_size):
+        for d in range(dp_size):
+            tp = [d * tp_size + rank for rank in range(tp_size)]
+            dp = [rank * tp_size + t for rank in range(dp_size)]
+            monkeypatch.setattr(
+                parallel_state,
+                "_TP",
+                SimpleNamespace(ranks=tp, rank_in_group=t, world_size=tp_size),
+            )
+            monkeypatch.setattr(
+                parallel_state,
+                "_ENGRAM_DP",
+                SimpleNamespace(ranks=dp, rank_in_group=d, world_size=dp_size)
+                if dp_size > 1
+                else None,
+            )
+            with torch.device("meta"):
+                layer = ParallelEngramEmbedding(
+                    24 * 17, 64, (17,) * 24, cpu_offload=True
+                )
+            assert layer.vocab_start_idx == end
+            end = layer.vocab_end_idx
+            heads = layer.part_num_embeddings // 17
+            assert heads in (24 // shards, -(-24 // shards)), f"TP {t}, DP {d}"
+            per_node[(d * tp_size + t) // (shards // nodes)] += heads
+    assert end == 24 * 17
+    assert per_node == [24 // nodes] * nodes, "heads per node"
 
 
 @pytest.mark.skipif(
@@ -926,6 +1009,12 @@ def test_engram_head_shards_reconstruct_checkpoint(
     monkeypatch.setattr(
         engram_ops, "get_tensor_model_parallel_world_size", lambda: tp_size
     )
+    # Eight GPUs per node: TP16 and TP32 span two and four nodes.
+    monkeypatch.setattr(
+        engram_ops,
+        "engram_head_shard_nodes",
+        lambda _: [r // 8 for r in range(tp_size)],
+    )
     shards = []
     layers = []
     for rank in range(tp_size):
@@ -951,8 +1040,10 @@ def test_engram_head_shards_reconstruct_checkpoint(
         shards.append(out)
         layers.append(layer)
     gathered = torch.cat(shards, dim=1)
-    torch.testing.assert_close(gathered[:, : len(head_sizes)], expected, rtol=0, atol=0)
-    assert torch.count_nonzero(gathered[:, len(head_sizes) :]) == 0
+    heads = layers[0].heads_in_order(gathered)
+    torch.testing.assert_close(heads, expected, rtol=0, atol=0)
+    # Padded columns hold zeros.
+    assert torch.count_nonzero(gathered) == torch.count_nonzero(heads)
     assert sum(layer.part_num_embeddings for layer in layers) == num_rows
 
     shard_index = 0
