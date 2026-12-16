@@ -26,8 +26,9 @@ for ((i = 0; i < ${#args[@]}; i++)); do
     esac
 done
 
-# The registry owns backend-specific defaults; no accelerator checks here.
-backend_flags="$(python3 "${SCRIPT_DIR}/hardware/registry.py" "${hardware,,}")"
+# The registry owns backend-specific defaults and lowercases the hardware id.
+# Do not lowercase here: ${var,,} is a bash 4 feature and macOS ships bash 3.2.
+backend_flags="$(python3 "${SCRIPT_DIR}/hardware/registry.py" "${hardware}")"
 while IFS= read -r flag; do
     [[ -n "$flag" ]] || continue
     present=false
