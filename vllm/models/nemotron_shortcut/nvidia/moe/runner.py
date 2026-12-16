@@ -176,12 +176,14 @@ class NemotronShortcutMoERunner(MoERunner):
 
         Only the all-gather/reduce-scatter transport, the one these experts
         use with DP. DBO overlaps it with the other microbatch instead, and
-        PCP adds collectives outside the kernel.
+        PCP adds collectives outside the kernel. MoE LoRA is wired through
+        `FusedMoEKernel.apply`, which the side-stream path does not call.
         """
         kernel = self._quant_method.moe_kernel
         return (
             current_platform.is_cuda()
             and not self.enable_dbo
+            and not self.moe_config.is_lora_enabled
             and self.moe_config.pcp_size == 1
             and kernel is not None
             and isinstance(
@@ -585,9 +587,15 @@ def _finish_split(
     layer_name: _LayerNameType,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     shared, output = _runner(layer_name)._finish_impl(shared_output, split=True)
-    if shared is shared_output:  # not reduced here (TP 1): never alias an input
+    shared = shared.to(output_template.dtype)
+    # Not reduced here (TP 1), `shared` is `shared_output` or a view of it, and
+    # a custom op may not return its input's memory.
+    if (
+        shared.untyped_storage().data_ptr()
+        == shared_output.untyped_storage().data_ptr()
+    ):
         shared = shared.clone()
-    return shared.to(output_template.dtype), output.to(output_template.dtype)
+    return shared, output.to(output_template.dtype)
 
 
 def _finish_split_fake(
