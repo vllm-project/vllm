@@ -29,8 +29,8 @@ stay valid. A draft-only update can omit embeddings and output weights shared
 from the target. It must still send every checkpoint weight the drafter owns,
 except weights explicitly preserved during sleep.
 
-The [sharded RDT](engines/sharded_rdt.md) backend requires direct
-reload: it writes each worker's slices straight into the tensors the load plan
+The [sharded](engines/sharded.md) backends (`sharded_rdt` and `sharded_nixl`)
+require direct reload: they write each worker's slices straight into the tensors the load plan
 names. With `VLLM_RELOAD_MODE=layerwise`, or a configuration direct reload
 refuses, the server refuses to start or the engine init fails.
 
