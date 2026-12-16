@@ -896,11 +896,18 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 parameter="logprob_token_ids",
             )
 
-        # These fields are integers, but `mode="before"` runs on the raw
-        # request data, so a non-numeric value (e.g. a JSON string) would
-        # reach the comparisons below and raise TypeError -> HTTP 500. Reject
-        # it here so the client gets a clean 400 instead.
-        for field_name in ("prompt_logprobs", "top_logprobs"):
+        # Validate raw integer fields before Pydantic can coerce booleans to
+        # integers. The logprob fields are also compared below, so invalid
+        # values there would otherwise raise TypeError.
+        for field_name in (
+            "prompt_logprobs",
+            "top_logprobs",
+            "max_tokens",
+            "max_completion_tokens",
+            "n",
+            "seed",
+            "min_tokens",
+        ):
             validate_integer_input(data.get(field_name), field_name)
         if (prompt_logprobs := data.get("prompt_logprobs")) is not None:
             if data.get("stream") and (prompt_logprobs > 0 or prompt_logprobs == -1):
@@ -1217,6 +1224,13 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
             data = data.model_dump(exclude_unset=True)
         if not isinstance(data, dict):
             return data
+        for field_name in (
+            "max_tokens",
+            "max_completion_tokens",
+            "n",
+            "seed",
+        ):
+            validate_integer_input(data.get(field_name), field_name)
         if data.get("use_beam_search"):
             raise VLLMValidationError(
                 "Batch chat completions do not support beam search. "
