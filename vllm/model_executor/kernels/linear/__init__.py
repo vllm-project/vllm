@@ -118,9 +118,6 @@ from vllm.model_executor.kernels.linear.mixed_precision.cutlass import (
 from vllm.model_executor.kernels.linear.mixed_precision.dynamic_4bit import (
     Dynamic4bitLinearKernel,
 )
-from vllm.model_executor.kernels.linear.mixed_precision.exllama import (
-    ExllamaLinearKernel,
-)
 from vllm.model_executor.kernels.linear.mixed_precision.humming import (
     HummingLinearKernel,
 )
@@ -425,9 +422,6 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     "conch": {
         ConchLinearKernel,
     },
-    "exllama": {
-        ExllamaLinearKernel,
-    },
     "emulation": {
         EmulationMxfp8LinearKernel,
         EmulationNvFp4LinearKernel,
@@ -610,9 +604,8 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
         MacheteLinearKernel,
         MarlinLinearKernel,
         ConchLinearKernel,
-        ExllamaLinearKernel,
-        TritonW4A16LinearKernel,
         HummingLinearKernel,
+        TritonW4A16LinearKernel,
     ],
     PlatformEnum.ROCM: [
         RDNA3W4A16LinearKernel,
@@ -620,11 +613,11 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
         RDNAW8A16LinearKernel,
         TritonW4A16LinearKernel,
         ConchLinearKernel,
-        ExllamaLinearKernel,
     ],
     PlatformEnum.XPU: [
         XPUW4A8IntLinearKernel,
         XPUwNa16LinearKernel,
+        TritonW4A16LinearKernel,
     ],
     PlatformEnum.CPU: [
         Dynamic4bitLinearKernel,
@@ -902,6 +895,7 @@ def init_fp8_linear_kernel(
     weight_shape: tuple[int, int],
     force_kernel: type[Fp8LinearKernel] | None = None,
     module_name: str | None = None,
+    activation_scale_ue8m0: bool = False,
 ) -> Fp8LinearKernel | Fp8BlockLinearKernel:
     # TODO: migrate to oracle base method.
     if LinearKernelOracle.maybe_skip_for_requantization_source():
@@ -913,6 +907,7 @@ def init_fp8_linear_kernel(
         input_dtype=input_dtype,
         out_dtype=out_dtype,
         weight_shape=weight_shape,
+        activation_scale_ue8m0=activation_scale_ue8m0,
     )
 
     if activation_quant_key.scale.group_shape.is_per_group():
@@ -1577,7 +1572,6 @@ __all__ = [
     "CPUWNA16LinearKernel",
     "CutlassW4A8LinearKernel",
     "Dynamic4bitLinearKernel",
-    "ExllamaLinearKernel",
     "RDNAHybridW4A16LinearKernel",
     "RDNAW8A16LinearKernel",
     "MacheteLinearKernel",

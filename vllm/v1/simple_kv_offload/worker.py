@@ -196,9 +196,7 @@ class SimpleCPUOffloadWorker:
         requested = self._num_cpu_blocks_override
         if requested is None:
             assert self.kv_cache_config is not None
-            return num_offload_blocks(
-                self.kv_cache_config, capacity_bytes, bytes_per_block
-            )
+            return num_offload_blocks(self.kv_cache_config, capacity_bytes)
         if type(requested) is not int or not 0 < requested <= local_capacity:
             raise ValueError(
                 f"num_cpu_blocks={requested!r} must be between 1 and "
