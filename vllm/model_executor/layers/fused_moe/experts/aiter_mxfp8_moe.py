@@ -85,6 +85,10 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
         return True
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return False
+
+    @staticmethod
     def _supports_current_device() -> bool:
         # ROCm ``supports_mx`` deliberately excludes gfx942, so gfx942 may
         # import this module during backend discovery but never selects or
@@ -360,10 +364,8 @@ class AiterTritonMxfp8ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
-        # moe_gemm_a8w8 is called without expert biases, and AITER's top-k
-        # cannot add the fused shared-expert slots the modular routers append.
-        if moe_config.has_bias:
-            return False, "kernel does not support bias"
+        # AITER's top-k cannot add the fused shared-expert slots the modular
+        # routers append.
         if moe_config.is_fused_shared_expert_requested:
             return False, "kernel does not support fused shared experts"
         return mk.FusedMoEExperts.is_supported_config(

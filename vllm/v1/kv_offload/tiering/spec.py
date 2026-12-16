@@ -66,8 +66,11 @@ from vllm.v1.kv_offload.base import (
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingMetricMetadata,
+    OffloadingParent,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
@@ -107,6 +110,12 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     SHARED_REGION_PER_RANK = False
     # create_worker certifies every layer for canonical offload.
     supports_canonical_layout = True
+    STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE,)
+    extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
+        "backpressure",
+        "secondary_tiers",
+        "tier_poll_interval_s",
+    }
 
     @classmethod
     @override
@@ -141,8 +150,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         )
         metrics[TieringOffloadingMetrics.LOOKUP_SYNC_TIME] = OffloadingCounterMetadata(
             documentation=(
-                "Total blocking time spent in tier lookup calls, whatever their "
-                "result, in seconds, labeled by tier."
+                "Total blocking time spent in tier lookup calls, whatever "
+                "their result, in seconds, labeled by tier."
             ),
             labelnames=(TIER_LABEL,),
         )
@@ -426,7 +435,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         self._engine_id = config.engine_id
 
     @override
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(
+        self, offloading_parent: OffloadingParent | None
+    ) -> OffloadingManager:
         """Get the TieringOffloadingManager.
 
         Creates a TieringOffloadingManager with:
@@ -492,6 +503,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
+                    offloading_parent=offloading_parent,
                 )
                 self._manager = tiering_manager
             except Exception:
@@ -612,6 +624,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             else worker_index // self.config.canonical_kv_replicas
         )
         prefault_shard = self._replicated_prefault_shard
+        if self.config.canonical_layout:
+            self._validate_canonical_refs(kv_caches)
         worker_mmap = SharedOffloadRegion(
             engine_id=self._engine_id,
             num_chunks=self.num_chunks,
@@ -623,22 +637,21 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             populate=not self.async_init,
             registrar=runtime,
         )
+        endpoint = LocalCPUEndpoint(
+            kv_caches=kv_caches,
+            blocks_per_chunk=self.blocks_per_chunk,
+            num_cpu_chunks=self.num_chunks,
+            mmap_region=worker_mmap,
+            canonical_layout=self.config.canonical_layout,
+            defer_host_setup=self.async_init,
+            prefault_shard=prefault_shard,
+            pin_pace=self.async_init_pin_pace,
+            runtime=runtime,
+        )
         try:
-            if self.config.canonical_layout:
-                self._validate_canonical_refs(kv_caches)
-            return CPUOffloadingWorker(
-                kv_caches=kv_caches,
-                blocks_per_chunk=self.blocks_per_chunk,
-                num_cpu_chunks=self.num_chunks,
-                mmap_region=worker_mmap,
-                canonical_layout=self.config.canonical_layout,
-                defer_host_setup=self.async_init,
-                prefault_shard=prefault_shard,
-                pin_pace=self.async_init_pin_pace,
-                runtime=runtime,
-            )
+            return CPUOffloadingWorker(endpoint=endpoint)
         except Exception:
-            worker_mmap.cleanup()
+            endpoint.cleanup()
             raise
 
     def _validate_canonical_refs(self, kv_caches: CanonicalKVCaches) -> None:
