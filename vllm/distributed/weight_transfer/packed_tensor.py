@@ -12,6 +12,7 @@ from typing import Any, NamedTuple
 import torch
 from torch.multiprocessing.reductions import rebuild_cuda_tensor, reduce_tensor
 
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_down, round_up
 
 # Default values for packed tensor transfer.
@@ -27,8 +28,7 @@ MIN_PACKED_BUFFER_BYTES = 64 * 1024 * 1024
 # packed buffers' reserved memory per call. See gh-52950.
 @cache
 def _get_streams(device_idx: int, num_buffers: int) -> tuple[torch.Stream, ...]:
-    device = torch.device(torch.accelerator.current_accelerator().type, device_idx)
-    return tuple(torch.Stream(device=device) for _ in range(num_buffers))
+    return tuple(current_platform.Stream(device=device_idx) for _ in range(num_buffers))
 
 
 # ── Packed layout (shared by NCCL and IPC) ─────────────────────────────
@@ -321,7 +321,7 @@ def packed_nccl_broadcast_producer(
             assert buf is not None
             streams[slot].wait_stream(caller_stream)
             buf.record_stream(streams[slot])
-            with torch.accelerator.device_index(device.index), streams[slot]:
+            with current_platform.stream(streams[slot]):
                 group.broadcast(buf[: chunk.nbytes], src=src)
                 event = torch.Event()
                 event.record(streams[slot])
@@ -382,7 +382,7 @@ def packed_nccl_broadcast_consumer(
         done = unpacked[slot]
         if done is not None:
             done.synchronize()
-        with recv_streams[slot]:
+        with current_platform.stream(recv_streams[slot]):
             packed = torch.empty(chunk.nbytes, dtype=torch.uint8, device=device)
             if chunk.sent:
                 group.broadcast(packed, src=src)
@@ -391,7 +391,7 @@ def packed_nccl_broadcast_consumer(
         # Read on the unpack stream and by the caller after return.
         packed.record_stream(unpack_stream)
         packed.record_stream(caller_stream)
-        with unpack_stream:
+        with current_platform.stream(unpack_stream):
             unpack_stream.wait_event(received)
             load(packed, chunk.pieces)
             event = torch.Event()
