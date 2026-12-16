@@ -102,6 +102,13 @@ _GFX942_AITER_PA_PREFILL_SPARSE_MIN_QUERIES = 512
 # 512 and 1.5-1.75x from 768.
 _GFX942_FP8_DOTS_PREFILL_MIN_PROGRAMS = 512
 _SPARSE_PREFILL_FP8_DOTS_BLOCK_H = 16
+# A program of that kernel gathers its query's KV rows once for its whole head
+# tile, so above 16 local heads a 16-head tile reads every row once per head
+# block. Same setup, against the 16-head tile: a 32-head tile is 1.2-1.3x
+# faster at 32 heads and a 64-head tile 1.5-1.6x at 64, from 1024 query rows.
+# A wide tile is fewer, longer programs: at 128 rows the 16-head tile is
+# 1.2-1.3x ahead, at 256 the wide one 1.06-1.1x.
+_GFX942_FP8_DOTS_WIDE_TILE_MIN_QUERIES = 256
 
 
 def _can_use_aiter_pa_prefill_sparse(q: torch.Tensor, kv: torch.Tensor) -> bool:
@@ -4466,6 +4473,20 @@ def rocm_sparse_attn_prefill_fp8_dots_preferred(
     return programs >= _GFX942_FP8_DOTS_PREFILL_MIN_PROGRAMS
 
 
+def _sparse_prefill_fp8_dots_tile(
+    num_queries: int, num_heads: int
+) -> tuple[int, int, int]:
+    """(BLOCK_H, num_warps, waves_per_eu) of a `rocm_sparse_attn_prefill_fp8_dots`
+    call. Depends on the shapes only, so a captured graph takes the same tile.
+    """
+    wide = num_queries >= _GFX942_FP8_DOTS_WIDE_TILE_MIN_QUERIES
+    if wide and num_heads > 32:
+        return 64, 4, 2
+    if wide and num_heads > 16:
+        return 32, 2, 1
+    return _SPARSE_PREFILL_FP8_DOTS_BLOCK_H, 2, 2
+
+
 def rocm_sparse_attn_prefill_fp8_dots(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -4477,13 +4498,14 @@ def rocm_sparse_attn_prefill_fp8_dots(
 ) -> None:
     """Rope-free sparse attention over a per-tensor fp8 KV cache, with fp8 dots.
 
-    The grid is one program per query row and 16-head block, with no split
-    over the KV slots, so it suits prefill-sized calls; see
-    `rocm_sparse_attn_prefill_fp8_dots_preferred`.
+    The grid is one program per query row and head tile, with no split over
+    the KV slots, so it suits prefill-sized calls; see
+    `rocm_sparse_attn_prefill_fp8_dots_preferred`. The tile is 16 heads, or
+    wider for more local heads; see `_sparse_prefill_fp8_dots_tile`.
 
     Args:
         q: Queries laid out as `[sq, h, d]`, in the model dtype. The kernel
-            quantizes them itself, one scale per row and head block.
+            quantizes them itself, one scale per row and head tile.
         kv: KV cache rows laid out as `[skv, d]`, fp8 in the platform's encoding.
         indices: Flattened per-query KV slots. Every slot must be a row of `kv`.
         indptr: Segment offsets into `indices`, `[sq + 1]`.
@@ -4505,7 +4527,9 @@ def rocm_sparse_attn_prefill_fp8_dots(
     assert indptr.numel() == num_queries + 1, (
         f"expected indptr shape [{num_queries + 1}], got {indptr.shape}"
     )
-    block_h = _SPARSE_PREFILL_FP8_DOTS_BLOCK_H
+    block_h, num_warps, waves_per_eu = _sparse_prefill_fp8_dots_tile(
+        num_queries, num_heads
+    )
     _sparse_attn_prefill_fp8_dots_kernel[
         (num_queries, triton.cdiv(num_heads, block_h))
     ](
@@ -4524,14 +4548,17 @@ def rocm_sparse_attn_prefill_fp8_dots(
         float(scale),
         BLOCK_H=block_h,
         BLOCK_D=head_dim,
-        # Two 16-key columns of the fp8 matrix core, one per warp.
+        # Two 16-key columns of the fp8 matrix core.
         BLOCK_K=32,
         FP8_MAX=240.0 if current_platform.is_fp8_fnuz() else 448.0,
         P_SCALE=128.0,
         EVEN_H=num_heads % block_h == 0,
-        num_warps=2,
+        num_warps=num_warps,
         num_stages=1,
-        waves_per_eu=2,
+        waves_per_eu=waves_per_eu,
+        # Triton's own pick (0) from 32 rows is the 32x32 matrix core, which is
+        # 1.2x slower for the 32-head tile and 3x for the 64-head one.
+        matrix_instr_nonkdim=16 if block_h > 16 else 0,
     )
 
 

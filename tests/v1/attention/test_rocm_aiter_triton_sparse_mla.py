@@ -232,13 +232,28 @@ def test_forward_mqa_prepares_triton_sparse_mla_inputs(
     assert lse is None
 
 
-@pytest.mark.parametrize("num_heads", [16, 24], ids=["tp4", "uneven_head_block"])
+@pytest.mark.parametrize(
+    ("num_heads", "repeats", "block_h"),
+    [
+        pytest.param(16, 1, 16, id="tp4"),
+        pytest.param(24, 1, 16, id="uneven_head_block"),
+        pytest.param(16, 32, 16, id="tp4_prefill"),
+        pytest.param(24, 32, 32, id="uneven_32_head_tile"),
+        pytest.param(32, 32, 32, id="tp2_prefill"),
+        pytest.param(64, 32, 64, id="tp1_prefill"),
+        pytest.param(96, 32, 64, id="two_64_head_tiles"),
+    ],
+)
 @torch.inference_mode()
-def test_sparse_attn_prefill_fp8_dots_matches_reference(num_heads: int) -> None:
+def test_sparse_attn_prefill_fp8_dots_matches_reference(
+    num_heads: int, repeats: int, block_h: int
+) -> None:
     """The fp8-dots prefill kernel against float32 attention over what the
-    cache holds: ragged rows, a row without keys, a cache scale."""
+    cache holds: ragged rows, a row without keys, a cache scale. From 256
+    query rows a call with more than 16 heads runs a 32- or 64-head tile."""
     from vllm.platforms.rocm import on_gfx942
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        _sparse_prefill_fp8_dots_tile,
         rocm_sparse_attn_prefill_fp8_dots,
     )
 
@@ -247,7 +262,8 @@ def test_sparse_attn_prefill_fp8_dots_matches_reference(num_heads: int) -> None:
     device = torch.device("cuda")
     gen = torch.Generator().manual_seed(0)
     head_dim, num_kv, kv_scale = 512, 4096, 0.5
-    lens = [0, 1, 31, 32, 33, 100, 2048, 2048]
+    lens = [0, 1, 31, 32, 33, 100, 2048, 2048] * repeats
+    assert _sparse_prefill_fp8_dots_tile(len(lens), num_heads)[0] == block_h
     indptr = torch.tensor([0] + lens).cumsum(0).to(device, torch.int32)
     indices = torch.randint(num_kv, (sum(lens),), generator=gen).to(device, torch.int32)
     kv = torch.randn(num_kv, head_dim, generator=gen).clamp_(-3, 3) / kv_scale
