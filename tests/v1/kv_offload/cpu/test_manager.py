@@ -2040,10 +2040,11 @@ def test_request_finish_orders_lru_prefix_independent_of_store_completion(
 
 
 @pytest.mark.parametrize("finish_before_completion", [False, True])
-@pytest.mark.parametrize("local_chunks", [0, 3])
+@pytest.mark.parametrize("local_chunks,resumed", [(0, False), (3, False), (3, True)])
 def test_request_finish_orders_lru_prefix_independent_of_load_completion(
     finish_before_completion: bool,
     local_chunks: int,
+    resumed: bool,
 ):
     manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
     prefix = to_keys([1, 2, 3, 4])
@@ -2054,7 +2055,11 @@ def test_request_finish_orders_lru_prefix_independent_of_load_completion(
     manager.complete_store(prefix, seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     loaded = prefix[local_chunks:]
-    reuse_ctx = ReqContext("reuse", local_prefix_keys=prefix[:local_chunks])
+    if resumed:
+        manager.prepare_load(loaded, ReqContext("reuse"))
+        manager.complete_load(loaded, ReqContext("reuse"))
+    groups = [prefix[:local_chunks]] if local_chunks else []
+    reuse_ctx = ReqContext("reuse", local_prefix_groups=groups)
     manager.prepare_load(loaded, reuse_ctx)
     if finish_before_completion:
         manager.on_request_finished(reuse_ctx)
@@ -2071,6 +2076,31 @@ def test_request_finish_orders_lru_prefix_independent_of_load_completion(
     assert stats is not None
     demand = CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND
     assert stats.reduce()[f"{demand}_count"] == len(loaded)
+
+
+def test_mixed_hit_finish_skips_replaced_prefix():
+    """Finishing a reader must not refresh another request's pending write."""
+    manager = make_cpu_manager(num_chunks=2)
+    head, tail, other, new = to_keys([1, 2, 3, 4])
+    seed = ReqContext("seed")
+    trigger = StoreTrigger.ON_COMPUTE
+    manager.prepare_store([head, tail], seed, trigger=trigger)
+    manager.complete_store([head, tail], seed, trigger=trigger)
+    reader = ReqContext("reader", local_prefix_groups=[[head]])
+    manager.prepare_load([tail], reader)
+
+    # The pinned tail forces the prefix out and then back into the same slot.
+    writer = ReqContext("writer")
+    manager.prepare_store([other], writer, trigger=trigger)
+    manager.complete_store([other], writer, trigger=trigger)
+    manager.prepare_store([head], writer, trigger=trigger)
+    manager.on_request_finished(reader)
+    manager.complete_store([head], writer, trigger=trigger)
+    manager.complete_load([tail], reader)
+
+    result = manager.prepare_store([new], ReqContext("pressure"), trigger=trigger)
+    assert result is not None
+    assert result.evicted_keys == [head]
 
 
 def test_late_old_completion_does_not_override_newer_request_recency():

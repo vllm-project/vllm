@@ -257,7 +257,7 @@ class CPUOffloadingManager(OffloadingManager):
         keys: Iterable[OffloadKey],
         req_context: ReqContext,
         inserted_keys: Iterable[OffloadKey] = (),
-        reused_keys: Iterable[OffloadKey] = (),
+        reused_keys: Collection[OffloadKey] = (),
     ) -> None:
         state = self._get_request_cache_access(req_context)
         new_keys = []
@@ -268,7 +268,8 @@ class CPUOffloadingManager(OffloadingManager):
             state.key_groups.setdefault(group_idx, []).append(key)
             state.seen_keys.add(key)
             new_keys.append(key)
-        if new_keys:
+        # A resumed load may have a new local prefix but an already seen tail.
+        if new_keys or (req_context.local_prefix_groups and reused_keys):
             self._policy.on_request_access(new_keys, req_context)
         state.inserted_keys.update(inserted_keys)
         # Re-reading a chunk inserted by this request is an internal transfer

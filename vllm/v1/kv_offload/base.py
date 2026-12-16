@@ -112,8 +112,8 @@ class ReqContext:
     num_prompt_tokens: int | None = None
     # Number of prompt and output tokens, excluding speculative tokens.
     num_tokens: int | None = None
-    # Complete local hits preceding a load, for cache recency only.
-    local_prefix_keys: Sequence[OffloadKey] = field(
+    # Complete local hits in each group's load window, for cache recency only.
+    local_prefix_groups: Sequence[Sequence[OffloadKey]] = field(
         default=(), kw_only=True, repr=False, compare=False
     )
     # End-token position for each key in this request, so managers can recover

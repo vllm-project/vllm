@@ -9,11 +9,10 @@ from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 
 def order_request_keys(
     key_groups: Sequence[Sequence[OffloadKey]], req_context: ReqContext
-) -> list[OffloadKey]:
+) -> Sequence[OffloadKey]:
     """Return one head-to-tail order across all KV cache groups."""
-    # The manager already orders each group before policy finalization.
     if len(key_groups) == 1:
-        return list(key_groups[0])
+        return key_groups[0]
     keys = [key for group in key_groups for key in group]
     positions = {
         key: position
@@ -112,6 +111,8 @@ class CachePolicy(ABC):
     ) -> None:
         """Observe first accesses without allocating new chunks.
 
+        On resume, the local prefix can change even when all loaded keys
+        were already observed and `keys` is empty.
         Keys first observed here may not yet be resident. This hook can
         maintain prefix order during a request without committing the
         frequency access handled by `on_request_finished`.

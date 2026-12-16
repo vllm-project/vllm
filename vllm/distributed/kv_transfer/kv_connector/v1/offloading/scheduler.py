@@ -4,7 +4,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 
 from vllm.config import VllmConfig
@@ -1207,13 +1207,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for group_config, group_state in zip(
             self.config.kv_group_configs, req_status.group_states
         ):
-            start_chunk_idx = local_tokens // group_config.tokens_per_chunk
-            # Device blocks are not allocated yet: sparse groups load only
-            # their window.
-            window = group_config.load_window_size_in_chunks(num_cached_tokens)
-            if window is not None:
-                num_chunks = cdiv(num_cached_tokens, group_config.tokens_per_chunk)
-                start_chunk_idx = max(start_chunk_idx, num_chunks - window)
+            start_chunk_idx = max(
+                local_tokens // group_config.tokens_per_chunk,
+                group_config.load_window_start(num_cached_tokens),
+            )
             keys.extend(
                 self._group_load_keys(
                     req_status,
@@ -1392,6 +1389,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             assert partial_tail_boundary == num_cached_tokens
 
         keys_to_load: list[OffloadKey] = []
+        local_prefix_groups: list[Sequence[OffloadKey]] = []
+        chunk_level = req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL
         req_status.load_key_ranges.clear()
         dst_block_ids: list[int] = []
         # per group
@@ -1404,6 +1403,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
             tokens_per_block = group_config.tokens_per_block
             tokens_per_chunk = group_config.tokens_per_chunk
             num_gpu_blocks = cdiv(num_cached_tokens, tokens_per_block)
+
+            # Chunk-level stores skip the local part of each group's hit window.
+            if num_locally_computed_tokens and chunk_level:
+                start = group_config.load_window_start(num_cached_tokens)
+                end = num_locally_computed_tokens // tokens_per_chunk
+                if start < end:
+                    local_prefix_groups.append(group_state.offload_keys[start:end])
 
             assert len(group_blocks) >= num_gpu_blocks
             # ``load_start_gpu_block_idx``: the index in ``group_blocks`` where the
@@ -1473,19 +1479,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for handler in self._store_handlers.values():
             handler.on_load_scheduled(req_status, num_cached_tokens)
 
-        ctx = req_status.make_req_context()
-        # Chunk-level stores skip the local prefix once a tail load is accepted.
-        if (
-            num_locally_computed_tokens
-            and req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL
-            and len(req_status.group_states) == 1
-            and self._full_attention_groups
-        ):
-            group = self.config.kv_group_configs[0]
-            count = num_locally_computed_tokens // group.tokens_per_chunk
-            prefix = req_status.group_states[0].offload_keys[:count]
-            ctx = replace(ctx, local_prefix_keys=prefix)
-        src_spec = self.manager.prepare_load(keys_to_load, ctx)
+        src_spec = self.manager.prepare_load(
+            keys_to_load,
+            req_status.make_req_context(local_prefix_groups=local_prefix_groups),
+        )
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )

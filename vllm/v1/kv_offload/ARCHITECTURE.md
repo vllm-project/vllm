@@ -74,8 +74,9 @@ Native offload core
    record. `ReqContext` is the frozen manager-facing context the adapter builds
    for each call: token counts (fixed once the request finishes), transfer
    params, hints, the session id, the tier filter, and key positions.
-   On mixed loads, `local_prefix_keys` identifies complete local hits that
-   the eviction policy can refresh independently of the transfer.
+   On mixed loads, `local_prefix_groups` carries the complete local chunks
+   inside each group's hit window. The eviction policy can refresh those
+   entries independently of the transfer.
    `RequestOffloadingContext` is the manager's `on_new_request` return: the
    offload policy it applies to that request, not stored state. Managers and
    tiers key their own per-request state by `req_id`.
