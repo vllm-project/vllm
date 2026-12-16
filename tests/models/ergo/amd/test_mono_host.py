@@ -123,6 +123,9 @@ def refusals(monkeypatch):
         {},
         {"tensor_parallel_size": 4},
         {"cudagraph_mode": CUDAGraphMode.FULL_DECODE_ONLY},
+        # the routed experts TP-sharded in the layers
+        {"enable_expert_parallel": False},
+        {"enable_expert_parallel": False, "tensor_parallel_size": 4},
     ],
 )
 def test_the_recipe_is_served(refusals, over):
@@ -275,19 +278,23 @@ def test_weight_reload_is_refused():
 # ---------------------------------------------------------------- weights
 
 
-def _weights(rank=0, tp=8, **over):
-    """One MoE layer's weights as the recipe loads them (meta tensors)."""
+def _weights(rank=0, tp=8, tp_experts=False, **over):
+    """One MoE layer's weights as the recipe loads them (meta tensors), the
+    routed experts expert-parallel or, with `tp_experts`, TP-sharded."""
     from vllm.models.ergo.amd.moe import ErgoAiterMxfp4Experts, ErgoMoE
 
     meta = dict(device="meta")
     local = L.local(tp)
     expert_map = [-1] * L.EXPERTS
     expert_map[rank * local : (rank + 1) * local] = range(local)
+    if tp_experts:
+        expert_map = None
     t = lambda *shape, dtype=torch.bfloat16: torch.empty(*shape, dtype=dtype, **meta)  # noqa: E731
     experts = ErgoAiterMxfp4Experts.__new__(ErgoAiterMxfp4Experts)
     experts.quant_config = SimpleNamespace(w1_scale=t(1), w2_scale=t(1))
+    expert_map = over.pop("expert_map", expert_map)
     routed = SimpleNamespace(
-        _expert_map=torch.tensor(over.pop("expert_map", expert_map)),
+        _expert_map=None if expert_map is None else torch.tensor(expert_map),
         quant_method=SimpleNamespace(
             moe_kernel=SimpleNamespace(fused_experts=over.pop("experts", experts))
         ),
@@ -297,6 +304,8 @@ def _weights(rank=0, tp=8, **over):
     )
     moe = ErgoMoE.__new__(ErgoMoE)
     torch.nn.Module.__init__(moe)
+    moe.tp_experts = tp_experts
+    moe.hsplit = over.pop("hsplit", tp_experts)
     moe.experts = SimpleNamespace(routed_experts=routed)
     moe.gate = SimpleNamespace(weight=t(1))
     moe.router_bias = t(1)
@@ -327,8 +336,14 @@ def weight_refusals(monkeypatch):
 
 
 @pytest.mark.parametrize("rank, tp", [(0, 8), (5, 8), (3, 4)])
-def test_the_recipes_weights_are_taken(weight_refusals, rank, tp):
-    assert weight_refusals(rank, tp) == []
+@pytest.mark.parametrize("tp_experts", [False, True])
+def test_the_recipes_weights_are_taken(weight_refusals, rank, tp, tp_experts):
+    assert weight_refusals(rank, tp, tp_experts=tp_experts) == []
+
+
+def test_tp_experts_need_the_output_sharded_down_projection(weight_refusals):
+    got = weight_refusals(tp_experts=True, hsplit=False)
+    assert len(got) == 1 and "output-sharded down projection" in got[0], got
 
 
 def test_mxfp8_shared_expert_weights_are_taken(weight_refusals):

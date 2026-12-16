@@ -120,8 +120,8 @@ def config_refusals(vllm_config) -> list[str]:
     pc = vllm_config.parallel_config
     hf = vllm_config.model_config.hf_config
     reasons = _device_refusals()
-    if pc.tensor_parallel_size not in L.SUPPORTED_TPS or not pc.enable_expert_parallel:
-        reasons.append(f"needs TP in {L.SUPPORTED_TPS} with expert parallelism")
+    if pc.tensor_parallel_size not in L.SUPPORTED_TPS:
+        reasons.append(f"needs TP in {L.SUPPORTED_TPS}")
     if pc.pipeline_parallel_size != 1 or pc.data_parallel_size != 1:
         reasons.append("no pipeline or data parallelism")
     if pc.enable_eplb or pc.use_sequence_parallel_moe:
@@ -152,7 +152,11 @@ def config_refusals(vllm_config) -> list[str]:
             "is not tested with a single graph routine (cudagraph_mode=FULL); "
             "use FULL_AND_PIECEWISE or FULL_DECODE_ONLY"
         )
-    if vllm_config.kernel_config.monokernel_tp_experts and pc.tensor_parallel_size < 8:
+    if (
+        vllm_config.kernel_config.monokernel_tp_experts
+        and pc.enable_expert_parallel
+        and pc.tensor_parallel_size < 8
+    ):
         # the copy is the routed experts' size over the TP size, as large as the
         # expert-parallel weights themselves
         reasons.append(
@@ -307,6 +311,10 @@ def _bf16_weight(linear) -> torch.Tensor:
 
 
 def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
+    """Why the layers' weights cannot be read as they are. Expert-parallel:
+    this rank's `local` whole experts, in rank order. Tensor-parallel: every
+    expert's w1 rows `r I / tp ..` and w2 rows `r H / tp ..` (the output-sharded
+    down projection), which the TP-sharded build (`stages.tpx`) reads."""
     from ..moe import ErgoAiterMxfp4Experts, ErgoMoE
     from . import layout as L
 
@@ -319,7 +327,12 @@ def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
             continue
         slots = moe.experts.routed_experts._expert_map
         first = rank * local
-        if slots is None or slots.tolist() != (
+        if moe.tp_experts:
+            if not moe.hsplit:
+                reasons.append(
+                    f"layer {i}: TP experts need the output-sharded down projection"
+                )
+        elif slots is None or slots.tolist() != (
             [-1] * first + list(range(local)) + [-1] * (len(slots) - first - local)
         ):
             reasons.append(f"layer {i}: experts not contiguous by rank")
@@ -329,6 +342,7 @@ def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
             reasons.append(f"layer {i}: {err}")
             break
         experts = moe.experts.routed_experts.quant_method.moe_kernel.fused_experts
+        # EP: `local` whole experts; TP: 1 / tp of every expert, as many bytes
         if (
             not isinstance(experts, ErgoAiterMxfp4Experts)
             or t["w13"].numel() != local * L.w1_expert_bytes()
@@ -404,6 +418,9 @@ class ErgoMono:
         tp = get_tp_group()
         self.tp_size = tp.world_size
         self.kvh = L.kvh(self.tp_size)
+        # the routed experts TP-sharded in the layers themselves (no EP): every
+        # launch is a TP-sharded build on them
+        self.tp_experts = not vllm_config.parallel_config.enable_expert_parallel
         mx = _shared_mxfp8(model, vllm_config)
         self.mx = next(iter(mx), (False, False))
         reasons = _weight_refusals(model, self.tp_size, self.mx)
@@ -455,20 +472,16 @@ class ErgoMono:
             )
         eps = model.layers[0].post_attention_norm.variance_epsilon
         kv_bs = vllm_config.cache_config.block_size
-        # TP-sharded routed experts (`KernelConfig.monokernel_tp_experts`) at
-        # every width they are built for
-        tpx = (
-            {s for s in self.widths if s <= L.TPX_MAX_TOKENS}
-            if vllm_config.kernel_config.monokernel_tp_experts
-            else set()
-        )
+        # TP-sharded routed experts: the layers' own without EP, else a copy
+        # (`KernelConfig.monokernel_tp_experts`)
+        tpx = self.tp_experts or vllm_config.kernel_config.monokernel_tp_experts
         self.keys = {
             s: LayerBuild(
                 tokens=s,
                 tp=self.tp_size,
                 kv_block_size=kv_bs,
                 eps=eps,
-                tpx=s in tpx,
+                tpx=tpx,
                 shared_up_mxfp8=self.mx[0],
                 shared_down_mxfp8=self.mx[1],
                 wo_packed=self.packed[0],
@@ -504,13 +517,12 @@ class ErgoMono:
                     if m:
                         t[name] = pack_mxfp8(_bf16_weight(lin))
         self.tpx_tensors = {
-            i: _tpx_tensors(t, self.tp_size) if tpx else {}
+            i: _tpx_tensors(t, self.tp_size) if tpx and not self.tp_experts else {}
             for i, t in self.tensors.items()
         }
         if tpx:
             logger.info(
-                "Ergo monokernel: TP-sharded experts at widths %s, %.1f GiB",
-                sorted(tpx),
+                "Ergo monokernel: TP-sharded experts, %.1f GiB copied",
                 sum(v.nbytes for t in self.tpx_tensors.values() for v in t.values())
                 / 2**30,
             )
@@ -540,10 +552,12 @@ class ErgoMono:
         for i in self.tensors:
             model.layers[i].mono = self
         logger.info_once(
-            "Ergo monokernel: %d MoE layers, widths %s, packed wo / wqkv %s / %s",
+            "Ergo monokernel: %d MoE layers, widths %s, packed wo / wqkv %s / %s, "
+            "%s routed experts",
             len(self.tensors),
             ", ".join(map(str, self.widths)),
             *self.packed,
+            "TP-sharded" if self.tp_experts else "expert-parallel",
         )
 
     def serves(self, num_tokens: int) -> bool:

@@ -4,7 +4,8 @@
 `mono_reference` (the dense layer 0, MoE layers 1-3) on random real-shape
 weights at TP8 on CDNA4, served by `vllm_runner` with `--monokernel` on and
 off, FULL decode CUDA graphs, the recipe's KV cache (fp8, the sliding-window
-layers bf16). Greedy decodes of the same prompts must agree.
+layers bf16), with and without expert parallelism. Greedy decodes of the same
+prompts must agree.
 
 `test_mono_layers.py` checks one step of `ErgoModel.forward` against the stock
 layers; this runs what the engine runs around it: the model state, the
@@ -37,12 +38,14 @@ class RandomWeightLoader(DummyModelLoader):
     leave the MXFP4 scales at random E8M0 codes."""
 
     def load_weights(self, model, model_config) -> None:
+        from vllm.config import get_current_vllm_config
         from vllm.distributed import get_tensor_model_parallel_rank
 
         super().load_weights(model, model_config)
         rank = get_tensor_model_parallel_rank()
+        ep = get_current_vllm_config().parallel_config.enable_expert_parallel
         for name, p in model.named_parameters():
-            M._fill(name, p.data, rank)
+            M._fill(name, p.data, rank, ep)
 
 
 class MonoProbe:
@@ -56,7 +59,7 @@ class MonoProbe:
         return {"widths": list(mono.widths), "epoch": int(mono.epoch[0])}
 
 
-def _decode(vllm_runner, model_dir, mono: bool, batches):
+def _decode(vllm_runner, model_dir, mono: bool, batches, ep: bool):
     """Greedy decodes of each batch of prompts on one engine -> (each batch's
     outputs, each rank's launch epoch moved by each batch: None without the
     launch)."""
@@ -66,7 +69,7 @@ def _decode(vllm_runner, model_dir, mono: bool, batches):
     with vllm_runner(
         str(model_dir),
         tensor_parallel_size=TP,
-        enable_expert_parallel=True,
+        enable_expert_parallel=ep,
         load_format=LOAD_FORMAT,
         skip_tokenizer_init=True,
         worker_extension_cls=f"{__name__}.MonoProbe",
@@ -115,7 +118,8 @@ def _decode(vllm_runner, model_dir, mono: bool, batches):
 
 
 @pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
-def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path):
+@pytest.mark.parametrize("ep", [True, False], ids=["ep", "tp"])
+def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path, ep):
     """One request whose prompt fits a served width (its prefill is not a FULL
     capture and must run the stock layers), then a batch of 8."""
     if torch.accelerator.device_count() < TP:
@@ -133,8 +137,8 @@ def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path):
             for n in torch.randint(100, 600, (8,), generator=g).tolist()
         ],
     ]
-    on, moved_on = _decode(vllm_runner, tmp_path, True, batches)
-    off, moved_off = _decode(vllm_runner, tmp_path, False, batches)
+    on, moved_on = _decode(vllm_runner, tmp_path, True, batches, ep)
+    off, moved_off = _decode(vllm_runner, tmp_path, False, batches, ep)
 
     # every rank built the launch for the captured decode widths and ran it at
     # each decode step of each batch (the epoch moves once a step, in the graph)
