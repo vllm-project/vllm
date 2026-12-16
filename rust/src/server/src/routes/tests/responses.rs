@@ -2165,15 +2165,17 @@ async fn scored_responses_app(
 ) -> (axum::Router, MockEngineTask) {
     scored_responses_app_with(
         FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B"),
+        ApiServerOptions::default(),
         chunks,
         engine_logprobs,
     )
     .await
 }
 
-/// [`scored_responses_app`] serving `backend`.
+/// [`scored_responses_app`] serving `backend` under `options`.
 async fn scored_responses_app_with(
     backend: FakeChatBackend,
+    options: ApiServerOptions,
     chunks: Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>,
     engine_logprobs: Option<i32>,
 ) -> (axum::Router, MockEngineTask) {
@@ -2190,10 +2192,10 @@ async fn scored_responses_app_with(
     )
     .await;
     (
-        build_router(Arc::new(AppState::new(
-            vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
-            chat,
-        ))),
+        build_router(Arc::new(
+            AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                .with_api_server_options(options),
+        )),
         engine_task,
     )
 }
@@ -2487,7 +2489,8 @@ async fn responses_output_text_logprobs_follow_the_first_byte_of_a_split_token()
                 ..FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")
             };
             let (app, engine_task) =
-                scored_responses_app_with(backend, chunks.clone(), Some(1)).await;
+                scored_responses_app_with(backend, Default::default(), chunks.clone(), Some(1))
+                    .await;
             let payloads = responses_payloads(
                 &app,
                 json!({
@@ -2512,6 +2515,47 @@ async fn responses_output_text_logprobs_follow_the_first_byte_of_a_split_token()
             assert_eq!(part["logprobs"].as_array().unwrap(), &expected, "{case}");
         }
     }
+}
+
+/// `--return-tokens-as-token-ids` labels the sampled token and every candidate
+/// `token_id:{id}` and leaves their bytes alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_output_text_logprob_tokens_follow_return_tokens_as_token_ids() {
+    let chunks = vec![
+        (vec![u32::from(b'A')], None),
+        (vec![u32::from(b'!')], Some(EngineCoreFinishReason::Stop)),
+    ];
+    let options = ApiServerOptions {
+        default_return_tokens_as_token_ids: true,
+        ..Default::default()
+    };
+    let backend = FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B");
+    let (app, engine_task) = scored_responses_app_with(backend, options, chunks, Some(2)).await;
+    let payloads = responses_payloads(
+        &app,
+        json!({
+            "input": "hello",
+            "include": ["message.output_text.logprobs"],
+            "top_logprobs": 2,
+        }),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+    let part = message_part(&payloads[0]);
+    assert_eq!(part["text"], "A");
+    assert_eq!(
+        part["logprobs"],
+        json!([{
+            "token": "token_id:65",
+            "bytes": [b'A'],
+            "logprob": sampled_logprob(0),
+            "top_logprobs": [
+                {"token": "token_id:90", "bytes": [b'Z'], "logprob": -0.5},
+                {"token": "token_id:65", "bytes": [b'A'], "logprob": sampled_logprob(0)},
+            ],
+        }])
+    );
 }
 
 /// Rows report each token's raw bytes, not the UTF-8 of its label: the three

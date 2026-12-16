@@ -18,14 +18,14 @@ use uuid::Uuid;
 use vllm_chat::{
     AssistantBlockKind, AssistantContentBlock, AssistantToolCall, ChatEvent, FinishReason,
 };
-use vllm_text::DecodedPositionLogprobs;
+use vllm_text::{DecodedPositionLogprobs, DecodedTokenLogprob};
 
 use super::tools::{ResponsesToolNames, ToolIdentity};
 use super::types::{
     AssistantRole, ResponseItemStatus, ResponseLogprob, ResponseOutputContentPart,
     ResponseOutputItem, ResponseTopLogprob, ResponsesResponse, TextPart, ToolSearchExecution,
 };
-use crate::routes::openai::utils::logprobs::clamp_logprob;
+use crate::routes::openai::utils::logprobs::{clamp_logprob, format_token};
 
 /// One Responses API SSE event payload.
 ///
@@ -178,9 +178,9 @@ pub(crate) struct OutputItemStreamer {
     current: Option<OpenItem>,
     /// Whether reasoning items appear in the stream and final output.
     include_reasoning: bool,
-    /// The ranked candidates per row of the answer's `output_text` parts,
-    /// when the request selects their logprobs.
-    output_text_top_logprobs: Option<usize>,
+    /// How the answer's `output_text` parts report their rows, when the
+    /// request selects their logprobs.
+    output_text_logprobs: Option<OutputTextLogprobs>,
     /// Reports calls of flat namespaced tool names with their namespace.
     tool_names: ResponsesToolNames,
     /// Items completed so far, in output order.
@@ -189,6 +189,15 @@ pub(crate) struct OutputItemStreamer {
     /// event: its status is unknown until another item starts or generation
     /// ends.
     last_item_done_pending: bool,
+}
+
+/// How the logprob rows of an `output_text` part are reported.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OutputTextLogprobs {
+    /// The ranked candidates per row.
+    pub top_logprobs: usize,
+    /// Label each token `token_id:{id}` (`--return-tokens-as-token-ids`).
+    pub return_tokens_as_token_ids: bool,
 }
 
 /// The currently streamed assistant output item.
@@ -220,13 +229,13 @@ enum OpenItem {
 impl OutputItemStreamer {
     pub(crate) fn new(
         include_reasoning: bool,
-        output_text_top_logprobs: Option<usize>,
+        output_text_logprobs: Option<OutputTextLogprobs>,
         tool_names: ResponsesToolNames,
     ) -> Self {
         Self {
             current: None,
             include_reasoning,
-            output_text_top_logprobs,
+            output_text_logprobs,
             tool_names,
             completed_items: Vec::new(),
             last_item_done_pending: false,
@@ -467,10 +476,8 @@ impl OutputItemStreamer {
         delta: String,
         rows: &[DecodedPositionLogprobs],
     ) -> ResponseStreamEvent {
-        let rows: Vec<_> = match self.output_text_top_logprobs {
-            Some(top_logprobs) => {
-                rows.iter().filter_map(|row| response_logprob(row, top_logprobs)).collect()
-            }
+        let rows: Vec<_> = match self.output_text_logprobs {
+            Some(options) => rows.iter().filter_map(|row| response_logprob(row, options)).collect(),
             None => Vec::new(),
         };
         let Some(OpenItem::Message {
@@ -688,21 +695,26 @@ fn tool_search_arguments(arguments: &str) -> Value {
 }
 
 /// Format one sampled row as an `output_text` logprob with up to
-/// `top_logprobs` ranked candidates.
+/// `top_logprobs` ranked candidates, labeled as `options` asks.
 ///
 /// The row holds the sampled token, then the engine's candidates in rank
 /// order, so the sampled token is listed as a candidate only if it ranks.
-fn response_logprob(row: &DecodedPositionLogprobs, top_logprobs: usize) -> Option<ResponseLogprob> {
+fn response_logprob(
+    row: &DecodedPositionLogprobs,
+    options: OutputTextLogprobs,
+) -> Option<ResponseLogprob> {
     let (sampled, candidates) = row.entries.split_first()?;
+    let token =
+        |entry: &DecodedTokenLogprob| format_token(entry, options.return_tokens_as_token_ids);
     Some(ResponseLogprob {
-        token: sampled.token.clone(),
+        token: token(sampled),
         bytes: sampled.bytes.clone(),
         logprob: clamp_logprob(sampled.logprob),
         top_logprobs: candidates
             .iter()
-            .take(top_logprobs)
+            .take(options.top_logprobs)
             .map(|candidate| ResponseTopLogprob {
-                token: candidate.token.clone(),
+                token: token(candidate),
                 bytes: candidate.bytes.clone(),
                 logprob: clamp_logprob(candidate.logprob),
             })

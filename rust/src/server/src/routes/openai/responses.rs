@@ -37,7 +37,9 @@ use vllm_llm::RequestTimestamps;
 
 pub(crate) use self::convert::prepare_responses_request;
 use self::convert::{build_response, build_usage};
-use self::streaming::{OutputItemStreamer, ResponseStreamEvent, SequencedEvent};
+use self::streaming::{
+    OutputItemStreamer, OutputTextLogprobs, ResponseStreamEvent, SequencedEvent,
+};
 use self::types::{
     IncompleteDetails, ResponseError, ResponseItemStatus, ResponseOutputItem, ResponsesRequest,
     ResponsesResponse,
@@ -98,7 +100,10 @@ pub async fn create_responses(
 
     let items = OutputItemStreamer::new(
         prepared.include_reasoning,
-        prepared.output_text_top_logprobs,
+        prepared.output_text_top_logprobs.map(|top_logprobs| OutputTextLogprobs {
+            top_logprobs,
+            return_tokens_as_token_ids: api_server_options.default_return_tokens_as_token_ids,
+        }),
         prepared.tool_names,
     );
     if stream_requested {
