@@ -37,6 +37,7 @@ def _hybrid_scheduler_config(
     attn_block_size: int,
     mamba_block_size: int,
     dcp: int,
+    num_speculative_tokens: int = 0,
 ) -> SchedulerOffloadConfig:
     vllm_config = _make_vllm_config(
         extra_config={"offload_prompt_only": False},
@@ -45,6 +46,7 @@ def _hybrid_scheduler_config(
     )
     vllm_config.cache_config.block_size = attn_block_size
     vllm_config.cache_config.prefix_cache_retention_interval = 0
+    vllm_config.num_hash_lookahead_tokens = num_speculative_tokens
     mamba_spec = MambaSpec(
         block_size=mamba_block_size,
         shapes=((1, 1),),
@@ -55,7 +57,10 @@ def _hybrid_scheduler_config(
         ["mamba_layer"],
         mamba_spec,
         MambaManager,
-        MambaManager.config(enable_prefix_caching=True),
+        MambaManager.config(
+            enable_prefix_caching=True,
+            num_speculative_blocks=1 if num_speculative_tokens else 0,
+        ),
     )
     kv_cache_config.kv_cache_groups[0] = make_kv_cache_group(
         ["full_layer"],
@@ -73,13 +78,15 @@ def _hybrid_scheduler_config(
     )
 
 
-def _finish_request(request, *, computed_tokens: int, tokens_per_hash: int) -> None:
+def _finish_request(
+    request, *, computed_tokens: int, tokens_per_hash: int, lookahead: int = 0
+) -> None:
     while len(request.all_token_ids) < computed_tokens:
         request.append_output_token_ids(1)
     request.num_computed_tokens = computed_tokens
     request.block_hashes = [
         BlockHash(bytes(f"h{i}", "ascii"))
-        for i in range(computed_tokens // tokens_per_hash)
+        for i in range(max(0, computed_tokens - lookahead) // tokens_per_hash)
     ]
 
 
@@ -93,22 +100,29 @@ def _req_status(config: SchedulerOffloadConfig, request) -> RequestOffloadState:
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    ("block_size", "dcp", "prompt_tokens", "computed_tokens", "in_flight", "boundary"),
+    "block_size,dcp,prompt_tokens,computed_tokens,in_flight,lookahead,boundary",
     [
-        (16, 1, 48, 107, 0, 96),
+        (16, 1, 48, 107, 0, 0, 96),
         # The common boundary is a multiple of 768 even with 384-token states.
-        (384, 2, 48, 2784, 0, 2304),
+        (384, 2, 48, 2784, 0, 0, 2304),
         # The state at 112 is still in flight.
-        (16, 1, 48, 112, 5, 96),
+        (16, 1, 48, 112, 5, 0, 96),
         # No completed boundary beyond the prompt.
-        (16, 1, 112, 115, 0, None),
+        (16, 1, 112, 115, 0, 0, None),
+        # Async MTP confirms 107 tokens, enough to hash the state at 96.
+        (16, 1, 48, 112, 5, 1, 96),
+        # At exactly 96, lookahead leaves the last block unhashed.
+        (16, 1, 48, 96, 0, 1, None),
     ],
 )
 def test_collect_finished_decode_states(
-    block_size, dcp, prompt_tokens, computed_tokens, in_flight, boundary
+    block_size, dcp, prompt_tokens, computed_tokens, in_flight, lookahead, boundary
 ):
     config = _hybrid_scheduler_config(
-        attn_block_size=block_size, mamba_block_size=block_size, dcp=dcp
+        attn_block_size=block_size,
+        mamba_block_size=block_size,
+        dcp=dcp,
+        num_speculative_tokens=lookahead,
     )
     request = create_request(
         num_tokens=prompt_tokens, block_size=config.tokens_per_hash
@@ -117,6 +131,7 @@ def test_collect_finished_decode_states(
         request,
         computed_tokens=computed_tokens,
         tokens_per_hash=config.tokens_per_hash,
+        lookahead=lookahead,
     )
     request.status = RequestStatus.FINISHED_STOPPED
     request.num_in_flight_tokens = in_flight
