@@ -26,7 +26,9 @@ from vllm.model_executor.layers.quantization.utils.humming.priority import (
 )
 from vllm.model_executor.layers.quantization.utils.humming.schema import (
     check_and_fallback_input_schema,
+    humming_executed_input_quant_key,
     humming_is_layer_skipped,
+    humming_moe_input_schema,
     humming_update_schema_hadamard_block_size,
     input_schema_to_quant_key,
     quant_key_to_input_schema,
@@ -36,10 +38,12 @@ from vllm.model_executor.layers.quantization.utils.humming.schema import (
 
 __all__ = [
     "check_and_fallback_input_schema",
+    "humming_executed_input_quant_key",
     "get_humming_activation",
     "HummingMoEQuantConfig",
     "get_humming_moe_quant_config",
     "humming_is_layer_skipped",
+    "humming_moe_input_schema",
     "humming_update_schema_hadamard_block_size",
     "make_humming_moe_quant_config",
     "apply_humming_linear",

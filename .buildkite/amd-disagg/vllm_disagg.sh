@@ -31,7 +31,8 @@
 #      NODE_RANK=1 bash vllm_disagg.sh decode
 #      bash vllm_disagg.sh bench
 #
-# Cluster config: cluster.sh (sourced). Model flags: models.yaml.
+# Cluster config: cluster.sh, or the file named by CLUSTER_ENV_IN or CLUSTER_ENV
+# (CLUSTER_ENV_IN wins if both are set); sourced. Model flags: models.yaml.
 # Parallelism: WIDE_EP_MODE=0 tp (independent TP servers) | 1 ep (DP+EP groups).
 # =============================================================================
 set -euo pipefail
@@ -65,10 +66,29 @@ parse_args() {
     done
 }
 
+# TP_SIZE is the TP degree of each TP-mode server, or of each DP rank in EP mode.
+# In EP mode DP_SIZE is the DP ranks per node and EP_SIZE = DP_SIZE x TP_SIZE the EP
+# ranks per node; give either, or neither for a full node. A role's server spans
+# its nodes, so its --data-parallel-size is DP_SIZE x that role's node count.
+resolve_parallel_sizes() {
+    if [[ "${PARALLEL_MODE}" == "tp" ]]; then
+        TP_SIZE="${TP_SIZE:-${GPUS_PER_NODE}}"
+        DP_SIZE=1
+        return
+    fi
+    TP_SIZE="${TP_SIZE:-1}"
+    DP_SIZE="${DP_SIZE:-$(( ${EP_SIZE:-${GPUS_PER_NODE}} / TP_SIZE ))}"
+    EP_SIZE="${EP_SIZE:-$(( DP_SIZE * TP_SIZE ))}"
+    (( EP_SIZE == DP_SIZE * TP_SIZE )) \
+        || die "EP_SIZE=${EP_SIZE} must equal DP_SIZE=${DP_SIZE} x TP_SIZE=${TP_SIZE}"
+    (( EP_SIZE <= GPUS_PER_NODE )) \
+        || die "EP_SIZE=${EP_SIZE} exceeds GPUS_PER_NODE=${GPUS_PER_NODE}"
+}
+
 # ----------------------------------------------------------------- load config
 # Sources cluster.sh and resolves WIDE_EP_MODE -> PARALLEL_MODE (tp|ep).
 load_config() {
-    CLUSTER_ENV="${CLUSTER_ENV:-${SCRIPT_DIR}/cluster.sh}"
+    CLUSTER_ENV="${CLUSTER_ENV_IN:-${CLUSTER_ENV:-${SCRIPT_DIR}/cluster.sh}}"
     [[ -f "${CLUSTER_ENV}" ]] || die "cluster env file not found: ${CLUSTER_ENV}"
     # shellcheck disable=SC1090
     source "${CLUSTER_ENV}"
@@ -84,6 +104,7 @@ load_config() {
         1) PARALLEL_MODE="ep" ;;
         *) die "WIDE_EP_MODE must be 0 (tp) or 1 (ep); got '${WIDE_EP_MODE}'" ;;
     esac
+    resolve_parallel_sizes
 
     # node-mode orchestration knobs
     RUN_AFTER_HEALTH="${RUN_AFTER_HEALTH:-accuracy}"     # bench | accuracy | none
@@ -192,7 +213,15 @@ run_accuracy() {
         log "lm_eval not found — installing ${ACCURACY_PIP_SPEC:-lm_eval[api]}"
         python3 -m pip install --no-cache-dir "${ACCURACY_PIP_SPEC:-lm_eval[api]}"
     fi
-    local base_url="http://127.0.0.1:${GATEWAY_PORT:-${PROXY_PORT}}/v1/completions"
+    # ACCURACY_CHAT=1 scores through the chat template, with the few-shot examples
+    # as prior turns, for models that answer only in that form; the reasoning they
+    # may emit first needs a larger generation budget.
+    local api="completions" lm_model="local-completions" chat=()
+    if [[ "${ACCURACY_CHAT:-0}" == 1 ]]; then
+        api="chat/completions" lm_model="local-chat-completions"
+        chat=(--apply_chat_template --fewshot_as_multiturn --gen_kwargs max_gen_toks=8192)
+    fi
+    local base_url="http://127.0.0.1:${GATEWAY_PORT:-${PROXY_PORT}}/v1/${api}"
     local ts; ts="$(date +%Y%m%d_%H%M%S)"
     local logf="${LOG_PATH}/accuracy_${MODEL_NAME}_${PARALLEL_MODE}_${ts}.log"
     local outdir="${LOG_PATH}/lm_eval_${MODEL_NAME}_${PARALLEL_MODE}_${ts}"
@@ -205,10 +234,10 @@ run_accuracy() {
       # Model weights are already served (loaded offline in a separate process);
       # allow the Hub only here so lm_eval can fetch the eval dataset (e.g. gsm8k).
       export HF_HUB_OFFLINE=0 HF_DATASETS_OFFLINE=0
-      python3 -m lm_eval --model local-completions \
+      python3 -m lm_eval --model "${lm_model}" \
         --tasks "${ACCURACY_TASKS}" \
         --model_args "model=${MODEL_PATH},base_url=${base_url},num_concurrent=${ACCURACY_NUM_CONCURRENT},max_retries=${ACCURACY_MAX_RETRIES},tokenized_requests=False,trust_remote_code=True,timeout=${ACCURACY_TIMEOUT:-3600}" \
-        --output_path "${outdir}" \
+        "${chat[@]}" --output_path "${outdir}" \
         2>&1 | tee "${logf}"
     ) || eval_rc=$?
     if (( eval_rc != 0 )); then
@@ -261,6 +290,8 @@ PY
 
 # Read model-specific flags from models.yaml (mode + role aware) into globals:
 #   MODEL_BASE_FLAGS / MODEL_ROLE_FLAGS / MODEL_EXPERIMENTAL_FLAGS -> MODEL_CONFIG
+# CLUSTER_SERVE_FLAGS (optional; cluster env file or environment) is appended
+# after them, so it overrides models.yaml. Same rules: no spaces inside a value.
 # Also exports the model's env: block (only if not already set; caller env wins).
 load_model_flags() {
     [[ -f "${MODELS_YAML}" ]] || die "models.yaml not found: ${MODELS_YAML}"
@@ -289,13 +320,14 @@ exports = {
     "MODEL_EXPERIMENTAL_FLAGS": cfg.get("experimental_flags", "") or "",
 }
 for k, v in exports.items(): print(f"{k}={q(v)}")
-# Model-specific env: exported only if not already set (caller env wins).
-for k, v in (cfg.get("env", {}) or {}).items():
+# Model-specific env, then the mode's: exported only if not already set (caller env wins).
+env = {**(cfg.get("env", {}) or {}), **(cfg.get(f"{mode}_env", {}) or {})}
+for k, v in env.items():
     if k not in os.environ:
         print(f"export {k}={q(v)}")
 PY
 )"
-    MODEL_CONFIG="${MODEL_BASE_FLAGS} ${MODEL_ROLE_FLAGS} ${MODEL_EXPERIMENTAL_FLAGS}"
+    MODEL_CONFIG="${MODEL_BASE_FLAGS} ${MODEL_ROLE_FLAGS} ${MODEL_EXPERIMENTAL_FLAGS} ${CLUSTER_SERVE_FLAGS:-}"
 }
 
 # Build the TP-mode (WIDE_EP_MODE=0) serve command into the global CMD array.
@@ -338,9 +370,9 @@ build_ep_cmd() {
     export VLLM_ALL2ALL_BACKEND="${VLLM_ALL2ALL_BACKEND:-${backend}}"
     local port="${SERVE_PORT}"
     CMD+=(
-        -tp 1
+        -tp "${TP_SIZE}"
         --data-parallel-size "${DP_GROUP_SIZE}"
-        --data-parallel-size-local "${GPUS_PER_NODE}"
+        --data-parallel-size-local "${DP_SIZE}"
         --data-parallel-address "${DP_MASTER_ADDR}"
         --data-parallel-rpc-port "${RPC_PORT}"
         --enable-expert-parallel
@@ -355,11 +387,14 @@ build_ep_cmd() {
         CMD+=(--gpu-memory-utilization 0.75)
     fi
 
-    if [[ "${IS_MASTER}" == "1" ]]; then
-        CMD+=(--api-server-count="${GPUS_PER_NODE}")
-        local kv_cfg read_mode_kv
-        read_mode_kv="$(moriio_read_mode_kv)"
-        kv_cfg=$(cat <<EOF
+    local kv_cfg read_mode_kv peer_hosts
+    read_mode_kv="$(moriio_read_mode_kv)"
+    if [[ "${ROLE}" == "prefill" ]]; then
+        peer_hosts=$(printf '"%s",' "${IP_ARRAY[@]:xP:yD}")
+    else
+        peer_hosts=$(printf '"%s",' "${IP_ARRAY[@]:0:xP}")
+    fi
+    kv_cfg=$(cat <<EOF
 {
   "kv_connector": "MoRIIOConnector",
   "kv_role": "${KV_ROLE}",
@@ -371,17 +406,23 @@ build_ep_cmd() {
     "http_port": "${port}",
     "local_ping_port": "${LOCAL_PING_PORT}",
     "handshake_port": "${HANDSHAKE_PORT}",
-    "notify_port": "${NOTIFY_PORT}"${read_mode_kv}
+    "notify_port": "${NOTIFY_PORT}",
+    "remote_hosts": [${peer_hosts%,}],
+    "remote_dp_size_local": ${DP_SIZE}${read_mode_kv}
   }
 }
 EOF
 )
+    if [[ "${IS_MASTER}" == "1" ]]; then
+        CMD+=(--api-server-count="${DP_SIZE}")
         if [[ "${KV_CONNECTOR:-}" == Nixl* ]]; then kv_cfg="$(nixl_kv_cfg)"; fi
         CMD+=(--kv-transfer-config "${kv_cfg}")
-        log "role=${ROLE} mode=ep MASTER node_rank=${NODE_RANK} dp_size=${DP_GROUP_SIZE} dp_addr=${DP_MASTER_ADDR} kv_role=${KV_ROLE} all2all=${backend} read_mode=${MORIIO_READ_MODE}"
+        log "role=${ROLE} mode=ep MASTER node_rank=${NODE_RANK} dp_size=${DP_GROUP_SIZE} dp_local=${DP_SIZE} tp=${TP_SIZE} dp_addr=${DP_MASTER_ADDR} kv_role=${KV_ROLE} all2all=${backend} read_mode=${MORIIO_READ_MODE}"
     else
         CMD+=(--data-parallel-start-rank "${DP_START_RANK}" --headless)
-        log "role=${ROLE} mode=ep CHILD  node_rank=${NODE_RANK} dp_size=${DP_GROUP_SIZE} dp_start_rank=${DP_START_RANK} dp_addr=${DP_MASTER_ADDR} all2all=${backend}"
+        if [[ "${KV_CONNECTOR:-}" == Nixl* ]]; then kv_cfg="$(nixl_kv_cfg)"; fi
+        CMD+=(--kv-transfer-config "${kv_cfg}")
+        log "role=${ROLE} mode=ep CHILD  node_rank=${NODE_RANK} dp_size=${DP_GROUP_SIZE} dp_local=${DP_SIZE} tp=${TP_SIZE} dp_start_rank=${DP_START_RANK} dp_addr=${DP_MASTER_ADDR} all2all=${backend}"
     fi
 }
 
@@ -389,9 +430,9 @@ EOF
 configure_prefill() {
     : "${NODE_RANK:=0}"                    # manual default: prefill master
     KV_ROLE="kv_producer"
-    DP_GROUP_SIZE=$(( xP * GPUS_PER_NODE ))
+    DP_GROUP_SIZE=$(( xP * DP_SIZE ))
     DP_MASTER_ADDR="${PREFILL_MASTER_ADDR}"
-    DP_START_RANK=$(( NODE_RANK * GPUS_PER_NODE ))
+    DP_START_RANK=$(( NODE_RANK * DP_SIZE ))
     [[ "${NODE_RANK}" -eq 0 ]] && IS_MASTER=1 || IS_MASTER=0
     TP_PORT="${PREFILL_PORT}"
 }
@@ -400,9 +441,9 @@ configure_prefill() {
 configure_decode() {
     : "${NODE_RANK:=${xP}}"               # manual default: decode master
     KV_ROLE="kv_consumer"
-    DP_GROUP_SIZE=$(( yD * GPUS_PER_NODE ))
+    DP_GROUP_SIZE=$(( yD * DP_SIZE ))
     DP_MASTER_ADDR="${DECODE_MASTER_ADDR}"
-    DP_START_RANK=$(( (NODE_RANK - xP) * GPUS_PER_NODE ))
+    DP_START_RANK=$(( (NODE_RANK - xP) * DP_SIZE ))
     [[ "${NODE_RANK}" -eq "${xP}" ]] && IS_MASTER=1 || IS_MASTER=0
     TP_PORT="${DECODE_PORT}"
 }
@@ -411,6 +452,7 @@ configure_decode() {
 # Expects role globals set by configure_prefill/configure_decode.
 build_server_cmd() {
     HOST_IP="${IP_ARRAY[$NODE_RANK]:-}"   # own IP for --host binding, if known
+    [[ "${KV_CONNECTOR:-}" == Nixl* ]] && export VLLM_NIXL_SIDE_CHANNEL_HOST="${VLLM_NIXL_SIDE_CHANNEL_HOST:-${HOST_IP}}"
     load_model_flags
     LOGF="${LOG_PATH}/${ROLE}_${PARALLEL_MODE}_node${NODE_RANK}_$(date +%Y%m%d_%H%M%S).log"
     CMD=(vllm serve "${MODEL_PATH}")
