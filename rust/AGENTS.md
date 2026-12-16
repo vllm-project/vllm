@@ -72,7 +72,7 @@ Upper stages may call the owner's check early to short-circuit before expensive 
 
 ## Parsers
 
-- A parser recognizes its protocol and emits ordered events, keeping only the state parsing needs. Response aggregation, assigning tool-call IDs, output policy, and the request lifecycle belong to the callers in `vllm-chat` and `vllm-server`; a parser reports a tool-call ID only when the model generated it.
+- A parser recognizes its protocol and emits ordered events, keeping only the state parsing needs. Response aggregation, assigning tool-call IDs, output policy, and the request lifecycle belong to the callers in `vllm-chat` and `vllm-server`; a parser reports a tool-call ID only when the model generated it, or when the model's chat format accepts only one form of ID (pre-v11 Mistral's 9 alphanumeric characters).
 - Non-streaming output consumes the final state of the streaming parser, so both modes have one source for content and IDs.
 - A model whose behavior differs gets its own parser type: a thin wrapper that delegates generic parsing and overrides one extension point. Register one type under several names only when the behavior is identical.
 - Derive the initial state from the real rendered prompt, such as a reasoning block the chat template already opened. Where the parser receives decoded tokens, match structural markers by token identity rather than by spelling alone (search for `Marker::token`), and preserve whitespace and chunk boundaries.
