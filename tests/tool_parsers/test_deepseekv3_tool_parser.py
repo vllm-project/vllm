@@ -20,6 +20,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 )
 from vllm.tokenizers import TokenizerLike, get_tokenizer
 from vllm.tool_parsers.deepseekv3_tool_parser import DeepSeekV3ToolParser
+from vllm.tool_parsers.deepseekv31_tool_parser import DeepSeekV31ToolParser
 
 
 class TestDeepSeekV3ToolParser(ToolParserTests):
@@ -170,7 +171,14 @@ _TOOL_CALL_END = "<｜tool▁call▁end｜>"
 _TOOL_SEP = "<｜tool▁sep｜>"
 
 
-def _fake_deepseek_tokenizer() -> MagicMock:
+@pytest.fixture(
+    params=[
+        pytest.param((DeepSeekV3ToolParser, "function", "get_weather", "x"), id="v3"),
+        pytest.param((DeepSeekV31ToolParser, "foo", '{"x":1}', "0"), id="v31"),
+    ]
+)
+def timeout_case(request):
+    parser_cls, name, suffix, delta = request.param
     tokenizer = MagicMock()
     tokenizer.get_vocab.return_value = {
         _TOOL_CALLS_BEGIN: 1,
@@ -178,15 +186,16 @@ def _fake_deepseek_tokenizer() -> MagicMock:
         _TOOL_CALL_BEGIN: 3,
         _TOOL_CALL_END: 4,
     }
-    return tokenizer
+    prefix = f"{_TOOL_CALLS_BEGIN}{_TOOL_CALL_BEGIN}{name}{_TOOL_SEP}"
+    return parser_cls(tokenizer), prefix, prefix + suffix, delta
 
 
 def _timeout_request() -> ChatCompletionRequest:
     return ChatCompletionRequest(messages=[], model="test-model")
 
 
-def test_regex_timeout_treated_as_no_tool_call():
-    parser = DeepSeekV3ToolParser(_fake_deepseek_tokenizer())
+def test_regex_timeout_treated_as_no_tool_call(timeout_case):
+    parser, _, _, _ = timeout_case
     model_output = f"{_TOOL_CALLS_BEGIN}{_TOOL_CALL_BEGIN}incomplete"
     mock_regex = MagicMock()
     mock_regex.findall.side_effect = TimeoutError("Regex timeout")
@@ -204,13 +213,10 @@ def test_regex_timeout_treated_as_no_tool_call():
     )
 
 
-def test_streaming_portion_regex_timeout_skips_delta():
-    parser = DeepSeekV3ToolParser(_fake_deepseek_tokenizer())
+def test_streaming_portion_regex_timeout_skips_delta(timeout_case):
+    parser, _, current_text, _ = timeout_case
     mock_regex = MagicMock()
     mock_regex.match.side_effect = TimeoutError("Regex timeout")
-    current_text = (
-        f"{_TOOL_CALLS_BEGIN}{_TOOL_CALL_BEGIN}function{_TOOL_SEP}get_weather"
-    )
     token_ids = [1, 3]
 
     with patch.object(parser, "stream_tool_call_portion_regex", mock_regex):
@@ -232,13 +238,12 @@ def test_streaming_portion_regex_timeout_skips_delta():
     )
 
 
-def test_streaming_name_regex_timeout_skips_delta():
-    parser = DeepSeekV3ToolParser(_fake_deepseek_tokenizer())
+def test_streaming_name_regex_timeout_skips_delta(timeout_case):
+    parser, current_text, _, _ = timeout_case
     portion_regex = MagicMock()
     portion_regex.match.return_value = None
     name_regex = MagicMock()
     name_regex.match.side_effect = TimeoutError("Regex timeout")
-    current_text = f"{_TOOL_CALLS_BEGIN}{_TOOL_CALL_BEGIN}function{_TOOL_SEP}"
     token_ids = [1, 3]
 
     with (
@@ -263,15 +268,12 @@ def test_streaming_name_regex_timeout_skips_delta():
     )
 
 
-def test_streaming_regex_timeout_is_not_retried_on_later_delta():
-    parser = DeepSeekV3ToolParser(_fake_deepseek_tokenizer())
+def test_streaming_regex_timeout_is_not_retried_on_later_delta(timeout_case):
+    parser, _, current_text, delta = timeout_case
     mock_regex = MagicMock()
     mock_regex.match.side_effect = TimeoutError("Regex timeout")
-    current_text = (
-        f"{_TOOL_CALLS_BEGIN}{_TOOL_CALL_BEGIN}function{_TOOL_SEP}get_weather"
-    )
     token_ids = [1, 3]
-    later_text = current_text + "x"
+    later_text = current_text + delta
     text_token_ids = [5]
 
     with patch.object(parser, "stream_tool_call_portion_regex", mock_regex):
@@ -287,7 +289,7 @@ def test_streaming_regex_timeout_is_not_retried_on_later_delta():
         second = parser.extract_tool_calls_streaming(
             current_text,
             later_text,
-            "x",
+            delta,
             token_ids,
             token_ids + text_token_ids,
             text_token_ids,
