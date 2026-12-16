@@ -607,12 +607,10 @@ async def test_omitted_reasoning_embed_does_not_shift_content_embed(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-async def test_value_ordered_template_keeps_argument_embeds_aligned(
+async def test_value_ordered_template_with_stable_marker_order(
     tokenizer: HfTokenizer, argument_embeds_config: ModelConfig, is_async: bool
 ) -> None:
-    """Each embedding stays beside its argument when `prompt_embeds` lists the
-    arguments in a different order than `arguments` and the template sorts by
-    value."""
+    """Two arguments stay aligned when value sorting preserves marker order."""
     hidden_size = argument_embeds_config.get_hidden_size()
     a_embeds = torch.full((2, hidden_size), 1.0)
     b_embeds = torch.full((3, hidden_size), 2.0)
