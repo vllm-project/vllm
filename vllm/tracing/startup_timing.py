@@ -241,12 +241,12 @@ def dump() -> dict[str, Any] | None:
 
 
 def _busy(phase: dict[str, Any], events: list[dict[str, Any]], kind: str) -> float:
-    """Wall time within `phase` covered by the `kind` events that end in it."""
+    """Wall time within `phase` covered by `kind` events."""
     lo, hi = phase["start"], phase["start"] + phase["seconds"]
     spans = sorted(
-        (max(e["end"] - e["seconds"], lo), e["end"])
+        (max(e["end"] - e["seconds"], lo), min(e["end"], hi))
         for e in events
-        if e["kind"] == kind and lo <= e["end"] <= hi
+        if e["kind"] == kind and e["end"] - e["seconds"] < hi and e["end"] > lo
     )
     busy, reached = 0.0, lo
     for begin, end in spans:

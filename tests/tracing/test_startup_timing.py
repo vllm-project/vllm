@@ -87,10 +87,12 @@ def test_user_flashinfer_log_reads_own_builds(tmp_path, monkeypatch):
 
 
 def test_phase_kernel_time_is_covered_wall_time(tmp_path):
-    """Overlapping compiles count once per phase while totals sum them; a
-    "Load model" span nested in another counts once; the directory summary
-    takes the slowest rank per metric."""
+    """Overlapping compiles count once per phase while totals sum them; a build
+    spanning two phases counts in each for its part; a "Load model" span nested
+    in another counts once; the directory summary takes the slowest rank per
+    metric."""
     compile = {"kind": "triton_compile", "name": "k"}
+    build = {"kind": "flashinfer_jit", "name": "b", "end": 3.5, "seconds": 2.0}
     data = {
         "process_start": 0.0,
         "written_at": 10.0,
@@ -103,11 +105,13 @@ def test_phase_kernel_time_is_covered_wall_time(tmp_path):
         "events": [
             {**compile, "end": 5.5, "seconds": 2.0},
             {**compile, "end": 6.0, "seconds": 2.0},
+            build,
         ],
     }
     line = startup_timing.summary_line(data)
-    assert "load model 2.0s, JIT warmup 3.0s (Triton compile 2.5s)" in line
-    assert "Triton compile 4.0s (2x)" in line
+    assert "load model 2.0s (FlashInfer JIT 0.5s), JIT warmup 3.0s" in line
+    assert "(FlashInfer JIT 0.5s, Triton compile 2.5s)" in line
+    assert "FlashInfer JIT 2.0s (1x), Triton compile 4.0s (2x)" in line
 
     (tmp_path / "a-1-rank0.json").write_text(json.dumps(data))
     data["phases"][2]["seconds"] = 5.0
