@@ -186,6 +186,21 @@ def test_tool_call(
 
 
 @pytest.mark.parametrize("parser_name", ["pythonic", "llama4_pythonic"])
+def test_repeated_keyword_finishes_streamed_arguments(
+    parser_name: str, default_tokenizer: TokenizerLike
+):
+    parser = ToolParserManager.get_tool_parser(parser_name)(default_tokenizer)
+    result = run_tool_extraction_streaming(
+        parser,
+        [
+            "[get_weather(city='San",
+            " Francisco', city='San Francisco', metric='celsius')]",
+        ],
+    )
+    assert [call.function for call in result.tool_calls] == [SIMPLE_FUNCTION_CALL]
+
+
+@pytest.mark.parametrize("parser_name", ["pythonic", "llama4_pythonic"])
 @pytest.mark.parametrize(
     "tail",
     [
@@ -200,6 +215,7 @@ def test_tool_call(
         "broken(x=UTC)",
         "broken(x={b'key': 1})",
         "get_time(timezone=='UTC'), f(x=)",
+        "get_time(timezone=='UTC'), f(x=unknown)",
         "get_time('UTC'), f(x=)",
         "get_time(**{'timezone': 'UTC'}), f(x=)",
         "get_time(x=1, x=2), f(x=)",

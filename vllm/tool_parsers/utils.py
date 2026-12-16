@@ -1061,6 +1061,12 @@ def parse_pythonic_stream(
         if not isinstance(parsed, ast.List):
             return None
         nodes = parsed.elts
+        # Preserve normal conversion. Only recovered prefixes need strict checks.
+        if all(isinstance(node, ast.Call) for node in nodes):
+            try:
+                return [handle_single_tool(node) for node in nodes], added_text
+            except (UnexpectedAstError, TypeError, ValueError):
+                pass
     elif separators:
         # A syntax error may point past the first bad call. Parse disjoint
         # comma-terminated slices so each character is retried at most once.
