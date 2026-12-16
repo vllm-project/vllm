@@ -2375,14 +2375,15 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 if key.startswith(prefix_dot):
                     return value(info)
 
+        if self.enable_disaggregated_quantization and prefix.endswith(".experts"):
+            for key in self._routed_projection_keys(prefix):
+                if key in self.quantized_layers:
+                    return value(self.quantized_layers[key])
+            return None
+
         # RoutedExperts expert prefix is e.g. "...moe.experts", while ModelOpt's
         # quantized_layers entries use "...moe.gate_proj" / "...moe.up_proj".
         if prefix.endswith(".experts"):
-            if self.enable_disaggregated_quantization:
-                for key in self._routed_projection_keys(prefix):
-                    if key in self.quantized_layers:
-                        return value(self.quantized_layers[key])
-                return None
             parent_dot = prefix.rsplit(".experts", 1)[0] + "."
             for key, info in self.quantized_layers.items():
                 if key.startswith(parent_dot):
@@ -2491,9 +2492,6 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             return None
 
         quant_algo = self._resolve_quant_algo(prefix)
-        if isinstance(layer, RoutedExperts):
-            _reject_w8a16_fp8_moe(quant_algo, prefix)
-
         prefill = None
         if self.enable_disaggregated_quantization:
             if isinstance(layer, RoutedExperts):
@@ -2517,6 +2515,9 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             raise ValueError(
                 f"{prefix}: {quant_algo} does not support disaggregated quantization"
             )
+
+        if isinstance(layer, RoutedExperts):
+            _reject_w8a16_fp8_moe(quant_algo, prefix)
 
         if quant_algo is not None and quant_algo.lower() in B12X_BLOCK_CODECS:
             from .modelopt_block_quant import (
