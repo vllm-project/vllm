@@ -184,10 +184,6 @@ class OfflineInferenceMixin:
                 add_generation_prompt=add_generation_prompt,
                 continue_final_message=continue_final_message,
                 tools=tools,
-                tokenize=(
-                    self.renderer.is_mistral_tokenizer
-                    or self.model_config.enable_prompt_embeds
-                ),
             ),
         )
 

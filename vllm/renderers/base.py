@@ -282,6 +282,10 @@ class BaseRenderer(ABC, Generic[_T]):
     def is_mistral_tokenizer(self) -> bool:
         return is_mistral_tokenizer(self.tokenizer)
 
+    @property
+    def tokenize_in_chat_template(self) -> bool:
+        return self.is_mistral_tokenizer or self.model_config.enable_prompt_embeds
+
     def get_tokenizer(self) -> _T:
         tokenizer = self.tokenizer
         if tokenizer is None:
@@ -1640,6 +1644,24 @@ class BaseRenderer(ABC, Generic[_T]):
             )
         )
 
+    def _prepare_chat_params(
+        self, chat_params: ChatParams, prompt_extras: dict[str, Any]
+    ) -> ChatParams:
+        media_io_kwargs = chat_params.media_io_kwargs
+        if defaults := self._get_default_media_io_kwargs():
+            media_io_kwargs = merge_media_io_kwargs(defaults, media_io_kwargs)
+        if overrides := prompt_extras.pop("media_io_kwargs", None):
+            media_io_kwargs = merge_media_io_kwargs(media_io_kwargs, overrides)
+
+        return replace(
+            chat_params,
+            chat_template_kwargs={
+                **chat_params.chat_template_kwargs,
+                "tokenize": self.tokenize_in_chat_template,
+            },
+            media_io_kwargs=media_io_kwargs,
+        )
+
     def render_chat(
         self,
         conversations: Sequence[list["ChatCompletionMessageParam"]],
@@ -1655,21 +1677,7 @@ class BaseRenderer(ABC, Generic[_T]):
             tok_params = self.default_chat_tok_params
 
         prompt_extras = dict(prompt_extras or {})
-        req_media_io_kwargs = prompt_extras.pop("media_io_kwargs", None)
-        default_media_io_kwargs = self._get_default_media_io_kwargs()
-        if default_media_io_kwargs:
-            chat_params = replace(
-                chat_params,
-                media_io_kwargs=merge_media_io_kwargs(
-                    default_media_io_kwargs,
-                    chat_params.media_io_kwargs,
-                ),
-            )
-        if req_media_io_kwargs:
-            merged_media_io_kwargs = merge_media_io_kwargs(
-                chat_params.media_io_kwargs, req_media_io_kwargs
-            )
-            chat_params = replace(chat_params, media_io_kwargs=merged_media_io_kwargs)
+        chat_params = self._prepare_chat_params(chat_params, prompt_extras)
 
         rendered = [
             self.render_messages(conversation, chat_params)
@@ -1711,21 +1719,7 @@ class BaseRenderer(ABC, Generic[_T]):
             tok_params = self.default_chat_tok_params
 
         prompt_extras = dict(prompt_extras or {})
-        req_media_io_kwargs = prompt_extras.pop("media_io_kwargs", None)
-        default_media_io_kwargs = self._get_default_media_io_kwargs()
-        if default_media_io_kwargs:
-            chat_params = replace(
-                chat_params,
-                media_io_kwargs=merge_media_io_kwargs(
-                    default_media_io_kwargs,
-                    chat_params.media_io_kwargs,
-                ),
-            )
-        if req_media_io_kwargs:
-            merged_media_io_kwargs = merge_media_io_kwargs(
-                chat_params.media_io_kwargs, req_media_io_kwargs
-            )
-            chat_params = replace(chat_params, media_io_kwargs=merged_media_io_kwargs)
+        chat_params = self._prepare_chat_params(chat_params, prompt_extras)
 
         rendered = [
             self.render_messages_async(conversation, chat_params)

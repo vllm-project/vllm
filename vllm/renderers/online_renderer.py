@@ -865,13 +865,7 @@ class OnlineRenderer:
             tok_params = request.build_tok_params(self.model_config)
         chat_params = renderer.resolve_chat_params(
             request.build_chat_params(),
-            template_kwargs={
-                "tools": tool_dicts,
-                "tokenize": (
-                    renderer.is_mistral_tokenizer
-                    or self.model_config.enable_prompt_embeds
-                ),
-            },
+            template_kwargs={"tools": tool_dicts},
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
 

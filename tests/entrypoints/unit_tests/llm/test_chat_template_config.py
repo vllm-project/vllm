@@ -29,6 +29,13 @@ def test_chat_uses_constructor_template_config(vllm_runner, tmp_path):
             ChatParams(mm_processor_kwargs=mm_kwargs.copy())
         )
         assert resolved.mm_processor_kwargs == mm_kwargs
+        renderer = runner.llm.renderer
+        chat_params = renderer.resolve_chat_params(
+            ChatParams(chat_template_kwargs={"tokenize": True})
+        )
+        _, (rendered,) = renderer.render_chat([messages], chat_params)
+        assert rendered["prompt"] == "Hi default"
+        assert chat_params.chat_template_kwargs["tokenize"] is True
         (default_output,) = runner.llm.chat(messages, params)
         for unset in (None, "auto"):
             (output,) = runner.llm.chat(
