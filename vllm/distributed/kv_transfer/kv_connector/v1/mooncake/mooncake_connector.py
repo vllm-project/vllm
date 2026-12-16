@@ -1874,6 +1874,13 @@ class MooncakeConnector(MooncakeBaseConnector):
     into the decoder's registered KV cache.
     """
 
+    @classmethod
+    def validate_kv_checksum(cls, kv_transfer_config: KVTransferConfig) -> None:
+        if _use_layerwise(kv_transfer_config):
+            raise ValueError(
+                "MooncakeConnector layerwise mode does not support enable_kv_checksum"
+            )
+
     def __init__(
         self,
         vllm_config: VllmConfig,

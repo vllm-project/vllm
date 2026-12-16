@@ -147,9 +147,17 @@ vllm serve <MODEL> \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","enable_kv_checksum":true,"kv_load_failure_policy":"fail"}'
 ```
 
+With `MultiConnector`, each child inherits `enable_kv_checksum` from the parent
+(default `false`). Set it to `true` or `false` on a child to override the default.
+If the parent enables checksums, set `"enable_kv_checksum": false` on each
+unsupported child. Otherwise, vLLM rejects the configuration before loading model weights.
+For example, to verify NIXL transfers and leave CPU offload unchecked, enable
+checksums only on `NixlConnector` on both the prefiller and the decoder.
+If a load uses multiple children and any of them enables checksums, vLLM rejects the load.
+
 Notes and current limits:
 
-- **Connector support:** Connectors that forward `kv_transfer_params` (such as `NixlConnector` pull mode) carry checksums automatically. `NixlPushConnector` and `MooncakeConnector` carry checksums on their transfer side channels.
+- **Connector support** includes NIXL pull and push modes and `MooncakeConnector` in request mode. NIXL pull sends checksums through `kv_transfer_params`. NIXL push and Mooncake send checksums with the KV transfer.
 - **Topology support** includes different tensor-parallel (TP), pipeline-parallel (PP), prefill context-parallel (PCP) and decode context-parallel (DCP) sizes, block sizes and KV cache layouts. The connector's topology limits still apply. For DCP-sharded groups, workers must split tokens across ranks that hold the same KV heads.
 - **Prefix cache hits** must leave the first loaded block aligned with a producer block. With 16 tokens per local block and DCP 2 on the producer, each checksum covers 32 tokens in a sharded group. A consumer with DCP 1 can verify a load starting at token 32. A load starting at token 16 is unverified and follows `kv_load_failure_policy`.
 - **Platform requirements:** `enable_kv_checksum` requires Triton on CUDA, ROCm, or XPU.
@@ -192,6 +200,28 @@ Here is a figure illustrating how the above 2 connectors are organized:
 The figure below shows how the worker connector works with the attention module to achieve layer-by-layer KV cache store and load:
 
 ![Disaggregated prefilling workflow](../assets/features/disagg_prefill/workflow.png)
+
+### Adding checksum support to a KV connector
+
+Override `KVConnectorBase_V1.validate_kv_checksum` to check connector options before
+vLLM loads weights. The default raises `NotImplementedError`. For a P/D connector,
+forward the producer checksum to the consumer through `kv_transfer_params` or the
+connector's transfer protocol.
+
+For a store that saves full blocks per rank, return `False` from `sends_kv_checksums`
+and implement these steps.
+
+1. Accept the shared worker in `set_kv_checksum_worker` before cache registration.
+   A disabled child of `MultiConnector` can also receive this worker.
+2. Call `init_block_checksums()` to get one eight-byte entry per physical block.
+   After the forward pass, call `save_block_checksums()` with the group, starting
+   block position, block IDs and prefix hashes. Wait for those writes before
+   reading the entries or releasing the blocks, even if you skip a save.
+3. Store each entry with its KV. Restore both before reporting a completed load.
+4. Return `(True, on_mismatch)` from `get_kv_checksum_policy(request)` for a
+   verified store load. The callback receives the request and the mismatched
+   block positions by cache group. An incomplete report fails verification
+   without identifying corrupt blocks for eviction.
 
 ## Third-party contributions
 

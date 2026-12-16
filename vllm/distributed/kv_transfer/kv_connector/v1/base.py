@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.kv_transfer import KVTransferConfig
     from vllm.distributed.kv_events import KVCacheEvent, KVConnectorKVEvents
+    from vllm.distributed.kv_transfer.kv_checksum.worker import KVChecksumWorker
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
         KVConnectorPromMetrics,
         KVConnectorStats,
@@ -70,6 +71,9 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+
+# Request and mismatched block positions per KV cache group.
+KVChecksumMismatchCallback = Callable[["Request", dict[int, list[int]]], None]
 
 # s_tensor_list, d_tensor_list, s_indices, d_indices, direction
 CopyBlocksOp = Callable[
@@ -239,6 +243,11 @@ class KVConnectorBase_V1(ABC):
         return True
 
     @classmethod
+    def validate_kv_checksum(cls, kv_transfer_config: "KVTransferConfig") -> None:
+        """Override to validate configurations that enable KV checksums."""
+        raise NotImplementedError(f"{cls.__name__} does not support enable_kv_checksum")
+
+    @classmethod
     def kv_cache_access(cls, kv_transfer_config: "KVTransferConfig") -> KVCacheAccess:
         """How the connector's workers reach the device KV cache, as
         `KVCacheAccess` flags, which decide how the extensible KV cache
@@ -398,6 +407,11 @@ class KVConnectorBase_V1(ABC):
             kv_caches: dictionary of layer names, kv cache
 
         """
+        return
+
+    def set_kv_checksum_worker(self, kv_checksum_worker: "KVChecksumWorker") -> None:
+        """Called before cache registration so stores can register the per-block
+        checksum buffer with their KV (see `KVChecksumWorker.init_block_checksums`)."""
         return
 
     def on_kv_cache_ready(self) -> None:
@@ -701,6 +715,25 @@ class KVConnectorBase_V1(ABC):
         if num_external_tokens == 0:
             return {}
         return {self._cache_hit_source: num_external_tokens}
+
+    @property
+    def sends_kv_checksums(self) -> bool:
+        """Whether this connector sends checksums to a P/D consumer."""
+        return (
+            self._kv_transfer_config.enable_kv_checksum
+            and self._kv_transfer_config.is_kv_producer
+        )
+
+    def get_kv_checksum_policy(
+        self, request: "Request"
+    ) -> tuple[bool, KVChecksumMismatchCallback | None]:
+        """Return whether checksums are enabled for this load and a mismatch
+        callback for stores that supply per-block checksums.
+
+        The scheduler queries the policy before `update_state_after_alloc`.
+        It calls the callback only for confirmed mismatches.
+        """
+        return self._kv_transfer_config.enable_kv_checksum, None
 
     @abstractmethod
     def update_state_after_alloc(

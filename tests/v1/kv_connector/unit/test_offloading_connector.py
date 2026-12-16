@@ -9,7 +9,7 @@ import prometheus_client
 import pytest
 import zmq
 from tqdm import tqdm
-from transformers import Qwen3MoeConfig
+from transformers import OPTConfig, Qwen3MoeConfig
 
 from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.config import KVEventsConfig, KVTransferConfig
@@ -668,6 +668,27 @@ def test_cpu_offloading_metrics(caplog_vllm) -> None:
         assert load_size_count == dep_load_size
     finally:
         del llm
+
+
+def test_offloading_connector_rejects_kv_checksum(tmp_path, vllm_runner) -> None:
+    """A config without weights must fail checksum validation before model loading."""
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    with (
+        pytest.raises(
+            NotImplementedError,
+            match="OffloadingConnector does not support enable_kv_checksum",
+        ),
+        vllm_runner(
+            str(tmp_path),
+            skip_tokenizer_init=True,
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="OffloadingConnector",
+                kv_role="kv_both",
+                enable_kv_checksum=True,
+            ),
+        ),
+    ):
+        pass
 
 
 def test_cpu_offloading_rejects_unknown_extra_config(monkeypatch, vllm_runner) -> None:

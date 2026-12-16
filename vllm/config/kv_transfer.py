@@ -120,9 +120,10 @@ class KVTransferConfig:
     'fail': immediately fail the request with an error finish reason (default)"""
 
     enable_kv_checksum: bool = False
-    """Checksum transferred KV blocks on the producer and verify them on the
-    consumer once loaded. Must be set on both sides; applies to requests with
-    do_remote_decode (producer) or do_remote_prefill (consumer) set."""
+    """Verify KV after transfer. For disaggregated prefill, enable this on both
+    the producer (do_remote_decode) and consumer (do_remote_prefill).
+    With MultiConnector, this sets the default for all children. A child
+    can override it with true or false."""
 
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.

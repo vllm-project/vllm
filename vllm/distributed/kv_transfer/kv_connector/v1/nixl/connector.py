@@ -82,6 +82,11 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     _cache_hit_source = CacheHitSource.P2P
 
     @classmethod
+    def validate_kv_checksum(cls, kv_transfer_config: KVTransferConfig) -> None:
+        """Both NIXL pull and push support request checksums."""
+        return
+
+    @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
         # With a CPU kv_buffer_device, NIXL registers host staging buffers.
         if kv_transfer_config.kv_buffer_device == "cpu":
