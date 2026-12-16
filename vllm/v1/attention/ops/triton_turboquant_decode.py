@@ -560,6 +560,25 @@ def _get_layout(D, mse_bits, value_quant_bits, key_packed_size):
     return cfg
 
 
+@triton.jit
+def _rotate_query_hadamard(
+    Query,
+    Rotated,
+    stride_token,
+    stride_head,
+    stride_dim,
+    HEADS: tl.constexpr,
+    D: tl.constexpr,
+    STAGES: tl.constexpr,
+):
+    row = tl.program_id(0)
+    dim = tl.arange(0, D)
+    offset = row // HEADS * stride_token + row % HEADS * stride_head
+    q = tl.load(Query + offset + dim * stride_dim).to(tl.float32)
+    rotated = _hadamard_vector(q, dim, STAGES) * tl.rsqrt(float(D))
+    tl.store(Rotated + row * D + dim, rotated)
+
+
 def triton_turboquant_decode_attention(
     query: torch.Tensor,  # [B, Hq, D] — original query
     kv_cache: torch.Tensor,  # [num_blocks, block_size, Hk, padded_slot] uint8
@@ -585,6 +604,7 @@ def triton_turboquant_decode_attention(
     block_table_rows: torch.Tensor | None = None,
     block_kv: int = 4,
     grouped_k4v4: bool = False,
+    inline_hadamard: bool = False,
 ) -> torch.Tensor:
     """Launch fused TQ decode attention (Triton stage1 + stage2).
 
@@ -606,9 +626,21 @@ def triton_turboquant_decode_attention(
 
     # Compute q_rot = q @ Pi.T (rotated query for MSE key scoring)
     # FP8 path: pass query directly (float16); kernel casts inline.
-    # MSE path: still needs external GEMM (cuBLAS), so q_rot is float32.
+    # MSE keys use the rotated query in float32.
     if key_fp8:
         q_rot = query.contiguous()
+    elif inline_hadamard:
+        assert D in (128, 256)
+        q_rot = torch.empty((B, Hq, D), dtype=torch.float32, device=device)
+        _rotate_query_hadamard[(B * Hq,)](
+            query,
+            q_rot,
+            *query.stride(),
+            Hq,
+            D,
+            D.bit_length() - 1,
+            num_warps=1,
+        )
     else:
         q_float = query.float()
         if PiT is None:

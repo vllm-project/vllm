@@ -211,6 +211,15 @@ def test_mixed_attention_matches_reconstructed_cache(
                 packed_only, expected[[0, 6]], atol=0.008, rtol=0.016
             )
             torch.testing.assert_close(lse, expected_lse[[0, 6]], atol=0.008, rtol=0)
+    if head_dim == 128 and gqa_ratio == 4 and selected_pages == (2, 3):
+        offsets = torch.arange(3, device=device, dtype=torch.int32)
+        decode_args = (query[[0, 6]].contiguous(), *args[1:5], offsets, *args[6:])
+        torch.testing.assert_close(
+            fused_attention(*decode_args, uniform_decode=True),
+            fused_attention(*decode_args),
+            atol=0,
+            rtol=0,
+        )
     if not selected_pages:
         packed_args = (query, packed, None, None, *args[4:])
         predicted = fused_attention(*packed_args, num_splits=4)

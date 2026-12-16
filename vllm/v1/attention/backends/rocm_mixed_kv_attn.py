@@ -185,7 +185,8 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
         )
 
     def _store_kv(self, key, value, kv_cache, slot_mapping, layer) -> None:
-        if key.shape[0] <= 64 and key.stride(-1) == value.stride(-1) == 1:
+        inline_limit = 2048 if self.head_size == 128 else 64
+        if key.shape[0] <= inline_limit and key.stride(-1) == value.stride(-1) == 1:
             triton_turboquant_store(
                 key,
                 value,
@@ -361,6 +362,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
             output=out,
             block_kv=4 if max_seq_len <= 1024 else 8,
             query_tile_tokens=FUSED_QUERY_TILE,
+            uniform_decode=decode_step,
             grouped_k4v4=(
                 decode_step
                 and self.head_size == 128

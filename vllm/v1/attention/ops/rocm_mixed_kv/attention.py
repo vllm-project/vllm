@@ -95,9 +95,11 @@ def fused_attention(
     block_kv: int = 4,
     query_tile_tokens: int | None = None,
     grouped_k4v4: bool = False,
+    uniform_decode: bool = False,
 ) -> torch.Tensor:
     """Attend in original positions to ragged suffixes of batched sequences."""
-    if grouped_k4v4:
+    direct_rows = uniform_decode or grouped_k4v4
+    if direct_rows:
         # The eager caller has already established one query per request.
         rows, causal_lengths = None, seq_lens
     else:
@@ -112,7 +114,7 @@ def fused_attention(
         triton_turboquant_decode_attention(
             query[tile],
             packed_cache,
-            block_table[tile] if grouped_k4v4 else block_table,
+            block_table[tile] if direct_rows else block_table,
             causal_lengths[tile],
             rotation.T,
             centroids,
@@ -131,11 +133,34 @@ def fused_attention(
             lse_buf=lse,
             block_kv=block_kv,
             grouped_k4v4=grouped_k4v4,
+            inline_hadamard=True,
         )
-    if grouped_k4v4:
+    if direct_rows:
         return output
     # The shared reducer only expects nonempty decode rows. Mask graph padding.
     return output.masked_fill_(causal_lengths[:, None, None] == 0, 0)
+
+
+@triton.jit
+def _translate_native_table(
+    Table,
+    Slots,
+    NativeTable,
+    stride_row,
+    stride_col,
+    columns,
+    total,
+    BLOCK: tl.constexpr,
+):
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = offset < total
+    logical = tl.load(
+        Table + (offset // columns) * stride_row + (offset % columns) * stride_col,
+        valid,
+        0,
+    )
+    native = tl.load(Slots + tl.maximum(logical, 0), valid, 0)
+    tl.store(NativeTable + offset, tl.maximum(native, 0), valid)
 
 
 def native_decode(
@@ -155,7 +180,18 @@ def native_decode(
         (batch, heads, num_splits, dim + 1), dtype=torch.float32, device=query.device
     )
     lse = torch.empty((batch, heads), dtype=torch.float32, device=query.device)
-    native_table = native_slot_by_block[block_table.clamp_min(0)].clamp_min_(0)
+    native_table = torch.empty(
+        block_table.shape, dtype=native_slot_by_block.dtype, device=block_table.device
+    )
+    _translate_native_table[(triton.cdiv(block_table.numel(), 256),)](
+        block_table,
+        native_slot_by_block,
+        native_table,
+        *block_table.stride(),
+        block_table.shape[1],
+        block_table.numel(),
+        BLOCK=256,
+    )
     decode_attention_fwd(
         query,
         key.flatten(0, 1),
