@@ -4972,6 +4972,52 @@ def test_lookahead_prefix_lookup_populated_cache_hit(layout):
     assert manager.get_num_cached_tokens(reader) == 16
 
 
+@pytest.mark.skip_global_cleanup
+def test_dflash_lookahead_hit_preserves_null_block_table():
+    block_size = 16
+    config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["layer"],
+                _dflash_layer(
+                    sliding_window=2,
+                    num_speculative_tokens=2,
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            )
+        ],
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=block_size,
+        num_hash_lookahead_tokens=2,
+    )
+    request = make_request(
+        "r",
+        list(range(65)),
+        block_size,
+        sha256,
+        num_hash_lookahead_tokens=2,
+    )
+
+    assert len(request.block_hashes) == 3
+    computed_blocks, hit, _ = manager.get_computed_blocks(request)
+
+    # For a 65-token request and a two-token DFlash window, the hit ends
+    # before any drafter KV is needed; all four blocks are null. The two
+    # lookahead tokens leave only three hashes, but no lookup is needed.
+    assert hit == 64
+    assert len(computed_blocks.blocks[0]) == 4
+    assert all(block.is_null for block in computed_blocks.blocks[0])
+
+
 def test_lookahead_prefix_lookup_populated_mamba_hit():
     """Same populated-cache check for the hybrid full-attention + Mamba
     layout (regression test for #72748). A 16-token Mamba hit is impossible
