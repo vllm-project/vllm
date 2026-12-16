@@ -516,6 +516,7 @@ def test_activation_empty_tensors(
     torch.ops._C.mul_and_silu(out_gated, x)
     torch.ops._C.gelu_and_mul(out_gated, x)
     torch.ops._C.gelu_tanh_and_mul(out_gated, x)
+    torch.ops._C.silu_and_mul_with_clamp(out_gated, x, 7.0, 1.0, 0.0)
     torch.ops._C.fatrelu_and_mul(out_gated, x, 0.0)
     torch.ops._C.swigluoai_and_mul(out_gated, x, 1.702, 7.0)
     torch.ops._C.situ_and_mul(out_gated, x, 1.0, -1.0)
