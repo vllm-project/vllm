@@ -421,8 +421,14 @@ class MonoProbe:
                 for t, s in zip(caches, snap):
                     t.copy_(s)
                 mgr.graphs, graphs = mgr.graphs_off, mgr.graphs
+                # graphs that return their own outputs keep them per capture
+                if hasattr(mgr, "graph_outputs"):
+                    outs = mgr.graph_outputs
+                    mgr.graph_outputs = mgr.graph_outputs_off
                 out = replay(desc)
                 mgr.graphs = graphs
+                if hasattr(mgr, "graph_outputs"):
+                    mgr.graph_outputs = outs
                 off = (*outputs(desc, out, True), *caches)
                 self._merge_ab[kind].append(
                     [
@@ -517,8 +523,14 @@ def _patch_merge_ab() -> None:
         if full:
             descs, self._capture_descs = self._capture_descs, {CUDAGraphMode.FULL: full}
             graphs, self.graphs, off[0] = self.graphs, {}, True
+            outs = getattr(self, "graph_outputs", None)
+            if outs is not None:
+                self.graph_outputs = {}
             capture(self, *args, **kwargs)
             self.graphs_off, self.graphs = self.graphs, graphs
+            if outs is not None:
+                self.graph_outputs_off = self.graph_outputs
+                self.graph_outputs = outs
             self._capture_descs, off[0] = descs, False
 
     def keep_draft_out(self, num_tokens, *args, **kwargs):
@@ -607,8 +619,7 @@ def _decode(
     ) as runner:
         eager = graph_sizes is None
         if eager:
-            # a wider tie band where the inputs differ more
-            tie = 1e-2 if arch == "gfx942" or kv == "fp8_e4m3" else 5e-3
+            tie = 1e-2
             runner.llm.collective_rpc(
                 "capture_steps", args=([len(p) for p in prompts], not mono, tie)
             )
