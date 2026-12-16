@@ -14,6 +14,7 @@ import importlib.metadata
 import pytest
 import torch
 
+from tests.kernels.moe.test_cpu_fused_moe import _make_moe_config
 from vllm.model_executor.kernels.linear import (
     _POSSIBLE_MXFP4_KERNELS,
     _check_activation_fallback,
@@ -28,6 +29,7 @@ from vllm.model_executor.kernels.linear.zentorch_utils import (
     check_w4_group_shape,
     w4_group_scale_from_e8m0,
 )
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.zentorch_moe import (
     ZentorchExpertsMxfp4,
 )
@@ -35,7 +37,10 @@ from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as mxfp4_oracle
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
     break_fp4_bytes,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp4Dynamic,
+    kMxfp4Static,
+)
 from vllm.platforms import PlatformEnum, current_platform
 
 if not current_platform.is_cpu():
@@ -223,6 +228,7 @@ def test_w4_group_shape_gate(n, k, groups, ok):
         ("2.15.0.0", False),
         ("2.15.0.1", True),
         ("2.16.0.0", True),
+        ("2.14.2.0", True),
         ("2.13.0.9", False),
         (None, False),
     ],
@@ -260,9 +266,13 @@ def test_zentorch_without_e2m1_is_declined(monkeypatch):
         declined,
     )
     assert ZentorchMxFp4LinearKernel.is_supported() == (False, "no E2M1")
-    # The experts leaf declines before it reads any of its arguments.
+    moe_config = _make_moe_config(8, 128, 128, 4, torch.bfloat16, MoEActivation.SILU)
     assert ZentorchExpertsMxfp4.is_supported_config(
-        ZentorchExpertsMxfp4, None, None, None, None
+        ZentorchExpertsMxfp4,
+        moe_config,
+        kMxfp4Static,
+        None,
+        ZentorchExpertsMxfp4.activation_format(),
     ) == (False, "no E2M1")
 
 

@@ -98,7 +98,9 @@ def is_zentorch_e2m1_supported() -> tuple[bool, str | None]:
     base, patch = tuple(release[:3]), (release[3:4] or (0,))[0]
     min_patch = _ZENTORCH_E2M1_MIN_PATCH.get(base)
     if min_patch is None:
-        supported = base > max(_ZENTORCH_E2M1_MIN_PATCH)
+        # A series missing from the table is newer than its first E2M1 build
+        # unless it sorts before every listed one.
+        supported = base > min(_ZENTORCH_E2M1_MIN_PATCH)
     else:
         supported = patch >= min_patch
     if supported:
