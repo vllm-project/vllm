@@ -516,7 +516,6 @@ mod tests {
     use std::task::{Context, Poll};
 
     use futures::{Stream, StreamExt as _, stream};
-    use serial_test::file_serial;
     use vllm_engine_core_client::AbortCause;
     use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
     use vllm_llm::GenerateOutput;
@@ -954,7 +953,6 @@ mod tests {
     /// Qwen3 splits Korean and Khmer characters across byte-level tokens; one
     /// token may complete a character and start the next.
     #[tokio::test]
-    #[file_serial(hf_qwen3)]
     async fn logprob_tokens_follow_real_qwen3_character_splits() {
         let model_id = "Qwen/Qwen3-0.6B";
         let files =
