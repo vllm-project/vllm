@@ -1170,12 +1170,11 @@ class Worker(WorkerBase):
             # so their KV reads hit L2; profile again against the final cache.
             self.model_runner.profile_adaptive_verification()
 
-    @instrument(span_name="Warmup (GPU)")
     def release_cuda_graphs(self) -> None:
         """Release every captured CUDA graph and compiled artifact.
 
         A runtime change that invalidates captured graphs — a kernel swap, an
-        elastic-EP reshuffle — starts here; ``recapture_cuda_graphs`` re-records
+        elastic-EP reshuffle — starts here; `recapture_cuda_graphs` re-records
         them. Generalized from the elastic-EP executor, which calls this.
         """
         runner = self.model_runner
@@ -1221,7 +1220,7 @@ class Worker(WorkerBase):
             wrapper.graph_pool = new_pool
 
     def recapture_cuda_graphs(self) -> None:
-        """Warm eagerly and re-capture the graphs a ``release_cuda_graphs`` dropped."""
+        """Warm eagerly and re-capture the graphs a `release_cuda_graphs` dropped."""
         with preserve_serving_state(self.model_runner):
             self.model_runner._dummy_run(
                 self.model_runner.max_num_tokens,
@@ -1231,6 +1230,7 @@ class Worker(WorkerBase):
             )
             self.compile_or_warm_up_model()
 
+    @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Warmup forwards record expert load like real ones.
         with self.model_runner.eplb.suppress():

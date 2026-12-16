@@ -1404,7 +1404,7 @@ def test_model_runner_load_model_scopes_weights_and_runtime_pools(monkeypatch):
 
 
 def test_release_and_recapture_cuda_graphs(monkeypatch):
-    """The worker's graph release and re-capture: the elastic-EP sequence, generalized."""
+    """The worker's graph release and re-capture follow the elastic-EP sequence."""
     calls = []
     old_pool, new_pool = object(), object()
     manager = SimpleNamespace(
