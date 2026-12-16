@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::incremental::DecodeStream;
 
 mod byte_level_decode;
+mod checkpoint_json;
 #[macro_use]
 mod error;
 mod hf;
@@ -16,23 +17,60 @@ pub mod test_utils;
 mod tiktoken;
 mod unavailable;
 
+pub use checkpoint_json::{CheckpointJsonError, parse_checkpoint_json};
 pub use error::{Result, TokenizerError};
 pub use hf::HuggingFaceTokenizer;
 pub use incremental::{DecodedText, IncrementalDecoder, TokenAnchor, TokenAttribution};
 pub use tekken::TekkenTokenizer;
-pub use tiktoken::TiktokenTokenizer;
+pub use tiktoken::{TiktokenOptions, TiktokenTokenizer};
 pub use unavailable::UnavailableTokenizer;
 
+/// Which added-vocabulary entries an encode call matches in its input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddedTokens {
+    /// Every added token. What [`Tokenizer::encode`] matches.
+    All,
+    /// Only added tokens not flagged `special`; special spellings encode as
+    /// text, like transformers' `split_special_tokens=True`.
+    NonSpecial,
+    /// None: the base vocabulary only. What [`Tokenizer::encode_ordinary`]
+    /// matches.
+    None,
+}
+
 pub trait Tokenizer: Send + Sync {
+    /// Encode one prompt string into token IDs, matching only the
+    /// `added_tokens` entries of the added vocabulary.
+    fn encode_with(
+        &self,
+        text: &str,
+        add_special_tokens: bool,
+        added_tokens: AddedTokens,
+    ) -> Result<Vec<u32>>;
+
     /// Encode one prompt string into token IDs.
-    fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>>;
+    fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
+        self.encode_with(text, add_special_tokens, AddedTokens::All)
+    }
 
     /// Equivalent to `encode(text, false)`, except that every added,
     /// special, and control-token matcher is bypassed.
-    fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>>;
+    fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
+        self.encode_with(text, false, AddedTokens::None)
+    }
 
     /// Decode one token sequence into text.
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String>;
+
+    /// Decode one token ID for per-token metadata, such as logprob token
+    /// strings.
+    ///
+    /// Unlike sequence decoding, this preserves boundary whitespace encoded in
+    /// token pieces when a backend strips it from an isolated token. Special
+    /// tokens keep their spelling.
+    fn decode_token(&self, token_id: u32) -> Result<String> {
+        self.decode(&[token_id], false)
+    }
 
     /// Convert one token string into a token ID, returning `None` if the token
     /// is not in the tokenizer vocabulary.

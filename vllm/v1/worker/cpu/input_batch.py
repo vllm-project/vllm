@@ -31,7 +31,7 @@ class InputBuffers:
         self.seq_lens = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
 
 
-@dataclass
+@dataclass(slots=True)
 class InputBatch:
     # batch_idx -> req_id
     req_ids: list[str]
@@ -104,6 +104,10 @@ class InputBatch:
     # [num_reqs] prefilling rows that schedule one new prompt token over
     # existing context and so compute exactly like decodes.
     prefill_runs_as_decode_np: np.ndarray | None = None
+
+    # Per-Mamba-group explicit prefill checkpoints indexed by batch row:
+    # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
+    mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
 
     @classmethod
     def make_dummy(
