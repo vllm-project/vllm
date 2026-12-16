@@ -2258,6 +2258,7 @@ def test_schedule_concurrent_partial_requests(enable_prefix_caching: bool):
     assert output.num_scheduled_tokens[requests[1].request_id] == 400
     # The third request is also scheduled partially - 1024 - 400 - 400 = 224.
     assert output.num_scheduled_tokens[requests[2].request_id] == 224
+    assert scheduler.get_num_uncomputed_prompt_tokens() == 3 * 800 - 1024
     model_runner_output = ModelRunnerOutput(
         req_ids=[request.request_id for request in requests],
         sampled_token_ids=[[] for _ in range(len(requests))],
@@ -3135,6 +3136,7 @@ def test_prefix_cache_stats_counted_once_for_retried_then_scheduled_request():
         req_ids=["retried"],
     )[0]
     scheduler.add_request(retried)
+    assert scheduler.get_num_uncomputed_prompt_tokens() == block_size
 
     # Reject the first allocation attempt, then delegate to the real one.
     orig_allocate_slots = scheduler.kv_cache_manager.allocate_slots
@@ -11397,3 +11399,17 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+def test_get_num_uncomputed_prompt_tokens_bounds_waiting_scan():
+    """Waiting-queue scan is bounded to `_DP_LB_MAX_WAITING_SCAN` requests."""
+    from vllm.v1.core.sched.scheduler import _DP_LB_MAX_WAITING_SCAN
+
+    scheduler = create_scheduler(max_num_seqs=1, enable_prefix_caching=False)
+    for req in create_requests(_DP_LB_MAX_WAITING_SCAN + 40, num_tokens=16):
+        scheduler.add_request(req)
+    assert scheduler.get_num_uncomputed_prompt_tokens() == _DP_LB_MAX_WAITING_SCAN * 16
+    assert scheduler.get_dp_lb_admitted_counts() == (
+        _DP_LB_MAX_WAITING_SCAN + 40,
+        (_DP_LB_MAX_WAITING_SCAN + 40) * 16,
+    )

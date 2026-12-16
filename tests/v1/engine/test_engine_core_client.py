@@ -42,6 +42,10 @@ from vllm.v1.engine.core_client import (
     MPClient,
     SyncMPClient,
 )
+from vllm.v1.engine.dplb_prefill_tokens import (
+    PrefillTokenDPLB,
+    SharedPrefillTokenState,
+)
 from vllm.v1.engine.utils import CoreEngineProcManager
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.pool.late_interaction import (
@@ -210,14 +214,24 @@ def _make_pooling_request(
     )
 
 
-def _make_dplb_client(num_engines: int = 3, client_count: int = 1) -> DPLBAsyncMPClient:
+def _make_dplb_client(
+    num_engines: int = 3,
+    client_count: int = 1,
+    lb_mode: str = "req_count",
+    shared_state: SharedPrefillTokenState | None = None,
+) -> DPLBAsyncMPClient:
     client = object.__new__(DPLBAsyncMPClient)
     client.client_count = client_count
     client.reqs_in_flight = {}
     client.streaming_reqs = set()
     client.engine_inflight = Counter()
+    client._prefill_token_lb = (
+        PrefillTokenDPLB(client_count, shared_state=shared_state)
+        if lb_mode == "prefill_tokens"
+        else None
+    )
     client.core_engines = [bytes([i, 0]) for i in range(num_engines)]
-    client.lb_engines = [[0, 0, 0.0] for _ in range(num_engines)]
+    client.lb_engines = [[0, 0, 0.0, 0, 0, 0] for _ in range(num_engines)]
     client.eng_start_index = 0
     client._kv_event_sources = {}
     client.vllm_config = SimpleNamespace(
@@ -411,6 +425,134 @@ def test_dplb_finished_requests_release_inflight():
 
     assert client.engine_inflight[engine] == 0
     assert req.request_id not in client.reqs_in_flight
+
+
+@pytest.mark.parametrize(
+    "lb_mode,counts,expected_idx",
+    [
+        ("req_count", [[0, 1, 0.1, 64_000, 0, 0], [0, 3, 0.1, 4_000, 0, 0]], 0),
+        ("prefill_tokens", [[0, 1, 0.1, 64_000, 0, 0], [0, 3, 0.1, 4_000, 0, 0]], 1),
+        ("prefill_tokens", [[2, 1, 1.0, 10_000, 0, 0], [0, 1, 0.2, 20_000, 0, 0]], 1),
+        ("prefill_tokens", [[0, 10, 0.2, 0, 0, 0], [0, 2, 0.2, 0, 0, 0]], 1),
+    ],
+    ids=["req_count", "uncomputed_tokens", "kv_pressure", "zero_backlog_tiebreak"],
+)
+def test_dplb_prefill_tokens_routing_scores(lb_mode, counts, expected_idx):
+    client = _make_dplb_client(num_engines=2, lb_mode=lb_mode)
+    client.lb_engines = counts
+    req = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[1] * 2_000)
+    assert client.get_core_engine_for_request(req) == client.core_engines[expected_idx]
+
+
+def test_dplb_prefill_tokens_multi_client_rebind_and_release():
+    client = _make_dplb_client(num_engines=2, client_count=8, lb_mode="prefill_tokens")
+    long_req = make_request(
+        SamplingParams(max_tokens=1), prompt_tokens_ids=[1] * 64_000
+    )
+    short_a = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[2] * 4_000)
+    short_b = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[3] * 4_000)
+
+    client.lb_engines = [[0, 1, 0.1, 16_000, 0, 0], [0, 0, 0.0, 0, 0, 0]]
+    assert client.get_core_engine_for_request(long_req) == client.core_engines[1]
+    # Rebound snapshot shows another client's running request on rank 1 (0
+    # backlog); our unreflected 64K prompt must still steer short_a to rank 0.
+    client.lb_engines = [[0, 1, 0.1, 16_000, 0, 0], [0, 1, 0.1, 0, 0, 0]]
+    assert client.get_core_engine_for_request(short_a) == client.core_engines[0]
+
+    outputs = EngineCoreOutputs(finished_requests={long_req.request_id})
+    asyncio.run(DPLBAsyncMPClient.process_engine_outputs(client, outputs))
+    client.lb_engines = [[0, 0, 0.0, 0, 0, 0], [0, 0, 0.0, 0, 0, 0]]
+    assert client.get_core_engine_for_request(short_b) == client.core_engines[1]
+
+
+def test_dplb_prefill_tokens_shm_conservation():
+    import threading
+
+    num_engines = 8
+    counters = [0] * (3 * num_engines + 1)
+    shared = SharedPrefillTokenState(counters, threading.Lock(), num_engines)
+    clients = [
+        _make_dplb_client(
+            num_engines,
+            client_count=8,
+            lb_mode="prefill_tokens",
+            shared_state=shared,
+        )
+        for _ in range(8)
+    ]
+
+    stale_zero = [[0, 0, 0.0, 0, 0, 0] for _ in range(num_engines)]
+    picks = []
+    for client in clients:
+        client.lb_engines = stale_zero
+        req = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[1] * 65_536)
+        picks.append(client.core_engines.index(client.get_core_engine_for_request(req)))
+    assert sorted(picks) == list(range(num_engines))
+    assert all(row == [0, 0, 0.0, 0, 0, 0] for row in stale_zero)
+    assert counters[:num_engines] == [65_536] * num_engines
+
+    # Asymmetric update: only rank 1 reports admission (32K left); others still
+    # owe 64K in transit, so `dispatched - admitted` must steer next pick to 1.
+    snap = [[0, 0, 0.0, 0, 0, 0] for _ in range(num_engines)]
+    snap[1] = [0, 1, 0.1, 32_768, 1, 65_536]
+    clients[3].lb_engines = snap
+    req_short = make_request(
+        SamplingParams(max_tokens=1), prompt_tokens_ids=[1] * 4_096
+    )
+    assert (
+        clients[3].get_core_engine_for_request(req_short) == clients[3].core_engines[1]
+    )
+    assert counters[1] == 65_536 + 4_096
+
+    req_pin = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[1] * 8_192)
+    req_pin.data_parallel_rank = 2
+    assert clients[2].get_core_engine_for_request(req_pin) == clients[2].core_engines[2]
+    assert counters[2] == 65_536 + 8_192
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lb_mode,use_shm",
+    [("req_count", False), ("prefill_tokens", False), ("prefill_tokens", True)],
+    ids=["req_count", "prefill_local", "prefill_shm"],
+)
+@pytest.mark.parametrize("chunk", ["first", "continuation", "final"])
+async def test_dplb_failed_send_preserves_prior_load(lb_mode, use_shm, chunk):
+    import threading
+    from unittest.mock import AsyncMock
+
+    from vllm.v1.serial_utils import MsgpackEncoder
+
+    counters = [0] * 7
+    shared = SharedPrefillTokenState(counters, threading.Lock(), 2) if use_shm else None
+    client = _make_dplb_client(2, client_count=2, lb_mode=lb_mode, shared_state=shared)
+    client.current_wave = client.client_index = 0
+    client.encoder = MsgpackEncoder()
+    task = asyncio.current_task()
+    client.resources = SimpleNamespace(
+        engine_dead=False, stats_update_task=task, output_queue_task=task
+    )
+    send = AsyncMock()
+    client.input_socket = SimpleNamespace(send_multipart=send)
+    req = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[1] * 100)
+    req.resumable = True
+    if chunk != "first":
+        await client.add_request_async(req)
+        req.prompt_token_ids = [2] * 20
+        req.resumable = chunk != "final"
+
+    prior = [row.copy() for row in client.lb_engines]
+    reserved = counters[:4]
+    send.side_effect = BrokenPipeError
+    with pytest.raises(BrokenPipeError):
+        await client.add_request_async(req)
+    assert client.lb_engines == prior
+    assert counters[:4] == reserved
+    assert client.reqs_in_flight == (
+        {} if chunk == "first" else {req.request_id: client.core_engines[0]}
+    )
+    assert client.engine_inflight == Counter(client.reqs_in_flight.values())
+    assert client.streaming_reqs == set(client.reqs_in_flight)
 
 
 @pytest.mark.parametrize("final_sent", [False, True])

@@ -6823,3 +6823,15 @@ def test_mamba_config_restricts_prefix_cache_retention_interval(
     else:
         with pytest.raises(ValueError, match="must be 0 or None"):
             VllmConfig(model_config=model_config, cache_config=cache_config)
+
+
+def test_data_parallel_lb_mode_validation_and_hash():
+    assert hash_config(
+        _parallel_config(data_parallel_size=2, data_parallel_lb_mode="prefill_tokens")
+    ) == hash_config(_parallel_config(data_parallel_size=2))
+    with pytest.raises(ValueError, match="data_parallel_external_lb"):
+        _parallel_config(
+            data_parallel_size=2,
+            data_parallel_external_lb=True,
+            data_parallel_lb_mode="prefill_tokens",
+        )
