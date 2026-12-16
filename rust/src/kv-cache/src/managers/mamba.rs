@@ -1048,6 +1048,15 @@ impl MambaManager {
                         (idx + 1) * self.block_size,
                         true,
                     )?;
+                    if pool.tracks_events() {
+                        pool.record_full_blocks_stored(
+                            self.group_id,
+                            self.block_size,
+                            idx,
+                            idx + 1,
+                            vec![idx],
+                        );
+                    }
                     if let Some(state) = self.requests.get_mut(&ctx.req_id) {
                         Self::record_tip(state, (idx + 1) * self.block_size, block_hash);
                     }

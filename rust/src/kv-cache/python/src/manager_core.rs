@@ -15,7 +15,7 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyAny, PyBytes, PyList, PyString, PyTuple};
 use vllm_kv_cache::allocation::{AllocOutcome, AllocRequest, AllocSlots};
-use vllm_kv_cache::block_pool::BlockPool;
+use vllm_kv_cache::block_pool::{BlockPool, RawKVCacheEvent};
 use vllm_kv_cache::block_table::{BlockHashSource, BlockTable};
 use vllm_kv_cache::coordinator::{CoordAllocCheck, KVCacheCoordinator};
 use vllm_kv_cache::error::{KVCacheError, Result as CoreResult};
@@ -481,6 +481,7 @@ impl KVCacheManagerCore {
         enable_partial_hash_hits: bool,
         needs_kv_cache_zeroing: bool,
         track_metrics: bool,
+        track_events: bool,
         retention_interval: Option<usize>,
         manager_configs: Vec<PyManagerConfig>,
     ) -> Result<Self> {
@@ -494,6 +495,7 @@ impl KVCacheManagerCore {
             enable_partial_hash_hits,
             needs_kv_cache_zeroing,
             track_metrics,
+            track_events,
             retention_interval,
             manager_configs.into_iter().map(|c| c.0).collect(),
         )?;
@@ -1000,6 +1002,41 @@ impl KVCacheManagerCore {
 
     fn take_metrics_ops(&mut self) -> Vec<(u8, u32)> {
         self.coordinator.pool.take_metrics_ops()
+    }
+
+    fn take_raw_events<'py>(&mut self, py: Python<'py>) -> Result<Vec<Bound<'py, PyTuple>>> {
+        let events = self.coordinator.pool.take_raw_events();
+        let mut out = Vec::with_capacity(events.len());
+        for ev in events {
+            let tup = match ev {
+                RawKVCacheEvent::FullStored {
+                    group_id,
+                    block_size,
+                    num_cached_blocks,
+                    num_full_blocks,
+                    stored_indices,
+                } => (
+                    0u8,
+                    group_id,
+                    block_size,
+                    num_cached_blocks,
+                    num_full_blocks,
+                    stored_indices,
+                )
+                    .into_pyobject(py)?,
+                RawKVCacheEvent::PartialStored {
+                    group_id,
+                    num_tokens,
+                } => (1u8, group_id, num_tokens).into_pyobject(py)?,
+                RawKVCacheEvent::Removed {
+                    group_id,
+                    block_hash,
+                } => (2u8, group_id, PyBytes::new(py, &block_hash)).into_pyobject(py)?,
+                RawKVCacheEvent::AllCleared => (3u8,).into_pyobject(py)?,
+            };
+            out.push(tup);
+        }
+        Ok(out)
     }
 
     fn take_triggered_reuse_ids(&mut self) -> Vec<u32> {

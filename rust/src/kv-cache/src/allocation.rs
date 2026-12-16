@@ -360,6 +360,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             None,
             vec![full],
         )

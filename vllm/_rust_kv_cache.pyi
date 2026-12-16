@@ -3,9 +3,15 @@
 """Type stubs for the native `vllm._rust_kv_cache` PyO3 extension."""
 
 from collections.abc import Sequence
-from typing import Protocol, TypeAlias
+from typing import Literal, Protocol, TypeAlias
 
 ComputedBlocks: TypeAlias = NativeBlockView | Sequence[Sequence[int]]
+RawKVCacheEvent: TypeAlias = (
+    tuple[Literal[0], int, int, int, int, list[int]]
+    | tuple[Literal[1], int, int]
+    | tuple[Literal[2], int, bytes]
+    | tuple[Literal[3]]
+)
 
 class KVCacheRequest(Protocol):
     """Request attributes read across the boundary by `PyRequestReader`."""
@@ -106,6 +112,7 @@ class KVCacheManagerCore:
         enable_partial_hash_hits: bool,
         needs_kv_cache_zeroing: bool,
         track_metrics: bool,
+        track_events: bool,
         retention_interval: int | None,
         manager_configs: Sequence[ManagerConfig],
     ) -> None: ...
@@ -250,6 +257,7 @@ class KVCacheManagerCore:
         num_in_flight_tokens: int,
     ) -> list[tuple[int, int, int]]: ...
     def take_metrics_ops(self) -> list[tuple[int, int]]: ...
+    def take_raw_events(self) -> list[RawKVCacheEvent]: ...
     def take_triggered_reuse_ids(self) -> list[int]: ...
     def record_blocks_for_zeroing(self, request_id: str, start_token: int) -> None: ...
     @property

@@ -420,6 +420,8 @@ where
     }
     let before = *cached_blocks;
     if before < num_full_blocks {
+        let track_events = pool.tracks_events();
+        let mut stored_indices = Vec::new();
         let range_start = before.max(table.first_live);
         for index in range_start..num_full_blocks {
             let block_id = table.get(index).unwrap_or(0);
@@ -434,6 +436,18 @@ where
                 (index + 1) * block_size,
                 false,
             )?;
+            if track_events {
+                stored_indices.push(index);
+            }
+        }
+        if track_events {
+            pool.record_full_blocks_stored(
+                group_id,
+                block_size,
+                before,
+                num_full_blocks,
+                stored_indices,
+            );
         }
         *cached_blocks = num_full_blocks;
         *has_cached_entry = true;

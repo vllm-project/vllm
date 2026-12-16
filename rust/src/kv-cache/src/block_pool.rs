@@ -28,6 +28,26 @@ impl CacheKey {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RawKVCacheEvent {
+    FullStored {
+        group_id: usize,
+        block_size: usize,
+        num_cached_blocks: usize,
+        num_full_blocks: usize,
+        stored_indices: Vec<usize>,
+    },
+    PartialStored {
+        group_id: usize,
+        num_tokens: usize,
+    },
+    Removed {
+        group_id: usize,
+        block_hash: Box<[u8]>,
+    },
+    AllCleared,
+}
+
 #[derive(Default)]
 struct BlockState {
     ref_count: u32,
@@ -41,6 +61,7 @@ struct BlockState {
 pub struct BlockPool {
     enable_caching: bool,
     track_metrics: bool,
+    track_events: bool,
     blocks: Vec<BlockState>,
     free_head: Option<u32>,
     free_tail: Option<u32>,
@@ -53,6 +74,7 @@ pub struct BlockPool {
     /// on device before this step's forward pass starts.
     unmaterialized_block_ids: FxHashSet<u32>,
     metrics_ops: Vec<(u8, u32)>,
+    raw_events: Vec<RawKVCacheEvent>,
     reuse_watchers: FxHashSet<u32>,
     triggered_reuse_ids: Vec<u32>,
 }
@@ -63,6 +85,7 @@ impl BlockPool {
         num_groups: usize,
         enable_caching: bool,
         track_metrics: bool,
+        track_events: bool,
     ) -> Result<Self> {
         if num_blocks == 0 {
             bail_invalid_config!("the KV cache pool must include at least the null block");
@@ -81,6 +104,7 @@ impl BlockPool {
         Ok(Self {
             enable_caching,
             track_metrics,
+            track_events,
             blocks,
             free_head,
             free_tail,
@@ -90,9 +114,33 @@ impl BlockPool {
             secondary_cache_keys: FxHashMap::default(),
             unmaterialized_block_ids: FxHashSet::default(),
             metrics_ops: Vec::new(),
+            raw_events: Vec::new(),
             reuse_watchers: FxHashSet::default(),
             triggered_reuse_ids: Vec::new(),
         })
+    }
+
+    pub(crate) fn tracks_events(&self) -> bool {
+        self.track_events
+    }
+
+    pub(crate) fn record_full_blocks_stored(
+        &mut self,
+        group_id: usize,
+        block_size: usize,
+        num_cached_blocks: usize,
+        num_full_blocks: usize,
+        stored_indices: Vec<usize>,
+    ) {
+        if self.track_events {
+            self.raw_events.push(RawKVCacheEvent::FullStored {
+                group_id,
+                block_size,
+                num_cached_blocks,
+                num_full_blocks,
+                stored_indices,
+            });
+        }
     }
 
     fn state(&self, block_id: u32) -> Result<&BlockState> {
@@ -213,10 +261,27 @@ impl BlockPool {
         let Some(primary) = self.blocks[block_id as usize].cache_key.take() else {
             return false;
         };
-        let mut removed = self.remove_key_entry(&primary, block_id);
+        let mut removed = false;
+        if self.remove_key_entry(&primary, block_id) {
+            removed = true;
+            if self.track_events {
+                self.raw_events.push(RawKVCacheEvent::Removed {
+                    group_id: primary.group_id,
+                    block_hash: primary.block_hash,
+                });
+            }
+        }
         if let Some(secondaries) = self.secondary_cache_keys.remove(&block_id) {
             for key in secondaries {
-                removed |= self.remove_key_entry(&key, block_id);
+                if self.remove_key_entry(&key, block_id) {
+                    removed = true;
+                    if self.track_events {
+                        self.raw_events.push(RawKVCacheEvent::Removed {
+                            group_id: key.group_id,
+                            block_hash: key.block_hash,
+                        });
+                    }
+                }
             }
         }
         self.blocks[block_id as usize].block_hash_num_tokens = 0;
@@ -493,9 +558,16 @@ impl BlockPool {
         {
             self.clear_cached_hashes(block_id);
         }
+        let group_id = cache_key.group_id;
         self.insert_hash_key(block_id, cache_key, num_tokens);
         if newly_populated {
             self.unmaterialized_block_ids.insert(block_id);
+        }
+        if self.track_events && !already_cached {
+            self.raw_events.push(RawKVCacheEvent::PartialStored {
+                group_id,
+                num_tokens,
+            });
         }
         Ok(())
     }
@@ -570,6 +642,9 @@ impl BlockPool {
             state.block_hash_num_tokens = 0;
         }
         self.cached_head = None;
+        if self.track_events {
+            self.raw_events.push(RawKVCacheEvent::AllCleared);
+        }
         true
     }
 
@@ -609,6 +684,10 @@ impl BlockPool {
         std::mem::take(&mut self.metrics_ops)
     }
 
+    pub fn take_raw_events(&mut self) -> Vec<RawKVCacheEvent> {
+        std::mem::take(&mut self.raw_events)
+    }
+
     pub fn take_triggered_reuse_ids(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.triggered_reuse_ids)
     }
@@ -621,7 +700,7 @@ mod tests {
     use super::*;
 
     fn pool(num_blocks: usize) -> BlockPool {
-        BlockPool::new(num_blocks, 1, true, false).unwrap()
+        BlockPool::new(num_blocks, 1, true, false, false).unwrap()
     }
 
     #[test]

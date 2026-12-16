@@ -8,8 +8,15 @@ from typing import Any, Literal, overload
 import numpy as np
 import numpy.typing as npt
 
-from vllm.distributed.kv_events import MEDIUM_GPU, KVCacheEvent
+from vllm.distributed.kv_events import (
+    MEDIUM_GPU,
+    AllBlocksCleared,
+    BlockRemoved,
+    BlockStored,
+    KVCacheEvent,
+)
 from vllm.logger import init_logger
+from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import (
     _validate_prefix_cache_retention_interval,
@@ -19,10 +26,16 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
+    ExternalBlockHash,
     KVCacheBlock,
     KVCacheBlockCopy,
+    generate_block_hash_extra_keys,
+    generate_lookahead_block_hash_extra_keys,
     make_block_hash_with_group_id,
+    maybe_convert_block_hash,
     partial_hash_hits_enabled,
+    resolve_block_hashes,
+    to_event_extra_keys,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
@@ -36,6 +49,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SinkFullAttentionManager,
     SlidingWindowManager,
     SparseSlidingWindowManager,
+    get_kv_cache_kind,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -654,6 +668,7 @@ class _BlockPoolFacade:
         hash_block_size: int,
         num_hash_lookahead_tokens: int,
         enable_caching: bool,
+        enable_kv_cache_events: bool,
         metrics_collector: KVCacheMetricsCollector | None,
     ) -> None:
         self._manager = manager
@@ -661,7 +676,8 @@ class _BlockPoolFacade:
         self.hash_block_size = hash_block_size
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self.enable_caching = enable_caching
-        self.enable_kv_cache_events = False
+        self.enable_kv_cache_events = enable_kv_cache_events
+        self.kv_event_queue: list[KVCacheEvent] = []
         self.metrics_collector = metrics_collector
         self.medium = MEDIUM_GPU
         self.blocks = _LazyBlockList(manager._core, num_gpu_blocks)
@@ -730,8 +746,161 @@ class _BlockPoolFacade:
     def reset_prefix_cache(self) -> bool:
         return self._manager.reset_prefix_cache()
 
+    def _generate_event_extra_keys(
+        self, request: Request, start: int, end: int, start_mm_idx: int
+    ) -> tuple[tuple[Any, ...] | None, int]:
+        if self.num_hash_lookahead_tokens:
+            return generate_lookahead_block_hash_extra_keys(
+                request, start, end, end + self.num_hash_lookahead_tokens, start_mm_idx
+            )
+        return generate_block_hash_extra_keys(request, start, end, start_mm_idx)
+
+    def _get_lookahead_token_ids(self, request: Request, block_end: int) -> list[int]:
+        return request.all_token_ids[
+            block_end : block_end + self.num_hash_lookahead_tokens
+        ]
+
+    def _build_block_stored_event(
+        self,
+        request: Request,
+        *,
+        block_hashes: list[ExternalBlockHash],
+        parent_block_hash: ExternalBlockHash | None,
+        start_token_idx: int,
+        end_token_idx: int,
+        block_size: int,
+        kv_cache_group_id: int,
+        extra_keys_list: list[tuple[Any, ...] | None],
+        lookahead_token_ids: list[list[int]] | None,
+    ) -> BlockStored:
+        return BlockStored(
+            block_hashes=block_hashes,
+            parent_block_hash=parent_block_hash,
+            token_ids=request.all_token_ids[start_token_idx:end_token_idx],
+            block_size=block_size,
+            lora_id=request.lora_request.adapter_id if request.lora_request else None,
+            medium=self.medium,
+            lora_name=request.lora_request.name if request.lora_request else None,
+            extra_keys=to_event_extra_keys(extra_keys_list),
+            group_idx=kv_cache_group_id,
+            session_id=request.session_id,
+            lookahead_token_ids=lookahead_token_ids,
+        )
+
+    def _append_full_stored_event(
+        self,
+        request: Request,
+        group_id: int,
+        block_size: int,
+        num_cached_blocks: int,
+        num_full_blocks: int,
+        stored_indices: Sequence[int],
+    ) -> None:
+        block_hashes = resolve_block_hashes(
+            request.block_hashes, self.hash_block_size, block_size
+        )
+        parent_block_hash = (
+            maybe_convert_block_hash(block_hashes[num_cached_blocks - 1])
+            if num_cached_blocks > 0
+            else None
+        )
+        new_hashes: list[ExternalBlockHash] = []
+        extra_keys_list: list[tuple[Any, ...] | None] = []
+        lookahead_token_ids: list[list[int]] | None = (
+            [] if self.num_hash_lookahead_tokens else None
+        )
+        curr_mm_idx = 0
+        for idx in stored_indices:
+            new_hashes.append(maybe_convert_block_hash(block_hashes[idx]))
+            block_start = idx * block_size
+            block_end = block_start + block_size
+            extra_keys, curr_mm_idx = self._generate_event_extra_keys(
+                request, block_start, block_end, curr_mm_idx
+            )
+            extra_keys_list.append(extra_keys)
+            if lookahead_token_ids is not None:
+                lookahead_token_ids.append(
+                    self._get_lookahead_token_ids(request, block_end)
+                )
+        self.kv_event_queue.append(
+            self._build_block_stored_event(
+                request,
+                block_hashes=new_hashes,
+                parent_block_hash=parent_block_hash,
+                start_token_idx=num_cached_blocks * block_size,
+                end_token_idx=num_full_blocks * block_size,
+                block_size=block_size,
+                kv_cache_group_id=group_id,
+                extra_keys_list=extra_keys_list,
+                lookahead_token_ids=lookahead_token_ids,
+            )
+        )
+
+    def _append_partial_stored_event(
+        self, request: Request, group_id: int, num_tokens: int
+    ) -> None:
+        num_hash_blocks = num_tokens // self.hash_block_size
+        block_hash = request.block_hashes[num_hash_blocks - 1]
+        parent_block_hash = (
+            maybe_convert_block_hash(request.block_hashes[num_hash_blocks - 2])
+            if num_hash_blocks > 1
+            else None
+        )
+        block_start = (num_hash_blocks - 1) * self.hash_block_size
+        block_end = num_tokens
+        curr_mm_idx = 0
+        mm_features = request.mm_features
+        if block_start > 0 and mm_features:
+            last_mm_pos = mm_features[-1].mm_position
+            if last_mm_pos.offset + last_mm_pos.length > block_start:
+                curr_mm_idx, _ = get_mm_features_in_window(
+                    mm_features, block_start, block_end
+                )
+        extra_keys, _ = self._generate_event_extra_keys(
+            request, block_start, block_end, curr_mm_idx
+        )
+        self.kv_event_queue.append(
+            self._build_block_stored_event(
+                request,
+                block_hashes=[maybe_convert_block_hash(block_hash)],
+                parent_block_hash=parent_block_hash,
+                start_token_idx=block_start,
+                end_token_idx=block_end,
+                block_size=block_end - block_start,
+                kv_cache_group_id=group_id,
+                extra_keys_list=[extra_keys],
+                lookahead_token_ids=(
+                    [self._get_lookahead_token_ids(request, block_end)]
+                    if self.num_hash_lookahead_tokens
+                    else None
+                ),
+            )
+        )
+
+    def emit_cached_block_events(
+        self,
+        request: Request,
+        num_cached_blocks: int,
+        block_size: int,
+        kv_cache_group_id: int,
+    ) -> None:
+        if not self.enable_kv_cache_events or num_cached_blocks == 0:
+            return
+        self._append_full_stored_event(
+            request,
+            group_id=kv_cache_group_id,
+            block_size=block_size,
+            num_cached_blocks=0,
+            num_full_blocks=num_cached_blocks,
+            stored_indices=range(num_cached_blocks),
+        )
+
     def take_events(self) -> list[KVCacheEvent]:
-        return []
+        if not self.enable_kv_cache_events:
+            return []
+        events = self.kv_event_queue
+        self.kv_event_queue = []
+        return events
 
     def _notify_triggered_reuse(self) -> None:
         if not self._reuse_watchers:
@@ -849,8 +1018,7 @@ class RustKVCacheManager:
         kv_cache_config: KVCacheConfig, *, enable_kv_cache_events: bool = False
     ) -> bool:
         """Whether this config is supported natively without Python fallback."""
-        if enable_kv_cache_events:
-            return False
+        del enable_kv_cache_events
         groups = kv_cache_config.kv_cache_groups
         return not any(g.host_resident for g in groups) and all(
             g.manager_cls in _SUPPORTED_MANAGER_CLASSES for g in groups
@@ -872,11 +1040,6 @@ class RustKVCacheManager:
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
     ) -> None:
-        if enable_kv_cache_events:
-            raise ValueError(
-                "RustKVCacheManager does not support enable_kv_cache_events=True; "
-                "use create_rust_kv_cache_manager to fall back to KVCacheManager."
-            )
         if max_in_flight_tokens is None:
             max_in_flight_tokens = max_model_len
 
@@ -914,12 +1077,21 @@ class RustKVCacheManager:
             for g in groups
         )
         self.enable_caching = enable_caching
-        self.enable_kv_cache_events = False
+        self.enable_kv_cache_events = enable_kv_cache_events
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self.collect_stats = collect_stats
         self.metrics_collector = metrics_collector
         self.prefix_cache_stats = PrefixCacheStats() if collect_stats else None
         self.mamba_shared_prefix_checkpoint = mamba_shared_prefix_checkpoint
+        self.kv_cache_event_metadata = tuple(
+            (
+                get_kv_cache_kind(
+                    group.manager_config, group.kv_cache_specs.values()
+                ).value,
+                getattr(group.manager_config.params, "sliding_window", None),
+            )
+            for group in groups
+        )
 
         cache_hit_alignment_tokens = (
             effective_block_sizes[0]
@@ -938,7 +1110,7 @@ class RustKVCacheManager:
         if watermark < 0:
             raise ValueError("watermark must be non-negative")
         self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
-        self._has_post_hooks = metrics_collector is not None
+        self._has_post_hooks = metrics_collector is not None or enable_kv_cache_events
 
         self.empty_kv_cache_blocks = KVCacheBlockIds(
             tuple(() for _ in range(self._num_groups))
@@ -953,6 +1125,7 @@ class RustKVCacheManager:
             enable_partial_hash_hits,
             kv_cache_config.needs_kv_cache_zeroing,
             metrics_collector is not None,
+            enable_kv_cache_events,
             kv_cache_config.prefix_cache_retention_interval,
             group_configs,
         )
@@ -962,6 +1135,7 @@ class RustKVCacheManager:
             hash_block_size=hash_block_size,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
             enable_caching=enable_caching,
+            enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
         )
         self.empty_kv_cache_blocks._block_lookup = self.block_pool.blocks
@@ -1157,9 +1331,40 @@ class RustKVCacheManager:
             elif op_kind == _METRIC_EVICTED:
                 collector.on_block_evicted(blk)
 
-    def _flush_post_hooks(self) -> None:
+    def _flush_events(self, request: Request | None = None) -> None:
+        raw_events = self._core.take_raw_events()
+        if not raw_events:
+            return
+        pool = self.block_pool
+        queue = pool.kv_event_queue
+        for ev in raw_events:
+            if ev[0] == 0:
+                _, group_id, block_size, num_cached, num_full, stored_indices = ev
+                assert request is not None
+                pool._append_full_stored_event(
+                    request, group_id, block_size, num_cached, num_full, stored_indices
+                )
+            elif ev[0] == 1:
+                _, group_id, num_tokens = ev
+                assert request is not None
+                pool._append_partial_stored_event(request, group_id, num_tokens)
+            elif ev[0] == 2:
+                _, group_id, raw_hash = ev
+                queue.append(
+                    BlockRemoved(
+                        block_hashes=[maybe_convert_block_hash(BlockHash(raw_hash))],
+                        medium=pool.medium,
+                        group_idx=group_id,
+                    )
+                )
+            else:
+                queue.append(AllBlocksCleared())
+
+    def _flush_post_hooks(self, request: Request | None = None) -> None:
         if not self._has_post_hooks:
             return
+        if self.enable_kv_cache_events:
+            self._flush_events(request)
         if self.metrics_collector is not None:
             self._flush_metrics()
         if self.block_pool._reuse_watchers:
@@ -1276,6 +1481,19 @@ class RustKVCacheManager:
         view, num_computed_tokens, num_uncached = self._core.match_prefix(
             request.block_hashes, max_len, request.num_tokens
         )
+        if (
+            num_computed_tokens > 0
+            and self.enable_kv_cache_events
+            and getattr(request, "kv_cache_report_mode", "incremental") == "full"
+        ):
+            for group_idx, group_ids in enumerate(view.to_lists()):
+                if group_ids:
+                    self.block_pool.emit_cached_block_events(
+                        request,
+                        len(group_ids),
+                        self.group_block_sizes[group_idx],
+                        group_idx,
+                    )
         shared_prefix_boundary = (
             num_computed_tokens + num_uncached if num_uncached else 0
         )
@@ -1358,7 +1576,7 @@ class RustKVCacheManager:
             skip_zeroing_group_ids or None,
         )
         if self._has_post_hooks:
-            self._flush_post_hooks()
+            self._flush_post_hooks(request)
         if result is None:
             return None
         if not result:
@@ -1370,12 +1588,12 @@ class RustKVCacheManager:
     def free(self, request: Request) -> None:
         self._core.free(*self._free_args(request))
         if self._has_post_hooks:
-            self._flush_post_hooks()
+            self._flush_post_hooks(request)
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         block_ids = self._core.pop_blocks_for_free(*self._free_args(request))
         if self._has_post_hooks:
-            self._flush_post_hooks()
+            self._flush_post_hooks(request)
         blocks = self.block_pool.blocks
         return [blocks[bid] for bid in block_ids]
 
@@ -1442,7 +1660,7 @@ class RustKVCacheManager:
                 request.num_computed_tokens,
             )
             if self._has_post_hooks:
-                self._flush_post_hooks()
+                self._flush_post_hooks(request)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         self._core.evict_blocks(list(block_ids))
@@ -1513,7 +1731,23 @@ class RustKVCacheManager:
         return KVCacheBlockIds(tuple(result), self.block_pool.blocks)
 
     def take_events(self) -> list[KVCacheEvent]:
-        return []
+        events = self.block_pool.take_events()
+        for event in events:
+            if not isinstance(event, BlockStored):
+                continue
+            if event.group_idx is None:
+                continue
+            if event.group_idx < 0 or event.group_idx >= len(
+                self.kv_cache_event_metadata
+            ):
+                logger.warning(
+                    "Group index `%s` not in KV cache metadata", event.group_idx
+                )
+                continue
+            kind, sliding_window = self.kv_cache_event_metadata[event.group_idx]
+            event.kv_cache_spec_kind = kind
+            event.kv_cache_spec_sliding_window = sliding_window
+        return events
 
     def take_new_block_ids(self) -> list[int]:
         return self._core.take_new_block_ids()
@@ -1600,7 +1834,7 @@ def create_rust_kv_cache_manager(
     **kwargs: Any,
 ) -> RustKVCacheManager | KVCacheManager:
     """Construct the unified native KV cache manager, falling back cleanly to
-    Python `KVCacheManager` for unsupported groups or KV cache events."""
+    Python `KVCacheManager` for unsupported groups."""
     kv_cache_config: KVCacheConfig = kwargs["kv_cache_config"]
     enable_kv_cache_events = bool(kwargs.get("enable_kv_cache_events", False))
     if not RustKVCacheManager.is_supported(
@@ -1617,8 +1851,6 @@ def create_rust_kv_cache_manager(
                 if g.host_resident or g.manager_cls not in _SUPPORTED_MANAGER_CLASSES
             }
         )
-        if enable_kv_cache_events:
-            reasons.append("enable_kv_cache_events=True")
         logger.warning_once(
             "VLLM_USE_RUST_KV_CACHE_MANAGER=1 falling back to Python "
             "KVCacheManager (%s).",

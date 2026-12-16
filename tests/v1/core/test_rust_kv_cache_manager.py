@@ -1485,8 +1485,9 @@ def test_rust_kv_connector_and_metrics_match_python():
 
 
 def test_rust_manager_falls_back_cleanly_for_unsupported_configs():
-    """Host-resident/HiSparse configs and enable_kv_cache_events=True must fall
-    back to Python KVCacheManager rather than raising."""
+    """Host-resident/HiSparse configs must fall back to Python KVCacheManager
+    rather than raising, while enable_kv_cache_events=True and
+    same_step_hits=False run natively on RustKVCacheManager."""
     pytest.importorskip("vllm._rust_kv_cache")
     from vllm.v1.core.rust_kv_cache_manager import (
         RustKVCacheManager,
@@ -1520,7 +1521,7 @@ def test_rust_manager_falls_back_cleanly_for_unsupported_configs():
 
     std_cfg = _make_hybrid_kv_cache_config(16, num_blocks=32, spec_types=["full"])
     assert RustKVCacheManager.is_supported(std_cfg)
-    assert not RustKVCacheManager.is_supported(std_cfg, enable_kv_cache_events=True)
+    assert RustKVCacheManager.is_supported(std_cfg, enable_kv_cache_events=True)
     ev_mgr = create_rust_kv_cache_manager(
         kv_cache_config=std_cfg,
         max_model_len=512,
@@ -1528,7 +1529,7 @@ def test_rust_manager_falls_back_cleanly_for_unsupported_configs():
         hash_block_size=16,
         enable_kv_cache_events=True,
     )
-    assert isinstance(ev_mgr, KVCacheManager)
+    assert isinstance(ev_mgr, RustKVCacheManager)
     r0 = make_request("r0", list(range(32)), 16, sha256)
     assert ev_mgr.allocate_slots(r0, 32) is not None
     assert len(ev_mgr.take_events()) == 1
@@ -2468,3 +2469,220 @@ def test_rust_sparse_sliding_window_parity(chunks: tuple[int, ...]):
         mgr_defer.allocate_slots(c, 4, hit_c, cb_c, full_sequence_must_fit=True)
         is not None
     )
+
+
+def test_rust_kv_cache_events_full_lifecycle_parity():
+    """Side-by-side parity for KV cache events across BlockStored, eviction
+    BlockRemoved, explicit evict_blocks, AllBlocksCleared, LoRA, session_id,
+    multimodal extra_keys, and lookahead_token_ids."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.distributed.kv_events import AllBlocksCleared, BlockRemoved, BlockStored
+    from vllm.lora.request import LoRARequest
+    from vllm.multimodal.inputs import PlaceholderRange
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    block_size = 16
+    blocks_to_cache = 3
+    lora_req = LoRARequest(lora_name="lora_a", lora_int_id=7, lora_path="/tmp/a")
+
+    def run(mgr_cls):
+        cfg = make_kv_cache_config(block_size, num_blocks=blocks_to_cache + 2)
+        mgr = mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=1024,
+            scheduler_block_size=block_size,
+            hash_block_size=block_size,
+            num_hash_lookahead_tokens=2,
+            enable_caching=True,
+            enable_kv_cache_events=True,
+        )
+
+        # Store with LoRA, session_id, MM feature, and lookahead tokens.
+        num_tokens = block_size * blocks_to_cache + 2
+        r0 = make_request(
+            "r0",
+            list(range(num_tokens)),
+            block_size,
+            sha256,
+            num_hash_lookahead_tokens=2,
+            lora_request=lora_req,
+            session_id="sess-1",
+            mm_positions=[PlaceholderRange(offset=4, length=6)],
+            mm_hashes=["img-hash-0"],
+        )
+        assert mgr.allocate_slots(r0, num_tokens) is not None
+        ev_store = mgr.take_events()
+        assert mgr.take_events() == []
+        assert len(mgr.block_pool.kv_event_queue) == 0
+
+        # Free and reallocate with a different prompt to force LRU eviction
+        # (BlockRemoved events must precede the new BlockStored event).
+        mgr.free(r0)
+        r1 = make_request(
+            "r1",
+            list(range(1000, 1000 + num_tokens)),
+            block_size,
+            sha256,
+            num_hash_lookahead_tokens=2,
+        )
+        assert mgr.allocate_slots(r1, r1.num_tokens) is not None
+        ev_evict_and_store = mgr.take_events()
+
+        # Explicit evict_blocks emits BlockRemoved.
+        r1_first_bid = mgr.get_block_ids("r1")[0][0]
+        mgr.evict_blocks({r1_first_bid})
+        ev_explicit_evict = mgr.take_events()
+
+        # Reset emits AllBlocksCleared (only when all blocks are free).
+        assert mgr.reset_prefix_cache() is False
+        assert mgr.take_events() == []
+        mgr.free(r1)
+        assert mgr.reset_prefix_cache() is True
+        ev_reset = mgr.take_events()
+
+        # Disabled events emit nothing.
+        mgr_off = mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=1024,
+            scheduler_block_size=block_size,
+            hash_block_size=block_size,
+            enable_caching=True,
+            enable_kv_cache_events=False,
+        )
+        r_off = make_request("r_off", list(range(32)), block_size, sha256)
+        assert mgr_off.allocate_slots(r_off, 32) is not None
+        mgr_off.free(r_off)
+        assert mgr_off.reset_prefix_cache() is True
+        assert mgr_off.take_events() == []
+
+        return ev_store, ev_evict_and_store, ev_explicit_evict, ev_reset
+
+    py_out = run(KVCacheManager)
+    rs_out = run(RustKVCacheManager)
+    assert rs_out == py_out
+    ev_store, ev_evict_and_store, ev_explicit_evict, ev_reset = rs_out
+    assert len(ev_store) == 1 and isinstance(ev_store[0], BlockStored)
+    assert ev_store[0].lora_id == 7 and ev_store[0].session_id == "sess-1"
+    assert ev_store[0].extra_keys is not None
+    assert ev_store[0].lookahead_token_ids is not None
+    assert all(isinstance(e, BlockRemoved) for e in ev_evict_and_store[:-1])
+    assert isinstance(ev_evict_and_store[-1], BlockStored)
+    assert len(ev_explicit_evict) == 1 and isinstance(
+        ev_explicit_evict[0], BlockRemoved
+    )
+    assert len(ev_reset) == 1 and isinstance(ev_reset[0], AllBlocksCleared)
+
+
+def test_rust_kv_cache_events_hybrid_partial_and_full_report_parity():
+    """Side-by-side parity for hybrid multi-group KV cache events (group_idx,
+    kv_cache_spec_kind, sliding_window, partial-block store & promotion
+    remove-then-store, Mamba free decode-resume / null-slot skip) and
+    `kv_cache_report_mode='full'` with DCP effective block size."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.distributed.kv_events import BlockRemoved, BlockStored
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    # 1. Hybrid full (bs=64) + Mamba (bs=16) with partial hash hits,
+    # partial -> full promotion (BlockRemoved then BlockStored), and Mamba free.
+    def run_hybrid_partial(mgr_cls):
+        cfg = _make_hybrid_kv_cache_config(
+            16, num_blocks=128, spec_types=["full", "mamba"]
+        )
+        _replace_group(cfg, 0, block_size=64)
+        _replace_group(cfg, 1, block_size=64)
+        cfg.prefix_cache_retention_interval = 0
+        mgr = mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=1024,
+            scheduler_block_size=64,
+            hash_block_size=16,
+            enable_caching=True,
+            enable_kv_cache_events=True,
+        )
+        assert mgr.enable_partial_hash_hits is True
+
+        # Prompt of 35 tokens -> partial block at 32 in full-attn (bs=64) +
+        # full blocks in Mamba (bs=16).
+        r0 = make_request("r0", list(range(35)), 16, sha256)
+        assert mgr.allocate_slots(r0, 35) is not None
+        r0.num_computed_tokens = 35
+        ev_prefill = mgr.take_events()
+
+        # Decode past 64 tokens -> promotes full-attn block 0 from partial@32
+        # to full@64 (emits BlockRemoved for partial, then BlockStored for full).
+        for tok in range(1000, 1030):
+            r0.append_output_token_ids(tok)
+            assert mgr.allocate_slots(r0, 1) is not None
+            r0.num_computed_tokens += 1
+        ev_promote = mgr.take_events()
+        mgr.free(r0)
+        ev_free = mgr.take_events()
+        return ev_prefill, ev_promote, ev_free
+
+    py_hyb = run_hybrid_partial(KVCacheManager)
+    rs_hyb = run_hybrid_partial(RustKVCacheManager)
+    assert rs_hyb == py_hyb
+    assert any(isinstance(e, BlockRemoved) for e in rs_hyb[1])
+    assert any(isinstance(e, BlockStored) for e in rs_hyb[1])
+
+    # 2. Three-group hybrid (full + SWA + Mamba) per-group event metadata.
+    def run_three_group_meta(mgr_cls):
+        cfg = _make_hybrid_kv_cache_config(
+            16, num_blocks=64, spec_types=["full", "sliding_window", "mamba"]
+        )
+        mgr = mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=1024,
+            scheduler_block_size=16,
+            hash_block_size=16,
+            enable_caching=True,
+            enable_kv_cache_events=True,
+        )
+        r = make_request("r_meta", list(range(32)), 16, sha256)
+        assert mgr.allocate_slots(r, 32) is not None
+        return mgr.take_events()
+
+    py_meta = run_three_group_meta(KVCacheManager)
+    rs_meta = run_three_group_meta(RustKVCacheManager)
+    assert rs_meta == py_meta
+    assert {
+        (e.group_idx, e.kv_cache_spec_kind, e.kv_cache_spec_sliding_window)
+        for e in rs_meta
+        if isinstance(e, BlockStored)
+    } == {
+        (0, "full_attention", None),
+        (1, "sliding_window", 32),
+        (2, "mamba", None),
+    }
+
+    # 3. `kv_cache_report_mode == "full"` with DCP effective block size.
+    def run_dcp_full_report(mgr_cls):
+        phys_bs = 64
+        dcp = 8
+        eff_bs = phys_bs * dcp
+        mgr = mgr_cls(
+            kv_cache_config=make_kv_cache_config(phys_bs, num_blocks=8),
+            max_model_len=8192,
+            scheduler_block_size=eff_bs,
+            hash_block_size=eff_bs,
+            enable_caching=True,
+            enable_kv_cache_events=True,
+            dcp_world_size=dcp,
+        )
+        tokens = list(range(2 * eff_bs))
+        prime = make_request("prime", tokens, eff_bs, sha256)
+        assert mgr.allocate_slots(prime, len(tokens)) is not None
+        ev_prime = mgr.take_events()
+        mgr.free(prime)
+
+        trigger = make_request("trigger", tokens, eff_bs, sha256)
+        trigger.kv_cache_report_mode = "full"
+        mgr.get_computed_blocks(trigger)
+        ev_full_report = mgr.take_events()
+        return ev_prime, ev_full_report
+
+    py_dcp = run_dcp_full_report(KVCacheManager)
+    rs_dcp = run_dcp_full_report(RustKVCacheManager)
+    assert rs_dcp == py_dcp
+    assert len(rs_dcp[1]) == 1 and isinstance(rs_dcp[1][0], BlockStored)
+    assert rs_dcp[1][0].block_size == 64 * 8

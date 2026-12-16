@@ -70,6 +70,7 @@ impl KVCacheCoordinator {
         enable_partial_hash_hits: bool,
         needs_kv_cache_zeroing: bool,
         track_metrics: bool,
+        track_events: bool,
         retention_interval: Option<usize>,
         manager_configs: Vec<ManagerConfig>,
     ) -> Result<Self> {
@@ -163,7 +164,13 @@ impl KVCacheCoordinator {
                     .is_some_and(|pc| pc.needs_prompt_metadata(enable_caching, hash_block_size))
             });
 
-        let pool = BlockPool::new(num_blocks, group_count, enable_caching, track_metrics)?;
+        let pool = BlockPool::new(
+            num_blocks,
+            group_count,
+            enable_caching,
+            track_metrics,
+            track_events,
+        )?;
         let empty_groups = (0..group_count).map(|_| BlockTable::default()).collect();
         let config = CoordConfig {
             scheduler_block_size,
