@@ -294,10 +294,9 @@ async def test_batched_parser_receives_each_prompt_prefix() -> None:
     serving.enable_prompt_tokens_details = False
     serving._include_reasoning_tokens_details = False
     serving.enable_log_outputs = False
-    serving.online_renderer = MagicMock()
-    serving.renderer = HfRenderer(
-        MockVllmConfig(MockModelConfig(), parallel_config=MockParallelConfig()),
-        tokenizer=None,
+    config = MockVllmConfig(MockModelConfig(), MockParallelConfig())
+    serving.online_renderer = OnlineRenderer(
+        config.model_config, HfRenderer(config, tokenizer=None), request_logger=None
     )
 
     request = BatchChatCompletionRequest(

@@ -187,7 +187,9 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 else await self._get_trace_headers(raw_request.headers)
             )
             session_id = self._get_session_id(single_request, raw_request)
-            chat_template_kwargs = self._effective_chat_template_kwargs(single_request)
+            chat_template_kwargs = self.online_renderer.effective_chat_template_kwargs(
+                single_request
+            )
             parser = (
                 self._make_parser(single_request, tokenizer, chat_template_kwargs)
                 if self.parser_cls is not None
@@ -300,13 +302,10 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                     single_request = request.to_chat_completion_request(
                         request.messages[prompt_idx]
                     )
-                    parser = parser_cls(
-                        tokenizer,
-                        None,
-                        chat_template_kwargs=self._effective_chat_template_kwargs(
-                            single_request
-                        ),
+                    kwargs = self.online_renderer.effective_chat_template_kwargs(
+                        single_request
                     )
+                    parser = parser_cls(tokenizer, None, chat_template_kwargs=kwargs)
                     parser.set_prompt_token_ids(final_res.prompt_token_ids)
                     reasoning, content, _ = parser.parse(
                         output.text,
