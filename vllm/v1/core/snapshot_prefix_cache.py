@@ -440,10 +440,13 @@ class SnapshotIndex:
         """For window-only layouts: the deepest position past `node`, up to
         `limit`, where other snapshots hold every block a hit needs (full
         attention from `node` on, and each window), made a snapshot under
-        `node`. Block mode (`HybridKVCacheCoordinator.find_longest_cache_hit`)
-        hits there, combining blocks that different requests cached. A lookup
-        may only probe, so this does not touch the LRU: a hit that pins the
-        snapshot does."""
+        `node` (or the windows of a KV-only node there). Block mode
+        (`HybridKVCacheCoordinator.find_longest_cache_hit`) hits there,
+        combining blocks that different requests cached. Every lookup records
+        it, including one that only probes (`get_num_cached_tokens`), so it
+        takes no pin and no recency: a new snapshot holds only blocks other
+        snapshots hold and ranks ahead of every eviction candidate a request
+        has used. A hit that pins it refreshes it on release."""
         g = self.g
         lo = node.position if node is not None else 0
         top = round_down(limit, g)
