@@ -15,6 +15,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     FullAttentionManager,
     SlidingWindowManager,
+    get_kv_cache_kind,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -192,6 +193,9 @@ def build_offloading_config(
             sliding_window_size_in_chunks=get_sliding_window_size_in_chunks(
                 group, tokens_per_block * blocks_per_chunk
             ),
+            kv_cache_kind=get_kv_cache_kind(
+                group.manager_config, group.kv_cache_specs.values()
+            ).value,
         )
         for (group_id, group), tokens_per_block in zip(
             selected_groups, group_tokens_per_block

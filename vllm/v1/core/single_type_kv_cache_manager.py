@@ -3160,7 +3160,10 @@ class HiSparseHostManager(FullAttentionManager):
             num_hash_lookahead_tokens=device_pool.num_hash_lookahead_tokens,
             enable_kv_cache_events=device_pool.enable_kv_cache_events,
             metrics_collector=(
-                KVCacheMetricsCollector(device_pool.metrics_collector.sample_rate)
+                KVCacheMetricsCollector(
+                    device_pool.metrics_collector.sample_rate,
+                    group_kinds=device_pool.metrics_collector.group_kinds,
+                )
                 if device_pool.metrics_collector is not None
                 else None
             ),

@@ -273,19 +273,28 @@ record:
 ### KV Cache Residency Metrics
 
 We also emit a set of histograms that describe how long sampled KV cache
-blocks stay resident and how often they are reused. Sampling
+blocks stay resident in the prefix cache and how often they are reused. Only
+blocks that get a prefix-cache hash are sampled: a block that is never hashed
+(e.g. a sliding-window block outside the retained window) can never be hit,
+so its time in the pool says nothing about prefix retention. Sampling
 (`--kv-cache-metrics-sample`) keeps the overhead tiny; when a block is
 chosen we record:
 
-- `lifetime` – allocation ⟶ eviction
-- `idle before eviction` – last touch ⟶ eviction
+- `lifetime` – first hash ⟶ eviction
+- `idle before eviction` – last release (the last request holding the block
+  freed it) ⟶ eviction
 - `reuse gaps` – the pauses between touches when the block gets reused
 
 Those map directly to the Prometheus metrics:
 
 - `vllm:kv_block_lifetime_seconds` – how long each sampled block exists.
-- `vllm:kv_block_idle_before_evict_seconds` – idle tail after the final access.
+- `vllm:kv_block_idle_before_evict_seconds` – idle tail after the final release.
 - `vllm:kv_block_reuse_gap_seconds` – time between consecutive touches.
+
+Each observation carries a `kv_cache_kind` label with the kind of the block's
+KV cache group (`full_attention`, `sliding_window`, `mamba`, ...). In a hybrid
+model a cached prefix is reusable only while every group still holds it, so
+compare the kinds rather than reading the total.
 
 The engine core only ships raw eviction events via `SchedulerStats`; the
 frontend drains them, turns them into Prometheus observations, and also

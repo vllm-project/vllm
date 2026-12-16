@@ -970,7 +970,7 @@ def test_request_invalidate_drops_only_the_keys_it_stored(
     assert stats is not None
     # Only k2 was ready when it was dropped.
     lifetimes = stats.data["data"][CPUOffloadingMetrics.CPU_CHUNK_LIFETIME]
-    assert len(lifetimes[("invalidation",)]) == 1
+    assert len(lifetimes[("invalidation", "unknown")]) == 1
 
     assert [mgr.lookup(k, _ctx()) for k in (k1, k2, k3)] == [
         LookupResult.HIT,

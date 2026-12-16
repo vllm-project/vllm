@@ -3779,11 +3779,11 @@ def test_peer_lookup_counts_as_demand_only_after_fetch(fetch, manager_lock):
         stats = primary.get_stats()
         assert stats is not None
         evictions = stats.data["data"][CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS]
-        assert evictions == {("true" if fetch else "false",): 1}
+        assert evictions == {("true" if fetch else "false", "unknown"): 1}
         first_demands = stats.data["data"].get(
             CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND, {}
         )
-        assert len(first_demands.get((), [])) == int(fetch)
+        assert len(first_demands.get(("unknown",), [])) == int(fetch)
     finally:
         tiering.shutdown()
         consumer.shutdown()
@@ -3829,7 +3829,7 @@ def test_pd_store_counts_only_fetched_keys_as_demand(manager_lock):
         stats = primary.get_stats()
         assert stats is not None
         evictions = stats.data["data"][CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS]
-        assert evictions == {("true",): 1, ("false",): 1}
+        assert evictions == {("true", "unknown"): 1, ("false", "unknown"): 1}
     finally:
         tiering.shutdown()
         consumer.shutdown()

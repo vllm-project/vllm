@@ -552,14 +552,57 @@ def test_cpu_manager_reports_chunk_eviction_metrics(monkeypatch):
     stats = manager.get_stats()
     assert stats is not None
     values = stats.data["data"]
+    # The manager was given no group kinds.
     assert values[CPUOffloadingMetrics.CPU_CHUNK_LIFETIME] == {
-        ("eviction",): [20, 70, 50, 30]
+        ("eviction", "unknown"): [20, 70, 50, 30]
     }
-    assert values[CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT][()] == [60]
-    assert values[CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND][()] == [10]
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT] == {
+        ("unknown",): [60]
+    }
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND] == {
+        ("unknown",): [10]
+    }
     assert values[CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS] == {
-        ("false",): 3,
-        ("true",): 1,
+        ("false", "unknown"): 3,
+        ("true", "unknown"): 1,
+    }
+
+
+def test_cpu_manager_labels_chunk_metrics_by_group_kind(monkeypatch):
+    """Full-attention and sliding-window chunks are reported apart."""
+    clock = 10.0
+    monkeypatch.setattr(manager_module, "monotonic", lambda: clock)
+    manager = CPUOffloadingManager(
+        num_chunks=2, group_kinds={0: "full_attention", 1: "sliding_window"}
+    )
+    trigger = StoreTrigger.ON_COMPUTE
+    full = make_offload_key(b"full", 0)
+    swa = make_offload_key(b"swa", 1)
+    for key in (full, swa):
+        assert manager.prepare_store([key], _EMPTY_REQ_CTX, trigger=trigger)
+        manager.complete_store([key], _EMPTY_REQ_CTX, trigger=trigger)
+    clock = 20.0
+    reuse_keys(manager, [full])
+    clock = 50.0
+    stored = manager.prepare_store(to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=trigger)
+    assert stored is not None and set(stored.evicted_keys) == {full, swa}
+
+    stats = manager.get_stats()
+    assert stats is not None
+    values = stats.data["data"]
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_LIFETIME] == {
+        ("eviction", "full_attention"): [40],
+        ("eviction", "sliding_window"): [40],
+    }
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT] == {
+        ("full_attention",): [30]
+    }
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND] == {
+        ("full_attention",): [10]
+    }
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS] == {
+        ("true", "full_attention"): 1,
+        ("false", "sliding_window"): 1,
     }
 
 

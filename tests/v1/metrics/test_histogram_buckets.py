@@ -19,6 +19,7 @@ from vllm.v1.metrics.buckets import (
 )
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.metrics.stats import KVCacheEvictionEvent, SchedulerStats
 
 pytestmark = pytest.mark.cpu_test
 
@@ -242,6 +243,21 @@ def collect_histogram_buckets() -> dict[str, list[float]]:
     return found
 
 
+def record_kv_block_eviction(
+    logger: PrometheusStatLogger, kind: str = "full_attention"
+) -> None:
+    """The residency histograms are labelled by KV cache kind, so their
+    children (and bucket samples) appear with the first eviction of a kind."""
+    logger.record(
+        SchedulerStats(
+            kv_cache_eviction_events=[
+                KVCacheEvictionEvent(2.0, 1.0, (0.5,), kv_cache_kind=kind)
+            ]
+        ),
+        None,
+    )
+
+
 def build_logger_config(
     observability_config: ObservabilityConfig,
 ) -> VllmConfig:
@@ -261,7 +277,7 @@ def test_prometheus_logger_default_buckets():
     config = build_logger_config(ObservabilityConfig(kv_cache_metrics=True))
     assert config.model_config.max_model_len == TEST_MODEL_MAX_LEN
     try:
-        PrometheusStatLogger(config)
+        record_kv_block_eviction(PrometheusStatLogger(config))
         found = collect_histogram_buckets()
         assert set(found) == set(METRIC_FAMILIES)
         for metric_name, family in METRIC_FAMILIES.items():
@@ -311,11 +327,31 @@ def test_prometheus_logger_applies_overrides():
         )
     )
     try:
-        PrometheusStatLogger(config)
+        record_kv_block_eviction(PrometheusStatLogger(config))
         found = collect_histogram_buckets()
         assert set(found) == set(METRIC_FAMILIES)
         for metric_name, family in METRIC_FAMILIES.items():
             assert found[metric_name] == overridden[family], metric_name
+    finally:
+        unregister_vllm_metrics()
+
+
+def test_kv_block_residency_labelled_by_kv_cache_kind():
+    """Each KV cache kind gets its own series, and nothing else does."""
+    config = build_logger_config(ObservabilityConfig(kv_cache_metrics=True))
+    try:
+        logger = PrometheusStatLogger(config)
+        record_kv_block_eviction(logger, "full_attention")
+        record_kv_block_eviction(logger, "sliding_window")
+        record_kv_block_eviction(logger, "full_attention")
+        counts = {}
+        for metric in prometheus_client.REGISTRY.collect():
+            if metric.name != "vllm:kv_block_idle_before_evict_seconds":
+                continue
+            for sample in metric.samples:
+                if sample.name.endswith("_count"):
+                    counts[sample.labels["kv_cache_kind"]] = sample.value
+        assert counts == {"full_attention": 2.0, "sliding_window": 1.0}
     finally:
         unregister_vllm_metrics()
 

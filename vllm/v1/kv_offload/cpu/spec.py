@@ -143,32 +143,37 @@ class CPUOffloadingSpec(OffloadingSpec):
                 OffloadingHistogramMetadata(
                     documentation=(
                         "Seconds from the last demand of a CPU chunk to its "
-                        "capacity eviction. Not observed for unused chunks."
+                        "capacity eviction, by the KV cache kind of its group. "
+                        "Not observed for unused chunks."
                     ),
                     buckets=_CHUNK_AGE_BUCKETS,
+                    labelnames=("kv_cache_kind",),
                 )
             ),
             CPUOffloadingMetrics.CPU_CHUNK_LIFETIME: OffloadingHistogramMetadata(
                 documentation=(
                     "Seconds from CPU chunk readiness to its removal, by whether "
-                    "a capacity eviction or a cpu.invalidate hint removed it."
+                    "a capacity eviction or a cpu.invalidate hint removed it and "
+                    "by the KV cache kind of its group."
                 ),
                 buckets=_CHUNK_AGE_BUCKETS,
-                labelnames=("reason",),
+                labelnames=("reason", "kv_cache_kind"),
             ),
             CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS: OffloadingCounterMetadata(
                 documentation=(
                     "Capacity evictions by whether a GPU load or a peer ever "
-                    "demanded the chunk."
+                    "demanded the chunk and by the KV cache kind of its group."
                 ),
-                labelnames=("ever_used",),
+                labelnames=("ever_used", "kv_cache_kind"),
             ),
             CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND: (
                 OffloadingHistogramMetadata(
                     documentation=(
-                        "Seconds from CPU chunk readiness to its first demand."
+                        "Seconds from CPU chunk readiness to its first demand, "
+                        "by the KV cache kind of its group."
                     ),
                     buckets=(0.1, 0.5, 1, 5, 15, 60, 300, 1800, 3600, 14400),
+                    labelnames=("kv_cache_kind",),
                 )
             ),
         }
@@ -296,7 +301,13 @@ class CPUOffloadingSpec(OffloadingSpec):
             # Maximum entries in the internal tracker's LRU table.
             "max_tracker_size": int(self.extra_config.get("max_tracker_size", 64_000)),
             "info": self.cpu_info,
+            "group_kinds": self.group_kinds,
         }
+
+    @property
+    def group_kinds(self) -> dict[int, str]:
+        """KV cache kind label of each offloaded group, by group index."""
+        return {group.group_id: group.kv_cache_kind for group in self.config.groups}
 
     @override
     def get_manager(

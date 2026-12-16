@@ -30,6 +30,7 @@ from vllm.v1.kv_offload.base import (
     get_offload_group_idx,
 )
 from vllm.v1.kv_offload.cpu.common import (
+    UNKNOWN_KV_CACHE_KIND,
     CPULoadStoreSpec,
     CPUOffloadingInfo,
     CPUOffloadingMetrics,
@@ -87,8 +88,12 @@ class CPUOffloadingManager(OffloadingManager):
         store_threshold: int = 1,
         max_tracker_size: int = 64_000,
         info: CPUOffloadingInfo | None = None,
+        group_kinds: Mapping[int, str] | None = None,
     ):
         self.medium: Medium = Medium.CPU
+        # KV cache kind label of each offloaded group, by group index (the
+        # one packed into each OffloadKey). Chunk residency metrics carry it.
+        self._group_kinds: Mapping[int, str] = dict(group_kinds or {})
         self._num_chunks: int = num_chunks
         self._config_info: ConfigInfoMapping = (
             info.as_config_info() if info is not None else {}
@@ -152,12 +157,16 @@ class CPUOffloadingManager(OffloadingManager):
         self._retention.on_chunk_evicted(key)
         self._free_list.append(chunk.chunk_id)
 
+    def _kv_cache_kind(self, key: OffloadKey) -> str:
+        """The kind label of the group `key` belongs to."""
+        return self._group_kinds.get(get_offload_group_idx(key), UNKNOWN_KV_CACHE_KIND)
+
     def _remove_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         if chunk.is_ready:
             self._chunk_stats.observe_histogram(
                 CPUOffloadingMetrics.CPU_CHUNK_LIFETIME,
                 monotonic() - chunk.ready_time,
-                labelvalues=("invalidation",),
+                labelvalues=("invalidation", self._kv_cache_kind(key)),
             )
         self._policy.remove(key)
         self._free_chunk(key, chunk)
@@ -277,12 +286,13 @@ class CPUOffloadingManager(OffloadingManager):
             key for key in reused_keys if key not in state.inserted_keys
         )
 
-    def _mark_demand(self, chunk: ChunkStatus, at: float) -> None:
+    def _mark_demand(self, key: OffloadKey, chunk: ChunkStatus, at: float) -> None:
         if not chunk.ever_used:
             chunk.ever_used = True
             self._chunk_stats.observe_histogram(
                 CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND,
                 at - chunk.ready_time,
+                labelvalues=(self._kv_cache_kind(key),),
             )
         chunk.last_demand_time = max(chunk.last_demand_time, at)
 
@@ -294,7 +304,7 @@ class CPUOffloadingManager(OffloadingManager):
         for key in keys:
             chunk = self._policy.get(key)
             if chunk is not None and chunk.is_ready and at >= chunk.ready_time:
-                self._mark_demand(chunk, at)
+                self._mark_demand(key, chunk, at)
 
     # --- CPUOffloadingManager interface ---
 
@@ -373,7 +383,7 @@ class CPUOffloadingManager(OffloadingManager):
             assert chunk is not None, f"Chunk {key!r} not found in cache"
             assert chunk.is_ready, f"Chunk {key!r} is not ready for reading"
             if record_access:
-                self._mark_demand(chunk, monotonic())
+                self._mark_demand(key, chunk, monotonic())
             if chunk.ref_cnt == 0:
                 self._policy.mark_non_evictable(key)
                 self._num_evictable_cache_chunks -= 1  # ref_cnt 0 -> 1
@@ -554,19 +564,21 @@ class CPUOffloadingManager(OffloadingManager):
 
             now = monotonic()
             for key, chunk in evicted:
+                kind = self._kv_cache_kind(key)
                 self._chunk_stats.observe_histogram(
                     CPUOffloadingMetrics.CPU_CHUNK_LIFETIME,
                     now - chunk.ready_time,
-                    labelvalues=("eviction",),
+                    labelvalues=("eviction", kind),
                 )
                 if chunk.ever_used:
                     self._chunk_stats.observe_histogram(
                         CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT,
                         now - chunk.last_demand_time,
+                        labelvalues=(kind,),
                     )
                 self._chunk_stats.increase_counter(
                     CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS,
-                    labelvalues=("true" if chunk.ever_used else "false",),
+                    labelvalues=("true" if chunk.ever_used else "false", kind),
                 )
                 self._free_chunk(key, chunk)
                 to_evict.append(key)

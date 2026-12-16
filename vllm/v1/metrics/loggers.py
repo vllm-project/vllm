@@ -5,6 +5,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from typing import Any
 
 from prometheus_client import Counter, Gauge, Histogram
 
@@ -1052,50 +1053,45 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 "kv_cache_residency", overrides=custom_buckets
             )
 
-            histogram_kv_block_lifetime = self._histogram_cls(
+            # Samples are prefix-cached blocks only, labelled by the kind of
+            # their KV cache group (full_attention, sliding_window, mamba, ...).
+            kv_block_labelnames = labelnames + ["kv_cache_kind"]
+            self.histogram_kv_block_lifetime = self._histogram_cls(
                 name="vllm:kv_block_lifetime_seconds",
                 documentation=(
-                    "Histogram of KV cache block lifetime from allocation to eviction. "
-                    "Sampled metrics (controlled by --kv-cache-metrics-sample)."
-                ),
-                buckets=kv_cache_residency_buckets,
-                labelnames=labelnames,
-            )
-            self.histogram_kv_block_lifetime = create_metric_per_engine(
-                histogram_kv_block_lifetime, per_engine_labelvalues
-            )
-
-            histogram_kv_block_idle_before_evict = self._histogram_cls(
-                name="vllm:kv_block_idle_before_evict_seconds",
-                documentation=(
-                    "Histogram of idle time before KV cache block eviction. "
-                    "Sampled metrics (controlled by --kv-cache-metrics-sample)."
-                ),
-                buckets=kv_cache_residency_buckets,
-                labelnames=labelnames,
-            )
-            self.histogram_kv_block_idle_before_evict = create_metric_per_engine(
-                histogram_kv_block_idle_before_evict, per_engine_labelvalues
-            )
-
-            histogram_kv_block_reuse_gap = self._histogram_cls(
-                name="vllm:kv_block_reuse_gap_seconds",
-                documentation=(
-                    "Histogram of time gaps between consecutive KV cache block "
-                    "accesses. Only the most recent accesses are recorded "
-                    "(ring buffer). Sampled metrics (controlled by "
+                    "Histogram of prefix-cached KV cache block lifetime, from the "
+                    "block entering the prefix cache to its eviction, by KV cache "
+                    "group kind. Sampled metrics (controlled by "
                     "--kv-cache-metrics-sample)."
                 ),
                 buckets=kv_cache_residency_buckets,
-                labelnames=labelnames,
+                labelnames=kv_block_labelnames,
             )
-            self.histogram_kv_block_reuse_gap = create_metric_per_engine(
-                histogram_kv_block_reuse_gap, per_engine_labelvalues
+            self.histogram_kv_block_idle_before_evict = self._histogram_cls(
+                name="vllm:kv_block_idle_before_evict_seconds",
+                documentation=(
+                    "Histogram of the time a prefix-cached KV cache block spent "
+                    "since its last use (a hit, or its last request releasing "
+                    "it) before eviction, by KV cache group kind. Sampled "
+                    "metrics (controlled by --kv-cache-metrics-sample)."
+                ),
+                buckets=kv_cache_residency_buckets,
+                labelnames=kv_block_labelnames,
             )
-        else:
-            self.histogram_kv_block_lifetime = {}
-            self.histogram_kv_block_idle_before_evict = {}
-            self.histogram_kv_block_reuse_gap = {}
+            self.histogram_kv_block_reuse_gap = self._histogram_cls(
+                name="vllm:kv_block_reuse_gap_seconds",
+                documentation=(
+                    "Histogram of time gaps between consecutive prefix-cache hits "
+                    "on a KV cache block, by KV cache group kind. Only the most "
+                    "recent accesses are recorded (ring buffer). Sampled metrics "
+                    "(controlled by --kv-cache-metrics-sample)."
+                ),
+                buckets=kv_cache_residency_buckets,
+                labelnames=kv_block_labelnames,
+            )
+        # (histogram, engine_idx, kv_cache_kind) -> bound child, made on the
+        # first sample: the kinds are those of the model's KV cache groups.
+        self._kv_block_histogram_children: dict[tuple[int, int, str], Any] = {}
 
         #
         # LoRA metrics
@@ -1148,6 +1144,14 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             metrics_info = config_obj.metrics_info()
             metrics_info["engine"] = str(engine_index)
             info_gauge.labels(**metrics_info).set(1)
+
+    def _kv_block_histogram(self, histogram: Any, engine_idx: int, kind: str) -> Any:
+        key = (id(histogram), engine_idx, kind)
+        child = self._kv_block_histogram_children.get(key)
+        if child is None:
+            child = histogram.labels(*self.per_engine_labelvalues[engine_idx], kind)
+            self._kv_block_histogram_children[key] = child
+        return child
 
     def record(
         self,
@@ -1228,15 +1232,20 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 self.kv_cache_metrics_enabled
                 and scheduler_stats.kv_cache_eviction_events
             ):
-                lifetime_hist = self.histogram_kv_block_lifetime[engine_idx]
-                idle_hist = self.histogram_kv_block_idle_before_evict[engine_idx]
-                reuse_hist = self.histogram_kv_block_reuse_gap[engine_idx]
-
                 for event in scheduler_stats.kv_cache_eviction_events:
-                    lifetime_hist.observe(event.lifetime_seconds)
-                    idle_hist.observe(event.idle_seconds)
-                    for gap in event.reuse_gaps_seconds:
-                        reuse_hist.observe(gap)
+                    kind = event.kv_cache_kind
+                    self._kv_block_histogram(
+                        self.histogram_kv_block_lifetime, engine_idx, kind
+                    ).observe(event.lifetime_seconds)
+                    self._kv_block_histogram(
+                        self.histogram_kv_block_idle_before_evict, engine_idx, kind
+                    ).observe(event.idle_seconds)
+                    if event.reuse_gaps_seconds:
+                        reuse_hist = self._kv_block_histogram(
+                            self.histogram_kv_block_reuse_gap, engine_idx, kind
+                        )
+                        for gap in event.reuse_gaps_seconds:
+                            reuse_hist.observe(gap)
 
             if self.gauge_lora_info is not None:
                 running_lora_adapters = ",".join(

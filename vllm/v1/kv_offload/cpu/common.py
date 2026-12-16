@@ -8,6 +8,9 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_offload.base import BlockIDsLoadStoreSpec, ConfigInfo
 from vllm.v1.kv_offload.config import OffloadingConfig
 
+# Chunk metric label for a group whose KV cache kind is not known.
+UNKNOWN_KV_CACHE_KIND = "unknown"
+
 
 class CPUOffloadingMetrics:
     STORES_SKIPPED = "vllm:kv_offload_stores_skipped"
