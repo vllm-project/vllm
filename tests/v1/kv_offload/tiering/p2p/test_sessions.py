@@ -1086,6 +1086,16 @@ class TestClientFlows:
         assert _client_load(session, "req-p2p").aborted_at is not None
         assert _client_load(session, "req-pd").aborted_at is None
 
+    def test_take_resolved_lookups_drains(self):
+        """A response offers each newly resolved request to the manager once."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.register_lookup("req-p2p", b"k")
+        session._client.on_lookup_resp("req-p2p", [b"k"], [True])
+
+        assert session.take_resolved_lookups() == ["req-p2p"]
+        assert session.take_resolved_lookups() == []
+
     def test_load_abort_ack_timeout_surfaces_failure(self):
         """A load timeout fails the load at once, with its blocks held: the
         peer may still be writing them. If no AbortAck arrives within
