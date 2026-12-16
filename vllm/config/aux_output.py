@@ -53,10 +53,11 @@ class AuxOutputConfig:
     @property
     def aux_fields(self) -> frozenset[str]:
         """Registry-managed auxiliary output fields enabled in shared objects."""
-        fields: set[str] = set()
-        if self.enable_return_hidden_states:
-            fields.add("hidden_states")
-        return frozenset(fields)
+        return (
+            frozenset(("hidden_states",))
+            if self.enable_return_hidden_states
+            else frozenset()
+        )
 
     @property
     def enabled(self) -> bool:

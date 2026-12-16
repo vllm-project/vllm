@@ -471,10 +471,9 @@ def _rows_to_hidden_tensor(rows: np.ndarray, metadata: dict[str, str]) -> torch.
     dtype_name = metadata.get("hidden_states_dtype")
     if dtype_name == "bfloat16" or (dtype_name is None and rows.dtype == np.int16):
         return tensor.view(torch.bfloat16)
-    if dtype_name is not None:
-        target = getattr(torch, dtype_name, None)
-        if isinstance(target, torch.dtype) and tensor.dtype != target:
-            return tensor.view(target)
+    target = getattr(torch, dtype_name, None) if dtype_name is not None else None
+    if isinstance(target, torch.dtype) and tensor.dtype != target:
+        return tensor.view(target)
     return tensor
 
 
@@ -493,15 +492,13 @@ def read_aux_hidden_states(
     `out` buffer avoids per-call mmap page faults. Passing `token_ranges`
     (e.g., from `cp_token_ranges`) fetches only the objects overlapping those
     ranges."""
-    rows, token_ids, positions, metadata = read_aux_spans_batch(
+    return read_aux_hidden_states_batch(
         store,
         [spans],
-        field="hidden_states",
         timeout_s=timeout_s,
-        out=[_hidden_out_to_numpy(out)] if out is not None else None,
+        out=[out] if out is not None else None,
         token_ranges_list=[token_ranges] if token_ranges is not None else None,
     )[0]
-    return _rows_to_hidden_tensor(rows, metadata), token_ids, positions
 
 
 def _validate_abutting_spans(spans: Sequence[tuple[str, int, int]]) -> None:
@@ -791,8 +788,6 @@ def read_aux_hidden_states_batch(
     """Batch-read `"hidden_states"` for multiple sequences using double-buffered
     RDMA `batch_get_into`, optional CP `token_ranges_list`, and pre-allocated
     CPU `torch.Tensor` or NumPy `out` buffers."""
-    import torch
-
     np_out = (
         [_hidden_out_to_numpy(out[i]) for i in range(len(out))]
         if out is not None
@@ -807,10 +802,7 @@ def read_aux_hidden_states_batch(
         token_ranges_list=token_ranges_list,
     )
     return [
-        (torch.empty(0), tids, pos)
-        if rows.size == 0
-        else (_rows_to_hidden_tensor(rows, meta), tids, pos)
-        for rows, tids, pos, meta in raw
+        (_rows_to_hidden_tensor(rows, meta), tids, pos) for rows, tids, pos, meta in raw
     ]
 
 

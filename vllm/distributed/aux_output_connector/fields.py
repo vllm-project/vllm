@@ -49,8 +49,8 @@ def _snapshot_hidden_states(
     """
     if ctx.hidden_states is None:
         raise ValueError("enable_return_hidden_states requires LM-head hidden_states.")
-    dtype_name = str(ctx.hidden_states.dtype).removeprefix("torch.")
     hs = ctx.hidden_states[: ctx.num_rows]
+    dtype_name = str(hs.dtype).removeprefix("torch.")
     if hs.dtype == torch.bfloat16:
         hs = hs.view(torch.int16)
     return hs.clone(memory_format=torch.contiguous_format), {
@@ -58,15 +58,8 @@ def _snapshot_hidden_states(
     }
 
 
-def _bind_hidden_states(
-    model: torch.nn.Module, vllm_config: VllmConfig
-) -> FieldSnapshot:
-    del model, vllm_config
-    return _snapshot_hidden_states
-
-
 FIELD_BINDERS: dict[str, FieldBinder] = {
-    HIDDEN_STATES: _bind_hidden_states,
+    HIDDEN_STATES: lambda _model, _vllm_config: _snapshot_hidden_states,
 }
 
 
@@ -76,8 +69,7 @@ class AuxFieldCapturer:
     def __init__(self, model: torch.nn.Module, vllm_config: VllmConfig) -> None:
         self._snapshots: dict[str, FieldSnapshot] = {}
         for name in sorted(vllm_config.aux_output_config.aux_fields):
-            binder = FIELD_BINDERS.get(name)
-            if binder is None:
+            if (binder := FIELD_BINDERS.get(name)) is None:
                 raise KeyError(f"Unknown auxiliary output field: {name!r}")
             self._snapshots[name] = binder(model, vllm_config)
 
@@ -92,8 +84,7 @@ class AuxFieldCapturer:
         tensors: dict[str, torch.Tensor] = {}
         metadata: dict[str, str] = {}
         for name, take in self._snapshots.items():
-            tensor, meta = take(ctx)
-            tensors[name] = tensor
+            tensors[name], meta = take(ctx)
             if meta:
                 metadata.update(meta)
         return tensors, metadata
