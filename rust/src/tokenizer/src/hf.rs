@@ -295,7 +295,9 @@ impl Tokenizer for HuggingFaceTokenizer {
 
     fn token_bytes(&self, token_id: u32) -> Option<Vec<u8>> {
         match &self.backend {
-            Backend::FastokensByteLevel(t) => t.id_to_token(token_id).map(byte_level_token_bytes),
+            Backend::FastokensByteLevel { tokenizer: t, .. } => {
+                t.id_to_token(token_id).map(byte_level_token_bytes)
+            }
             // Byte-level tokenizers load with fastokens. The `tokenizers` fallback
             // is for components fastokens lacks, which byte-level ones rarely use.
             Backend::Hf { .. } | Backend::Fastokens(_) => None,
