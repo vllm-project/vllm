@@ -134,8 +134,8 @@ enabled.
 To reduce the size of the `/metrics` response, use
 [fewer histogram buckets](#custom-histogram-buckets). To limit which samples
 Prometheus stores after scraping, add a `metric_relabel_configs` rule to the
-vLLM scrape job. For example, this job keeps request counts, queue depth,
-running requests, KV cache usage, and the samples needed for mean latency:
+vLLM scrape job. This example keeps request counts by finish reason, queue
+depth, running requests, KV cache usage, and the samples needed for mean latency.
 
 ```yaml
 scrape_configs:
@@ -148,10 +148,13 @@ scrape_configs:
         action: keep
 ```
 
-If your dashboards use `histogram_quantile` for end-to-end latency, change
-`(sum|count)` to `(sum|count|bucket)` to retain the bucket series too.
-With Prometheus Operator, put the rule under `metricRelabelings` on the
-corresponding `ServiceMonitor` endpoint and use `sourceLabels` for the label list.
+The rule matches metric names, so it keeps all `finished_reason` values for
+`vllm:request_success_total`, including `abort` and `error`. Add any other metrics
+your dashboards and alerts need. For example, if you use `histogram_quantile`
+for end-to-end latency, change `(sum|count)` to `(sum|count|bucket)`.
+
+With Prometheus Operator, put the rule under `spec.endpoints[].metricRelabelings`
+on the vLLM `ServiceMonitor` endpoint and use `sourceLabels: [__name__]`.
 
 After the next successful scrape, compare `scrape_samples_scraped` with
 `scrape_samples_post_metric_relabeling` for the same job and instance in
