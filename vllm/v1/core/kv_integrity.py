@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
 from collections.abc import Collection
+from dataclasses import dataclass, field
 
 import vllm.envs as envs
 from vllm.logger import init_logger
@@ -11,19 +12,29 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 logger = init_logger(__name__)
 
 
-class LoadedKVTracker:
-    """Tracks the blocks a KV connector loads KV into, for the workers to record
-    that KV before any request's reads of it are verified."""
+@dataclass
+class KVLoads:
+    """A step's news of the KV loads of a KV connector. Block IDs are per KV
+    cache group."""
+
+    # Finished since the last step, on every worker.
+    finished: list[str] = field(default_factory=list)
+    # Async loads of requests admitted in this step.
+    started: dict[str, list[list[int]]] = field(default_factory=dict)
+    # Loads that finish within this step's forward.
+    sync: list[list[list[int]]] = field(default_factory=list)
+
+
+class KVLoadTracker:
+    """Tells the workers which blocks a KV connector loads KV into, for them to
+    record that KV before any request's reads of it are verified."""
 
     def __init__(self, kv_cache_manager: KVCacheManager):
         self._kv_cache_manager = kv_cache_manager
-        # Async loads in progress: request -> block IDs per KV cache group.
-        self._loading: dict[str, list[list[int]]] = {}
-        # Loads for the next forward to record.
-        self._loaded: list[list[list[int]]] = []
+        self._loads = KVLoads()
 
     @classmethod
-    def create(cls, kv_cache_manager: KVCacheManager) -> "LoadedKVTracker | None":
+    def create(cls, kv_cache_manager: KVCacheManager) -> "KVLoadTracker | None":
         if envs.VLLM_KV_INTEGRITY_CHECK_SAMPLES <= 0:
             return None
         return cls(kv_cache_manager)
@@ -40,22 +51,16 @@ class LoadedKVTracker:
             for group, ids in zip(groups, block_ids, strict=True)
         ]
         if is_async:
-            self._loading[request_id] = load
+            self._loads.started[request_id] = load
         else:
-            # Loaded before the end of this step's forward.
-            self._loaded.append(load)
+            self._loads.sync.append(load)
 
     def load_finished(self, request_id: str) -> None:
-        if (load := self._loading.pop(request_id, None)) is not None:
-            self._loaded.append(load)
+        self._loads.finished.append(request_id)
 
-    def take_loaded(self) -> list[list[int]] | None:
-        """The block IDs, per KV cache group, to record in the step being
-        scheduled, which must run a forward."""
-        if not self._loaded:
-            return None
-        loads, self._loaded = self._loaded, []
-        return [sum(group_ids, []) for group_ids in zip(*loads)]
+    def take(self) -> KVLoads:
+        loads, self._loads = self._loads, KVLoads()
+        return loads
 
 
 def discard_corrupted_kv(

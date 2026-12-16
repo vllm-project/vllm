@@ -18,13 +18,14 @@ the block's slots rotate over the group's layers, so a block with
 
 Covers append-only attention groups (full, sink and sliding-window attention).
 Groups whose state is updated in place (Mamba, ring buffers), HiSparse groups
-and drafter layers are not checked. KV loaded by a KV connector is recorded in
-the first step after its load, before any request's reads of it are verified.
-Whether it was loaded intact is for KV checksums to verify (`enable_kv_checksum`).
+and drafter layers are not checked. KV loaded by a KV connector is recorded once
+its load finishes, before any request's reads of it are verified. Whether it was
+loaded intact is for KV checksums to verify (`enable_kv_checksum`), which read it
+right after it is recorded, so that no later change is missed by both.
 """
 
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -36,6 +37,7 @@ from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.core.kv_integrity import KVLoads
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -100,6 +102,10 @@ class KVIntegrityChecker:
         self.first_bad_pos = torch.empty(max_num_reqs, dtype=torch.int32, device=device)
         # The last checked step's first_bad_pos on the host, and its requests.
         self._step_results: tuple[torch.Tensor, list[str]] | None = None
+        # Block IDs, per KV cache group, of async loads in progress, and of the
+        # loads that the next check records.
+        self._loading: dict[str, list[list[int]]] = {}
+        self._loads_to_record: list[list[list[int]]] = []
         # [mismatches in the current step, mismatches in total]. The total is
         # never reset, so dropping a step's readback loses only its details.
         self.counts = torch.zeros(2, dtype=torch.int64, device=device)
@@ -134,6 +140,25 @@ class KVIntegrityChecker:
             )
         torch.accelerator.synchronize()
 
+    def bind_loads(self, loads: KVLoads) -> None:
+        """Take the step's news of KV loads, before its forward if any."""
+        for req_id in loads.finished:
+            # This worker's connector did not report it, e.g. as only some do.
+            if (block_ids := self._loading.pop(req_id, None)) is not None:
+                self._loads_to_record.append(block_ids)
+        self._loading.update(loads.started)
+        self._loads_to_record += loads.sync
+
+    def record_finished_loads(
+        self, finished_recving: Iterable[str], finished_req_ids: Iterable[str]
+    ) -> None:
+        """Record the KV of async loads that this worker finished."""
+        for req_id in finished_recving:
+            if (block_ids := self._loading.pop(req_id, None)) is not None:
+                self._record_blocks(block_ids)
+        for req_id in finished_req_ids:
+            self._loading.pop(req_id, None)
+
     def check(
         self,
         scheduler_output: SchedulerOutput,
@@ -146,15 +171,9 @@ class KVIntegrityChecker:
         assert block_tables is not None and slot_mappings is not None
         self._poll(block=False)
 
-        if (loaded := scheduler_output.loaded_kv_block_ids) is not None:
-            for g in self.groups:
-                if block_ids := loaded[g.group_id]:
-                    blocks = async_tensor_h2d(
-                        np.array(block_ids, dtype=np.int64), device=self.base.device
-                    )
-                    tokens = torch.arange(g.block_size, device=self.base.device)
-                    slots = (blocks[:, None] * g.block_size + tokens).flatten()
-                    self._record(g, slots, len(slots))
+        for block_ids in self._loads_to_record:
+            self._record_blocks(block_ids)
+        self._loads_to_record.clear()
 
         if copies := scheduler_output.kv_cache_block_copies:
             src, dst = async_tensor_h2d(
@@ -254,6 +273,16 @@ class KVIntegrityChecker:
             ALIGNED=g.aligned,
             BLOCK=256,
         )
+
+    def _record_blocks(self, block_ids: list[list[int]]) -> None:
+        for g in self.groups:
+            if ids := block_ids[g.group_id]:
+                blocks = async_tensor_h2d(
+                    np.array(ids, dtype=np.int64), device=self.base.device
+                )
+                tokens = torch.arange(g.block_size, device=self.base.device)
+                slots = (blocks[:, None] * g.block_size + tokens).flatten()
+                self._record(g, slots, len(slots))
 
     def _record(
         self, g: _GroupMirror, slot_mapping: torch.Tensor, num_tokens: int
@@ -430,6 +459,7 @@ def maybe_create_kv_integrity_checker(
         report_failures=report_failures,
     )
     checker.warmup()
+    model_runner.kv_connector.set_kv_integrity_checker(checker)
     return checker
 
 

@@ -67,6 +67,7 @@ from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.kv_integrity import KVLoads
 from vllm.v1.core.sched.diffusion_scheduler import (
     DiffusionAsyncScheduler,
     DiffusionScheduler,
@@ -11491,8 +11492,8 @@ def test_corrupted_kv_fails_requests_holding_it_and_evicts_it():
 @pytest.mark.parametrize("is_async", [False, True])
 def test_loaded_kv_blocks_are_sent_to_workers(monkeypatch, is_async: bool):
     """With the KV integrity check, workers are told which blocks a connector
-    loaded, with the first forward after (or during) the load. They verify the KV
-    of all others, so blocks of a local prefix hit must not be included."""
+    loads, when the load starts, and when it has finished. They verify the KV of
+    all others, so blocks of a local prefix hit must not be included."""
     from tests.v1.kv_connector.unit.utils import create_model_runner_output
 
     monkeypatch.setenv("VLLM_KV_INTEGRITY_CHECK_SAMPLES", "1")
@@ -11508,13 +11509,16 @@ def test_loaded_kv_blocks_are_sent_to_workers(monkeypatch, is_async: bool):
         )
         scheduler.add_request(request)
         output = scheduler.schedule()
+        (block_ids,) = scheduler.kv_cache_manager.get_block_ids(req_id)
+        load = [[block_ids[num_local_blocks]]]
         if is_async:
-            assert output.loaded_kv_block_ids is None
+            assert output.kv_loads == KVLoads(started={req_id: load})
             scheduler.update_from_output(
                 output, create_model_runner_output([], finished_recving={req_id})
             )
             output = scheduler.schedule()
-        (block_ids,) = scheduler.kv_cache_manager.get_block_ids(req_id)
-        assert output.loaded_kv_block_ids == [[block_ids[num_local_blocks]]]
+            assert output.kv_loads == KVLoads(finished=[req_id])
+        else:
+            assert output.kv_loads == KVLoads(sync=[load])
         scheduler.update_from_output(output, create_model_runner_output([request]))
-        assert scheduler.schedule().loaded_kv_block_ids is None
+        assert scheduler.schedule().kv_loads == KVLoads()

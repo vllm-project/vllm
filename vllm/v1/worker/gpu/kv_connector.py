@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.kv_integrity import KVIntegrityChecker
 
 logger = init_logger(__name__)
 
@@ -133,6 +134,10 @@ class KVConnector:
     def reset_capture_state(self) -> None:
         pass
 
+    def set_kv_integrity_checker(self, checker: "KVIntegrityChecker") -> None:
+        """Have `checker` record the KV that the connector loads."""
+        pass
+
 
 class ActiveKVConnector(KVConnector):
     def __init__(
@@ -150,6 +155,7 @@ class ActiveKVConnector(KVConnector):
         self.kv_checksum_worker = create_kv_checksum_worker(
             vllm_config, kv_cache_config, kv_caches_dict
         )
+        self._kv_integrity: KVIntegrityChecker | None = None
 
         self._pending_load_kwargs: dict[str, Any] | None = None
         self._output_copy_stream = output_copy_stream
@@ -225,6 +231,8 @@ class ActiveKVConnector(KVConnector):
         )
         if self.kv_checksum_worker is not None:
             self.kv_checksum_worker.bind(scheduler_output.kv_checksum_scheduled)
+        if self._kv_integrity is not None and scheduler_output.kv_loads is not None:
+            self._kv_integrity.bind_loads(scheduler_output.kv_loads)
 
         self._has_sync_loads = scheduler_output.has_sync_kv_loads
         if self._has_sync_loads or self.kv_checksum_worker is not None:
@@ -275,6 +283,9 @@ class ActiveKVConnector(KVConnector):
     def reset_capture_state(self) -> None:
         self.kv_connector.reset_capture_state()
 
+    def set_kv_integrity_checker(self, checker: "KVIntegrityChecker") -> None:
+        self._kv_integrity = checker
+
     def post_forward(
         self, finished_req_ids: set[str], defer_finalize: bool = False
     ) -> KVConnectorOutput | None:
@@ -290,7 +301,7 @@ class ActiveKVConnector(KVConnector):
             raise error
         if not defer_finalize:
             self.kv_connector.wait_for_save()
-        transfer_results = self.kv_connector.get_transfer_results(finished_req_ids)
+        transfer_results = self._get_transfer_results(finished_req_ids)
         output = self._build_transfer_output(transfer_results)
         output.kv_connector_worker_meta = (
             self.kv_connector.build_connector_worker_meta()
@@ -377,7 +388,7 @@ class ActiveKVConnector(KVConnector):
     def poll(self) -> None:
         try:
             with torch.inference_mode():
-                transfer_results = self.kv_connector.get_transfer_results(set())
+                transfer_results = self._get_transfer_results(set())
                 results = self._build_transfer_output(transfer_results)
                 kv_checksums = self._checksum(transfer_results, set(), results)
                 if not results.is_empty():
@@ -394,6 +405,16 @@ class ActiveKVConnector(KVConnector):
             # From the end of a poll, so that slow polls don't run back to back.
             self._next_poll_time = time.monotonic() + _POLL_INTERVAL_S
         self._hold_transfer_results(results, kv_checksums)
+
+    def _get_transfer_results(
+        self, finished_req_ids: set[str]
+    ) -> "KVConnectorTransferResults":
+        results = self.kv_connector.get_transfer_results(finished_req_ids)
+        if self._kv_integrity is not None:
+            self._kv_integrity.record_finished_loads(
+                results.finished_recving, finished_req_ids
+            )
+        return results
 
     def _build_transfer_output(
         self, results: "KVConnectorTransferResults"
