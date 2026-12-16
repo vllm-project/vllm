@@ -2421,6 +2421,167 @@ def test_aiter_triton_mxfp4_bf16_swigluoai_uninterleave_requires_clamp_limit(
         )
 
 
+@pytest.mark.parametrize("num_tokens", [8, 512, 4096])
+@pytest.mark.skipif(
+    not (ROCM_GFX1250 and ROCM_AITER_AVAILABLE), reason="Requires gfx1250 + AITER"
+)
+@torch.inference_mode()
+def test_aiter_w4a4_flydsl_minimax_m3(num_tokens: int, monkeypatch: pytest.MonkeyPatch):
+    """A MiniMax-M3 TP4-rank W4A4 layer on gfx1250 through AITER's FlyDSL
+    grouped MoE is deterministic and as close to an fp32 reference (from the
+    dequantized weights, routed by vLLM's top-k) as the Triton/Gluon kernels
+    it replaces, on the same weights."""
+    import vllm.distributed.parallel_state as ps
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe import FusedMoEConfig
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEParallelConfig,
+        get_routing_method_type,
+    )
+    from vllm.model_executor.layers.fused_moe.experts import aiter_mxfp4_w4a4_moe
+    from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a4_moe import (
+        AiterW4A4ExpertsMonolithic,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        Mxfp4MoeBackend,
+        convert_weight_to_mxfp4_moe_kernel_format,
+        make_mxfp4_moe_kernel,
+        make_mxfp4_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
+        grouped_topk,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    if not aiter_mxfp4_w4a4_moe._flydsl_moe_available():
+        pytest.skip("AITER has no gfx1250 FlyDSL grouped MoE")
+    init_workspace_manager(torch.accelerator.current_device_index())
+    monkeypatch.setattr(ps, "_TP", types.SimpleNamespace(world_size=1))
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+
+    num_experts, topk, hidden_size, intermediate_size = 128, 4, 6144, 768
+    activation = MoEActivation.SWIGLUOAI_UNINTERLEAVE
+    backend = Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4
+    torch.manual_seed(0)
+    device, dtype = "cuda", torch.bfloat16
+
+    def quantize(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        packed, scale = dynamic_mxfp4_quant(w.view(-1, w.shape[-1]))
+        shape = (*w.shape[:-1], -1)
+        return (
+            packed.view(torch.uint8).view(shape),
+            scale.view(torch.uint8).view(shape),
+        )
+
+    w13 = 0.05 * torch.randn(
+        num_experts, 2 * intermediate_size, hidden_size, dtype=dtype, device=device
+    )
+    w13[:, intermediate_size:] *= 3.0
+    w2 = 0.05 * torch.randn(
+        num_experts, hidden_size, intermediate_size, dtype=dtype, device=device
+    )
+    w13_q, w13_s = quantize(w13)
+    w2_q, w2_s = quantize(w2)
+    w13_dq = mxfp4_dequantize(w13_q, w13_s)
+    w2_dq = mxfp4_dequantize(w2_q, w2_s)
+
+    x = torch.randn(num_tokens, hidden_size, dtype=dtype, device=device)
+    router_logits = 2.0 * torch.randn(num_tokens, num_experts, device=device)
+    routing_kwargs: dict = dict(
+        e_score_correction_bias=0.5 * torch.randn(num_experts, device=device),
+        routed_scaling_factor=1.0,
+    )
+    topk_weights, topk_ids = grouped_topk(
+        x,
+        router_logits,
+        topk,
+        True,
+        num_expert_group=1,
+        topk_group=1,
+        scoring_func="sigmoid",
+        **routing_kwargs,
+    )
+    ref = torch.zeros(num_tokens, hidden_size, device=device)
+    for e in topk_ids.unique().tolist():
+        rows, slots = (topk_ids == e).nonzero(as_tuple=True)
+        act = swiglu(x[rows].float() @ w13_dq[e].float().T, limit=7.0)
+        weights = topk_weights[rows, slots, None].float()
+        ref.index_add_(0, rows, (act @ w2_dq[e].float().T) * weights)
+
+    moe_config = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=topk,
+        hidden_dim=hidden_size,
+        intermediate_size=intermediate_size,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=activation,
+        in_dtype=dtype,
+        device=torch.device("cuda"),
+        routing_method=get_routing_method_type("sigmoid", topk, True, None, True),
+        router_logits_dtype=torch.float32,
+    )
+    layer = torch.nn.Module()
+    layer.moe_config = moe_config
+    layer.activation = activation
+    converted = convert_weight_to_mxfp4_moe_kernel_format(
+        mxfp4_backend=backend,
+        experts_cls=AiterW4A4ExpertsMonolithic,
+        layer=layer,
+        w13_weight=w13_q,
+        w2_weight=w2_q,
+        w13_weight_scale=w13_s,
+        w2_weight_scale=w2_s,
+    )
+    for name, w in zip(("w13_weight", "w2_weight"), converted[:2]):
+        layer.register_parameter(name, torch.nn.Parameter(w, requires_grad=False))
+    quant_config = make_mxfp4_moe_quant_config(
+        mxfp4_backend=backend,
+        w1_scale=converted[2],
+        w2_scale=converted[3],
+        gemm1_alpha=1.702,
+        gemm1_beta=1.0,
+        swiglu_limit=7.0,
+    )
+    assert quant_config is not None
+    with set_current_vllm_config(VllmConfig()):
+        kernel = make_mxfp4_moe_kernel(
+            moe_quant_config=quant_config,
+            moe_config=moe_config,
+            experts_cls=AiterW4A4ExpertsMonolithic,
+            mxfp4_backend=backend,
+        )
+        experts = kernel.impl.fused_experts
+        assert isinstance(experts, AiterW4A4ExpertsMonolithic) and experts.use_flydsl
+        experts.process_weights_after_loading(layer)
+
+        def run() -> torch.Tensor:
+            return kernel.apply_monolithic(
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                router_logits=router_logits,
+                activation=activation,
+                global_num_experts=num_experts,
+                expert_map=None,
+                apply_router_weight_on_input=False,
+                routing_sink=None,
+                **routing_kwargs,
+            ).float()
+
+        flydsl_out, flydsl_again = run(), run()
+        monkeypatch.setattr(aiter_mxfp4_w4a4_moe, "FLYDSL_MOE_MIN_TOKENS", 1 << 30)
+        triton_out = run()
+
+    assert torch.equal(flydsl_out, flydsl_again)
+    flydsl_error = (flydsl_out - ref).norm() / ref.norm()
+    triton_error = (triton_out - ref).norm() / ref.norm()
+    # Both quantize the activations to MXFP4 with different roundings.
+    assert flydsl_error <= 1.1 * triton_error, (flydsl_error, triton_error)
+
+
 @pytest.mark.parametrize("intermediate_size_unpadded", [640, 704])
 @pytest.mark.parametrize(
     ("backend_name", "activation_name"),
