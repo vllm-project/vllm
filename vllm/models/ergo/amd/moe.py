@@ -509,6 +509,22 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             experts = quant_method.moe_kernel.fused_experts
             self.akr_experts = AkrExperts.prepare(self, experts, None)
 
+    def attach_ring(self, pool, layer: int) -> None:
+        """Run the experts route on `pool`'s ring placement (`mono.ring`), when
+        the amd_kernels experts kernel has it; else the route stays on this
+        rank's own experts."""
+        akr = self.akr_experts
+        if akr is None:
+            return
+        if akr.ring_supported():
+            akr.attach_ring(pool, layer)
+        else:
+            logger.warning_once(
+                "ring_expert_copies: this amd_kernels has no ring placement in "
+                "its experts kernel; the moe_experts route runs the rank's own "
+                "experts"
+            )
+
     def _prepare_amd_kernels(self, experts) -> None:
         if self.tp_experts or self.is_sequence_parallel:
             return
