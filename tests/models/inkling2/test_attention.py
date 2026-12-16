@@ -27,11 +27,11 @@ _is_rocm = current_platform.is_rocm()
 _rocm_supported = _is_rocm and is_supported_rocm_arch()
 requires_rocm = pytest.mark.skipif(
     not _rocm_supported,
-    reason="ROCm Triton attention requires gfx942, gfx950 or RDNA4",
+    reason="ROCm Triton attention requires a supported ROCm GPU",
 )
 requires_rel_attention = pytest.mark.skipif(
     not (_sm90 or _rocm_supported),
-    reason="Inkling2 attention requires Hopper, Blackwell, gfx942, gfx950 or RDNA4",
+    reason="Inkling2 attention requires Hopper, Blackwell or a supported ROCm GPU",
 )
 
 HEAD_DIM = 128
@@ -636,7 +636,7 @@ def test_inkling2_decode_graph_replays_smaller_batch(is_local, num_splits):
 
 @pytest.mark.skipif(
     not (current_platform.is_cuda() or _rocm_supported),
-    reason="requires CUDA, gfx942, gfx950 or RDNA4",
+    reason="requires CUDA or a supported ROCm GPU",
 )
 @pytest.mark.parametrize("num_tokens", [1, 300])
 def test_gate_sink(num_tokens):

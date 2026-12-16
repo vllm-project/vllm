@@ -12,12 +12,14 @@ import torch.nn.functional as F
 from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.platforms import current_platform
 
-# The platform's encoder and patch gather: under `amd/` on ROCm.
+_is_rocm = current_platform.is_rocm()
+
 _vision: ModuleType
 _vision_ops: ModuleType
-if current_platform.is_rocm():
+if _is_rocm:
     import vllm.models.inkling2.amd.ops.vision as _vision_ops
     import vllm.models.inkling2.amd.vision as _vision
+    from vllm.platforms.rocm import on_gfx1151
 else:
     import vllm.models.inkling2.nvidia.ops.vision as _vision_ops
     import vllm.models.inkling2.nvidia.vision as _vision
@@ -29,9 +31,9 @@ _PROCESSOR_CLIP_STD = _vision._PROCESSOR_CLIP_STD
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or torch.cuda.get_device_capability()[0] not in (9, 10, 12)
-    or (current_platform.is_rocm() and not is_supported_rocm_arch()),
-    reason="needs a Hopper or Blackwell GPU, or gfx942, gfx950 or RDNA4",
+    or (_is_rocm and not is_supported_rocm_arch())
+    or (not _is_rocm and torch.cuda.get_device_capability()[0] not in (9, 10, 12)),
+    reason="needs a Hopper or Blackwell GPU, or a supported ROCm GPU",
 )
 
 CONFIG = {
@@ -159,8 +161,7 @@ def test_gather_patches_matches_cpu_normalization():
 
 @torch.inference_mode()
 def test_cuda_graph_replay_matches_eager():
-    """A graph captured on padded budget buffers (as EncoderCudaGraphManager
-    pads them) replays smaller batches bitwise like the eager encoder."""
+    """Replaying a smaller image batch must reproduce its eager embeddings."""
     from vllm.models.inkling2 import Inkling2ForConditionalGeneration as M
     from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
@@ -175,27 +176,32 @@ def test_cuda_graph_replay_matches_eager():
     )
     model._graph_values = MethodType(M._graph_values, model)
     config = M.get_encoder_cudagraph_config(model)
+    grid = torch.tensor([[1, 3, 5], [1, 2, 7], [1, 3, 5], [1, 4, 5]])
+    num_patches = int(grid.prod(-1).sum())
     buffers = M.prepare_encoder_cudagraph_capture_inputs(
-        model, 64, 4, 0, torch.device("cuda"), torch.bfloat16
+        model, num_patches, len(grid), 0, torch.device("cuda"), torch.bfloat16
     ).values
     graph, out = torch.cuda.CUDAGraph(), None
     M.encoder_cudagraph_forward(model, dict(buffers))
     with torch.cuda.graph(graph):
         out = M.encoder_cudagraph_forward(model, dict(buffers))
 
-    grids = [(3, 5), (2, 7)]
-    pixels = torch.randint(-1, 256, (sum(h * w for h, w in grids), 40, 40, 3))
+    pixels = torch.randint(-1, 256, (num_patches, 40, 40, 3)).cuda().bfloat16()
+    replay_grid = grid[:2]
+    replay_patches = int(replay_grid.prod(-1).sum())
     mm_kwargs = {
-        "vision_pixels": pixels.cuda().bfloat16(),
-        "vision_grid_thw": torch.tensor([(1, h, w) for h, w in grids]),
+        "vision_pixels": pixels[:replay_patches],
+        "vision_grid_thw": replay_grid,
     }
-    replay = M.prepare_encoder_cudagraph_replay_buffers(model, mm_kwargs, 4, 0)
+    replay = M.prepare_encoder_cudagraph_replay_buffers(model, mm_kwargs, len(grid), 0)
     for key, buf in buffers.items():
-        pad = config.padding_logics.get(
-            key, EncoderCudaGraphManager._copy_padded_buffer
-        )
+        pad = EncoderCudaGraphManager._get_padding_logic(config, key)
         pad(buf, replay.values[key])
     graph.replay()
 
-    eager = enc(mm_kwargs["vision_pixels"], mm_kwargs["vision_grid_thw"])
+    if _is_rocm and on_gfx1151():
+        # Match the captured GEMM shapes for a bitwise comparison on gfx1151.
+        eager = enc(pixels, grid)[:replay_patches]
+    else:
+        eager = enc(pixels[:replay_patches], replay_grid)
     assert torch.equal(out[: eager.shape[0]], eager)

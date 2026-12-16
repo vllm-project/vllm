@@ -12,11 +12,13 @@ programs (split-KV) and merge the partial outputs in a second launch.
 
 import torch
 
+from vllm.platforms.rocm import on_gfx1151
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.platform_utils import num_compute_units
 
 _LOG2E = 1.4426950408889634
-_BLOCK_N = 64
+# The 64-key tile produces incorrect sliding-window attention on gfx1151.
+_BLOCK_N = 16 if on_gfx1151() else 64
 # Query rows (tokens x GQA group, padded to a power of two) of a split-KV
 # program, which holds all queries of a request.
 _DECODE_BLOCK_M = 64
