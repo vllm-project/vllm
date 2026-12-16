@@ -6,9 +6,11 @@ consistent with the block pool on every path that uncaches a block.
 
 Every scenario checks the index invariants after each step."""
 
+import gc
 import random
 from collections import Counter
 from math import gcd, lcm
+from types import FunctionType, ModuleType
 
 import pytest
 
@@ -553,6 +555,35 @@ def test_full_attention_evicts_leaves_in_lru_order():
     assert eviction_order() == a_first[3:] + a_first[:3]
     pool.free_blocks(held)
     _index(scheduler).check(quiescent=True)
+
+
+def _reaches_itself(obj: object) -> bool:
+    """Whether `obj` is on a reference cycle (not through types, modules or
+    functions)."""
+    seen: set[int] = set()
+    stack = gc.get_referents(obj)
+    while stack:
+        o = stack.pop()
+        if o is obj:
+            return True
+        if id(o) in seen or isinstance(o, (type, ModuleType, FunctionType)):
+            continue
+        seen.add(id(o))
+        stack.extend(gc.get_referents(o))
+    return False
+
+
+@pytest.mark.parametrize("layout", ["fa", "swa+mamba"])
+def test_nodes_form_no_reference_cycle(layout: str):
+    """Nodes are hidden from the cyclic GC, so a cycle through one would
+    leak: after multi-turn sessions under eviction, no node reaches itself."""
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=48)
+    prompts = _sessions(random.Random(0), 20)
+    for i in range(0, len(prompts), 2):
+        _run(scheduler, *(_request(p, max_tokens=5) for p in prompts[i : i + 2]))
+    nodes = _index(scheduler).nodes.values()
+    assert nodes
+    assert not any(_reaches_itself(node) for node in nodes)
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])

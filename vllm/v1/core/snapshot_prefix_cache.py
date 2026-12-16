@@ -34,7 +34,7 @@ from math import lcm
 from typing import Literal
 
 from vllm.logger import init_logger
-from vllm.utils.gc_utils import gc_untrack
+from vllm.utils.gc_utils import gc_untrack, untracked_list
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
@@ -90,6 +90,12 @@ def snapshot_group_kind(group: KVCacheGroup) -> SnapshotGroupKind | None:
 
 
 class SnapshotNode:
+    """A snapshot. Nodes and their containers are hidden from the cyclic GC
+    (millions of long-lived objects otherwise drive full collections), so
+    nothing a node refers to may refer back to it: a node holds its parent
+    and its children's keys, never its children. A cycle through a node
+    would never be freed."""
+
     __slots__ = (
         "key",
         "parent",
@@ -126,9 +132,8 @@ class SnapshotNode:
         # concatenated in group order (one block per Mamba group). Windows of
         # nearby snapshots may share blocks.
         self.state = state
-        # The children's keys: a node refers only to its ancestors, so nodes
-        # form no reference cycle and are hidden from the cyclic GC too.
-        self.children: tuple[BlockHash, ...] = ()
+        # The children's keys, not the children (see the class docstring).
+        self.children: list[BlockHash] = untracked_list()
         # Running requests whose tip is this node.
         self.pins = 0
         self.alive = True
@@ -472,7 +477,7 @@ class SnapshotIndex:
             self._set_state(new, window)
             self.nodes[key] = new
             if node is not None:
-                node.children += (key,)
+                node.children.append(key)
             self._insert_lru(new)
             return new
         return None
@@ -612,14 +617,13 @@ class SnapshotIndex:
         bs = self.block_sizes[gid]
         start = self.skipped[gid](position) // bs
         end = position // bs
-        table = tables[gid]
-        if end > len(table):
+        if end > len(tables[gid]):
             return None
-        copies = {}
-        # Last block first: a request hashes few windows and frees the blocks
-        # behind its own, so a probe usually misses there.
-        for i in range(end - 1, start - 1, -1):
-            block = table[i]
+        window = list(tables[gid][start:end])
+        # Check the last block first: when a window is missing, it is usually
+        # the last block that is missing, so the probe stops after one check.
+        for i in reversed(range(start, end)):
+            block = window[i - start]
             key = make_block_hash_with_group_id(
                 self._key(request.block_hashes, (i + 1) * bs), gid
             )
@@ -627,8 +631,8 @@ class SnapshotIndex:
                 continue
             if block.block_hash is not None or (copy := self._owned_copy(key)) is None:
                 return None
-            copies[i] = copy
-        return [copies.get(i, table[i]) for i in range(start, end)]
+            window[i - start] = copy
+        return window
 
     def _windows_at(
         self,
@@ -716,10 +720,10 @@ class SnapshotIndex:
             else:
                 if self.hybrid and node.state is None:
                     self._set_state(node, windows[p])
-                if self.tail_reach:
-                    self._adopt_tails(node, tables)
-                # A leaf passed on the way gets a child or the pin.
-                self._pop_candidate(node)
+                self._adopt_tails(node, tables)
+                if not self.hybrid:
+                    # A leaf passed on the way gets a child or the pin.
+                    self._pop_candidate(node)
             if self.hybrid:
                 self._move_pin(rs, node)
             tip, pos0 = node, p
@@ -735,6 +739,8 @@ class SnapshotIndex:
     ) -> None:
         """Hold the tail-group blocks of `node`'s delta that the request
         cached and no node holds yet."""
+        if not self.tail_reach:
+            return
         start = node.parent.position if node.parent is not None else 0
         for gid in self.tail_reach:
             bs = self.block_sizes[gid]
@@ -830,14 +836,13 @@ class SnapshotIndex:
         node = SnapshotNode(key, parent, end, tuple(blocks), None)
         for gid in self.kv_group_ids:
             self._own(node, gid, blocks[gid])
-        if self.tail_reach:
-            self._adopt_tails(node, tables)
+        self._adopt_tails(node, tables)
         if window is not None:
             self._set_state(node, window)
         self.nodes[key] = node
         if parent is not None:
             # The parent is the committing request's pinned tip.
-            parent.children += (key,)
+            parent.children.append(key)
         return node
 
     def keep_tail(
@@ -1015,12 +1020,12 @@ class SnapshotIndex:
         stack = [node]
         while stack:
             n = stack.pop()
-            stack.extend(self.nodes[key] for key in n.children)
+            stack.extend([self.nodes[key] for key in n.children])
             moved += self._delete(n)
-        node.children = ()
+        node.children.clear()
         parent = node.parent
         while parent is not None and parent.alive:
-            parent.children = tuple(k for k in parent.children if k != node.key)
+            parent.children.remove(node.key)
             if parent.children or parent.pins or parent.state is not None:
                 break
             if not self.hybrid:
@@ -1048,7 +1053,9 @@ class SnapshotIndex:
             blocks = node.state if gid in self.state_group_ids else node.blocks[gid]
             assert blocks is not None
             blocks[blocks.index(block)] = copy
-        self.owner.setdefault(copy.block_id, gc_untrack([])).extend(entries)
+        self.owner.setdefault(copy.block_id, untracked_list()).extend(
+            map(gc_untrack, entries)
+        )
 
     def on_uncached(
         self,
