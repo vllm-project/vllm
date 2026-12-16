@@ -329,7 +329,7 @@ def test_expired_request_bumps_counter():
     }
     worker.finished_sending_reqs = set()
 
-    asyncio.run(worker.fetch_finished_sending_reqs())
+    worker._expire_sends()
 
     assert worker.xfer_stats.data["num_kv_expired_reqs"] == [1]
     # Expired transfer also cleaned out of reqs_need_send.
@@ -363,7 +363,7 @@ def _build_prom_metrics(
     per_engine_labelvalues: dict[int, list[object]],
 ) -> MooncakePromMetrics:
     prom_metrics = MooncakeConnector.build_prom_metrics(
-        vllm_config=_fake_vllm_config(),  # type: ignore[arg-type]
+        vllm_config=_fake_vllm_config(),
         metric_types={Gauge: Gauge, Counter: Counter, Histogram: Histogram},
         labelnames=["model_name", "engine"],
         per_engine_labelvalues=per_engine_labelvalues,

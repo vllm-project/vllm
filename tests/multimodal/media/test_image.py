@@ -13,12 +13,14 @@ import torch
 from PIL import Image, features
 from PIL.BlpImagePlugin import BLPFormatError
 
+from vllm.exceptions import VLLMValidationError
 from vllm.multimodal import image as image_utils
 from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.image import ALLOWED_IMAGE_FORMATS, open_image
 from vllm.multimodal.media import ImageMediaIO, MediaConnector, MediaDecodedBudget
 from vllm.multimodal.media.video import VideoMediaIO
 from vllm.utils.import_utils import has_torchcodec_image_decoding
+from vllm.utils.mem_constants import MiB_bytes
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
@@ -218,6 +220,32 @@ def test_image_media_io_load_bytes(tmp_path):
     # Test 5: Empty bytes raise ValueError
     with pytest.raises(ValueError, match="Failed to load image"):
         image_io.load_bytes(b"")
+
+
+def test_image_media_io_rejects_oversized_encoded_inputs(tmp_path):
+    assert ImageMediaIO().get_max_bytes() == 256 * MiB_bytes
+    assert ImageMediaIO(max_filesize_mb=0).get_max_bytes() is None
+    for invalid in (-1, True, float("inf")):
+        with pytest.raises(ValueError, match="max_filesize_mb"):
+            ImageMediaIO(max_filesize_mb=invalid)
+
+    buffer = BytesIO()
+    Image.new("RGB", (1, 1)).save(buffer, format="PNG")
+    image_bytes = buffer.getvalue() + bytes(MiB_bytes)
+    image_io = ImageMediaIO(max_filesize_mb=1)
+    encoded = base64.b64encode(image_bytes).decode()
+
+    with pytest.raises(VLLMValidationError, match="max_filesize_mb") as exc_info:
+        image_io.load_bytes(image_bytes)
+    assert exc_info.value.parameter == "max_filesize_mb"
+
+    with pytest.raises(VLLMValidationError, match="max_filesize_mb"):
+        image_io.load_base64("image/png", encoded)
+
+    image_path = tmp_path / "oversized.png"
+    image_path.write_bytes(image_bytes)
+    with pytest.raises(VLLMValidationError, match="max_filesize_mb"):
+        image_io.load_file(image_path)
 
 
 def test_image_media_io_load_file(tmp_path):
@@ -461,6 +489,20 @@ showpage
     payload = base64.b64encode(eps).decode("ascii")
     with pytest.raises(ValueError, match="Failed to load image"):
         image_io.load_base64("image/png", payload)
+
+
+def test_image_media_io_rejects_icns(tmp_path):
+    path = tmp_path / "icon.icns"
+    Image.new("RGB", (128, 128), "blue").save(path)
+    data = path.read_bytes()
+    image_io = ImageMediaIO()
+
+    with pytest.raises(ValueError, match="Failed to load image"):
+        image_io.load_bytes(data)
+    with pytest.raises(ValueError, match="Failed to load image"):
+        image_io.load_file(path)
+    with pytest.raises(ValueError, match="Failed to load image"):
+        image_io.load_base64("image/png", base64.b64encode(data).decode("ascii"))
 
 
 def test_image_media_io_accepts_common_raster_formats(tmp_path):

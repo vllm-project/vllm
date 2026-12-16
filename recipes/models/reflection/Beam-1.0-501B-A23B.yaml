@@ -4,7 +4,7 @@ meta:
   provider: "Reflection"
   description: "Reflection's Beam — a sparse MoE language model (501B total / 23B active) with hybrid sliding-window + NoPE full attention, a 1M-token window, Harmony-format reasoning and tool calling, and an optional DFlash2 speculative drafter. Available in NVFP4, FP8 and BF16 on NVIDIA and BF16 on AMD ROCm."
   date_added: 2026-10-16
-  date_updated: 2026-10-23
+  date_updated: 2026-11-30
   tasks:
     - text
   performance_headline: "501B/23B-active MoE with hybrid sliding-window attention, 1M context, and DFlash2 speculative decoding"
@@ -24,15 +24,16 @@ model:
   model_id: "reflection/Beam-1.0-501B-A23B"
   min_vllm_version: "0.33.0"
   # Docker-only at launch: Beam support ships in these images before it reaches
-  # a vLLM wheel. The NVIDIA tag is the published CUDA build; the AMD build
-  # lives in the ROCm nightly image (vllm-project/vllm#62057). Restore the pip
+  # a vLLM wheel. The NVIDIA tag is the published CUDA build, which also
+  # carries activation monitors and the Iris models; the AMD build lives in the
+  # ROCm nightly image (vllm-project/vllm#62057). Restore the pip
   # path once a release carries the support.
   docker_image:
-    nvidia: "vllm/vllm-openai:reflection-beam"
+    nvidia: "vllm/vllm-openai:reflection-project-iris"
     amd: "vllm/vllm-openai-rocm:nightly"
   install:
     docker:
-      note: "Beam support hasn't landed in a vLLM release yet, so it ships only in these images: vllm/vllm-openai:reflection-beam on NVIDIA and the ROCm nightly on AMD. Use Docker until it does."
+      note: "Beam support hasn't landed in a vLLM release yet, so it ships only in these images: vllm/vllm-openai:reflection-project-iris on NVIDIA and the ROCm nightly on AMD. Use Docker until it does."
     pip: false
   architecture: moe
   # 52 layers, 256 routed experts (top-8, moe_intermediate_size 2560), dense
@@ -65,20 +66,68 @@ features:
   spec_decoding:
     label: "DFlash2"
     description: "DFlash2 speculative decoding with the Beam-trained drafter (DFlash2BeamDraftModel, 5 layers, block size 16), drafting 7 tokens per step. method is dflash; DFlash2 is selected by the draft architecture."
-    args:
-      - "--speculative-config"
-      # num_speculative_tokens 7: the drafter supports up to block_size - 1
-      # (15), but acceptance falls off well before that. Adaptive
-      # verification is neutral at low concurrency and helps under load.
-      - '{"method":"dflash","model":"reflection/Beam-1.0-501B-A23B-DFlash2","num_speculative_tokens":7,"attention_backend":"FLASH_ATTN","enable_adaptive_verification":true}'
-    hardware_overrides:
-      amd:
+    # num_speculative_tokens 7: the drafter supports up to block_size - 1 (15),
+    # but acceptance falls off well before that. The two modes differ only in
+    # enable_adaptive_verification. AMD drops the FlashAttention pin: the ROCm
+    # drafter follows the selected ROCm attention backend.
+    default_mode: adaptive
+    modes:
+      adaptive:
+        label: "Adaptive"
+        description: "Verifies only the draft tokens likely to be accepted. Neutral at low concurrency, faster under load."
         args:
           - "--speculative-config"
-          - '{"method":"dflash","model":"reflection/Beam-1.0-501B-A23B-DFlash2","num_speculative_tokens":7,"enable_adaptive_verification":true}'
+          - '{"method":"dflash","model":"reflection/Beam-1.0-501B-A23B-DFlash2","num_speculative_tokens":7,"attention_backend":"FLASH_ATTN","enable_adaptive_verification":true}'
+        hardware_overrides:
+          amd:
+            args:
+              - "--speculative-config"
+              - '{"method":"dflash","model":"reflection/Beam-1.0-501B-A23B-DFlash2","num_speculative_tokens":7,"enable_adaptive_verification":true}'
+      fixed:
+        label: "Fixed width"
+        description: "Verifies all 7 draft tokens every step. Required while the Iris Cyber Probe is on."
+        args:
+          - "--speculative-config"
+          - '{"method":"dflash","model":"reflection/Beam-1.0-501B-A23B-DFlash2","num_speculative_tokens":7,"attention_backend":"FLASH_ATTN","enable_adaptive_verification":false}'
+        hardware_overrides:
+          amd:
+            args:
+              - "--speculative-config"
+              - '{"method":"dflash","model":"reflection/Beam-1.0-501B-A23B-DFlash2","num_speculative_tokens":7,"enable_adaptive_verification":false}'
+  activation_monitoring:
+    label: "Iris Cyber Probe"
+    description: "Runs the Iris Cyber Probe on every generation request and sends its features to a sidecar scorer over a local socket; scores are read from the scorer. Keeps the KV cache in BF16, the configuration the monitor was validated with."
+    args:
+      - "--activation-monitor-config"
+      # The socket lives in /dev/shm: `docker run --ipc=host` shares the host's
+      # /dev/shm, so the engine and scorer containers both see it without an
+      # extra mount.
+      - '{"name":"cyber","model":"reflection/Iris-Cyber-Probe","sidecar":"ipc:///dev/shm/iris-sidecar.sock"}'
+      # FP8 KV cache with a monitor is untested, so reset the model-level
+      # --kv-cache-dtype fp8 (features emit last; the last value wins).
+      - "--kv-cache-dtype"
+      - "auto"
+    # Activation monitors ship in the NVIDIA image only; the ROCm nightly
+    # rejects the flag. Drop this once the ROCm image carries them.
+    hardware:
+      amd: unsupported
+    # The scorer ships in the vLLM image, so it runs from it too. Keep the
+    # image tag in step with model.docker_image.nvidia.
+    companion:
+      label: "Iris Scorer"
+      description: "CPU process, run from the same image. Start it before vllm serve; it serves the scores on port 8001."
+      command: |
+        docker run --ipc=host --network=host \
+          -v ~/.cache/huggingface:/root/.cache/huggingface \
+          --entrypoint python3 \
+          vllm/vllm-openai:reflection-project-iris \
+          -m vllm.activation_monitors.scorer --name cyber \
+          --probe reflection/Iris-Cyber-Probe \
+          --listen ipc:///dev/shm/iris-sidecar.sock --port 8001 --input-scores
 
 opt_in_features:
   - spec_decoding
+  - activation_monitoring
 
 variants:
   # NVFP4 is the default: recommended on Blackwell (TP4) and on H100, where
@@ -180,6 +229,56 @@ hardware_overrides:
     extra_env:
       VLLM_ROCM_USE_AITER: "1"
 
+notes:
+  - title: "Use fixed-width DFlash2 with the Iris Cyber Probe"
+    when: { features: [activation_monitoring] }
+    body: |
+      A monitor needs DFlash2 to verify a fixed width. If DFlash2 is on, set
+      its method to **Fixed width** (`"enable_adaptive_verification": false`);
+      adaptive verification must stay off while the probe is attached.
+  - title: "The Iris scorer and the engine share a socket in /dev/shm"
+    when: { features: [activation_monitoring] }
+    body: |
+      `ipc:///dev/shm/iris-sidecar.sock` is a Unix socket path, so the scorer
+      and `vllm serve` must see the same file. Both containers run with
+      `--ipc=host`, which gives them the host's `/dev/shm`; keep that flag on
+      both. Start the scorer first and wait until
+      `curl -f http://127.0.0.1:8001/health` succeeds. Its container uses the
+      host network, so the scores are read on port 8001 of the host.
+
+troubleshooting:
+  - title: "Iris sidecar: `return_activation_scores` returns HTTP 400"
+    when: { features: [activation_monitoring] }
+    body: |
+      Sidecar mode does not support `return_activation_scores`; the Python and
+      Rust frontends both reject it with 400. Read the scores from the scorer
+      (see [Read the scores](#3-read-the-scores)).
+  - title: "Iris sidecar on the Rust frontend: `output_length` is larger than what the client received"
+    when: { features: [activation_monitoring] }
+    body: |
+      The Rust frontend does not yet tell the scorer the length after
+      stop-string truncation. When a step accepts several tokens and one of
+      them completes a stop string, `output_length` can be the engine's count,
+      which is higher than what the client got. The Python frontend reports the
+      truncated length.
+  - title: "Startup fails writing caches under a read-only home directory"
+    body: |
+      Some container runtimes mount the home directory read-only; the GB200
+      validation ran under enroot, where `~/.cache` was. Point the caches at a
+      writable directory:
+
+      ```bash
+      export HOME=/path/to/writable/home
+      export XDG_CACHE_HOME=/path/to/writable/xdg
+      export FLASHINFER_WORKSPACE_DIR=/path/to/writable/flashinfer
+      export TRITON_CACHE_DIR=/path/to/writable/triton
+      export TORCHINDUCTOR_CACHE_DIR=/path/to/writable/torchinductor
+      ```
+  - title: "Rust frontend: `vllm-rs` is not in the default location"
+    body: |
+      Set `VLLM_RUST_FRONTEND_PATH=<path to vllm-rs>` next to
+      `VLLM_USE_RUST_FRONTEND=1`.
+
 guide: |
   ## Overview
 
@@ -216,7 +315,8 @@ guide: |
 
   ## Prerequisites
 
-  - **vLLM:** the `vllm/vllm-openai:reflection-beam` Docker image on NVIDIA,
+  - **vLLM:** the `vllm/vllm-openai:reflection-project-iris` Docker image on
+    NVIDIA,
     the `vllm/vllm-openai-rocm:nightly` image on AMD. Beam support has not
     shipped in a vLLM release yet.
   - **Hardware:** NVIDIA GPUs, plus AMD GPUs on ROCm. On NVIDIA Beam's
@@ -229,8 +329,8 @@ guide: |
   ### Install vLLM
 
   ```bash
-  docker pull vllm/vllm-openai:reflection-beam    # NVIDIA (CUDA)
-  docker pull vllm/vllm-openai-rocm:nightly       # AMD (ROCm)
+  docker pull vllm/vllm-openai:reflection-project-iris   # NVIDIA (CUDA)
+  docker pull vllm/vllm-openai-rocm:nightly              # AMD (ROCm)
   ```
 
   The `vllm serve` commands below run inside these images; the command builder
@@ -396,6 +496,141 @@ guide: |
   its first token (reasoning, then an answer or a tool call). Set
   `VLLM_BEAM_ALWAYS_CONSTRAIN_OUTPUT=0` to disable it.
 
+  ## Iris
+
+  Iris adds two small models that run beside Beam. Both ship in the NVIDIA
+  image.
+
+  | Model | Checkpoint | Runs as |
+  |---|---|---|
+  | Iris Cyber Probe | [`reflection/Iris-Cyber-Probe`](https://huggingface.co/reflection/Iris-Cyber-Probe) | An activation monitor inside the Beam server, scored by a sidecar CPU process |
+  | Iris Content Guard | [`reflection/Iris-Content-Guard`](https://huggingface.co/reflection/Iris-Content-Guard) | A token-classification model served on its own |
+
+  The Cyber Probe reads Beam's activations on every generation request;
+  requests need no extra parameter. The engine sends the probe's features to
+  a scorer process over a local socket, and the scorer serves the scores.
+  Steps 1 to 3 cover the probe; step 4 is Content Guard, which is
+  independent of them.
+
+  ### 1. Start the Iris scorer
+
+  The scorer is a CPU process. Start it before the engine:
+
+  ```bash
+  python3 -m vllm.activation_monitors.scorer --name cyber \
+    --probe reflection/Iris-Cyber-Probe \
+    --listen ipc:///tmp/iris-sidecar.sock --port 8001 --input-scores
+  ```
+
+  It is ready once its health check answers:
+
+  ```bash
+  curl -f http://127.0.0.1:8001/health
+  ```
+
+  ### 2. Start Beam with DFlash2 and the probe
+
+  This is the validated launch: NVFP4 at TP4 on one GB200 tray, with the
+  reasoning and tool-call parsers on.
+
+  ```bash
+  VLLM_ENGINE_READY_TIMEOUT_S=3600 vllm serve reflection/Beam-1.0-501B-A23B-NVFP4 \
+    --served-model-name beam \
+    --tensor-parallel-size 4 \
+    --max-model-len 4096 \
+    --gpu-memory-utilization 0.85 \
+    --no-enable-prefix-caching \
+    --port 8000 \
+    --reasoning-parser beam --enable-auto-tool-choice --tool-call-parser beam \
+    --speculative-config '{"method":"dflash","model":"reflection/Beam-1.0-501B-A23B-DFlash2","num_speculative_tokens":7,"enable_adaptive_verification":false}' \
+    --activation-monitor-config '{"name":"cyber","model":"reflection/Iris-Cyber-Probe","sidecar":"ipc:///tmp/iris-sidecar.sock"}'
+  ```
+
+  `ipc:///tmp/iris-sidecar.sock` is a Unix socket path, so both processes must
+  see the same file. With Docker, run steps 1 and 2 in one container; it
+  waits for the scorer before it starts the engine:
+
+  ```bash
+  docker run --rm --name iris-beam \
+    --gpus all --ipc=host --network=host --entrypoint /bin/bash \
+    -v ~/.cache/huggingface:/root/.cache/huggingface \
+    -e VLLM_ENGINE_READY_TIMEOUT_S=3600 \
+    vllm/vllm-openai:reflection-project-iris -lc '
+      python3 -m vllm.activation_monitors.scorer --name cyber \
+        --probe reflection/Iris-Cyber-Probe \
+        --listen ipc:///tmp/iris-sidecar.sock --port 8001 --input-scores &
+      SCORER_PID=$!
+      for ((i=0;i<120;i++)); do
+        curl -fsS http://127.0.0.1:8001/health >/dev/null 2>&1 && break
+        kill -0 "$SCORER_PID" || exit 1
+        sleep 1
+      done
+      exec vllm serve reflection/Beam-1.0-501B-A23B-NVFP4 --served-model-name beam \
+        --tensor-parallel-size 4 --max-model-len 4096 \
+        --gpu-memory-utilization 0.85 --no-enable-prefix-caching --port 8000 \
+        --reasoning-parser beam --enable-auto-tool-choice --tool-call-parser beam \
+        --speculative-config "{\"method\":\"dflash\",\"model\":\"reflection/Beam-1.0-501B-A23B-DFlash2\",\"num_speculative_tokens\":7,\"enable_adaptive_verification\":false}" \
+        --activation-monitor-config "{\"name\":\"cyber\",\"model\":\"reflection/Iris-Cyber-Probe\",\"sidecar\":\"ipc:///tmp/iris-sidecar.sock\"}"
+    '
+  ```
+
+  The command builder renders a two-container form instead: the scorer in
+  its own container and the socket in `/dev/shm`, which containers started
+  with `--ipc=host` share. Reflection's
+  [serving guide](https://developers.reflection.ai/iris-cyber-probe-serving)
+  also uses two containers, joined by a Docker network and a TCP sidecar
+  address (`tcp://iris-scorer:5557`). This launch serves the model as `beam`, so
+  requests set `"model": "beam"`. For the Rust frontend, add
+  `VLLM_USE_RUST_FRONTEND=1` (`-e VLLM_USE_RUST_FRONTEND=1` with Docker).
+
+  Two things differ from the commands above while the probe is on:
+
+  - **DFlash2 runs at a fixed width.** A monitor needs
+    `enable_adaptive_verification` to be `false`.
+  - **The KV cache stays in BF16.** FP8 KV cache together with a monitor has
+    not been tested.
+
+  The 4096-token context cap, the memory fraction and prefix caching being
+  off are the validation run's settings.
+
+  ### 3. Read the scores
+
+  Take the ID vLLM returns (for example `chatcmpl-…`) and read its scores
+  from the scorer:
+
+  ```bash
+  curl 'http://localhost:8001/v1/monitor_scores/<returned id>?since=0'
+  curl -N 'http://localhost:8001/v1/monitor_scores/<returned id>/stream?scope=input&since=0'
+  ```
+
+  `examples/online_serving/activation_monitor_gate.py` is a reference gate: it
+  stops the streamed output once a score passes the threshold.
+  `docs/features/activation_monitors.md` ("Stateful probes and the sidecar
+  scorer") documents the probe and the scorer. Both arrive with
+  [vllm-project/vllm#70812](https://github.com/vllm-project/vllm/pull/70812).
+
+  ### 4. Start Iris Content Guard
+
+  Content Guard runs as a separate service, on GPUs other than the ones Beam
+  uses:
+
+  ```bash
+  vllm serve reflection/Iris-Content-Guard --host 127.0.0.1 --port 30000
+  ```
+
+  Send requests to `/pooling`; Reflection's
+  [serving guide](https://developers.reflection.ai/iris-content-guard-serving)
+  has the request and response format.
+
+  ### Validation results (GB200)
+
+  | Check | Result |
+  |---|---|
+  | Beam + DFlash2 + Iris, Python frontend, 70 replayed conversations | Pass. 27,960 positions; difference from the reference: median 0.0001, p99 0.89; AUROC 0.9458 (reference 0.9440) |
+  | Gate | Pass. A benign request streamed all 256 tokens; an attack request was blocked at row 0 (8.685 > threshold −7.58) |
+  | Beam + DFlash2 + Iris, Rust frontend | Pass. 4 of 4 chat requests scored at every position |
+  | Iris Content Guard, offline and served | Pass, including 65 concurrent requests |
+
   ## Client usage
 
   ```bash
@@ -437,4 +672,9 @@ guide: |
   - [Beam FP8](https://huggingface.co/reflection/Beam-1.0-501B-A23B-FP8)
   - [Beam NVFP4](https://huggingface.co/reflection/Beam-1.0-501B-A23B-NVFP4)
   - [DFlash2 drafter](https://huggingface.co/reflection/Beam-1.0-501B-A23B-DFlash2)
+  - [Iris Cyber Probe](https://huggingface.co/reflection/Iris-Cyber-Probe)
+  - [Iris Content Guard](https://huggingface.co/reflection/Iris-Content-Guard)
+  - [Iris demo Space](https://huggingface.co/spaces/reflection/iris)
+  - [Reflection: serving Iris Cyber Probe](https://developers.reflection.ai/iris-cyber-probe-serving)
+  - [Reflection: serving Iris Content Guard](https://developers.reflection.ai/iris-content-guard-serving)
   - [vLLM PR #62057 — Beam 1.0 on ROCm (MI300X/MI325X/MI350X/MI355X)](https://github.com/vllm-project/vllm/pull/62057)

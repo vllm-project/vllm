@@ -18,7 +18,7 @@ def get_deepseek_v32_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
 
     added_vocab = tokenizer.get_added_vocab()
 
-    class _DeepseekV32Tokenizer(tokenizer.__class__):  # type: ignore
+    class _DeepseekV32Tokenizer(tokenizer.__class__):
         def apply_chat_template(
             self,
             messages: list["ChatCompletionMessageParam"],
@@ -39,13 +39,18 @@ def get_deepseek_v32_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
 
             # Historical reasoning content is dropped when a new user message
             # is introduced
-            drop_thinking = messages[-1]["role"] == "user"
+            add_generation_prompt = kwargs.get("add_generation_prompt", True)
+            continue_final_message = kwargs.get("continue_final_message", False)
+            drop_thinking = bool(messages and messages[-1]["role"] == "user")
 
             encode_config = dict(
-                thinking_mode=thinking_mode, drop_thinking=drop_thinking
+                thinking_mode=thinking_mode,
+                drop_thinking=drop_thinking,
+                add_generation_prompt=add_generation_prompt,
+                continue_final_message=continue_final_message,
             )
 
-            prompt_str = encode_messages(messages, **encode_config)  # type: ignore
+            prompt_str = encode_messages(messages, **encode_config)
 
             if kwargs.get("tokenize", True):
                 tokenizer_kwargs = {

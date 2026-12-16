@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import replace
 from math import gcd, lcm
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -16,15 +16,15 @@ from vllm.model_executor.layers.mamba.abstract import (
     get_mamba_prefill_checkpoint_alignment,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    HiSparseDeviceManager,
     HiSparseHotManager,
-    HiSparseResidentManager,
 )
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.layout import (
+    HISPARSE_DEVICE_SUFFIX,
     HISPARSE_HOT_SUFFIX,
-    HISPARSE_RESIDENT_SUFFIX,
+    get_hisparse_layers,
     get_hisparse_page_layer_configs,
-    is_hisparse_source_layer,
 )
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
@@ -57,19 +57,16 @@ def resolve_hisparse_specs(
     layer_configs: dict[str, KVCacheLayerConfig],
     attn_layers: Mapping[str, "AttentionLayerBase"],
 ) -> dict[str, KVCacheLayerConfig]:
-    """Resolve a common kernel block size for HiSparse MLA specs, and add the
-    resident/hot specs HiSparse derives from them, then fit align-mode Mamba
-    blocks to the resized attention blocks."""
-    mla_specs = {
-        name: lc for name, lc in layer_configs.items() if is_hisparse_source_layer(lc)
-    }
-    if not mla_specs:
+    """Resolve sparse and indexer block sizes, derive device and hot
+    caches, and fit prefix-caching Mamba blocks to the resulting attention blocks."""
+    sparse_layers = get_hisparse_layers(layer_configs)
+    if not sparse_layers:
         return layer_configs
-    block_sizes = {lc.spec.block_size for lc in mla_specs.values()}
+    block_sizes = {lc.spec.block_size for lc in sparse_layers.values()}
     if len(block_sizes) != 1:
         raise ValueError("HiSparse requires one scheduler block size.")
-    backends = [attn_layers[name].get_attn_backend() for name in mla_specs]
-    specs = [lc.spec for lc in mla_specs.values()]
+    backends = [attn_layers[name].get_attn_backend() for name in sparse_layers]
+    specs = [lc.spec for lc in sparse_layers.values()]
     try:
         block_size = select_common_block_size(block_sizes.pop(), backends, specs)
     except ValueError as error:
@@ -77,30 +74,29 @@ def resolve_hisparse_specs(
             "HiSparse requires a GPU block size supported by every sparse "
             f"attention and indexer backend: {error}"
         ) from error
-    indexer_names = [
-        name
-        for name, lc in mla_specs.items()
-        if cast(MLAAttentionSpec, lc.spec).cache_role is SparseCacheRole.INDEXER
-    ]
+    indexer_specs = {
+        name: lc.spec
+        for name, lc in sparse_layers.items()
+        if isinstance(lc.spec, MLAAttentionSpec)
+        and lc.spec.cache_role is SparseCacheRole.INDEXER
+    }
     indexer_block_size = _largest_exact_kernel_block_size(
         block_size,
-        [attn_layers[name].get_attn_backend() for name in indexer_names],
-        [cast(MLAAttentionSpec, mla_specs[name].spec) for name in indexer_names],
+        [attn_layers[name].get_attn_backend() for name in indexer_specs],
+        list(indexer_specs.values()),
     )
-    layer_configs = layer_configs | {
+    sparse_layers = {
         name: replace(
             lc,
             spec=lc.spec.copy_with_new_block_size(
-                indexer_block_size if name in indexer_names else block_size
+                indexer_block_size if name in indexer_specs else block_size
             ),
         )
-        for name, lc in mla_specs.items()
+        for name, lc in sparse_layers.items()
     }
-    page_layer_configs = get_hisparse_page_layer_configs(
-        vllm_config, {name: layer_configs[name] for name in mla_specs}
-    )
+    page_layer_configs = get_hisparse_page_layer_configs(vllm_config, sparse_layers)
     return fit_mamba_blocks_to_attention(
-        vllm_config, layer_configs | page_layer_configs, attn_layers
+        vllm_config, layer_configs | sparse_layers | page_layer_configs, attn_layers
     )
 
 
@@ -128,7 +124,7 @@ def fit_mamba_blocks_to_attention(
     layer_configs: dict[str, KVCacheLayerConfig],
     layers: Mapping[str, "AttentionLayerBase"],
 ) -> dict[str, KVCacheLayerConfig]:
-    """Shrink align-mode Mamba blocks that would grow the scheduler block.
+    """Shrink prefix-caching Mamba blocks that would grow the scheduler block.
 
     Mamba blocks start at `cache_config.block_size`, which resized attention
     specs may no longer use. Rebuilds the Mamba specs at the largest size up to
@@ -137,7 +133,7 @@ def fit_mamba_blocks_to_attention(
     if not any(isinstance(lc.spec, MambaSpec) for lc in layer_configs.values()):
         return layer_configs
     cache_config = vllm_config.cache_config
-    if cache_config.mamba_cache_mode != "align":
+    if not cache_config.enable_prefix_caching:
         return layer_configs
     attn_block_sizes = [
         lc.spec.block_size
@@ -268,7 +264,7 @@ def get_kv_sharing_readers(
     forward_context: dict[str, Any],
 ) -> defaultdict[str, list[HiSparseCacheHandle]]:
     """Cross-layer KV-sharing layers by target: they own no cache, so HiSparse
-    binds them to their target's resident, hot and host buffers."""
+    binds them to their target's device, hot and host buffers."""
     readers: defaultdict[str, list[HiSparseCacheHandle]] = defaultdict(list)
     for layer in forward_context.values():
         target = getattr(layer, "kv_sharing_target_layer_name", None)
@@ -309,31 +305,33 @@ def bind_hisparse_kv_caches(
 ) -> list[HiSparseCacheHandle]:
     """Bind existing cache storage and block tables; return the bound handles."""
     assert host_pool.registered is not None
+    (host_group_id,) = kv_cache_config.host_group_ids
+    host_specs = kv_cache_config.kv_cache_groups[host_group_id].kv_cache_specs
     kv_sharing_readers = get_kv_sharing_readers(forward_context)
     tensor_configs = _tensor_placements(kv_cache_config)
-    resident_groups = [
+    device_groups = [
         (group_id, group)
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
-        if issubclass(group.manager_cls, HiSparseResidentManager)
+        if issubclass(group.manager_cls, HiSparseDeviceManager)
     ]
     residency: torch.Tensor | None = None
-    if resident_groups:
+    if device_groups:
         table_shapes = {
             block_tables.input_block_tables[group_id].shape
-            for group_id, _ in resident_groups
+            for group_id, _ in device_groups
         }
         assert len(table_shapes) == 1
         max_num_reqs, max_num_pages = table_shapes.pop()
         residency = torch.zeros(
-            (len(resident_groups), max_num_reqs, max_num_pages),
+            (len(device_groups), max_num_reqs, max_num_pages),
             dtype=torch.int32,
-            device=block_tables.input_block_tables[resident_groups[0][0]].device,
+            device=block_tables.input_block_tables[device_groups[0][0]].device,
         )
-    for resident_source_index, (group_id, group) in enumerate(resident_groups):
+    for device_group_index, (group_id, group) in enumerate(device_groups):
         assert residency is not None
         for cache_name in group.layer_names:
-            assert cache_name.endswith(HISPARSE_RESIDENT_SUFFIX)
-            layer_name = cache_name[: -len(HISPARSE_RESIDENT_SUFFIX)]
+            assert cache_name.endswith(HISPARSE_DEVICE_SUFFIX)
+            layer_name = cache_name[: -len(HISPARSE_DEVICE_SUFFIX)]
             tensor_config, byte_offset = tensor_configs[cache_name]
             assert not tensor_config.host_resident
             cache_handle = _get_hisparse_cache(forward_context, layer_name)
@@ -344,11 +342,11 @@ def bind_hisparse_kv_caches(
                     block_stride=tensor_config.block_stride,
                     num_blocks=kv_cache_config.num_blocks,
                     block_size=group.block_size,
-                    block_table=residency[resident_source_index],
+                    block_table=residency[device_group_index],
                     slot_mapping=block_tables.slot_mappings[group_id],
                 )
                 handle.residency = residency
-                handle.runtime.resident_source_index = resident_source_index
+                handle.runtime.device_group_index = device_group_index
             assert cache_handle.view is not None
             kv_caches[cache_name] = cache_handle.view.cache
 
@@ -381,25 +379,34 @@ def bind_hisparse_kv_caches(
                     block_table=block_tables.input_block_tables[group_id],
                     owner=None if handle is cache_handle else cache_handle.runtime,
                 )
-            resident = cache_handle.view
+            device_view = cache_handle.view
             hot = cache_handle.runtime.hot
-            assert resident is not None
+            assert device_view is not None
             if (
-                resident.cache.untyped_storage().data_ptr()
+                device_view.cache.untyped_storage().data_ptr()
                 != hot.cache.untyped_storage().data_ptr()
-                or resident.cache.data_ptr() != hot.cache.data_ptr()
-                or resident.cache.stride() != hot.cache.stride()
+                or device_view.cache.data_ptr() != hot.cache.data_ptr()
+                or device_view.cache.stride() != hot.cache.stride()
             ):
-                raise RuntimeError("HiSparse resident and hot layouts must match.")
-            source_cache = kv_caches[layer_name]
-            assert source_cache.untyped_storage().data_ptr() == (
+                raise RuntimeError("HiSparse device and hot layouts must match.")
+            host_cache = kv_caches[layer_name]
+            assert host_cache.untyped_storage().data_ptr() == (
                 host_pool.registered.untyped_storage().data_ptr()
             )
+            if not isinstance(host_specs[layer_name], MLAAttentionSpec):
+                token_rows = host_cache.transpose(1, 2)
+                try:
+                    host_cache = token_rows.view(*token_rows.shape[:2], -1)
+                except RuntimeError as error:
+                    raise ValueError(
+                        "HiSparse sparse GQA requires unpadded, "
+                        "contiguous token rows in the host KV cache."
+                    ) from error
             for handle in (cache_handle, *readers):
                 handle.draft_layer = forward_context[layer_name].is_draft_layer
                 handle.runtime.host_pool = host_pool
-                handle.runtime.bind_source_cache(
-                    source_cache,
+                handle.runtime.bind_host_cache(
+                    host_cache,
                     registered_host_pool=host_pool.registered,
                 )
             cache_handles.extend((cache_handle, *readers))
@@ -409,12 +416,9 @@ def bind_hisparse_kv_caches(
 
     if hot_backing is None or not cache_handles:
         raise RuntimeError("HiSparse found no hot-cache handles.")
-    (source_group_id,) = kv_cache_config.host_group_ids
     for cache_handle in cache_handles:
-        cache_handle.source_block_table = block_tables.input_block_tables[
-            source_group_id
-        ]
-        cache_handle.mirror_slot_mapping = block_tables.slot_mappings[source_group_id]
+        cache_handle.host_block_table = block_tables.input_block_tables[host_group_id]
+        cache_handle.mirror_slot_mapping = block_tables.slot_mappings[host_group_id]
     return cache_handles
 
 
@@ -424,18 +428,18 @@ def rebind_hisparse_device_caches(
     kv_cache_config: KVCacheConfig,
     kv_caches: dict[str, torch.Tensor],
 ) -> None:
-    """Rebind the resident and hot views over resized raw device storage.
+    """Rebind the device and hot views over resized raw device storage.
 
-    kv_caches holds each resident and hot cache's raw storage, as allocation
-    returns it; as in `bind_hisparse_kv_caches`, resident entries become their
+    kv_caches holds each device and hot cache's raw storage, as allocation
+    returns it; as in `bind_hisparse_kv_caches`, device entries become their
     views and hot entries are dropped.
     """
     tensor_configs = _tensor_placements(kv_cache_config)
     kv_sharing_readers = get_kv_sharing_readers(forward_context)
     for group in kv_cache_config.kv_cache_groups:
         for cache_name in group.layer_names:
-            if issubclass(group.manager_cls, HiSparseResidentManager):
-                layer_name = cache_name[: -len(HISPARSE_RESIDENT_SUFFIX)]
+            if issubclass(group.manager_cls, HiSparseDeviceManager):
+                layer_name = cache_name[: -len(HISPARSE_DEVICE_SUFFIX)]
                 cache_handle = _get_hisparse_cache(forward_context, layer_name)
                 tensor_config, byte_offset = tensor_configs[cache_name]
                 assert cache_handle.block_table is not None

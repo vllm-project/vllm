@@ -4,6 +4,7 @@
 import string
 from collections.abc import Sequence
 from typing import cast
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -11,6 +12,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning import ReasoningParserManager
 from vllm.reasoning.k2_horizon_reasoning_parser import K2HorizonReasoningParser
+from vllm.renderers import BaseRenderer
 from vllm.tokenizers import TokenizerLike
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -89,11 +91,11 @@ def test_reasoning_effort_precedence_and_default():
         reasoning_effort="medium",
         chat_template_kwargs={"reasoning_effort": "low"},
     )
-    resolved_kwargs = (
-        request.build_chat_params(None, "auto")
-        .with_defaults({"reasoning_effort": "high"})
-        .chat_template_kwargs
-    )
+    resolved_kwargs = BaseRenderer.resolve_chat_params(
+        MagicMock(chat_template_config=None),
+        request.build_chat_params(),
+        template_kwargs={"reasoning_effort": "high"},
+    ).chat_template_kwargs
 
     parser = K2HorizonReasoningParser(
         tokenizer,
@@ -128,6 +130,25 @@ def test_non_streaming_explicit_and_implicit_boundaries():
         "plan",
         f"{TOOL_CALLS_START}<ifm|tool_call>ping</ifm|tool_call>",
     )
+
+
+def test_unfinished_reasoning_matches_streaming():
+    """Output cut off before any boundary is reasoning in both modes."""
+    output = "<ifm|think>still planning"
+    streaming_parser = K2HorizonReasoningParser(_k2_tokenizer())
+    delta = streaming_parser.extract_reasoning_streaming(
+        previous_text="",
+        current_text=output,
+        delta_text=output,
+        previous_token_ids=[],
+        current_token_ids=[],
+        delta_token_ids=[],
+    )
+    assert delta is not None
+    assert (delta.reasoning, delta.content) == ("still planning", None)
+
+    parser = K2HorizonReasoningParser(_k2_tokenizer())
+    assert parser.extract_reasoning(output, _request()) == ("still planning", None)
 
 
 @pytest.mark.parametrize("reasoning", ["plan", " ", "\n", " \n"])

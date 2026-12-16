@@ -16,7 +16,6 @@ from vllm.model_executor.models.interfaces import (
     MixtureOfExperts,
     get_mixture_of_experts_model,
 )
-from vllm.v1.worker.gpu.spec_decode.dspark.config import dspark_draft_supports_eplb
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -40,9 +39,9 @@ def draft_model_supports_eplb(
         return False
     if not getattr(speculative_config, "draft_enable_eplb", True):
         return False
-    if getattr(speculative_config, "method", None) == "dspark":
-        return dspark_draft_supports_eplb(speculative_config.draft_model_config)
-    return True
+    return type(speculative_config.speculator_config).supports_draft_eplb(
+        speculative_config.draft_model_config
+    )
 
 
 def step_eplb_after(*, is_dummy: bool = False) -> Callable:
@@ -114,6 +113,8 @@ class EPLBController:
             self.suppressed = was_suppressed
 
     def prepare_load(self) -> None:
+        if self.state is not None:
+            self.state.stop_async_loop()
         self.state = None
         self._has_registered_models = False
         if self.parallel_config.enable_eplb:
@@ -203,9 +204,11 @@ class EPLBController:
         model_config: ModelConfig,
         num_unpadded_tokens: int,
         ubatch_slices: list | None = None,
+        has_prefill: bool = False,
     ) -> None:
         if self.state is None or not self.parallel_config.enable_eplb:
             return
+        self.state.set_step_kind(has_prefill)
         self.state.prepare_forward(model_config, num_unpadded_tokens, ubatch_slices)
 
     def setup_from_mapping(
