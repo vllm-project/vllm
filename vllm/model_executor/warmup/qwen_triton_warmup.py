@@ -57,6 +57,8 @@ class _QwenGDNWarmupConfig:
     # verifies speculative tokens; the trackers are page-strided views.
     replayssm_verify: tuple[torch.Tensor, ...] | None = None
     replayssm_buffer_len: int = 0
+    # The ReplaySSM verify kernel applies the gated RMSNorm in pure decode.
+    replayssm_verify_norm: bool = False
     # Conv weights as the layer passes them to causal_conv1d_update.
     conv_weight: torch.Tensor | None = None
     conv_bias: torch.Tensor | None = None
@@ -169,6 +171,7 @@ def _qwen_gdn_warmup_config(
                 else None
             ),
             replayssm_buffer_len=int(getattr(layer, "replayssm_buffer_len", 0) or 0),
+            replayssm_verify_norm=bool(getattr(layer, "replayssm_verify_norm", False)),
             conv_weight=layer.conv1d.weight.view(
                 layer.conv1d.weight.size(0), layer.conv1d.weight.size(2)
             ),
@@ -194,7 +197,7 @@ def _warm_gated_rms_norm_kernel(
     )
 
     # _rms_norm_gated_cuda: a row per token; RMSNormGated: a row per head.
-    fused = config.fused_spec_decode
+    fused = config.fused_spec_decode or config.replayssm_verify_norm
     warmup_layer_norm_fwd(
         max_num_tokens=max_num_tokens,
         rows_per_token=1 if fused else config.hv,
@@ -463,7 +466,9 @@ def _warm_gdn_replayssm_verify_kernel(
 ) -> None:
     """Compile the ReplaySSM verify kernels for every kernel and launch config
     the request count can select, with both `mixed_qkv` layouts serving passes:
-    the packed QKVZ view (pure decode) and contiguous rows (mixed batches)."""
+    the packed QKVZ view (pure decode and a contiguous spec prefix, the former
+    with the gated RMSNorm when the layer fuses it) and contiguous rows
+    (interleaved mixed batches)."""
     from vllm.model_executor.layers.mamba.ops.gdn_replayssm import (
         gdn_replayssm_verify,
         gdn_replayssm_verify_variant,
@@ -494,10 +499,13 @@ def _warm_gdn_replayssm_verify_kernel(
         packed_qkv = mixed_qkvz[:, : config.conv_dim]
         ba = torch.zeros((num_tokens, 2 * config.hv), dtype=x_dtype, device=device)
         b, a = ba.chunk(2, dim=-1)
-        for mixed_qkv, a_rows, b_rows in (
-            (packed_qkv, a, b),
-            (packed_qkv.contiguous(), a.contiguous(), b.contiguous()),
-        ):
+        layouts = [
+            (packed_qkv, a, b, None),
+            (packed_qkv.contiguous(), a.contiguous(), b.contiguous(), None),
+        ]
+        if config.replayssm_verify_norm:
+            layouts.append((packed_qkv, a, b, mixed_qkvz[:, config.conv_dim :]))
+        for mixed_qkv, a_rows, b_rows, output_gate in layouts:
             # Null state slots: the kernel compiles, then skips every row.
             gdn_replayssm_verify(
                 mixed_qkv,
@@ -527,6 +535,12 @@ def _warm_gdn_replayssm_verify_kernel(
                 max_query_len=tokens_per_req,
                 logical_window=config.replayssm_buffer_len,
                 scale=config.k**-0.5,
+                output_gate=output_gate,
+                norm_weight=torch.ones(
+                    config.v, dtype=config.norm_weight_dtype, device=device
+                ),
+                norm_activation=config.norm_activation,
+                norm_before_gate=config.norm_before_gate,
             )
 
 

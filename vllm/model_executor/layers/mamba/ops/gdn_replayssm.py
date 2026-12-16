@@ -59,6 +59,32 @@ def _split_hi_lo(x, DOT_DTYPE: tl.constexpr):
     return hi, lo
 
 
+@triton.jit
+def _gated_rms_norm(
+    o,
+    z,
+    norm_weight,
+    o_v,
+    eps,
+    OUT_DTYPE: tl.constexpr,
+    ACTIVATION: tl.constexpr,
+    NORM_BEFORE_GATE: tl.constexpr,
+):
+    """The gated RMSNorm of `layer_norm_fwd` (one group per head) on a
+    `[rows, V]` output tile that spans the whole head, with gate tile `z`.
+    `o` is rounded to the output dtype first, as the separate norm reads it."""
+    x = o.to(OUT_DTYPE).to(tl.float32)
+    z = z.to(tl.float32)
+    z = tl.sigmoid(z) if ACTIVATION == "sigmoid" else z * tl.sigmoid(z)
+    if not NORM_BEFORE_GATE:
+        x *= z
+    rstd = tl.rsqrt(tl.sum(x * x, axis=1) / x.shape[1] + eps)
+    y = x * rstd[:, None] * tl.load(norm_weight + o_v).to(tl.float32)[None, :]
+    if NORM_BEFORE_GATE:
+        y *= z
+    return y
+
+
 # Slot indices come from the CUDA-graph buffer, block-table views or gathered
 # rows, so their stride changes between batches; specializing on it would
 # compile new variants while serving.
@@ -78,6 +104,8 @@ def _gdn_replayssm_verify_kernel(
     slot_indices,
     cu_seqlens,
     out,
+    gate,
+    norm_weight,
     stride_slot_indices,
     stride_ring_start,
     stride_num_committed,
@@ -88,7 +116,9 @@ def _gdn_replayssm_verify_kernel(
     stride_d_slot,
     stride_k_slot,
     stride_g_slot,
+    stride_gate_row,
     scale,
+    norm_eps,
     T: tl.constexpr,
     LOGICAL_WINDOW: tl.constexpr,
     R: tl.constexpr,
@@ -104,6 +134,9 @@ def _gdn_replayssm_verify_kernel(
     STATE_BF16: tl.constexpr,
     RING_FP32: tl.constexpr,
     PAD_SLOT_ID: tl.constexpr,
+    FUSE_NORM: tl.constexpr,
+    NORM_ACTIVATION: tl.constexpr,
+    NORM_BEFORE_GATE: tl.constexpr,
 ):
     # One flat axis (grid y is capped at 65535); value tiles of a head stay
     # adjacent in launch order.
@@ -160,6 +193,13 @@ def _gdn_replayssm_verify_kernel(
     b_v = tl.load(
         p_qkv + 2 * H * K + i_hv * V + o_v[None, :], mask=mask_t[:, None], other=0
     ).to(tl.float32)
+    if FUSE_NORM:
+        # Loaded with v so its latency hides behind the solve.
+        b_z = tl.load(
+            gate + rows[:, None] * stride_gate_row + i_hv * V + o_v[None, :],
+            mask=mask_t[:, None],
+            other=0,
+        )
     x = tl.load(a + rows * stride_a_row + i_hv, mask=mask_t, other=0.0).to(tl.float32)
     x += tl.load(dt_bias + i_hv).to(tl.float32)
     softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
@@ -282,6 +322,17 @@ def _gdn_replayssm_verify_kernel(
         q_new_row = tl.sum(coeff_row[:, None] * b_D, axis=0)
         b_q_new += tl.where(row_mask[:, None], q_new_row[None, :], 0.0)
     b_o = tl.exp(b_G)[:, None] * b_qh0 + b_q_hist + b_q_new
+    if FUSE_NORM:
+        b_o = _gated_rms_norm(
+            b_o,
+            b_z,
+            norm_weight,
+            o_v,
+            norm_eps,
+            out.dtype.element_ty,
+            NORM_ACTIVATION,
+            NORM_BEFORE_GATE,
+        )
     tl.store(p_out, b_o.to(out.dtype.element_ty), mask=mask_t[:, None])
 
     # Append this step's rows after the committed ones. After a flush they belong
@@ -346,6 +397,8 @@ def _gdn_replayssm_verify_fp32_kernel(
     slot_indices,
     cu_seqlens,
     out,
+    gate,
+    norm_weight,
     stride_slot_indices,
     stride_ring_start,
     stride_num_committed,
@@ -356,7 +409,9 @@ def _gdn_replayssm_verify_fp32_kernel(
     stride_d_slot,
     stride_k_slot,
     stride_g_slot,
+    stride_gate_row,
     scale,
+    norm_eps,
     T: tl.constexpr,
     LOGICAL_WINDOW: tl.constexpr,
     R: tl.constexpr,
@@ -371,6 +426,9 @@ def _gdn_replayssm_verify_fp32_kernel(
     BKF: tl.constexpr,
     NUM_STAGES: tl.constexpr,
     PAD_SLOT_ID: tl.constexpr,
+    FUSE_NORM: tl.constexpr,
+    NORM_ACTIVATION: tl.constexpr,
+    NORM_BEFORE_GATE: tl.constexpr,
 ):
     """The verify step of `_gdn_replayssm_verify_kernel` in fp32 FMAs, for fp32
     states with many rows.
@@ -419,6 +477,13 @@ def _gdn_replayssm_verify_fp32_kernel(
     g_start = tl.load(g_base + last_row, mask=committed > 0, other=0.0)
 
     rows = bos + o_t
+    if FUSE_NORM:
+        # Loaded up front so its latency hides behind the solve.
+        b_z = tl.load(
+            gate + rows[:, None] * stride_gate_row + i_hv * V + o_v[None, :],
+            mask=mask_t[:, None],
+            other=0,
+        )
     x = tl.load(a + rows * stride_a_row + i_hv, mask=mask_t, other=0.0).to(tl.float32)
     x += tl.load(dt_bias + i_hv).to(tl.float32)
     softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
@@ -538,7 +603,19 @@ def _gdn_replayssm_verify_fp32_kernel(
         coeff_row = tl.sum(tl.where(row_mask[:, None], b_q_new_coeff, 0.0), axis=0)
         q_new_row = tl.sum(coeff_row[:, None] * b_D, axis=0)
         b_q_new += tl.where(row_mask[:, None], q_new_row[None, :], 0.0)
-    tl.store(p_out, (q_read + b_q_new).to(out.dtype.element_ty), mask=mask_t[:, None])
+    b_o = q_read + b_q_new
+    if FUSE_NORM:
+        b_o = _gated_rms_norm(
+            b_o,
+            b_z,
+            norm_weight,
+            o_v,
+            norm_eps,
+            out.dtype.element_ty,
+            NORM_ACTIVATION,
+            NORM_BEFORE_GATE,
+        )
+    tl.store(p_out, b_o.to(out.dtype.element_ty), mask=mask_t[:, None])
 
     # Append this step's rows after the committed ones (the keys were written
     # above). After a flush they belong to the new checkpoint, so their decay is
@@ -621,8 +698,17 @@ def gdn_replayssm_verify(
     max_query_len: int,
     logical_window: int,
     scale: float,
-) -> None:
+    output_gate: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float = 1e-6,
+    norm_activation: str = "silu",
+    norm_before_gate: bool = True,
+) -> bool:
     """Verify `cu_seqlens.numel() - 1` speculative rows against their checkpoints.
+
+    With `output_gate` and `norm_weight`, the kernel also applies the gated
+    RMSNorm (`layer_norm_fwd` with one group per head) when a program covers a
+    whole value head; returns whether `out` holds the normed output.
 
     Args:
         mixed_qkv: `[tokens, 2*H*K + HV*V]` post-conv q/k/v (row stride allowed).
@@ -641,15 +727,20 @@ def gdn_replayssm_verify(
             (read only); may be a strided view like `ring_start`.
         slot_indices: `[N]` live state slot of each row (`NULL_BLOCK_ID` skips).
         cu_seqlens: `[N + 1]` token offsets of the rows.
-        out: `[tokens, HV, V]` core output before the gated RMSNorm.
+        out: `[tokens, HV, V]` core output, before or after the gated RMSNorm.
         max_query_len: tokens per row `T` (num_spec + 1, at most 8).
         logical_window: replay history length `B` before a checkpoint flush.
         scale: query scale.
+        output_gate: `[tokens, HV * V]` gate of the RMSNorm (row stride allowed).
+        norm_weight: `[V]` RMSNorm weight.
+        norm_eps: RMSNorm epsilon.
+        norm_activation: gate activation, "silu" (or "swish") or "sigmoid".
+        norm_before_gate: `norm(o) * act(gate)` if True, else `norm(o * act(gate))`.
 
     """
     num_requests = cu_seqlens.numel() - 1
     if num_requests == 0:
-        return
+        return False
     HV, V = out.shape[-2:]
     K = state.shape[-1]
     H = k_cache.shape[1]
@@ -669,6 +760,14 @@ def gdn_replayssm_verify(
     head_tiles = num_requests * HV
     state_fp32 = state.dtype == torch.float32
     ring_fp32 = d_cache.dtype == torch.float32
+    variant = gdn_replayssm_verify_variant(num_requests, HV, K, V, T, state_fp32)
+    # The norm reduces over the head, so a program must own all of it.
+    fuse_norm = output_gate is not None and variant[1] == V
+    if fuse_norm:
+        assert norm_weight is not None and norm_weight.shape == (V,)
+        assert output_gate.shape == (out.shape[0], HV * V)
+        assert output_gate.stride(-1) == 1 and norm_weight.stride(-1) == 1
+        assert norm_activation in ("silu", "swish", "sigmoid")
     args = (
         mixed_qkv,
         b,
@@ -684,6 +783,8 @@ def gdn_replayssm_verify(
         slot_indices,
         cu_seqlens,
         out,
+        output_gate if fuse_norm else None,
+        norm_weight if fuse_norm else None,
         slot_indices.stride(0),
         ring_start.stride(0),
         num_committed.stride(0),
@@ -694,7 +795,9 @@ def gdn_replayssm_verify(
         d_cache.stride(0),
         k_cache.stride(0),
         g_cache.stride(0),
+        output_gate.stride(0) if fuse_norm else 0,
         scale,
+        norm_eps,
     )
     shape = dict(
         T=T,
@@ -708,9 +811,12 @@ def gdn_replayssm_verify(
         K=K,
         V=V,
         PAD_SLOT_ID=NULL_BLOCK_ID,
+        FUSE_NORM=fuse_norm,
+        # Fixed without the norm, so callers that pass it select no new compile.
+        NORM_ACTIVATION=norm_activation if fuse_norm else "silu",
+        NORM_BEFORE_GATE=norm_before_gate or not fuse_norm,
     )
 
-    variant = gdn_replayssm_verify_variant(num_requests, HV, K, V, T, state_fp32)
     if variant[0] == "fp32":
         _, block_v, block_k, block_k_fold, num_stages = variant
         _gdn_replayssm_verify_fp32_kernel[(head_tiles * (V // block_v),)](
@@ -722,7 +828,7 @@ def gdn_replayssm_verify(
             NUM_STAGES=num_stages,
             num_warps=1,
         )
-        return
+        return fuse_norm
 
     block_v = variant[1]
     _gdn_replayssm_verify_kernel[(head_tiles * (V // block_v),)](
@@ -736,6 +842,7 @@ def gdn_replayssm_verify(
         num_warps=4,
         num_stages=1,
     )
+    return fuse_norm
 
 
 @triton.jit
