@@ -440,15 +440,25 @@ def get_expert_params(model) -> dict[tuple[str, str], torch.Tensor]:
     return params
 
 
-def test_gpt_oss_mxfp4_experts_match_native(vllm_runner: type[VllmRunner]) -> None:
-    """gpt-oss MXFP4 experts load into `FusedMoE` identically to native."""
+@pytest.mark.parametrize(
+    "model,moe_kwargs",
+    [
+        ("tiny-random/gpt-oss-bf16", {}),
+        ("tiny-random/gpt-oss-mxfp4", {"moe_backend": "marlin"}),
+    ],
+)
+def test_gpt_oss_experts_match_native(
+    vllm_runner: type[VllmRunner], model: str, moe_kwargs: dict[str, Any]
+) -> None:
+    """gpt-oss experts and biases load into `FusedMoE` identically to native."""
     from vllm.platforms import current_platform
 
-    if not (current_platform.is_cuda() and current_platform.has_device_capability(80)):
+    if "mxfp4" in model and not (
+        current_platform.is_cuda() and current_platform.has_device_capability(80)
+    ):
         pytest.skip("MXFP4 needs a CUDA device with compute capability 8.0")
 
-    model = "tiny-random/gpt-oss-mxfp4"
-    kwargs = {"max_model_len": 1024, "moe_backend": "marlin"}
+    kwargs = {"max_model_len": 1024, **moe_kwargs}
     with vllm_runner(model, enforce_eager=True, **kwargs) as native:
         expected = native.apply_model(get_expert_params)[0]
 

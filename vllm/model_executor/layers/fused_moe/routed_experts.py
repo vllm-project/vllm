@@ -1101,8 +1101,10 @@ class RoutedExperts(PluggableLayer):
                 # w13_weight.weight_packed must become w13_weight_packed.
                 # Fused biases still require the model's weight mapper.
                 if not weight_name.endswith(".bias"):
-                    weight_name = weight_name.replace(".w13_weight.", ".w13_").replace(
-                        ".w2_weight.", ".w2_"
+                    weight_name = (
+                        weight_name.replace(".w13_weight.", ".w13_")
+                        .replace(".w2_weight.", ".w2_")
+                        .replace("_weight_bias", "_bias")
                     )
                 param_name = weight_name.removeprefix(f"{self.layer_name}.")
                 if self.shared_expert_online_loader is not None:
@@ -1121,7 +1123,7 @@ class RoutedExperts(PluggableLayer):
                     quant_method = getattr(param, "quant_method", None)
                     # Block scales share the weight's two-dimensional layout.
                     # Other quantization metadata can use independent layouts.
-                    uses_weight_layout = (
+                    uses_weight_layout = "bias" not in weight_name and (
                         "scale" not in weight_name
                         or quant_method == FusedMoeWeightScaleSupported.BLOCK.value
                     )
