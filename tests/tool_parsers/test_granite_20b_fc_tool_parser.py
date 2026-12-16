@@ -118,18 +118,25 @@ class TestGranite20bFcToolParser(ToolParserTests):
         assert call.function.arguments == '{"city": "Toky'
 
     @pytest.mark.parametrize(
-        "literal", ["{bad}", "{}", '{"name":"f","arguments":"{}"}']
+        ("literal", "separator"),
+        [
+            ("{bad} as an example. ", "\n"),
+            ("{} as an example. ", "\n"),
+            ('{"name":"f","arguments":"{}"} as an example. ', "\n"),
+            ("{}    ", "    "),
+            ("{bad}\t", "\t"),
+        ],
     )
-    def test_literal_before_parallel_calls(self, tokenizer, literal):
-        text = f"Use <function_call> {literal} as an example. "
+    def test_literal_before_parallel_calls(self, tokenizer, literal, separator):
+        text = f"Use <function_call> {literal}"
         call = '<function_call> {"name":"refresh","arguments":{}}'
         request = ChatCompletionRequest(messages=[], tools=TOOLS)
         _, content, calls = _parser(tokenizer, request).parse(
-            text + call + "\n" + call, request, enable_auto_tools=True
+            text + call + separator + call, request, enable_auto_tools=True
         )
         assert content == text
         assert [c.name for c in calls] == ["refresh", "refresh"]
-        result = _stream(tokenizer, text, call + "\n", call)
+        result = _stream(tokenizer, text, call + separator, call)
         assert result.other_content == text
         assert [t.function.name for t in result.tool_calls] == ["refresh", "refresh"]
 
@@ -179,6 +186,13 @@ class TestGranite20bFcToolParser(ToolParserTests):
         "suffix", ["Next.", "<function_call> {}", "<function_call> {bad}"]
     )
     def test_newline_before_trailing_prose(self, tokenizer, test_config, suffix):
+        request = ChatCompletionRequest(messages=[], tools=TOOLS)
+        text = "Hi." + test_config.single_tool_call_output + "\n" + suffix
+        _, content, calls = _parser(tokenizer, request).parse(
+            text, request, enable_auto_tools=True
+        )
+        assert content == "Hi.\n" + suffix
+        assert len(calls) == 1
         result = _stream(
             tokenizer, "Hi.", test_config.single_tool_call_output, "\n", *suffix
         )

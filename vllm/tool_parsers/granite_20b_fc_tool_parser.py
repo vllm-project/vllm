@@ -56,8 +56,8 @@ class Granite20bFCToolParser(ToolParser):
             return result
 
         decoder = JSONDecoder()
-        content = None
-        pos = 0
+        content: list[str] = []
+        start = pos = 0
         calls = []
         while True:
             marker = self._next_marker(model_output, pos)
@@ -75,8 +75,10 @@ class Granite20bFCToolParser(ToolParser):
             args = call.get("arguments")
             if not isinstance(name, str) or not name or not isinstance(args, dict):
                 continue
-            if not calls:
-                content = model_output[: marker.start()]
+            prefix = model_output[start : marker.start()]
+            if not calls or prefix.strip():
+                content.append(prefix)
+            start = pos
             calls.append(
                 ToolCall(
                     type="function",
@@ -87,8 +89,9 @@ class Granite20bFCToolParser(ToolParser):
             )
 
         if calls:
+            content.append(model_output[start:])
             return ExtractedToolCallInformation(
-                tools_called=True, tool_calls=calls, content=content or None
+                tools_called=True, tool_calls=calls, content="".join(content) or None
             )
         return result
 
@@ -129,7 +132,8 @@ class Granite20bFCToolParser(ToolParser):
                 if prefix and not self._after_call:
                     self._prose.append(prefix)
                 break
-            self._prose.clear()
+            # Keep a nonblank character before any same-line separator.
+            self._prose = ["}"]
 
             try:
                 obj, end = self._parse_call(start)
@@ -182,7 +186,8 @@ class Granite20bFCToolParser(ToolParser):
         prose: Sequence[str] = (),
     ) -> re.Match[str]:
         """Check Markdown context only when a candidate marker is complete."""
-        start = pos
+        # Include the preceding object's closing brace for Markdown indentation.
+        start = max(0, pos - 1)
         while True:
             match = cls._marker.search(text, pos, partial=True)
             assert match is not None
