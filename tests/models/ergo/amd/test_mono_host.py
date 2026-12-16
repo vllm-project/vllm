@@ -80,7 +80,8 @@ def test_only_full_graph_captures_run_mono(step, mode):
 
 def _config(**over):
     """The recipe's configuration (TP8 + EP8, FULL decode graphs)."""
-    shapes = dict(zip(L.SHAPE_NAMES, L.SHAPES))
+    shapes = dict(zip(L.SHAPE_NAMES, L.SHAPES), num_hidden_layers=64)
+    kernel = dict(monokernel_tp_experts=False, ring_expert_copies=0)
     par = dict(
         tensor_parallel_size=8, enable_expert_parallel=True, pipeline_parallel_size=1,
         data_parallel_size=1, enable_eplb=False, use_sequence_parallel_moe=False,
@@ -91,6 +92,8 @@ def _config(**over):
             par[k] = over.pop(k)
         elif k in shapes:
             shapes[k] = over.pop(k)
+        elif k in kernel:
+            kernel[k] = over.pop(k)
     mode = over.pop("cudagraph_mode", CUDAGraphMode.FULL_AND_PIECEWISE)
     timeout = over.pop("watchdog_timeout", 600.0)
     transfer = over.pop("weight_transfer_config", None)
@@ -106,7 +109,7 @@ def _config(**over):
         compilation_config=SimpleNamespace(cudagraph_mode=mode),
         watchdog_config=SimpleNamespace(timeout=timeout),
         weight_transfer_config=transfer,
-        kernel_config=SimpleNamespace(monokernel_tp_experts=False),
+        kernel_config=SimpleNamespace(**kernel),
     )
 
 
@@ -123,6 +126,8 @@ def refusals(monkeypatch):
         {},
         {"tensor_parallel_size": 4},
         {"cudagraph_mode": CUDAGraphMode.FULL_DECODE_ONLY},
+        {"ring_expert_copies": 8},
+        {"ring_expert_copies": 32},
     ],
 )
 def test_the_recipe_is_served(refusals, over):
@@ -142,6 +147,14 @@ def test_the_recipe_is_served(refusals, over):
         ({"cudagraph_mode": CUDAGraphMode.FULL}, "single graph routine"),
         # RL weight updates would leave the launch's derived weights stale
         ({"weight_transfer_config": object()}, "no weight transfer"),
+        # the ring places copies of the previous rank's 32 experts at TP8
+        ({"ring_expert_copies": 8, "tensor_parallel_size": 4}, "needs TP8"),
+        ({"ring_expert_copies": 33}, "at most 32 copies"),
+        (
+            {"ring_expert_copies": 8, "monokernel_tp_experts": True},
+            "exclude each other",
+        ),
+        ({"ring_expert_copies": 8, "num_hidden_layers": 80}, "at most 64 layers"),
     ],
 )
 def test_unservable_deployments_are_refused(refusals, over, reason):
