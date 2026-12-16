@@ -310,6 +310,7 @@ def _lora_shrink_fp8(
         hidden_size=K,
         rank=N,
         num_slices=NUM_SLICES,
+        allow_packaged=False,  # packaged configs are tuned for 16-bit inputs
     )
     BLOCK_M = kernel_config["block_m"]
     BLOCK_N = kernel_config["block_n"]

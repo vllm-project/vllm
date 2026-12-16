@@ -217,6 +217,9 @@ def _lora_expand(
         rank=K,
         num_slices=NUM_SLICES,
         add_inputs=add_inputs,
+        # Packaged configs were tuned for the fp32 shrink-output input that
+        # the LoRA linear layers pass in.
+        allow_packaged=inputs.dtype == torch.float32,
     )
     BLOCK_M = kernel_config["block_m"]
     BLOCK_N = kernel_config["block_n"]

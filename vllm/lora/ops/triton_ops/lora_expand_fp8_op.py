@@ -276,6 +276,7 @@ def _lora_expand_fp8(
         rank=K,
         num_slices=NUM_SLICES,
         add_inputs=add_inputs,
+        allow_packaged=False,  # packaged configs are tuned for 16-bit inputs
     )
     BLOCK_M = kernel_config["block_m"]
     BLOCK_N = kernel_config["block_n"]

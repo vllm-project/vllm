@@ -167,6 +167,66 @@ def _get_lora_b_ptr(
     return _LORA_B_PTR_DICT.get(key)
 
 
+_PACKAGED_LORA_CONFIG_DIR = Path(__file__).parent / "configs"
+
+
+@functools.lru_cache
+def _load_packaged_lora_op_config(op_type: str, add_inputs: bool | None) -> dict | None:
+    gpu_name = current_platform.get_device_name().replace(" ", "_")
+    gpu_name = gpu_name.replace("-", "_")
+    suffix = f"_{str(add_inputs).upper()}" if op_type == "expand" else ""
+    path = _PACKAGED_LORA_CONFIG_DIR / f"{gpu_name}_{op_type.upper()}{suffix}.json"
+    if not path.exists():
+        return None
+    with open(path) as f:
+        return json.load(f)
+
+
+def _get_packaged_lora_op_config(
+    op_type: str,
+    max_loras: int,
+    num_slices: int,
+    m: int,
+    k: int,
+    n: int,
+    add_inputs: bool | None,
+) -> dict[str, int | None] | None:
+    """Config shipped with vLLM for this GPU, or None.
+
+    Only dense shrink / expand, and only the exact (num_slices, k, n) shapes
+    that were tuned: other shapes keep the built-in default instead of
+    borrowing the nearest tuned entry. Batch-invariant mode keeps the default
+    as well, and so do callers that pass allow_packaged=False to
+    get_lora_op_configs (kernel variants that were not tuned). max_loras and
+    m use the nearest tuned key, as user-provided configs do. Batches above
+    the largest tuned m (prefill) reuse its config. The shipped files stop at
+    m = 256 so that, with the default CUDA graph sizes, graph capture compiles
+    the variants used at run time.
+    """
+    if op_type not in ("shrink", "expand") or is_batch_invariant:
+        return None
+    data = _load_packaged_lora_op_config(op_type, add_inputs)
+    if not data:
+        return None
+    data = (
+        data.get(str(max_loras))
+        or data[min(data.keys(), key=lambda x: abs(int(x) - max_loras))]
+    )
+    data = data.get(str(num_slices))
+    if not data:
+        return None
+    data = data.get(str(m)) or data[min(data.keys(), key=lambda x: abs(int(x) - m))]
+    config = data.get(str(k), {}).get(str(n))
+    if config is None:
+        return None
+    logger.info_once(
+        "Using packaged LoRA kernel configs for %s on %s.",
+        op_type,
+        current_platform.get_device_name(),
+    )
+    return dict(config)
+
+
 @functools.lru_cache
 def load_lora_op_config(op_type: str, add_inputs: bool | None) -> dict | None:
     user_defined_config_folder = envs.VLLM_TUNED_CONFIG_FOLDER
@@ -203,29 +263,11 @@ def load_lora_op_config(op_type: str, add_inputs: bool | None) -> dict | None:
     return config_data
 
 
-@functools.lru_cache
-def get_lora_op_configs(
-    op_type: str,
-    max_loras: int,
-    batch: int,
-    hidden_size: int,
-    rank: int,
-    num_slices: int,
-    add_inputs: bool | None = None,
-    moe_intermediate_size: int | None = None,
+def get_default_lora_op_config(
+    op_type: str, batch: int, rank: int, num_slices: int
 ) -> dict[str, int | None]:
-    # Add support for fused_moe_lora ops
-    assert op_type in [
-        "shrink",
-        "expand",
-        "fused_moe_lora_w13_shrink",
-        "fused_moe_lora_w13_expand",
-        "fused_moe_lora_w2_shrink",
-        "fused_moe_lora_w2_expand",
-    ]
-
-    # default config
-    default = {}
+    """The built-in config, without any user or packaged tuning."""
+    default: dict[str, int | None] = {}
     if op_type == "shrink":
         split_k = 64 if batch < 128 else 8
         if is_batch_invariant:
@@ -278,6 +320,32 @@ def get_lora_op_configs(
             "num_stages": 2,
             "max_nreg": None,
         }
+    return default
+
+
+@functools.lru_cache
+def get_lora_op_configs(
+    op_type: str,
+    max_loras: int,
+    batch: int,
+    hidden_size: int,
+    rank: int,
+    num_slices: int,
+    add_inputs: bool | None = None,
+    moe_intermediate_size: int | None = None,
+    allow_packaged: bool = True,
+) -> dict[str, int | None]:
+    # Add support for fused_moe_lora ops
+    assert op_type in [
+        "shrink",
+        "expand",
+        "fused_moe_lora_w13_shrink",
+        "fused_moe_lora_w13_expand",
+        "fused_moe_lora_w2_shrink",
+        "fused_moe_lora_w2_expand",
+    ]
+
+    default = get_default_lora_op_config(op_type, batch, rank, num_slices)
     m = batch
 
     k, n = (hidden_size, rank) if op_type == "shrink" else (rank, hidden_size)
@@ -285,6 +353,15 @@ def get_lora_op_configs(
     config_data: Any
     config_data = load_lora_op_config(op_type, add_inputs)
     if not config_data:
+        packaged = (
+            _get_packaged_lora_op_config(
+                op_type, max_loras, num_slices, m, k, n, add_inputs
+            )
+            if allow_packaged
+            else None
+        )
+        if packaged is not None:
+            return packaged
         logger.warning_once("Using default LoRA kernel configs")
         return default
 

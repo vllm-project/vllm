@@ -58,3 +58,24 @@ The `gpu_name` can be automatically detected by calling `torch.cuda.get_device_n
 
 Optimal kernel configuration files are saved as JSON files with the structure `config_data[max_loras][num_slices][m][k][n][i]`,
 where `i` is an optional dimension in the `fused_moe_lora` configuration, representing the intermediate size of the MoE layer.
+
+### Packaged Configs
+
+When `VLLM_TUNED_CONFIG_FOLDER` has no file for a dense shrink / expand op,
+vLLM looks in `vllm/lora/ops/triton_ops/configs/` for a file with the same
+name. A packaged entry is used only when `num_slices`, `k` and `n` match the
+call exactly; any other shape keeps the built-in default. The built-in default
+is also kept in batch-invariant mode, for the `kernel` split-K reduction, for
+the FP8 ops, and for expand inputs other than the fp32 shrink output, since
+the packaged entries were not tuned for those.
+
+The shipped H100 files cover the Qwen3-8B shapes at rank 16 with one and four
+adapters. They come from a search over a fixed grid, timed with CUDA graphs: a
+candidate is kept only if its output matches the default config, and the three
+fastest are re-timed against the default (alternating, 4 rounds); an entry
+keeps the default unless the best of them is at least 2 % faster, so a win
+inside that margin is not shipped. Batches stop at 256: larger batches reuse
+the 256 entry. With the default CUDA graph sizes, graph capture compiles the
+variants these entries use, so prefill showed no Triton JIT warning on live
+requests in our 32 served test rounds (H100). With other capture sizes a
+first-use compile can still happen.

@@ -310,6 +310,8 @@ def _lora_shrink(
         hidden_size=K,
         rank=N,
         num_slices=NUM_SLICES,
+        # Packaged configs were tuned for the atomic split-K reduction only.
+        allow_packaged=partials is None,
     )
     BLOCK_M = kernel_config["block_m"]
     BLOCK_N = kernel_config["block_n"]
