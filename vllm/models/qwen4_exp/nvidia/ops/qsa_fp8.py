@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FP8 path for QSA sparse attention on Blackwell (sm_100/sm_103) and Hopper.
+"""FP8 path for QSA sparse attention on Blackwell (sm_100/sm_103/sm_121) and Hopper.
 
 A slot pass translates each row's logical tokens through the page table once
 for all KV heads (or fuses the lookup directly at tiny batches to avoid the
@@ -9,6 +9,8 @@ split-K and gated PDL overlap. Q, K and V are gathered as int16 pairs of e4m3
 codes, which avoids byte-wise shared-memory loads, and unpacked exactly to fp16.
 qsa.py's qsa_sparse_paged_attention dispatches here via use_fp8_decode_kernel.
 """
+
+from functools import lru_cache
 
 import torch
 
@@ -33,6 +35,12 @@ def _is_sm100_family() -> bool:
 def _is_sm90() -> bool:
     """True on Hopper (H20, H100, H200): enables the fp8 decode kernel."""
     return current_platform.is_device_capability_family(90)
+
+
+@lru_cache(maxsize=1)
+def _is_sm121() -> bool:
+    """True on sm_121 (DGX Spark GB10): enables the 48-SM fp8 decode table."""
+    return current_platform.get_device_capability() == (12, 1)
 
 
 # positions/token_to_req are one scalar load per row and arrive as row slices
@@ -382,7 +390,7 @@ def use_fp8_decode_kernel(base_programs: int, cache_dtype: torch.dtype) -> bool:
     return (
         base_programs > 0
         and cache_dtype == torch.float8_e4m3fn
-        and (_is_sm100_family() or _is_sm90())
+        and (_is_sm100_family() or _is_sm90() or _is_sm121())
     )
 
 
@@ -415,6 +423,20 @@ _DECODE_SM90_CONFIG_TABLE: tuple[tuple[int, int, int, int, bool], ...] = (
 )
 _DECODE_SM90_DEFAULT_CONFIG = (64, 1, 3, False)
 
+# (max_base_programs, block_n, target_splits, num_stages, fused_slots)
+# Tuned on DGX Spark GB10 (sm_121, 48 SMs, LPDDR5x): size split-K to 1-2 waves
+# (48-96 CTAs) with fused page-table lookups up to bp=48 to avoid LPDDR5x
+# partial-workspace traffic, then switch to the shared slot pass and 32-token
+# single-pass tiles across multi-wave decode and prefill grids.
+_SM121_DECODE_CONFIG_TABLE: tuple[tuple[int, int, int, int, bool], ...] = (
+    (2, 64, 64, 3, True),
+    (8, 64, 8, 5, True),
+    (16, 64, 4, 5, True),
+    (48, 64, 2, 5, True),
+    (192, 32, 1, 3, False),
+)
+_SM121_DECODE_DEFAULT_CONFIG = (32, 1, 1, False)
+
 
 def _select_decode_config(
     base_programs: int, selection_width: int
@@ -423,6 +445,8 @@ def _select_decode_config(
     fused_slots, use_pdl) for the fp8 decode kernel."""
     if _is_sm90():
         table, default = _DECODE_SM90_CONFIG_TABLE, _DECODE_SM90_DEFAULT_CONFIG
+    elif _is_sm121():
+        table, default = _SM121_DECODE_CONFIG_TABLE, _SM121_DECODE_DEFAULT_CONFIG
     else:
         table, default = _DECODE_CONFIG_TABLE, _DECODE_DEFAULT_CONFIG
     block_n, target_splits, num_stages, fused_slots = default

@@ -196,7 +196,7 @@ class OpenAIServingResponses(GenerateBaseServing):
     def _effective_chat_template_kwargs(
         self, request: ResponsesRequest
     ) -> dict[str, Any]:
-        return self.renderer.resolve_responses_chat_params(
+        return self.renderer.resolve_chat_params(
             request.build_chat_params()
         ).chat_template_kwargs
 
@@ -714,8 +714,8 @@ class OpenAIServingResponses(GenerateBaseServing):
                     max_model_len,
                     context.request.max_output_tokens,
                     self._extract_prompt_len(engine_input),
-                    self.default_sampling_params,  # type: ignore
-                    self.override_max_tokens,  # type: ignore
+                    self.default_sampling_params,
+                    self.override_max_tokens,
                     truncate_prompt_tokens=(
                         -1 if context.request.truncation != "disabled" else None
                     ),
