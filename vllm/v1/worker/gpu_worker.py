@@ -1277,6 +1277,25 @@ class Worker(WorkerBase):
 
             maybe_save_startup_plan(self, kv_cache_memory_bytes_to_requested_limit)
 
+        wait_for_async_model_load(self.model_runner.model)
+
+        num_kv_blocks = None
+        if self.cache_config.enable_extensible_kv_cache:
+            kv_cache = self.model_runner.extensible_kv_cache
+            assert kv_cache is not None
+            # Every rank must size the KV cache identically. This empties
+            # torch's cache, so it runs before the max-batch sampler warmup
+            # below whose buffers must stay cached.
+            num_kv_blocks = _min_across_ranks(
+                measure_kv_cache_blocks(
+                    kv_cache,
+                    self.vllm_config,
+                    self.device,
+                    init_free_memory=self.init_free_memory,
+                    requested_memory=int(self.requested_memory),
+                )
+            )
+
         if not self.model_runner.is_pooling_model:
             # Every PP rank runs an attention-bearing forward here, so lazily
             # built attention state is ready before the sync check below.
@@ -1291,9 +1310,10 @@ class Worker(WorkerBase):
             )
             if get_pp_group().is_last_rank:
                 # Warm up the sampler and keep its max-batch buffers (e.g. the
-                # fp32 logits copy) cached after the empty_cache() in
-                # capture_model(), so later steps reuse them instead of
-                # reserving a new, larger block at each new batch size.
+                # fp32 logits copy) cached after the empty_cache() calls of
+                # capture_model() and KV cache sizing, so later steps reuse
+                # them instead of reserving a new, larger block at each new
+                # batch size.
                 assert sample_hidden_states is not None
                 self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
             del sample_hidden_states
@@ -1319,8 +1339,6 @@ class Worker(WorkerBase):
 
             rocm_aiter_ops.log_untuned_gemm_shapes()
 
-        wait_for_async_model_load(self.model_runner.model)
-
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
         self._maybe_activate_jit_monitor()
@@ -1335,21 +1353,6 @@ class Worker(WorkerBase):
         # Warmup / first-compile is done — activate the `VLLM_GPU_SYNC_CHECK`
         # gate so subsequent `execute_model` / `sample_tokens` calls enforce it.
         enable_gpu_sync_check()
-
-        num_kv_blocks = None
-        if self.cache_config.enable_extensible_kv_cache:
-            kv_cache = self.model_runner.extensible_kv_cache
-            assert kv_cache is not None
-            # Every rank must size the KV cache identically.
-            num_kv_blocks = _min_across_ranks(
-                measure_kv_cache_blocks(
-                    kv_cache,
-                    self.vllm_config,
-                    self.device,
-                    init_free_memory=self.init_free_memory,
-                    requested_memory=int(self.requested_memory),
-                )
-            )
 
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
