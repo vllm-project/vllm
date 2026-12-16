@@ -79,6 +79,17 @@ class LLMEngine:
             raise ValueError(
                 "Data-parallel LoRA for MoE models requires AsyncLLM or vllm serve."
             )
+        if (
+            not multiprocess_mode
+            and vllm_config.parallel_config.data_parallel_size > 1
+            and vllm_config.scheduler_config.enable_prefill_hold
+        ):
+            # Only DPEngineCoreProc syncs the hold across DP ranks.
+            raise ValueError(
+                "enable_prefill_hold with data parallelism requires "
+                "VLLM_ENABLE_V1_MULTIPROCESSING=1 and a backend other than "
+                "external_launcher."
+            )
         configure_logging_if_needed(vllm_config.logging_config)
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config

@@ -3499,13 +3499,8 @@ class Scheduler(SchedulerInterface):
         max_num_batched_tokens = scheduler_config.max_num_batched_tokens
         return max(threshold, max_num_batched_tokens // num_eligible_reqs)
 
-    def enable_dp_state_sync(self) -> None:
-        if self.prefill_hold is not None:
-            self.prefill_hold.local = False
-
     def collect_dp_state(self) -> Sequence[float] | None:
-        hold = self.prefill_hold
-        return None if hold is None or hold.local else hold.local_row()
+        return None if self.prefill_hold is None else self.prefill_hold.local_row()
 
     def update_dp_state(
         self, scheduler_states: list[list[float]], all_idle: bool

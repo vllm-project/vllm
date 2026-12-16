@@ -512,9 +512,9 @@ class PrefillHold:
             log_stats=scheduler.parallel_config.data_parallel_rank == 0,
         )
         self.hold = False
-        # Cleared by the DP engine core of a MoE model, which syncs every
-        # rank's row; anywhere else the engine steps alone.
-        self.local = True
+        # Only a MoE model's DP ranks share a hold, through the DP engine
+        # core's state sync; a dense model's ranks are each set to DP size 1.
+        self.local = scheduler.parallel_config.data_parallel_size == 1
 
         self._last_sync: float | None = None
         # `(output, prefill_tokens)` of scheduled steps awaiting their output,

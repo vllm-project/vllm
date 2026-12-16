@@ -258,9 +258,10 @@ class SchedulerConfig:
     any rank slows every rank's decodes; there, all ranks coordinate to hold
     and release prefills together. Anywhere else each engine holds its own.
 
-    Cannot be combined with `prefill_schedule_interval`. With data parallelism
-    on a MoE model, performs a per-step DP CPU all-reduce (overriding
-    `dp_sync_interval`)."""
+    Cannot be combined with `prefill_schedule_interval`, or with data
+    parallelism in an in-process engine core (`VLLM_ENABLE_V1_MULTIPROCESSING=0`
+    or the `external_launcher` backend). With data parallelism on a MoE model,
+    performs a per-step DP CPU all-reduce (overriding `dp_sync_interval`)."""
 
     prefill_hold_ttft_weight: float = Field(default=1.0, gt=0)
     """Weight of waiting requests' TTFT against running decodes' stall time

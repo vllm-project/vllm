@@ -9,6 +9,8 @@ from tests.v1.core.utils import create_requests, create_scheduler
 from tests.v1.kv_connector.unit.utils import MockKVConfig
 from vllm.v1.core.sched import dp_prefill_hold as dph
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHoldPolicy, _RankRow
+from vllm.v1.engine.llm_engine import LLMEngine
+from vllm.v1.executor import Executor
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
@@ -309,21 +311,18 @@ def _hold_scheduler(max_wait: float = T, **kwargs):
         data_parallel_size=2,
         **kwargs,
     )
-    scheduler.enable_dp_state_sync()
     hold = scheduler.prefill_hold
     assert hold is not None
     return scheduler, hold
 
 
-@pytest.mark.parametrize("dp_size", [1, 2])
-def test_scheduler_updates_the_hold_without_dp_sync(dp_size: int):
-    """Where no DP engine core syncs the hold (no DP, or DP in process), the
-    scheduler updates it from its own row before each step and applies the
-    decision in that step. Once every request has left the hold resets, so the
-    idle gap is not timed as a step."""
-    scheduler = create_scheduler(enable_prefill_hold=True, data_parallel_size=dp_size)
+def test_scheduler_updates_the_hold_without_dp():
+    """Without DP the scheduler updates the hold from its own row before each
+    step and applies the decision in that step. Once every request has left the
+    hold resets, so the idle gap is not timed as a step."""
+    scheduler = create_scheduler(enable_prefill_hold=True)
     hold = scheduler.prefill_hold
-    assert hold is not None and scheduler.collect_dp_state() is None
+    assert hold is not None and hold.local
     _warm_alone(hold.policy, random.Random(0))
 
     dec, new = create_requests(num_requests=2, num_tokens=8, req_ids=["d", "n"])
@@ -359,6 +358,15 @@ def test_single_rank_collinear_batches_keep_2d_fit():
     for _ in range(2500):
         hold.update(_alone_step(8192))
     assert cost.f > 0 and cost.a / cost.f == pytest.approx(a0 / f0, rel=0.15)
+
+
+def test_rejects_dp_in_an_in_process_engine():
+    """Nothing syncs the hold across DP ranks without `DPEngineCoreProc`."""
+    vllm_config = create_scheduler(
+        enable_prefill_hold=True, data_parallel_size=2
+    ).vllm_config
+    with pytest.raises(ValueError, match="VLLM_ENABLE_V1_MULTIPROCESSING=1"):
+        LLMEngine(vllm_config, executor_class=Executor, log_stats=False)
 
 
 def test_rejects_pipeline_parallelism():

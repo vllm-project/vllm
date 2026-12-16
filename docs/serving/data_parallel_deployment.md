@@ -173,7 +173,7 @@ Tuning:
 Notes and limitations:
 
 - Also works without data parallelism, and on the DP ranks of a dense model, which run independently: there each engine holds its own prefills, with no DP all-reduce, to run them in fewer mixed steps.
-- Cannot be combined with `--prefill-schedule-interval > 1` or `--pipeline-parallel-size > 1`.
+- Cannot be combined with `--prefill-schedule-interval > 1` or `--pipeline-parallel-size > 1`, or with data parallelism in an in-process engine core (`VLLM_ENABLE_V1_MULTIPROCESSING=0` or `--distributed-executor-backend external_launcher`).
 - With data parallelism on a MoE model, performs a per-step DP CPU all-reduce (overriding `--dp-sync-interval`), which may add overhead on high-latency multi-node networks with very short decode steps.
 - The step-cost model is calibrated for text prefills; multimodal vision encoder time is not modeled separately.
 - Every request weighs the same: with `--scheduling-policy priority`, a high-priority request is held as long as any other.
