@@ -43,6 +43,7 @@ from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
 )
 from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as mxfp4_oracle
 from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
+from vllm.model_executor.layers.fused_moe.oracle import w4a8 as w4a8_oracle
 from vllm.model_executor.layers.fused_moe.utils import (
     moe_kernel_quantize_input,
     remap_topk_to_local,
@@ -856,6 +857,75 @@ def test_cutlass_moe_8_bit_router_weight_on_input(m: int, workspace_init):
         torch.testing.assert_close(
             triton_output, cutlass_output, atol=5.5e-2, rtol=1e-2
         )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(90),
+    reason="W4A8 grouped gemm is only supported on SM90.",
+)
+def test_cutlass_moe_w4a8_router_weight_on_input(workspace_init):
+    """With apply_router_weight_on_input, CutlassExpertsW4A8Fp8 must match the
+    same input pre-scaled by the router weight and run with unit weights."""
+    set_random_seed(7)
+    m, e, n, k, group_size = 64, 16, 512, 1024, 128
+
+    def int4_weights(rows: int, cols: int):
+        # Random int4 values, 8 per int32, laid out (E, rows, cols // 8).
+        packed = torch.randint(
+            -(2**31), 2**31 - 1, (e, rows, cols // 8), dtype=torch.int32
+        )
+        return ops.cutlass_encode_and_reorder_int4b_grouped(packed.cuda())
+
+    def group_scales(rows: int, cols: int):
+        # Scales in [1/128, 1/64] keep the GEMM outputs around 1.
+        s = (torch.rand((e, cols // group_size, rows), device="cuda") + 1) / 128
+        return ops.cutlass_pack_scale_fp8(s.to(torch.float8_e4m3fn))
+
+    with set_current_vllm_config(vllm_config):
+        w1, b_strides1 = int4_weights(2 * n, k)
+        w2, b_strides2 = int4_weights(k, n)
+        backend = w4a8_oracle.W4A8MoeBackend.CUTLASS
+        kernel = w4a8_oracle.make_w4a8_moe_kernel(
+            backend,
+            w4a8_oracle.make_w4a8_moe_quant_config(
+                backend,
+                w1_scale=group_scales(2 * n, k),
+                w2_scale=group_scales(k, n),
+                g1_alphas=torch.ones((e, 2 * n, 1), device="cuda"),
+                g2_alphas=torch.ones((e, k, 1), device="cuda"),
+            ),
+            make_dummy_moe_config(num_experts=e, hidden_dim=k, intermediate_size=n),
+            CutlassExpertsW4A8Fp8,
+            b_strides1,
+            b_strides2,
+            group_size,
+        )
+
+        a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+        topk_ids = torch.randint(0, e, (m, 1), device="cuda", dtype=torch.int32)
+        # Top-1 weights in (0.25, 0.75), like a sigmoid router (Llama 4).
+        topk_weights = torch.rand((m, 1), device="cuda") * 0.5 + 0.25
+
+        def run(hidden_states, weights, on_input):
+            return kernel.apply(
+                hidden_states=hidden_states,
+                w1=w1,
+                w2=w2,
+                topk_weights=weights,
+                topk_ids=topk_ids,
+                global_num_experts=e,
+                activation=MoEActivation.SILU,
+                expert_map=None,
+                apply_router_weight_on_input=on_input,
+            )
+
+        weighted_on_input = run(a, topk_weights, True)
+        prescaled = run(
+            a * topk_weights.to(a.dtype), torch.ones_like(topk_weights), False
+        )
+        # The kernels see the same quantized input, so the outputs are equal.
+        # Weighting twice would scale each output row by its router weight.
+        torch.testing.assert_close(weighted_on_input, prescaled, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("m,n,k", MNK_FACTORS)

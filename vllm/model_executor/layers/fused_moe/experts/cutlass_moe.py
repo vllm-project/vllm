@@ -1470,6 +1470,10 @@ class CutlassExpertsW4A8Fp8(mk.FusedMoEExpertsModular):
 
         expert_num_tokens = None
 
+        # The prepare step has already scaled the input by the router weights.
+        if apply_router_weight_on_input:
+            topk_weights = torch.ones_like(topk_weights)
+
         use_batched_format = self.activation_format().is_batched
         assert not use_batched_format, "batched format not supported"
 
