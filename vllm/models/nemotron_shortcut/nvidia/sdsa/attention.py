@@ -562,7 +562,7 @@ class SdsaAttention(nn.Module):
             write_index_qk(
                 key[:num_keys],
                 slots,
-                key_cache.flatten(0, 1),
+                key_cache,
                 query,
                 query_slots,
                 packed_query,

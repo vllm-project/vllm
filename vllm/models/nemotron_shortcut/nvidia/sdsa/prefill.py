@@ -393,13 +393,15 @@ def _write_index_qk_kernel(
     key_stride,
     slots,
     keys,
-    keys_stride,
+    page_stride,
+    token_stride,
     query,
     query_stride,
     query_slots,
     packed_query,
     num_keys,
     DIM: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
     FP8: tl.constexpr,
     FP8_MAX: tl.constexpr,
     FP8_EPS: tl.constexpr,
@@ -412,7 +414,10 @@ def _write_index_qk_kernel(
             row = tl.load(key + item.to(tl.int64) * key_stride + columns)
             if FP8:  # saturated to E4M3's largest value
                 row = tl.clamp(row.to(tl.float32), -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
-            tl.store(keys + slot * keys_stride + columns, row)
+            offset = (slot // PAGE_SIZE) * page_stride + (
+                slot % PAGE_SIZE
+            ) * token_stride
+            tl.store(keys + offset + columns, row)
     else:
         item -= num_keys
         slot = tl.load(query_slots + item).to(tl.int64)
@@ -435,7 +440,7 @@ def write_index_qk(
     query_slots: torch.Tensor,
     packed_query: torch.Tensor,
 ) -> None:
-    """BF16 or FP8 indexer: write key i to cache row slots[i] of `keys` (none
+    """BF16 or FP8 indexer: write key i to paged cache slot `slots[i]` (skip
     for -1) and query token j to row query_slots[j] of `packed_query`, in one
     launch. FP8 keys are saturated to +-E4M3_MAX. Each FP8 query row is scaled
     by E4M3_MAX / amax, which no score undoes: a query row's scores only rank
@@ -448,12 +453,14 @@ def write_index_qk(
             slots,
             keys,
             keys.stride(0),
+            keys.stride(1),
             query,
             query.stride(0),
             query_slots,
             packed_query,
             len(key),
             DIM=key.shape[1],
+            PAGE_SIZE=PAGE,
             FP8=keys.dtype == torch.float8_e4m3fn,
             FP8_MAX=E4M3_MAX,
             FP8_EPS=E4M3_SCALE_EPS,

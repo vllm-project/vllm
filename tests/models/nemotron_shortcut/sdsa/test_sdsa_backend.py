@@ -438,6 +438,11 @@ def test_sdsa_matches_reference(
     )
     worker = worker_config(112, 16384, max(spec.compute_num_tokens(), 1))
     fixture = SdsaFixture(worker, config)
+    if indexer_dtype in ("bf16", "fp8"):
+        # Interleave another layer's pages so flattening the cache would copy it.
+        cache = fixture.layer.indexer_cache
+        pages, rows, width = cache.kv_cache.shape
+        cache.kv_cache = cache.kv_cache.new_zeros(2 * pages, rows, width)[::2]
     fixture.step(spec)  # warms the pinned host pool, which syncs once
     monkeypatch.setattr(gsd, "_SYNC_CHECK_MODE", "error")
     monkeypatch.setattr(gsd, "_sync_check_enabled", True)
@@ -1240,7 +1245,7 @@ def test_write_index_qk_fp8_scaling_and_edge_cases() -> None:
     key = torch.zeros(2, 128, dtype=torch.bfloat16, device="cuda")
     key[0, :3] = torch.tensor([600.0, -500.0, 1.5])
     key[1] = 10.0
-    keys = torch.zeros(4, 128, dtype=E4M3, device="cuda")
+    keys = torch.zeros(1, PAGE, 128, dtype=E4M3, device="cuda")
     query = torch.zeros(5, 128, dtype=torch.bfloat16, device="cuda")
     query[0, :2] = torch.tensor([2.0, -0.5])
     query[1, :2] = torch.tensor([896.0, -224.0])
@@ -1254,8 +1259,8 @@ def test_write_index_qk_fp8_scaling_and_edge_cases() -> None:
         torch.arange(5, device="cuda"),
         packed_query,
     )
-    assert keys[1, :3].float().tolist() == [prefill.E4M3_MAX, -prefill.E4M3_MAX, 1.5]
-    assert bool((keys[0].float() == 0).all())
+    assert keys[0, 1, :3].float().tolist() == [prefill.E4M3_MAX, -prefill.E4M3_MAX, 1.5]
+    assert bool((keys[0, 0].float() == 0).all())
     assert packed_query[:2, :2].float().tolist() == [[prefill.E4M3_MAX, -112.0]] * 2
     assert not bool(packed_query.isnan().any())
     assert packed_query[2:5, 0].float().tolist() == [0.0, prefill.E4M3_MAX, 0.0]
