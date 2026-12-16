@@ -247,14 +247,18 @@ class OnlineQuantizationConfig(QuantizationConfig):
         self.online_quantization_time = 0.0
 
     @property
-    def unmatched_target_patterns(self) -> list[str]:
+    def unmatched_selections(self) -> list[str]:
         """`quantization_config.targets` patterns that selected no layer, in
-        config order. Only meaningful once every layer of the model is built."""
-        if self.args.targets is None:
-            return []
+        config order, or `lm_head` if that field quantized no layer. Only
+        meaningful once every layer of the model is built."""
+        if self.args.lm_head is not None and all(
+            source != OnlineQuantizationSource.lm_head
+            for source, _, _ in self.quantized_layers.values()
+        ):
+            return ["lm_head"]
         return [
             pattern
-            for pattern in self.args.targets
+            for pattern in self.args.targets or ()
             if pattern not in self.matched_target_patterns
         ]
 
