@@ -71,13 +71,18 @@ def _ensure_dirs(path: str) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
 
 
-def _validate_offsets(view: memoryview, offsets: list[int], block_size: int) -> None:
-    """Raise if any block would read/write past the bounds of `view`.
+def _validate_batch(
+    paths: list[str], view: memoryview, offsets: list[int], block_size: int
+) -> None:
+    """Check path and offset counts and buffer bounds before any I/O.
 
     Without this, an out-of-range offset silently clips to a shorter (or
     empty) slice instead of failing, since memoryview slicing follows
     Python's slice-clamping semantics rather than raising.
     """
+    if len(paths) != len(offsets):
+        raise ValueError("paths and offsets must have the same length")
+
     total_len = len(view.cast("B"))
     for offset in offsets:
         if offset < 0 or offset + block_size > total_len:
@@ -200,7 +205,7 @@ def batch_store_block(
         published during the call (written, then dropped).
 
     """
-    _validate_offsets(view, offsets, block_size)
+    _validate_batch(paths, view, offsets, block_size)
 
     if _HAS_FSIO_C:
         view_B = view.cast("B")
@@ -227,7 +232,7 @@ def batch_load_block(
     On failure the raised OSError carries `num_succeeded` = the number of
     blocks loaded before the failing one, so the tier can keep them.
     """
-    _validate_offsets(view, offsets, block_size)
+    _validate_batch(paths, view, offsets, block_size)
 
     if _HAS_FSIO_C:
         view_B = view.cast("B")
