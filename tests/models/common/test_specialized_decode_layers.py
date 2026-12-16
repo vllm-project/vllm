@@ -725,11 +725,30 @@ def test_moe_combine_over_every_expert_is_the_dense_mixture():
 
 
 # ---------------------------------------------------------------- operands
-def test_unshuffle_weight_inverts_the_documented_shuffle():
+@pytest.mark.parametrize("dtype, lane", [(torch.int16, 8), (torch.int32, 4)])
+def test_unshuffle_weight_inverts_the_documented_shuffle(dtype: torch.dtype, lane: int):
     """AITER's `shuffle_weight(w, layout=(16, 16))` on distinct values: every
-    byte has to come back where it started."""
+    byte has to come back where it started.
+
+    A lane is 16 bytes, so how many values it holds is the dtype's business:
+    16 for the one-byte codes of the case below, 8 at bf16's width, 4 at
+    int32's. The two here are one layout at two widths, and both are what a
+    width read off `cols` rather than derived from the dtype gets wrong: it
+    returns a matrix of the right shape with its columns permuted."""
     n, k = 64, 128
-    logical = torch.arange(n * k, dtype=torch.int32).view(n, k)
+    logical = torch.arange(n * k, dtype=dtype).view(n, k)
+    shuffled = (
+        logical.view(n // 16, 16, k // lane, lane).permute(0, 2, 1, 3).reshape(n, k)
+    )
+    assert torch.equal(R.unshuffle_weight(shuffled), logical)
+
+
+def test_unshuffle_weight_gives_a_byte_code_the_whole_lane():
+    """The one-byte case, which is the one every caller here uses: 16 bytes is
+    16 codes, so the lane is all of `cols`. Random bytes rather than a range
+    because uint8 has only 256 distinct values and this shape wants 8192."""
+    n, k = 64, 128
+    logical = torch.randint(0, 256, (n, k), generator=_gen(77), dtype=torch.uint8)
     shuffled = logical.view(n // 16, 16, k // 16, 16).permute(0, 2, 1, 3).reshape(n, k)
     assert torch.equal(R.unshuffle_weight(shuffled), logical)
 
@@ -767,7 +786,15 @@ def test_unshuffle_scale_puts_a_32_row_block_in_one_run():
 @pytest.mark.parametrize("rows, cols", [(16, 8), (17, 16), (32, 24)])
 def test_unshuffle_weight_rejects_a_partial_block(rows: int, cols: int):
     with pytest.raises(AssertionError, match="whole blocks"):
-        R.unshuffle_weight(torch.zeros(rows, cols, dtype=torch.int32))
+        R.unshuffle_weight(torch.zeros(rows, cols, dtype=torch.uint8))
+
+
+def test_unshuffle_weight_rejects_a_lane_narrower_than_a_value():
+    """`cols` is a byte count, and a lane that does not hold a whole value
+    describes no layout at all. Left unchecked it reshapes to a zero-width
+    lane and raises somewhere further in, about a shape nobody asked for."""
+    with pytest.raises(AssertionError, match="whole number"):
+        R.unshuffle_weight(torch.zeros(16, 16, dtype=torch.int32), cols=2)
 
 
 def test_unshuffle_scale_rejects_a_partial_block():

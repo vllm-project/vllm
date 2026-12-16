@@ -211,10 +211,14 @@ def unshuffle_weight(
     """A weight held in AITER's `(rows, cols)` preshuffle, back in row-major
     [..., N, K] order so that a dequantizer can read it.
 
-    The preshuffle stores `[N / rows][K / cols][row][col]`, the order an
+    The preshuffle stores `[N / rows][K / lane][row][lane]`, the order an
     MFMA's operand loads want, so undoing it is that transpose the other way
-    round. `cols` counts stored bytes, so for a packed fp4x2 weight it is half
-    that weight's K.
+    round. A lane is `cols` *bytes*, which is `cols / element_size` stored
+    values: `shuffle_weight` reads its innermost width as `16 /
+    x.element_size()`, so 16 bytes is 16 fp8 codes (and so half of a packed
+    fp4x2 weight's K) but only 8 bf16 values. Reading `cols` as a value count
+    instead would return a matrix of the right shape with its columns
+    permuted, so the width is derived here rather than assumed.
 
     Written here because AITER ships the forward permutation and no inverse,
     and these tests run on CPU, where AITER does not import at all. If an
@@ -222,10 +226,16 @@ def unshuffle_weight(
     two places is a layout that drifts.
     """
     n, k = weight.shape[-2:]
-    assert n % rows == 0 and k % cols == 0, (
-        f"a ({rows}, {cols}) shuffle needs whole blocks, got [{n}, {k}]"
+    size = weight.element_size()
+    assert cols % size == 0, (
+        f"a {cols}-byte lane holds no whole number of {size}-byte values"
     )
-    blocks = weight.reshape(-1, n // rows, k // cols, rows, cols)
+    lane = cols // size
+    assert n % rows == 0 and k % lane == 0, (
+        f"a ({rows}, {cols}) byte shuffle needs whole blocks, got [{n}, {k}] "
+        f"of {size}-byte values"
+    )
+    blocks = weight.reshape(-1, n // rows, k // lane, rows, lane)
     return blocks.transpose(-3, -2).reshape(weight.shape)
 
 
