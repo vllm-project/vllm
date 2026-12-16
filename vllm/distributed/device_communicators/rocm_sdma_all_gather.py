@@ -257,7 +257,7 @@ class SdmaAllGather:
         assert len(out) == len(self.widths)
         for slot, w, dst in zip(self.slots, self.widths, out):
             assert dst.dtype == torch.uint8 and dst.shape == (rows, self.world * w)
-            # 8-byte words: wide loads, which the polls' cache bypass keeps
+            # as 8-byte words, so the cache-bypassing loads compile to wide loads
             dst, w = dst.view(torch.int64), w // 8
             block_r = max(1, 1024 // triton.next_power_of_2(w))
             _gather_chunk_kernel[(triton.cdiv(rows, block_r),)](

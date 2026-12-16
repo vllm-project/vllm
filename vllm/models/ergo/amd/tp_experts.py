@@ -47,13 +47,13 @@ MXFP8_BLOCK_M = 32
 # Fewest tokens whose routed rows are gathered along dim 0 and interleaved by
 # one copy; fewer take the last-dim all-gather.
 GATHER_DIM0_MIN_TOKENS = 512
-# Fewest rows whose shared all-reduce runs on the aux stream beside the chain;
-# fewer are reduced at the chain's end.
-AUX_SHARED_MIN_ROWS = 512
 # Fewest tokens whose intermediate and routed rows are gathered on the copy
 # engines (`SdmaAllGather`), pipelined with the experts in token chunks.
 CE_MIN_TOKENS = 2048
 CE_CHUNKS = 2
+# Fewest rows whose shared all-reduce runs on the aux stream beside the chain;
+# fewer are reduced at the chain's end.
+AUX_SHARED_MIN_ROWS = CE_MIN_TOKENS
 # columns a program of the route-sum and finalize kernels
 COLS = 1024
 
