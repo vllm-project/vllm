@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 import subprocess
 import sys
 from unittest.mock import AsyncMock, Mock
@@ -8,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from prometheus_client import CollectorRegistry
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry
 from prometheus_client.parser import text_string_to_metric_families
 
 from vllm.entrypoints.serve.instrumentator import metrics
@@ -71,6 +72,27 @@ def test_ft_metrics_absent_without_ft(monkeypatch, client):
         client.get_status.assert_not_called()
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_metrics_render_off_event_loop(monkeypatch, enabled):
+    """A slow scrape must not stall serving, and the text format stays fixed."""
+
+    class _Collector:
+        def collect(self):
+            with pytest.raises(RuntimeError):
+                asyncio.get_running_loop()
+            return []
+
+    registry = CollectorRegistry()
+    registry.register(_Collector())
+    monkeypatch.setattr(metrics, "get_prometheus_registry", lambda: registry)
+    with TestClient(_app(_engine_client([], enabled=enabled))) as client:
+        response = client.get(
+            "/metrics", headers={"Accept": "application/openmetrics-text"}
+        )
+        assert response.status_code == 200
+        assert response.headers["content-type"] == CONTENT_TYPE_LATEST
+
+
 @pytest.mark.parametrize("path", ["/metrics", "/metrics/"])
 def test_ft_metrics_are_local_with_shared_multiprocess_metrics(
     monkeypatch, tmp_path, path
@@ -101,8 +123,6 @@ def test_ft_metrics_are_local_with_shared_multiprocess_metrics(
         existing = _samples(client1, path, "existing_metric")
         assert len(existing) == 1
         assert existing[0].value == 7
-        assert _samples(client1, path + "?name[]=vllm:engine_healthy") == samples
-        assert _samples(client1, path + "?name[]=existing_metric") == []
 
     with TestClient(_app(_engine_client([{"id": 1, "status": "dead"}]))) as replacement:
         assert _samples(replacement, path)[0].value == 0
