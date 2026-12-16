@@ -331,7 +331,6 @@ impl PyManagerConfig {
         same_step_hits=true,
         max_admission_blocks=0,
     ))]
-    #[allow(clippy::too_many_arguments)]
     fn dflash_sliding_window(
         block_size: usize,
         window_size: usize,
@@ -363,7 +362,6 @@ impl PyManagerConfig {
         same_step_hits=true,
         max_admission_blocks=0,
     ))]
-    #[allow(clippy::too_many_arguments)]
     fn sparse_sliding_window(
         block_size: usize,
         window_size: usize,
@@ -419,7 +417,6 @@ impl PyManagerConfig {
         shared_prefix_checkpoint=false,
         max_admission_blocks=0,
     ))]
-    #[allow(clippy::too_many_arguments)]
     fn mamba(
         block_size: usize,
         enable_prefix_caching: bool,
@@ -470,7 +467,6 @@ impl KVCacheManagerCore {
 #[pymethods]
 impl KVCacheManagerCore {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         num_blocks: usize,
         max_model_len: usize,
@@ -589,7 +585,6 @@ impl KVCacheManagerCore {
         watermark_blocks=0,
         skip_zeroing_group_ids=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
     fn allocate_slots(
         &mut self,
         py: Python<'_>,
@@ -728,9 +723,8 @@ impl KVCacheManagerCore {
         )?)
     }
 
-    #[pyo3(signature = (block_ids, evict_first=false))]
-    fn free_block_ids(&mut self, block_ids: Vec<u32>, evict_first: bool) -> Result<()> {
-        Ok(self.coordinator.pool.release_with_policy(block_ids.into_iter(), evict_first)?)
+    fn free_block_ids(&mut self, block_ids: Vec<u32>) -> Result<()> {
+        Ok(self.coordinator.pool.release(block_ids.into_iter())?)
     }
 
     fn touch_block_ids(&mut self, block_ids: Vec<u32>) -> Result<()> {
@@ -754,6 +748,10 @@ impl KVCacheManagerCore {
 
     fn num_uncached_free_blocks(&self, limit: usize) -> usize {
         self.coordinator.pool.num_uncached_free_blocks(limit)
+    }
+
+    fn free_queue_block_ids(&self) -> Vec<u32> {
+        self.coordinator.pool.free_queue_block_ids()
     }
 
     fn export_request_blocks<'py>(
@@ -914,7 +912,6 @@ impl KVCacheManagerCore {
         apply_admission_cap=false,
         reachable_boundaries=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
     fn get_num_blocks_to_allocate(
         &self,
         request_id: &str,

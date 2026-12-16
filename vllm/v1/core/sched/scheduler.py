@@ -388,12 +388,17 @@ class Scheduler(SchedulerInterface):
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
         kv_cache_manager_factory: Any = KVCacheManager
-        if envs.VLLM_USE_RUST_KV_CACHE_MANAGER:
+        if envs.VLLM_USE_RUST_KV_CACHE_MANAGER is not False:
             from vllm.v1.core.rust_kv_cache_manager import (
+                RustKVCacheManager,
                 create_rust_kv_cache_manager,
             )
 
-            kv_cache_manager_factory = create_rust_kv_cache_manager
+            kv_cache_manager_factory = (
+                RustKVCacheManager
+                if envs.VLLM_USE_RUST_KV_CACHE_MANAGER
+                else create_rust_kv_cache_manager
+            )
         self.kv_cache_manager: KVCacheManager = cast(
             KVCacheManager,
             kv_cache_manager_factory(
@@ -1889,10 +1894,13 @@ class Scheduler(SchedulerInterface):
         )
 
         # Construct the scheduler output.
+        use_worker_block_ids = self.connector is None
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
-                req_to_new_blocks[req.request_id].get_block_ids_for_worker(),
+                req_to_new_blocks[req.request_id].get_block_ids_for_worker()
+                if use_worker_block_ids
+                else req_to_new_blocks[req.request_id].get_block_ids(),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
                 # Recomputing a failed KV load can roll a request back below them.
@@ -2261,6 +2269,8 @@ class Scheduler(SchedulerInterface):
                 new_token_ids.append(token_ids)
             new_block_ids.append(
                 req_to_new_blocks[req_id].get_block_ids_for_worker(allow_none=True)
+                if self.connector is None
+                else req_to_new_blocks[req_id].get_block_ids(allow_none=True)
             )
             num_computed_tokens.append(req.num_computed_tokens)
             num_output_tokens.append(

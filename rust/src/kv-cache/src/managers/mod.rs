@@ -280,7 +280,6 @@ pub(crate) fn remove_blocks_in_range_early_stop(
 /// Standard `blocks_to_allocate` formula shared by `FullAttention`, `Rswa`,
 /// `SlidingWindow`, `DFlashSlidingWindow` (non-capped), `ChunkedLocal`, and
 /// non-cached `Mamba`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn standard_blocks_to_allocate(
     pool: &BlockPool,
     block_size: usize,
@@ -357,7 +356,6 @@ pub(crate) fn adopt_local_blocks(
 }
 
 /// Phase 2 helper for managers allocating external (KV-connector) computed blocks.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn allocate_external_blocks_in_table(
     pool: &mut BlockPool,
     outputs: &mut StepOutputs,
@@ -395,7 +393,6 @@ pub(crate) fn allocate_external_blocks_in_table(
 }
 
 /// Standard full-block prefix caching loop shared across cacheable managers.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cache_full_blocks_in_table<F>(
     pool: &mut BlockPool,
     coord: &CoordConfig,
@@ -546,7 +543,6 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         num_external_computed_tokens: usize,
     ) -> Result<()>;
 
-    #[allow(clippy::too_many_arguments)]
     fn allocate_external_computed_blocks(
         &mut self,
         pool: &mut BlockPool,
@@ -582,7 +578,6 @@ pub(crate) trait SingleTypeManager: Send + Sync {
 
     fn on_prefix_cache_reset(&mut self) {}
 
-    #[allow(clippy::too_many_arguments)]
     fn allocate_new_blocks(
         &mut self,
         pool: &mut BlockPool,
@@ -638,7 +633,6 @@ pub(crate) trait PrefixCacheManager: SingleTypeManager {
 
     fn needs_prompt_metadata(&self, enable_caching: bool, hash_block_size: usize) -> bool;
 
-    #[allow(clippy::too_many_arguments)]
     fn find_longest_cache_hit_groups(
         &self,
         pool: &BlockPool,

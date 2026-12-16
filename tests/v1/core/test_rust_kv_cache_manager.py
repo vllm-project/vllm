@@ -2686,3 +2686,174 @@ def test_rust_kv_cache_events_hybrid_partial_and_full_report_parity():
     assert rs_dcp == py_dcp
     assert len(rs_dcp[1]) == 1 and isinstance(rs_dcp[1][0], BlockStored)
     assert rs_dcp[1][0].block_size == 64 * 8
+
+
+def test_rust_kv_cache_manager_env_modes(monkeypatch):
+    """VLLM_USE_RUST_KV_CACHE_MANAGER follows 0 (Python), 1 (force Rust), auto."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm import envs
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "0")
+    assert envs.VLLM_USE_RUST_KV_CACHE_MANAGER is False
+    monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "1")
+    assert envs.VLLM_USE_RUST_KV_CACHE_MANAGER is True
+    monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "auto")
+    assert envs.VLLM_USE_RUST_KV_CACHE_MANAGER is None
+
+    host_cfg = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["host"],
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=16,
+                    dtype=torch.float32,
+                ),
+                host_resident=True,
+            )
+        ],
+    )
+    base = create_scheduler(block_size=16, enable_prefix_caching=True)
+
+    monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "auto")
+    sched_auto = Scheduler(
+        vllm_config=base.vllm_config,
+        kv_cache_config=host_cfg,
+        structured_output_manager=base.structured_output_manager,
+        block_size=16,
+    )
+    assert type(sched_auto.kv_cache_manager) is KVCacheManager
+
+    monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "1")
+    with pytest.raises(ValueError, match="host-resident"):
+        Scheduler(
+            vllm_config=base.vllm_config,
+            kv_cache_config=host_cfg,
+            structured_output_manager=base.structured_output_manager,
+            block_size=16,
+        )
+
+    std_cfg = _make_hybrid_kv_cache_config(16, num_blocks=32, spec_types=["full"])
+    sched_forced = Scheduler(
+        vllm_config=base.vllm_config,
+        kv_cache_config=std_cfg,
+        structured_output_manager=base.structured_output_manager,
+        block_size=16,
+    )
+    assert isinstance(sched_forced.kv_cache_manager, RustKVCacheManager)
+
+
+def test_rust_scheduler_output_preserves_lists_for_connectors(monkeypatch):
+    """Scheduler emits NumPy block IDs for workers without a connector, and
+    plain Python lists when a scheduler-side KV connector is attached."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+        KVConnectorBase_V1,
+        KVConnectorMetadata,
+    )
+
+    class _DummyConnector(KVConnectorBase_V1):
+        def __init__(self) -> None:
+            pass
+
+        def get_num_new_matched_tokens(self, request, num_computed_tokens):
+            return 0, False
+
+        def update_state_after_alloc(self, request, blocks, num_external_tokens):
+            pass
+
+        def build_connector_meta(self, scheduler_output):
+            return KVConnectorMetadata()
+
+        def start_load_kv(self, forward_context, **kwargs):
+            pass
+
+        def wait_for_layer_load(self, layer_name):
+            pass
+
+        def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
+            pass
+
+        def wait_for_save(self):
+            pass
+
+    monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "1")
+
+    def run_two_chunks(with_connector: bool):
+        sched = create_scheduler(
+            block_size=16,
+            enable_prefix_caching=True,
+            max_num_batched_tokens=528,
+            max_num_seqs=4,
+            num_blocks=256,
+        )
+        if with_connector:
+            sched.connector = _DummyConnector()
+        req = make_request("r0", list(range(1056)), 16, sha256)
+        sched.add_request(req)
+        out1 = sched.schedule()
+        out2 = sched.schedule()
+        return (
+            out1.scheduled_new_reqs[0].block_ids,
+            out2.scheduled_cached_reqs.new_block_ids[0],
+        )
+
+    no_conn_new, no_conn_cached = run_two_chunks(with_connector=False)
+    assert isinstance(no_conn_new[0], np.ndarray)
+    assert no_conn_cached is not None and isinstance(no_conn_cached[0], np.ndarray)
+
+    conn_new, conn_cached = run_two_chunks(with_connector=True)
+    assert isinstance(conn_new[0], list)
+    assert conn_cached is not None and isinstance(conn_cached[0], list)
+    # Operations relied upon by HF3FS / LMCache / MooncakeStore connectors.
+    copied = conn_new[0].copy()
+    if conn_cached[0]:
+        copied.extend(conn_cached[0])
+    assert copied == list(no_conn_new[0]) + list(no_conn_cached[0])
+
+
+@pytest.mark.parametrize(
+    "test_name",
+    [
+        # Allocation failures
+        "test_prefill_not_enough_free_blocks_with_computed_blocks",
+        "test_can_fit_full_sequence_full_attention_still_gates_oversized",
+        # Block eviction & free-queue ordering
+        "test_evict",
+        "test_computed_blocks_not_evicted",
+        "test_hash_block_correct_reuse",
+        "test_swa_free_split_keeps_cached_tail_ahead_of_scratch",
+        # Cross-group allocation & hybrid models
+        "test_prefill_hybrid_model_hash_lookahead",
+        "test_cache_blocks_multi_group",
+        "test_hybrid_cache_blocks_clamped_to_lcm",
+        "test_prefill_hybrid_model_mamba_align",
+        "test_hybrid_cache_mamba_align_shared_prefix_detection",
+        "test_hybrid_model_mamba_align_with_dynamic_draft_tokens",
+        "test_mamba_align_siblings_hit_committed_boundary_in_one_step",
+        "test_prefill_plp",
+        # Core prefix-caching lifecycle & KV events
+        "test_decode",
+        "test_extend_cached_prefix",
+        "test_mm_prefix_caching",
+        "test_cache_key_salting",
+        "test_basic_prefix_caching_disabled",
+        "test_emit_cached_block_events",
+        "test_emit_cached_block_events_disabled",
+        "test_emit_cached_block_events_zero_cached",
+        "test_block_stored_event_session_id",
+        "test_null_parent_block_hash",
+    ],
+)
+def test_prefix_caching_suite_on_rust_manager(monkeypatch, test_name: str):
+    """Run existing prefix-caching tests directly against RustKVCacheManager."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from tests.v1.core import test_prefix_caching as tpc
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    monkeypatch.setattr(tpc, "KVCacheManager", RustKVCacheManager)
+    getattr(tpc, test_name)()

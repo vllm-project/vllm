@@ -85,7 +85,6 @@ pub(crate) struct MambaManager {
 }
 
 impl MambaManager {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         group_id: usize,
         block_size: usize,
@@ -947,7 +946,6 @@ impl MambaManager {
         self.enable_prefix_caching
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_prefill_checkpoints(
         &mut self,
         pool: &mut BlockPool,

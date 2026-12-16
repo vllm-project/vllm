@@ -66,7 +66,7 @@ try:
     from vllm._rust_kv_cache import NativeBlockView as _NativeBlockView
 except ImportError as exc:  # pragma: no cover - depends on the build configuration.
     raise ImportError(
-        "VLLM_USE_RUST_KV_CACHE_MANAGER=1 requires the vllm._rust_kv_cache "
+        "VLLM_USE_RUST_KV_CACHE_MANAGER requires the vllm._rust_kv_cache "
         "extension. Build it with `./tools/build_rust.sh`."
     ) from exc
 
@@ -441,6 +441,10 @@ class _FreeBlockQueueProxy:
     def num_free_blocks(self) -> int:
         return self._manager._core.num_free_blocks
 
+    def get_all_free_blocks(self) -> list[KVCacheBlock]:
+        blocks = self._manager.block_pool.blocks
+        return [blocks[bid] for bid in self._manager._core.free_queue_block_ids()]
+
 
 def _init_group_descriptor(
     self: Any,
@@ -714,12 +718,10 @@ class _BlockPoolFacade:
             self._manager._core.touch_block_ids(block_ids)
             self._manager._flush_post_hooks()
 
-    def free_blocks(
-        self, ordered_blocks: Iterable[KVCacheBlock], evict_first: bool = False
-    ) -> None:
+    def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
         block_ids = [block.block_id for block in ordered_blocks if not block.is_null]
         if block_ids:
-            self._manager._core.free_block_ids(block_ids, evict_first)
+            self._manager._core.free_block_ids(block_ids)
 
     def unpin_blocks(
         self,
@@ -1600,7 +1602,7 @@ class RustKVCacheManager:
     def free_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
         block_ids = [block.block_id for block in blocks if not block.is_null]
         if block_ids:
-            self._core.free_block_ids(block_ids, False)
+            self._core.free_block_ids(block_ids)
 
     def touch_block_ids(self, block_ids: Iterable[int]) -> None:
         ids = [bid for bid in block_ids if bid != 0]
@@ -1612,7 +1614,7 @@ class RustKVCacheManager:
     def free_block_ids(self, block_ids: Iterable[int]) -> None:
         ids = [bid for bid in block_ids if bid != 0]
         if ids:
-            self._core.free_block_ids(ids, False)
+            self._core.free_block_ids(ids)
 
     def remove_skipped_blocks(
         self,
@@ -1852,7 +1854,7 @@ def create_rust_kv_cache_manager(
             }
         )
         logger.warning_once(
-            "VLLM_USE_RUST_KV_CACHE_MANAGER=1 falling back to Python "
+            "VLLM_USE_RUST_KV_CACHE_MANAGER=auto falling back to Python "
             "KVCacheManager (%s).",
             ", ".join(reasons),
         )

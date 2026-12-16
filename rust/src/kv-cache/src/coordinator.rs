@@ -59,7 +59,6 @@ pub struct KVCacheCoordinator {
 }
 
 impl KVCacheCoordinator {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         num_blocks: usize,
         max_model_len: usize,
@@ -547,7 +546,6 @@ impl KVCacheCoordinator {
         self.remove_skipped_blocks_by_id(req_id, processed_tokens, num_prompt_tokens)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn allocate_new_computed_blocks(
         &mut self,
         outputs: &mut StepOutputs,
@@ -612,7 +610,6 @@ impl KVCacheCoordinator {
         Ok(req_id)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn allocate_new_blocks(
         &mut self,
         outputs: &mut StepOutputs,
@@ -647,7 +644,6 @@ impl KVCacheCoordinator {
         Ok((req_id, new_groups))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_prefill_checkpoints(
         &mut self,
         outputs: &mut StepOutputs,
@@ -704,7 +700,6 @@ impl KVCacheCoordinator {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn cache_blocks_by_id(
         &mut self,
         outputs: &mut StepOutputs,
@@ -750,7 +745,6 @@ impl KVCacheCoordinator {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn cache_blocks(
         &mut self,
         outputs: &mut StepOutputs,
@@ -780,7 +774,6 @@ impl KVCacheCoordinator {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn prepare_free(
         &mut self,
         outputs: &mut StepOutputs,
@@ -821,7 +814,6 @@ impl KVCacheCoordinator {
         Ok(Some(req_id))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn free(
         &mut self,
         outputs: &mut StepOutputs,
@@ -852,7 +844,6 @@ impl KVCacheCoordinator {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn pop_blocks_for_free(
         &mut self,
         outputs: &mut StepOutputs,

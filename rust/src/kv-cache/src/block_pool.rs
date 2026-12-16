@@ -396,14 +396,7 @@ impl BlockPool {
         Ok(())
     }
 
-    pub(crate) fn release<I>(&mut self, block_ids: I) -> Result<()>
-    where
-        I: Iterator<Item = u32>,
-    {
-        self.release_with_policy(block_ids, false)
-    }
-
-    pub fn release_with_policy<I>(&mut self, block_ids: I, evict_first: bool) -> Result<()>
+    pub fn release<I>(&mut self, block_ids: I) -> Result<()>
     where
         I: Iterator<Item = u32>,
     {
@@ -420,7 +413,7 @@ impl BlockPool {
             }
             state.ref_count -= 1;
             if state.ref_count == 0 {
-                if enable_caching && state.cache_key.is_some() && !evict_first {
+                if enable_caching && state.cache_key.is_some() {
                     reuse_last.push(block_id);
                 } else {
                     reuse_first.push(block_id);
@@ -650,6 +643,16 @@ impl BlockPool {
 
     pub fn num_free_blocks(&self) -> usize {
         self.num_free_blocks
+    }
+
+    pub fn free_queue_block_ids(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.num_free_blocks);
+        let mut cursor = self.free_head;
+        while let Some(block_id) = cursor {
+            out.push(block_id);
+            cursor = self.blocks[block_id as usize].next_free;
+        }
+        out
     }
 
     pub fn num_uncached_free_blocks(&self, limit: usize) -> usize {

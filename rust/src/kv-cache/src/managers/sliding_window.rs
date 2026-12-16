@@ -565,7 +565,6 @@ struct TailBackedSlidingWindow {
 }
 
 impl TailBackedSlidingWindow {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         group_id: usize,
         block_size: usize,
@@ -647,7 +646,6 @@ pub(crate) struct DFlashSlidingWindowManager {
 }
 
 impl DFlashSlidingWindowManager {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         group_id: usize,
         block_size: usize,
@@ -991,7 +989,6 @@ pub(crate) struct SparseSlidingWindowManager {
 }
 
 impl SparseSlidingWindowManager {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         group_id: usize,
         block_size: usize,
