@@ -39,6 +39,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 import vllm.envs as envs
+from vllm.entrypoints.launchers.api_server.route_audience import RouteAudience
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.exception_handling.error_response import (
     create_error_response,
@@ -310,5 +311,5 @@ def attach_router(app: FastAPI) -> None:
     app.include_router(router)
     args = getattr(app.state, "args", None)
     if getattr(args, "enable_scale_out", False) or getattr(args, "tokens_only", False):
-        app.include_router(render_router)
+        RouteAudience.SERVICE.include_router(app, render_router)
     app.add_middleware(CohereErrorEnvelopeMiddleware)
