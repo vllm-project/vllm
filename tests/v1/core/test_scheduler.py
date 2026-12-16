@@ -2258,6 +2258,7 @@ def test_schedule_concurrent_partial_requests(enable_prefix_caching: bool):
     assert output.num_scheduled_tokens[requests[1].request_id] == 400
     # The third request is also scheduled partially - 1024 - 400 - 400 = 224.
     assert output.num_scheduled_tokens[requests[2].request_id] == 224
+    assert scheduler.get_num_uncomputed_prompt_tokens() == 3 * 800 - 1024
     model_runner_output = ModelRunnerOutput(
         req_ids=[request.request_id for request in requests],
         sampled_token_ids=[[] for _ in range(len(requests))],
@@ -3135,6 +3136,7 @@ def test_prefix_cache_stats_counted_once_for_retried_then_scheduled_request():
         req_ids=["retried"],
     )[0]
     scheduler.add_request(retried)
+    assert scheduler.get_num_uncomputed_prompt_tokens() == block_size
 
     # Reject the first allocation attempt, then delegate to the real one.
     orig_allocate_slots = scheduler.kv_cache_manager.allocate_slots
@@ -11397,55 +11399,6 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
-
-
-@pytest.mark.parametrize("enable_prefix_caching", [False, True])
-def test_get_num_uncomputed_prompt_tokens_prefix_cache_and_running(
-    enable_prefix_caching: bool,
-):
-    """Uncomputed prompt tokens subtract computed chunked-prefill progress for
-    running requests and prefix-cache hits for waiting requests."""
-    scheduler = create_scheduler(
-        max_num_seqs=1,
-        max_num_batched_tokens=32,
-        enable_prefix_caching=enable_prefix_caching,
-        block_size=16,
-    )
-    # Run and finish req0 (64 tokens) to populate the prefix cache.
-    req0, req1, req2 = create_requests(
-        3, num_tokens=64, same_prompt=True, max_tokens=1, block_size=16
-    )
-    scheduler.add_request(req0)
-    for _ in range(2):
-        out = scheduler.schedule()
-        scheduler.update_from_output(
-            out,
-            ModelRunnerOutput(
-                req_ids=[req0.request_id],
-                sampled_token_ids=[
-                    [EOS_TOKEN_ID] if req0.num_computed_tokens >= 64 else []
-                ],
-            ),
-        )
-    assert not scheduler.running
-
-    # Admit req1 (1st 32-token chunk scheduled) while req2 waits with same prompt.
-    scheduler.add_request(req1)
-    scheduler.add_request(req2)
-    out = scheduler.schedule()
-    if enable_prefix_caching:
-        # req1 hit 48 cached tokens (full 64-token hit leaves 1 token to run)
-        # and finished prefill in this step; waiting req2's estimate excludes
-        # the cached prefix rather than reporting all 64 prompt tokens.
-        assert req2 in scheduler.waiting
-        expected = scheduler.prefill_estimator.num_prefill_tokens(req2)
-        assert expected < 64
-        assert scheduler.get_num_uncomputed_prompt_tokens() == expected
-    else:
-        # req1 computed 32/64 tokens (32 remaining) + waiting req2 has 64.
-        assert out.num_scheduled_tokens[req1.request_id] == 32
-        assert req2 in scheduler.waiting
-        assert scheduler.get_num_uncomputed_prompt_tokens() == 32 + 64
 
 
 def test_get_num_uncomputed_prompt_tokens_bounds_waiting_scan():
