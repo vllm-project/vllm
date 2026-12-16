@@ -265,6 +265,13 @@ All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_
 | `lease_limit` | A new `cpu.retain` lease hit the active lease limit. |
 | `retained` | A `cpu.invalidate` left the key cached because another live lease still retains it. |
 
+## Secondary tier metrics
+
+The tiering manager adds a `tier` label to each metric a secondary tier reports.
+For example, two KVCR tiers report separate `vllm:kvcr_state` series with
+`tier="1:kvcr"` and `tier="2:kvcr"` for the same resource.
+Custom tiers must leave `tier` out of their metric definitions and values.
+
 ## Info Metric Labels
 
 The connector publishes one Prometheus gauge, `vllm:kv_offload_config_info`, and always sets it to 1. The labels hold static facts of the offloading configuration, so a user reads the resolved numbers instead of the launch flags. The gauge appears from the first scheduler step, so an idle engine exposes no series. Each engine reports its own configuration, and not the instance total.

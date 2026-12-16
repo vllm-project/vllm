@@ -417,8 +417,9 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
         return {
             cls.MY_TIER_METRIC: OffloadingCounterMetadata(
                 documentation="Number of bytes served by the test tier.",
-                labelnames=("tier",),
-            )
+                labelnames=("operation",),
+            ),
+            "active_jobs": OffloadingGaugeMetadata(documentation="Active jobs."),
         }
 
     @classmethod
@@ -495,7 +496,8 @@ def test_tiering_spec_collects_secondary_metric_definitions(monkeypatch):
 
     metadata = metrics[MetricsSecondaryTierManager.MY_TIER_METRIC]
     assert metadata.documentation == "Number of bytes served by the test tier."
-    assert metadata.labelnames == ("tier",)
+    assert metadata.labelnames == ("tier", "operation")
+    assert metrics["active_jobs"].labelnames == ("tier",)
     assert metrics[TieringOffloadingMetrics.CHUNK_QUERIES].labelnames == ("tier",)
     assert metrics[TieringOffloadingMetrics.LOOKUP_SYNC_DELAY].labelnames == ("tier",)
     assert metrics[TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY].labelnames == ("tier",)
@@ -517,36 +519,54 @@ def test_tiering_spec_collects_secondary_metric_definitions(monkeypatch):
         assert metrics[metric_name].labelnames == ("tier",)
 
 
+def test_tiering_spec_rejects_secondary_metric_with_reserved_label():
+    metric = OffloadingCounterMetadata(documentation="Reads.", labelnames=("tier",))
+    with (
+        patch.object(
+            MetricsSecondaryTierManager,
+            "build_metric_definitions",
+            return_value={"reads": metric},
+        ),
+        pytest.raises(AssertionError, match="reserved label 'tier'"),
+    ):
+        tier = {"type": "MetricsSecondaryTierManager", "module_path": __name__}
+        TieringOffloadingSpec.build_metric_definitions({"secondary_tiers": [tier]})
+
+
 def test_tiering_manager_aggregates_secondary_stats(manager_lock):
     mock_region = _mock_mmap_region(5)
     primary_tier = CPUPrimaryTierOffloadingManager(
         num_chunks=5, mmap_region=mock_region
     )
-    secondary_tier = MetricsSecondaryTierManager(
-        offloading_spec=_MOCK_OFFLOADING_SPEC,
-        parent_ctx=_parent_ctx(mock_region.create_kv_memoryview(), manager_lock),
-        tier_type="test_metrics",
-    )
-    secondary_stats = OffloadingConnectorStats()
-    secondary_stats.increase_counter(
-        MetricsSecondaryTierManager.MY_TIER_METRIC, 7, ("test_metrics",)
-    )
-    secondary_tier.stats = secondary_stats
+    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview(), manager_lock)
+    secondary_tiers = []
+    for value in (7, 11):
+        tier = MetricsSecondaryTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=parent_ctx,
+            tier_type="test_metrics",
+        )
+        tier.stats = OffloadingConnectorStats()
+        tier.stats.increase_counter(tier.MY_TIER_METRIC, value, ("read",))
+        tier.stats.set_gauge("active_jobs", value)
+        secondary_tiers.append(tier)
     manager = TieringOffloadingManager(
         lock=manager_lock,
         primary_tier=primary_tier,
-        secondary_tiers=[secondary_tier],
+        secondary_tiers=secondary_tiers,
     )
 
     stats = manager.get_stats()
 
     assert stats is not None
-    assert (
-        stats.data["data"][MetricsSecondaryTierManager.MY_TIER_METRIC][
-            ("test_metrics",)
-        ]
-        == 7
-    )
+    assert stats.data["data"][MetricsSecondaryTierManager.MY_TIER_METRIC] == {
+        ("1:test_metrics", "read"): 7,
+        ("2:test_metrics", "read"): 11,
+    }
+    assert stats.data["data"]["active_jobs"] == {
+        ("1:test_metrics",): 7,
+        ("2:test_metrics",): 11,
+    }
 
     # The primary tier's cache-usage gauge is always reported, so get_stats()
     # never returns None, but the secondary tier has nothing new to report

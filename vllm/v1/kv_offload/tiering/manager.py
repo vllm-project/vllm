@@ -2141,14 +2141,13 @@ class TieringOffloadingManager(OffloadingManager):
             else:
                 stats.aggregate(metrics_stats)
 
-        for tier in self.secondary_tiers:
+        for tier_idx, tier in enumerate(self.secondary_tiers):
             tier_stats = tier.get_stats()
             if tier_stats is None or tier_stats.is_empty():
                 continue
             if stats is None:
-                stats = tier_stats
-            else:
-                stats.aggregate(tier_stats)
+                stats = OffloadingConnectorStats()
+            stats.aggregate(tier_stats, label_prefix=self._metrics.tier_label(tier_idx))
 
         return stats
 

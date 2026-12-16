@@ -250,7 +250,9 @@ class OffloadingConnectorStats(KVConnectorStats):
         """
         return (self._types, self._values)
 
-    def aggregate(self, other: "KVConnectorStats") -> "KVConnectorStats":
+    def aggregate(
+        self, other: "KVConnectorStats", *, label_prefix: tuple[str, ...] = ()
+    ) -> "KVConnectorStats":
         if other.is_empty():
             return self
         assert isinstance(other, OffloadingConnectorStats)
@@ -273,6 +275,7 @@ class OffloadingConnectorStats(KVConnectorStats):
             self._types.setdefault(key, type_str)
             current_label_values = self._values.setdefault(key, {})
             for labelvalues, value in other_label_values.items():
+                labelvalues = label_prefix + labelvalues
                 if type_str == _MetricType.HISTOGRAM:
                     assert isinstance(value, list)
                     if labelvalues not in current_label_values:
