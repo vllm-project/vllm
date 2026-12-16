@@ -991,11 +991,13 @@ preprocessing. For workloads with large videos and relatively light inference,
 such as video tagging, this can alleviate bottlenecks in CPU-based video
 decoders.
 
-!!! warning
+!!! tip
     [CUDA Multi-Process Service (MPS)](https://docs.nvidia.com/deploy/mps/quick-start.html)
-    is required when using this backend. Video decoding runs in the API server
-    process while model serving runs in the engine process, so multiple CUDA
-    processes share the same GPU. Configure and start MPS before starting vLLM.
+    is recommended for the best performance with this backend, but not
+    required. Video decoding runs in the API server processes while model
+    serving runs in the engine process, so multiple CUDA processes share the
+    same GPU; MPS lets them run on it concurrently instead of time-slicing.
+    To use it, start MPS before starting vLLM.
 
 You must also set a positive `--mm-ipc-gpu-memory-gb` value to reserve VRAM for
 video decoding. vLLM carves this budget out of the memory available to the KV
@@ -1184,8 +1186,7 @@ Images with transparency, CMYK or 16-bit images, animated images and
 !!! note
     The `torchcodec` backend requires torchcodec >= 0.16 and falls back to
     Pillow when it is unavailable. Some processors only accept PIL images
-    (e.g. InternVL, DeepSeek-VL2, DeepSeek-OCR, Step3-VL and Kimi-VL) and do
-    not support this backend yet.
+    (e.g. Kimi-K2.5 and Kimi-K3) and do not support this backend yet.
 
 ### Audio Inputs
 

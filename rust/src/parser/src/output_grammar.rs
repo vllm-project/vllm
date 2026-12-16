@@ -258,6 +258,25 @@ pub(crate) fn normalize_tool_choice(
     Ok(Some(normalized))
 }
 
+/// Refuse a request whose answer constraint must be composed with tool calls,
+/// for a parser that builds no tool grammar: the answer alone would make every
+/// call impossible.
+pub(crate) fn refuse_answer_without_tool_grammar(ctx: &OutputGrammarContext<'_>) -> Result<()> {
+    // An `allowed_tools` choice that lists no tool allows no call.
+    let allows_calls = match ctx.tool_choice {
+        ToolChoice::AllowedTools(choice) => !choice.allowed_tools.tools.is_empty(),
+        _ => true,
+    };
+    if ctx.answer.is_some() && allows_calls && tool_grammar_applies(ctx) {
+        return Err(OutputGrammarError::UnsupportedRequest(
+            "the tool parser builds no tool-call grammar, so `response_format` or \
+             `structured_outputs` cannot be combined with tool calls; set `tool_choice` \
+             to \"none\" or drop the constraint",
+        ));
+    }
+    Ok(())
+}
+
 /// Whether the request asks for a tool grammar at all.
 pub(crate) fn tool_grammar_applies(ctx: &OutputGrammarContext<'_>) -> bool {
     if ctx.tools.is_empty() {

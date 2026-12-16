@@ -850,6 +850,8 @@ class AttentionImplBase(ABC, Generic[T]):
     # TODO add support to more backends:
     # https://github.com/vllm-project/vllm/issues/25584
     supports_quant_query_input: bool = False
+    # Also pass the original query when this backend needs both representations.
+    requires_unquantized_query: bool = False
 
     dcp_world_size: int
     dcp_rank: int
