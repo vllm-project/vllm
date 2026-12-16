@@ -23,6 +23,7 @@ import torch
 from torch import nn
 
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed.eplb.initial_placement import EpDispersionSpec
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     SupportsEagle3,
@@ -326,8 +327,8 @@ class DeepseekV41ForCausalLM(
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.language_model.get_expert_mapping()
 
-    def get_ep_weight_permutations(self) -> dict[str, torch.Tensor]:
-        return self.language_model.get_ep_weight_permutations()
+    def get_ep_dispersion_spec(self) -> EpDispersionSpec:
+        return self.language_model.get_ep_dispersion_spec()
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         """Pre-hc_head residual stream buffer for the MTP/DSpark draft model."""

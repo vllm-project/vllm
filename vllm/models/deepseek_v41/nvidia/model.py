@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import typing
 from collections.abc import Callable, Iterable
-from functools import cached_property, partial
+from functools import partial
 from itertools import islice
 
 import regex as re
@@ -13,12 +13,12 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
-    get_ep_group,
     get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
+from vllm.distributed.eplb.initial_placement import EpDispersionSpec, EpWeightPlan
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import (
     get_forward_context,
@@ -814,6 +814,8 @@ class DeepseekV4DecoderLayer(nn.Module):
 
 
 class DeepseekV4Model(nn.Module, EagleModelMixin):
+    ep_weight_plan: EpWeightPlan | None = None
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
@@ -1611,34 +1613,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         logger.warning_once("Decoder SWA bounded replay is off: %s.", reason)
         return False
 
-    @cached_property
-    def _ep_permutations(
-        self,
-    ) -> tuple[dict[int, torch.Tensor], dict[int, torch.Tensor]] | None:
-        if not self.parallel_config.eplb_config.pclb.predict_load:
-            return None
-        from vllm.distributed.eplb.init_disperse import (
-            build_init_disperse_permutations,
-        )
-
-        layers = [
-            lid
-            for lid in range(self.start_layer, self.end_layer)
-            if hasattr(self.layers[lid].ffn, "gate")
-        ]
-        if layers and len(layers) == self.end_layer - self.start_layer:
-            layers = list(range(self.config.num_hidden_layers))
-        cfg = self.vllm_config.model_config
-        return build_init_disperse_permutations(
-            model_dir=cfg.model_weights or cfg.model,
-            gate_key_template="layers.{}.ffn.gate.weight",
-            layer_ids=layers,
-            num_routed_experts=self.config.n_routed_experts,
-            ep_size=get_ep_group().world_size,
-            enabled=True,
-            placement=self.parallel_config.expert_placement_strategy,
-        )
-
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
@@ -1655,9 +1629,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # Pre-compute expert mapping ONCE.
         expert_mapping = self.get_expert_mapping()
 
-        disperse_n2o, disperse_o2n = self._ep_permutations or (None, None)
-        _layer_idx_re = re.compile(r"(?:^|\.)layers\.(\d+)\.")
-
         # Block-FP8 shared experts: pad the intermediate up to the TP-uniform
         # block count so the standard loaders below slice it evenly (trailing
         # ranks land on the zero pad). SP / unquantized ones need no padding.
@@ -1666,6 +1637,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             and not self.use_sequence_parallel
         )
 
+        if self.ep_weight_plan is not None:
+            weights = self.ep_weight_plan.permute_moe_weights(weights)
         for name, loaded_weight in weights:
             if name.startswith(("vision.", "aligner.", "image_")):
                 # Vision weights are loaded by the outer multimodal wrapper.
@@ -1716,11 +1689,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     ):
                         loaded_weight = loaded_weight.view(torch.uint8)
                     name_mapped = None
-                    o2n_l = None
-                    if disperse_o2n is not None:
-                        m_lid = _layer_idx_re.search(name)
-                        if m_lid is not None:
-                            o2n_l = disperse_o2n.get(int(m_lid.group(1)))
                     for mapping in expert_mapping:
                         param_name, weight_name, expert_id, expert_shard_id = mapping
                         if weight_name not in name:
@@ -1735,17 +1703,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         weight_loader = typing.cast(
                             Callable[..., bool], param.weight_loader
                         )
-                        mapped_expert_id = (
-                            int(o2n_l[expert_id])
-                            if o2n_l is not None and expert_id < len(o2n_l)
-                            else expert_id
-                        )
                         success = weight_loader(
                             param,
                             loaded_weight,
                             name_mapped,
                             shard_id=expert_shard_id,
-                            expert_id=mapped_expert_id,
+                            expert_id=expert_id,
                             return_success=True,
                         )
                         if success:
@@ -1757,25 +1720,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 else:
                     if is_pp_missing_parameter(name, self):
                         continue
-                    if disperse_n2o is not None and (
-                        name.endswith(".ffn.gate.weight")
-                        or name.endswith(".ffn.gate.e_score_correction_bias")
-                        or name.endswith(".ffn.gate.bias_vl")
-                    ):
-                        m_lid = _layer_idx_re.search(name)
-                        if m_lid is not None:
-                            n2o_l = disperse_n2o.get(int(m_lid.group(1)))
-                            if (
-                                n2o_l is not None
-                                and loaded_weight.shape[0] >= n2o_l.shape[0]
-                            ):
-                                e_routed = n2o_l.shape[0]
-                                if loaded_weight.shape[0] == e_routed:
-                                    loaded_weight = loaded_weight[n2o_l].contiguous()
-                                else:
-                                    w_perm = loaded_weight.clone()
-                                    w_perm[:e_routed] = loaded_weight[n2o_l]
-                                    loaded_weight = w_perm
                     # Non-LoRA params on a LoRA-wrapped module live at
                     # ``<head>.base_layer.<leaf>``; the checkpoint is plain.
                     if name not in params_dict:
@@ -2094,11 +2038,14 @@ class DeepseekV41LLMForCausalLM(
         forward(); valid after each target step."""
         return getattr(self.model, "_mtp_hidden_buffer", None)
 
-    def get_ep_weight_permutations(self) -> dict[str, torch.Tensor]:
-        perms = self.model._ep_permutations
-        if perms is None:
-            return {}
-        return {f"layers.{i}.ffn": n2o for i, n2o in perms[0].items()}
+    def get_ep_dispersion_spec(self) -> EpDispersionSpec:
+        return EpDispersionSpec(
+            owner=self.model,
+            layer_ids=list(range(self.config.num_hidden_layers)),
+            num_routed_experts=self.config.n_routed_experts,
+            raw_prefixes=("layers.{}.ffn",),
+            num_expert_groups=self.num_expert_groups,
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
