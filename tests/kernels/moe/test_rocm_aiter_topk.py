@@ -649,6 +649,24 @@ def test_flat_topk_honours_routed_scaling(scale_factor):
     )
 
 
+@pytest.mark.parametrize("token", [1, 2, 384])
+def test_flat_topk_padding_mask_drops_only_padded_rows(token):
+    """Padded rows get id -1 and weight 0; live rows still match AITER."""
+    gating, bias, weights, ids = _routing_inputs(
+        token, 256, 8, torch.float32, torch.float32, seed=token
+    )
+    # Exercise an unaligned view and a single fully padded row.
+    padding = (torch.arange(token + 1, device="cuda") % 11 == 1)[1:]
+    ref_weights, ref_ids = _aiter_reference(gating, bias, 8, True, 2.827)
+    sigmoid_bias_flat_topk(gating, bias, weights, ids, True, 2.827, padding)
+    torch.accelerator.synchronize()
+
+    assert (ids[padding] == -1).all() and (weights[padding] == 0).all()
+    live = ~padding
+    assert torch.equal(ids[live], ref_ids[live])
+    torch.testing.assert_close(weights[live], ref_weights[live], atol=2e-7, rtol=0)
+
+
 @pytest.mark.parametrize(
     "groups,topk_group,captured,substituted",
     [
