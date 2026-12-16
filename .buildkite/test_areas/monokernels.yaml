@@ -294,6 +294,13 @@ steps:
   - tests/models/ergo/amd/test_mono_numerics.py
   - tests/models/ergo/amd/test_mono_layers.py
   - tests/models/ergo/amd/test_mono_model.py
+  - vllm/model_executor/models/qwen3_dflash.py
+  - vllm/model_executor/models/qwen3_dspark.py
+  - vllm/model_executor/amd_kernels_routes.py
+  - vllm/v1/attention/backends/triton_attn.py
+  - tests/v1/attention/utils.py
+  - tests/distributed/eplb_utils.py
+  - tests/models/ergo/amd/test_pdraft.py
   commands:
   # the host checks that need AITER or FlyDSL (not in the CPU image, where
   # the ":cpu: Ergo ROCm MonoKernel (host)" step skips them): the expert
@@ -309,6 +316,8 @@ steps:
   - pytest -v -s tests/models/ergo/amd/test_mono_layers.py
   # the engine: greedy decodes with --monokernel on and off
   - pytest -v -s tests/models/ergo/amd/test_mono_model.py
+  # the DSpark draft layers' launches against the stock draft layers
+  - pytest -v -s tests/models/ergo/amd/test_pdraft.py
 
 - label: ":amd: (MI355) MiniMax M3 MonoKernel"
   key: minimax-m3-monokernel-mi355
