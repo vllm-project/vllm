@@ -471,8 +471,8 @@ async fn an_inserted_separator_carries_no_row() {
     }
 }
 
-/// Queued rows after each one-token update of `text` through the decoder,
-/// the Qwen3 parsers and the driver's steps.
+/// Queued rows after each one-token update of `text` through the decoder
+/// and the Qwen3 parsers.
 fn queued_rows_per_update(text: &str) -> Vec<usize> {
     let tokenizer = tokenizer();
     let mut decoder = tokenizer.create_decode_stream(&[THINK_ID], false, 0);
@@ -480,8 +480,11 @@ fn queued_rows_per_update(text: &str) -> Vec<usize> {
     let mut queued = Vec::new();
     for (position, token_id) in encode(text).into_iter().enumerate() {
         decoder.push_token(token_id).unwrap();
-        let pending = state.pending_logprobs.as_mut().unwrap();
-        pending.push(&DecodedLogprobs {
+        let mut decoded = DecodedText::default();
+        while let Some(chunk) = decoder.next_chunk() {
+            decoded.append(chunk);
+        }
+        let logprobs = DecodedLogprobs {
             positions: vec![vllm_text::DecodedPositionLogprobs {
                 entries: vec![vllm_text::DecodedTokenLogprob::from_text(
                     token_id,
@@ -490,13 +493,9 @@ fn queued_rows_per_update(text: &str) -> Vec<usize> {
                     1,
                 )],
             }],
-        });
-        while let Some(chunk) = decoder.next_chunk() {
-            state.process_delta(chunk).unwrap();
-        }
-        let pending = state.pending_logprobs.as_mut().unwrap();
-        pending.trim();
-        queued.push(pending.len());
+        };
+        state.process_update(decoded, Some(&logprobs), false).unwrap();
+        queued.push(state.pending_logprobs.as_ref().unwrap().len());
     }
     queued
 }

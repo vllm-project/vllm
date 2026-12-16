@@ -13,7 +13,7 @@ use futures::{StreamExt as _, pin_mut};
 use thiserror_ext::AsReport;
 use tracing::warn;
 use vllm_parser::unified::{UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
-use vllm_text::output::{DecodedText, DecodedTextEvent, SampledDelta};
+use vllm_text::output::{DecodedLogprobs, DecodedText, DecodedTextEvent, SampledDelta};
 
 use crate::Result;
 use crate::error::Error;
@@ -51,6 +51,29 @@ impl UnifiedParserState {
             reasoning_tokens: 0,
             pending_logprobs: attach_logprobs.then(PendingLogprobs::default),
         }
+    }
+
+    /// Process one decoded update: queue its rows, parse its text, flush the
+    /// parser when the update ends the stream, then drop the rows no later
+    /// text can take.
+    fn process_update(
+        &mut self,
+        decoded: DecodedText,
+        logprobs: Option<&DecodedLogprobs>,
+        finished: bool,
+    ) -> Result<Vec<AssistantEvent>> {
+        // Rows go in before the update's text, which may show their tokens.
+        if let (Some(pending), Some(logprobs)) = (&mut self.pending_logprobs, logprobs) {
+            pending.push(logprobs);
+        }
+        let mut events = self.process_delta(decoded)?;
+        if finished {
+            events.extend(self.finish()?);
+        }
+        if let Some(pending) = &mut self.pending_logprobs {
+            pending.trim();
+        }
+        Ok(events)
     }
 
     /// Convert one decoded text delta into zero or more parsed assistant events.
@@ -270,23 +293,13 @@ pub(crate) async fn unified_event_stream(
                     },
                 finished,
             } => {
-                // Rows go in before the update's text, which may show their
-                // tokens, and the per-update event keeps the originals.
-                if let (Some(pending), Some(logprobs)) = (&mut state.pending_logprobs, &logprobs) {
-                    pending.push(logprobs);
-                }
-                for next in state.process_delta(decoded)? {
+                // The blocks take copies of the rows; the per-update event
+                // keeps the originals.
+                let events =
+                    state.process_update(decoded, logprobs.as_ref(), finished.is_some())?;
+                for next in events {
                     next.record_first_content_token(timestamp, &mut first_content_token_ts);
                     y.yield_ok(next).await;
-                }
-                if finished.is_some() {
-                    for next in state.finish()? {
-                        next.record_first_content_token(timestamp, &mut first_content_token_ts);
-                        y.yield_ok(next).await;
-                    }
-                }
-                if let Some(pending) = &mut state.pending_logprobs {
-                    pending.trim();
                 }
                 if logprobs.is_some() || !token_ids.is_empty() {
                     y.yield_ok(AssistantEvent::LogprobsDelta {
