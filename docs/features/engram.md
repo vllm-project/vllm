@@ -22,9 +22,11 @@ Engram layers are declared by the checkpoint, not chosen at serve time:
 | --- | --- | --- |
 | `DeepseekV41ForCausalLM` | `engram_layer_ids` | e.g. `deepseek-ai/DeepSeek-V4.1-Flash` |
 | `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration` | `ple_layer_ids` | same mechanism, called PLE |
+| `Qwen4MoeForConditionalGeneration` | `ple_layer_ids` | same as Qwen4Exp |
 
 Passing `--engram-config` for a model without n-gram embedding layers fails at
-startup, as does running on a non-CUDA-alike platform.
+startup. Engram runs on CUDA-alike platforms, and on XPU for the Qwen4Exp and
+Qwen4 MoE architectures (`peer_group_size` requires CUDA).
 
 ## How it works
 
@@ -106,6 +108,11 @@ vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
 
 CPU offload requires a GPU with UVA support;
 vLLM fails fast when it is unavailable.
+The exception is Qwen4Exp on NVIDIA GPUs, for example under NVIDIA
+Confidential Computing. It keeps the table in host memory and copies each
+step's rows to the GPU before the forward, as
+[disk offload](#disk-offload-qwen4exp) does. Each DP replica then keeps its
+own table, even with `dp_shared_memory`.
 
 ## Disk offload (Qwen4Exp)
 
@@ -120,7 +127,8 @@ the same pool as the weights and the KV cache:
 vllm serve <qwen4exp-checkpoint> --engram-config '{"disk_offload": true}'
 ```
 
-It applies only to Qwen4Exp on CUDA and takes precedence over `cpu_offload`.
+It applies only to Qwen4Exp on CUDA or XPU and takes precedence over
+`cpu_offload`.
 
 Rows are read with `preadv` and copied to fixed device buffers before the
 forward, so CUDA graphs replay unchanged. They stay in the checkpoint format
@@ -264,7 +272,7 @@ engine means restarting the group.
 
 ## Limitations
 
-- CUDA-alike platforms only.
+- CUDA-alike platforms, and XPU for the Qwen4Exp and Qwen4 MoE architectures.
 - DeepSeek V4.1 Engram does not support DBO or microbatching; disable
   `--enable-dbo` and set `--ubatch-size 0`.
 - `dp_shared_memory` requires `cpu_offload`, `data_parallel_size > 1`, and is

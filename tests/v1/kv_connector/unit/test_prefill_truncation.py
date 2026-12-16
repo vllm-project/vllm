@@ -9,8 +9,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.sampling_params import SamplingParams
 from vllm.v1.request import Request
 
+from .moriio.test_moriio_hma_scheduler import restore_moriio_role as restore_moriio_role
 from .test_mooncake_connector_hybrid_mamba import make_hybrid_gdn_kv_cache_config
-from .test_moriio_hma_scheduler import restore_moriio_role as restore_moriio_role
 from .utils import create_vllm_config
 
 
@@ -61,6 +61,7 @@ def test_prefill_truncation_is_request_owned(
         assert request.prompt_token_ids == list(range(64))
         assert request.num_prompt_tokens == 64
         assert request.max_tokens == 1
+        assert params["_p_side_truncated"] == client_marker
         connector.on_new_request(request)
         assert request.prompt_token_ids == list(range(64))
         assert request.num_prompt_tokens == 64
