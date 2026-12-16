@@ -32,9 +32,13 @@ the trackers after rejection sampling with the same predicate.
 
 import torch
 
-from vllm.model_executor.layers.mamba.ops.replayssm_config import get_replayssm_config
+from vllm.model_executor.layers.mamba.ops.replayssm_config import (
+    get_replayssm_config,
+    replayssm_materialize_num_programs,
+)
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (
     _tl_dtype,
+    replayssm_active_span,
 )
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -734,8 +738,8 @@ def gdn_replayssm_verify(
     )
 
 
-@triton.jit(do_not_specialize=["num_reqs"])
-def _gdn_replayssm_materialize_kernel(
+@triton.jit
+def _gdn_replayssm_materialize_tile(
     state_ptrs,
     state_slot_strides,
     d_cache_ptrs,
@@ -744,15 +748,15 @@ def _gdn_replayssm_materialize_kernel(
     k_cache_slot_strides,
     g_cache_ptrs,
     g_cache_slot_strides,
-    src_slots_ptr,
-    dst_slots_ptr,
     ring_start_ptr,
     replay_prefix_len_ptr,
-    active_request_indices_ptr,
-    num_reqs,
+    req,
+    src,
+    dst,
+    pid_l,
+    pid_hv,
     STATE_DTYPE: tl.constexpr,
     RING_DTYPE: tl.constexpr,
-    MAX_NUM_REQS: tl.constexpr,
     R: tl.constexpr,
     BH: tl.constexpr,
     H: tl.constexpr,
@@ -762,22 +766,9 @@ def _gdn_replayssm_materialize_kernel(
     BV: tl.constexpr,
     DOT_DTYPE: tl.constexpr,
     RING_FP32: tl.constexpr,
-    PAD_SLOT_ID: tl.constexpr,
 ):
-    """Write `src`'s checkpoint advanced by a ring prefix into `dst`.
-
-    One program per (active request, layer, value head x value tile).
-    """
-    pid_r = tl.program_id(0)
-    pid_l = tl.program_id(1)
-    pid_hv = tl.program_id(2)
-    req = tl.load(active_request_indices_ptr + pid_r)
-    if req < 0:
-        return
-    src = tl.load(src_slots_ptr + pid_l * MAX_NUM_REQS + req).to(tl.int64)
-    dst = tl.load(dst_slots_ptr + pid_l * MAX_NUM_REQS + req).to(tl.int64)
-    if (src == PAD_SLOT_ID) | (dst == PAD_SLOT_ID):
-        return
+    """Write one (layer, value head x value tile) of `src`'s checkpoint
+    advanced by a ring prefix into `dst`."""
     NV: tl.constexpr = V // BV
     i_hv = pid_hv // NV
     i_v = pid_hv % NV
@@ -828,6 +819,88 @@ def _gdn_replayssm_materialize_kernel(
     tl.store(state + dst * state_stride + offs, b_h.to(STATE_DTYPE))
 
 
+@triton.jit(do_not_specialize=["num_reqs", "num_layers"])
+def _gdn_replayssm_materialize_kernel(
+    state_ptrs,
+    state_slot_strides,
+    d_cache_ptrs,
+    d_cache_slot_strides,
+    k_cache_ptrs,
+    k_cache_slot_strides,
+    g_cache_ptrs,
+    g_cache_slot_strides,
+    src_slots_ptr,
+    dst_slots_ptr,
+    ring_start_ptr,
+    replay_prefix_len_ptr,
+    active_request_indices_ptr,
+    num_reqs,
+    num_layers,
+    STATE_DTYPE: tl.constexpr,
+    RING_DTYPE: tl.constexpr,
+    MAX_NUM_REQS: tl.constexpr,
+    ACTIVE_BLOCK: tl.constexpr,
+    R: tl.constexpr,
+    BH: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BV: tl.constexpr,
+    DOT_DTYPE: tl.constexpr,
+    RING_FP32: tl.constexpr,
+    PAD_SLOT_ID: tl.constexpr,
+):
+    """Write `src`'s checkpoint advanced by a ring prefix into `dst`.
+
+    Persistent: each program strides over the (active list entry, layer, value
+    head x value tile) work items. The active span is read here, so a step
+    without prefix snapshots is one short launch.
+    """
+    NUM_TILES: tl.constexpr = HV * (V // BV)
+    items_per_req = num_layers * NUM_TILES
+    num_items = (
+        replayssm_active_span(active_request_indices_ptr, num_reqs, ACTIVE_BLOCK)
+        * items_per_req
+    )
+    for item in range(tl.program_id(0), num_items, tl.num_programs(0)):
+        pid_l = (item // NUM_TILES) % num_layers
+        req = tl.load(active_request_indices_ptr + item // items_per_req)
+        slot = pid_l * MAX_NUM_REQS + req
+        active = req >= 0
+        src = tl.load(src_slots_ptr + slot, mask=active, other=PAD_SLOT_ID).to(tl.int64)
+        dst = tl.load(dst_slots_ptr + slot, mask=active, other=PAD_SLOT_ID).to(tl.int64)
+        if (src != PAD_SLOT_ID) & (dst != PAD_SLOT_ID):
+            _gdn_replayssm_materialize_tile(
+                state_ptrs,
+                state_slot_strides,
+                d_cache_ptrs,
+                d_cache_slot_strides,
+                k_cache_ptrs,
+                k_cache_slot_strides,
+                g_cache_ptrs,
+                g_cache_slot_strides,
+                ring_start_ptr,
+                replay_prefix_len_ptr,
+                req,
+                src,
+                dst,
+                pid_l,
+                item % NUM_TILES,
+                STATE_DTYPE,
+                RING_DTYPE,
+                R,
+                BH,
+                H,
+                HV,
+                K,
+                V,
+                BV,
+                DOT_DTYPE,
+                RING_FP32,
+            )
+
+
 def gdn_replayssm_materialize(
     state_ptrs: torch.Tensor,
     state_slot_strides: torch.Tensor,
@@ -859,13 +932,20 @@ def gdn_replayssm_materialize(
     `src_slots`/`dst_slots` are `[layers, max_num_reqs]`; the first
     `num_reqs` entries of `active_request_indices` select requests (`-1`
     skips); `replay_prefix_len[req]` rows from `ring_start[req]` are folded.
+    The grid does not depend on how many requests are active, which only the
+    GPU knows.
     """
     num_layers, max_num_reqs = src_slots.shape
     if num_reqs == 0 or num_layers == 0:
         return
     block_v = min(head_v_dim, 64)
     ring_fp32 = ring_dtype == torch.float32
-    grid = (num_reqs, num_layers, num_v_heads * (head_v_dim // block_v))
+    num_tiles = num_v_heads * (head_v_dim // block_v)
+    grid = (
+        replayssm_materialize_num_programs(
+            src_slots.device, num_reqs * num_layers * num_tiles
+        ),
+    )
     _gdn_replayssm_materialize_kernel[grid](
         state_ptrs,
         state_slot_strides,
@@ -881,11 +961,13 @@ def gdn_replayssm_materialize(
         replay_prefix_len,
         active_request_indices,
         num_reqs,
+        num_layers,
         STATE_DTYPE=_tl_dtype(state_dtype),
         RING_DTYPE=_tl_dtype(ring_dtype),
         DOT_DTYPE=tl.float16 if ring_fp32 else _tl_dtype(ring_dtype),
         RING_FP32=ring_fp32,
         MAX_NUM_REQS=max_num_reqs,
+        ACTIVE_BLOCK=triton.next_power_of_2(max_num_reqs),
         R=ring_buffer_len,
         BH=max(triton.next_power_of_2(ring_buffer_len), 16),
         H=num_k_heads,
