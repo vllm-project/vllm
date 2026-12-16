@@ -71,11 +71,11 @@ class MooncakeStoreService:
 
         assert len(groups) == len(keys)
         whole, pieces = self._partition(groups)
-        group_ids = replicate_config.group_ids
+        group_ids = getattr(replicate_config, "group_ids", None)
         results = [-1] * len(keys)
         try:
             if whole:
-                if group_ids is not None:
+                if group_ids:
                     replicate_config.group_ids = [group_ids[i] for i in whole]
                 codes = self.store.batch_put_from_multi_buffers(
                     [keys[i] for i in whole],
@@ -96,7 +96,7 @@ class MooncakeStoreService:
                 # Stagger TP writers contending for the same keys on the master.
                 rotation = tp_rank % len(pieces)
                 pieces = pieces[rotation:] + pieces[:rotation]
-                if group_ids is not None:
+                if group_ids:
                     replicate_config.group_ids = [group_ids[i] for i in pieces]
                 items = []
                 for i in pieces:
@@ -112,7 +112,7 @@ class MooncakeStoreService:
                             0 if code == MOONCAKE_OBJECT_ALREADY_EXISTS else code
                         )
         finally:
-            if group_ids is not None:
+            if group_ids:
                 replicate_config.group_ids = group_ids
         return results
 

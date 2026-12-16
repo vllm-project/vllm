@@ -5298,6 +5298,28 @@ def test_piece_put_shares_one_lookup_key_per_pcp_rank(kv_heads, dcp, pieces):
     assert len(keys) == 1
 
 
+@pytest.mark.parametrize("config", [SimpleNamespace(), SimpleNamespace(group_ids=[])])
+def test_piece_put_replicas_stripe_blocks_without_overlaps(piece_store, config):
+    """Two copies of each KV shard must submit each range exactly once."""
+    piece_store.batch_is_exist.return_value = [0]
+    piece_store.batch_piece_put.return_value = [0]
+    for rank in range(4):
+        thread = _make_store_sending_thread(
+            piece_store, tp_rank=rank, put_step=2, replicate_config=config
+        )
+        thread.store_service.pieces = {0: Piece(rank // 2, 2)}
+        req = _make_store_req("req", _hashes(b"a0", b"a1"))
+        req.store_job_id = 7
+        _run_store_req(thread, req)
+
+    writes = [
+        (item.key.rsplit("@", 1)[-1], item.target.offset)
+        for call in piece_store.batch_piece_put.call_args_list
+        for item in call.args[0]
+    ]
+    assert sorted(writes) == [("6130", 0), ("6130", 256), ("6131", 0), ("6131", 256)]
+
+
 def test_piece_put_rotation_and_write_rounds(piece_store):
     service = worker.MooncakeStoreService(piece_store)
     service.write_id_prefix = "engine:0"
