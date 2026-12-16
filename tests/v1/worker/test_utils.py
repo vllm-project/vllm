@@ -33,6 +33,7 @@ from vllm.platforms import current_platform
 from vllm.utils import host_memory
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot
+from vllm.v1.attention.backends.mla.cpu_mla import CPUMLABackend
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.hisparse.backend import CUDAHiSparseBackend, HiSparseBackend
@@ -42,11 +43,13 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayout,
     MambaSpec,
+    MLAAttentionSpec,
 )
 from vllm.v1.worker.replayssm_utils import (
     assign_replayssm_decode_planners,
 )
 from vllm.v1.worker.utils import (
+    AttentionGroup,
     allocate_kv_cache,
     bind_kv_cache,
     bind_kv_cache_to_layers,
@@ -363,6 +366,117 @@ def test_hisparse_host_events_come_from_node_leader(monkeypatch):
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
+    ("max_tp_shards", "expect_shared"), [(1, True), (4, False), (None, False)]
+)
+def test_hisparse_layout_shares_host_pool_for_tp_replicated_sources(
+    monkeypatch, max_tp_shards, expect_shared
+):
+    """A non-MLA source shares the pool only when it is replicated across TP."""
+    import vllm.v1.hisparse.layout as hisparse_layout_module
+
+    monkeypatch.setattr(
+        hisparse_layout_module, "use_shared_hisparse_host_pool", lambda config: True
+    )
+    page = 4 * mmap.PAGESIZE
+    spec = SimpleNamespace(
+        max_tp_shards=max_tp_shards,
+        num_states=1,
+        state_content_size_bytes=page,
+    )
+    group = SimpleNamespace(
+        host_resident=True,
+        kv_cache_specs={"layer": spec},
+        page_size_bytes=page,
+        block_size=64,
+    )
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(
+            hisparse_config=SimpleNamespace(auto_total_host_mem_gib=None)
+        ),
+        model_config=SimpleNamespace(
+            max_model_len=128, get_total_num_kv_heads=lambda: 1
+        ),
+    )
+
+    layout = hisparse_layout_module.create_hisparse_layout(
+        config, [group], host_budget=100 * page
+    )
+
+    assert layout.shared_host_pool is expect_shared
+    assert layout.host_num_blocks == 100
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("replicated_pages", "sharded_contents", "shared"),
+    [
+        # Only replicated sources: a block is one copy of their pages.
+        ([4, 4], [], True),
+        # Only sharded sources: a block is all their heads, as before.
+        ([], [3, 5], False),
+        # Both: each replicated source counts once and each sharded one counts all
+        # its heads, so the pool is not oversubscribed. The pool is not shared.
+        ([4], [3], False),
+        ([4, 2], [3, 5], False),
+    ],
+)
+def test_hisparse_host_budget_charges_every_source_its_unique_bytes(
+    monkeypatch, replicated_pages, sharded_contents, shared
+):
+    import vllm.v1.hisparse.layout as hisparse_layout_module
+
+    monkeypatch.setattr(
+        hisparse_layout_module, "use_shared_hisparse_host_pool", lambda config: True
+    )
+    unit = 4 * mmap.PAGESIZE
+    total_heads = 2
+    specs = {}
+    for i, pages in enumerate(replicated_pages):
+        specs[f"replicated.{i}"] = SimpleNamespace(
+            max_tp_shards=1,
+            num_states=1,
+            state_content_size_bytes=pages * unit,
+            page_size_bytes=pages * unit,
+        )
+    for i, content in enumerate(sharded_contents):
+        specs[f"sharded.{i}"] = SimpleNamespace(
+            max_tp_shards=None,
+            num_states=1,
+            state_content_size_bytes=content * unit,
+            # One rank's page: its share of the heads.
+            page_size_bytes=content * unit,
+        )
+    group = SimpleNamespace(
+        host_resident=True,
+        kv_cache_specs=specs,
+        page_size_bytes=sum(spec.page_size_bytes for spec in specs.values()),
+        block_size=64,
+    )
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(
+            hisparse_config=SimpleNamespace(auto_total_host_mem_gib=None)
+        ),
+        model_config=SimpleNamespace(
+            max_model_len=128, get_total_num_kv_heads=lambda: total_heads
+        ),
+    )
+    budget = 10_000 * unit
+
+    layout = hisparse_layout_module.create_hisparse_layout(
+        config, [group], host_budget=budget
+    )
+
+    unique_bytes = sum(pages * unit for pages in replicated_pages) + sum(
+        total_heads * content * unit for content in sharded_contents
+    )
+    assert layout.shared_host_pool is shared
+    assert layout.host_num_blocks == budget // unique_bytes
+    # Whatever the mix, the unique bytes of the blocks admitted fit the budget.
+    assert layout.host_num_blocks * unique_bytes <= budget
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
     "tp_rank, local_world_size, leader_rank, populate_shard",
     [(1, 2, 0, (1, 2)), (5, 4, 4, (1, 4))],
 )
@@ -576,6 +690,32 @@ def test_copy_cpu_kv_cache_logical_blocks_ignores_storage_padding():
     torch.testing.assert_close(cache[4:6], torch.full_like(cache[4:6], 11))
     assert (backing[0] == -1).all()
     assert (backing[9] == -1).all()
+
+
+@pytest.mark.parametrize(
+    ("page_size_padded", "expected_rows"),
+    # 32-byte rows: a page of whole rows, and a padded page of 5.5 rows.
+    [(192, 6), (176, 5)],
+)
+def test_manager_block_view_spans_whole_rows_of_the_page(
+    page_size_padded, expected_rows
+):
+    spec = MLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+        tokens_per_state=4,
+        page_size_padded=page_size_padded,
+    )
+    row_bytes = spec.num_heads * spec.state_content_size_bytes
+    group = AttentionGroup(CPUMLABackend, ["cache"], spec, 0, kernel_block_size=4)
+    group.kernel_block_stride = 3
+    kernel_view = torch.zeros(12, 1, 4, 8)
+    view = group.map_kv_cache_to_manager_blocks(kernel_view, 4)
+    assert view.shape == (4, 1, expected_rows, 8)
+    # Rows never extend past the page (the last block's end).
+    assert expected_rows * row_bytes <= spec.page_size_bytes
 
 
 def test_bind_kv_cache_keeps_scheduler_block_views_for_runner():
