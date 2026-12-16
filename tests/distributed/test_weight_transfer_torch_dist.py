@@ -6,6 +6,7 @@ Real transfers are covered by `test_nccl_weight_transfer_from_multiple_sources`.
 """
 
 import atexit
+import multiprocessing as mp
 import threading
 from unittest.mock import MagicMock
 
@@ -21,6 +22,7 @@ from vllm.distributed.weight_transfer.factory import (
 )
 from vllm.distributed.weight_transfer.torch_dist_transport import TorchDistTransport
 from vllm.platforms import current_platform
+from vllm.utils.network_utils import get_open_port
 
 
 @pytest.fixture
@@ -132,6 +134,13 @@ class TestBroadcast:
         # other one.
         assert entered == [stream]
 
+    def test_refuses_after_destroy(self):
+        comm = _make_transport()
+        comm.destroy()
+        comm._reaper.join(timeout=10)
+        with pytest.raises(RuntimeError, match="destroyed"):
+            comm.broadcast(torch.zeros(4), src=0)
+
 
 class TestDestroy:
     def test_leaves_the_group_off_the_caller(self):
@@ -165,3 +174,35 @@ class TestDestroy:
         assert released.is_set()
         assert comm.disabled
         assert comm.process_group is None
+
+
+def _broadcast_between_processes(rank: int, port: int, results) -> None:
+    torch.accelerator.set_device_index(rank)
+    comm = TorchDistTransport.create("127.0.0.1", port, rank, world_size=2)
+    tensor = torch.full((1 << 20,), 7.0 if rank == 0 else 0.0, device=comm.device)
+    comm.broadcast(tensor, src=0)
+    torch.accelerator.synchronize()
+    results[rank] = bool((tensor == 7.0).all())
+    comm.destroy()
+
+
+@pytest.mark.skipif(torch.accelerator.device_count() < 2, reason="needs 2 accelerators")
+def test_broadcast_reaches_the_other_process():
+    """A real transfer over the platform's backend (`xccl` on XPU)."""
+    ctx = mp.get_context("spawn")
+    port = get_open_port()
+    with ctx.Manager() as manager:
+        results = manager.dict()
+        procs = [
+            ctx.Process(target=_broadcast_between_processes, args=(r, port, results))
+            for r in range(2)
+        ]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=120)
+        hung = [p for p in procs if p.is_alive()]
+        for p in hung:
+            p.kill()
+        assert not hung, "broadcast did not finish within 120 s"
+        assert dict(results) == {0: True, 1: True}

@@ -133,6 +133,10 @@ class TorchDistTransport:
         matching `PyNcclCommunicator.broadcast`; `torch.distributed` uses the
         current stream, so honor it by entering it.
         """
+        if self.disabled:
+            # A destroyed transport has no group, and `group=None` would mean
+            # torch's default (world) group.
+            raise RuntimeError("weight transfer group is already destroyed")
         ctx = stream if stream is not None else contextlib.nullcontext()
         with ctx:
             dist.broadcast(tensor, group_src=src, group=self.process_group)
