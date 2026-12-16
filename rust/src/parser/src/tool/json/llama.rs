@@ -150,7 +150,6 @@ impl ToolParser for Llama3JsonToolParser {
 
         if matches!(self.mode, LlamaJsonMode::Passthrough) {
             output.push_text(self.buffer.take());
-            self.buffer.clear();
             return Ok(());
         }
 

@@ -189,11 +189,9 @@ mod tests {
     use crate::output_grammar::{GrammarCoverage, ToolStrictLevel};
     use crate::tool::Tool;
 
-    fn prefilled_reasoning() -> KimiK3Mode {
-        KimiK3Mode::PrefilledReasoning {
-            reasoning: Default::default(),
-        }
-    }
+    const PREFILLED_REASONING: KimiK3Mode = KimiK3Mode::PrefilledReasoning {
+        reasoning: String::new(),
+    };
 
     fn tools() -> Vec<Tool> {
         ["get_weather", "add"]
@@ -277,7 +275,7 @@ mod tests {
     #[test]
     fn prompt_opened_think_channel() {
         check(
-            prefilled_reasoning(),
+            PREFILLED_REASONING,
             ToolChoice::auto(),
             true,
             expect![[r#"
@@ -299,7 +297,7 @@ mod tests {
             "#]],
         );
         check(
-            prefilled_reasoning(),
+            PREFILLED_REASONING,
             ToolChoice::required(),
             true,
             expect![[r#"
@@ -315,7 +313,7 @@ mod tests {
             "#]],
         );
         check(
-            prefilled_reasoning(),
+            PREFILLED_REASONING,
             ToolChoice::function("add"),
             true,
             expect![[r#"
@@ -406,7 +404,7 @@ mod tests {
     #[test]
     fn serial_tool_calls_stop_after_one_call() {
         check(
-            prefilled_reasoning(),
+            PREFILLED_REASONING,
             ToolChoice::required(),
             false,
             expect![[r#"
@@ -427,7 +425,7 @@ mod tests {
     fn non_strict_auto_builds_no_grammar() {
         let tools = tools();
         let grammar = build_output_grammar(
-            &prefilled_reasoning(),
+            &PREFILLED_REASONING,
             &OutputGrammarContext {
                 tools: &tools,
                 tool_choice: &ToolChoice::auto(),
@@ -446,7 +444,7 @@ mod tests {
         // Calls may follow the empty `response` channel the chat template
         // writes before them.
         check_answer(
-            prefilled_reasoning(),
+            PREFILLED_REASONING,
             &tools(),
             ToolChoice::auto(),
             expect![[r#"
@@ -471,7 +469,7 @@ mod tests {
         );
         // A required call may follow a constrained answer.
         check_answer(
-            prefilled_reasoning(),
+            PREFILLED_REASONING,
             &tools(),
             ToolChoice::required(),
             expect![[r#"
@@ -528,7 +526,7 @@ mod tests {
             "#]],
         );
         check_answer(
-            prefilled_reasoning(),
+            PREFILLED_REASONING,
             &[],
             ToolChoice::auto(),
             expect![[r#"
