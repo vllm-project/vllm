@@ -33,6 +33,7 @@ ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "
 # here is truncated by `TokenizeParams.apply_post_tokenization`.
 _PARALLEL_TO_PROMPT_TOKENS = (
     "prompt_token_offsets",
+    "prompt_added_token_mask",
     "prompt_is_token_ids",
     "prompt_echo_mask",
     "prompt_special_tokens_mask",
@@ -266,6 +267,9 @@ class TokenizeParams:
     truncate_prompt_tokens_param: str = "truncate_prompt_tokens"
     """Override this to edit the message for validation errors."""
 
+    retain_token_offsets: bool = field(default=False, kw_only=True)
+    """Retain source offsets internally for completion echoes."""
+
     @property
     def max_input_tokens(self) -> int | None:
         """Maximum allowed number of input tokens.
@@ -343,7 +347,7 @@ class TokenizeParams:
             )
 
     def with_kwargs(self, **tokenization_kwargs: Any):
-        has_max_length = "max_length" in tokenization_kwargs
+        has_max_length = tokenization_kwargs.get("max_length") is not None
         max_length = tokenization_kwargs.pop("max_length", self.max_input_tokens)
         pad_prompt_tokens = tokenization_kwargs.pop(
             "pad_prompt_tokens", self.pad_prompt_tokens
@@ -374,7 +378,7 @@ class TokenizeParams:
 
         if truncation := tokenization_kwargs.pop("truncation", None):
             if truncation in (True, "longest_first"):
-                truncate_prompt_tokens = max_length
+                truncate_prompt_tokens = max_length if has_max_length else -1
             elif truncation in (False, "do_not_truncate"):
                 truncate_prompt_tokens = None
             else:
