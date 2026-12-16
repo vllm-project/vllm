@@ -401,10 +401,6 @@ class OfflineInferenceMixin:
         seq_lora_requests = self._lora_request_to_seq(lora_request, len(seq_convs))
         seq_priority = self._priority_to_seq(priority, len(seq_convs))
 
-        config = self.renderer.chat_template_config
-        chat_template_content_format = config.resolve_content_format(
-            chat_template_content_format
-        )
         chat_params = self.renderer.resolve_chat_params(
             ChatParams(
                 chat_template=chat_template,

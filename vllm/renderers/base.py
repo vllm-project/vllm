@@ -650,10 +650,8 @@ class BaseRenderer(ABC, Generic[_T]):
             chat_params = replace(
                 chat_params,
                 chat_template=chat_params.chat_template or config.chat_template,
-                chat_template_content_format=(
-                    config.chat_template_content_format
-                    if chat_params.chat_template_content_format == "auto"
-                    else chat_params.chat_template_content_format
+                chat_template_content_format=config.resolve_content_format(
+                    chat_params.chat_template_content_format
                 ),
             )
         if template_kwargs:

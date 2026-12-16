@@ -403,6 +403,12 @@ class TestResolveChatParamsContentFormat:
         )
         assert resolved.chat_template_content_format == explicit
 
+    def test_invalid_request_format_rejected(self, make_renderer) -> None:
+        renderer = make_renderer()
+        params = _make_chat_params(chat_template_content_format="invalid")
+        with pytest.raises(ValueError, match="chat_template_content_format"):
+            _call_resolve(renderer, params)
+
     def test_auto_without_config_stays_auto(self, make_renderer) -> None:
         renderer = make_renderer()
         resolved = _call_resolve(
