@@ -15,6 +15,7 @@ import pytest
 import torch
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.data.moriio as moriio_mod
+import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
     DataTransport,
 )
@@ -271,7 +272,6 @@ def test_post_read_checks_each_remote_index_before_preparation(index):
 
 
 def _poll_nixl_reads(nixl: MagicMock, *peer_metadata: bytes):
-    nixl.check_xfer_state.return_value = "DONE"
     session = ConsumerSession(
         addr=("host", 1234),
         zmq_conn=MagicMock(),
@@ -289,7 +289,7 @@ def _poll_nixl_reads(nixl: MagicMock, *peer_metadata: bytes):
             mem_descriptor=serialize_region_layout((0, 1, 64, 0)),
         )
         session.poll([msgspec.msgpack.encode(ack)], time.monotonic())
-    return session.take_results()
+    return session
 
 
 @pytest.mark.parametrize(
@@ -304,18 +304,44 @@ def test_failed_nixl_read_releases_only_prepared_handles(prepare, submit, releas
     nixl = _make_nixl_mock()
     nixl.make_prepped_xfer.side_effect = prepare
     nixl.transfer.side_effect = submit
+    nixl.check_xfer_state.return_value = "DONE"
 
-    results = _poll_nixl_reads(nixl, b"meta", b"meta")
+    results = _poll_nixl_reads(nixl, b"meta", b"meta").take_results()
     assert results.tombstoned == {"0"}
     assert results.completed == {"1"}
     assert nixl.release_xfer_handle.call_args_list == released
 
 
+@pytest.mark.parametrize("failure", [RuntimeError("submit"), "ERR"])
+def test_partial_nixl_read_keeps_blocks_until_completion(failure):
+    nixl = _make_nixl_mock()
+    nixl.make_prepped_xfer.return_value = 1
+    nixl.transfer.side_effect = [failure]
+    session = _poll_nixl_reads(nixl, b"meta")
+    results = session.take_results()
+    assert results.quarantined == {"0"}
+    assert not results.tombstoned and not results.completed and not results.settled
+
+    now = time.monotonic() + 1000
+    nixl.check_xfer_state.side_effect = [RuntimeError("busy"), "PROC", "DONE"]
+    for _ in range(2):
+        session.poll([], now)
+        assert not session.take_results().settled
+        nixl.release_xfer_handle.assert_not_called()
+
+    session.poll([], now)
+    results = session.take_results()
+    assert results.settled == [("0", [0])]
+    assert not results.completed
+    nixl.release_xfer_handle.assert_called_once_with(1)
+
+
 def test_failed_nixl_reregistration_forgets_removed_peer():
     nixl = _make_nixl_mock(prep_side_effect=[77, 88, 99])
     nixl.add_remote_agent.side_effect = ["agent", RuntimeError(), "agent"]
+    nixl.check_xfer_state.return_value = "DONE"
 
-    results = _poll_nixl_reads(nixl, b"old", b"new", b"old")
+    results = _poll_nixl_reads(nixl, b"old", b"new", b"old").take_results()
     assert results.tombstoned == {"1"}
     assert results.completed == {"0", "2"}
 
@@ -333,6 +359,25 @@ def test_deregister_swallows_exceptions():
     t = _make_transport()
     t._nixl.deregister_memory.side_effect = RuntimeError("already gone")
     t.deregister()  # must not raise
+
+
+def test_nixl_deregister_keeps_region_while_failed_read_is_pending():
+    nixl = _make_nixl_mock()
+    nixl.transfer.return_value = "ERR"
+    transport = _make_transport(nixl)
+    peer = transport.add_remote_peer(b"meta", serialize_region_layout((0, 1, 64, 0)))
+    handle = transport.post_read([0], peer, [0], notif_msg=b"sid")
+
+    transport.deregister()
+    assert transport.region_in_use()
+    nixl.deregister_memory.assert_not_called()
+    nixl.release_xfer_handle.assert_not_called()
+
+    nixl.check_xfer_state.return_value = "DONE"
+    transport.deregister()
+    assert not transport.region_in_use()
+    nixl.release_xfer_handle.assert_called_once_with(handle)
+    nixl.deregister_memory.assert_called_once()
 
 
 # ── MoRIIODataTransport ───────────────────────────────────────────────────────
@@ -462,6 +507,7 @@ def fake_mori(monkeypatch) -> _FakeMori:
     fake = _FakeMori()
     # Unsettled transports live for the whole process; keep them per test.
     monkeypatch.setattr(moriio_mod, "_UNSETTLED", [])
+    monkeypatch.setattr(sched_mod, "_UNSETTLED", [])
     monkeypatch.setattr(
         moriio_mod,
         "mori_io",
@@ -710,7 +756,6 @@ def test_scheduler_builds_moriio_transport_from_extra_config(fake_mori, monkeypa
     """ec_transport=moriio must reach the scheduler's data plane."""
     import uuid
 
-    import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
     from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
     from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
         ECSharedRegion,
@@ -743,7 +788,6 @@ def test_scheduler_builds_moriio_transport_from_extra_config(fake_mori, monkeypa
 
 
 def _moriio_scheduler(monkeypatch, region):
-    import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
     from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
     from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import (
         ECCPUScheduler,
@@ -777,6 +821,7 @@ def test_scheduler_shutdown_unmaps_region_once_reads_settle(fake_mori, monkeypat
     s.shutdown()
     assert region._mmap_obj is None
     assert moriio_mod._UNSETTLED == []
+    assert sched_mod._UNSETTLED == []
 
 
 def test_scheduler_shutdown_keeps_unsettled_read_target_alive(fake_mori, monkeypatch):
@@ -830,12 +875,14 @@ def test_scheduler_shutdown_keeps_unsettled_read_target_alive(fake_mori, monkeyp
         assert transport() is not None and status() is not None
         (kept,) = moriio_mod._UNSETTLED
         assert kept is transport()
+        assert sched_mod._UNSETTLED[0][1] is region.blocks
         assert region._mmap_obj is not None and not region._mmap_obj.closed
         assert region.blocks[2].eq(7).all()  # still readable, not unmapped
         # Only the file name is gone.
         assert not os.path.exists(path)
     finally:
         # Let the test process release what a real one would keep until exit.
+        sched_mod._UNSETTLED.clear()
         moriio_mod._UNSETTLED.clear()
         fake_mori.sessions.clear()  # the fake's sessions hold views of the region
         fake_mori.tensors.clear()

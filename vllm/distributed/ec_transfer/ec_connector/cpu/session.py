@@ -197,8 +197,13 @@ class ConsumerXfer:
             self.mm_hash,
             state,
         )
-        self.data.release_xfer_handle(self.transfer_handle)
+        handle = self.transfer_handle
+        self.data.release_xfer_handle(handle)
         self.transfer_handle = None
+        if self.data.xfer_in_flight(handle):
+            self._released_handle = handle
+            self.quarantine(now)
+            return XferState.QUARANTINED
         return XferState.READ_FAILED
 
     def quarantine(self, now: float) -> None:

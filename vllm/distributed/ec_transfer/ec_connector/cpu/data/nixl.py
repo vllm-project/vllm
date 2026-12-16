@@ -49,6 +49,7 @@ class NixlDataTransport(DataTransport):
             )
         # Keep the descriptor count with the handle for the same registration.
         self._peer_handles: dict[str, tuple[int, int]] = {}
+        self._failed_reads: set[Any] = set()
         # None until the local region is registered, so deregister() is safe on
         # a transport whose registration failed part-way.
         self._reg_descs: Any = None
@@ -145,26 +146,51 @@ class NixlDataTransport(DataTransport):
             notif_msg=notif_msg,
         )
         try:
-            self._nixl.transfer(handle)
+            state = self._nixl.transfer(handle)
         except Exception:
-            self.release_xfer_handle(handle)
-            raise
+            logger.exception("EC: NIXL READ submission failed")
+            state = "ERR"
+        if state == "ERR":
+            # A partial submission can still write to the destination.
+            self._failed_reads.add(handle)
         return handle
 
     def get_new_notifs(self) -> dict[str, list[bytes]]:
         return self._nixl.get_new_notifs()
 
     def check_xfer_state(self, handle: Any) -> str:
+        if handle in self._failed_reads:
+            return "ERR"
         return self._nixl.check_xfer_state(handle)
 
     def release_xfer_handle(self, handle: Any) -> None:
+        if handle in self._failed_reads:
+            return
         try:
             self._nixl.release_xfer_handle(handle)
         except Exception:
             logger.warning("EC: release_xfer_handle failed", exc_info=True)
 
+    def xfer_in_flight(self, handle: Any) -> bool:
+        if handle not in self._failed_reads:
+            return False
+        try:
+            if self._nixl.check_xfer_state(handle) != "DONE":
+                return True
+        except Exception:
+            return True
+        self._failed_reads.remove(handle)
+        self.release_xfer_handle(handle)
+        return False
+
+    def region_in_use(self) -> bool:
+        return bool(self._failed_reads)
+
     def deregister(self) -> None:
         if self._reg_descs is None:
+            return
+        if any(self.xfer_in_flight(h) for h in tuple(self._failed_reads)):
+            logger.warning("EC: keeping the NIXL region mapped for unsettled READs")
             return
         try:
             self._nixl.deregister_memory(self._reg_descs)

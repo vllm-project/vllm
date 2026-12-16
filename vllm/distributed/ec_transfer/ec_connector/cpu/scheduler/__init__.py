@@ -50,6 +50,9 @@ logger = init_logger(__name__)
 # Total remote wait budget per request item, including all retries.
 _ADMIT_DEFER_TIMEOUT_S = 60.0
 
+# A transport registered by address alone does not own its backing memory.
+_UNSETTLED: list[tuple["DataTransport", torch.Tensor]] = []
+
 
 class _RemoteUnavailable(Exception):
     """An item cannot be fetched within its request's remote wait budget."""
@@ -1374,10 +1377,10 @@ class ECCPUScheduler:
                 self._data.deregister()
             except Exception:
                 logger.debug("ec: deregister failed", exc_info=True)
-            # A transfer it could not cancel may still write into the region;
-            # the transport keeps itself alive, shutdown() keeps the mapping.
             try:
                 self._region_in_use = self._data.region_in_use()
+                if self._region_in_use:
+                    _UNSETTLED.append((self._data, self._region.blocks))
             except Exception:
                 logger.debug("ec: region_in_use check failed", exc_info=True)
             self._data = None
