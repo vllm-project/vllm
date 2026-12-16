@@ -63,6 +63,24 @@ pub struct GenerateRequest {
     pub reasoning_ended: Option<bool>,
     /// Optional LoRA adapter request applied to this generation.
     pub lora_request: Option<LoraRequest>,
+    /// Stop strings that the text layer above matches on the decoded output.
+    ///
+    /// [`crate::EngineCoreLlm`] ignores them: the text layer aborts the request
+    /// on a match. A remote [`crate::Llm`] forwards them, so that the remote
+    /// server, which decodes with the same tokenizer, ends the request itself
+    /// on the same token instead of having the request cancelled.
+    pub stop_strings: Option<StopStrings>,
+}
+
+/// Nonempty stop strings, with the decode option their matching depends on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StopStrings {
+    /// The strings to stop at.
+    pub strings: Vec<String>,
+    /// Whether special tokens are left out of the decoded text that is matched.
+    /// `None` leaves it to the default: the model's generation config, else
+    /// `true`.
+    pub skip_special_tokens: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -95,6 +113,8 @@ impl GenerateRequest {
             reasoning_parser_kwargs,
             reasoning_ended,
             lora_request,
+            // Matched by the text layer above, which aborts the request on a match.
+            stop_strings: _,
         } = self;
 
         let external_request_id = request_id;
@@ -214,6 +234,7 @@ mod tests {
             }),
             reasoning_ended: None,
             lora_request: None,
+            stop_strings: None,
         }
     }
 
