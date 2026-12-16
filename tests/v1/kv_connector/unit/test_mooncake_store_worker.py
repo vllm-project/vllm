@@ -6971,7 +6971,7 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
                         "intermediate_size": 128,
                         "num_hidden_layers": 2,
                         "num_attention_heads": 8,
-                        "num_key_value_heads": 8,
+                        "num_key_value_heads": 2,
                         "vocab_size": 256,
                         "max_position_embeddings": 65536,
                     }
@@ -7022,7 +7022,10 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
             )
         else:
             gqa = AttentionSpec(
-                block_size=128, num_kv_heads=8 // tp, head_size=8, dtype=torch.uint8
+                block_size=128,
+                num_kv_heads=max(1, 2 // tp),
+                head_size=8,
+                dtype=torch.uint8,
             )
             groups_to_store = [
                 make_kv_cache_group_from_specs(
@@ -7151,7 +7154,7 @@ def test_hybrid_mla_disagg_keys_and_put_ownership(
     for rejected in ({"window_sharded": True}, {"mixed_full": True}):
         with pytest.raises(ValueError, match="PCP > 1"):
             mla_store_worker_factory(1, dcp, dcp, 0, **rejected)
-    gqa_topologies = [(2, 4), (2, 2)] if dcp == 4 else [(2, 4), (4, 2)]
+    gqa_topologies = [(2, 4), (4, 2)] if dcp == 4 else [(4, 4), (8, 2)]
     for tp, pcp in gqa_topologies:
         gqa_ranks = [
             mla_store_worker_factory(tp, pcp, dcp, rank, mla=False)
