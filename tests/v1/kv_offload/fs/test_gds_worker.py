@@ -127,6 +127,7 @@ def mapper(tmp_path) -> FileMapper:
         rank=0,
         dtype="float16",
         kv_identity="test",
+        kv_cache_layout="LBNHC",
     )
 
 

@@ -55,6 +55,7 @@ def _file_mapper(
         rank=rank,
         dtype="float16",
         kv_identity="test",
+        kv_cache_layout="LBNHC",
     )
 
 
