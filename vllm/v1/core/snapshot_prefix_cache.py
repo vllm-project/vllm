@@ -825,9 +825,9 @@ class SnapshotIndex:
         blocks: list[list[KVCacheBlock]] = [[] for _ in self.block_sizes]
         for gid in self.kv_group_ids:
             bs = self.block_sizes[gid]
-            first = start // bs
-            delta = list(tables[gid][first : cdiv(end, bs)])
-            if len(delta) != cdiv(end, bs) - first:
+            first, stop = start // bs, cdiv(end, bs)
+            delta = list(tables[gid][first:stop])
+            if len(delta) != stop - first:
                 return None
             for k, b in enumerate(delta, first):
                 if b.is_null or b.block_hash is None:
@@ -1035,7 +1035,8 @@ class SnapshotIndex:
         stack = [node]
         while stack:
             n = stack.pop()
-            stack.extend([self.nodes[key] for key in n.children])
+            if n.children:
+                stack.extend([self.nodes[key] for key in n.children])
             moved += self._delete(n)
         node.children.clear()
         parent = node.parent
@@ -1280,6 +1281,10 @@ class SnapshotBlockPool(BlockPool):
         block: KVCacheBlock,
         num_tokens: int | None,
     ) -> None:
+        # Only Mamba groups' new keys are states to commit (`pending_states`).
+        if not self.index.pending_group_ids:
+            super()._insert_block_hash(block_hash_with_group_id, block, num_tokens)
+            return
         gid = get_group_id(block_hash_with_group_id)
         new = (
             gid in self.index.pending_group_ids
