@@ -93,6 +93,8 @@ def _vllm_config(
     conv_cache_dtype="auto",
     ubatching=False,
     adaptive_verification=False,
+    stochastic_rounding=False,
+    philox_rounds=0,
 ) -> SimpleNamespace:
     """The fields `validate_gdp_replay` reads."""
     text_config = SimpleNamespace(
@@ -125,6 +127,10 @@ def _vllm_config(
         num_speculative_tokens=num_spec,
         kv_transfer_config=(
             SimpleNamespace(is_kv_transfer_instance=True) if kv_transfer else None
+        ),
+        mamba_config=SimpleNamespace(
+            enable_stochastic_rounding=stochastic_rounding,
+            stochastic_rounding_philox_rounds=philox_rounds,
         ),
     )
 
@@ -160,6 +166,21 @@ def test_validator_accepts_a_supported_config(sm100, prefix_caching):
 def test_validator_rejects_what_the_op_cannot_run(sm100, overrides, match):
     with pytest.raises(ValueError, match=match):
         validate_gdp_replay(_vllm_config(**overrides))
+
+
+@pytest.mark.parametrize(
+    "overrides,warns",
+    [({}, False), ({"stochastic_rounding": True}, True), ({"philox_rounds": 5}, True)],
+)
+def test_validator_warns_about_the_rounding_options_replay_ignores(
+    sm100, caplog_vllm, disable_log_dedup, overrides, warns
+):
+    """Replay always rounds with a shared seed, so the Mamba options that pick
+    the rounding are accepted but do not apply."""
+    validate_gdp_replay(_vllm_config(**overrides))
+    assert (
+        "rounds its FP16 or BF16 checkpoint with a shared seed" in caplog_vllm.text
+    ) is warns
 
 
 @pytest.mark.parametrize(

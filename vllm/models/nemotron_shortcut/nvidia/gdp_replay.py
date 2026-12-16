@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -46,9 +47,16 @@ from vllm.v1.worker.mamba_utils import PrefixCachePublish, _memcpy_u64_tiled
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
+logger = init_logger(__name__)
+
 # The op's default flush threshold: a step with hist_len >= FLUSH_MIN folds
 # the history into the checkpoint.
 FLUSH_MIN = 9
+
+# The checkpoint fold's rounding: shared-seed (SS) stochastic rounding, with one
+# fresh seed per step and layer (`GdpReplayTrackers.seed`). It does not follow
+# --enable-mamba-cache-stochastic-rounding or --mamba-cache-philox-rounds.
+GDP_REPLAY_ROUNDING = "shared_value"
 
 # Rows per program of the after-sampling commit.
 _COMMIT_BLOCK = 128
@@ -1174,7 +1182,8 @@ class GdpReplayTrackers:
 
 
 def validate_gdp_replay(vllm_config: VllmConfig) -> None:
-    """Reject configurations FlashInfer's `gdp_conv_replay` cannot run."""
+    """Reject configurations FlashInfer's `gdp_conv_replay` cannot run, and
+    warn about the Mamba rounding options it ignores."""
     model_config = vllm_config.model_config
     cache_config = vllm_config.cache_config
     parallel_config = vllm_config.parallel_config
@@ -1234,4 +1243,15 @@ def validate_gdp_replay(vllm_config: VllmConfig) -> None:
         raise ValueError(
             "GDP replay does not support KV connectors (P/D disaggregation, "
             "KV cache offload) yet"
+        )
+    mamba_config = vllm_config.mamba_config
+    if (
+        mamba_config.enable_stochastic_rounding
+        or mamba_config.stochastic_rounding_philox_rounds
+    ):
+        logger.warning_once(
+            "GDP replay rounds its FP16 or BF16 checkpoint with a shared seed "
+            "per step; --enable-mamba-cache-stochastic-rounding and "
+            "--mamba-cache-philox-rounds do not apply to it.",
+            scope="global",
         )

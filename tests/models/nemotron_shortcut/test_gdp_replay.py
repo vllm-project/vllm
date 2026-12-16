@@ -131,6 +131,7 @@ class _FakeOp:
         self.calls.append((args, kwargs))
         x, out_rows = args[0], args[10]
         # The norm's gate is the leading columns of the rows x comes from.
+        assert kwargs["stochastic_rounding"] == "shared_value"
         z, _, eps = kwargs["gated_norm"]
         assert z.shape == (x.size(0), HEADS * 64) and z.stride() == x.stride()
         assert x.data_ptr() - z.data_ptr() == HEADS * 64 * x.element_size()
@@ -167,9 +168,17 @@ def _op_without_lower_bound(*args, hist_bank=None):
     """An op without the `lower_bound` keyword."""
 
 
+def _op_without_stochastic_rounding(*args, lower_bound=None, hist_bank=None):
+    """An op without the `stochastic_rounding` keyword."""
+
+
 @pytest.mark.parametrize(
     "op, missing",
-    [(_flashinfer_gdp_conv_replay, False), (_op_without_lower_bound, True)],
+    [
+        (_flashinfer_gdp_conv_replay, False),
+        (_op_without_lower_bound, True),
+        (_op_without_stochastic_rounding, True),
+    ],
 )
 def test_start_up_needs_flashinfers_gdp_conv_replay_api(monkeypatch, op, missing):
     """A FlashInfer build whose op lacks the keywords the layer passes fails

@@ -84,6 +84,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from .gdp_replay import (
     FLUSH_MIN,
+    GDP_REPLAY_ROUNDING,
     GdpReplayStep,
     GdpReplayTrackers,
 )
@@ -246,7 +247,11 @@ _GDP_KERNELS = (
     ("flashinfer.cake_gdp", "cake_gated_delta_product_mtp", ()),
 )
 _GDP_REPLAY_KERNELS = (
-    ("flashinfer.gdp_conv_replay_decode", "gdp_conv_replay", ("lower_bound",)),
+    (
+        "flashinfer.gdp_conv_replay_decode",
+        "gdp_conv_replay",
+        ("lower_bound", "stochastic_rounding"),
+    ),
     ("flashinfer.gdp_conv_replay_decode", "gdp_gated_rmsnorm", ()),
 )
 
@@ -1090,6 +1095,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             step.valid_len,
             trackers.seed(self.gdp_replay_layer),
             scale=self.key_head_dim**-0.5,
+            # Named, not left to follow the seed: a missing seed raises instead
+            # of rounding to nearest.
+            stochastic_rounding=GDP_REPLAY_ROUNDING,
             # The commit rule in GdpReplayTrackers assumes this threshold.
             flush_min=FLUSH_MIN,
             # The op's tuned default, within about 1 FP16 ulp of exact SiLU.
