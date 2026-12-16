@@ -34,7 +34,7 @@ ROWS = sum(new for _, new in REQUESTS)
 @pytest.fixture(autouse=True)
 def _aiter(monkeypatch):
     from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import mqa_logits_module
+    from vllm.v1.attention.ops.rocm_aiter_indexer import mqa_logits_module
     from vllm.v1.worker.workspace import (
         init_workspace_manager,
         is_workspace_manager_initialized,
@@ -51,7 +51,7 @@ def _cache(ratio: int):
     """Queries, weights, a paged K cache, its block tables and key counts."""
     from aiter import dtypes
 
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    from vllm.v1.attention.ops.rocm_aiter_indexer import (
         indexer_k_quant_and_cache_triton,
     )
 
@@ -119,7 +119,7 @@ def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
         DeepseekV32IndexerMetadata,
         DeepseekV32IndexerPrefillMetadata,
     )
-    from vllm.v1.attention.ops import rocm_aiter_mla_sparse
+    from vllm.v1.attention.ops import rocm_aiter_indexer
 
     ratio, q, weights, kv, _, _ = cache
     indices = None if tokens is None else torch.from_numpy(tokens).cuda()
@@ -141,9 +141,9 @@ def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
         no_compile_layers={PREFIX: SimpleNamespace(gather_shardq_topk=True)},
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
-    monkeypatch.setattr(rocm_aiter_mla_sparse, "get_forward_context", lambda: context)
+    monkeypatch.setattr(rocm_aiter_indexer, "get_forward_context", lambda: context)
     out = torch.full((ROWS, TOPK), -7, dtype=torch.int32, device="cuda")
-    rocm_aiter_mla_sparse.rocm_aiter_sparse_attn_indexer(
+    rocm_aiter_indexer.rocm_aiter_sparse_attn_indexer(
         torch.empty(ROWS, 1, device="cuda"),
         PREFIX,
         kv,
@@ -168,7 +168,7 @@ def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
 
 @pytest.mark.parametrize("world", [2, 4])
 def test_shardq_split_matches_replicated(monkeypatch, world):
-    from vllm.v1.attention.ops import rocm_aiter_mla_sparse
+    from vllm.v1.attention.ops import rocm_aiter_indexer
     from vllm.v1.attention.ops.shardq import ShardQSplit, zigzag_split
 
     def sets(t):
@@ -196,7 +196,7 @@ def test_shardq_split_matches_replicated(monkeypatch, world):
             return ref[len(gathered) - 1][torch.from_numpy(token_ids).cuda()]
 
         group = SimpleNamespace(rank_in_group=rank, all_gatherv=all_gatherv)
-        monkeypatch.setattr(rocm_aiter_mla_sparse, "get_tp_group", lambda g=group: g)
+        monkeypatch.setattr(rocm_aiter_indexer, "get_tp_group", lambda g=group: g)
         # Rows of other ranks hold junk, never the replicated selection.
         cand = torch.randint(0, 400, ref_cand.shape, dtype=torch.int32, device="cuda")
         outs = (

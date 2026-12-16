@@ -530,7 +530,7 @@ def test_indexer_k_store_roundtrips_through_rocm_gather(block_size, compress_rat
     from vllm.models.deepseek_v41.common.ops.indexer_k_store import (
         indexer_k_norm_rope_store,
     )
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    from vllm.v1.attention.ops.rocm_aiter_indexer import (
         cp_gather_indexer_k_quant_cache_triton,
     )
 

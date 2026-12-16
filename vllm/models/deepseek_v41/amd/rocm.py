@@ -27,6 +27,12 @@ from vllm.model_executor.layers.rocm_paged_mxfp4_indexer import (
     RocmSparseAttnIndexer,
     RocmSparseMQAIndexer,
 )
+from vllm.models.deepseek_v4.amd.inv_rope_wo_a import (
+    rocm_inv_rope_einsum,
+    rocm_inverse_rope_mxfp8_rows,
+    rocm_inverse_rope_rows_,
+    rocm_mxfp8_wo_a_bmm,
+)
 from vllm.models.deepseek_v4.amd.model import mxfp8_input
 from vllm.models.deepseek_v4.amd.rocm import (
     _plain_fp8_sparse_mla,
@@ -70,10 +76,6 @@ from vllm.v1.attention.backends.mla.sparse_swa import (
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     build_prefill_topk_ragged_indices,
     build_ragged_indices_from_dense,
-    rocm_inv_rope_einsum,
-    rocm_inverse_rope_mxfp8_rows,
-    rocm_inverse_rope_rows_,
-    rocm_mxfp8_wo_a_bmm,
     rocm_sparse_attn_decode,
     rocm_sparse_attn_prefill,
 )

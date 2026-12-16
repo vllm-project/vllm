@@ -42,9 +42,9 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
-from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-    _decode_logits_workspace,
-    _max_decode_logits_rows,
+from vllm.v1.attention.ops.rocm_aiter_indexer import (
+    decode_logits_workspace,
+    max_decode_logits_rows,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -200,9 +200,9 @@ def sparse_attn_indexer_kpool(
         # rocm_fp8_paged_mqa_logits is [B * next_n, max_pool_len] (or
         # [H, B * next_n, max_pool_len] on the stage1 fallback path). This
         # profiling branch returns before invoking the logits kernel itself.
-        decode_rows = _max_decode_logits_rows(hidden_states.shape[0])
+        decode_rows = max_decode_logits_rows(hidden_states.shape[0])
         if _ON_GFX942 or _ON_GFX950 or (_ON_RDNA and not _ON_GFX1151):
-            _decode_logits_workspace(decode_rows, max_pool_len)
+            decode_logits_workspace(decode_rows, max_pool_len)
         else:
             workspace_manager.get_simultaneous(
                 ((q_quant.shape[1], decode_rows, max_pool_len), torch.float32),
@@ -280,7 +280,7 @@ def sparse_attn_indexer_kpool(
         else:
             # standard: per-token fp8 quant + scatter (all tokens).
             assert scale_fmt is not None
-            from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+            from vllm.v1.attention.ops.rocm_aiter_indexer import (
                 indexer_k_quant_and_cache_triton,
             )
 
@@ -357,7 +357,7 @@ def sparse_attn_indexer_kpool(
             k_scale = k_scale_full[: chunk.total_seq_lens]
 
             if not chunk.skip_kv_gather:
-                from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+                from vllm.v1.attention.ops.rocm_aiter_indexer import (
                     cp_gather_indexer_k_quant_cache_triton,
                 )
 
@@ -386,9 +386,7 @@ def sparse_attn_indexer_kpool(
                 q_slice_cast = q_slice
                 k_quant_cast = k_quant
                 k_scale_cast = k_scale.view(torch.float32).squeeze(-1)
-            from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-                rocm_fp8_mqa_logits,
-            )
+            from vllm.v1.attention.ops.rocm_aiter_indexer import rocm_fp8_mqa_logits
 
             assert q_scale_slice is None
             logits = rocm_fp8_mqa_logits(
@@ -419,11 +417,11 @@ def sparse_attn_indexer_kpool(
                 compress_ratio=index_kpool,
                 num_rows=num_rows,
             ):
-                from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-                    _launch_aiter_top_k_per_row_prefill,
+                from vllm.v1.attention.ops.rocm_aiter_indexer import (
+                    launch_aiter_top_k_per_row_prefill,
                 )
 
-                _launch_aiter_top_k_per_row_prefill(
+                launch_aiter_top_k_per_row_prefill(
                     logits,
                     chunk.cu_seqlen_ks,
                     chunk.cu_seqlen_ke,
@@ -622,9 +620,7 @@ def sparse_attn_indexer_kpool(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
-        from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-            rocm_fp8_paged_mqa_logits,
-        )
+        from vllm.v1.attention.ops.rocm_aiter_indexer import rocm_fp8_paged_mqa_logits
 
         assert padded_q_scale is None
         logits = rocm_fp8_paged_mqa_logits(

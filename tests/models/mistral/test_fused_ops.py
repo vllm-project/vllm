@@ -42,7 +42,7 @@ if current_platform.is_rocm():
         fused_rope_ssmax_scaling_,
         fused_ssmax_scaling,
     )
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (  # noqa: E402
+    from vllm.v1.attention.ops.rocm_aiter_indexer import (  # noqa: E402
         indexer_k_quant_and_cache_triton,
     )
 else:
@@ -373,7 +373,7 @@ def _check_indexer_cache_readers(cache, k, slot_mapping, block_size: int):
     prefill gather returns them (dequantized ~= the bf16 K), and the paged MQA
     logits reference reading the cache in its layout scores them like the
     gathered keys."""
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    from vllm.v1.attention.ops.rocm_aiter_indexer import (
         FP8_DTYPE,
         cp_gather_indexer_k_quant_cache_triton,
         fp8_paged_mqa_logits_torch,
