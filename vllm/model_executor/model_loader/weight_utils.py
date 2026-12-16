@@ -11,7 +11,6 @@ import inspect
 import json
 import os
 import random
-import sys
 import tempfile
 import threading
 import time
@@ -864,12 +863,30 @@ def _local_snapshot_dirs(model_name_or_path: str, cache_dir: str | None) -> list
     return [path for path in snapshots.iterdir() if path.is_dir()]
 
 
+def _release_page_cache(paths: Iterable[str | Path]) -> int:
+    """Advise the kernel to drop each file from the OS page cache with
+    `posix_fadvise(POSIX_FADV_DONTNEED)` and return the total size in bytes of
+    the files advised. A file that cannot be opened or advised is logged and
+    skipped. Callers check that `os.posix_fadvise` exists."""
+    released_bytes = 0
+    for path in paths:
+        try:
+            with open(path, "rb") as file:
+                os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                released_bytes += os.fstat(file.fileno()).st_size
+        except OSError as exc:
+            logger.warning(
+                "Could not release checkpoint page cache for %s: %s", path, exc
+            )
+    return released_bytes
+
+
 def drop_checkpoint_cache(
     model_name_or_path: str,
     revision: str | None = None,
     cache_dir: str | None = None,
 ) -> None:
-    if sys.platform != "linux":
+    if not hasattr(os, "posix_fadvise"):
         return
     checkpoint_dirs: list[Path] = []
     if os.path.isdir(model_name_or_path):
@@ -895,7 +912,6 @@ def drop_checkpoint_cache(
         )
         return
     for checkpoint_dir in checkpoint_dirs:
-        dropped_bytes = 0
         paths = set(checkpoint_dir.glob("*.safetensors"))
         # The index may list shards in a subdirectory, like tensors/.
         try:
@@ -908,16 +924,7 @@ def drop_checkpoint_cache(
             )
             index_files = None
         paths.update(Path(f) for f in index_files or () if os.path.isfile(f))
-        for path in paths:
-            try:
-                with path.open("rb") as file:
-                    os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-            except OSError as exc:
-                logger.warning(
-                    "Could not release checkpoint page cache for %s: %s", path, exc
-                )
-            else:
-                dropped_bytes += path.stat().st_size
+        dropped_bytes = _release_page_cache(paths)
         logger.info(
             "Released %.2f GiB of checkpoint page cache in %s",
             dropped_bytes / 1024**3,
@@ -980,6 +987,43 @@ def _prefetch_checkpoint(
     with open(file_path, "rb") as f:
         while f.read(block_size):
             pass
+
+
+# Local checkpoint files read by weight loaders in this process, kept until
+# release_checkpoint_page_cache drops them from the page cache.
+_checkpoint_files: dict[str, None] = {}
+
+
+def record_checkpoint_files(files: list[str]) -> None:
+    """Remember checkpoint files for release_checkpoint_page_cache."""
+    _checkpoint_files.update(dict.fromkeys(files))
+
+
+def release_checkpoint_page_cache() -> None:
+    """Advise the kernel to drop every recorded checkpoint file from the OS
+    page cache, then forget the files.
+
+    The worker calls this once all its models are loaded, since a speculative
+    drafter such as MTP reads the same files as the target model, and again
+    after a weight reload from disk.
+    `POSIX_FADV_DONTNEED` frees clean, unmapped pages immediately and leaves
+    dirty or mapped pages alone, so calling it while another process is still
+    reading one of the files is safe: that reader re-reads from disk. Files
+    that cannot be opened are logged and skipped. No-op on platforms without
+    `posix_fadvise`.
+    """
+    files = list(_checkpoint_files)
+    _checkpoint_files.clear()
+    if not files or not hasattr(os, "posix_fadvise"):
+        return
+    start = time.perf_counter()
+    released_bytes = _release_page_cache(files)
+    logger.info(
+        "Released %.2f GiB of checkpoint page cache from %d files in %.2f seconds",
+        released_bytes / 1024**3,
+        len(files),
+        time.perf_counter() - start,
+    )
 
 
 def _prefetch_all_checkpoints(
@@ -1082,7 +1126,7 @@ def safetensors_weights_iterator(
     sorted_files = sorted(hf_weights_files, key=_natural_sort_key)
 
     fs_type = _get_fs_type(sorted_files)
-    is_net_fs = fs_type in ("nfs", "nfs4", "lustre")
+    is_net_fs = fs_type in ("nfs", "nfs4", "lustre", "wekafs")
     total_bytes = _get_checkpoints_size_bytes(sorted_files)
     avail_bytes = get_available_memory()
     ram_threshold_pct = 90
@@ -1114,14 +1158,14 @@ def safetensors_weights_iterator(
         elif not is_net_fs and fits_in_ram:
             logger.info_once(
                 "Auto-prefetch is disabled because the filesystem (%s) is not a "
-                "recognized network FS (NFS/Lustre). If you want to force "
+                "recognized network FS (NFS/Lustre/WekaFS). If you want to force "
                 "prefetching, start vLLM with --safetensors-load-strategy=prefetch.",
                 fs_name,
             )
         elif not is_net_fs and not fits_in_ram:
             logger.info_once(
                 "Auto-prefetch is disabled because the filesystem (%s) is not a "
-                "recognized network FS (NFS/Lustre) and the checkpoint size "
+                "recognized network FS (NFS/Lustre/WekaFS) and the checkpoint size "
                 "(%.2f GiB) exceeds %d%% of available RAM (%.2f GiB).",
                 fs_name,
                 total_bytes / 1024**3,
@@ -1636,17 +1680,23 @@ def sharded_weight_loader(shard_axis: int) -> LoaderFunction:
     return loader
 
 
-def composed_weight_loader(
+def transformed_weight_loader(
     loader: LoaderFunction, fn: Callable[[torch.Tensor], torch.Tensor]
 ) -> LoaderFunction:
-    """Create a weight loader that post-processes the weights after loading"""
+    """Create a weight loader that applies `fn` to the incoming weight, then loads it.
 
-    def composed_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-        loader(param, loaded_weight)
-        param.data.copy_(fn(param))
-        return
+    `fn` must commute with `loader`'s sharding and keep NaN as NaN, so sparse
+    checkpoint patches keep their markers. It runs in the param's dtype and device.
+    """
+    # Sparse patches mark unchanged elements with NaN.
+    if not torch.isnan(fn(torch.full((1,), float("nan"), device="cpu"))).all():
+        raise ValueError("transformed_weight_loader: fn must keep NaN as NaN")
 
-    return composed_loader
+    def transformed_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+        loaded_weight = loaded_weight.to(param.device).to(param.dtype)
+        return loader(param, fn(loaded_weight))
+
+    return transformed_loader
 
 
 # E8M0 byte 120 encodes 2**-7: with packed FP4 (|x| <= 6) or full-range FP8
