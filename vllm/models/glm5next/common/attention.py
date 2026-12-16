@@ -642,7 +642,9 @@ class Glm5NextMLAAttention(nn.Module):
             prefix,
             skip_topk=False,
             fuse_qkv_rmsnorm=True,
-            shardq_eligible=shardq_eligible,
+            # On ROCm only the indexer splits; it gathers the top-k back into
+            # token order, which full ShardQ attention does not read.
+            shardq_eligible=shardq_eligible and not current_platform.is_rocm(),
         )
 
     def forward(
