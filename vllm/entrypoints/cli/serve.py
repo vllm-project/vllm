@@ -208,6 +208,7 @@ def _supports_direct_launch(args: argparse.Namespace, config: VllmConfig) -> boo
     parallel = config.parallel_config
     return (
         envs.VLLM_USE_RUST_FRONTEND is True
+        and config.shutdown_timeout == 0
         and parallel.nnodes == 1
         and parallel.node_rank == 0
         and parallel.data_parallel_size == parallel.data_parallel_size_local == 1

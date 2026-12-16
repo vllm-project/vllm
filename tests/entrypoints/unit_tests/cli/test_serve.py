@@ -150,9 +150,16 @@ else:
         ([], None),
         ([], "0"),
         ([], "auto"),
+        (["--shutdown-timeout", "1"], "1"),
         (["--data-parallel-size", "2", "--data-parallel-size-local", "1"], "1"),
     ],
-    ids=["default-headless", "python-headless", "auto-headless", "ineligible-engine"],
+    ids=[
+        "default-headless",
+        "python-headless",
+        "auto-headless",
+        "graceful-shutdown",
+        "ineligible-engine",
+    ],
 )
 def test_headless_uses_manager_without_direct_launch(
     monkeypatch, local_model, argv, frontend_env
