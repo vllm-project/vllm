@@ -1755,4 +1755,10 @@ def test_lru_cache_worker_adapter_manager_load_timings(
     # adapter-1 is still in the CPU cache: activation only.
     manager.add_adapter(request(1))
     assert transitions() == [("adapter-1", "activate")]
+
+    manager.pin_adapter(2)
+    assert transitions() == [("adapter-2", "activate")]
+
+    manager.pin_adapter(1)
+    assert transitions() == []
     assert manager.drain_load_timings() == []
