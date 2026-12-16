@@ -1571,7 +1571,8 @@ class SparseSlidingWindowManager(_TailBackedSlidingWindowManager):
         cls, params: _TailBackedSlidingWindowManager.Params, block_size: int
     ) -> int:
         # Resend, extension, and shared-prefix boundaries.
-        return 3 * cdiv(params.sliding_window - 1, block_size)
+        num_retained_tokens = params.sliding_window - 1 + params.extra_retained_tokens
+        return 3 * cdiv(num_retained_tokens, block_size)
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
