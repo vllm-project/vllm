@@ -95,7 +95,8 @@ def test_offloaded_weight_repacked_as_view_keeps_storage(monkeypatch, disable_uv
     """A repack that returns a view of the weight (FP8 Marlin's transpose) is
     not copied again: it stays in the UVA storage, or with plain CPU offload
     on the GPU until `device_loading_context` exits, for the next repack."""
-    monkeypatch.setattr(envs, "VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", disable_uva)
+    monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", str(int(disable_uva)))
+    envs.disable_envs_cache()
     offloader = UVAOffloader(cpu_offload_max_bytes=1 << 30)
     layer = nn.Linear(16, 4, bias=False, device="cuda")
     offloader.wrap_modules(iter([layer]))
