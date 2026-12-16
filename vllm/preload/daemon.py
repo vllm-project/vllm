@@ -133,6 +133,7 @@ from vllm.preload.protocol import (
     ensure_private_socket_dir,
     get_current_device_uuid,
     get_socket_path,
+    hash_rope_parameters,
     verify_peer_is_owner,
 )
 from vllm.preload.transport import SeedConfig
@@ -242,6 +243,7 @@ class WeightCacheDaemon:
             extra_seedables=self.warmup_caches,
         )
         self.cache_key = self.model_share.cache_key
+        self.loaded_rope_parameters_hash: str | None = None
         self.d2d = self.model_share.transport
 
     def warmup(self) -> None:
@@ -272,6 +274,7 @@ class WeightCacheDaemon:
             ensure_model_parallel_initialized(self.tp_size, self.pp_size)
             with single_pp_stage() if self.is_draft else contextlib.nullcontext():
                 self.model = self.get_model()
+        self.loaded_rope_parameters_hash = hash_rope_parameters(self.model_config)
         # Loading and post-processing leave freed transients in the caching
         # allocator; return them so engines sharing the GPU can use them.
         gc.collect()
@@ -543,6 +546,13 @@ class WeightCacheDaemon:
             send_msg(conn, {"status": "error", "message": "Missing cache_key"})
             return
         mismatched = self.cache_key.mismatched_fields(client_key)
+        if (
+            request.get("is_reload")
+            and mismatched == ["rope_parameters_hash"]
+            and self.loaded_rope_parameters_hash is not None
+            and client_key.rope_parameters_hash == self.loaded_rope_parameters_hash
+        ):
+            mismatched = []
         if mismatched:
             logger.warning("WeightCacheKey mismatch on fields: %s", mismatched)
             send_msg(conn, {"status": "mismatch", "fields": mismatched})
@@ -610,6 +620,28 @@ def _run_daemon(
     # Spawned daemons start with logging unconfigured, like engine workers.
     if logging_config := getattr(vllm_config, "logging_config", None):
         configure_logging(logging_config)
+    if (
+        weight_cache_backend == "host_shm"
+        and os.name == "posix"
+        and (seed_config is None or seed_config.listen is None)
+        and not torch.cuda.is_initialized()
+    ):
+        from vllm.preload.host_shm_server import run_host_shm_gpu_free_daemon
+
+        run_host_shm_gpu_free_daemon(
+            global_rank,
+            local_rank,
+            vllm_config,
+            distributed_init_method,
+            socket_dir,
+            ready_queue,
+            is_draft=is_draft,
+            seed_config=seed_config,
+            device_index=device_index,
+            warmup_cache_stores=warmup_cache_stores,
+            weight_cache_backend=weight_cache_backend,
+        )
+        return
     daemon = WeightCacheDaemon(
         vllm_config,
         global_rank,

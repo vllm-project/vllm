@@ -3425,8 +3425,10 @@ class ModelOptLinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer) -> None:
         if self.spec.weight == kMxfp8Static and getattr(layer, "is_bmm", False):
+            w_shape = layer.weight.shape
+            logical_n = w_shape[0] * w_shape[1] if len(w_shape) == 3 else w_shape[-2]
             self.kernel = init_mxfp8_linear_kernel(
-                weight_shape=(layer.weight.shape[-2], layer.weight.shape[-1]),
+                weight_shape=(logical_n, w_shape[-1]),
                 bmm_batch_size=layer.bmm_batch_size,
                 activation_quant_key=self.spec.activation,
             )
@@ -3447,6 +3449,7 @@ class ModelOptLinearMethod(LinearMethodBase):
                 # repacked weight and scale, so only select this handle.
                 assert isinstance(self.kernel, MarlinLinearKernel)
                 self.kernel.w_zp_name = "w_zp"
+            self.kernel.restore_pre_processed_weights(layer)
             return
         self.fmt.pre_process(layer)
         self.wkey.process(layer, WEIGHT)

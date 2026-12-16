@@ -3,7 +3,10 @@
 """Prepare and execute Humming linear layers."""
 
 import json
-from typing import TYPE_CHECKING
+from dataclasses import fields, replace
+from enum import Enum
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -217,8 +220,123 @@ def prepare_humming_linear_layer_config(
         zero_bias = torch.zeros_like(tensors["bias"])
         layer.register_buffer("zero_bias", zero_bias)
     replace_layer_parameters(layer, tensors, list(layer._parameters))
+    _save_humming_linear_meta(layer, config, weight_schema)
 
     return config
+
+
+def serialize_humming_dataclass(obj: Any) -> dict[str, Any]:
+    """Serialize a Humming `LayerConfig` or schema dataclass to JSON-safe fields."""
+    out: dict[str, Any] = {}
+    for f in fields(obj):
+        if not f.init:
+            continue
+        val = getattr(obj, f.name)
+        if val is None or isinstance(val, (bool, int, float, str)):
+            out[f.name] = val
+        elif isinstance(val, Enum):
+            out[f.name] = val.value
+        else:
+            out[f.name] = str(val)
+    return out
+
+
+def _save_humming_linear_meta(
+    layer: torch.nn.Module,
+    config: "LayerConfig",
+    weight_schema: Any,
+) -> None:
+    meta = {
+        "layer_config": serialize_humming_dataclass(config),
+        "weight_schema": serialize_humming_dataclass(weight_schema),
+        "hadamard_block_size": int(weight_schema.hadamard_block_size),
+        "b_dtype_is_int": bool(config.b_dtype.is_integer_type),
+    }
+    raw = bytearray(json.dumps(meta, sort_keys=True).encode("utf-8"))
+    layer._buffers.pop("_humming_linear_meta", None)
+    layer.register_buffer(
+        "_humming_linear_meta",
+        torch.frombuffer(raw, dtype=torch.uint8),
+        persistent=False,
+    )
+
+
+def restore_humming_linear_layer_config(
+    layer: LinearBase,
+    quant_config: dict,
+    input_quant_config: dict | None = None,
+    *,
+    input_schema: "BaseInputSchema | None" = None,
+    allow_input_schema_fallback: bool = True,
+) -> "LayerConfig":
+    """Reconstruct Humming `LayerConfig` and `layer.weight_schema` for a layer
+    whose parameters were already transformed on the weight cache daemon."""
+    from vllm.utils.humming import (
+        BaseInputSchema,
+        BaseWeightSchema,
+        HummingInputSchema,
+        HummingWeightSchema,
+        IntegerType,
+        LayerConfig,
+        prepare_layer_config,
+    )
+
+    meta_buf = getattr(layer, "_humming_linear_meta", None)
+    if isinstance(meta_buf, torch.Tensor) and meta_buf.numel() > 0:
+        meta = json.loads(bytes(meta_buf.cpu().numpy()).decode("utf-8"))
+        if "layer_config" in meta:
+            if (
+                "weight_schema" in meta
+                and meta["weight_schema"].get("quant_method") == "humming"
+            ):
+                layer.weight_schema = HummingWeightSchema(**meta["weight_schema"])
+            else:
+                layer.weight_schema = SimpleNamespace(
+                    hadamard_block_size=int(meta.get("hadamard_block_size", 0))
+                )
+            cfg = LayerConfig(**meta["layer_config"])
+            if meta.get("b_dtype_is_int") and not cfg.b_dtype.is_integer_type:
+                cfg = replace(cfg, b_dtype=IntegerType(num_bits=cfg.b_dtype.num_bits))
+            return cfg
+
+    # Fallback when metadata buffer is absent (e.g. non-IPC callers):
+    weight_schema = BaseWeightSchema.from_config(quant_config)
+    if not isinstance(weight_schema, HummingWeightSchema):
+        weight_schema = HummingWeightSchema.from_config(quant_config)
+    if input_schema is None:
+        if input_quant_config is not None:
+            input_schema = BaseInputSchema.from_config(input_quant_config)
+        else:
+            input_schema = HummingInputSchema()
+    if not isinstance(input_schema, HummingInputSchema):
+        input_schema = HummingInputSchema()
+
+    if hasattr(layer, "input_size_per_partition"):
+        input_size_per_partition = layer.input_size_per_partition
+    else:
+        input_size_per_partition = layer.input_size
+
+    layer.weight_schema = SimpleNamespace(
+        hadamard_block_size=int(weight_schema.hadamard_block_size)
+    )
+    input_schema = check_and_fallback_input_schema(
+        weight_schema=weight_schema,
+        input_schema=input_schema,
+        param_dtype=layer.params_dtype,
+        allow_fallback=allow_input_schema_fallback,
+    )
+    return prepare_layer_config(
+        shape_n=sum(layer.output_partition_sizes),
+        shape_k=input_size_per_partition,
+        weight_schema=weight_schema,
+        input_schema=input_schema,
+        pad_n_to_multiple=256,
+        pad_k_to_multiple=128,
+        has_bias=layer.has_bias,
+        torch_dtype=layer.params_dtype,
+        device=layer.weight.device,
+        tensors=None,
+    )
 
 
 def get_humming_linear_compute_config() -> str:

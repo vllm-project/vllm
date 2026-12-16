@@ -3,10 +3,10 @@
 """The local weight-sharing backend contract."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import torch
 
@@ -40,18 +40,24 @@ def rebuild_entries(
     entries: Iterable[StorageEntry], device_index: int
 ) -> list[StorageRecord]:
     records = []
-    cache: dict[object, StorageRecord] = {}
+    cleanups: list[Callable[[], None]] = []
+    cache: dict[object, Any] = {"__cleanups__": cleanups}
     try:
         for entry in entries:
             records.append(entry.rebuild(device_index, cache))
     except BaseException:
         records.clear()
         for base in cache.values():
-            close = getattr(base.owner, "close", None)
+            owner = getattr(base, "owner", None)
+            close = getattr(owner, "close", None)
             if close is not None:
                 with suppress(BaseException):
                     close()
         raise
+    finally:
+        for fn in reversed(cleanups):
+            with suppress(BaseException):
+                fn()
     return records
 
 

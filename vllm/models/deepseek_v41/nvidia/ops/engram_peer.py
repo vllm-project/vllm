@@ -96,6 +96,16 @@ class EngramPeerExchange:
         )
         self.id_handle = symm_mem.rendezvous(self.ids, group.device_group)
         self.row_handle = symm_mem.rendezvous(self.rows, group.device_group)
+        self.metadata = torch.empty((len(layers), 4), dtype=torch.int64, device=device)
+        self.refresh_metadata(layers)
+        self.id_ptrs = torch.tensor(
+            self.id_handle.buffer_ptrs, dtype=torch.int64, device=device
+        )
+        self.row_ptrs = torch.tensor(
+            self.row_handle.buffer_ptrs, dtype=torch.int64, device=device
+        )
+
+    def refresh_metadata(self, layers: list["Engram"]) -> None:
         metadata = []
         for layer in layers:
             table = layer.embed_tokens
@@ -108,18 +118,16 @@ class EngramPeerExchange:
                     table.vocab_end_idx,
                 )
             )
-        self.metadata = torch.tensor(metadata, dtype=torch.int64, device=device)
-        self.id_ptrs = torch.tensor(
-            self.id_handle.buffer_ptrs, dtype=torch.int64, device=device
-        )
-        self.row_ptrs = torch.tensor(
-            self.row_handle.buffer_ptrs, dtype=torch.int64, device=device
+        self.metadata.copy_(
+            torch.tensor(metadata, dtype=torch.int64, device=self.metadata.device)
         )
 
     @classmethod
     def create(
         cls, layers: list["Engram"], max_tokens: int
     ) -> "EngramPeerExchange | None":
+        if layers[0].embed_tokens.weight.is_meta or layers[0].staged_rows.is_meta:
+            return None
         # The Engram DP group is node-local and every rank agrees on these.
         group = get_engram_dp_group()
         assert group is not None

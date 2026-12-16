@@ -24,6 +24,7 @@ replica (`--weight-cache-seed`); see `docs/features/preload.md`.
 
 import argparse
 import multiprocessing
+import os
 import queue
 import signal
 import sys
@@ -185,7 +186,9 @@ class PreloadSubcommand(CLISubcommand):
             default="torch_ipc",
             help="Local weight-sharing backend (default: torch_ipc). "
             "vmm_ipc uses CUDA/HIP VMM allocations and POSIX file descriptors "
-            "on Linux.",
+            "on Linux. host_shm stages post-processed GPU weights and large "
+            "CPU tables in POSIX /dev/shm with 0 MiB resident GPU VRAM, "
+            "enabling --enable-sleep-mode (including level-2 sleep and reload).",
         )
         parser.add_argument(
             "--weight-cache-socket-dir",
@@ -290,6 +293,7 @@ class PreloadSubcommand(CLISubcommand):
             get_draft_daemon_config,
             plan_local_ranks,
         )
+        from vllm.preload.host_shm_server import run_host_shm_gpu_free_daemon
         from vllm.preload.transport import SeedConfig
         from vllm.preload.utils import format_daemon_role
         from vllm.preload.weight_seed.seed import WEIGHT_COPY_LEASE_TIMEOUT_S
@@ -439,8 +443,17 @@ class PreloadSubcommand(CLISubcommand):
                     token=args.seed_token,
                     seed_weights=bool(seed_addresses),
                 )
+                target_fn = (
+                    run_host_shm_gpu_free_daemon
+                    if (
+                        args.weight_cache_backend == "host_shm"
+                        and os.name == "posix"
+                        and seed_config.listen is None
+                    )
+                    else _run_daemon
+                )
                 proc: BaseProcess = ctx.Process(
-                    target=_run_daemon,
+                    target=target_fn,
                     args=(
                         global_rank,
                         local_rank,

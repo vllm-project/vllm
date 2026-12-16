@@ -3027,3 +3027,349 @@ def test_mooncake_store_cross_process_e2e(tmp_path, monkeypatch):
         target = CompileArtifactWarmupCache(store_names=["mooncake"])
         target.install(None, target.validate_payload(payload))
         assert (target_dir / "kernel.cubin").read_bytes() == b"compiled-kernel"
+
+
+def _export_host_shm_test_model(connection):
+    from vllm.preload.ipc_backends import serial_utils
+
+    with connection:
+        model = torch.nn.Module()
+        storage = torch.arange(48, dtype=torch.float32, device="cuda:0").reshape(6, 8)
+        other = torch.arange(1024, dtype=torch.float32, device="cuda:0").reshape(32, 32)
+        large_pageable_cpu = torch.arange(
+            512 * 1024, dtype=torch.int32, device="cpu"
+        )  # 2 MiB >= 1 MiB threshold
+        pinned_cpu = torch.arange(4096, dtype=torch.float16, device="cpu").pin_memory()
+        model.register_parameter("weight", torch.nn.Parameter(storage))
+        model.register_parameter("tied", model.weight)
+        model.register_buffer("transposed", storage.T)
+        model.register_buffer("offset", storage[1:5, ::2])
+        model.register_buffer("empty", torch.empty(0, device="cuda:0"))
+        model.register_buffer("other", other)
+        model.register_buffer("large_pageable_cpu", large_pageable_cpu)
+        model.register_buffer("pinned_cpu", pinned_cpu)
+        state, backend = _state_for_model(model, "host_shm")
+        entries = [backend.export_storage(record) for record in state.storages]
+        serial_utils.send_msg(
+            connection,
+            {
+                "storages": entries,
+                "manifest": state.manifest,
+                "aliases": state.aliases,
+            },
+        )
+
+
+@create_new_process_for_each_test()
+@pytest.mark.skipif(
+    os.name != "posix" or not current_platform.is_cuda_alike(),
+    reason="host_shm backend requires POSIX + CUDA/ROCm",
+)
+def test_host_shm_backend_preserves_views_empty_and_large_cpu_shm():
+    """host_shm exports zero GPU bytes, survives producer exit, and maps both
+    pinned UVA and >=1 MiB pageable CPU tables over /dev/shm FDs."""
+    from vllm.preload.ipc_backends import serial_utils
+    from vllm.preload.ipc_backends.base import rebuild_entries, record_bytes
+    from vllm.preload.ipc_backends.memfd_storage import MemfdStorageEntry
+    from vllm.preload.protocol import WeightCacheState
+    from vllm.preload.utils import exported_weight_bytes
+    from vllm.preload.weight_seed.utils import rebuild_tensors
+
+    shm_before = set(os.listdir("/dev/shm")) if os.path.isdir("/dev/shm") else set()
+    client, server = socket.socketpair()
+    ctx = multiprocessing.get_context("spawn")
+    process = ctx.Process(target=_export_host_shm_test_model, args=(server,))
+    process.start()
+    server.close()
+    try:
+        with client:
+            client.settimeout(180)
+            payload = serial_utils.recv_msg(client)
+        process.join(timeout=60)
+        assert process.exitcode == 0
+
+        if os.path.isdir("/dev/shm"):
+            leaked = (set(os.listdir("/dev/shm")) - shm_before) & {
+                n for n in os.listdir("/dev/shm") if n.startswith("vllm_weight_cache_")
+            }
+            assert not leaked, f"Unlinked /dev/shm leaked named entries: {leaked}"
+
+        entries = payload["storages"]
+        manifest = payload["manifest"]
+        pageable_idx = manifest["tensors"]["large_pageable_cpu"]["storage"]
+        pinned_idx = manifest["tensors"]["pinned_cpu"]["storage"]
+        assert isinstance(entries[pageable_idx], MemfdStorageEntry)
+        assert entries[pageable_idx].pin_memory is False
+        assert isinstance(entries[pinned_idx], MemfdStorageEntry)
+        assert entries[pinned_idx].pin_memory is True
+
+        records = rebuild_entries(entries, 0)
+        state = WeightCacheState(manifest, records, payload["aliases"], {})
+        # Logical GPU storages are allocated per logical storage (not aliased to
+        # one 1 GiB slab), while views over the same storage share one storage.
+        w_idx = manifest["tensors"]["weight"]["storage"]
+        o_idx = manifest["tensors"]["other"]["storage"]
+        assert records[w_idx].storage.data_ptr() != records[o_idx].storage.data_ptr()
+        assert exported_weight_bytes(records) > 0
+
+        buffers = [
+            record_bytes(record, storage["nbytes"])
+            for record, storage in zip(records, state.manifest["storages"], strict=True)
+        ]
+        views = rebuild_tensors(state.manifest, buffers)
+        assert state.aliases == {"tied": "weight"}
+        assert (
+            views["weight"].untyped_storage().data_ptr()
+            == views["transposed"].untyped_storage().data_ptr()
+            == views["offset"].untyped_storage().data_ptr()
+        )
+        assert views["empty"].is_cuda and views["empty"].numel() == 0
+        assert views["pinned_cpu"].is_pinned()
+        assert not views["large_pageable_cpu"].is_pinned()
+        assert torch.equal(
+            views["weight"].cpu(),
+            torch.arange(48, dtype=torch.float32).reshape(6, 8),
+        )
+        assert torch.equal(
+            views["other"].cpu(),
+            torch.arange(1024, dtype=torch.float32).reshape(32, 32),
+        )
+        assert torch.equal(
+            views["large_pageable_cpu"],
+            torch.arange(512 * 1024, dtype=torch.int32),
+        )
+        assert torch.equal(
+            views["pinned_cpu"],
+            torch.arange(4096, dtype=torch.float16),
+        )
+    finally:
+        process.join(timeout=5)
+        if process.is_alive():
+            process.kill()
+        process.join(timeout=10)
+        process.close()
+
+
+def test_humming_and_mxfp8_pre_processed_metadata_roundtrip():
+    """Humming MXFP8 linear and MXFP8 BMM kernels reconstruct process-local
+    kernel state and produce identical outputs without re-permuting weights."""
+    from vllm.model_executor.kernels.linear.mxfp8.deep_gemm import (
+        DeepGemmMxfp8BmmLinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.mxfp8.humming import (
+        HummingMxfp8LinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.mxfp8.marlin import (
+        MarlinMxfp8LinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.mxfp8.Mxfp8LinearKernel import (
+        Mxfp8LinearLayerConfig,
+    )
+    from vllm.utils.import_utils import has_humming
+
+    assert HummingMxfp8LinearKernel.supports_pre_processed_weights is True
+    assert MarlinMxfp8LinearKernel.supports_pre_processed_weights is True
+    assert DeepGemmMxfp8BmmLinearKernel.supports_pre_processed_weights is True
+
+    bmm_layer = torch.nn.Module()
+    bmm_layer.register_parameter(
+        "weight",
+        torch.nn.Parameter(
+            torch.zeros((4, 64, 32), dtype=torch.uint8), requires_grad=False
+        ),
+    )
+    bmm_layer.register_parameter(
+        "weight_scale",
+        torch.nn.Parameter(
+            torch.zeros((4, 64, 1), dtype=torch.uint8), requires_grad=False
+        ),
+    )
+    cfg = Mxfp8LinearLayerConfig(weight_shape=(64, 32), bmm_batch_size=4)
+    if DeepGemmMxfp8BmmLinearKernel.is_supported()[0]:
+        bmm_kernel = DeepGemmMxfp8BmmLinearKernel(cfg)
+        bmm_kernel.restore_pre_processed_weights(bmm_layer)
+        assert bmm_layer.weight_block_size == [1, 32]
+
+    if has_humming() and current_platform.is_cuda():
+        lin_layer = torch.nn.Module()
+        lin_layer.input_size_per_partition = 128
+        lin_layer.output_partition_sizes = [256]
+        lin_layer.params_dtype = torch.bfloat16
+        lin_layer.has_bias = False
+        lin_layer.register_parameter(
+            "weight",
+            torch.nn.Parameter(
+                torch.randint(
+                    0, 64, (256, 128), dtype=torch.uint8, device="cuda:0"
+                ).view(torch.float8_e4m3fn),
+                requires_grad=False,
+            ),
+        )
+        lin_layer.register_parameter(
+            "weight_scale",
+            torch.nn.Parameter(
+                torch.full((256, 4), 127, dtype=torch.uint8, device="cuda:0"),
+                requires_grad=False,
+            ),
+        )
+        lin_cfg = Mxfp8LinearLayerConfig(weight_shape=(256, 128))
+        src_kernel = HummingMxfp8LinearKernel(lin_cfg)
+        src_kernel.process_weights_after_loading(lin_layer)
+        assert "_humming_linear_meta" not in lin_layer.state_dict()
+        assert "_humming_linear_meta" in dict(lin_layer.named_buffers())
+
+        x = torch.randn((8, 128), dtype=torch.bfloat16, device="cuda:0")
+        out_expected = src_kernel.apply_weights(lin_layer, x)
+
+        restored_kernel = HummingMxfp8LinearKernel(lin_cfg)
+        restored_kernel.restore_pre_processed_weights(lin_layer)
+        assert restored_kernel.layer_config == src_kernel.layer_config
+        assert restored_kernel.compute_config == src_kernel.compute_config
+        assert restored_kernel.locks.is_cuda
+        out_restored = restored_kernel.apply_weights(lin_layer, x)
+        assert torch.equal(out_restored, out_expected)
+
+
+def test_materialize_remaining_meta_tensors_preserves_shared_workspaces():
+    """Workspace tensors allocated as plain attributes under `torch.device('meta')`
+    (such as DeepSeek-V4.1 `staged_rows`, `topk_indices_buffer`, and `EngramBatch`)
+    are materialized onto the target device while preserving shared object identity."""
+    from vllm.model_executor.model_loader.utils import (
+        _materialize_remaining_meta_tensors,
+    )
+
+    class _BatchHelper:
+        def __init__(self, shared: torch.Tensor) -> None:
+            self.packed_rows = torch.empty((4, 8), dtype=torch.uint8)
+            self.shared = shared
+
+    class _Child(torch.nn.Module):
+        def __init__(self, shared: torch.Tensor) -> None:
+            super().__init__()
+            self.staged_rows = torch.empty((4, 16), dtype=torch.bfloat16)
+            self.shared_topk = shared
+
+    class _Root(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.topk_indices_buffer = torch.empty((4, 8), dtype=torch.int32)
+            self.child = _Child(self.topk_indices_buffer)
+            self.batch = _BatchHelper(self.topk_indices_buffer)
+
+    with torch.device("meta"):
+        root = _Root()
+    assert root.topk_indices_buffer.is_meta
+    assert root.child.staged_rows.is_meta
+    assert root.batch.packed_rows.is_meta
+
+    _materialize_remaining_meta_tensors(root, torch.device("cpu"))
+    assert root.topk_indices_buffer.device.type == "cpu"
+    assert root.child.staged_rows.device.type == "cpu"
+    assert root.batch.packed_rows.device.type == "cpu"
+    assert root.child.shared_topk is root.topk_indices_buffer
+    assert root.batch.shared is root.topk_indices_buffer
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or not current_platform.is_cuda(),
+    reason="host_shm + sleep(level=2) E2E test requires Linux CUDA",
+)
+def test_host_shm_daemon_zero_vram_and_sleep_level2_reload():
+    """A host_shm preload daemon holds 0 bytes of GPU VRAM and supports
+    ipc_cache engines with --enable-sleep-mode across level-2 sleep + reload."""
+    from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
+    from vllm.preload.protocol import get_socket_path
+
+    model_name = "Qwen/Qwen2.5-0.5B-Instruct"
+    prompt = "The capital of France is"
+    wait_for_gpu_memory_to_clear(devices=[0], threshold_bytes=2 * 2**30)
+    free_before, _ = torch.accelerator.get_memory_info(0)
+
+    with WeightCacheDaemon(
+        model_name,
+        tp_size=1,
+        extra_args=["--weight-cache-backend", "host_shm"],
+    ) as daemon:
+        daemon.wait_until_ready()
+        gpu_uuid = current_platform.get_device_uuid(0)
+        sock_path = get_socket_path(gpu_uuid, daemon.socket_dir)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.connect(sock_path)
+            send_msg(conn, {"cmd": "get_memory"})
+            mem_resp = recv_msg(conn)
+        assert mem_resp["status"] == "ok"
+        assert mem_resp["memory_bytes"] == 0
+
+        # Allow asynchronous kernel driver teardown of the exited builder child.
+        free_with_daemon = 0
+        for _ in range(50):
+            free_with_daemon, _ = torch.accelerator.get_memory_info(0)
+            if (free_before - free_with_daemon) < 64 * (1 << 20):
+                break
+            time.sleep(0.2)
+        # GPU-free FD holder process must hold 0 MiB of CUDA context/weights.
+        assert (free_before - free_with_daemon) < 64 * (1 << 20)
+
+        extra_cfg = json.dumps(
+            {"socket_dir": daemon.socket_dir, "fallback": False, "mode": "host_shm"}
+        )
+        server_args = [
+            "--load-format",
+            "ipc_cache",
+            "--model-loader-extra-config",
+            extra_cfg,
+            "--enable-sleep-mode",
+            "--enforce-eager",
+            "--max-model-len",
+            "512",
+            "--gpu-memory-utilization",
+            "0.5",
+        ]
+        with RemoteOpenAIServer(
+            model_name,
+            server_args,
+            env_dict={"VLLM_SERVER_DEV_MODE": "1"},
+        ) as server:
+            client = server.get_client()
+            before = (
+                client.completions.create(
+                    model=model_name,
+                    prompt=prompt,
+                    max_tokens=12,
+                    temperature=0.0,
+                )
+                .choices[0]
+                .text
+            )
+            assert before.strip()
+
+            def _post(path: str) -> int:
+                req = urllib.request.Request(
+                    f"{server.url_root}{path}", data=b"", method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    return resp.status
+
+            assert _post("/sleep?level=2") == 200
+            assert _post("/wake_up?tags=weights") == 200
+            rpc_req = urllib.request.Request(
+                f"{server.url_root}/collective_rpc",
+                data=json.dumps({"method": "reload_weights"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(rpc_req, timeout=120) as resp:
+                assert resp.status == 200
+            assert _post("/wake_up?tags=kv_cache") == 200
+
+            after = (
+                client.completions.create(
+                    model=model_name,
+                    prompt=prompt,
+                    max_tokens=12,
+                    temperature=0.0,
+                )
+                .choices[0]
+                .text
+            )
+            assert after == before

@@ -10,6 +10,7 @@ from vllm.model_executor.layers.quantization.utils.humming import (
     humming_executed_input_quant_key,
     prepare_humming_linear_layer_config,
     quant_key_to_input_schema,
+    restore_humming_linear_layer_config,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -24,6 +25,8 @@ from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 
 class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
     """Humming GEMM Kernel for MXFP8."""
+
+    supports_pre_processed_weights = True
 
     weight_quant_config = {
         "quant_method": "humming",
@@ -70,6 +73,14 @@ class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
         convert_linear_layer_to_humming_standard(layer=layer, name_map=name_map)
         input_schema = quant_key_to_input_schema(kMxfp8Dynamic)
         self.layer_config = prepare_humming_linear_layer_config(
+            layer, self.weight_quant_config, input_schema=input_schema
+        )
+        self.compute_config = get_humming_linear_compute_config()
+        self.locks = create_humming_locks(layer.weight.device)
+
+    def restore_pre_processed_weights(self, layer: torch.nn.Module) -> None:
+        input_schema = quant_key_to_input_schema(kMxfp8Dynamic)
+        self.layer_config = restore_humming_linear_layer_config(
             layer, self.weight_quant_config, input_schema=input_schema
         )
         self.compute_config = get_humming_linear_compute_config()

@@ -831,8 +831,18 @@ class DPSharedEngramStorage:
             views = engram_host_table.share_host_table(num_bytes, group)
         # The GPU maps cuMem host memory with 2M pages, /dev/shm with smaller ones.
         self.huge_pages = views is not None
-        host, gpu = views or self.share_shm_table(num_bytes, group)
-        self.weight, self.weight_scale_inv = split_table(host)
+        if views is not None:
+            host, gpu = views
+            self.weight, self.weight_scale_inv = split_table(host)
+            self.weight._vllm_uva_host_storage = True  # type: ignore[attr-defined]
+            self.weight_scale_inv._vllm_uva_host_storage = True  # type: ignore[attr-defined]
+        else:
+            host, gpu, backing = self.share_shm_file(num_bytes, group)
+            self.weight, self.weight_scale_inv = split_table(host)
+            self.weight.shared_host_file = backing  # type: ignore[attr-defined]
+            self.weight_scale_inv.shared_host_file = backing  # type: ignore[attr-defined]
+            finalizer = weakref.finalize(self, backing.close)
+            finalizer.atexit = False  # type: ignore[misc]
         self._views = split_table(gpu)
 
     @staticmethod
@@ -1617,20 +1627,36 @@ class EngramBatch:
             dtype=torch.uint8,
             device=device,
         )
-        max_peer_slot = min(max_tokens, ENGRAM_A2A_MIN_SLOT - 1)
+        self._max_peer_slot = min(max_tokens, ENGRAM_A2A_MIN_SLOT - 1)
         self.peer_exchange = None
         if table.cpu_offload:
             from vllm.models.deepseek_v41.nvidia.ops.engram_peer import (
                 EngramPeerExchange,
             )
 
-            self.peer_exchange = EngramPeerExchange.create(layers, max_peer_slot)
+            self.peer_exchange = EngramPeerExchange.create(layers, self._max_peer_slot)
         for layer in layers:
             layer._batch = self
             # The layers read this batch's staging instead of their BF16 rows.
             layer.staged_rows = layer.staged_rows.new_empty(
                 (0, *layer.staged_rows.shape[1:])
             )
+
+    def refresh_after_loading(self) -> None:
+        """Bind or refresh SM100 DP peer-exchange table pointers after weight load."""
+        table = self.layers[0].embed_tokens
+        if not table.cpu_offload:
+            return
+        from vllm.models.deepseek_v41.nvidia.ops.engram_peer import (
+            EngramPeerExchange,
+        )
+
+        if self.peer_exchange is None:
+            self.peer_exchange = EngramPeerExchange.create(
+                self.layers, self._max_peer_slot
+            )
+        else:
+            self.peer_exchange.refresh_metadata(self.layers)
 
     @classmethod
     def create(cls, layers: list["Engram"], max_tokens: int) -> "EngramBatch | None":
@@ -1809,7 +1835,10 @@ class Engram(nn.Module):
             self._prefetch_stream = None
             return
         if self._prefetch_stream is None:
-            self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
+            stream_device = (
+                None if self.staged_rows.is_meta else self.staged_rows.device
+            )
+            self._prefetch_stream = torch.cuda.Stream(device=stream_device)
         self._prefetch_done = torch.cuda.Event()
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
