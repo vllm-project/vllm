@@ -234,6 +234,17 @@ def test_completed_call_before_malformed_call(
 
 
 @pytest.mark.parametrize("parser_name", ["pythonic", "llama4_pythonic"])
+def test_empty_entry_across_deltas_stops_recovery(
+    parser_name: str, default_tokenizer: TokenizerLike
+):
+    parser = ToolParserManager.get_tool_parser(parser_name)(default_tokenizer)
+    result = run_tool_extraction_streaming(
+        parser, [f"[{SIMPLE_FUNCTION_OUTPUT},", ", later(),]"]
+    )
+    assert [call.function for call in result.tool_calls] == [SIMPLE_FUNCTION_CALL]
+
+
+@pytest.mark.parametrize("parser_name", ["pythonic", "llama4_pythonic"])
 @pytest.mark.parametrize("tail", ["broken(x=), f()", "broken(x=), f(x=09),"])
 def test_completed_calls_before_malformed_middle_call(
     parser_name: str, tail: str, default_tokenizer: TokenizerLike

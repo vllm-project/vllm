@@ -1074,7 +1074,7 @@ def parse_pythonic_stream(
         added_text = "]"
         start = 0
         for end in separators:
-            fragment = text[start:end]
+            fragment = text[start : end + 1]
             if start:
                 fragment = "[" + fragment
             try:
