@@ -791,3 +791,23 @@ fn grammar_excludes_opener_tokens_from_reasoning() {
         assert_eq!(body.exclude_tokens, expected, "{name}");
     }
 }
+
+#[test]
+fn delimited_parser_exposes_token_boundaries_after_prompt_initialization() {
+    let tokenizer = Arc::new(fake_tokenizer());
+    let mut parser =
+        DeepSeekV3ReasoningParser::create(ReasoningParserContext { tokenizer }).unwrap();
+
+    parser.initialize(&[THINK_START_ID]).unwrap();
+    let boundaries = parser.reasoning_token_boundaries().unwrap();
+    assert_eq!(boundaries.start_token_id, THINK_START_ID);
+    assert_eq!(boundaries.end_token_id, THINK_END_ID);
+    assert!(boundaries.in_reasoning);
+
+    let tokenizer = Arc::new(fake_tokenizer());
+    let mut parser =
+        DeepSeekV3ReasoningParser::create(ReasoningParserContext { tokenizer }).unwrap();
+    parser.initialize(&[THINK_END_ID]).unwrap();
+    let boundaries = parser.reasoning_token_boundaries().unwrap();
+    assert!(!boundaries.in_reasoning);
+}

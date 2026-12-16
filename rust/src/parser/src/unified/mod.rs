@@ -32,7 +32,7 @@ use thiserror_ext::Macro;
 use vllm_tokenizer::{DecodedText, DynTokenizer};
 
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext, ToolStrictLevel};
-use crate::reasoning::ReasoningError;
+use crate::reasoning::{ReasoningError, ReasoningTokenBoundaries};
 use crate::tool::{Tool, ToolCallDelta, ToolParserError, ToolParserEvent, ToolParserOutput};
 use crate::utils::MarkerToken;
 
@@ -272,6 +272,12 @@ pub trait UnifiedParser: Send {
     /// Return whether decoded output must preserve tokenizer special tokens.
     fn preserve_special_tokens(&self) -> bool {
         false
+    }
+
+    /// Return token-level reasoning boundaries when the underlying parser can
+    /// expose them, so stop strings can be deferred until reasoning ends.
+    fn reasoning_token_boundaries(&self) -> Option<ReasoningTokenBoundaries> {
+        None
     }
 
     /// Return the tool strict level applied when the operator leaves

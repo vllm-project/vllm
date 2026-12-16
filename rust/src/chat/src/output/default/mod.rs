@@ -9,6 +9,7 @@ mod unified;
 use futures::StreamExt as _;
 use vllm_parser::output_grammar::{BuiltOutputGrammar, OutputGrammarContext};
 use vllm_parser::unified::{CombinedParser, UnifiedParser};
+use vllm_text::StopStringScope;
 use xgrammar_structural_tag::ToolChoice;
 use xgrammar_structural_tag::format::Format;
 
@@ -33,6 +34,9 @@ pub struct DefaultChatOutputProcessor {
     max_tool_calls: Option<usize>,
     /// Whether text and reasoning deltas carry the rows of their tokens.
     attach_logprobs: bool,
+    /// Token-level reasoning scope derived from the initialized parser, used to
+    /// keep stop strings dormant until reasoning ends.
+    stop_string_scope: Option<StopStringScope>,
     /// Request facts the initialized parser needs to build its output grammar.
     /// Absent for the plain-text-only processor, which never builds one.
     grammar_inputs: Option<GrammarInputs>,
@@ -77,6 +81,7 @@ impl DefaultChatOutputProcessor {
             parser,
             max_tool_calls: request.max_tool_calls(),
             attach_logprobs: request.attach_logprobs_to_blocks,
+            stop_string_scope: None,
             grammar_inputs: Some(GrammarInputs {
                 tools: request.callable_tools().to_vec(),
                 tool_choice: request.tool_choice().into(),
@@ -97,6 +102,7 @@ impl DefaultChatOutputProcessor {
             parser: Box::new(CombinedParser::plain_text_only()),
             max_tool_calls: None,
             attach_logprobs: false,
+            stop_string_scope: None,
             grammar_inputs: None,
         }
     }
@@ -108,7 +114,18 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
             Error::OutputParserInitialization {
                 error: Box::new(error),
             }
-        })
+        })?;
+        self.stop_string_scope =
+            self.parser.reasoning_token_boundaries().map(|boundaries| StopStringScope {
+                reasoning_start_token_id: boundaries.start_token_id,
+                reasoning_end_token_id: boundaries.end_token_id,
+                starts_in_reasoning: boundaries.in_reasoning,
+            });
+        Ok(())
+    }
+
+    fn stop_string_scope(&self) -> Option<StopStringScope> {
+        self.stop_string_scope
     }
 
     fn build_output_grammar(&self) -> Result<Option<BuiltOutputGrammar>> {
@@ -803,5 +820,36 @@ mod tests {
 
         expect_test::expect!["unified parsing requires the tool and reasoning selections to resolve to the same parser; resolved tool=hf, reasoning=none"]
             .assert_eq(&format!("{error}"));
+    }
+
+    #[test]
+    fn exposes_reasoning_scope_for_deepseek_v41_stop_gating() {
+        const THINK_START_ID: u32 = 300;
+        const THINK_END_ID: u32 = 301;
+        let chat_tokenizer: DynTokenizer = Arc::new(
+            TestTokenizer::new()
+                .with_regular_token("<think>", THINK_START_ID)
+                .with_regular_token("</think>", THINK_END_ID),
+        );
+
+        let mut request = ChatRequest::for_test();
+        let mut processor = new_processor(
+            &mut request,
+            "deepseek-v4.1",
+            chat_tokenizer,
+            &ParserSelection::None,
+            &ParserSelection::Explicit("deepseek_v41".to_string()),
+            None,
+        )
+        .unwrap();
+
+        processor.initialize(&[THINK_START_ID]).unwrap();
+        let scope = processor.stop_string_scope().unwrap();
+        assert_eq!(scope.reasoning_start_token_id, THINK_START_ID);
+        assert_eq!(scope.reasoning_end_token_id, THINK_END_ID);
+        assert!(scope.starts_in_reasoning);
+
+        processor.initialize(&[THINK_END_ID]).unwrap();
+        assert!(!processor.stop_string_scope().unwrap().starts_in_reasoning);
     }
 }

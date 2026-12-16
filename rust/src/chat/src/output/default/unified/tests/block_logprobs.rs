@@ -152,6 +152,7 @@ async fn report(
             ..Default::default()
         },
         !run.buffered,
+        None,
     )
     .map_err(crate::Error::from);
     let parsed = unified_event_stream(decoded, parser(&tokenizer), run.attach);

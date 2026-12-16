@@ -13,6 +13,7 @@ use vllm_llm::{PromptCacheUsage, RequestTimestamps, WeightVersionSpan};
 use vllm_parser::output_grammar::BuiltOutputGrammar;
 use vllm_text::output::{
     DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTextEvent,
+    StopStringScope,
 };
 
 use crate::FinishReason;
@@ -115,6 +116,12 @@ pub trait ChatOutputProcessor: Send {
     /// state, or `None` when this request needs no parser-owned grammar.
     fn build_output_grammar(&self) -> Result<Option<BuiltOutputGrammar>> {
         Ok(None)
+    }
+
+    /// Return the token-level reasoning scope for stop-string matching, when
+    /// the initialized parser supports it.
+    fn stop_string_scope(&self) -> Option<StopStringScope> {
+        None
     }
 
     /// Consume decoded text stream and return the structured chat-event stream.

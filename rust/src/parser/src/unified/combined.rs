@@ -73,6 +73,10 @@ impl UnifiedParser for CombinedParser {
             || self.tool.as_ref().is_some_and(|parser| parser.preserve_special_tokens())
     }
 
+    fn reasoning_token_boundaries(&self) -> Option<crate::reasoning::ReasoningTokenBoundaries> {
+        self.reasoning.as_ref().and_then(|parser| parser.reasoning_token_boundaries())
+    }
+
     fn default_tool_strict_level(&self) -> ToolStrictLevel {
         self.tool.as_ref().map_or(ToolStrictLevel::Auto, |parser| {
             parser.default_tool_strict_level()

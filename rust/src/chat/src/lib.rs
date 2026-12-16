@@ -630,6 +630,8 @@ impl ChatLlm {
             .prepare(request, n, self.text.request_processor(), mm_cache.as_ref())
             .await?;
         let request_id = text_request.request_id.clone();
+        let stop_scope =
+            output_processors.first().and_then(|processor| processor.stop_string_scope());
         let prepared = self.text.request_processor().prepare(text_request)?;
         METRICS.renderer.observe_request_render_duration(
             self.served_model_name(),
@@ -637,7 +639,8 @@ impl ChatLlm {
             render_start.elapsed(),
         );
         let sampling = prepared.effective_sampling();
-        let decoded_streams = self.text.generate_prepared_n(prepared, n).await?;
+        let decoded_streams =
+            self.text.generate_prepared_n_with_stop_scope(prepared, n, stop_scope).await?;
 
         output_processors
             .into_iter()
