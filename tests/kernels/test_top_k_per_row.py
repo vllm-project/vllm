@@ -59,18 +59,20 @@ def _max_smem_per_block() -> int:
     )
 
 
-# BF16 persistent_topk refuses devices below 128 KiB per block (gfx942: 64 KiB).
+# BF16 persistent_topk requires 48 KiB SMEM on CUDA (bounded radix path) and
+# 128 KiB SMEM on ROCm (gfx942: 64 KiB).
+_MIN_BF16_TOPK_SMEM = 48 * 1024 if current_platform.is_cuda() else 128 * 1024
 requires_bf16_topk_smem = pytest.mark.skipif(
-    current_platform.is_cuda_alike() and _max_smem_per_block() < 128 * 1024,
-    reason="bfloat16 persistent_topk requires 128 KiB shared memory",
+    current_platform.is_cuda_alike() and _max_smem_per_block() < _MIN_BF16_TOPK_SMEM,
+    reason=f"bfloat16 persistent_topk requires {_MIN_BF16_TOPK_SMEM // 1024} KiB SMEM",
 )
 
 
 COOPERATIVE_TOPK_BACKEND = pytest.param(
     "cooperative_topk",
     marks=pytest.mark.skipif(
-        not _has_device_capability(90),
-        reason="cooperative_topk requires SM90+",
+        not _has_cooperative_topk(),
+        reason="cooperative_topk requires SM90+ (non-SM12x)",
     ),
 )
 PERSISTENT_TOPK_BACKEND = pytest.param(
@@ -1576,7 +1578,10 @@ def run_large_context_topk_test(
             Torch: {torch_vals.sort(descending=True)[0][:10]}"""
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.skipif(
+    not _has_cooperative_topk(),
+    reason="cooperative_topk requires SM90+ (non-SM12x)",
+)
 @pytest.mark.parametrize("top_k", [512, 1024, 2048])
 def test_cooperative_topk_cs2(top_k: int) -> None:
     """The 64-row dispatch uses the two-CTA cooperative kernel."""
@@ -1850,7 +1855,10 @@ def test_cooperative_topk_rows_shorter_than_stride(
         )
 
 
-@pytest.mark.skipif(not _has_device_capability(90), reason="This test requires SM90+")
+@pytest.mark.skipif(
+    not _has_cooperative_topk(),
+    reason="cooperative_topk requires SM90+ (non-SM12x)",
+)
 @torch.inference_mode()
 def test_cooperative_topk_512_tie_workspace_is_per_row() -> None:
     """Regression test for TopK=512 tie workspace row overlap."""
@@ -3436,3 +3444,240 @@ def test_decode_chunk_budget_disabled_fitting_and_invalid():
         _decode_chunk_ranges(32, 1024, -1, 2)
     with pytest.raises(ValueError, match="16 logits rows"):
         _decode_chunk_ranges(32, 1024, 1024, 2)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="bounded radix persistent_topk is CUDA-only"
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("top_k", [512, 1024, 2048])
+@torch.inference_mode()
+def test_persistent_topk_bounded_low_smem_variants(
+    dtype: torch.dtype, top_k: int
+) -> None:
+    """Exercise all bounded-radix (TopK x dtype x VecSize 1/2/4) instantiations,
+    single-wave multi-CTA long rows, adversarial >4096 ties, and CUDA graphs."""
+    set_random_seed(42)
+    workspace = torch.empty(
+        (RADIX_TOPK_WORKSPACE_SIZE,), dtype=torch.uint8, device="cuda"
+    )
+
+    # 1) All three vector widths (VecSize=4, 2, 1) for both FP32 and BF16.
+    for row_stride, col_offset, vis in (
+        (4096, 0, 3000),  # VecSize=4 (stride % 4 == 0, aligned base)
+        (4098, 2, 3000),  # VecSize=2 (stride % 2 == 0, 2-elem offset)
+        (4097, 1, 3000),  # VecSize=1 (odd stride + 1-elem offset)
+    ):
+        raw = torch.randn((4, row_stride), dtype=dtype, device="cuda")
+        view = raw[:, col_offset : col_offset + vis + 128]
+        lengths = torch.full((4,), vis, dtype=torch.int32, device="cuda")
+        out = torch.full((4, top_k), -2, dtype=torch.int32, device="cuda")
+        torch.ops._C.persistent_topk(
+            view, lengths, out, workspace, top_k, view.shape[1]
+        )
+        torch.accelerator.synchronize()
+        _assert_exact_topk(view.float(), out, lengths)
+
+    # 2) Dispatch regimes: single-wave multi-CTA, bounded long-context, short tail.
+    for num_rows, vis, stride in (
+        (1, 139392, 139392),
+        (2, 65536, 65536),
+        (3, 5000, 139392),
+        (16, 65536, 65536),
+        (4, 120, 4096),
+    ):
+        logits = torch.full(
+            (num_rows, stride), float("inf"), dtype=dtype, device="cuda"
+        )
+        logits[:, :vis] = torch.randn((num_rows, vis), dtype=dtype, device="cuda")
+        lengths = torch.full((num_rows,), vis, dtype=torch.int32, device="cuda")
+        out = torch.full((num_rows, top_k), -2, dtype=torch.int32, device="cuda")
+        torch.ops._C.persistent_topk(logits, lengths, out, workspace, top_k, stride)
+        torch.accelerator.synchronize()
+        _assert_exact_topk(logits.float(), out, lengths)
+
+    # 3) Adversarial >4096 ties, non-positive lengths, and CUDA graph replay.
+    vis = 8000
+    tie_logits = torch.full((4, 8192), 1.0, dtype=dtype, device="cuda")
+    tie_logits[:, :50] = 5.0
+    tie_logits[:, vis:] = float("inf")
+    tie_lengths = torch.tensor([vis, 0, -5, vis], dtype=torch.int32, device="cuda")
+    g_out = torch.full((4, top_k), -2, dtype=torch.int32, device="cuda")
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        torch.ops._C.persistent_topk(
+            tie_logits, tie_lengths, g_out, workspace, top_k, 8192
+        )
+    g.replay()
+    torch.accelerator.synchronize()
+    _assert_exact_topk(tie_logits.float(), g_out, tie_lengths)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="persistent_topk CUDA test requires CUDA"
+)
+@pytest.mark.parametrize("top_k", [512, 2048])
+@torch.inference_mode()
+def test_persistent_topk_strided_fp32_fallback(top_k: int) -> None:
+    """Non-unit column-strided FP32 views must hit stride-aware decoding on any GPU."""
+    workspace = torch.empty(
+        (RADIX_TOPK_WORKSPACE_SIZE,), dtype=torch.uint8, device="cuda"
+    )
+
+    # 1) Small batch + huge row stride (cooperative overflow on any SMEM tier).
+    vis = 65536
+    storage = torch.full((2 * vis,), float("inf"), dtype=torch.float32, device="cuda")
+    storage[0::2] = torch.arange(vis, dtype=torch.float32, device="cuda")
+    logits = torch.as_strided(storage, size=(1, vis), stride=(1 << 28, 2))
+    lengths = torch.tensor([vis], dtype=torch.int32, device="cuda")
+    out = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+    torch.ops._C.persistent_topk(logits, lengths, out, workspace, top_k, vis)
+    torch.accelerator.synchronize()
+    assert set(out[0].cpu().tolist()) == set(range(vis - top_k, vis))
+
+    # 2) num_rows > 32 strided view (FilteredTopK path on >=128 KiB GPUs).
+    rows, cols = 40, 4096
+    storage2 = torch.full(
+        (rows, 2 * cols), float("inf"), dtype=torch.float32, device="cuda"
+    )
+    storage2[:, 0::2] = torch.arange(
+        cols, dtype=torch.float32, device="cuda"
+    ).unsqueeze(0)
+    logits2 = storage2[:, ::2]  # shape (40, 4096), stride (8192, 2)
+    lengths2 = torch.full((rows,), cols, dtype=torch.int32, device="cuda")
+    out2 = torch.full((rows, top_k), -2, dtype=torch.int32, device="cuda")
+    torch.ops._C.persistent_topk(logits2, lengths2, out2, workspace, top_k, cols)
+    torch.accelerator.synchronize()
+    expected2 = set(range(cols - top_k, cols))
+    for r in range(rows):
+        assert set(out2[r].cpu().tolist()) == expected2
+
+    # 3) Long (>= 200k cols) strided FP32 view in top_k_per_row_decode split/merge.
+    vis3 = 262144
+    storage3 = torch.full(
+        (1, 2 * vis3), float("inf"), dtype=torch.float32, device="cuda"
+    )
+    storage3[0, 0::2] = torch.arange(vis3, dtype=torch.float32, device="cuda")
+    logits3 = storage3[:, ::2]  # shape (1, 262144), stride (524288, 2)
+    lengths3 = torch.tensor([vis3], dtype=torch.int32, device="cuda")
+    out3 = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+    torch.ops._C.persistent_topk(logits3, lengths3, out3, workspace, top_k, vis3)
+    torch.accelerator.synchronize()
+    assert set(out3[0].cpu().tolist()) == set(range(vis3 - top_k, vis3))
+
+    # 3b) Partial active-split blocks on >= 200k cols (15000 cols across splits).
+    lengths3_mid = torch.tensor([15000], dtype=torch.int32, device="cuda")
+    out3_mid = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+    torch.ops._C.persistent_topk(
+        logits3, lengths3_mid, out3_mid, workspace, top_k, vis3
+    )
+    torch.accelerator.synchronize()
+    assert set(out3_mid[0].cpu().tolist()) == set(range(15000 - top_k, 15000))
+
+    # 3c) Clamp oversized row lengths to max_seq_len and fill -1 when max_seq_len == 0.
+    out3_clamp = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+    torch.ops._C.persistent_topk(logits3, lengths3, out3_clamp, workspace, top_k, 8192)
+    torch.accelerator.synchronize()
+    assert set(out3_clamp[0].cpu().tolist()) == set(range(8192 - top_k, 8192))
+
+    out3_zero = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+    torch.ops._C.persistent_topk(logits3, lengths3, out3_zero, workspace, top_k, 0)
+    torch.accelerator.synchronize()
+    assert torch.all(out3_zero == -1)
+
+    # 4a) Negative-infinity and -FLT_MAX cutoffs on strided radix path.
+    cols4 = 16384
+    storage4 = torch.full(
+        (2, 2 * cols4), float("inf"), dtype=torch.float32, device="cuda"
+    )
+    logits4 = storage4[:, ::2]  # shape (2, 16384), stride (32768, 2)
+    for len4 in dict.fromkeys((1024, top_k + 256, top_k + 512)):
+        for fill_val in (float("-inf"), torch.finfo(torch.float32).min):
+            storage4.fill_(float("inf"))
+            logits4[0, :len4] = fill_val
+            logits4[1, :len4] = fill_val
+            logits4[1, :32] = torch.arange(32, dtype=torch.float32, device="cuda")
+            lengths4 = torch.full((2,), len4, dtype=torch.int32, device="cuda")
+            out4 = torch.full((2, top_k), -2, dtype=torch.int32, device="cuda")
+            torch.ops._C.persistent_topk(
+                logits4, lengths4, out4, workspace, top_k, cols4
+            )
+            torch.accelerator.synchronize()
+            _assert_exact_topk(logits4, out4, lengths4)
+
+    # 4b) Negative-infinity cutoff in >= 200k split/merge strided regime.
+    storage4_long = torch.full(
+        (1, 2 * vis3), float("inf"), dtype=torch.float32, device="cuda"
+    )
+    logits4_long = storage4_long[:, ::2]  # shape (1, 262144), stride (524288, 2)
+    logits4_long[0, :15000] = float("-inf")
+    lengths4_long = torch.tensor([15000], dtype=torch.int32, device="cuda")
+    out4_long = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+    torch.ops._C.persistent_topk(
+        logits4_long, lengths4_long, out4_long, workspace, top_k, vis3
+    )
+    torch.accelerator.synchronize()
+    _assert_exact_topk(logits4_long, out4_long, lengths4_long)
+
+    # 5a) All-NaN (+NaN and sign-set -NaN) strided views across all regimes.
+    for cols5, len5 in (
+        (1024, 1024),
+        (3072, top_k + 256),
+        (16384, top_k + 256),
+        (vis3, 15000),
+    ):
+        for neg_nan in (False, True):
+            storage5 = torch.full(
+                (1, 2 * cols5), float("nan"), dtype=torch.float32, device="cuda"
+            )
+            if neg_nan:
+                storage5.view(torch.int32).fill_(-1)
+            logits5 = storage5[:, ::2]
+            lengths5 = torch.tensor([len5], dtype=torch.int32, device="cuda")
+            out5 = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+            torch.ops._C.persistent_topk(
+                logits5, lengths5, out5, workspace, top_k, cols5
+            )
+            torch.accelerator.synchronize()
+            k5 = min(len5, top_k)
+            valid5 = (out5[0] >= 0) & (out5[0] < len5)
+            assert int(valid5.sum().item()) == k5
+            assert torch.all(valid5 | (out5[0] == -1))
+            valid_idx5 = out5[0][valid5]
+            assert valid_idx5.unique().numel() == k5
+            assert torch.isnan(logits5[0, valid_idx5.long()]).all()
+
+    # 5b) Mixed +NaN/-NaN, +inf, finite, and -inf ordering parity on strided views.
+    for cols5m, len5m in (
+        (3072, top_k + 256),
+        (16384, top_k + 256),
+        (vis3, 15000),
+    ):
+        storage5m = torch.full(
+            (1, 2 * cols5m), float("inf"), dtype=torch.float32, device="cuda"
+        )
+        logits5m = storage5m[:, ::2]
+        logits5m[0, :len5m] = torch.linspace(
+            -100.0, 100.0, len5m, dtype=torch.float32, device="cuda"
+        )
+        logits5m[0, :16] = float("nan")
+        logits5m[0, 16:32].view(torch.int32).fill_(-1)
+        logits5m[0, 32:48] = float("inf")
+        logits5m[0, 48:64] = float("-inf")
+        lengths5m = torch.tensor([len5m], dtype=torch.int32, device="cuda")
+        out5m = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+        torch.ops._C.persistent_topk(
+            logits5m, lengths5m, out5m, workspace, top_k, cols5m
+        )
+        torch.accelerator.synchronize()
+        assert torch.all((out5m[0] >= 0) & (out5m[0] < len5m))
+        assert out5m[0].unique().numel() == top_k
+        actual5m = logits5m[0, out5m[0].long()]
+        expected5m = logits5m[0, :len5m].topk(top_k).values
+        assert int(torch.isnan(actual5m).sum().item()) == 32
+        torch.testing.assert_close(
+            actual5m[~torch.isnan(actual5m)].sort().values,
+            expected5m[~torch.isnan(expected5m)].sort().values,
+            rtol=0,
+            atol=0,
+        )
