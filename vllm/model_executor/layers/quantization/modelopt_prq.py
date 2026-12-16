@@ -67,7 +67,6 @@ class PrqCodec:
         self,
         moe,
         group_size: int,
-        w2_group_size: int,
         codebook: str | None = None,
     ):
         """The B12X `PackedSource` of routed experts in this format."""
@@ -75,8 +74,6 @@ class PrqCodec:
 
         if self.b12x_codec != "p2":
             extra["prq_codec"] = self.b12x_codec
-        if w2_group_size != group_size:
-            extra["prq2_w2_group_size"] = w2_group_size
         if codebook is not None:
             extra["p1_codebook"] = codebook
         return moe.PackedSource(format="prq2", prq2_group_size=group_size, **extra)
@@ -143,7 +140,6 @@ class PrqRecipe:
 
     codec: PrqCodec
     group_size: int
-    w2_group_size: int  # routed experts' FC2 scale group; group_size elsewhere
     codebook: str | None = None  # PRQ1 seed codebook
 
 
@@ -170,7 +166,7 @@ def prq_recipe(recipe: dict[str, Any], prefix: str) -> PrqRecipe:
             f"{prefix}: PRQ scale_kind {recipe['scale_kind']!r} is not supported "
             "(only direct group scales)"
         )
-    return PrqRecipe(codec, group, w2_group, book)
+    return PrqRecipe(codec, group, book)
 
 
 @dataclass(frozen=True)
@@ -706,7 +702,7 @@ class PrqMoERuntime:
         capacity: int,
         weight_scales_2: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
-        recipe = recipe or PrqRecipe(PRQ2, 128, 128)
+        recipe = recipe or PrqRecipe(PRQ2, 128)
         moe = get_b12x_fused_moe()
         assert moe is not None
         self.moe = moe
@@ -734,12 +730,7 @@ class PrqMoERuntime:
         )
 
         plan = moe.plan_weights(
-            source=recipe.codec.moe_source(
-                moe,
-                recipe.group_size,
-                recipe.w2_group_size,
-                recipe.codebook,
-            ),
+            source=recipe.codec.moe_source(moe, recipe.group_size, recipe.codebook),
             activation=moe.ActivationSpec(
                 mode="a16",
                 nonlinearity=layout.nonlinearity,
@@ -990,16 +981,11 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         local_i, codec = intermediate_size_per_partition, self.codec
         w13_rows = local_i * self.layout.w13_parts
         seeds, e4m3 = torch.uint8, torch.float8_e4m3fn
-        group, w2_group = self.recipe.group_size, self.recipe.w2_group_size
-        if hidden_size % group:
+        group = self.recipe.group_size
+        if hidden_size % group or local_i % group:
             raise ValueError(
-                f"PRQ hidden size {hidden_size} must align to group_size {group}"
-            )
-        if local_i % w2_group:
-            raise ValueError(
-                f"PRQ {self.prefix}: padded FC2 rows (I {local_i} not a multiple of "
-                f"group_size {w2_group}) are not supported yet "
-                "(needs FlashInfer pack_weight(in_features=...) logical-K support)"
+                f"PRQ {self.prefix}: hidden size {hidden_size} and FC2 width "
+                f"{local_i} must be divisible by group_size {group}"
             )
         if local_i % codec.seed_weights:
             raise ValueError(
@@ -1011,7 +997,7 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
             ("w13_weight", (num_experts, w13_rows, codec.seed_bytes(h)), seeds),
             ("w13_weight_scale", (num_experts, w13_rows, h // group), e4m3),
             ("w2_weight", (num_experts, h, codec.seed_bytes(local_i)), seeds),
-            ("w2_weight_scale", (num_experts, h, local_i // w2_group), e4m3),
+            ("w2_weight_scale", (num_experts, h, local_i // group), e4m3),
         ):
             layer.register_parameter(
                 name,

@@ -20,7 +20,7 @@ from vllm.model_executor.layers.quantization.modelopt import (
 
 EXPERTS = "model.layers.0.mixer.experts"
 SHARED = "model.layers.0.mixer.shared_experts.up_proj"
-G128 = prq.PrqRecipe(prq.PRQ2, 128, 128)
+G128 = prq.PrqRecipe(prq.PRQ2, 128)
 
 
 def _recipe(group=128, algo="PRQ2"):
@@ -92,6 +92,7 @@ def test_prq_mixed_config_and_mamba2_slices(b12x_stub, monkeypatch):
     """Validate MIXED_PRECISION PRQ recipes, routed parent-prefix / mixed-format
     checks, and Mamba2 z_proj PRQ2 alongside NVFP4 x/B/C/dt slices."""
     for extra, match in (
+        (_recipe(group=128) | {"moe_w2_group_size": 64}, "moe_w2_group_size"),
         ({"quant_algo": "PRQ2", "group_size": 48}, "unsupported PRQ2 recipe"),
         (
             {"quant_algo": "PRQ2", "group_size": 128, "scale_kind": "reciprocal"},
@@ -124,7 +125,7 @@ def test_prq_mixed_config_and_mamba2_slices(b12x_stub, monkeypatch):
     )
     qkv = cfg.get_quant_method(MagicMock(spec=LinearBase), f"{attn}.qkv_proj")
     assert isinstance(qkv, prq.ModelOptPrqLinearMethod)
-    assert qkv.recipe == prq.PrqRecipe(prq.PRQ1, 128, 128, "dual32")
+    assert qkv.recipe == prq.PrqRecipe(prq.PRQ1, 128, "dual32")
 
     routed = MagicMock(spec=RoutedExperts)
     routed.moe_config = _moe_config()
