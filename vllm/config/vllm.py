@@ -1070,6 +1070,9 @@ class VllmConfig:
                     f"method {model_config.quantization}. Supported dtypes: "
                     f"{supported_dtypes}"
                 )
+            quant_config.enable_disaggregated_quantization = (
+                model_config.enable_disaggregated_quantization
+            )
             quant_config.maybe_update_config(
                 model_config.model,
                 hf_config=model_config.hf_config,
@@ -2104,11 +2107,11 @@ class VllmConfig:
 
         if (
             self.model_config is not None
-            and self.model_config.has_activation_phases
+            and self.model_config.enable_disaggregated_quantization
             and self.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
         ):
             logger.warning_once(
-                "Activation phases require piecewise graphs for mixed batches. "
+                "Mixed batches need piecewise graphs for disaggregated quantization. "
                 "Using FULL_AND_PIECEWISE."
             )
             self.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE

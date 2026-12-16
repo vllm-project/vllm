@@ -46,28 +46,6 @@ def test_args_resolve_ambiguous_strings_by_field():
     assert args.moe == QuantSpec(weight=kMxfp4Static, activation=kMxfp4Dynamic)
 
 
-def test_activation_phases():
-    from vllm.config import VllmConfig
-    from vllm.model_executor.model_loader.base_loader import log_online_quantization
-
-    args = QuantizationConfigArgs(
-        linear={"activation": {"prefill": "fp8_per_token", "decode": None}},
-        moe={"activation": {"prefill": "mxfp4", "decode": "mxfp8"}},
-    )
-    assert args.linear.activation_phases.prefill == kFp8DynamicTokenSym
-    assert args.linear.activation_phases.decode is None
-    assert args.moe.activation_phases.prefill == kMxfp4Dynamic
-    assert args.moe.activation_phases.decode == kMxfp8Dynamic
-
-    with pytest.raises(ValueError, match="matched no quantized layers"):
-        log_online_quantization(VllmConfig(quant_config=OnlineQuantizationConfig(args)))
-
-    with pytest.raises(ValueError, match="decode"):
-        QuantSpec(activation={"prefill": "mxfp4"})
-    with pytest.raises(ValueError, match="checkpoint weights"):
-        QuantSpec(weight="mxfp4", activation={"prefill": "mxfp4", "decode": None})
-
-
 def test_quant_spec_resolves_string_to_quant_key():
     spec = quant_spec(weight="mxfp8", activation="fp8_per_token")
     assert spec.weight == kMxfp8Static

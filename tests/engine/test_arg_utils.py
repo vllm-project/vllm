@@ -390,39 +390,41 @@ def test_jit_monitor_mode_arg(mode):
     assert engine_args.create_observability_config().jit_monitor_mode == mode
 
 
-def test_activation_phases_require_opt_in(tmp_path, caplog_vllm):
+def test_disaggregated_quantization_requires_opt_in(tmp_path, caplog_vllm):
     from transformers import LlamaConfig
 
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kNvfp4Dynamic,
-    )
-
-    spec = {"linear": {"activation": {"prefill": "nvfp4", "decode": None}}}
     LlamaConfig(
         architectures=["LlamaForCausalLM"],
         quantization_config={
             "quant_method": "modelopt",
             "quant_algo": "MIXED_PRECISION",
             "quantized_layers": {
-                "model.layers.0.mlp.down_proj": {"quant_algo": "NVFP4"}
+                "model.layers.0.mlp.down_proj": {
+                    "quant_algo": "W4A16_NVFP4",
+                    "input_quant_algo": "NVFP4",
+                }
             },
-            **spec,
         },
     ).save_pretrained(tmp_path)
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = ["--model", str(tmp_path)]
     config = EngineArgs.from_cli_args(parser.parse_args(args)).create_model_config()
-    assert not config.has_activation_phases
-    assert "model provider requests" in caplog_vllm.text
+    assert not config.enable_disaggregated_quantization
 
-    args.extend(["--quantization-config", json.dumps(spec)])
+    args.append("--enable-disaggregated-quantization")
     config = EngineArgs.from_cli_args(parser.parse_args(args)).create_model_config()
-    assert config.quantization == "modelopt_mixed"
-    assert config.has_activation_phases
-    phase = config.quantization_config.linear.activation_phases
-    assert phase.prefill == kNvfp4Dynamic
-    assert phase.decode is None
+    assert config.enable_disaggregated_quantization
     assert "can reduce accuracy" in caplog_vllm.text
+
+    from vllm.config import LoadConfig, VllmConfig
+    from vllm.model_executor.layers.linear import LinearBase
+
+    quant = VllmConfig.get_quantization_config(config, LoadConfig())
+    assert quant is not None
+    with pytest.raises(ValueError, match="does not support disaggregated"):
+        quant.get_quant_method(
+            LinearBase(16, 16, disable_tp=True), "model.layers.0.mlp.down_proj"
+        )
 
 
 def test_sleep_mode_backend_arg():

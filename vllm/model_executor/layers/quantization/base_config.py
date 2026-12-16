@@ -14,7 +14,6 @@ from transformers import PreTrainedConfig
 
 if TYPE_CHECKING:
     from vllm.config.cache import CacheDType
-    from vllm.config.quantization import ActivationPhases
     from vllm.model_executor.layers.quantization import QuantizationMethods
     from vllm.model_executor.layers.quantization.online.base import (
         OnlineQuantizationConfig,
@@ -59,9 +58,6 @@ class QuantizeMethodBase(ABC):
 
         Expects create_weights to have been called before on the layer."""
         raise NotImplementedError
-
-    def set_activation_phases(self, phases: "ActivationPhases") -> None:
-        raise ValueError(f"{type(self).__name__} does not support activation phases")
 
     # Not required functions
     def embedding(self, layer: torch.nn.Module, *args, **kwargs) -> torch.Tensor:
@@ -136,6 +132,7 @@ class QuantizationConfig(ABC):
     """Suffixes of quantization parameters that may be present in the checkpoint but
     not in the model, and should be ignored if unexpected during loading. These are used
     after remapping, so should be in vLLM format (e.g. .q_scale, not .q.scale)."""
+    enable_disaggregated_quantization: bool = False
     online_quantization_config: "OnlineQuantizationConfig | None" = None
 
     def __init__(self):
@@ -400,13 +397,6 @@ def resolve_quant_method(
         # Untargeted quantized layers still execute the native checkpoint method.
         if checkpoint_is_quantized:
             current_platform.verify_quantization(quant_config.get_name())
-            if online_config.args.has_activation_phases:
-                spec = online_config.get_activation_override(type(layer), prefix)
-                if spec is not None and spec.activation_phases is not None:
-                    assert base_quant_method is not None
-                    base_quant_method.set_activation_phases(spec.activation_phases)
-                    kind = "moe" if isinstance(layer, RoutedExperts) else "linear"
-                    online_config.unmatched_activation_phases.discard(kind)
         return base_quant_method
 
     if isinstance(layer, ParallelLMHead):

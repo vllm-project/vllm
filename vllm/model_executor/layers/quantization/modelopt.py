@@ -2317,6 +2317,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                     sorted(
                         (key, value.upper() if isinstance(value, str) else str(value))
                         for key, value in info.items()
+                        if key != "input_quant_algo"
+                        or self.enable_disaggregated_quantization
                     )
                 )
         return None
@@ -2478,6 +2480,15 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         quant_algo = self._resolve_quant_algo(prefix)
         if isinstance(layer, RoutedExperts):
             _reject_w8a16_fp8_moe(quant_algo, prefix)
+
+        if (
+            self.enable_disaggregated_quantization
+            and isinstance(layer, (LinearBase, RoutedExperts))
+            and self._resolve_layer_field(prefix, "input_quant_algo") is not None
+        ):
+            raise ValueError(
+                f"{prefix}: {quant_algo} does not support disaggregated quantization"
+            )
 
         if quant_algo is not None and quant_algo.lower() in B12X_BLOCK_CODECS:
             from .modelopt_block_quant import (

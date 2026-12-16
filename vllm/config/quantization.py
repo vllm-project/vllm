@@ -37,7 +37,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
     kMxfp8Dynamic,
     kMxfp8Static,
-    kNvfp4Dynamic,
     kNvfp4DynamicToken,
     kNvfp4Static,
 )
@@ -52,7 +51,6 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "fp8_per_block_dynamic": kFp8Dynamic128Sym,
     "mxfp8": kMxfp8Dynamic,
     "mxfp4": kMxfp4Dynamic,
-    "nvfp4": kNvfp4Dynamic,
     "nvfp4_per_token": kNvfp4DynamicToken,
     "int8_per_channel_static": kInt8StaticChannelSym,
     "lut_b": kLutBStatic,
@@ -70,7 +68,6 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
 _WEIGHT_QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "mxfp8": kMxfp8Static,
     "mxfp4": kMxfp4Static,
-    "nvfp4": kNvfp4Static,
     "int8_per_group_32": kInt8Static32Sym,
 }
 
@@ -113,17 +110,6 @@ def quant_key_name(quant_key: QuantKey | None) -> str | None:
 
 
 @config
-class ActivationPhases:
-    """Activation formats for rows that share one set of weights."""
-
-    prefill: QuantKeyField = Field(...)
-    """Activation key for prompt rows, or null for unquantized activations."""
-
-    decode: QuantKeyField = Field(...)
-    """Activation key for decode rows, or null for unquantized activations."""
-
-
-@config
 class QuantSpec:
     """Quantization spec for one layer kind (linear or MoE).
 
@@ -137,7 +123,7 @@ class QuantSpec:
     """Weight quantization key, or a name from QUANT_KEY_NAMES."""
 
     activation: QuantKeyField = _UNSET
-    """Activation key, or separate prefill and decode keys for checkpoint weights."""
+    """Activation quantization key, or a name from QUANT_KEY_NAMES."""
 
     hadamard_size: int | None = None
     """Block size (a power of two) of an orthonormal Hadamard rotation applied
@@ -146,18 +132,8 @@ class QuantSpec:
     unchanged up to quantization error, which the rotation shrinks by spreading
     outliers across each block. Linear layers only; validated with MXFP4."""
 
-    activation_phases: ActivationPhases | None = field(init=False, default=None)
-    """The per-phase override, separate from the scalar key used by kernels."""
-
     fields_set: frozenset[str] = field(init=False, repr=False, compare=False)
     """Names explicitly provided when constructing this spec."""
-
-    @field_validator("activation", mode="plain")
-    @classmethod
-    def _parse_activation(cls, v: Any) -> QuantKey | ActivationPhases | None:
-        if isinstance(v, dict):
-            return ActivationPhases(**v)
-        return _coerce_quant_key(v)
 
     @field_validator("weight", mode="before")
     @classmethod
@@ -181,11 +157,6 @@ class QuantSpec:
                 setattr(self, field_name, None)
             else:
                 fields_set.add(field_name)
-        if isinstance(self.activation, ActivationPhases):
-            if self.weight is not None:
-                raise ValueError("Per-phase activations require checkpoint weights")
-            self.activation_phases = self.activation
-            self.activation = None
         # `None` means "no rotation", so a set size is always explicit.
         if self.hadamard_size is not None:
             fields_set.add("hadamard_size")
@@ -194,20 +165,14 @@ class QuantSpec:
     def __str__(self) -> str:
         """The spec as configured, e.g. `mxfp4` or
         `{"weight":"mxfp4","activation":null}`."""
-        weight = quant_key_name(self.weight)
-        if self.activation_phases is not None:
-            phase = {
-                "prefill": quant_key_name(self.activation_phases.prefill),
-                "decode": quant_key_name(self.activation_phases.decode),
-            }
-            name = json.dumps(
-                {"weight": weight, "activation": phase}, separators=(",", ":")
-            )
-        elif "activation" in self.fields_set:
-            spec = {"weight": weight, "activation": quant_key_name(self.activation)}
-            name = json.dumps(spec, separators=(",", ":"))
+        if "activation" not in self.fields_set:
+            name = str(quant_key_name(self.weight))
         else:
-            name = str(weight)
+            spec = {
+                "weight": quant_key_name(self.weight),
+                "activation": quant_key_name(self.activation),
+            }
+            name = json.dumps(spec, separators=(",", ":"))
         if self.hadamard_size is not None:
             name = f"{name}_hadamard{self.hadamard_size}"
         return name
@@ -240,13 +205,6 @@ class QuantizationConfigArgs:
     Mutually exclusive with `linear` and `moe`.
     """
 
-    @property
-    def has_activation_phases(self) -> bool:
-        return any(
-            spec is not None and spec.activation_phases is not None
-            for spec in (self.linear, self.moe)
-        )
-
     @field_validator("linear", "moe", mode="before")
     @classmethod
     def _coerce_spec(cls, v: Any, info: ValidationInfo) -> Any:
@@ -262,7 +220,7 @@ class QuantizationConfigArgs:
                     f"online shorthand {v!r} does not define a {field_name} spec"
                 )
             return spec
-        return QuantSpec(weight=v)
+        return QuantSpec(weight=_coerce_quant_key(v))
 
     @field_validator("targets", mode="before")
     @classmethod
@@ -290,10 +248,6 @@ class QuantizationConfigArgs:
                 raise ValueError(
                     f"targets[{pattern}] must be an online shorthand name or "
                     f"a quantization spec, got {type(target).__name__}"
-                )
-            if isinstance(target, QuantSpec) and target.activation_phases is not None:
-                raise ValueError(
-                    "Per-phase activation is only supported on linear and moe specs"
                 )
             if pattern.startswith("re:"):
                 try:
@@ -443,8 +397,6 @@ def merge_quantization_config(
     ) -> QuantSpec | None:
         if base_spec is None or override_spec is None:
             return override_spec or base_spec
-        if override_spec.activation_phases is not None:
-            raise ValueError("Per-phase activations require checkpoint weights")
         if (
             base_spec.hadamard_size is not None
             and "weight" in override_spec.fields_set
@@ -497,6 +449,6 @@ def user_activation_override(kind: str, config: Any) -> tuple[QuantKey | None, b
         args = model_config.quantization_config if model_config else None
         is_args = isinstance(args, QuantizationConfigArgs)
         spec = getattr(args, kind) if is_args else None
-    if spec is None or spec.activation_phases is not None:
+    if spec is None:
         return None, False
     return spec.activation, "activation" in spec.fields_set

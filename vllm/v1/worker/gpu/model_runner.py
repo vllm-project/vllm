@@ -1535,7 +1535,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
             # Short prompt tails still need the prefill activation format.
             decode_graph_eligible = (
-                not self.model_config.has_activation_phases
+                not self.model_config.enable_disaggregated_quantization
                 and bool((prefill_runs_as_decode_np | ~is_prefilling_np).all())
             )
 
@@ -1670,7 +1670,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Prepare positions and seq_lens.
         phase_order = prefill_offsets = None
         num_prefill_rows = 0
-        if batch_req_state.has_prefill and self.model_config.has_activation_phases:
+        if (
+            batch_req_state.has_prefill
+            and self.model_config.enable_disaggregated_quantization
+        ):
             remaining = (
                 batch_req_state.prefill_len_np
                 - batch_req_state.num_computed_prefill_tokens_np
@@ -2022,7 +2025,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.lora_config, self.lora_state, req_ids, dummy_run
             )
 
-        split_phases = self.model_config.has_activation_phases and (
+        split_phases = self.model_config.enable_disaggregated_quantization and (
             is_profile or (batch_req_state is not None and batch_req_state.has_prefill)
         )
         skip_compiled = False
