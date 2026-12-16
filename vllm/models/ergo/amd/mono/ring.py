@@ -136,7 +136,9 @@ class RingPool:
             return
         if self.own_mirror:
             self.mirror.copy_(step[:1], non_blocking=True)
-        w = self.tables[RP.T_SWITCH : RP.T_SWITCH + 1]
+        # one read of the host-written word: the half and the switch step must
+        # come from the same value
+        w = self.tables[RP.T_SWITCH : RP.T_SWITCH + 1].clone()
         half = w & 1
         past = step[:1] >= (w >> 1)
         self.tables[RP.T_PHASE : RP.T_PHASE + 1].copy_(
