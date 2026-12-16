@@ -509,6 +509,53 @@ class TestParse:
             ("get_weather", json.dumps({"location": "SF"}))
         ]
 
+    def test_final_json_content_type_is_answer(self, harmony_parser, chat_request):
+        """A lone `json` after the final channel is an answer, not a tool call."""
+        reasoning, content, tool_calls = harmony_parser.parse(
+            "",
+            chat_request,
+            model_output_token_ids=encode_output(
+                '<|channel|>final json<|message|>{"answer": 42}<|end|>'
+            ),
+        )
+
+        assert reasoning is None
+        assert content == '{"answer": 42}'
+        assert tool_calls is None
+        assert_parser_is_reset(harmony_parser)
+
+    def test_final_json_constrain_form_is_answer(self, harmony_parser, chat_request):
+        """The canonical `<|constrain|>json` final header stays an answer."""
+        reasoning, content, tool_calls = harmony_parser.parse(
+            "",
+            chat_request,
+            model_output_token_ids=encode_output(
+                '<|channel|>final <|constrain|>json<|message|>{"answer": 42}<|end|>'
+            ),
+        )
+
+        assert reasoning is None
+        assert content == '{"answer": 42}'
+        assert tool_calls is None
+        assert_parser_is_reset(harmony_parser)
+
+    def test_commentary_json_recipient_still_tool_call(
+        self, harmony_parser, chat_request
+    ):
+        """Outside the final channel a bare recipient stays a tool call."""
+        reasoning, content, tool_calls = harmony_parser.parse(
+            "",
+            chat_request,
+            model_output_token_ids=encode_output(
+                '<|channel|>commentary json<|message|>"raw values"<|end|>'
+            ),
+        )
+
+        assert reasoning is None
+        assert content is None
+        assert tool_call_tuples(tool_calls) == [("json", '"raw values"')]
+        assert_parser_is_reset(harmony_parser)
+
 
 class TestParseDelta:
     def test_basic(self, gpt_oss_tokenizer, chat_request):
@@ -551,6 +598,36 @@ class TestParseDelta:
         assert delta.content == "Hello, world!"
         assert delta.reasoning is None
         assert not delta.tool_calls
+
+    def test_final_json_content_type_is_answer(self, gpt_oss_tokenizer, chat_request):
+        """A lone `json` after the final channel streams as content."""
+        parser = HarmonyParser(gpt_oss_tokenizer)
+
+        delta = parser.parse_delta(
+            delta_text="",
+            delta_token_ids=encode_output(
+                '<|channel|>final json<|message|>{"answer": 42}'
+            ),
+            request=chat_request,
+            finished=False,
+        )
+
+        assert delta is not None
+        assert delta.content == '{"answer": 42}'
+        assert delta.reasoning is None
+        assert not delta.tool_calls
+
+        last_delta = parser.parse_delta(
+            delta_text="",
+            delta_token_ids=encode_output("<|end|>"),
+            request=chat_request,
+            finished=True,
+        )
+
+        assert last_delta is None or (
+            last_delta.content == '{"answer": 42}' and not last_delta.tool_calls
+        )
+        assert_parser_is_reset(parser)
 
     def test_malformed_msgs_recovers_raw_content(
         self, gpt_oss_tokenizer, chat_request, malformed_msgs_str
