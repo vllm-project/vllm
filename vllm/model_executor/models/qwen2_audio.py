@@ -637,8 +637,10 @@ class Qwen2AudioMultiModalProcessor(BaseMultiModalProcessor[Qwen2AudioProcessing
             return
 
         extractor = self.info.get_feature_extractor(**hf_kwargs)
-        audio_kwargs = hf_kwargs.get("audio_kwargs")
-        options = audio_kwargs if isinstance(audio_kwargs, Mapping) else hf_kwargs
+        options = self.info.ctx.get_merged_mm_kwargs(hf_kwargs)
+        audio_kwargs = options.get("audio_kwargs")
+        if isinstance(audio_kwargs, Mapping):
+            options.update(audio_kwargs)
         max_length = options.get("max_length")
         max_length = max_length if isinstance(max_length, int) and max_length > 0 else 0
         pad_multiple = options.get("pad_to_multiple_of")

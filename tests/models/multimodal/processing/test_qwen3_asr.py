@@ -8,10 +8,8 @@ import torch
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.models.qwen3_asr import Qwen3ASRProcessor
 
-from vllm import envs
 from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
-from vllm.model_executor.models.qwen3_asr import Qwen3ASRMultiModalProcessor
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.inputs import batched_tensors_equal
@@ -22,28 +20,43 @@ from .test_common import _assert_inputs_equal
 _AUDIO_PROMPT = "<|audio_start|><|audio_pad|><|audio_end|>"
 
 
-def test_preprocessing_budget_rejects_before_feature_extraction(monkeypatch):
+def test_preprocessing_budget_allows_multiple_clips_by_default():
     config = ModelConfig("Qwen/Qwen3-ASR-0.6B", dtype="float32")
     processor = MULTIMODAL_REGISTRY.create_processor(config)
-    assert isinstance(processor, Qwen3ASRMultiModalProcessor)
     audios = [np.zeros(16000, dtype=np.float32)] * 17
-
+    inputs = processor(
+        _AUDIO_PROMPT * len(audios),
+        mm_items=processor.info.parse_mm_data({"audio": audios}),
+    )
     assert config.get_multimodal_config().get_limit_per_prompt("audio") == 999
-    assert len(processor.info.parse_mm_data({"audio": audios})["audio"]) == 17
-    processor._validate_audio_preprocessing_budget(audios, {})
+    assert len(inputs["mm_kwargs"]["audio"]) == len(audios)
 
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", 20_000_000)
+
+@pytest.mark.parametrize(
+    "count,mm_kwargs", [(17, {}), (1, {"audio_kwargs": {"max_length": 560_000}})]
+)
+def test_preprocessing_budget_rejects_prompt(monkeypatch, count, mm_kwargs):
+    monkeypatch.setenv("VLLM_MAX_MEDIA_PREPROCESSING_BYTES", "20000000")
+    config = ModelConfig(
+        "Qwen/Qwen3-ASR-0.6B", dtype="float32", mm_processor_kwargs=mm_kwargs
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(config)
+    audios = [np.zeros(16000, dtype=np.float32)] * count
     with pytest.raises(
         VLLMValidationError, match="Qwen3-ASR audio preprocessing exceeds"
     ):
         processor(
-            _AUDIO_PROMPT * len(audios),
+            _AUDIO_PROMPT * count,
             mm_items=processor.info.parse_mm_data({"audio": audios}),
-            hf_processor_mm_kwargs={},
         )
 
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", 1)
-    processor.get_dummy_mm_inputs({"audio": 1})
+
+def test_preprocessing_budget_allows_profiling(monkeypatch):
+    monkeypatch.setenv("VLLM_MAX_MEDIA_PREPROCESSING_BYTES", "1")
+    config = ModelConfig("Qwen/Qwen3-ASR-0.6B", dtype="float32")
+    processor = MULTIMODAL_REGISTRY.create_processor(config)
+    inputs = processor.get_dummy_mm_inputs({"audio": 1})
+    assert inputs["mm_kwargs"].get_data()["audio_feature_lengths"].tolist() == [3000]
 
 
 @pytest.fixture(params=["Qwen/Qwen3-ASR-0.6B", "Qwen/Qwen3-ASR-0.6B-hf"])
