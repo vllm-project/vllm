@@ -298,7 +298,11 @@ class EngineCoreClient(ABC):
     async def commit_elastic_ep(self) -> None:
         raise NotImplementedError
 
-    async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
+    async def prepare_elastic_ep(
+        self,
+        new_data_parallel_size: int,
+        removed_dp_ranks: list[int] | None = None,
+    ) -> None:
         raise NotImplementedError
 
     async def abort_external_elastic_ep(self, error: str) -> None:
@@ -644,6 +648,7 @@ class ElasticScalingCache:
     existing_core_engines: list[EngineIdentity]
     num_new_core_engines: int
     pending_notifications: dict[EEPNotificationType, set[int]]
+    removed_dp_ranks: list[int] | None = None
 
 
 class MPClient(EngineCoreClient):
@@ -1690,7 +1695,14 @@ class DPAsyncMPClient(AsyncMPClient):
                     events = dict(await poller.poll())
                     if scale_rcv_socket in events:
                         buf = scale_rcv_socket.recv(flags=zmq.NOBLOCK).result()
-                        msg_type, new_engine_count = msgspec.msgpack.decode(buf)
+                        decoded_scale = msgspec.msgpack.decode(buf)
+                        msg_type = decoded_scale[0]
+                        new_engine_count = decoded_scale[1]
+                        active_dp_ranks = (
+                            list(decoded_scale[2])
+                            if len(decoded_scale) >= 3
+                            else list(range(new_engine_count))
+                        )
                         assert msg_type == "SCALE_ELASTIC_EP"
                         # Update engine_ranks_managed and count_slice
                         parallel_config = self.vllm_config.parallel_config
@@ -1701,16 +1713,14 @@ class DPAsyncMPClient(AsyncMPClient):
                         assert not parallel_config.data_parallel_hybrid_lb
                         # External LB clients continue to manage only local ranks.
                         if not parallel_config.data_parallel_external_lb:
-                            self.engine_ranks_managed = list(range(dp_size))
-                            if len(self.lb_engines) < new_engine_count:
-                                self.lb_engines += [
-                                    [0, 0, 0.0]
-                                    for _ in range(
-                                        new_engine_count - len(self.lb_engines)
-                                    )
-                                ]
-                            else:
-                                self.lb_engines = self.lb_engines[:new_engine_count]
+                            prev_counts = dict(
+                                zip(self.engine_ranks_managed, self.lb_engines)
+                            )
+                            self.engine_ranks_managed = active_dp_ranks
+                            self.lb_engines = [
+                                prev_counts.get(rank, [0, 0, 0.0])
+                                for rank in active_dp_ranks
+                            ]
                         # Forward the scale notification to the coordinator.
                         await socket.send(buf)
                         continue
@@ -1731,14 +1741,15 @@ class DPAsyncMPClient(AsyncMPClient):
                     self.engines_running = running
                     if counts is not None:
                         # Running and waiting counts are global from the
-                        # Coordinator including all EngineCores. Slice to get
-                        # just the cores managed by this client.
+                        # Coordinator indexed by DP slot. Gather just the active
+                        # cores managed by this client (supporting sparse slots).
                         ranks = self.engine_ranks_managed
-                        count_slice = slice(ranks[0], ranks[-1] + 1)
-                        sliced_counts = counts[count_slice]
+                        sliced_counts = [
+                            counts[r] if r < len(counts) else [0, 0, 0.0] for r in ranks
+                        ]
                         self.lb_engines = sliced_counts
                         logger.debug(
-                            "Received counts: %s (%s)", sliced_counts, count_slice
+                            "Received counts: %s (ranks=%s)", sliced_counts, ranks
                         )
 
         resources.stats_update_task = asyncio.create_task(
@@ -1818,7 +1829,11 @@ class DPAsyncMPClient(AsyncMPClient):
         assert coordinator is not None
         return coordinator
 
-    async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
+    async def prepare_elastic_ep(
+        self,
+        new_data_parallel_size: int,
+        removed_dp_ranks: list[int] | None = None,
+    ) -> None:
         cur_data_parallel_size = self.vllm_config.parallel_config.data_parallel_size
 
         assert new_data_parallel_size != cur_data_parallel_size, (
@@ -1826,7 +1841,9 @@ class DPAsyncMPClient(AsyncMPClient):
             f"different from cur_data_parallel_size {cur_data_parallel_size}"
         )
         await self._get_external_eep_coordinator().prepare(
-            cur_data_parallel_size, new_data_parallel_size
+            cur_data_parallel_size,
+            new_data_parallel_size,
+            removed_dp_ranks=removed_dp_ranks,
         )
 
     async def commit_elastic_ep(self) -> None:
@@ -1881,7 +1898,9 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         )
 
         assert len(self.core_engines) > 1
-        self._prepared_elastic_ep: tuple[int, int] | None = None
+        self._prepared_elastic_ep: (
+            tuple[int, int, list[int], list[int], list[int]] | None
+        ) = None
 
         self.eng_start_index = (
             len(self.core_engines) * self.client_index
@@ -1898,8 +1917,10 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             # This is for streaming-input session affinity.
             return engine
 
-        # Engines are in rank order.
-        if (eng_index := request.data_parallel_rank) is None and (
+        # Engines are in sorted active rank order.
+        if (requested_dp_rank := request.data_parallel_rank) is not None:
+            eng_index = self.engine_ranks_managed.index(requested_dp_rank)
+        elif (
             eng_index := get_late_interaction_engine_index(
                 request.pooling_params, len(self.core_engines)
             )
@@ -2019,7 +2040,11 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             assert cache.num_new_core_engines < 0
             old_dp_size = len(cache.existing_core_engines)
             new_dp_size = old_dp_size + cache.num_new_core_engines
-            engine_manager.scale_down_elastic_ep(old_dp_size, new_dp_size)
+            engine_manager.scale_down_elastic_ep(
+                old_dp_size,
+                new_dp_size,
+                removed_dp_ranks=cache.removed_dp_ranks,
+            )
             self.vllm_config.parallel_config.data_parallel_size_local = len(
                 engine_manager.local_engine_actors
             )
@@ -2061,34 +2086,61 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         prepared = self._prepared_elastic_ep
         if prepared is None:
             raise RuntimeError("Elastic EP scaling has not been prepared")
-        new_data_parallel_size, num_redundant_experts = prepared
+        (
+            new_data_parallel_size,
+            num_redundant_experts,
+            new_active_dp_ranks,
+            added_dp_ranks,
+            removed_dp_ranks,
+        ) = prepared
         cur_data_parallel_size = len(self.core_engines)
         if new_data_parallel_size > cur_data_parallel_size:
-            await self._commit_scale_up_elastic_ep(new_data_parallel_size)
+            await self._commit_scale_up_elastic_ep(
+                new_data_parallel_size, new_active_dp_ranks, added_dp_ranks
+            )
         else:
-            await self._commit_scale_down_elastic_ep(new_data_parallel_size)
+            await self._commit_scale_down_elastic_ep(
+                new_data_parallel_size, new_active_dp_ranks, removed_dp_ranks
+            )
         self.vllm_config.parallel_config.eplb_config.num_redundant_experts = (
             num_redundant_experts
         )
         self._prepared_elastic_ep = None
 
-    async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
+    async def prepare_elastic_ep(
+        self,
+        new_data_parallel_size: int,
+        removed_dp_ranks: list[int] | None = None,
+    ) -> None:
         """Prepare elastic EP scaling without routing requests to new engines."""
+        from vllm.distributed.elastic_ep.membership import (
+            check_sparse_backend_support,
+            resolve_elastic_ep_membership,
+        )
+
+        cur_data_parallel_size = len(self.core_engines)
+        parallel_config = self.vllm_config.parallel_config
+        new_active_dp_ranks, added_dp_ranks, resolved_removed_dp_ranks = (
+            resolve_elastic_ep_membership(
+                self.engine_ranks_managed,
+                new_data_parallel_size,
+                parallel_config.elastic_ep_max_dp_size,
+                removed_dp_ranks=removed_dp_ranks,
+            )
+        )
+        check_sparse_backend_support(
+            parallel_config.all2all_backend, new_active_dp_ranks
+        )
         if (prepared := self._prepared_elastic_ep) is not None:
-            if prepared[0] == new_data_parallel_size:
+            if (
+                prepared[0] == new_data_parallel_size
+                and prepared[2] == new_active_dp_ranks
+            ):
                 return
             raise RuntimeError("Elastic EP scaling is already prepared")
-        cur_data_parallel_size = len(self.core_engines)
-        assert self.vllm_config.parallel_config.data_parallel_backend == "ray", (
+        assert parallel_config.data_parallel_backend == "ray", (
             "Only ray DP backend supports scaling elastic EP"
         )
-        parallel_config = self.vllm_config.parallel_config
-        if new_data_parallel_size > parallel_config.elastic_ep_max_dp_size:
-            raise ValueError(
-                f"Cannot scale to data_parallel_size {new_data_parallel_size}; "
-                "--elastic-ep-max-dp-size is "
-                f"{parallel_config.elastic_ep_max_dp_size}."
-            )
         num_experts = self.vllm_config.model_config.get_num_experts()
         num_physical_experts = (
             num_experts + parallel_config.eplb_config.num_redundant_experts
@@ -2106,12 +2158,23 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                 f"{-(-num_experts * cur_data_parallel_size // num_physical_experts)}"
             )
         if new_data_parallel_size < cur_data_parallel_size:
-            await self._prepare_scale_down_elastic_ep(new_data_parallel_size)
+            await self._prepare_scale_down_elastic_ep(
+                new_data_parallel_size, new_active_dp_ranks
+            )
         else:
             await self._prepare_scale_up_elastic_ep(
-                new_data_parallel_size, num_redundant_experts
+                new_data_parallel_size,
+                num_redundant_experts,
+                new_active_dp_ranks,
+                added_dp_ranks,
             )
-        self._prepared_elastic_ep = new_data_parallel_size, num_redundant_experts
+        self._prepared_elastic_ep = (
+            new_data_parallel_size,
+            num_redundant_experts,
+            new_active_dp_ranks,
+            added_dp_ranks,
+            resolved_removed_dp_ranks,
+        )
 
     def _eep_wait_for_setup_switch_complete(self) -> asyncio.Future:
         """Wait for core engines to switch to the new setup.
@@ -2147,8 +2210,16 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         self,
         new_data_parallel_size: int,
         rank_type: ReconfigureRankType = ReconfigureRankType.KEEP_CURRENT_RANK,
+        active_dp_ranks: list[int] | None = None,
     ) -> ReconfigureDistributedRequest:
+        from vllm.distributed.elastic_ep.membership import is_contiguous_prefix
+
         parallel_config = self.vllm_config.parallel_config
+        normalized_active = (
+            None
+            if active_dp_ranks is None or is_contiguous_prefix(active_dp_ranks)
+            else list(active_dp_ranks)
+        )
         return ReconfigureDistributedRequest(
             new_data_parallel_size=new_data_parallel_size,
             new_data_parallel_rank=rank_type,
@@ -2157,12 +2228,15 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             new_data_parallel_master_port=parallel_config.data_parallel_master_port,
             new_data_parallel_master_port_list=parallel_config._data_parallel_master_port_list,
             coord_store_port=parallel_config._coord_store_port,
+            active_dp_ranks=normalized_active,
         )
 
     async def _prepare_scale_up_elastic_ep(
         self,
         new_data_parallel_size: int,
         num_redundant_experts: int,
+        new_active_dp_ranks: list[int],
+        added_dp_ranks: list[int],
     ) -> None:
         """Prepare scale up by creating new engine cores and reconfiguring
         existing ones."""
@@ -2171,37 +2245,42 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         # Phase 1: Send reconfig messages to existing engines
         reconfig_futures = []
         for engine in self.core_engines:
-            reconfig_request = self._make_reconfig_request(new_data_parallel_size)
+            reconfig_request = self._make_reconfig_request(
+                new_data_parallel_size, active_dp_ranks=new_active_dp_ranks
+            )
             coro = self._call_utility_async(
                 "reinitialize_distributed", reconfig_request, engine=engine
             )
             reconfig_futures.append(asyncio.create_task(coro))
 
-        # Phase 2: Create new engines
+        # Phase 2: Create new engines in the lowest free slots
         assert isinstance(self.resources.engine_manager, CoreEngineActorManager)
         start_new_worker_future = asyncio.to_thread(
             self.resources.engine_manager.scale_up_elastic_ep,
             self.vllm_config,
             new_data_parallel_size,
             num_redundant_experts,
+            new_dp_ranks=added_dp_ranks,
+            active_dp_ranks=new_active_dp_ranks,
         )
 
         # Phase 3: Wait for new engines to be created
         # and reconfig messages to be received
         await asyncio.gather(start_new_worker_future, *reconfig_futures)
         ready_keys = [future.result() for future in reconfig_futures]
-        ready_keys.extend(
-            f"eep_ready/{rank}"
-            for rank in range(len(self.core_engines), new_data_parallel_size)
-        )
+        ready_keys.extend(f"eep_ready/{rank}" for rank in added_dp_ranks)
         await asyncio.to_thread(self._coord_store.wait, ready_keys)
         logger.info("[Elastic EP] Successfully started new engines")
 
-    async def _commit_scale_up_elastic_ep(self, new_data_parallel_size: int) -> None:
-        new_core_engines = [
-            rank.to_bytes(2, "little")
-            for rank in range(len(self.core_engines), new_data_parallel_size)
-        ]
+    async def _commit_scale_up_elastic_ep(
+        self,
+        new_data_parallel_size: int,
+        new_active_dp_ranks: list[int],
+        added_dp_ranks: list[int],
+    ) -> None:
+        from vllm.distributed.elastic_ep.membership import is_contiguous_prefix
+
+        new_core_engines = [rank.to_bytes(2, "little") for rank in added_dp_ranks]
 
         await self.pause_scheduler_async(
             mode=self._eep_commit_pause_mode(), clear_cache=False
@@ -2221,10 +2300,20 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             wait_future.cancel()
             raise
 
-        self.core_engines.extend(new_core_engines)
+        prev_counts = dict(zip(self.engine_ranks_managed, self.lb_engines))
+        self.engine_ranks_managed = list(new_active_dp_ranks)
+        self.core_engines = [rank.to_bytes(2, "little") for rank in new_active_dp_ranks]
+        self.lb_engines = [
+            prev_counts.get(rank, [0, 0, 0.0]) for rank in new_active_dp_ranks
+        ]
         # Update the parallel config
         parallel_config = self.vllm_config.parallel_config
         parallel_config.data_parallel_size = new_data_parallel_size
+        parallel_config._active_dp_ranks = (
+            None
+            if is_contiguous_prefix(new_active_dp_ranks)
+            else list(new_active_dp_ranks)
+        )
         if isinstance(self.resources.engine_manager, CoreEngineActorManager):
             parallel_config.data_parallel_size_local = len(
                 self.resources.engine_manager.local_engine_actors
@@ -2233,22 +2322,33 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         # stats_update_task connection
         self._ensure_stats_update_task()
         scale_up_marker = msgspec.msgpack.encode(
-            ("SCALE_ELASTIC_EP", new_data_parallel_size)
+            ("SCALE_ELASTIC_EP", new_data_parallel_size, new_active_dp_ranks)
         )
         await self.scale_send_socket.send(scale_up_marker)
 
         logger.info(
-            "[Elastic EP] Scale up completed, new data parallel size: %s",
+            "[Elastic EP] Scale up completed, new data parallel size: %s "
+            "(active_dp_ranks=%s)",
             new_data_parallel_size,
+            new_active_dp_ranks,
         )
         await self.resume_scheduler_async()
 
-    async def _prepare_scale_down_elastic_ep(self, new_data_parallel_size: int) -> None:
+    async def _prepare_scale_down_elastic_ep(
+        self,
+        new_data_parallel_size: int,
+        new_active_dp_ranks: list[int],
+    ) -> None:
         self._setup_elastic_ep_reconfig_bootstrap()
 
+        surviving_set = set(new_active_dp_ranks)
         reconfig_futures = []
-        for engine in self.core_engines[:new_data_parallel_size]:
-            reconfig_request = self._make_reconfig_request(new_data_parallel_size)
+        for dp_rank, engine in zip(self.engine_ranks_managed, self.core_engines):
+            if dp_rank not in surviving_set:
+                continue
+            reconfig_request = self._make_reconfig_request(
+                new_data_parallel_size, active_dp_ranks=new_active_dp_ranks
+            )
             coro = self._call_utility_async(
                 "reinitialize_distributed", reconfig_request, engine=engine
             )
@@ -2257,39 +2357,60 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         ready_keys = await asyncio.gather(*reconfig_futures)
         await asyncio.to_thread(self._coord_store.wait, ready_keys)
 
-    async def _commit_scale_down_elastic_ep(self, new_data_parallel_size: int) -> None:
+    async def _commit_scale_down_elastic_ep(
+        self,
+        new_data_parallel_size: int,
+        new_active_dp_ranks: list[int],
+        removed_dp_ranks: list[int],
+    ) -> None:
         """Scale down the data parallel size by shutting down and
         reconfiguring existing engine cores."""
+        from vllm.distributed.elastic_ep.membership import is_contiguous_prefix
+
         cur_data_parallel_size = len(self.core_engines)
+        old_ranks = list(self.engine_ranks_managed)
+        old_core_engines = list(self.core_engines)
+        old_lb_engines = list(self.lb_engines)
+        removed_set = set(removed_dp_ranks)
 
         self.eep_scaling_cache = ElasticScalingCache(
-            existing_core_engines=self.core_engines.copy(),
+            existing_core_engines=old_core_engines.copy(),
             num_new_core_engines=new_data_parallel_size - cur_data_parallel_size,
             pending_notifications=dict(),
+            removed_dp_ranks=list(removed_dp_ranks),
         )
 
-        old_core_engines = self.core_engines
         # NOTE(yongji): Immediately stop sending requests to the removing engines.
-        self.core_engines = old_core_engines[:new_data_parallel_size]
-        self.lb_engines = self.lb_engines[:new_data_parallel_size]
-        # Pending coordinator snapshots must use the surviving ranks too.
-        self.engine_ranks_managed = self.engine_ranks_managed[:new_data_parallel_size]
-        for rank in range(new_data_parallel_size, cur_data_parallel_size):
+        surviving_pairs = [
+            (rank, engine, lb)
+            for rank, engine, lb in zip(old_ranks, old_core_engines, old_lb_engines)
+            if rank not in removed_set
+        ]
+        self.engine_ranks_managed = [rank for rank, _, _ in surviving_pairs]
+        self.core_engines = [engine for _, engine, _ in surviving_pairs]
+        self.lb_engines = [lb for _, _, lb in surviving_pairs]
+        for rank in removed_dp_ranks:
             self._kv_event_sources.pop(rank, None)
-        removed_dp_size = cur_data_parallel_size - new_data_parallel_size
+
         eep_mode = self._eep_commit_pause_mode()
-        pause_modes = [eep_mode] * new_data_parallel_size + ["abort"] * removed_dp_size
         pause_futures = [
-            self._call_utility_async("pause_scheduler", mode, False, engine=engine)
-            for mode, engine in zip(pause_modes, old_core_engines)
+            self._call_utility_async(
+                "pause_scheduler",
+                "abort" if rank in removed_set else eep_mode,
+                False,
+                engine=engine,
+            )
+            for rank, engine in zip(old_ranks, old_core_engines)
         ]
         await asyncio.gather(*pause_futures)
         assert isinstance(self.resources.engine_manager, CoreEngineActorManager)
-        self.resources.engine_manager.remove_run_refs_for_scale_down(removed_dp_size)
+        self.resources.engine_manager.remove_run_refs_for_scale_down(
+            len(removed_dp_ranks), removed_dp_ranks=removed_dp_ranks
+        )
         wait_future = self._eep_wait_for_setup_switch_complete()
         reconfig_futures = []
-        for cur_dp_rank, engine in enumerate(old_core_engines):
-            if cur_dp_rank < new_data_parallel_size:
+        for cur_dp_rank, engine in zip(old_ranks, old_core_engines):
+            if cur_dp_rank not in removed_set:
                 coro = self._call_utility_async(
                     "commit_prepared_elastic_ep", engine=engine
                 )
@@ -2297,6 +2418,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                 reconfig_request = self._make_reconfig_request(
                     new_data_parallel_size,
                     ReconfigureRankType.SHUTDOWN_CURRENT_RANK,
+                    active_dp_ranks=new_active_dp_ranks,
                 )
                 coro = self._call_utility_async(
                     "reinitialize_distributed", reconfig_request, engine=engine
@@ -2306,10 +2428,16 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         try:
             await asyncio.gather(*reconfig_futures)
 
-            self.vllm_config.parallel_config.data_parallel_size = new_data_parallel_size
+            parallel_config = self.vllm_config.parallel_config
+            parallel_config.data_parallel_size = new_data_parallel_size
+            parallel_config._active_dp_ranks = (
+                None
+                if is_contiguous_prefix(new_active_dp_ranks)
+                else list(new_active_dp_ranks)
+            )
             self._ensure_stats_update_task()
             scale_down_marker = msgspec.msgpack.encode(
-                ("SCALE_ELASTIC_EP", new_data_parallel_size)
+                ("SCALE_ELASTIC_EP", new_data_parallel_size, new_active_dp_ranks)
             )
             await self.scale_send_socket.send(scale_down_marker)
             await wait_future
@@ -2319,6 +2447,8 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             raise
 
         logger.info(
-            "[Elastic EP] Scale down completed, new data parallel size: %s",
+            "[Elastic EP] Scale down completed, new data parallel size: %s "
+            "(active_dp_ranks=%s)",
             new_data_parallel_size,
+            new_active_dp_ranks,
         )

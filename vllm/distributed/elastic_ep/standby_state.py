@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Sequence
+
 import torch
 
 from vllm.distributed.device_communicators.pynccl import defer_comm_warmup_on_rocm
+from vllm.distributed.elastic_ep.membership import build_active_global_ranks
 from vllm.distributed.parallel_state import (
     _init_stateless_group,
     _node_count,
@@ -44,6 +47,7 @@ def create_standby_groups(
     use_all2all: bool,
     enable_eplb: bool = True,
     backend: str | None = None,
+    active_dp_ranks: Sequence[int] | None = None,
 ) -> None:
     global \
         _STANDBY_WORLD, \
@@ -54,14 +58,24 @@ def create_standby_groups(
 
     from vllm.distributed.utils import get_cached_tcp_store_client
 
-    assert new_world_size_across_dp == torch.distributed.get_world_size() * new_dp_size
+    inner_world_size = torch.distributed.get_world_size()
+    assert new_world_size_across_dp == inner_world_size * new_dp_size
     world_group = get_world_group()
     assert isinstance(world_group, StatelessGroupCoordinator)
     backend = backend or world_group.backend
 
     coord_store = get_cached_tcp_store_client(master_ip, coord_store_port)
 
-    standby_world_ranks = [list(range(new_world_size_across_dp))]
+    resolved_active_dp_ranks = (
+        list(active_dp_ranks)
+        if active_dp_ranks is not None
+        else list(range(new_dp_size))
+    )
+    assert len(resolved_active_dp_ranks) == new_dp_size
+    active_global_ranks = build_active_global_ranks(
+        resolved_active_dp_ranks, inner_world_size
+    )
+    standby_world_ranks = [active_global_ranks]
     _STANDBY_WORLD = _init_stateless_group(
         standby_world_ranks,
         "world",
@@ -76,7 +90,7 @@ def create_standby_groups(
     pcp_size = get_pcp_group().world_size
     pp_size = get_pp_group().world_size
 
-    all_ranks = torch.arange(new_world_size_across_dp).reshape(
+    all_ranks = torch.tensor(active_global_ranks, dtype=torch.int64).reshape(
         -1, new_dp_size, pp_size, pcp_size, tp_size
     )
     standby_dp_ranks = all_ranks.transpose(1, 4).reshape(-1, new_dp_size).unbind(0)

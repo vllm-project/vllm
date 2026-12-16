@@ -607,6 +607,9 @@ class CoreEngineActorManager:
         )
 
         self.placement_group_is_local = []
+        self.rank_to_actor: dict[int, object] = {}
+        self.rank_to_pg: dict[int, object] = {}
+        self.rank_to_is_local: dict[int, bool] = {}
         refs = []
         for index, local_index, pg in zip(
             range(dp_size), local_dp_ranks, placement_groups
@@ -654,6 +657,9 @@ class CoreEngineActorManager:
             else:
                 self.remote_engine_actors.append(actor)
             self.placement_group_is_local.append(local_client)
+            self.rank_to_actor[index] = actor
+            self.rank_to_pg[index] = pg
+            self.rank_to_is_local[index] = local_client
             refs.append(actor.wait_for_init.remote())
 
         ray.get(refs)
@@ -878,7 +884,9 @@ class CoreEngineActorManager:
 
     @staticmethod
     def add_dp_placement_groups(
-        old_vllm_config: VllmConfig, new_data_parallel_size: int
+        old_vllm_config: VllmConfig,
+        new_data_parallel_size: int,
+        new_dp_ranks: list[int] | None = None,
     ) -> tuple[list["PlacementGroup"], list[int]]:
         """Add placement groups for new data parallel size."""
         import ray
@@ -892,6 +900,12 @@ class CoreEngineActorManager:
 
         if num_pg_to_create <= 0:
             return [], []
+        target_ranks = (
+            list(new_dp_ranks)
+            if new_dp_ranks is not None
+            else list(range(old_dp_size, new_data_parallel_size))
+        )
+        assert len(target_ranks) == num_pg_to_create
 
         dp_master_ip = old_vllm_config.parallel_config.data_parallel_master_ip
         world_size = old_vllm_config.parallel_config.world_size
@@ -934,7 +948,7 @@ class CoreEngineActorManager:
                 if num_pg_created >= num_pg_to_create:
                     break
 
-                rank = old_dp_size + num_pg_created
+                rank = target_ranks[num_pg_created]
 
                 # Create bundles with node constraint for master node
                 if node_ip == dp_master_ip:
@@ -964,6 +978,8 @@ class CoreEngineActorManager:
         cur_vllm_config: VllmConfig,
         new_data_parallel_size: int,
         num_redundant_experts: int,
+        new_dp_ranks: list[int] | None = None,
+        active_dp_ranks: list[int] | None = None,
     ) -> None:
         import copy
 
@@ -971,6 +987,7 @@ class CoreEngineActorManager:
         from ray.runtime_env import RuntimeEnv
         from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
+        from vllm.distributed.elastic_ep.membership import is_contiguous_prefix
         from vllm.v1.engine.core import DPMoEEngineCoreActor, EngineCoreActor
 
         actor_class = (
@@ -988,9 +1005,16 @@ class CoreEngineActorManager:
             f"than current data parallel size {cur_data_parallel_size} "
             "for scale up"
         )
+        target_ranks = (
+            list(new_dp_ranks)
+            if new_dp_ranks is not None
+            else list(range(cur_data_parallel_size, new_data_parallel_size))
+        )
 
         placement_groups, local_dp_ranks = self.add_dp_placement_groups(
-            cur_vllm_config, new_data_parallel_size
+            cur_vllm_config,
+            new_data_parallel_size,
+            new_dp_ranks=target_ranks,
         )
 
         world_size = cur_vllm_config.parallel_config.world_size
@@ -1001,12 +1025,16 @@ class CoreEngineActorManager:
             env_vars=self.env_vars_dict | {"VLLM_ELASTIC_EP_SCALE_UP_LAUNCH": "1"}
         )
         new_actors = []
-        for i, (pg, local_rank) in enumerate(zip(placement_groups, local_dp_ranks)):
-            rank = cur_data_parallel_size + i
+        for rank, pg, local_rank in zip(target_ranks, placement_groups, local_dp_ranks):
             dp_vllm_config = copy.deepcopy(cur_vllm_config)
             if new_data_parallel_size > 1:
                 _apply_dp_identity_suffix(dp_vllm_config, rank)
             dp_vllm_config.parallel_config.data_parallel_size = new_data_parallel_size
+            dp_vllm_config.parallel_config._active_dp_ranks = (
+                None
+                if active_dp_ranks is None or is_contiguous_prefix(active_dp_ranks)
+                else list(active_dp_ranks)
+            )
             dp_vllm_config.parallel_config.eplb_config.num_redundant_experts = (
                 num_redundant_experts
             )
@@ -1052,6 +1080,9 @@ class CoreEngineActorManager:
                 self.remote_engine_actors.append(actor)
             self.created_placement_groups.append(pg)
             self.placement_group_is_local.append(local_client)
+            self.rank_to_actor[rank] = actor
+            self.rank_to_pg[rank] = pg
+            self.rank_to_is_local[rank] = local_client
 
         ray.get([actor.wait_for_init.remote() for actor in new_actors])
         for actor in new_actors:
@@ -1060,7 +1091,10 @@ class CoreEngineActorManager:
             self.actor_run_ref_dict[actor] = ref
 
     def scale_down_elastic_ep(
-        self, cur_data_parallel_size: int, new_data_parallel_size: int
+        self,
+        cur_data_parallel_size: int,
+        new_data_parallel_size: int,
+        removed_dp_ranks: list[int] | None = None,
     ) -> None:
         import ray
 
@@ -1069,28 +1103,41 @@ class CoreEngineActorManager:
             f"than new_data_parallel_size {new_data_parallel_size} "
             "for scale down"
         )
-        for _ in range(cur_data_parallel_size - new_data_parallel_size):
-            pg = self.created_placement_groups.pop()
-            is_local = self.placement_group_is_local.pop()
+        if removed_dp_ranks is None:
+            ranks_to_remove = sorted(self.rank_to_actor)[
+                -(cur_data_parallel_size - new_data_parallel_size) :
+            ]
+        else:
+            ranks_to_remove = list(removed_dp_ranks)
+
+        for rank in ranks_to_remove:
+            actor = self.rank_to_actor.pop(rank)
+            pg = self.rank_to_pg.pop(rank)
+            is_local = self.rank_to_is_local.pop(rank)
             if is_local:
-                self.local_engine_actors.pop()
+                self.local_engine_actors.remove(actor)
             else:
-                self.remote_engine_actors.pop()
+                self.remote_engine_actors.remove(actor)
+            if pg in self.created_placement_groups:
+                idx = self.created_placement_groups.index(pg)
+                self.created_placement_groups.pop(idx)
+                if idx < len(self.placement_group_is_local):
+                    self.placement_group_is_local.pop(idx)
             ray.util.remove_placement_group(pg)
 
-    def remove_run_refs_for_scale_down(self, removed_dp_size: int) -> None:
+    def remove_run_refs_for_scale_down(
+        self,
+        removed_dp_size: int,
+        removed_dp_ranks: list[int] | None = None,
+    ) -> None:
         if removed_dp_size <= 0:
             return
-        flags = self.placement_group_is_local[-removed_dp_size:]
-        li = len(self.local_engine_actors) - 1
-        ri = len(self.remote_engine_actors) - 1
-        for is_local in reversed(flags):
-            if is_local:
-                actor = self.local_engine_actors[li]
-                li -= 1
-            else:
-                actor = self.remote_engine_actors[ri]
-                ri -= 1
+        if removed_dp_ranks is None:
+            ranks_to_remove = sorted(self.rank_to_actor)[-removed_dp_size:]
+        else:
+            ranks_to_remove = list(removed_dp_ranks)
+        for rank in ranks_to_remove:
+            actor = self.rank_to_actor[rank]
             ref = self.actor_run_ref_dict.pop(actor)
             self.run_refs.remove(ref)
 
@@ -1603,6 +1650,12 @@ def wait_for_engine_startup(
             elastic_ep_max_dp_size = msg.get("elastic_ep_max_dp_size")
             if elastic_ep_max_dp_size is not None and local:
                 parallel_config.elastic_ep_max_dp_size = elastic_ep_max_dp_size
+            ready_dp_size = msg.get("data_parallel_size")
+            if ready_dp_size is not None and local:
+                parallel_config.data_parallel_size = ready_dp_size
+            ready_active_dp_ranks = msg.get("active_dp_ranks")
+            if ready_active_dp_ranks is not None and local:
+                parallel_config._active_dp_ranks = list(ready_active_dp_ranks)
 
             # Validate config hash consistency across DP workers for MoE models.
             # Compare possibly-updated engine config hashes with each other.

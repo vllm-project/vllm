@@ -378,7 +378,12 @@ class ElasticEPScalingState:
         assert self.new_dp_group is not None
         new_dp_group = self.new_dp_group
         self.engine_core.dp_group = new_dp_group
-        self.engine_core.dp_rank = new_dp_group.rank()
+        if (
+            self.reconfig_request is not None
+            and self.reconfig_request.new_data_parallel_rank
+            != ReconfigureRankType.KEEP_CURRENT_RANK
+        ):
+            self.engine_core.dp_rank = self.reconfig_request.new_data_parallel_rank
         self.engine_core.dp_store = self.new_dp_store
         engines_running = int(self.engine_core.engines_running)
         current_wave = self.engine_core.current_wave
@@ -416,16 +421,25 @@ class ElasticEPScalingState:
                 "commit_scale_down",
                 self.reconfig_request.new_data_parallel_size,
                 removing,
+                self.reconfig_request.active_dp_ranks,
             ),
         )
         if self.old_dp_group.rank() == 0:
             logger.info("[Elastic EP] EPLB reshuffle completed")
 
     def _update_parallel_config(self):
+        from vllm.distributed.elastic_ep.membership import is_contiguous_prefix
+
         assert self.reconfig_request is not None
         reconfig_request = self.reconfig_request
         parallel_config = self.vllm_config.parallel_config
         parallel_config.data_parallel_size = reconfig_request.new_data_parallel_size
+        parallel_config._active_dp_ranks = (
+            None
+            if reconfig_request.active_dp_ranks is None
+            or is_contiguous_prefix(reconfig_request.active_dp_ranks)
+            else list(reconfig_request.active_dp_ranks)
+        )
         if (
             reconfig_request.new_data_parallel_rank
             != ReconfigureRankType.KEEP_CURRENT_RANK
