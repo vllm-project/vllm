@@ -57,12 +57,14 @@ inline bool on_gfx115x_int4() {
   return result;
 }
 
-// gfx12 (RDNA4) walks K in LDS-sized chunks too: K * N past the medium
-// kernel's 1.2x LDS bound is then served by the CHUNKED kernel.
+// gfx1200/gfx1201 (RDNA4) walk K in LDS-sized chunks too: every K * N past
+// LDS then takes the CHUNKED launch path. "gfx120" matches the targets of
+// on_gfx12x() in vllm/platforms/rocm.py, which leaves out gfx1250; the skinny
+// GEMMs are not built for gfx1250.
 inline bool on_gfx12_int4() {
   static const bool result = [] {
     const auto* dprops = get_device_prop();
-    return std::string(dprops->gcnArchName).find("gfx12") != std::string::npos;
+    return std::string(dprops->gcnArchName).find("gfx120") != std::string::npos;
   }();
   return result;
 }

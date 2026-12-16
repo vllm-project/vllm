@@ -19,7 +19,12 @@ if not current_platform.is_rocm():
 
 pytest.importorskip("triton")
 
-from vllm.platforms.rocm import on_gfx1x, on_gfx115x, on_gfx1151  # noqa: E402
+from vllm.platforms.rocm import (  # noqa: E402
+    on_gfx1x,
+    on_gfx12x,
+    on_gfx115x,
+    on_gfx1151,
+)
 
 device = "cuda"
 
@@ -898,7 +903,7 @@ def _hip_skinny_reference(
         (4, 1024, 2048, 128),
         (5, 1024, 2048, 32),
         # K * batch beyond what LDS holds (32768 fp16 elements), so gfx115x
-        # walks K in chunks; elsewhere the op rejects these, as the layer
+        # and gfx12 walk K in chunks; elsewhere the op rejects these, as the layer
         # routes them to Triton. The per-row window shrinks as the batch grows,
         # so these cover a single reload and several, with and without a short
         # final chunk. 20992 is not a multiple of the K step either, so it
@@ -932,8 +937,8 @@ def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G, has_zp):
 
     if M > MAX_SKINNY_BATCH_SIZE and not on_gfx1151():
         pytest.skip("6..8 rows are gfx1151 only")
-    if K * M > LDS_CAPACITY_ELEMENTS and not on_gfx115x():
-        pytest.skip("deep-K HIP path is gfx115x only")
+    if K * M > LDS_CAPACITY_ELEMENTS and not (on_gfx115x() or on_gfx12x()):
+        pytest.skip("deep-K HIP path is gfx115x and gfx12 only")
     if has_zp and N % 8:
         pytest.skip("zero points pack 8 output rows per word")
 
@@ -1348,7 +1353,10 @@ def test_rdna_hybrid_w4a16_dispatch_boundaries(
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("has_zp", [False, True])
 def test_rdna_hybrid_w4a16_medium_skinny_matches_reference(dtype, has_zp):
-    """Validate the HIP medium path against an FP32 dequantization reference."""
+    """Validate K*M between the LDS and medium bounds against an FP32 reference.
+
+    The medium kernel serves this; gfx115x and gfx12 take the CHUNKED kernel.
+    """
     if not torch.cuda.is_available():
         pytest.skip("CUDA/HIP device not available")
 
