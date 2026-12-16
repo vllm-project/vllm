@@ -40,7 +40,6 @@ from vllm.v1.kv_offload.tiering.base import (
 )
 from vllm.v1.kv_offload.tiering.io_errors import IOFailureKind
 from vllm.v1.kv_offload.tiering.manager import (
-    _TRANSIENT_STORE_FAILURES_IGNORED,
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
 )
@@ -51,6 +50,7 @@ _BP_WARMUP = EMABackpressureDetector.DEFAULT_WARMUP_COMPLETIONS
 _BP_HIGH_WATER_S = 1000.0
 _BP_LOW_WATER_S = 500.0
 _BP_FAILURE_THRESHOLD = EMABackpressureDetector.DEFAULT_FAILURE_THRESHOLD
+_TRANSIENT_FAILURES_IGNORED = EMABackpressureDetector._TRANSIENT_FAILURES_IGNORED
 
 _CTX = ReqContext(req_id="test")
 _MOCK_OFFLOADING_SPEC = MagicMock()
@@ -687,7 +687,7 @@ class TestBackpressure:
         """A run of transient failures (e.g. the process ran out of file
         descriptors) doesn't throttle a healthy tier until it outlasts the
         tolerated burst; then stores stop failing one by one."""
-        n = _TRANSIENT_STORE_FAILURES_IGNORED + _BP_FAILURE_THRESHOLD
+        n = _TRANSIENT_FAILURES_IGNORED + _BP_FAILURE_THRESHOLD
         bp = self._fail_stores_with(IOFailureKind.TRANSIENT, n - 1)
         assert bp.is_under_pressure() is False
         assert self.tier.num_store_submissions == n - 1
@@ -698,7 +698,7 @@ class TestBackpressure:
     def test_transient_run_restarts_after_another_outcome(self, setup, interrupt_kind):
         """A successful store (None), or a failure that counts anyway, ends a
         run of transient failures, so the next run is tolerated in full again."""
-        n = _TRANSIENT_STORE_FAILURES_IGNORED
+        n = _TRANSIENT_FAILURES_IGNORED
         self._fail_stores_with(IOFailureKind.TRANSIENT, n)
         if interrupt_kind is None:
             self.tier.fail_stores = False

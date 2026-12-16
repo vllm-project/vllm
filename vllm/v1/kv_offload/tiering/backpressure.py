@@ -5,6 +5,11 @@ from __future__ import annotations
 import time
 from abc import ABC, abstractmethod
 
+from vllm.v1.kv_offload.tiering.io_errors import (
+    IOFailureKind,
+    indicates_tier_pressure,
+)
+
 
 class BackpressurePolicy(ABC):
     """Decides what action to take when a detector signals pressure."""
@@ -132,8 +137,9 @@ class BackpressureDetector(ABC):
     @abstractmethod
     def on_store_completed(self, elapsed_s: float, num_bytes: int) -> None: ...
 
-    def on_store_failed(self) -> None:
-        """Observe a store job that completed with `success=False`.
+    def on_store_failed(self, kind: IOFailureKind = IOFailureKind.UNKNOWN) -> None:
+        """Observe a store job that completed with `success=False`, failing
+        for the reason `kind` the tier reported.
 
         Ignored by default; detectors may treat failures as pressure.
         """
@@ -240,6 +246,12 @@ class EMABackpressureDetector(BackpressureDetector):
     # as p2p, whose store failures are per-request rather than tier health.
     DEFAULT_FAILURE_THRESHOLD = 3
 
+    # Consecutive transient store failures (e.g. EMFILE) tolerated before
+    # further ones count toward the failure threshold. A short burst doesn't
+    # throttle a healthy tier; a lasting one does, so stores stop failing
+    # one by one.
+    _TRANSIENT_FAILURES_IGNORED = 10
+
     # Failure-induced pressure raises the EMA to this multiple of the high
     # water mark, enough for ThrottledDropPolicy (ramp_factor=2.0) to drop
     # every store until idle decay lets a probe store through.
@@ -317,6 +329,8 @@ class EMABackpressureDetector(BackpressureDetector):
         # failures.
         self._failure_threshold = failure_threshold
         self._consecutive_failures: int = 0
+        # Consecutive transient failures, up to _TRANSIENT_FAILURES_IGNORED.
+        self._transient_failures: int = 0
         # Failure-induced pressure can start before warmup completes, so it
         # must be allowed to decay during warmup.
         self._failure_tripped: bool = False
@@ -341,6 +355,7 @@ class EMABackpressureDetector(BackpressureDetector):
         now = time.monotonic()
         s_per_mib = elapsed_s / (num_bytes / self._MIB)
         self._consecutive_failures = 0
+        self._transient_failures = 0
         self._completions += 1
         if self._completions <= self._warmup_completions:
             self._warmup_samples.append(s_per_mib)
@@ -364,13 +379,21 @@ class EMABackpressureDetector(BackpressureDetector):
         else:
             self._healthy_streak = 0
 
-    def on_store_failed(self) -> None:
+    def on_store_failed(self, kind: IOFailureKind = IOFailureKind.UNKNOWN) -> None:
         """Enter pressure after `failure_threshold` consecutive failures.
 
-        Idle decay then lets probe stores through: a failed probe re-enters
-        pressure at once, and a successful one resets the failure streak.
+        The first `_TRANSIENT_FAILURES_IGNORED` transient failures in a row
+        don't count; a successful store or a failure of another kind ends
+        the run. Idle decay then lets probe stores through: a failed probe
+        re-enters pressure at once, and a successful one resets the failure
+        streak.
         """
         if self._failure_threshold is None:
+            return
+        if indicates_tier_pressure(kind):
+            self._transient_failures = 0
+        elif self._transient_failures < self._TRANSIENT_FAILURES_IGNORED:
+            self._transient_failures += 1
             return
         self._consecutive_failures += 1
         self._healthy_streak = 0
@@ -431,6 +454,7 @@ class EMABackpressureDetector(BackpressureDetector):
         self._pressure_cleared_at = 0.0
         self._cooldown_count = 0
         self._consecutive_failures = 0
+        self._transient_failures = 0
         self._failure_tripped = False
         self._policy.reset()
 
