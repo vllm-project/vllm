@@ -115,7 +115,7 @@ def test_image_preprocessing_budget_is_per_prompt(model_id, monkeypatch):
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     images = [Image.new("RGB", (224, 224), color) for color in ("red", "blue")]
     image_prompt = "(<image>./</image>)\n"
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", 8 * 1024**2)
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", 8 * 1024**2)
 
     result = processor(
         image_prompt,
@@ -225,7 +225,7 @@ def test_image_and_video_share_preprocessing_budget(monkeypatch):
     mm_items = processor.info.parse_mm_data(
         {"image": Image.new("RGB", (224, 224)), "video": [_video_item(1, 224, 224)]}
     )
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", 8 * 1024**2)
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", 8 * 1024**2)
     with pytest.raises(VLLMValidationError, match="VLLM_MAX_MEDIA_PREPROCESSING_BYTES"):
         processor(
             "(<image>./</image>)(<video>./</video>)",
