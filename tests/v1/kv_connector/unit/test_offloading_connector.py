@@ -746,7 +746,9 @@ def test_cpu_offloading_lazy_store(cpu_block_size: int | None) -> None:
     )
     llm = LLM(
         model="meta-llama/Llama-3.2-1B-Instruct",
-        max_model_len=2048,
+        # The pool must cover this length, and stay small enough for the
+        # fillers to evict the prompt.
+        max_model_len=512,
         gpu_memory_utilization=0.5,
         # A small pool, so a few filler requests evict the prompt's blocks.
         num_gpu_blocks_override=32,
@@ -805,7 +807,7 @@ def test_cpu_offloading_lazy_store_of_a_finished_request() -> None:
     )
     llm = LLM(
         model="meta-llama/Llama-3.2-1B-Instruct",
-        max_model_len=2048,
+        max_model_len=384,
         gpu_memory_utilization=0.5,
         # The filler needs the whole pool, so it takes the prompt's blocks as
         # soon as the pool frees them.
@@ -823,7 +825,7 @@ def test_cpu_offloading_lazy_store_of_a_finished_request() -> None:
         prefix_len = 6 * block_size
         prompt = TokensPrompt(prompt_token_ids=list(range(1, prefix_len + 2)))
         filler = TokensPrompt(
-            prompt_token_ids=list(range(1000, 1000 + 24 * block_size))
+            prompt_token_ids=list(range(1000, 1000 + 20 * block_size))
         )
 
         cold, _ = llm.generate([prompt, filler], sampling_params, use_tqdm=False)
