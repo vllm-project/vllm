@@ -644,3 +644,53 @@ def test_create_manager_keeps_custom_constructor_compatible(enable_events):
 
     expected = [ECStored(mm_hashes=["img1"], medium="GPU")] if enable_events else []
     assert manager.take_events() == expected
+
+
+# ------------------ explicit max_num_encoder_input_tokens ------------------ #
+def test_encoder_compute_budget_defaults_and_is_raised_to_the_largest_item():
+    config = _scheduler_config(max_num_batched_tokens=4096)
+    assert config.max_num_encoder_input_tokens == 4096
+    assert not config.encoder_compute_budget_is_explicit
+
+    compute_budget, cache_size = compute_mm_encoder_budget(config, {"video": 131072})
+    # Unchanged behaviour: the budget fits one declared-largest item.
+    assert (compute_budget, cache_size) == (131072, 131072)
+
+
+def test_explicit_encoder_compute_budget_is_kept_below_the_largest_item():
+    config = _scheduler_config(
+        max_num_batched_tokens=4096, max_num_encoder_input_tokens=12000
+    )
+    assert config.encoder_compute_budget_is_explicit
+
+    compute_budget, cache_size = compute_mm_encoder_budget(config, {"video": 131072})
+    # Kept as given; items above it are rejected at admission, so the cache
+    # only needs to hold one budget-sized item.
+    assert compute_budget == 12000
+    assert cache_size == 12000
+
+
+def test_explicit_encoder_compute_budget_keeps_a_larger_requested_cache():
+    config = _scheduler_config(
+        max_num_batched_tokens=4096,
+        max_num_encoder_input_tokens=12000,
+        encoder_cache_size=48000,
+    )
+    compute_budget, cache_size = compute_mm_encoder_budget(config, {"video": 131072})
+    assert (compute_budget, cache_size) == (12000, 48000)
+
+
+def test_explicit_encoder_compute_budget_rejects_non_positive_values():
+    with pytest.raises(ValueError):
+        _scheduler_config(max_num_batched_tokens=4096, max_num_encoder_input_tokens=0)
+
+
+def test_explicit_encoder_compute_budget_from_engine_args():
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(["--max-num-encoder-input-tokens", "12000"])
+    assert EngineArgs.from_cli_args(args).max_num_encoder_input_tokens == 12000
+    args = parser.parse_args([])
+    assert EngineArgs.from_cli_args(args).max_num_encoder_input_tokens is None

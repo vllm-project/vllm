@@ -822,3 +822,40 @@ def test_video_jpeg_budget_charges_stacked_output(
     assert metadata["video_backend"] == "jpeg_sequence"
     # Per-frame decodes plus the stacked output.
     assert budget.used == side * side * 4 * count + frames.nbytes
+
+
+# ------------------ server-side video ceilings ------------------ #
+def test_video_ceiling_clamps_request_num_frames():
+    merged = VideoMediaIO.merge_kwargs(
+        {"num_frames": 128, "fps": 2, "max_num_frames": 128},
+        {"num_frames": 1024},
+    )
+    video_io = VideoMediaIO(ImageMediaIO(), **merged)
+    assert video_io.num_frames == 128
+    assert "max_num_frames" not in video_io.kwargs
+
+
+def test_video_ceiling_caps_all_frames_and_fps():
+    merged = VideoMediaIO.merge_kwargs(
+        {"num_frames": 128, "fps": 2, "max_num_frames": 128, "max_fps": 2},
+        {"fps": 30},
+    )
+    video_io = VideoMediaIO(ImageMediaIO(), **merged)
+    assert video_io.kwargs["fps"] == 2
+    all_frames = VideoMediaIO(ImageMediaIO(), num_frames=-1, max_num_frames=64)
+    assert all_frames.num_frames == 64
+
+
+def test_video_ceiling_cannot_be_raised_by_a_request():
+    merged = VideoMediaIO.merge_kwargs(
+        {"num_frames": 32, "max_num_frames": 64, "max_fps": 2},
+        {"num_frames": 512, "max_num_frames": 4096, "max_fps": 60, "fps": 60},
+    )
+    assert merged["max_num_frames"] == 64 and merged["max_fps"] == 2
+    video_io = VideoMediaIO(ImageMediaIO(), **merged)
+    assert video_io.num_frames == 64 and video_io.kwargs["fps"] == 2
+
+
+def test_video_without_ceiling_is_unchanged():
+    merged = VideoMediaIO.merge_kwargs({"num_frames": 32}, {"num_frames": 1024})
+    assert VideoMediaIO(ImageMediaIO(), **merged).num_frames == 1024

@@ -522,20 +522,41 @@ def compute_mm_encoder_budget(
             "max_num_batched_tokens."
         )
 
-    encoder_compute_budget = max(
-        scheduler_config.max_num_encoder_input_tokens, max_tokens_per_mm_item
-    )
+    largest_modality = max(mm_max_toks_per_item, key=lambda m: mm_max_toks_per_item[m])
+    explicit = getattr(scheduler_config, "encoder_compute_budget_is_explicit", False)
+    if explicit:
+        # Kept as given: items above it are rejected at admission
+        # (InputProcessor), so neither the step budget nor the cache needs room
+        # for a larger item than the budget itself.
+        encoder_compute_budget = scheduler_config.max_num_encoder_input_tokens
+        min_cache_size = encoder_compute_budget
+        if encoder_compute_budget < max_tokens_per_mm_item:
+            logger.warning(
+                "max_num_encoder_input_tokens=%d is below the largest %s item "
+                "the model's processor declares (%d embeddings). Requests with "
+                "a larger item are rejected; cap video frames with "
+                '--media-io-kwargs \'{"video": {"max_num_frames": N}}\' '
+                "to clamp them instead.",
+                encoder_compute_budget,
+                largest_modality,
+                max_tokens_per_mm_item,
+            )
+    else:
+        encoder_compute_budget = max(
+            scheduler_config.max_num_encoder_input_tokens, max_tokens_per_mm_item
+        )
+        min_cache_size = max_tokens_per_mm_item
     # None when a config was built without `__post_init__` resolution.
     requested_cache_size = (
         scheduler_config.encoder_cache_size or scheduler_config.max_num_batched_tokens
     )
-    encoder_cache_size = max(requested_cache_size, max_tokens_per_mm_item)
+    encoder_cache_size = max(requested_cache_size, min_cache_size)
     if encoder_cache_size > requested_cache_size:
         logger.warning(
             "Raising encoder_cache_size from %d to %d tokens so one %s item fits.",
             requested_cache_size,
             encoder_cache_size,
-            max(mm_max_toks_per_item, key=lambda m: mm_max_toks_per_item[m]),
+            largest_modality,
         )
 
     return encoder_compute_budget, encoder_cache_size

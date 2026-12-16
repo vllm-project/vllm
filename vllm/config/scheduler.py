@@ -174,12 +174,26 @@ class SchedulerConfig:
     is_multimodal_model: bool = False
     """True if the model is multimodal."""
 
-    # TODO (ywang96): Make this configurable.
-    max_num_encoder_input_tokens: int = Field(init=False)
-    """Multimodal encoder compute budget, only used in V1.
+    max_num_encoder_input_tokens: int | None = Field(default=None, ge=1)
+    """Multimodal encoder compute budget: the most encoder embeddings one
+    scheduler step may compute, only used in V1. Startup profiling reserves
+    activation memory for this much encoder work, and the scheduler never
+    exceeds it, so items beyond it wait for a later step.
 
-    NOTE: This is not currently configurable. It will be overridden by
-    max_num_batched_tokens in case max multimodal embedding size is larger."""
+    None (default) derives it from `max_num_batched_tokens` and raises it to the
+    largest item the model's processor declares, as before. Set explicitly, the
+    value is kept as given, even below the declared largest item: lower it to
+    reserve less encoder memory (more KV cache) and to encode fewer items per
+    step. A multimodal item with more embeddings than the budget is then
+    rejected at admission instead of being scheduled. Pair a low budget with
+    the video `max_num_frames` ceiling in `--media-io-kwargs` so that requests
+    asking for more frames are clamped rather than rejected.
+
+    Resolved in `__post_init__`; never None afterwards."""
+
+    encoder_compute_budget_is_explicit: bool = Field(default=False, init=False)
+    """Whether `max_num_encoder_input_tokens` was set by the user (set in
+    `__post_init__`). An explicit budget is not raised to the largest item."""
 
     encoder_cache_size: int | None = Field(default=None, ge=1)
     """Multimodal encoder cache size in tokens, only used in V1, or None to
@@ -381,6 +395,7 @@ class SchedulerConfig:
             "enable_chunked_prefill",
             "is_multimodal_model",
             "max_num_encoder_input_tokens",
+            "encoder_compute_budget_is_explicit",
             "encoder_cache_size",
             "policy",
             "disable_chunked_mm_input",
@@ -414,7 +429,11 @@ class SchedulerConfig:
                 " prefix caching; disabling both."
             )
 
-        self.max_num_encoder_input_tokens = self.max_num_batched_tokens
+        self.encoder_compute_budget_is_explicit = (
+            self.max_num_encoder_input_tokens is not None
+        )
+        if self.max_num_encoder_input_tokens is None:
+            self.max_num_encoder_input_tokens = self.max_num_batched_tokens
         if self.encoder_cache_size is None:
             self.encoder_cache_size = self.max_num_batched_tokens
 

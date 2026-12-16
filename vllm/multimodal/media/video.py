@@ -64,6 +64,9 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
             runtime_kwargs.pop("max_width", None)
             runtime_kwargs.pop("max_height", None)
             runtime_kwargs.pop("pool_size", None)
+            # Server-side ceilings are startup-only: a request cannot raise them.
+            runtime_kwargs.pop("max_num_frames", None)
+            runtime_kwargs.pop("max_fps", None)
             # The decode device determines which device the decoded frames
             # (and thus the processor pipeline) live on; startup-only.
             runtime_kwargs.pop("device", None)
@@ -113,6 +116,20 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
         super().__init__()
 
         self.image_io = image_io
+        # Server-side ceilings (--media-io-kwargs '{"video": {"max_num_frames":
+        # 128, "max_fps": 2}}'): request-level num_frames / fps are clamped to
+        # them, and "all frames" (num_frames <= 0) becomes max_num_frames, so no
+        # request can produce a larger video item than the server sized for.
+        max_num_frames = kwargs.pop("max_num_frames", None)
+        max_fps = kwargs.pop("max_fps", None)
+        if max_num_frames is not None and (
+            num_frames <= 0 or num_frames > max_num_frames
+        ):
+            num_frames = max_num_frames
+        if max_fps is not None:
+            fps = kwargs.get("fps")
+            if fps is None or fps <= 0 or fps > max_fps:
+                kwargs["fps"] = max_fps
         self.num_frames = num_frames
         # `kwargs` contains custom arguments from
         # --media-io-kwargs for this modality, merged with
