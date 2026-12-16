@@ -505,6 +505,7 @@ class ECCPUScheduler:
                 continue
             entry = self._cache.get(mm_hash)
             try:
+                self._consume_tombstone(request.request_id, mm_hash)
                 if entry is not None and entry.ready:
                     self._clear_remote_wait(request.request_id, mm_hash)
                 else:
@@ -766,6 +767,7 @@ class ECCPUScheduler:
         if pos.offset + pos.length <= num_computed_tokens:
             # Another occurrence of this hash can still be waiting on its READ.
             return True
+        self._consume_tombstone(request.request_id, mm_hash)
         entry = self._cache.get(mm_hash)
         if entry is not None and entry.ready:
             # Local hit: upstream's update_state_after_alloc pins and
@@ -815,22 +817,23 @@ class ECCPUScheduler:
             if not clocks:
                 del self._deferred_since[mm_hash]
 
+    def _consume_tombstone(self, request_id: str, mm_hash: str) -> None:
+        # Tombstones are scoped to the specific failed transfer's readers; a
+        # later read started or completed by another request never clears or
+        # recovers an already-tombstoned reader.
+        owners = self._tombstones.get(mm_hash)
+        if owners is not None and request_id in owners:
+            owners.discard(request_id)
+            if not owners:
+                del self._tombstones[mm_hash]
+            raise _RemoteUnavailable("the remote read failed")
+
     def _check_remote_failure(
         self, request_id: str, mm_hash: str, since: float, now: float
     ) -> None:
         if now - since > _ADMIT_DEFER_TIMEOUT_S:
             raise _RemoteUnavailable(f"the remote wait exceeded {now - since:.0f}s")
-        owners = self._tombstones.get(mm_hash)
-        if (
-            owners is not None
-            and request_id in owners
-            and mm_hash not in self._in_flight
-            and mm_hash not in self._step_completed
-        ):
-            owners.discard(request_id)
-            if not owners:
-                del self._tombstones[mm_hash]
-            raise _RemoteUnavailable("the remote read failed")
+        self._consume_tombstone(request_id, mm_hash)
 
     def _read_layout(
         self, mm_hash: str, remote: dict[str, Any], num_embeds: int
@@ -985,7 +988,6 @@ class ECCPUScheduler:
         for mm_hash in r.completed:
             self._in_flight.discard(mm_hash)
             self._in_flight_readers.pop(mm_hash, None)
-            self._tombstones.pop(mm_hash, None)
             self._cache.mark_ready(mm_hash)
             entry = self._cache.get(mm_hash)
             if entry is not None and entry.ready:

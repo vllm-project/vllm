@@ -2408,3 +2408,72 @@ def test_shared_in_flight_tombstone_fails_only_surviving_readers(monkeypatch):
         assert started == [("bad", 1), ("good", 2)]
     finally:
         s.shutdown()
+
+
+@pytest.mark.parametrize("complete_before_b", [False, True])
+def test_later_read_before_reschedule_does_not_recover_tombstoned_reader(
+    monkeypatch, complete_before_b: bool
+):
+    """Scheduling C before B (in-flight or completed) must not mask/recover B."""
+    s = _consumer_sched(monkeypatch)
+    bad_session = _FakeSession()
+    good_session = _FakeSession()
+    s._sessions[("bad", 1)] = bad_session
+    s._sessions[("good", 2)] = good_session
+    started: list[tuple[str, int]] = []
+
+    def _fake_start(mm_hash, info, size, shape):
+        entry = s._cache.alloc(mm_hash, size // _BS, shape)
+        assert entry is not None
+        addr = (info["peer_host"], int(info["peer_port"]))
+        started.append(addr)
+        s._sessions[addr].started.append(mm_hash)
+        return True
+
+    monkeypatch.setattr(s, "_start_xfer", _fake_start)
+
+    bad_params = {
+        "h1": {
+            "peer_host": "bad",
+            "peer_port": 1,
+            "size_bytes": _HID * _ES,
+            "shape": [1, _HID],
+        }
+    }
+    good_params = {
+        "h1": {
+            "peer_host": "good",
+            "peer_port": 2,
+            "size_bytes": _HID * _ES,
+            "shape": [1, _HID],
+        }
+    }
+    req_b = _Request([_feature("h1")], params=bad_params, req_id="B")
+    req_c = _Request([_feature("h1")], params=good_params, req_id="C")
+    try:
+        # B starts a read that gets tombstoned.
+        assert s.ensure_cache_available(req_b, 0) is False
+        bad_session._results.tombstoned.add("h1")
+        s.build_connector_meta(scheduler_output=None)
+
+        # C schedules before B is rescheduled and starts a fresh read on ('good', 2).
+        assert s.ensure_cache_available(req_c, 0) is False
+        assert started == [("bad", 1), ("good", 2)]
+
+        if complete_before_b:
+            good_session._results.completed.add("h1")
+            s.build_connector_meta(scheduler_output=None)
+
+        # Whether C's read is still in-flight or already completed, B must fail
+        # its own tombstoned read rather than depending on scheduling order.
+        assert s.ensure_cache_available(req_b, 0) is False
+        assert s.take_unavailable_requests() == {"B"}
+
+        if not complete_before_b:
+            good_session._results.completed.add("h1")
+            s.build_connector_meta(scheduler_output=None)
+
+        assert s.ensure_cache_available(req_c, 0) is True
+        assert s.take_unavailable_requests() == set()
+    finally:
+        s.shutdown()
