@@ -129,6 +129,37 @@ enabled.
     and query costs. Keep custom lists short, and only override the families
     you actively monitor.
 
+## Reducing Prometheus Ingestion
+
+To reduce the size of the `/metrics` response, use
+[fewer histogram buckets](#custom-histogram-buckets). To limit which samples
+Prometheus stores after scraping, add a `metric_relabel_configs` rule to the
+vLLM scrape job. For example, this job keeps request counts, queue depth,
+running requests, KV cache usage, and the samples needed for mean latency:
+
+```yaml
+scrape_configs:
+  - job_name: vllm
+    static_configs:
+      - targets: ["localhost:8000"]
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'vllm:(request_success_total|num_requests_(running|waiting)|kv_cache_usage_perc|e2e_request_latency_seconds_(sum|count))'
+        action: keep
+```
+
+If your dashboards use `histogram_quantile` for end-to-end latency, change
+`(sum|count)` to `(sum|count|bucket)` to retain the bucket series too.
+With Prometheus Operator, put the rule under `metricRelabelings` on the
+corresponding `ServiceMonitor` endpoint and use `sourceLabels` for the label list.
+
+After the next successful scrape, compare `scrape_samples_scraped` with
+`scrape_samples_post_metric_relabeling` for the same job and instance in
+Prometheus. If the counts are equal, check that the rule appears in the active
+scrape configuration. If you still see unwanted series, check whether another
+job scrapes the same targets. Querying `/metrics` directly still returns the full
+response because Prometheus applies the filter after transfer.
+
 ## Deprecation Policy
 
 Note: when metrics are deprecated in version `X.Y`, they are hidden in version `X.Y+1`
