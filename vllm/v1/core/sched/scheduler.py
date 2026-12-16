@@ -404,6 +404,15 @@ class Scheduler(SchedulerInterface):
             enable_mamba_shared_prefix_checkpoint=(
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
+            # Lazy Mamba speculative block allocation pairs with Dynamic SD so
+            # requests reserve only the scheduled verification length instead
+            # of max K. Fixed-K workloads and KV connectors/P-D checksums keep
+            # static trailing Mamba scratch blocks.
+            enable_lazy_mamba_spec_blocks=(
+                self.dynamic_sd_lookup is not None
+                and self.connector is None
+                and self.vllm_config.kv_transfer_config is None
+            ),
         )
         # Slots the first decode step adds past a request's full sequence.
         self._decode_step_tokens = (
@@ -985,6 +994,17 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            num_scheduled_spec_tokens = 0
+            if request.spec_token_ids:
+                n_spec = (
+                    num_new_tokens
+                    + request.num_computed_tokens
+                    - request.num_tokens
+                    - request.num_output_placeholders
+                )
+                if n_spec > 0:
+                    num_scheduled_spec_tokens = min(len(request.spec_token_ids), n_spec)
+
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
@@ -992,6 +1012,7 @@ class Scheduler(SchedulerInterface):
                         request,
                         num_new_tokens,
                         num_lookahead_tokens=self.num_lookahead_tokens,
+                        num_spec_tokens=num_scheduled_spec_tokens,
                     )
 
                     if new_blocks is not None:
@@ -1113,12 +1134,6 @@ class Scheduler(SchedulerInterface):
 
             # Speculative decode related.
             if request.spec_token_ids:
-                num_scheduled_spec_tokens = (
-                    num_new_tokens
-                    + request.num_computed_tokens
-                    - request.num_tokens
-                    - request.num_output_placeholders
-                )
                 if num_scheduled_spec_tokens > 0:
                     spec_token_ids = request.spec_token_ids
                     if len(spec_token_ids) > num_scheduled_spec_tokens:
@@ -1662,6 +1677,9 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
+                waiting_spec_tokens = (
+                    self.num_spec_tokens if pad_spec_decode and not load_kv_async else 0
+                )
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_tokens_past_hit,
@@ -1683,6 +1701,7 @@ class Scheduler(SchedulerInterface):
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
                     num_decode_step_tokens=self._decode_step_tokens,
+                    num_spec_tokens=waiting_spec_tokens,
                 )
 
                 if new_blocks is None:

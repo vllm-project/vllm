@@ -170,6 +170,7 @@ class KVCacheCoordinator(ABC):
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
         reachable_boundaries: Sequence[int] = (),
+        num_spec_tokens: int | None = None,
     ) -> int:
         """Get the number of device blocks needed to be allocated for the request.
 
@@ -197,6 +198,8 @@ class KVCacheCoordinator(ABC):
                 to select reusable prefill checkpoints.
             reachable_boundaries: Token positions a sparse sliding-window
                 manager's cached prefix can be hit at.
+            num_spec_tokens: Draft tokens to verify this step. Mamba reserves
+                its maximum speculative state when this is None.
 
         Returns:
             The number of blocks to allocate.
@@ -228,6 +231,7 @@ class KVCacheCoordinator(ABC):
                     prefill_end=prefill_end,
                     num_prompt_tokens=num_prompt_tokens,
                     retention_interval=self.retention_interval,
+                    num_spec_tokens=num_spec_tokens,
                 )
             else:
                 num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
@@ -307,6 +311,7 @@ class KVCacheCoordinator(ABC):
         num_tokens_main_model: int,
         num_encoder_tokens: int = 0,
         reachable_boundaries: Sequence[int] = (),
+        num_spec_tokens: int | None = None,
     ) -> tuple[list[KVCacheBlock], ...]:
         """Allocate new blocks for the request to give it at least `num_tokens`
         token slots.
@@ -322,6 +327,8 @@ class KVCacheCoordinator(ABC):
                 blocks for cross-attention.
             reachable_boundaries: Token positions a sparse sliding-window
                 manager's cached prefix can be hit at.
+            num_spec_tokens: Draft tokens to verify this step. Mamba reserves
+                its maximum speculative state when this is None.
 
         Returns:
             The new allocated blocks.
@@ -337,6 +344,8 @@ class KVCacheCoordinator(ABC):
                 **(
                     {"reachable_boundaries": reachable_boundaries}
                     if isinstance(manager, SparseSlidingWindowManager)
+                    else {"num_spec_tokens": num_spec_tokens}
+                    if isinstance(manager, MambaManager)
                     else {}
                 ),
             )

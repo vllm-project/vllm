@@ -177,6 +177,7 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        enable_lazy_mamba_spec_blocks: bool = False,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -217,6 +218,15 @@ class KVCacheManager:
             for manager in self.coordinator.single_type_managers:
                 if isinstance(manager, MambaManager):
                     manager.shared_prefix_checkpoint = True
+        if enable_lazy_mamba_spec_blocks:
+            for manager in self.coordinator.single_type_managers:
+                if (
+                    isinstance(manager, MambaManager)
+                    and manager.prefix_caching
+                    and manager.num_speculative_blocks > 0
+                    and manager.block_size >= 1 + manager.num_speculative_blocks
+                ):
+                    manager.lazy_spec_blocks = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
@@ -544,6 +554,7 @@ class KVCacheManager:
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
         num_decode_step_tokens: int = 0,
+        num_spec_tokens: int | None = None,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -579,6 +590,8 @@ class KVCacheManager:
                 written by an async load and must not be zeroed concurrently.
             num_decode_step_tokens: Slots the first decode step adds past the
                 full sequence (1 + spec + lookahead tokens with spec decoding).
+            num_spec_tokens: Draft tokens to verify this step. Mamba reserves
+                its maximum speculative state when this is None.
 
         Blocks layout:
         ```
@@ -750,6 +763,7 @@ class KVCacheManager:
             prefill_end=prefill_end,
             num_prompt_tokens=request.num_prompt_tokens,
             reachable_boundaries=boundaries,
+            num_spec_tokens=num_spec_tokens,
         )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
@@ -792,6 +806,7 @@ class KVCacheManager:
             num_tokens_main_model,
             num_encoder_tokens,
             reachable_boundaries=boundaries,
+            num_spec_tokens=num_spec_tokens,
         )
 
         # P/D: delay caching blocks if we have to recv from
