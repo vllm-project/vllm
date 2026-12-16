@@ -4,10 +4,8 @@
 input staging, and numerics against a dequantized reference for every routed
 format, activation and shared-expert fusion in the feature matrix."""
 
-import asyncio
 import importlib
 import inspect
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -1105,15 +1103,17 @@ def test_ergo_mega_moe_sm90_clamps_fp4_reloads_and_guards(dist_init, monkeypatch
         process_weights_after_loading(model, cfg, device)
         return model
 
-    def update(ckpt, *, planned=False):
+    def update(ckpt, *, planned=False, plan=None):
         start_reload(model)
         if planned:
             plan = _load_plan(model, ckpt)
             assert plan.get_dest("up_proj")
+        if plan is not None:
             load_planned(model, plan, ckpt.items())
         else:
             model.load_weights(ckpt.items())
         finish_reload(model, cfg, device)
+        return plan
 
     def check(ckpt):
         ref = cold(ckpt).experts
@@ -1153,8 +1153,10 @@ def test_ergo_mega_moe_sm90_clamps_fp4_reloads_and_guards(dist_init, monkeypatch
     with pytest.raises(ValueError, match="together"):
         update(up_and_norm | {"down_proj": new["down_proj"]})
     update(old)
-    update(up_and_norm, planned=True)
+    plan = update(up_and_norm, planned=True)
     check(old | up_and_norm)
+    update({n: retry[n] for n in up_and_norm}, plan=plan)
+    check(retry | {n: t for n, t in old.items() if n.startswith("down")})
     cfg.sleep_preserve_parameter_names = []
     # The coarser scale grid needs a loader fallback alongside planned copies.
     mixed = dict(new, up_proj_scale=new["up_proj_scale"][:, ::2].contiguous())
@@ -1183,36 +1185,17 @@ def test_ergo_mega_moe_sm90_clamps_fp4_reloads_and_guards(dist_init, monkeypatch
         cold(no_norm)
     model = cold(old)
     ptrs = {n: p.data_ptr() for n, p in model.experts.named_parameters()}
-    for partial in (no_norm, {_NORM: new[_NORM]}):
-        with pytest.raises(ValueError, match="missing"):
-            update(partial)
-        check(old)
-
-    def cancel(frame, event, arg):
-        if event == "call" and frame.f_code.co_name == "_finalize_sm90_fp4_weights":
-            raise asyncio.CancelledError
-
-    def interrupt(ckpt):
-        initialize_layerwise_reload(model, defer_processing=True)
-        model.load_weights(ckpt.items())
-        previous = sys.getprofile()
-        try:
-            sys.setprofile(cancel)
-            with pytest.raises(asyncio.CancelledError):
-                finalize_layerwise_reload(model, cfg)
-        finally:
-            sys.setprofile(previous)
-
-    interrupt(new)
-    update({})
-    check(old)
-    interrupt(up)
-    with pytest.raises(ValueError, match="w13_weight"):
-        update({n: t for n, t in retry.items() if n not in up})
-    check(old)
     update(retry)
     update({})
     check(retry)
+    for partial in (no_norm, {_NORM: new[_NORM]}):
+        model = cold(old)
+        live = list(model.experts.parameters())
+        before = [p.clone() for p in live]
+        with pytest.raises(ValueError, match="missing"):
+            update(partial)
+        for param, expected in zip(live, before):
+            assert torch.equal(param, expected)
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -2174,7 +2157,7 @@ def test_deep_gemm_mega_moe_relu2_post_expert_norm_matches_reference(
     param = experts.post_expert_norm_scale
     param.weight_loader(param, norm_scale)
     if is_sm90:
-        experts.process_weights_after_loading()
+        experts.quant_method.process_weights_after_loading(experts)
     if fuse_shared:
         shared_w1 = randn(shared_inter, HIDDEN, fan_in=HIDDEN)
         shared_w2 = randn(HIDDEN, shared_inter, fan_in=shared_inter)

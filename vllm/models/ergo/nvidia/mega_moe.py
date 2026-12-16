@@ -215,10 +215,6 @@ class _Sm90Fp4Method(QuantizeMethodBase):
         assert isinstance(layer, ErgoMegaMoEExperts)
         layer._finalize_sm90_fp4_weights()
 
-    def abort_layerwise_reload(self, layer: nn.Module) -> None:
-        assert isinstance(layer, ErgoMegaMoEExperts)
-        layer._sm90_loaded_slots.clear()
-
 
 class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
     """Prequantized experts use `[E, out, in]` with `<name>_scale` scales.
@@ -242,7 +238,6 @@ class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
             self.quant_method = _Sm90Fp4Method()
             self._sm90_loaded_slots: dict[str, set[int]] = {}
             self._sm90_direct: set[str] | None = None
-            self._sm90_finalized = False
 
     @property
     def _uses_raw_mxfp4_scales(self) -> bool:
@@ -315,28 +310,12 @@ class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
         else:
             super()._load_weight(dst, src, shard_id, is_scale)
 
-    def weight_loader(
-        self,
-        param: nn.Parameter,
-        loaded_weight: torch.Tensor,
-        weight_name: str,
-        shard_id: str,
-        expert_id: int,
-        return_success: bool = False,
-    ) -> bool | None:
-        ok = super().weight_loader(
-            param, loaded_weight, weight_name, shard_id, expert_id, return_success=True
-        )
-        if (
-            ok
-            and self.weight_format.sm90
-            and not (param.is_meta or loaded_weight.is_meta)
-        ):
-            name = weight_name.rsplit(".", 1)[-1]
-            self._sm90_loaded_slots.setdefault(name, set()).update(
-                self._map_global_expert_id(expert_id)
-            )
-        return ok if return_success else None
+        if self.weight_format.sm90 and not (dst.is_meta or src.is_meta):
+            name = "w13_weight" if shard_id == "w1" else "w2_weight"
+            if is_scale:
+                name += "_scale"
+            # Replicas have distinct offsets. A repeated write to one slot counts once.
+            self._sm90_loaded_slots.setdefault(name, set()).add(dst.storage_offset())
 
     def post_expert_norm_scale_loader(
         self, param: nn.Parameter, loaded_weight: torch.Tensor
@@ -348,6 +327,8 @@ class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
             )
 
     def prepare_direct_reload(self, loaded: set[str], first: bool) -> None:
+        if self.weight_format != MEGA_MOE_MXFP4_SM90:
+            return
         if missing := self._sm90_loaded_slots.keys() - loaded:
             raise ValueError(f"{self.prefix}: unreported writes to {sorted(missing)}")
         self._sm90_loaded_slots.clear()
@@ -372,16 +353,16 @@ class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
 
     @torch.no_grad()
     def _finalize_sm90_fp4_weights(self) -> None:
-        if self.w13_weight.is_meta:
+        if self.w13_weight.is_meta or getattr(
+            self, "_already_called_process_weights_after_loading", False
+        ):
             return
         slots, self._sm90_loaded_slots = self._sm90_loaded_slots, {}
         loaded, self._sm90_direct = self._sm90_direct, None
         if is_weights_pre_processed():
-            self._sm90_finalized = True
+            self._already_called_process_weights_after_loading = True
             return
         if loaded is None:
-            if not slots and self._sm90_finalized:
-                return
             # Dummy initialization fills the parameters without calling loaders.
             loaded = set(self._parameters)
             if slots:
@@ -406,14 +387,9 @@ class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
                     codes, scale[i].view(torch.int32)
                 )
                 sf = transform_fp4_sf_for_sm90_mega_moe(sf, w)
-                self._load_weight(kernel_scale[i], sf, shard, is_scale=True)
+                super()._load_weight(kernel_scale[i], sf, shard, is_scale=True)
                 codes.copy_(relayout_fp4_weights_for_sm90_mega_moe(w))
-        self._sm90_finalized = True
-
-    def process_weights_after_loading(self) -> None:
-        if self.weight_format == MEGA_MOE_MXFP4_SM90:
-            self._finalize_sm90_fp4_weights()
-        super().process_weights_after_loading()
+        self._already_called_process_weights_after_loading = True
 
     def _load_bf16_experts(self, leaf: str, experts: torch.Tensor) -> Iterable[str]:
         shard_id, prefix = ("w1", "w13") if leaf == "up_proj" else ("w2", "w2")
@@ -744,6 +720,3 @@ class ErgoMegaMoE(nn.Module):
             renormalize=True,
             routed_scaling_factor=self.routed_scaling_factor,
         )
-
-
-ErgoMegaMoEExperts.weight_loader.supports_moe_loading = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]

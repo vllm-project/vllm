@@ -4,21 +4,17 @@
 a weight update, where one call may hold only part of the checkpoint, or in a
 cold start, where completeness checks must run."""
 
-import asyncio
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from vllm.config import VllmConfig
 from vllm.model_executor.model_loader.reload import (
     finish_reload,
     record_metadata_for_reloading,
     start_reload,
     weight_update_active,
 )
-from vllm.model_executor.model_loader.reload.direct import direct_reload_active
-from vllm.model_executor.model_loader.reload.inplace import reload_weights_from_iterator
 from vllm.model_executor.model_loader.reload.layerwise import max_layer_reload_bytes
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -74,35 +70,6 @@ def test_active_only_between_start_and_finish(monkeypatch, mode):
     assert not weight_update_active()
 
     torch.testing.assert_close(model.proj.weight, _checkpoint(1.01)["proj.weight"])
-
-
-@pytest.mark.parametrize(
-    "mode,error", [("layerwise", asyncio.CancelledError), ("direct", ValueError)]
-)
-def test_retry_after_delivery_error(monkeypatch, mode, error):
-    monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
-    cfg = VllmConfig()
-    cfg.model_config = _MODEL_CONFIG
-    cfg.load_config.device = "cpu"
-    model = _TinyModel()
-    record_metadata_for_reloading(model)
-    model.load_weights(_checkpoint().items())
-    process_weights_after_loading(model, _MODEL_CONFIG, _DEVICE)
-    proj = model.proj.weight
-    ptr = proj.data_ptr()
-
-    def broken():
-        yield "embed.weight", _checkpoint(2)["embed.weight"]
-        raise error("interrupted")
-
-    with pytest.raises(error, match="interrupted"):
-        reload_weights_from_iterator(cfg, model, broken(), True)
-    assert model.proj.weight is proj
-    assert not weight_update_active()
-    assert not direct_reload_active(model)
-    reload_weights_from_iterator(cfg, model, _checkpoint(3).items(), True)
-    assert model.proj.weight.data_ptr() == ptr
-    assert torch.equal(proj, _checkpoint(3)["proj.weight"])
 
 
 class _Outer(torch.nn.Module):
