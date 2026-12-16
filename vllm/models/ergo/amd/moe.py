@@ -55,6 +55,7 @@ from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
@@ -67,7 +68,6 @@ from .ops.moe import (
     pack_routes,
     rocm_aiter_relu2_mxfp4_routes,
 )
-from .token_shard import TokenShard
 
 logger = init_logger(__name__)
 
@@ -117,10 +117,11 @@ class ErgoMLP(nn.Module):
         if self.akr_weights:
             self.akr = AkrRelu2Mlp.prepare("dense_ffn", self.up, self.down)
 
-    def forward(self, x: torch.Tensor, shard: TokenShard | None = None) -> torch.Tensor:
-        """With `shard`, `x` and the output hold the current rank's tokens."""
-        if shard is not None:
-            return shard.reduce_scatter(self.forward(shard.gather(x)))
+    def forward(self, x: torch.Tensor, sequence_parallel: bool = False) -> torch.Tensor:
+        """With `sequence_parallel`, `x` and the output hold the current rank's
+        `sp_shard` rows."""
+        if sequence_parallel:
+            return sp_reduce_scatter(self.forward(sp_all_gather(x)))
         if self.akr is not None and self.akr.serves(x):
             # amd_kernels route `dense_ffn` (decoder relu2_mlp). The partial is
             # left unreduced when the `ergo_boundary_ffn` route reduces it.
@@ -600,21 +601,21 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         return routed, shared
 
     def forward(
-        self, x: torch.Tensor, shard: TokenShard | None = None
+        self, x: torch.Tensor, sequence_parallel: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The routed output and the shared expert's output before its norm,
-        which the block boundary applies. With `shard`, `x` and both outputs
-        hold the current rank's tokens."""
-        if shard is not None:
+        which the block boundary applies. With `sequence_parallel`, `x` and both
+        outputs hold the current rank's `sp_shard` rows."""
+        if sequence_parallel:
             router_logits, _ = self.gate(x)
-            router_logits = shard.gather(router_logits)
-            x = shard.gather(x)
+            router_logits = sp_all_gather(router_logits)
+            x = sp_all_gather(x)
             if self.akr_experts is not None and self.akr_experts.serves(x):
                 routed, shared = self._forward_amd_kernels(x, router_logits)
             else:
                 shared = self._shared_expert(x)
                 routed = self.experts(hidden_states=x, router_logits=router_logits)
-            return shard.reduce_scatter(routed), shard.reduce_scatter(shared)
+            return sp_reduce_scatter(routed), sp_reduce_scatter(shared)
         if self.akr_experts is not None and self.akr_experts.serves(x):
             return self._forward_amd_kernels(x)
         shared = self._shared_expert(x)

@@ -138,44 +138,23 @@ _reduce_scatters = [0]
 
 
 def _count_reduce_scatters(model) -> None:
-    """Counts this worker's `TokenShard.reduce_scatter` calls from here on."""
-    from vllm.models.ergo.amd.token_shard import TokenShard
+    """Counts this worker's `sp_reduce_scatter` calls in Ergo's attention and
+    MoE from here on."""
+    from vllm.models.ergo.amd import attention, moe
 
-    reduce_scatter = TokenShard.reduce_scatter
     _reduce_scatters[0] = 0
+    for module in (attention, moe):
+        reduce_scatter = module.sp_reduce_scatter
 
-    def counted(self, x: torch.Tensor) -> torch.Tensor:
-        _reduce_scatters[0] += 1
-        return reduce_scatter(self, x)
+        def counted(x: torch.Tensor, reduce_scatter=reduce_scatter) -> torch.Tensor:
+            _reduce_scatters[0] += 1
+            return reduce_scatter(x)
 
-    TokenShard.reduce_scatter = counted
+        module.sp_reduce_scatter = counted
 
 
 def _num_reduce_scatters(model) -> int:
     return _reduce_scatters[0]
-
-
-def _check_one_row_round_trip(model) -> None:
-    """A one-token stream leaves the last rank only a padding row: the gather
-    returns the token, and the reduce-scatter sums it into the first rank."""
-    from vllm.distributed import (
-        get_tensor_model_parallel_rank,
-        get_tensor_model_parallel_world_size,
-    )
-    from vllm.models.ergo.amd.token_shard import TokenShard
-
-    rank = get_tensor_model_parallel_rank()
-    world = get_tensor_model_parallel_world_size()
-    x = torch.arange(1, 9, dtype=torch.bfloat16, device="cuda").view(1, 8)
-    zeros = torch.zeros_like(x)
-    shard = TokenShard(1)
-    local = shard.local(x)
-    torch.testing.assert_close(local, x if rank == 0 else zeros)
-    torch.testing.assert_close(shard.gather(local), x)
-    total = world * (world + 1) // 2 * x
-    torch.testing.assert_close(
-        shard.reduce_scatter((rank + 1) * x), total if rank == 0 else zeros
-    )
 
 
 @_spawned_multi_gpu_test(num_gpus=2)
@@ -184,8 +163,9 @@ def test_token_sharded_stream_matches_all_reduce(
 ):
     """TP2 + EP scores prompts the same with every forward token-sharded
     (reduce-scatter / all-gather) as with the all-reduced residual stream,
-    including a one-token prompt run alone, which leaves rank 1 only a
-    padding row."""
+    including a five-token prompt run alone, which leaves rank 1 a padding
+    row. The sharded decode steps decode the same captured in CUDA graphs as
+    run eagerly."""
     # `apply_model` sends a function to the workers.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
@@ -193,36 +173,53 @@ def test_token_sharded_stream_matches_all_reduce(
     prompts = [
         TokensPrompt(prompt_token_ids=p) for p in _write_mxfp4_grid_checkpoint(tmp_path)
     ]
-    (one_token,) = [p for p in prompts if len(p["prompt_token_ids"]) == 1]
+    (odd,) = [p for p in prompts if len(p["prompt_token_ids"]) == 5]
     first_token = SamplingParams(
         max_tokens=1, temperature=0.0, logprobs=0, detokenize=False
     )
+    greedy = SamplingParams(max_tokens=4, temperature=0.0, logprobs=0, detokenize=False)
     args = {k: v for k, v in ENGINE_ARGS.items() if "quantization" not in k} | dict(
         moe_backend="aiter",
         quantization="online",
         quantization_config={"moe": {"weight": "mxfp4", "activation": None}},
-        # Every forward runs in Python, so the counts below see it.
-        enforce_eager=True,
     )
-    outputs, first = {}, {}
-    for min_tokens in (0, 1):
+    graphs = dict(compilation_config={"cudagraph_capture_sizes": [len(prompts)]})
+    outputs, first, decoded = {}, {}, {}
+    for min_tokens, eager in ((0, True), (1, True), (1, False)):
         monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", str(min_tokens))
         with vllm_runner(
-            str(tmp_path), tensor_parallel_size=2, enable_expert_parallel=True, **args
+            str(tmp_path),
+            tensor_parallel_size=2,
+            enable_expert_parallel=True,
+            # Eager forwards run in Python, so the counts below see them.
+            enforce_eager=eager,
+            **args,
+            **({} if eager else graphs),
         ) as llm:
+            if min_tokens:
+                decoded[eager] = _greedy(llm.llm.generate(prompts, greedy))
+            if not eager:
+                continue
             llm.llm.apply_model(_count_reduce_scatters)
             outputs[min_tokens] = _prompt_logprobs(
                 llm.llm.generate(prompts, SAMPLING_PARAMS)
             )
-            (out,) = llm.llm.generate([one_token], first_token)[0].outputs
+            (out,) = llm.llm.generate([odd], first_token)[0].outputs
             first[min_tokens] = (out.token_ids[0], out.logprobs[0][out.token_ids[0]])
             calls = llm.llm.apply_model(_num_reduce_scatters)
             assert len(calls) == 2, calls
             assert all((n > 0) is (min_tokens > 0) for n in calls), calls
-            if min_tokens:
-                llm.llm.apply_model(_check_one_row_round_trip)
     _assert_close(outputs[0], outputs[1])
     assert first[0][0] == first[1][0], first
     _assert_close(
         torch.tensor([first[0][1].logprob]), torch.tensor([first[1][1].logprob])
     )
+    assert decoded[True][0] == decoded[False][0], decoded
+    _assert_close(decoded[True][1], decoded[False][1])
+
+
+def _greedy(request_outputs) -> tuple[list[list[int]], torch.Tensor]:
+    """The generated tokens of every prompt and their logprobs."""
+    outs = [o.outputs[0] for o in request_outputs]
+    logprobs = [lp[t].logprob for o in outs for lp, t in zip(o.logprobs, o.token_ids)]
+    return [list(o.token_ids) for o in outs], torch.tensor(logprobs)

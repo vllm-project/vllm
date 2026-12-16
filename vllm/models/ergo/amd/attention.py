@@ -16,10 +16,10 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 
 from ..configs import ErgoConfig
 from .akr_attention import ErgoAttentionKernels, decode_only
-from .token_shard import TokenShard
 
 
 class ErgoAttention(nn.Module):
@@ -107,13 +107,14 @@ class ErgoAttention(nn.Module):
         self,
         positions: torch.Tensor,
         x: torch.Tensor,
-        shard: TokenShard | None = None,
+        sequence_parallel: bool = False,
     ) -> torch.Tensor:
-        """With `shard`, `x` and the output hold the current rank's tokens."""
-        if shard is not None:
-            x = shard.gather(x)
+        """With `sequence_parallel`, `x` and the output hold the current rank's
+        `sp_shard` rows."""
+        if sequence_parallel:
+            x = sp_all_gather(x)[: positions.shape[0]]
         output = self.akr.wo_proj(self, self.core(positions, x))
-        return output if shard is None else shard.reduce_scatter(output)
+        return sp_reduce_scatter(output) if sequence_parallel else output
 
     def core(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """The attention output before `wo` (its input)."""

@@ -33,6 +33,11 @@ from vllm.model_executor.models.interfaces import (
     SupportsEagle3,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+from vllm.models.common.ops.sequence_parallel import (
+    is_sequence_parallel_active,
+    sp_all_gather,
+    sp_shard,
+)
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset, dbo_enabled
 
@@ -49,7 +54,7 @@ from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.norm import AllReduceBoundary, residual_norm
-from .token_shard import TokenShard, token_sharded_stream_supported
+from .token_shard import token_sharded_stream_supported
 
 logger = init_logger(__name__)
 
@@ -132,20 +137,20 @@ class ErgoDecoderLayer(nn.Module):
         attention_input: torch.Tensor,
         next_norm: RMSNorm,
         next_input: torch.Tensor | None = None,
-        shard: TokenShard | None = None,
+        sequence_parallel: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Takes the normed attention input, returns the new residual and the
         input of `next_norm`'s projection (the next block or the head), into
-        `next_input` when given. With `shard`, all of them hold the current
+        `next_input` when given. With `sequence_parallel`, all of them hold the current
         rank's tokens and the branches arrive reduce-scattered."""
-        if self.mono is not None and shard is None:
+        if self.mono is not None and not sequence_parallel:
             out = self.mono(self, positions, residual, attention_input)
             if out is not None:
                 return out
-        attn_boundary = self.attn_boundary if shard is None else None
-        ffn_boundary = self.ffn_boundary if shard is None else None
+        attn_boundary = None if sequence_parallel else self.attn_boundary
+        ffn_boundary = None if sequence_parallel else self.ffn_boundary
         residual, ffn_input = (attn_boundary or residual_norm)(
-            self.attention(positions, attention_input, shard),
+            self.attention(positions, attention_input, sequence_parallel),
             residual,
             self.post_attention_norm.weight,
             self.post_attention_residual.branch_coefficient,
@@ -155,10 +160,10 @@ class ErgoDecoderLayer(nn.Module):
         )
         shared = shared_scale = None
         if isinstance(self.feed_forward, ErgoMoE):
-            ffn_output, shared = self.feed_forward(ffn_input, shard)
+            ffn_output, shared = self.feed_forward(ffn_input, sequence_parallel)
             shared_scale = self.feed_forward.shared_expert_output_norm.scale
         else:
-            ffn_output = self.feed_forward(ffn_input, shard)
+            ffn_output = self.feed_forward(ffn_input, sequence_parallel)
         return (ffn_boundary or residual_norm)(
             ffn_output,
             residual,
@@ -210,13 +215,13 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         multi_rank = parallel_config.tensor_parallel_size > 1
         # A token-sharded step reduce-scatters the sublayers' TP partials, so
         # every boundary receives them; unsharded steps reduce them there.
-        token_shard = token_sharded_stream_supported(vllm_config)
-        if multi_rank and (attn or ffn or token_shard):
+        self.sequence_parallel = token_sharded_stream_supported(vllm_config)
+        if multi_rank and (attn or ffn or self.sequence_parallel):
             for layer in self.layers:
-                layer.defer_reductions(attn or token_shard, ffn or token_shard)
-        self.token_shard_min_tokens = (
-            envs.VLLM_RESIDUAL_SP_MIN_TOKENS if token_shard else 0
-        )
+                layer.defer_reductions(
+                    attn or self.sequence_parallel, ffn or self.sequence_parallel
+                )
+        self.sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
         self.vocab_table = None
         self.use_vocab_table = ROUTES.on("ergo_vocab_embed")
         if self.use_vocab_table and not replicated_vocab_table_enabled():
@@ -246,12 +251,12 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 # An experts kernel that reduces its own output has no partial.
                 if ROUTES.on("ergo_boundary_ffn"):
                     ROUTES.fail("ergo_boundary_ffn", "the experts reduce their output")
-                if self.token_shard_min_tokens:
+                if self.sequence_parallel:
                     logger.warning_once(
                         "Ergo token-sharded residual stream disabled: the "
                         "experts reduce their output"
                     )
-                    self.token_shard_min_tokens = 0
+                    self.sequence_parallel = False
                 ffn.experts.routed_experts.moe_config.skip_final_all_reduce = False
                 ffn.shared_down_proj.reduce_results = True
                 layer.ffn_boundary = None
@@ -412,22 +417,19 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             residual = inputs_embeds.float()
             hidden_states = self.layers[0].attention_norm(residual).to(self.dtype)
         aux_rows, out_rows = self._staging(num_tokens)
-        shard = None
-        if (
-            self.token_shard_min_tokens
-            and num_tokens >= self.token_shard_min_tokens
-            and not torch.cuda.is_current_stream_capturing()
-        ):
-            shard = TokenShard(num_tokens)
-            residual = shard.local(residual)
-            hidden_states = shard.local(hidden_states)
+        sequence_parallel = is_sequence_parallel_active(
+            self.sequence_parallel, num_tokens, self.sp_min_tokens
+        )
+        if sequence_parallel:
+            residual = sp_shard(residual)
+            hidden_states = sp_shard(hidden_states)
         aux_hidden_states: list[torch.Tensor] = []
         hidden = self.config.hidden_size
         for layer_id, layer in enumerate(self.layers):
             # The aux state of layer i is the output of layer i - 1.
             if layer_id in self.aux_hidden_state_layers:
-                if shard is not None:
-                    aux = shard.gather(residual.to(self.dtype))
+                if sequence_parallel:
+                    aux = sp_all_gather(residual.to(self.dtype))[:num_tokens]
                     if aux_rows is not None:
                         j = len(aux_hidden_states)
                         aux = aux_rows[:, j * hidden : (j + 1) * hidden].copy_(aux)
@@ -447,11 +449,11 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 residual,
                 hidden_states,
                 next_norm,
-                out_rows if last and shard is None else None,
-                shard,
+                out_rows if last and not sequence_parallel else None,
+                sequence_parallel,
             )
-        if shard is not None:
-            hidden_states = shard.gather(hidden_states)
+        if sequence_parallel:
+            hidden_states = sp_all_gather(hidden_states)[:num_tokens]
             if out_rows is not None:
                 hidden_states = out_rows.copy_(hidden_states)
         if aux_hidden_states:
