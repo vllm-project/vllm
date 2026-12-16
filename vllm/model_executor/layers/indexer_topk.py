@@ -19,6 +19,11 @@ logger = init_logger(__name__)
 
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
 
+# Top-k widths the CUDA radix top-k kernels (persistent_topk, cooperative_topk)
+# are instantiated for; FlashInfer gvr_2 selects the same set. Keep in sync with
+# csrc/attention/dsa/topk/{topk,cooperative_topk}.cu.
+INDEXER_TOPK_WIDTHS = (512, 1024, 2048)
+
 # Prefill chunks with fewer rows run faster on top_k_per_row_prefill (GB300),
 # and their many distinct small shapes would JIT-compile gvr_2 mid-serving.
 GVR2_PREFILL_MIN_ROWS = 1024
@@ -226,9 +231,9 @@ class SparseIndexerTopk(torch.nn.Module):
         elif self._backend == "persistent":
             if not (self._is_cuda or self._is_rocm):
                 failures.append("requires a CUDA or ROCm platform")
-            if topk_tokens not in (512, 1024, 2048):
+            if topk_tokens not in INDEXER_TOPK_WIDTHS:
                 failures.append(
-                    f"topk_tokens must be in (512, 1024, 2048), got {topk_tokens}"
+                    f"topk_tokens must be in {INDEXER_TOPK_WIDTHS}, got {topk_tokens}"
                 )
         elif self._backend == "deep_select":
             if not self._is_cuda:
@@ -305,7 +310,7 @@ class SparseIndexerTopk(torch.nn.Module):
             self._backend in ("auto", "persistent")
             and self._is_cuda
             and current_platform.is_device_capability_family(100)
-            and topk_tokens in (512, 1024, 2048)
+            and topk_tokens in INDEXER_TOPK_WIDTHS
             and self.resolve_backend(logits, topk_tokens, num_rows) == "persistent"
         )
 
@@ -337,7 +342,7 @@ class SparseIndexerTopk(torch.nn.Module):
         """
         if not self._cooperative_constraints(logits, topk_tokens, num_rows):
             return "cooperative"
-        if self._is_cuda and topk_tokens in (512, 1024, 2048):
+        if self._is_cuda and topk_tokens in INDEXER_TOPK_WIDTHS:
             return "persistent"
         return "per_row"
 
@@ -379,9 +384,9 @@ class SparseIndexerTopk(torch.nn.Module):
     def _gvr2_constraints(logits: torch.Tensor, topk_tokens: int) -> list[str]:
         """Unmet input constraints of gvr_2 (empty when applicable)."""
         failures = []
-        if topk_tokens not in (512, 1024, 2048):
+        if topk_tokens not in INDEXER_TOPK_WIDTHS:
             failures.append(
-                f"topk_tokens must be in (512, 1024, 2048), got {topk_tokens}"
+                f"topk_tokens must be in {INDEXER_TOPK_WIDTHS}, got {topk_tokens}"
             )
         if logits.dtype != torch.float32 or logits.stride(1) != 1:
             failures.append(
@@ -481,9 +486,9 @@ class SparseIndexerTopk(torch.nn.Module):
         failures = []
         if not self._is_cuda:
             failures.append("requires a CUDA platform")
-        if topk_tokens not in (512, 1024, 2048):
+        if topk_tokens not in INDEXER_TOPK_WIDTHS:
             failures.append(
-                f"topk_tokens must be in (512, 1024, 2048), got {topk_tokens}"
+                f"topk_tokens must be in {INDEXER_TOPK_WIDTHS}, got {topk_tokens}"
             )
         if num_rows > AUTO_COOPERATIVE_MAX_ROWS:
             failures.append(
