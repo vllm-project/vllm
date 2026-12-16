@@ -421,9 +421,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             if merged or "backpressure" in tier_cfg:
                 tier_cfg["backpressure"] = merged
 
-        # Scheduler-side mmap (rank=None); kept for cleanup
-        self._scheduler_mmap: SharedOffloadRegion | None = None
-
         # Set by create_worker when canonical_layout is enabled: True when
         # every layer's canonical bytes are parallelism-agnostic (portable),
         # False when some layers use the opaque fallback (exact-topology only)
@@ -637,6 +634,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             populate=not self.async_init,
             registrar=runtime,
         )
+        self._worker_mmap = worker_mmap
         endpoint = LocalCPUEndpoint(
             kv_caches=kv_caches,
             blocks_per_chunk=self.blocks_per_chunk,

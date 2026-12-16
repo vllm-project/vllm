@@ -318,6 +318,21 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
         tier.on_request_finished(seed)
 
 
+def test_checkpoint_refuses_exported_primary_mapping(tmp_path, monkeypatch):
+    monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    spec = TieringOffloadingSpec(make_offloading_config(cpu_bytes_to_use=1024**2))
+    manager = spec.get_manager(None)
+    assert isinstance(manager, TieringOffloadingManager)
+    try:
+        with manager.primary_tier.get_kv_memoryview()[:]:
+            manager.shutdown()
+            with pytest.raises(RuntimeError, match="still mapped"):
+                spec.verify_shutdown()
+    finally:
+        manager.shutdown()
+    spec.verify_shutdown()
+
+
 def test_shutdown_before_workers_ready_cancels_registration(
     deferred_tiering_manager, manager_lock, monkeypatch
 ):
