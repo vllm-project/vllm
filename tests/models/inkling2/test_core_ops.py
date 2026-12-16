@@ -390,6 +390,36 @@ LONG_STEPS = [[3, 150, 2, 140], [200, 6, 90, 0], [1, 1, 1, 1]]
 PADDED_STEPS = [[120, 100, 3, 2], [120, 0, 138, 1]]
 
 
+@pytest.mark.skipif(not _is_rocm, reason="ROCm Mini expert combine")
+@pytest.mark.parametrize("with_residual", [True, False])
+def test_short_conv_combines_experts(with_residual):
+    from vllm.models.inkling2.amd.ops.moe import combine
+    from vllm.models.inkling2.amd.ops.sconv import short_conv
+
+    torch.manual_seed(0)
+    block, width, offset, pad = 16, 288, 544, 3
+    cache, table = _conv_cache_and_table(8, block, offset + width)
+    ref_cache = cache.clone()
+    weight = torch.randn(2304, 4, device=DEVICE, dtype=torch.bfloat16)
+    for _, _, _, meta in _chunked_steps(STEPS, table, block, pad):
+        tokens = meta[0].numel()
+        down = torch.randn(tokens * 16, 2304, device=DEVICE, dtype=weight.dtype)
+        indices = torch.randperm(len(down), device=DEVICE, dtype=torch.int32)[
+            : tokens * 8
+        ]
+        indices[-pad * 8 :] = -1
+        x = combine(down, indices, 8, down.dtype)
+        add = torch.randn_like(x)
+        res = torch.randn_like(x) if with_residual else None
+        expected = short_conv(x, weight, ref_cache, *meta, offset, width, add, res)
+        out = res if with_residual else torch.empty_like(x)
+        short_conv(
+            down, weight, cache, *meta, offset, width, add, res, out, src2dst=indices
+        )
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        torch.testing.assert_close(cache, ref_cache, atol=0, rtol=0)
+
+
 def _conv_cache_and_table(heads, block, row, blocks_per_req=8):
     num_blocks = 4 * blocks_per_req
     cache = torch.zeros(2 * num_blocks, heads, block, row, device=DEVICE).bfloat16()

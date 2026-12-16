@@ -181,6 +181,16 @@ class Inkling2Experts(nn.Module):
         self.up_cap = config.mlp_up_softcap
         hidden, inter = config.hidden_size, config.intermediate_size
         self.hidden_size, self.intermediate_size = hidden, inter
+
+        from vllm.platforms.rocm import on_gfx950
+
+        self.can_defer_combine = (
+            self.ep_size == 1
+            and self.nvfp4
+            and self.bf16_activations
+            and (hidden, inter, self.num_experts, self.topk) == (2304, 1152, 128, 8)
+            and on_gfx950()
+        )
         pack, group = (2, 16) if self.nvfp4 else (1, 32)
         weight_dtype = torch.uint8 if self.nvfp4 else torch.float8_e4m3fn
         scale_dtype = torch.float8_e4m3fn if self.nvfp4 else torch.uint8
@@ -284,8 +294,14 @@ class Inkling2Experts(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, routing, quantized, plan: triton_bmm.ExpertPlan
-    ) -> torch.Tensor:
+        self,
+        x: torch.Tensor,
+        routing,
+        quantized,
+        plan: triton_bmm.ExpertPlan,
+        *,
+        defer_combine: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """`routing` is from `ops.moe.route`, and for MXFP8 `quantized` (`x`
         in the expert layout) too; NVFP4 quantizes `x` per token here. The
         routing weight is applied inside the SwiGLU, before the down
@@ -328,6 +344,10 @@ class Inkling2Experts(nn.Module):
         else:
             down_in = activated[:2]
         down = self._gemm(down_in, "w2", tiles, plan, x.shape[0])
+        if defer_combine and self.can_defer_combine and 0 < x.shape[0] <= 32:
+            # A single convolution tile covers all rows, so it can gather
+            # the earlier taps from the combined values in registers.
+            return down, src2dst
         # Each rank's fp32 combine is rounded once to bf16 before the all-reduce.
         out = combine(down, src2dst, self.topk, x.dtype)
         return out if self.ep_size == 1 else tensor_model_parallel_all_reduce(out)
@@ -343,10 +363,13 @@ class Inkling2MoE(nn.Module):
         experts_prefix = f"{prefix}.experts" if prefix else ""
         self.experts = Inkling2Experts(config, quant_format, prefix=experts_prefix)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, *, defer_combine: bool = False
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """bf16 [T, H] -> bf16 [T, H], reduced over the expert-parallel group.
         Padding tokens (`is_padding` of the forward context) are routed to
-        no expert and come out as 0."""
+        no expert and come out as 0. With defer_combine, a small TP1 batch
+        may return the individual expert rows and their routing indices."""
         x = x.contiguous()
         gate, experts = self.gate, self.experts
         plan = experts.plan(x.shape[0])
@@ -366,4 +389,4 @@ class Inkling2MoE(nn.Module):
             is_padding,
             quantize=not (experts.nvfp4 or experts.bf16_activations),
         )
-        return experts(x, routing, quantized, plan)
+        return experts(x, routing, quantized, plan, defer_combine=defer_combine)

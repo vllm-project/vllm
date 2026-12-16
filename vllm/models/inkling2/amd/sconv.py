@@ -119,7 +119,7 @@ class Inkling2ShortConv(nn.Module):
 
     def forward(
         self,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         positions: torch.Tensor,
         addend: torch.Tensor | None = None,
         residual: torch.Tensor | None = None,
@@ -133,6 +133,13 @@ class Inkling2ShortConv(nn.Module):
         if owner is None:
             owner = self.owner
         m = conv_metadata(owner)
+        src2dst = None
+        if isinstance(x, tuple):
+            x, src2dst = x
+            if m is None:
+                from .ops.moe import combine
+
+                x = combine(x, src2dst, 8, x.dtype)
         if m is None:
             # No conv state (profile run): skip the conv, keep the residual sum.
             if addend is not None:
@@ -154,4 +161,5 @@ class Inkling2ShortConv(nn.Module):
             addend,
             residual,
             out,
+            src2dst=src2dst,
         )

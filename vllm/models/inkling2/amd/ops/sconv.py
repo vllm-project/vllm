@@ -122,6 +122,7 @@ def _tap_sum(
     HEAD_DIM: tl.constexpr,
     preloaded=None,
     READ_CACHE: tl.constexpr = False,
+    GATHER: tl.constexpr = False,
 ):
     """Weighted sum of the W taps; earlier steps' taps come from
     `preloaded` or, with READ_CACHE, from the cache (else they are zero)."""
@@ -139,15 +140,20 @@ def _tap_sum(
         if k == current:
             xt = tl.where(intra[:, None], cur.to(tl.float32), 0.0)
         else:
-            xt = (
-                tl.load(
-                    x_ptr + tl.maximum(row, 0)[:, None] * stride_x + coff[None, :],
-                    mask=c_mask[None, :] & intra[:, None],
-                    other=0.0,
+            if GATHER:
+                rows = tl.broadcast_to(tl.maximum(row, 0)[:, None], cur.shape)
+                prev = tl.gather(cur, rows, axis=0)
+                xt = tl.where(intra[:, None], prev.to(tl.float32), 0.0)
+            else:
+                xt = (
+                    tl.load(
+                        x_ptr + tl.maximum(row, 0)[:, None] * stride_x + coff[None, :],
+                        mask=c_mask[None, :] & intra[:, None],
+                        other=0.0,
+                    )
+                    .to(dtype)
+                    .to(tl.float32)
                 )
-                .to(dtype)
-                .to(tl.float32)
-            )
             if preloaded is not None:
                 xt += preloaded[k]
             elif READ_CACHE:
@@ -219,6 +225,7 @@ def _conv(
     SKIP_IDLE_CACHE: tl.constexpr = False,
     CACHE_FIRST: tl.constexpr = False,
     tile_reads_cache=True,
+    src2dst=None,
 ):
     """Store the current inputs to the cache; return `y` in fp32.
 
@@ -254,7 +261,19 @@ def _conv(
         cached2 = _cached_tap(*taps, 1)
 
     dtype = cache_ptr.dtype.element_ty
-    cur = tl.load(x_ptr + toff[:, None] * stride_x + coff[None, :], mask=tc_mask)
+    if src2dst is not None:
+        # One tile covers the batch. Gather earlier values from this same
+        # tile after rounding the sum to the input dtype.
+        cur = tl.zeros(tc_mask.shape, tl.float32)
+        for slot_idx in tl.static_range(8):
+            src = tl.load(src2dst + toff * 8 + slot_idx, mask=t_mask, other=-1)
+            cur += tl.load(
+                x_ptr + src[:, None] * stride_x + coff[None, :],
+                mask=(src >= 0)[:, None] & c_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+    else:
+        cur = tl.load(x_ptr + toff[:, None] * stride_x + coff[None, :], mask=tc_mask)
     cur = cur.to(dtype)
     safe_slot = tl.maximum(slot, 0)
     dst = (
@@ -293,7 +312,15 @@ def _conv(
     # from the cache; SKIP_IDLE_CACHE branches around the others' loads once.
     if CACHE_FIRST:
         preloaded = (cached0, cached1, cached2)
-        acc = _tap_sum(*tap_args, W, dyn_ptr, stride_dyn, HEAD_DIM, preloaded)
+        acc = _tap_sum(
+            *tap_args,
+            W,
+            dyn_ptr,
+            stride_dyn,
+            HEAD_DIM,
+            preloaded,
+            GATHER=src2dst is not None,
+        )
     elif not SKIP_IDLE_CACHE or tile_reads_cache:
         acc = _tap_sum(*tap_args, W, dyn_ptr, stride_dyn, HEAD_DIM, READ_CACHE=True)
     else:
@@ -334,6 +361,7 @@ def _sconv_kernel(
     BT: tl.constexpr,
     BLOCK_C: tl.constexpr,
     SKIP_IDLE_CACHE: tl.constexpr,
+    src2dst,
 ):
     first = tl.program_id(0) * BT
     tile_reads_cache = True
@@ -376,6 +404,7 @@ def _sconv_kernel(
         SKIP_IDLE_CACHE=SKIP_IDLE_CACHE,
         CACHE_FIRST=not SKIP_IDLE_CACHE,
         tile_reads_cache=tile_reads_cache,
+        src2dst=src2dst,
     ).to(out_ptr.dtype.element_ty)
     offs = toff[:, None] * C + coff[None, :]
     mask = t_mask[:, None] & c_mask[None, :]
@@ -402,6 +431,7 @@ def short_conv(
     addend: torch.Tensor | None = None,
     residual: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    src2dst: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Insert `x` (rounded to the cache dtype) into the conv-state cache and
     return the static convolution with `(C, W)` taps `weight`.
@@ -410,6 +440,11 @@ def short_conv(
     (`residual` may alias `out`).
     """
     num_tokens, channels = x.shape
+    if src2dst is not None:
+        # Mini routes to eight experts per token. The input rows are
+        # expert-major until this convolution consumes them.
+        num_tokens = src2dst.numel() // 8
+        assert 0 < num_tokens <= 32 and weight.shape[1] == 4
     if out is None:
         out = torch.empty((num_tokens, channels), dtype=cache.dtype, device=x.device)
     assert x.stride(1) == 1 and cache.stride(3) == 1 and out.is_contiguous()
@@ -421,7 +456,11 @@ def short_conv(
     width = weight.shape[1]
     # Prefill tiles skip the cache reads they never need.
     prefill = num_tokens > 256
-    if num_tokens <= 8:
+    num_warps = 4
+    if src2dst is not None:
+        block_t = triton.next_power_of_2(num_tokens)
+        block_c, num_warps = (16, 1) if num_tokens <= 8 else (32, 4)
+    elif num_tokens <= 8:
         block_t, block_c = 1, 1024
     else:
         block_t, block_c = (4, 256) if prefill else (2, 512)
@@ -459,7 +498,8 @@ def short_conv(
         BT=block_t,
         BLOCK_C=block_c,
         SKIP_IDLE_CACHE=prefill,
-        num_warps=4,
+        src2dst=src2dst,
+        num_warps=num_warps,
         enable_fp_fusion=False,
     )
     return out

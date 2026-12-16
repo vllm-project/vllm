@@ -292,7 +292,9 @@ class Inkling2LoopModel(Inkling2Model):
         if residual is None:
             num_blocks += 1
         layer.mlp_sconv(
-            layer.mlp(mlp_in[0]),
+            layer.mlp(
+                mlp_in[0], defer_combine=layer.mlp_sconv.conv_weight.shape[1] == 4
+            ),
             positions,
             addend=attn_out,
             residual=residual,
