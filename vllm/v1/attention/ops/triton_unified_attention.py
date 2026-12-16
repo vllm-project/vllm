@@ -1212,7 +1212,7 @@ def _get_prefill_block_m(
     """Larger BLOCK_M for prefill-heavy batches on sm80/sm89, else None.
 
     The tile wastes rows on decode sequences, so it needs enough tokens, query
-    blocks per sequence and programs to fill the GPU. With ``stats``, it is also
+    blocks per sequence and programs to fill the GPU. With `stats`, it is also
     skipped when the short-query rows (decodes, spec verification), which still
     get a whole tile each, would take longer than the prefill rows' work spread
     over the SMs: one such row with a long KV becomes the slowest program.
