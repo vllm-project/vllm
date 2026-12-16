@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     ReqId,
@@ -23,7 +23,7 @@ from vllm.v1.request import RequestStatus
 def collect_finished_decode_states(
     config: SchedulerOffloadConfig,
     req_status: RequestOffloadState,
-    block_ids: tuple[list[int], ...],
+    block_ids: tuple[Sequence[int], ...],
 ) -> list[tuple[int, int, int]]:
     """Select recurrent block states at the last common-grid decode boundary."""
     request = req_status.req

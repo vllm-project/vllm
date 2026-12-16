@@ -602,7 +602,7 @@ class MooncakeStoreScheduler:
     def register_finished_lookahead_save(
         self,
         request: Request,
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
     ) -> None:
         """Pin and queue KV newly eligible for saving after the final hash update."""
         if self.kv_role == "kv_consumer" and not self.save_decode_cache:
@@ -635,7 +635,7 @@ class MooncakeStoreScheduler:
             return
         assert request.request_id not in self._finished_lookahead_metas
         req_meta.block_ids = tuple(
-            block_ids[group_id].copy() for group_id in self._store_group_ids
+            list(block_ids[group_id]) for group_id in self._store_group_ids
         )
         self._reference_save_blocks([req_meta])
         if req_meta.store_job_id in self._pinned_saves:
@@ -644,7 +644,7 @@ class MooncakeStoreScheduler:
     def register_finished_partial_tail(
         self,
         request: Request,
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
         """Queue and pin a finish-time tail for the next connector step."""
@@ -679,7 +679,7 @@ class MooncakeStoreScheduler:
             req_id=request.request_id,
             token_len_chunk=0,
             block_ids=tuple(
-                block_ids[group_id].copy() for group_id in self._store_group_ids
+                list(block_ids[group_id]) for group_id in self._store_group_ids
             ),
             block_hashes=list(request.block_hashes),
             can_save=True,

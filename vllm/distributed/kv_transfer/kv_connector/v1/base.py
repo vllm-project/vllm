@@ -41,7 +41,7 @@ The class provides the following primitives:
 
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -133,7 +133,7 @@ class SupportsHMA(ABC):
     def request_finished_all_groups(
         self,
         request: "Request",
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         """Called exactly once when a request has finished for all kv cache groups,
         before its blocks are freed for each group.
@@ -822,7 +822,7 @@ class KVConnectorBase_V1(ABC):
     def request_finished(
         self,
         request: "Request",
-        block_ids: list[int],
+        block_ids: Sequence[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         """Called exactly once when a request has finished, before its blocks are
         freed.
@@ -843,7 +843,7 @@ class KVConnectorBase_V1(ABC):
     def register_finished_partial_tail(
         self,
         request: "Request",
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
         """Register finish-time partial-tail sources before block cleanup.

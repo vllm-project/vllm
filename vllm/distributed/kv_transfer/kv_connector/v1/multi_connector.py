@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from math import lcm
@@ -1071,7 +1071,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished(
         self,
         request: "Request",
-        blocks: list[int],
+        blocks: Sequence[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         return self._aggregate_request_finished(
             request,
@@ -1081,7 +1081,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def register_finished_partial_tail(
         self,
         request: "Request",
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
         accepted = [
@@ -1093,7 +1093,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished_all_groups(
         self,
         request: "Request",
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         if not self._all_support_hma:
             assert len(block_ids) == 1, (

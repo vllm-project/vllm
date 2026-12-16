@@ -14,6 +14,7 @@ the correct finish status (FINISHED_ABORTED, not FINISHED_LENGTH_CAPPED).
 import asyncio
 import tempfile
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -102,7 +103,7 @@ class DummyKVConnector(KVConnectorBase_V1):
     def request_finished(
         self,
         request: Request,
-        block_ids: list[int],
+        block_ids: Sequence[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         """Capture the request status when finished by writing to a file."""
         if self.status_file:

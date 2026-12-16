@@ -41,6 +41,7 @@ Example:
 
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -237,7 +238,7 @@ class DecodeBenchConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished(
         self,
         request: "Request",
-        block_ids: list[int],
+        block_ids: Sequence[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
         self.connector_scheduler.request_finished(request)
@@ -246,7 +247,7 @@ class DecodeBenchConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished_all_groups(
         self,
         request: "Request",
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         # HMA-enabled path: same cleanup as the single-group variant since
         # this connector owns no external state per block.

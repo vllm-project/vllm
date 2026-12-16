@@ -12,6 +12,7 @@ and worker classes; the connector classes here only forward calls.
 * `NixlConnector` – backward-compatible alias for `NixlPullConnector`.
 """
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -257,18 +258,20 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished(
         self,
         request: "Request",
-        block_ids: list[int],
+        block_ids: Sequence[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.request_finished(request, (block_ids,))
+        return self.connector_scheduler.request_finished(request, (list(block_ids),))
 
     def request_finished_all_groups(
         self,
         request: "Request",
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.request_finished(request, block_ids)
+        return self.connector_scheduler.request_finished(
+            request, tuple(list(group) for group in block_ids)
+        )
 
     def set_xfer_handshake_metadata_pp_aware(
         self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]

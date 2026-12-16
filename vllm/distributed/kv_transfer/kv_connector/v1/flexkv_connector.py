@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -326,7 +326,7 @@ class FlexKVConnectorV1(KVConnectorBase_V1, SupportsHMA):
     def request_finished(
         self,
         request: "Request",
-        block_ids: list[int],
+        block_ids: Sequence[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         """Called when a request has finished, before its blocks are freed.
 
@@ -338,16 +338,18 @@ class FlexKVConnectorV1(KVConnectorBase_V1, SupportsHMA):
             KVTransferParams to be included in the request outputs.
 
         """
-        return self._flexkv_connector.request_finished(request, block_ids)
+        return self._flexkv_connector.request_finished(request, list(block_ids))
 
     def request_finished_all_groups(
         self,
         request: "Request",
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         """`request_finished` with the hybrid KV cache manager: one block id
         list per KV cache group. FlexKV stores the prefix-cacheable group."""
-        return self._flexkv_connector.request_finished_all_groups(request, block_ids)
+        return self._flexkv_connector.request_finished_all_groups(
+            request, tuple(list(group) for group in block_ids)
+        )
 
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         """The KV cache group a FlexKV load restores: the one FlexKV stores."""

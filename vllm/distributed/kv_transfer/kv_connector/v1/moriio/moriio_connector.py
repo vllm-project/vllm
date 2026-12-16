@@ -8,7 +8,7 @@ import queue
 import threading
 import time
 from collections import OrderedDict, defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, cast
 
@@ -451,29 +451,30 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished(
         self,
         request: "Request",
-        block_ids: list[int],
+        block_ids: Sequence[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.request_finished(request, (block_ids,))
+        return self.connector_scheduler.request_finished(request, (list(block_ids),))
 
     def request_finished_all_groups(
         self,
         request: "Request",
-        block_ids: BlockIds,
+        block_ids: Sequence[Sequence[int]],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
+        block_id_lists: BlockIds = tuple(list(group) for group in block_ids)
         if (
             self.connector_scheduler._has_mamba
             and self.connector_scheduler.mode == MoRIIOMode.READ
         ):
             attn_block_ids, mamba_block_groups = (
-                self.connector_scheduler.split_block_groups(block_ids)
+                self.connector_scheduler.split_block_groups(block_id_lists)
             )
             delay_free, params = self.connector_scheduler.request_finished(
                 request, attn_block_ids, mamba_block_groups
             )
             return delay_free, params
-        return self.connector_scheduler.request_finished(request, block_ids)
+        return self.connector_scheduler.request_finished(request, block_id_lists)
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         assert self.connector_scheduler is not None

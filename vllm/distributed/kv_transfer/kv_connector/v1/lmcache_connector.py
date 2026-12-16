@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -342,7 +342,7 @@ class LMCacheConnectorV1(KVConnectorBase_V1):
     def request_finished(
         self,
         request: "Request",
-        block_ids: list[int],
+        block_ids: Sequence[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         """Called when a request has finished, before its blocks are freed.
 
@@ -354,7 +354,7 @@ class LMCacheConnectorV1(KVConnectorBase_V1):
             returned by the engine.
 
         """
-        return self._lmcache_engine.request_finished(request, block_ids)
+        return self._lmcache_engine.request_finished(request, list(block_ids))
 
     def take_events(self) -> Iterable["KVCacheEvent"]:
         """Take the KV cache events from the connector.

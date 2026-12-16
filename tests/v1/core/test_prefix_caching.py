@@ -2549,7 +2549,7 @@ def test_block_ids_for_computed_tokens_use_dcp_block_size(dcp):
     num_computed_blocks = cdiv(62, block_size)
     assert len(block_ids) == num_computed_blocks + 1
     assert manager.get_block_ids_for_computed_tokens("0", 62) == (
-        block_ids[:num_computed_blocks].tolist(),
+        block_ids[:num_computed_blocks],
     )
 
 

@@ -1418,7 +1418,7 @@ class LMCacheConnectorV1Impl:
     def request_finished(
         self,
         request: "Request",
-        block_ids: list[int],
+        block_ids: Sequence[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         params = (
             request.kv_transfer_params

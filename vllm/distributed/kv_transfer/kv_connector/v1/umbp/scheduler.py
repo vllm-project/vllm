@@ -1613,7 +1613,7 @@ class UMBPStoreConnectorScheduler:
         return mask
 
     def request_finished(
-        self, request: Request, block_ids: tuple[list[int], ...]
+        self, request: Request, block_ids: tuple[Sequence[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
         self._register_finished_lookahead_save(request, block_ids)
         self._pending_loads.pop(request.request_id, None)
@@ -1629,7 +1629,7 @@ class UMBPStoreConnectorScheduler:
         return False, None
 
     def _register_finished_lookahead_save(
-        self, request: Request, block_ids: tuple[list[int], ...]
+        self, request: Request, block_ids: tuple[Sequence[int], ...]
     ) -> None:
         """Pin completed KV whose hash became available with the last sample."""
         tracker = self._request_trackers.get(request.request_id)
@@ -1656,7 +1656,7 @@ class UMBPStoreConnectorScheduler:
             tracker,
             min(completed_tokens, save_limit),
             block_ids_override=tuple(
-                block_ids[group_id]
+                list(block_ids[group_id])
                 for group_id in self.kv_cache_config.prefix_cacheable_group_ids
             ),
             skip_keys=reserved_keys,
@@ -1674,7 +1674,7 @@ class UMBPStoreConnectorScheduler:
     def _register_lazy_prefix_chains(
         self,
         request: Request,
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
     ) -> None:
         """Remember full-attention chains so an at-risk tail stores its prefix."""
         if self.codec is None:
@@ -1719,7 +1719,7 @@ class UMBPStoreConnectorScheduler:
     def register_finished_partial_tail(
         self,
         request: Request,
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
         """Pin finished boundary pages without delaying core request cleanup."""

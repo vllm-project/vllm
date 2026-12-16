@@ -16,7 +16,7 @@ import math
 import os
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
@@ -1761,7 +1761,7 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
     def request_finished(
         self,
         request: "Request",
-        block_ids: list[int],
+        block_ids: Sequence[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         """Called exactly once when a request has finished, before its blocks are
         freed.
@@ -1832,7 +1832,7 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
     def request_finished_all_groups(
         self,
         request: "Request",
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         """HMA request-finished entry point; cleanup is request-id based."""
         return self.request_finished(request, block_ids[0] if block_ids else [])

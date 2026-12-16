@@ -3,7 +3,7 @@
 """Scheduler-side manager for SimpleCPUOffloadConnector."""
 
 import contextlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any
@@ -842,7 +842,7 @@ class SimpleCPUOffloadScheduler:
     def _select_eager_blocks_to_store(
         self,
         state: StoreRequestState,
-        block_ids_by_group: tuple[list[int], ...],
+        block_ids_by_group: tuple[Sequence[int], ...],
     ) -> tuple[
         list[int],
         list[int],
@@ -1233,7 +1233,7 @@ class SimpleCPUOffloadScheduler:
     def request_finished(
         self,
         request: "Request",
-        block_ids: list[int],
+        block_ids: Sequence[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         """Always returns (False, None). GPU blocks are protected by ref_cnt,
         so the scheduler can free blocks immediately."""
@@ -1269,13 +1269,13 @@ class SimpleCPUOffloadScheduler:
     def request_finished_all_groups(
         self,
         request: "Request",
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         self._queue_finished_eager_store(request, block_ids)
         return self.request_finished(request, block_ids=[])
 
     def _queue_finished_eager_store(
-        self, request: "Request", block_ids: tuple[list[int], ...]
+        self, request: "Request", block_ids: tuple[Sequence[int], ...]
     ) -> None:
         """Queue confirmed eager blocks omitted after a request enters decode."""
         state = self._reqs_to_store.get(request.request_id)
@@ -1314,7 +1314,7 @@ class SimpleCPUOffloadScheduler:
     def _find_partial_tail_source(
         self,
         request: "Request",
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
         group_idx: int,
     ) -> int | None:
         """Locate one group's prompt-tail block for a fine-grained hit.

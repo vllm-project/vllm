@@ -3,6 +3,7 @@
 import fcntl
 import hashlib
 import os
+from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
@@ -539,7 +540,7 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished(
         self,
         request: "Request",
-        block_ids: list[int],
+        block_ids: Sequence[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         """Called exactly once when a request has finished, before its blocks are
         freed.
@@ -621,7 +622,7 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished_all_groups(
         self,
         request: "Request",
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         if not 0 <= self._cache_kv_group_id < len(block_ids):
             # No per-group block table (e.g. a request that was never

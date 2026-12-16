@@ -295,14 +295,14 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished(
         self,
         request: Request,
-        block_ids: list[int],
+        block_ids: Sequence[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         return self.request_finished_all_groups(request, (block_ids,))
 
     def request_finished_all_groups(
         self,
         request: Request,
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         if self.connector_scheduler is not None:
             self.connector_scheduler.client.discard(request.request_id)
@@ -315,7 +315,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def register_finished_partial_tail(
         self,
         request: Request,
-        block_ids: tuple[list[int], ...],
+        block_ids: tuple[Sequence[int], ...],
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
         assert self.connector_scheduler is not None
