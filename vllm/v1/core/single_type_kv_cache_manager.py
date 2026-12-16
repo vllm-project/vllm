@@ -1187,7 +1187,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # O(max_num_blocks / sliding_window_contiguous_blocks +
         # sliding_window_contiguous_blocks),
         # which is good for low cache hit rate scenarios.
-                # Lookahead hashes can make `block_hashes` shorter than
+        # Lookahead hashes can make `block_hashes` shorter than
         # `max_length // block_size`; never index past the last hash.
         max_num_blocks = min(max_length // block_size, len(block_hashes))
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
@@ -1492,7 +1492,7 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         )
         if num_request_tokens is None:
             num_request_tokens = max_length
-                # Lookahead hashes can make `block_hashes` shorter than
+            # Lookahead hashes can make `block_hashes` shorter than
         # `max_length // block_size`; never index past the last hash.
         max_num_blocks = min(max_length // block_size, len(block_hashes))
         num_retained_tokens = cls.sliding_window_reach(manager_config)
@@ -1772,7 +1772,7 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
             supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
             alignment_tokens=alignment_tokens,
         )
-                # Lookahead hashes can make `block_hashes` shorter than
+        # Lookahead hashes can make `block_hashes` shorter than
         # `max_length // block_size`; never index past the last hash.
         max_num_blocks = min(max_length // block_size, len(block_hashes))
         if max_length > 0:
@@ -2057,7 +2057,7 @@ class MambaManager(SingleTypeKVCacheManager):
                     break
             return computed_blocks, hit_length
 
-                # Lookahead hashes can make `block_hashes` shorter than
+            # Lookahead hashes can make `block_hashes` shorter than
         # `max_length // block_size`; never index past the last hash.
         max_num_blocks = min(max_length // block_size, len(block_hashes))
         # Search from right to left and early stop when a match is found.

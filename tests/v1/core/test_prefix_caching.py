@@ -4851,6 +4851,7 @@ def test_sparse_retention_keeps_the_lookahead_replay_boundary(lookahead: int):
     # With three lookahead tokens, the block ending at 64 has no hash.
     assert num_computed_tokens == (64 if lookahead == 1 else 48)
 
+
 def _lookahead_kv_cache_config(layout: str, block_size: int) -> KVCacheConfig:
     """Single-group config exercising one find_longest_cache_hit path."""
     if layout == "mamba":
