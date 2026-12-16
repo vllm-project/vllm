@@ -86,6 +86,10 @@ def _mock_vllm_config(layout: str | None):
     config.cache_config.num_gpu_blocks_override = None
     config.cache_config.kv_cache_layout = layout
     config.attention_config.hisparse_config = None
+    config.model_config.max_model_len = 1024
+    config.max_in_flight_tokens = 1024
+    config.parallel_config.decode_context_parallel_size = 1
+    config.speculative_config = None
     return config
 
 
@@ -367,14 +371,12 @@ class TestCSALinearGrouping:
     def test_roles_land_in_separate_groups(self):
         groups = get_kv_cache_groups(_shared_layout_config(), _make_csa_linear_specs())
 
-        owner = next(g for g in groups if _main_kv_name(0) in g.layer_names)
-        assert sorted(owner.layer_names) == sorted(
-            [
-                *(_main_kv_name(i) for i in range(NUM_CACHE_TUPLES)),
-                *(_compressed_name(i) for i in range(NUM_CACHE_TUPLES)),
-            ]
-        )
-        assert owner.prefix_cacheable
+        for i in range(NUM_CACHE_TUPLES):
+            owner = next(g for g in groups if _main_kv_name(i) in g.layer_names)
+            assert sorted(owner.layer_names) == sorted(
+                [_main_kv_name(i), _compressed_name(i)]
+            )
+            assert owner.prefix_cacheable
 
         scratch = next(g for g in groups if _compressor_state_name(0) in g.layer_names)
         assert scratch.layer_names == [
@@ -547,9 +549,8 @@ class TestCSALinearGrouping:
             for name in specs
             if name.startswith("wide.")
         )
-        # That block holds every GDN state at once, so the repeat pattern alone
-        # decides the split; the cap must not add groups on top of it.
-        assert len(gdn) == 10
+        # That block holds every GDN state at once, so they share one group.
+        assert len(gdn) == 1
 
 
 class TestSlidingWindowBucketCap:

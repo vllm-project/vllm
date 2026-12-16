@@ -790,9 +790,9 @@ def _get_packed_kv_cache_groups(
         """Repeats of the layer pattern, for a balanced bucket."""
         return len(next(iter(page_size_layers.values())))
 
-    # Balanced buckets that mix page sizes must stay whole, so the largest one
-    # sets a floor on the repeats per group; larger single-size buckets are
-    # split down toward it. No such bucket means nothing needs packing.
+    # The largest balanced bucket that mixes page sizes bounds the repeats per
+    # group; larger single-size buckets are split down toward it. No such
+    # bucket means nothing needs packing.
     min_repeats_per_group = max(
         (
             repeats_in(page_size_layers)
@@ -814,67 +814,83 @@ def _get_packed_kv_cache_groups(
         else None
     )
 
-    def num_groups_for(page_size_layers: dict[int, list[str]], balanced: bool) -> int:
-        if balanced and repeats_per_group is not None:
-            return cdiv(repeats_in(page_size_layers), repeats_per_group)
-        return 1
+    def pack(repeats_per_group: int | None) -> list[KVCacheGroup]:
+        def num_groups_for(
+            page_size_layers: dict[int, list[str]], balanced: bool
+        ) -> int:
+            if balanced and repeats_per_group is not None:
+                return cdiv(repeats_in(page_size_layers), repeats_per_group)
+            return 1
 
-    def widest_group_bytes(page_size_layers: dict[int, list[str]], n: int) -> int:
-        """Page bytes of the largest of the n groups a bucket splits into."""
-        return sum(
-            cdiv(len(names), n) * page for page, names in page_size_layers.items()
-        )
-
-    # Bytes a block must hold however the state buckets end up split: mamba,
-    # circular-buffer and unsplit sliding-window buckets can go down to one
-    # state per group, every other bucket's split is fixed by the repeat pattern.
-    def is_state_bucket(spec: KVCacheGroup) -> bool:
-        if issubclass(spec.manager_cls, (MambaManager, CircularBufferManager)):
-            return True
-        return repeats_per_group is None and issubclass(
-            spec.manager_cls, SlidingWindowManager
-        )
-
-    anchor_bytes = max(
-        (
-            widest_group_bytes(
-                page_size_layers,
-                len(spec.kv_cache_specs)
-                if is_state_bucket(spec)
-                else num_groups_for(page_size_layers, balanced),
+        def widest_group_bytes(page_size_layers: dict[int, list[str]], n: int) -> int:
+            """Page bytes of the largest of the n groups a bucket splits into."""
+            return sum(
+                cdiv(len(names), n) * page for page, names in page_size_layers.items()
             )
-            for spec, page_size_layers, balanced in bucketed
-        ),
-        default=0,
-    )
 
-    groups = []
-    for spec, page_size_layers, balanced in bucketed:
-        num_groups = num_groups_for(page_size_layers, balanced)
-        # Cap a state group at the states a block already fits rather than let
-        # it widen the block.
-        if anchor_bytes and is_state_bucket(spec):
-            state_page = next(iter(spec.kv_cache_specs.values())).page_size_bytes
-            states_per_block = max(anchor_bytes // state_page, 1)
-            num_groups = max(
-                num_groups, cdiv(len(spec.kv_cache_specs), states_per_block)
+        # Bytes a block must hold however the state buckets end up split: mamba,
+        # circular-buffer and unsplit sliding-window buckets can go down to one
+        # state per group, every other bucket's split is fixed by the repeat pattern.
+        def is_state_bucket(spec: KVCacheGroup) -> bool:
+            if issubclass(spec.manager_cls, (MambaManager, CircularBufferManager)):
+                return True
+            return repeats_per_group is None and issubclass(
+                spec.manager_cls, SlidingWindowManager
             )
-        if num_groups == 1:
-            groups.append(spec)
-            continue
 
-        pattern_repeats = list(zip(*page_size_layers.values()))
-        for i in range(num_groups):
-            group_layer_names = [
-                name for repeat in pattern_repeats[i::num_groups] for name in repeat
-            ]
-            groups.append(
-                KVCacheGroup.from_layers(
-                    {name: layer_configs[name] for name in group_layer_names}
+        anchor_bytes = max(
+            (
+                widest_group_bytes(
+                    page_size_layers,
+                    len(spec.kv_cache_specs)
+                    if is_state_bucket(spec)
+                    else num_groups_for(page_size_layers, balanced),
                 )
-            )
+                for spec, page_size_layers, balanced in bucketed
+            ),
+            default=0,
+        )
 
-    return groups
+        groups = []
+        for spec, page_size_layers, balanced in bucketed:
+            num_groups = num_groups_for(page_size_layers, balanced)
+            # A state group holds as many states as a block fits: more would
+            # widen the block, fewer would leave it partly empty.
+            if anchor_bytes and is_state_bucket(spec):
+                state_page = next(iter(spec.kv_cache_specs.values())).page_size_bytes
+                states_per_block = max(anchor_bytes // state_page, 1)
+                num_groups = cdiv(len(spec.kv_cache_specs), states_per_block)
+            if num_groups == 1:
+                groups.append(spec)
+                continue
+
+            pattern_repeats = list(zip(*page_size_layers.values()))
+            for i in range(num_groups):
+                group_layer_names = [
+                    name for repeat in pattern_repeats[i::num_groups] for name in repeat
+                ]
+                groups.append(
+                    KVCacheGroup.from_layers(
+                        {name: layer_configs[name] for name in group_layer_names}
+                    )
+                )
+
+        return groups
+
+    if repeats_per_group is None:
+        return pack(None)
+    # Fewer repeats per group make smaller blocks that state groups fill more
+    # closely, at the cost of more block tables: keep the packing that takes
+    # the least memory per request at max_model_len, preferring fewer groups.
+    candidates = [pack(r) for r in range(repeats_per_group, 0, -1)]
+    return min(
+        candidates,
+        key=lambda groups: (
+            _pool_bytes_per_block(vllm_config, groups)
+            * sum(g.max_allocated_blocks_per_request(vllm_config) for g in groups),
+            len(groups),
+        ),
+    )
 
 
 def _largest_divisor_at_most(value: int, limit: int) -> int:
