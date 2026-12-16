@@ -69,7 +69,8 @@ class NcclEPHandle:
         self.group = group
         self._handle = handle
         self._routing: torch.Tensor | None = None  # unref: ignore[unused-attribute]
-        # LL continuations borrow the descriptors until complete() launches receive.
+        # Keep the LL dispatch or combine descriptors alive until complete()
+        # launches the receive phase.
         self._pending_descriptors: tuple[  # unref: ignore[unused-attribute]
             object, ...
         ] = ()
