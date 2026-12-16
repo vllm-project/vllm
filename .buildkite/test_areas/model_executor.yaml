@@ -160,7 +160,6 @@ steps:
   - vllm/model_executor/models/gpt_oss.py
   - vllm/model_executor/models/llama.py
   - vllm/models/nemotron_h/
-  - vllm/model_executor/models/qwen2.py
   - vllm/model_executor/models/qwen3.py
   - vllm/model_executor/models/qwen3_moe.py
   - vllm/utils/deep_gemm.py
