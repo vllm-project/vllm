@@ -47,6 +47,7 @@ from vllm.models.ergo.amd.mono.ops import (
 )
 from vllm.models.ergo.amd.mono.stages import allreduce as AR
 from vllm.models.ergo.amd.mono.stages import front as F
+from vllm.models.ergo.amd.mono.stages import ring as RG
 from vllm.models.ergo.amd.mono.stages.boundary import e8m0, fp8x2
 from vllm.models.ergo.amd.mono.stages.route import pick_weight
 
@@ -150,24 +151,30 @@ UG_LOADS = UG_STEPS + UG_STEPS // 2  # VMEM ops of one `ug_loads`
 
 
 # ---------------------------------------------------------------- ug
-def _expert(rt, u, local):
-    """Slot u's local expert, clamped into the rank's experts: a prefetch past
-    the union (or into an empty one) still reads inside the weights."""
-    u = fx.min(fx.max(u, 0), local - 1)
-    return uniform(fx.min(fx.max(fx.ptr_load(rt["expert"] + u), 0), local - 1))
+def _nx(c):
+    return RG.nx(c) if c["ring"] else c["local"]
+
+
+def _expert(c, u):
+    """Slot u's row of the rank's expert tensors, clamped into them: a
+    prefetch past the union (or into an empty one) still reads inside the
+    weights."""
+    u = fx.min(fx.max(u, 0), c["local"] - 1)
+    return uniform(fx.min(fx.max(fx.ptr_load(c["rt"]["expert"] + u), 0), _nx(c) - 1))
 
 
 def ug_loads(c, task, live=None):
     """Task `task`'s w1 operands for this wave (row group 2 g + wave % 2, K
     quarter wave / 2) and its scale words (a word two steps); none read
     unless `live`."""
-    lane, wave, a, rt, local = c["lane"], c["wave"], c["args"], c["rt"], c["local"]
+    lane, wave, a = c["lane"], c["wave"], c["args"]
     u, g = task // UG_GROUPS, task % UG_GROUPS
-    e = _expert(rt, u, local)
+    e = _expert(c, u)
+    nx = _nx(c)
     nw = L.w1_expert_bytes()
     # bounded: a stray offset reads zeros, never past the weights
     r_w = rsrc(a["w13"] + fx.Int64(e) * nw, nw)
-    r_s = rsrc(a["w13s"], local * I * (H // 32))
+    r_s = rsrc(a["w13s"], nx * I * (H // 32))
     rg = 2 * g + wave % 2
     st0 = (wave // 2) * UG_STEPS
     tiles = [
@@ -435,18 +442,12 @@ def down_loads(c, u, live=None):
 
 def down_wloads(c, u, live=None):
     """`down_loads`' w2 tiles and scale words (they do not wait on INTER)."""
-    bid, lane, wave, a, rt, local = (
-        c["bid"],
-        c["lane"],
-        c["wave"],
-        c["args"],
-        c["rt"],
-        c["local"],
-    )
-    e = _expert(rt, u, local)
+    bid, lane, wave, a = c["bid"], c["lane"], c["wave"], c["args"]
+    e = _expert(c, u)
+    nx = _nx(c)
     nw = L.w2_expert_bytes()
     r_w = rsrc(a["w2"] + fx.Int64(e) * nw, nw)
-    r_s = rsrc(a["w2s"], local * H * (I // 32))
+    r_s = rsrc(a["w2s"], nx * H * (I // 32))
     st0 = wave * DN_STEPS
     rg0, rg1 = bid, bid + BLOCKS
     tiles0 = [
@@ -663,10 +664,13 @@ def stage_enorm(c):
     )
     p = c["bid"]
     t, k = p // TOPK, p % TOPK
-    le = (
-        fx.ptr_load(rt["route"] + (fx.min(t, s - 1) * 2 * TOPK + k)) - c["rank"] * local
-    )
-    if (p < s * TOPK) & (le >= 0) & (le < local):
+    e = fx.ptr_load(rt["route"] + (fx.min(t, s - 1) * 2 * TOPK + k))
+    if const_expr(c["ring"]):
+        mine = RG.pick_slot(c, e)[2]
+    else:
+        le = e - c["rank"] * local
+        mine = (le >= 0) & (le < local)
+    if (p < s * TOPK) & mine:
         v = fx.Float32(0.0)
         if tid < BLOCKS:
             v = c["poll"]([(c["ssqe"], p * BLOCKS + tid, 1)])[0][0].bitcast(fx.Float32)
@@ -705,13 +709,24 @@ def stage_combine(c):
     rem = tc % half_thr
     t, rp = rem // (ROWS // 2), rem % (ROWS // 2)
     rgd = bid + BLOCKS * part
-    r_en = rsrc(a["enorm"], local * H * 4)
+    ring = c["ring"]
+    r_en = rsrc(a["enorm"], _nx(c) * H * 4)
+
+    def local_pick(t, k):
+        """(enorm row, union slot, whether this rank runs pick (t, k))."""
+        e = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k))
+        if const_expr(ring):
+            return RG.pick_slot(c, e)
+        le = e - c["rank"] * local
+        ok = (le >= 0) & (le < local)
+        return le, None, ok
+
     # every (pick, row) norm scale this thread needs, in flight before the
     # RSTD poll (out of range, so not read, for another rank's picks)
     scs = []
     for k in range_constexpr(TOPK):
-        le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - c["rank"] * local
-        mine = act & (le >= 0) & (le < local)
+        le, _, ok = local_pick(t, k)
+        mine = act & ok
         scs.append(
             [
                 fx.Float32(
@@ -730,18 +745,16 @@ def stage_combine(c):
     # every local pick's rstd -> LDS
     if tid < s * TOPK:
         tt, k = tid // TOPK, tid % TOPK
-        le = fx.ptr_load(rt["route"] + (tt * 2 * TOPK + k)) - c["rank"] * local
-        if (le >= 0) & (le < local):
+        if local_pick(tt, k)[2]:
             r = c["poll"]([(c["rstd"], tid, 1)])[0][0]
             fx.ptr_store(r.bitcast(fx.Float32), c["rstd_lds"] + tid)
     gpu.barrier()
     if act:
         acc = [fx.Float32(0.0), fx.Float32(0.0)]
         for k in range_constexpr(TOPK):
-            le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - c["rank"] * local
-            loc = (le >= 0) & (le < local)
+            le, u_r, loc = local_pick(t, k)
             if loc:
-                u = fx.ptr_load(rt["flag"] + le)
+                u = u_r if const_expr(ring) else fx.ptr_load(rt["flag"] + le)
                 r = fx.ptr_load(c["rstd_lds"] + (t * TOPK + k))
                 wt = pick_weight(c, t, k)
                 yw = fx.ptr_load(

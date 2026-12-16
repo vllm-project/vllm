@@ -52,6 +52,7 @@ from vllm.models.ergo.amd.mono.stages import boundary as B
 from vllm.models.ergo.amd.mono.stages import experts as E
 from vllm.models.ergo.amd.mono.stages import front as F
 from vllm.models.ergo.amd.mono.stages import gemv
+from vllm.models.ergo.amd.mono.stages import ring as RG
 from vllm.models.ergo.amd.mono.stages import route as R
 from vllm.models.ergo.amd.mono.stages import shared as SH
 from vllm.models.ergo.amd.mono.stages import tpx as TX
@@ -82,6 +83,9 @@ class LayerBuild(msgspec.Struct, frozen=True):
     # w_o / w_qkv hold `gemv.pack_weight`'s layout, not row-major
     wo_packed: bool = False
     wqkv_packed: bool = False
+    # the ring placement (`stages.ring`): w13 / w13s / w2 / w2s / enorm hold
+    # this many copy slots past the rank's own experts (0: EP only)
+    ring: int = 0
 
 
 ABI = (
@@ -124,6 +128,7 @@ ABI = (
     "peers",
     "rank",
     "epoch",
+    "ring_tables",
     "layer",
     "front",
     "rope",
@@ -283,7 +288,12 @@ def build_layer(key: LayerBuild):
     tpx = key.tpx
     if tpx:
         L.need(s <= L.TPX_MAX_TOKENS, f"TPX takes <= {L.TPX_MAX_TOKENS} rows")
-    nexp = L.EXPERTS if tpx else local  # route flag entries
+    ring = key.ring
+    if ring:
+        L.need(not tpx and tp == 8 and ring <= local, "the ring runs EP at TP8")
+    # route flag entries (ring: every expert's, then each tensor row's union
+    # slot, then each of rank r - 1's experts' copy row)
+    nexp = L.EXPERTS if tpx else (L.EXPERTS + 2 * local + ring if ring else local)
     nslot = TX.slots_max(s) if tpx else local  # union slots
     ylocal = TX.slots_cta(s, tp) if tpx else local  # a CTA's down slots
 
@@ -326,6 +336,7 @@ def build_layer(key: LayerBuild):
     name += "_mxsd" if key.shared_down_mxfp8 else ""
     name += "_pko" if key.wo_packed else ""
     name += "_pkq" if key.wqkv_packed else ""
+    name += f"_ring{ring}" if ring else ""
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def klayer(
@@ -368,6 +379,7 @@ def build_layer(key: LayerBuild):
         peers: Int64,
         rank: Int32,
         epoch: Int64,
+        ring_tables: Int64,
         layer: Int32,
         front: Int32,
         rope: Int32,
@@ -400,6 +412,9 @@ def build_layer(key: LayerBuild):
                 "core": core_k,
                 "local": local,
                 "slots": nslot,
+                "ring": ring,
+                "ring_tables": ring_tables,
+                "layer": layer,
                 "inter_cm": CM_SYS if tpx else CM_DEV,
                 "si": si,
                 "kv_bs": key.kv_block_size,
@@ -514,13 +529,15 @@ def build_layer(key: LayerBuild):
                 B.run_oproj(c, B.o_issue(c))
             if bid < NRED:
                 B.stage_attn_boundary(c, bid)
+            if const_expr(ring):
+                c["ring_pre"] = RG.table_loads(c)
             # ---- the route and routed experts start immediately without
             # waiting for shared_up (CTAs 0..127 overlap ug with 128..255's
             # shared_up); shared_down runs after run_down / stage_enorm so
             # wait_hs is free, rstd hand-off is hidden, and AR2 overlaps combine.
             B.wait_x(c)
             R.local_route(c)
-            nu = R.load_union(c, tpx)
+            nu = RG.load_union(c) if const_expr(ring) else R.load_union(c, tpx)
             X = TX if tpx else E
             w0 = X.run_ug(c, nu)
             # the shared down's weights (EP: in flight under the last
@@ -604,6 +621,7 @@ def build_layer(key: LayerBuild):
         peers: Int64,
         rank: Int32,
         epoch: Int64,
+        ring_tables: Int64,
         layer: Int32,
         front: Int32,
         rope: Int32,
@@ -651,6 +669,7 @@ def build_layer(key: LayerBuild):
             peers,
             rank,
             epoch,
+            ring_tables,
             layer,
             front,
             rope,
@@ -671,6 +690,7 @@ def run_layer(
     sliding-window next layer; `kv` 1 (bf16) / 2 (fp8): also k, v into the
     next layer's `kv_cache` at `slot_mapping` (0: the attention does it)."""
     vals = {n: t.data_ptr() for n, t in tensors.items()}
+    vals.setdefault("ring_tables", epoch.data_ptr())  # unread without the ring
     vals |= {
         "scratch": scratch.data_ptr(),
         "peers": peers.data_ptr(),

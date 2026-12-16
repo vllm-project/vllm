@@ -501,6 +501,14 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         experts.post_gemm2_hook = self._finalize_routes
         self._prepare_amd_kernels(experts)
 
+    def expert_storage_moved(self) -> None:
+        """The routed experts' tensors now view new storage (the monokernel's
+        ring placement): rebuild the experts route's views of them."""
+        if self.akr_experts is not None:
+            quant_method = self.experts.routed_experts.quant_method
+            experts = quant_method.moe_kernel.fused_experts
+            self.akr_experts = AkrExperts.prepare(self, experts, None)
+
     def _prepare_amd_kernels(self, experts) -> None:
         if self.tp_experts or self.is_sequence_parallel:
             return

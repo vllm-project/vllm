@@ -23,6 +23,7 @@ from vllm.config import CUDAGraphMode
 from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.models.ergo.amd.ring_policy import LAYERS, pool_slots
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 logger = init_logger(__name__)
@@ -32,6 +33,8 @@ MAX_DEADLINE_S = 60.0
 MIN_DEADLINE_S = 5.0
 # the widest step the launch takes (the launch builds up to `layout.MAX_TOKENS`)
 MAX_ROWS = 16
+# the routed-expert tensors the ring copies (`RingPool`)
+RING_TENSORS = ("w13", "w13s", "w2", "w2s", "enorm")
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
 
@@ -152,6 +155,17 @@ def config_refusals(vllm_config) -> list[str]:
             "is not tested with a single graph routine (cudagraph_mode=FULL); "
             "use FULL_AND_PIECEWISE or FULL_DECODE_ONLY"
         )
+    ring = vllm_config.kernel_config.ring_expert_copies
+    if ring and (pc.tensor_parallel_size != 8 or ring > L.local(8)):
+        reasons.append(
+            f"ring_expert_copies needs TP8 (at most {L.local(8)} copies a block)"
+        )
+    if ring and vllm_config.kernel_config.monokernel_tp_experts:
+        reasons.append(
+            "ring_expert_copies and monokernel_tp_experts exclude each other"
+        )
+    if ring and hf.num_hidden_layers > LAYERS:
+        reasons.append(f"ring_expert_copies takes at most {LAYERS} layers")
     if vllm_config.kernel_config.monokernel_tp_experts and pc.tensor_parallel_size < 8:
         # the copy is the routed experts' size over the TP size, as large as the
         # expert-parallel weights themselves
@@ -462,6 +476,9 @@ class ErgoMono:
             if vllm_config.kernel_config.monokernel_tp_experts
             else set()
         )
+        # the ring placement (`ergo.amd.ring_policy`) at every width
+        hot = vllm_config.kernel_config.ring_expert_copies
+        ring = pool_slots(hot, L.local(self.tp_size)) if hot else 0
         self.keys = {
             s: LayerBuild(
                 tokens=s,
@@ -473,6 +490,7 @@ class ErgoMono:
                 shared_down_mxfp8=self.mx[1],
                 wo_packed=self.packed[0],
                 wqkv_packed=self.packed[1],
+                ring=ring,
             )
             for s in self.widths
         }
@@ -507,6 +525,24 @@ class ErgoMono:
             i: _tpx_tensors(t, self.tp_size) if tpx else {}
             for i, t in self.tensors.items()
         }
+        self.ring = None
+        if ring:
+            from .ring import RingPool
+
+            experts = {
+                i: {k: t[k] for k in RING_TENSORS} for i, t in self.tensors.items()
+            }
+            self.ring = RingPool(experts, tp, hot, device)
+            for i, t in self.tensors.items():
+                t |= self.ring.ext[i] | {"ring_tables": self.ring.tables}
+                model.layers[i].feed_forward.expert_storage_moved()
+            logger.info(
+                "Ergo monokernel: ring, %d copies a block of rank r - 1's routed "
+                "experts (%d slots), %.1f GiB",
+                hot, ring,
+                sum(v.nbytes * ring // (ring + L.local(self.tp_size))
+                    for d in self.ring.ext.values() for v in d.values()) / 2**30,
+            )  # fmt: skip
         if tpx:
             logger.info(
                 "Ergo monokernel: TP-sharded experts at widths %s, %.1f GiB",
@@ -577,6 +613,8 @@ class ErgoMono:
         if i == self.first:  # a new step
             logger.info_once("Ergo monokernel: capturing %d rows", s)
             self.epoch[:1].add_(1)
+            if self.ring is not None:
+                self.ring.set_phase(self.epoch)
             self.stash = None
         # this layer's q, k, v from the previous launch, and whether its k / v
         # are in its cache already
@@ -637,6 +675,8 @@ class ErgoMono:
         return res_out, out
 
     def close(self) -> None:
+        if self.ring is not None:
+            self.ring.close()
         self.peer.close()
 
 

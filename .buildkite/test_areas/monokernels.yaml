@@ -275,6 +275,7 @@ steps:
   - docker/Dockerfile.rocm_base
   - vllm/models/ergo/amd/
   - vllm/models/ergo/configs.py
+  - vllm/distributed/pp_transport/rocm_sdma.py
   - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
   - vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py
   - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
