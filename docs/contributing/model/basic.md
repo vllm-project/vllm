@@ -11,6 +11,9 @@ HuggingFace's [modeling_opt.py](https://github.com/huggingface/transformers/blob
 !!! warning
     Make sure to review and adhere to the original code's copyright and licensing terms!
 
+If the model's config class is not in a released version of Transformers that vLLM supports, vLLM cannot parse its `config.json`.
+Add a config class to [vllm/transformers_utils/configs](../../../vllm/transformers_utils/configs) and map its `model_type` to it in `_CONFIG_REGISTRY` in [vllm/transformers_utils/config.py](../../../vllm/transformers_utils/config.py).
+
 ## 2. Make your code compatible with vLLM
 
 To ensure compatibility with vLLM, your model must meet the following requirements:
@@ -101,6 +104,9 @@ When it comes to the linear layers, we provide the following options to parallel
 - `QKVParallelLinear`: Parallel linear layer for the query, key, and value projections of the multi-head and grouped-query attention mechanisms. When number of key/value heads are less than the world size, this class replicates the key/value heads properly. This class handles the weight loading and replication of the weight matrices.
 
 Note that all the linear layers above take `linear_method` as an input. vLLM will set this parameter according to different quantization schemes to support weight quantization.
+
+For a quantized checkpoint, check that a kernel supports its format (scheme, group or block size, and the shard sizes your parallelism produces) on your target hardware.
+At startup vLLM logs the backends it selected for each layer type; a selected kernel that cannot handle the format can fail late or give wrong output.
 
 ## 4. Implement the weight loading logic
 
