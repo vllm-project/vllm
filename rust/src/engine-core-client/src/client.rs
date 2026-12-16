@@ -859,7 +859,7 @@ impl EngineCoreClient {
             sample_logprobs_width,
             self.abort_tx.clone(),
             rx,
-            self.inner.suffix_corpus_admission(&engine_id),
+            self.inner.suffix_corpus_admission(&engine_id, &req),
         );
 
         // The engine that receives it wakes the other ranks if they are idle.

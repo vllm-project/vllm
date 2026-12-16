@@ -34,6 +34,7 @@ from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 if TYPE_CHECKING:
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.engine.suffix_corpus import SuffixCorpusEntry
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.states import RequestState
 
@@ -603,7 +604,7 @@ class SuffixSpeculator(BaseSpeculator):
     def capture(self) -> None:
         return None
 
-    def ingest_corpus_entries(self, entries: list[list[int]]) -> None:
+    def ingest_corpus_entries(self, entries: list[SuffixCorpusEntry]) -> None:
         # Leave space for a separator even when the response fills the ring.
         max_entry_len = self.corpus_len - 1
         if max_entry_len <= 0:
@@ -612,9 +613,9 @@ class SuffixSpeculator(BaseSpeculator):
         offsets = [0]
         longest = 0
         for entry in entries:
-            if not entry:
+            if not entry.token_ids:
                 continue
-            tokens.extend(entry[-max_entry_len:])
+            tokens.extend(entry.token_ids[-max_entry_len:])
             longest = max(longest, len(tokens) - offsets[-1])
             offsets.append(len(tokens))
         num_docs = len(offsets) - 1

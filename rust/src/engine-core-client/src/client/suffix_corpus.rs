@@ -6,18 +6,26 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use serde_tuple::Serialize_tuple;
 use thiserror_ext::AsReport as _;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::warn;
 use zeromq::RouterSendHalf;
 
-use crate::protocol::encode_msgpack;
-use crate::protocol::request::EngineCoreRequestType;
+use crate::protocol::request::{EngineCoreRequest, EngineCoreRequestType};
 use crate::transport::{self, ConnectedEngine};
+
+#[derive(Clone, Default, PartialEq, Serialize_tuple)]
+struct SuffixCorpusKey {
+    cache_salt: Option<String>,
+    lora_name: Option<String>,
+    lora_path: Option<String>,
+}
 
 struct ApprovedOutput {
     token_ids: Vec<u32>,
+    key: SuffixCorpusKey,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -27,6 +35,7 @@ pub struct SuffixCorpusAdmission {
     pending: mpsc::Sender<ApprovedOutput>,
     budget: Arc<Semaphore>,
     capacity: NonZeroU32,
+    key: SuffixCorpusKey,
 }
 
 impl fmt::Debug for SuffixCorpusAdmission {
@@ -39,7 +48,7 @@ impl fmt::Debug for SuffixCorpusAdmission {
 
 impl PartialEq for SuffixCorpusAdmission {
     fn eq(&self, other: &Self) -> bool {
-        self.pending.same_channel(&other.pending)
+        self.pending.same_channel(&other.pending) && self.key == other.key
     }
 }
 
@@ -58,7 +67,7 @@ impl SuffixCorpusAdmission {
         let mut input_send = input_send.clone();
         handle.spawn(async move {
             while let Some(output) = incoming.recv().await {
-                let payload = match encode_msgpack(&[output.token_ids]) {
+                let payload = match rmp_serde::to_vec(&[(output.token_ids, output.key)]) {
                     Ok(payload) => Bytes::from(payload),
                     Err(error) => {
                         warn!(error = %error.as_report(), "could not encode a suffix corpus update");
@@ -82,7 +91,20 @@ impl SuffixCorpusAdmission {
             pending,
             budget,
             capacity,
+            key: SuffixCorpusKey::default(),
         })
+    }
+
+    pub(crate) fn for_request(&self, request: &EngineCoreRequest) -> Self {
+        let lora = request.lora_request.as_ref();
+        Self {
+            key: SuffixCorpusKey {
+                cache_salt: request.cache_salt.clone(),
+                lora_name: lora.map(|adapter| adapter.lora_name.clone()),
+                lora_path: lora.map(|adapter| adapter.lora_path.clone()),
+            },
+            ..self.clone()
+        }
     }
 
     pub fn capacity(&self) -> usize {
@@ -100,6 +122,7 @@ impl SuffixCorpusAdmission {
         if let Ok(permit) = self.budget.try_acquire_many_owned(cost) {
             let _ = self.pending.try_send(ApprovedOutput {
                 token_ids,
+                key: self.key,
                 _permit: permit,
             });
         }

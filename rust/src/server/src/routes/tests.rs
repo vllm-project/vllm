@@ -3129,10 +3129,13 @@ async fn suffix_corpus_uses_final_visible_output() {
                     if admitted {
                         let admission = recv_engine_message(dealer).await;
                         assert_eq!(admission[0].as_ref(), &[7]);
-                        let documents: Vec<Vec<u32>> =
+                        let documents: serde_json::Value =
                             vllm_engine_core_client::protocol::decode_msgpack(&admission[1])
                                 .unwrap();
-                        assert_eq!(documents, vec![bytes_to_token_ids(b"bcd")]);
+                        assert_eq!(
+                            documents,
+                            json!([[bytes_to_token_ids(b"bcd"), [request.cache_salt, null, null]]])
+                        );
                         observed.send(()).await.unwrap();
                     }
                 }
@@ -3156,6 +3159,7 @@ async fn suffix_corpus_uses_final_visible_output() {
             "/v1/completions",
             json!({
                 "prompt": "prompt",
+                "cache_salt": if stream { Some("tenant") } else { None },
                 "stop": stop,
                 "stream": stream,
                 "max_tokens": max_tokens,

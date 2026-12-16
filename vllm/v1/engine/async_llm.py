@@ -858,10 +858,10 @@ class AsyncLLM(EngineClient):
 
             # A consumer that closes at or before the final yield does not publish.
             if q.suffix_corpus_entry is not None:
-                engine_index, tokens = q.suffix_corpus_entry
+                engine_index, entry = q.suffix_corpus_entry
                 with suppress(EngineDeadError, ZMQError):
                     await self.engine_core.add_suffix_corpus_entries_async(
-                        engine_index, [tokens]
+                        engine_index, [entry]
                     )
 
         # If the request is disconnected by the client, generate()

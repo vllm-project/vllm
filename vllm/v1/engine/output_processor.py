@@ -36,7 +36,7 @@ from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.engine.parallel_sampling import ParentRequest
-from vllm.v1.engine.suffix_corpus import SuffixCorpusOutput
+from vllm.v1.engine.suffix_corpus import SuffixCorpusDocument, SuffixCorpusOutput
 from vllm.v1.metrics.stats import (
     IterationStats,
     LoRARequestStates,
@@ -65,7 +65,7 @@ class RequestOutputCollector:
         self.aggregate = output_kind == RequestOutputKind.DELTA
         self.request_id = request_id
         self.output: RequestOutput | PoolingRequestOutput | Exception | None = None
-        self.suffix_corpus_entry: tuple[int, list[int]] | None = None
+        self.suffix_corpus_entry: tuple[int, SuffixCorpusDocument] | None = None
         self.ready = asyncio.Event()
 
         self._input_stream_task: asyncio.Task | None = None
@@ -169,7 +169,7 @@ class StreamingInputOutputCollector(RequestOutputCollector):
 class OutputProcessorOutput:
     request_outputs: list[RequestOutput | PoolingRequestOutput]
     reqs_to_abort: list[str]
-    suffix_corpus_entries: list[list[int]]
+    suffix_corpus_entries: list[SuffixCorpusDocument]
 
 
 @dataclass(slots=True)
@@ -210,12 +210,14 @@ class RequestState:
         temperature: float | None = None,
         stream_input: bool = False,
         remote_prefill_cached_tokens: int | None = None,
+        cache_salt: str | None = None,
     ):
         self.request_id = request_id
         self.external_req_id = external_req_id
         self.parent_req = parent_req
         self.request_index = request_index
         self.lora_request = lora_request
+        self.cache_salt = cache_salt
         self.lora_name = lora_request.lora_name if lora_request is not None else None
         self.output_kind = output_kind
         self.prompt = prompt
@@ -358,6 +360,7 @@ class RequestState:
             parent_req=parent_req,
             request_index=request_index,
             lora_request=request.lora_request,
+            cache_salt=request.cache_salt,
             output_kind=output_kind,
             prompt=prompt,
             prompt_token_ids=request.prompt_token_ids,
@@ -805,7 +808,7 @@ class OutputProcessor:
         """
         request_outputs: list[RequestOutput | PoolingRequestOutput] = []
         reqs_to_abort: list[str] = []
-        suffix_corpus_entries: list[list[int]] = []
+        suffix_corpus_entries: list[SuffixCorpusDocument] = []
         for output_idx, engine_core_output in enumerate(
             engine_core_outputs, first_output_idx
         ):
@@ -917,15 +920,15 @@ class OutputProcessor:
                     and request_output.finished
                     and error is None
                     and (
-                        tokens := self.suffix_corpus.get_entry(
+                        entry := self.suffix_corpus.get_entry(
                             req_state, finish_reason, stop_reason
                         )
                     )
                 ):
                     if req_state.queue is None:
-                        suffix_corpus_entries.append(tokens)
+                        suffix_corpus_entries.append(entry)
                     else:
-                        req_state.queue.suffix_corpus_entry = (engine_index, tokens)
+                        req_state.queue.suffix_corpus_entry = (engine_index, entry)
 
                 if req_state.queue is not None:
                     # AsyncLLM: put into queue for handling by generate().
