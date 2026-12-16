@@ -5,6 +5,7 @@ This is useful specifically for JIT'ed kernels as we don't want JIT'ing to
 happen during model execution.
 """
 
+import ast
 import gc
 import json
 import sys
@@ -581,55 +582,68 @@ def _run_flashinfer_autotune_dummy_runs(
             autotune_indexer_wq_b(runner.get_model(), max_tuning_tokens)
 
 
-def _autotune_cache_has_cutedsl_runners(path: Path) -> bool:
-    """True iff the persisted autotune file selects any CuTeDSL runner."""
-    try:
-        configs = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return False
-    return isinstance(configs, dict) and any(
-        isinstance(v, list)
-        and bool(v)
-        and isinstance(v[0], str)
-        and "cutedsl" in v[0].lower()
-        for k, v in configs.items()
-        if k != "_metadata"
-    )
+def _cutedsl_replay_buckets(file_configs: dict) -> tuple[int, ...] | None:
+    """Return sorted token buckets for cached CuTeDSL winners.
+
+    Returns `()` when no CuTeDSL runner won, or `None` if a CuTeDSL key's
+    profile cannot be decoded (caller falls back to all candidate buckets).
+    """
+    buckets: set[int] = set()
+    for key, (runner_name, _) in file_configs.items():
+        if "cutedsl" not in runner_name.lower():
+            continue
+        try:
+            tree = ast.parse(key, mode="eval")
+            # Key tuple is (custom_op, runner_class, nearest_profile, extras);
+            # extras may contain non-literals such as torch.bfloat16, so only
+            # literal-eval nearest_profile.
+            profile = ast.literal_eval(tree.body.elts[2])  # type: ignore[attr-defined]
+            num_tokens = profile[0][0]
+        except (SyntaxError, ValueError, AttributeError, IndexError, TypeError):
+            return None
+        if type(num_tokens) is not int or num_tokens <= 0:
+            return None
+        buckets.add(num_tokens)
+    return tuple(sorted(buckets))
 
 
 def _warmup_flashinfer_cached_cutedsl_winners(
-    runner: "GPUModelRunner", *, skip_attn: bool = False
+    runner: "GPUModelRunner",
+    *,
+    skip_attn: bool = False,
+    cached_buckets: tuple[int, ...] | None = None,
 ) -> None:
     """Replay cached winning tactics per bucket to compile CuTeDSL executors."""
     from vllm.models.deepseek_v41.attention import autotune_indexer_wq_b
 
-    max_run_tokens = getattr(
-        runner, "max_num_tokens", runner.scheduler_config.max_num_batched_tokens
+    candidate_buckets = {
+        bucket
+        for num_tokens in _flashinfer_autotune_token_counts(runner)
+        for bucket in _flashinfer_autotune_buckets(runner, num_tokens)[1]
+        if bucket <= runner.max_num_tokens
+    }
+    buckets_to_warm = sorted(
+        candidate_buckets
+        if cached_buckets is None
+        else candidate_buckets.intersection(cached_buckets)
     )
-    buckets_to_warm: list[int] = []
-    seen_buckets: set[int] = set()
-    for num_tokens in _flashinfer_autotune_token_counts(runner):
-        _, tuning_buckets = _flashinfer_autotune_buckets(runner, num_tokens)
-        for bucket in tuning_buckets:
-            if bucket <= max_run_tokens and bucket not in seen_buckets:
-                seen_buckets.add(bucket)
-                buckets_to_warm.append(bucket)
-    if not buckets_to_warm:
-        return
-    logger.info(
-        "Warming up cached FlashInfer CuTeDSL winners across %d token buckets %s.",
-        len(buckets_to_warm),
-        tuple(buckets_to_warm),
-    )
-    dummy_run_kwargs = {"skip_attn": True} if skip_attn else {}
-    for bucket in buckets_to_warm:
-        runner._dummy_run(
-            num_tokens=bucket,
-            skip_eplb=True,
-            is_profile=True,
-            **dummy_run_kwargs,
+    if buckets_to_warm:
+        logger.info(
+            "Warming up cached FlashInfer CuTeDSL winners across %d token buckets %s.",
+            len(buckets_to_warm),
+            tuple(buckets_to_warm),
         )
-        autotune_indexer_wq_b(runner.get_model(), bucket)
+        dummy_run_kwargs = {"skip_attn": True} if skip_attn else {}
+        for bucket in buckets_to_warm:
+            runner._dummy_run(
+                num_tokens=bucket,
+                skip_eplb=True,
+                is_profile=True,
+                randomize_inputs=True,
+                **dummy_run_kwargs,
+            )
+            autotune_indexer_wq_b(runner.get_model(), bucket)
+    _run_flashinfer_autotune_mm_encoder(runner)
 
 
 def _autotune_cache_fingerprint(path: Path) -> tuple[str, int] | None:
@@ -652,25 +666,36 @@ def _all_ranks_have_matching_cache(path: Path, group) -> bool:
     return fingerprint is not None and all(f == fingerprint for f in gathered)
 
 
-def _load_shared_autotune_cache(cache_path: Path, tuner, tune_group) -> bool:
+def _load_shared_autotune_cache(
+    cache_path: Path, tuner, cache_group
+) -> tuple[bool, tuple[int, ...] | None]:
     """Load the per-rank autotune cache into the tuner, group-wide.
 
-    Returns True only when every rank of the tune group had a matching file
-    and loaded it: the dummy-run sweep contains collectives, so skipping it
-    is safe only if the decision is unanimous.
+    Returns `(loaded, cutedsl_buckets)`:
+    - `loaded`: True only when every rank of `cache_group` loaded a matching
+      file (the dummy-run sweep contains collectives, so skipping it is safe
+      only if the decision is unanimous).
+    - `cutedsl_buckets`: sorted union of cached CuTeDSL token buckets across
+      `cache_group`, `()` when no CuTeDSL runner won, or `None` to fall back to
+      all candidate buckets.
     """
-    if not _all_ranks_have_matching_cache(cache_path, tune_group):
-        return False
+    if not _all_ranks_have_matching_cache(cache_path, cache_group):
+        return False, ()
     loaded = tuner.load_configs(str(cache_path))
-    if tune_group.world_size > 1:
-        loaded_by_rank: list[bool | None] = [None] * tune_group.world_size
+    local = (loaded, _cutedsl_replay_buckets(tuner._file_configs) if loaded else ())
+    gathered: list[tuple[bool, tuple[int, ...] | None]] = [
+        local
+    ] * cache_group.world_size
+    if cache_group.world_size > 1:
         torch.distributed.all_gather_object(
-            loaded_by_rank, loaded, group=tune_group.cpu_group
+            gathered, local, group=cache_group.cpu_group
         )
-        loaded = all(loaded_by_rank)
-    if not loaded:
+    if not all(ok for ok, _ in gathered):
         tuner.clear_cache()
-    return loaded
+        return False, ()
+    if any(buckets is None for _, buckets in gathered):
+        return True, None
+    return True, tuple(sorted({b for _, bs in gathered if bs for b in bs}))
 
 
 def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) -> None:
@@ -702,6 +727,7 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
 
     import vllm.utils.flashinfer as fi_utils
     from vllm.distributed.parallel_state import (
+        get_ep_group,
         get_pp_group,
         get_tp_group,
         get_world_group,
@@ -710,6 +736,12 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
     world = get_world_group()
     pp_size = get_pp_group().world_size
     tune_group = get_tp_group() if pp_size > 1 else world
+    model_config = runner.vllm_config.model_config
+    cache_group = (
+        get_ep_group()
+        if pp_size > 1 and model_config is not None and model_config.is_moe
+        else tune_group
+    )
     is_leader = tune_group.rank_in_group == 0
     tuner = AutoTuner.get()
 
@@ -724,7 +756,7 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
 
     use_autotune_v2 = use_flashinfer_autotune_v2(runner)
     cache_hit = False
-    cache_path: Path | None = None
+    cutedsl_buckets: tuple[int, ...] | None = ()
     if use_autotune_v2:
         from flashinfer import autotune_v2, autotune_v2_reload
 
@@ -747,7 +779,9 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
                 cache_path,
             )
 
-        cache_hit = _load_shared_autotune_cache(cache_path, tuner, tune_group)
+        cache_hit, cutedsl_buckets = _load_shared_autotune_cache(
+            cache_path, tuner, cache_group
+        )
         autotune_context = fi_utils.autotune(tune_mode=True, **autotune_kwargs)
 
     group = tune_group.cpu_group if tune_group.world_size > 1 else None
@@ -770,19 +804,20 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
     finally:
         set_autotune_process_group(None)
 
-    kernel_config = getattr(runner.vllm_config, "kernel_config", None)
-    jit_warmup_enabled = kernel_config is None or kernel_config.enable_jit_warmup
     if (
         cache_hit
-        and cache_path is not None
-        and jit_warmup_enabled
-        and _autotune_cache_has_cutedsl_runners(cache_path)
+        and cutedsl_buckets != ()
+        and runner.vllm_config.kernel_config.enable_jit_warmup
     ):
         with (
             torch.inference_mode(),
             fi_utils.autotune(tune_mode=False, **autotune_kwargs),
         ):
-            _warmup_flashinfer_cached_cutedsl_winners(runner, skip_attn=skip_attn)
+            _warmup_flashinfer_cached_cutedsl_winners(
+                runner,
+                skip_attn=skip_attn,
+                cached_buckets=cutedsl_buckets,
+            )
 
     if world.world_size > 1:
         world.barrier()
