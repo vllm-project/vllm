@@ -1161,17 +1161,12 @@ class HiSparseSlotInvalidator:
         num_tokens = min(written_slots.numel(), req_id_per_token.numel())
         if num_tokens == 0 or not leaders:
             return
-        units = sorted({leader.rows_per_unit for leader in leaders})
+        units = {leader.rows_per_unit for leader in leaders}
         if len(units) > 1:
-            for unit in units:
-                self(
-                    [leader for leader in leaders if leader.rows_per_unit == unit],
-                    written_slots,
-                    req_id_per_token,
-                )
-            return
-        if units[0] > 1:
-            written_slots = written_slots[:num_tokens] // units[0]
+            raise ValueError("HiSparse index groups must share one residency unit.")
+        unit = units.pop()
+        if unit > 1:
+            written_slots = written_slots[:num_tokens] // unit
         tables = [leader.index_group.device_global_indices for leader in leaders]
         key = tuple(table.data_ptr() for table in tables)
         group_table = self._group_tables.get(key)

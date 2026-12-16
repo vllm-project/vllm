@@ -2562,7 +2562,9 @@ def test_qsa_hisparse_decode_relabel_matches_paged_attention() -> None:
     logical_units = torch.empty(
         num_rows, block_topk + 1, device="cuda", dtype=torch.int32
     )
-    relabeled = qsa_hisparse._decode_rows(torch.device("cuda"), num_rows, block_topk)
+    relabeled = qsa_hisparse.QSADecodeRows.empty(
+        num_rows, block_topk, torch.device("cuda")
+    )
     qsa_hisparse.relabel_qsa_decode_rows(
         block_ids,
         positions,

@@ -11,7 +11,6 @@ attend virtual blocks `0..block_topk` (the tail last) through a per-row table
 of those hot units, with a page size of `compress_ratio`.
 """
 
-import functools
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
@@ -175,7 +174,9 @@ def _relabel_qsa_decode_kernel(
     # The request's later decode rows may already have written past this
     # row's position; only rows the request has not written get cleared.
     request = tl.load(token_to_req_ptr + row)
-    request_seq_len = tl.load(seq_lens_ptr + tl.maximum(request, 0), mask=request >= 0)
+    request_seq_len = tl.load(
+        seq_lens_ptr + tl.maximum(request, 0), mask=request >= 0, other=0
+    )
     written = tl.minimum(
         tl.maximum(request_seq_len - visible * COMPRESS_RATIO, 0), COMPRESS_RATIO
     )
@@ -186,7 +187,7 @@ def _relabel_qsa_decode_kernel(
 
 
 @dataclass
-class _DecodeRows:
+class QSADecodeRows:
     """Relabeled decode inputs, shared by every QSA layer (each layer consumes
     them before the next writes them)."""
 
@@ -195,15 +196,16 @@ class _DecodeRows:
     seq_lens: torch.Tensor
     token_to_req: torch.Tensor
 
-
-@functools.cache
-def _decode_rows(device: torch.device, max_rows: int, block_topk: int) -> _DecodeRows:
-    return _DecodeRows(
-        torch.empty(max_rows, block_topk, dtype=torch.int32, device=device),
-        torch.empty(max_rows, dtype=torch.int64, device=device),
-        torch.empty(max_rows, dtype=torch.int32, device=device),
-        torch.arange(max_rows, dtype=torch.int32, device=device),
-    )
+    @classmethod
+    def empty(
+        cls, max_rows: int, block_topk: int, device: torch.device
+    ) -> "QSADecodeRows":
+        return cls(
+            torch.empty(max_rows, block_topk, dtype=torch.int32, device=device),
+            torch.empty(max_rows, dtype=torch.int64, device=device),
+            torch.empty(max_rows, dtype=torch.int32, device=device),
+            torch.arange(max_rows, dtype=torch.int32, device=device),
+        )
 
 
 def relabel_qsa_decode_rows(
@@ -213,7 +215,7 @@ def relabel_qsa_decode_rows(
     seq_lens: torch.Tensor,
     compress_ratio: int,
     logical_units: torch.Tensor,
-    out: _DecodeRows,
+    out: QSADecodeRows,
 ) -> None:
     """Relabel each row to attend virtual blocks `0..block_topk` in order.
 
@@ -286,6 +288,7 @@ class Qwen4ExpQSAHiSparseMetadata(Qwen4ExpQSANvidiaMetadata):
     req_id_per_token: torch.Tensor
     query_start_loc: torch.Tensor
     prefill: Qwen4ExpQSAHiSparsePrefillMetadata | None
+    decode_rows: QSADecodeRows
     # PrimTS over the relabeled decode rows (SM100 NVFP4).
     decode_nvfp4_primts: QSAPrimTSMetadata | None = None
     topk_start: int = 0
@@ -309,6 +312,9 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,
             device=device,
+        )
+        self.decode_rows = QSADecodeRows.empty(
+            get_sparse_mla_index_group_max_rows(vllm_config), self.block_topk, device
         )
         self.use_primts = self.is_nvfp4 and (
             current_platform.is_device_capability_family(100)
@@ -415,6 +421,7 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
             req_id_per_token=cm.token_to_req_indices(self.token_to_req_buffer),
             query_start_loc=cm.query_start_loc,
             prefill=prefill,
+            decode_rows=self.decode_rows,
             decode_nvfp4_primts=decode_primts,
         )
 
@@ -479,11 +486,7 @@ def run_hisparse_qsa_attention(
         decode = rows[:num_decode_tokens]
         logical_units = group.logical_topk_indices[:num_decode_tokens]
         assert metadata.seq_lens is not None
-        decode_rows = _decode_rows(
-            logical_units.device,
-            group.logical_topk_indices.shape[0],
-            logical_units.shape[1] - 1,
-        )
+        decode_rows = metadata.decode_rows
         relabel_qsa_decode_rows(
             decode.block_indices,
             decode.positions,
@@ -514,7 +517,7 @@ def run_hisparse_qsa_attention(
                 decode.output,
                 decode.output_gate,
             ),
-            impl.kv_view(runtime.hot_units.view(-1, compress_ratio, runtime.row_width)),
+            hisparse_decode_paged_cache(layer)[0],
             replace(
                 metadata,
                 block_table=hot_units,
