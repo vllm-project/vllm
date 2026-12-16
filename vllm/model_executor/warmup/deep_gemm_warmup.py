@@ -5,16 +5,23 @@ DeepGEMM JIT's the kernels. The warmup aims to JIT all the kernels that would
 be used during model execution beforehand.
 """
 
+import contextlib
 import sys
-from typing import TYPE_CHECKING, TypeAlias, TypeGuard
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, TypeAlias, TypeGuard, TypeVar
 
 import torch
 from tqdm import tqdm
 
 import vllm.envs as envs
 from vllm.distributed.parallel_state import (
+    GroupCoordinator,
     get_dp_group,
+    get_pp_group,
+    get_tp_group,
+    get_world_group,
     is_global_first_rank,
+    model_parallel_is_initialized,
 )
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.kernels.linear.fp8.deep_gemm import (
@@ -52,6 +59,62 @@ if TYPE_CHECKING:
     MegaMoEModule: TypeAlias = (
         DeepseekV4MoE | KimiMoE | MiniMaxM3MoE | Qwen4ExpMegaMoeBlock | Glm5NextMoE
     )
+
+_T = TypeVar("_T")
+
+
+@dataclass
+class _WarmupShard:
+    rank: int
+    size: int
+    complement: bool
+    calls: int = 0
+
+
+_ACTIVE_SHARD: _WarmupShard | None = None
+
+
+def _select_warmup_shard(
+    items: list[_T], slot: int, size: int, complement: bool
+) -> list[_T]:
+    n, sq = len(items), size * size
+    # DeepGEMM switches tile configs more densely at small M, so quadratic split
+    # points keep those slices small. Slices are contiguous so that no kernel is
+    # compiled by two ranks.
+    if n >= sq:
+        start, end = n * slot * slot // sq, n * (slot + 1) ** 2 // sq
+    else:
+        start, end = n * slot // size, n * (slot + 1) // size
+    return items[:start] + items[end:] if complement else items[start:end]
+
+
+def _shard(items: list[_T]) -> list[_T]:
+    shard = _ACTIVE_SHARD
+    if shard is None:
+        return items
+    # Rotate slots per shape so that each rank gets a mix of small and large M.
+    slot = (shard.rank + shard.calls) % shard.size
+    shard.calls += 1
+    return _select_warmup_shard(items, slot, shard.size, shard.complement)
+
+
+def _get_warmup_shard_group() -> GroupCoordinator | None:
+    """Return the ranks that warm the same layer shapes, or None if alone.
+
+    Kernels a rank's peers compiled are loaded from the JIT cache dir; any that
+    are missing (e.g. compiled on another node) are compiled locally instead.
+    """
+    if not (torch.distributed.is_initialized() and model_parallel_is_initialized()):
+        return None
+    from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
+
+    # Like the FlashInfer autotune: PP stages can have different layer shapes.
+    # Elastic EP's StatelessGroupCoordinator.barrier() uses a 30s TCPStore
+    # timeout, whereas TP is a standard Gloo GroupCoordinator.
+    group = get_world_group()
+    if get_pp_group().world_size > 1 or isinstance(group, StatelessGroupCoordinator):
+        group = get_tp_group()
+    return group if group.world_size > 1 else None
 
 
 def _generate_optimal_warmup_m_values(
@@ -234,7 +297,7 @@ def _deepgemm_fp8_gemm_nt_warmup(
     )
     out = torch.empty((max_tokens, n), device=device, dtype=torch.bfloat16)
 
-    m_values = _get_fp8_gemm_nt_m_values(w, max_tokens)
+    m_values = _shard(_get_fp8_gemm_nt_m_values(w, max_tokens))
 
     for num_tokens in m_values:
         fp8_gemm_nt(
@@ -349,7 +412,7 @@ def _deepgemm_fp8_einsum_warmup(
     scale_dtype = torch.int32 if tma_aligned_scales else torch.float32
     device = weight.device
 
-    for num_tokens in _get_fp8_einsum_m_values(weight, max_tokens):
+    for num_tokens in _shard(_get_fp8_einsum_m_values(weight, max_tokens)):
         tma_aligned_t = get_tma_aligned_size(num_tokens, 4)
         a = torch.empty(
             (n_groups, num_tokens, d), device=device, dtype=torch.float8_e4m3fn
@@ -485,7 +548,7 @@ def _deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(
         # Must be initialized (UE8M0 packing asserts zero sign/mantissa bits).
         a1q_scales.zero_()
 
-        for num_tokens, align_used, expert_ids in warmup_cases:
+        for num_tokens, align_used, expert_ids in _shard(warmup_cases):
             with mk_alignment_scope(align_used):
                 m_grouped_fp8_gemm_nt_contiguous(
                     (a1q[:num_tokens], a1q_scales[:num_tokens]),
@@ -688,21 +751,51 @@ def _count_warmup_iterations(model: torch.nn.Module, max_tokens: int) -> int:
     return total
 
 
+def _single_gpu_warmup(
+    model: torch.nn.Module,
+    max_tokens: int,
+    pbar: tqdm | None,
+    shard: _WarmupShard | None = None,
+):
+    global _ACTIVE_SHARD
+    _ACTIVE_SHARD = shard
+    try:
+        deepgemm_fp8_gemm_nt_warmup(model, max_tokens, pbar)
+        deepgemm_fp8_einsum_warmup(model, max_tokens, pbar)
+        deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(model, max_tokens, pbar)
+    finally:
+        _ACTIVE_SHARD = None
+
+
 @instrument(span_name="DeepGemm warmup")
 def deep_gemm_warmup(model: torch.nn.Module, max_tokens: int):
     total = _count_warmup_iterations(model, max_tokens)
     if total == 0:
         return
 
+    group = _get_warmup_shard_group()
     # Only show progress bar on rank 0 to avoid cluttered output
-    if is_global_first_rank():
-        with tqdm(total=total, desc="DeepGEMM warmup") as pbar:
-            deepgemm_fp8_gemm_nt_warmup(model, max_tokens, pbar)
-            deepgemm_fp8_einsum_warmup(model, max_tokens, pbar)
-            deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(model, max_tokens, pbar)
-            deepgemm_fp8_fp4_mega_moe_warmup(model, max_tokens, pbar)
-    else:
-        deepgemm_fp8_gemm_nt_warmup(model, max_tokens, None)
-        deepgemm_fp8_einsum_warmup(model, max_tokens, None)
-        deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(model, max_tokens, None)
-        deepgemm_fp8_fp4_mega_moe_warmup(model, max_tokens, None)
+    with (
+        tqdm(total=total, desc="DeepGEMM warmup")
+        if is_global_first_rank()
+        else contextlib.nullcontext()
+    ) as pbar:
+        if group is None:
+            _single_gpu_warmup(model, max_tokens, pbar)
+        else:
+            # Each rank compiles its slice into the shared JIT cache, then loads
+            # the kernels compiled by its peers from disk.
+            caches = (
+                FP8_GEMM_NT_WARMUP_CACHE,
+                FP8_EINSUM_WARMUP_CACHE,
+                GROUPED_FP8_GEMM_NT_CONTIGUOUS_WARMUP_CACHE,
+            )
+            rank, size = group.rank_in_group, group.world_size
+            saved = [set(cache) for cache in caches]
+            _single_gpu_warmup(model, max_tokens, pbar, _WarmupShard(rank, size, False))
+            for cache, prev in zip(caches, saved):
+                cache.intersection_update(prev)
+            group.barrier()
+            _single_gpu_warmup(model, max_tokens, pbar, _WarmupShard(rank, size, True))
+        # MegaMoE runs collectives, so every rank warms all of it.
+        deepgemm_fp8_fp4_mega_moe_warmup(model, max_tokens, pbar)
