@@ -3,9 +3,9 @@
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any, NamedTuple
+from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
@@ -31,12 +31,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     RequestGroupState,
     RequestOffloadState,
     SchedulerOffloadConfig,
+    parse_load_tier_filter,
     resolve_mamba_align_size,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
     OnComputeStoreHandler,
     OnHandoffStoreHandler,
+    OnPreemptionStoreHandler,
     StoreTriggerHandler,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+    collect_finished_decode_states,
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
@@ -48,11 +53,10 @@ from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     GPULoadStoreSpec,
     LoadStoreSpec,
-    Locality,
     LookupResult,
-    Medium,
     OffloadingEvent,
     OffloadingManager,
+    OffloadingParent,
     OffloadingSpec,
     OffloadKey,
     PrepareStoreOutput,
@@ -62,11 +66,6 @@ from vllm.v1.kv_offload.base import (
     StepEndContext,
     StepResult,
     StoreTrigger,
-    TierFilter,
-    TierMatcher,
-    get_offload_block_hash,
-    get_offload_group_idx,
-    make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -78,15 +77,18 @@ logger = init_logger(__name__)
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
 
-KV_LOAD_TIERS_KEY = "kv_load_tiers"
-MATCHER_MEDIUM_KEY = "medium"
-MATCHER_LOCALITY_KEY = "locality"
+_STORE_HANDLER_CLASSES: dict[StoreTrigger, type[StoreTriggerHandler]] = {
+    cls.trigger: cls for cls in (OnComputeStoreHandler, OnPreemptionStoreHandler)
+}
 
 
 @dataclass(slots=True)
 class _LookupProbe:
-    """What one lookup walk learned beyond the hit count."""
+    """Inputs and findings for one lookup walk."""
 
+    # Whether this walk belongs to a scheduling attempt. Off-step walks
+    # suppress events, metrics and junction pinning.
+    scheduling: bool = True
     # Keys the walk saw readable.
     readable_keys: set[OffloadKey] = field(default_factory=set)
     # Leading readable chunks of the last full-attention scan.
@@ -96,158 +98,33 @@ class _LookupProbe:
     readable_full_attention_boundary: int | None = None
 
 
-def _parse_tier_filter(raw: Any) -> TierFilter:
-    """Parse raw kv_transfer_params tier matchers into a TierFilter."""
-    if not isinstance(raw, list):
-        logger.warning(
-            "_parse_tier_filter: expected list, got %s; ignoring",
-            type(raw).__name__,
-        )
-        return TierFilter.ALL
-    matchers: list[TierMatcher] = []
-    for entry in raw:
-        if not isinstance(entry, dict):
-            logger.warning("_parse_tier_filter: entry is not a dict; skipping")
-            continue
-        medium: Medium | None = None
-        locality: Locality | None = None
-        raw_medium = entry.get(MATCHER_MEDIUM_KEY)
-        if raw_medium is not None:
-            try:
-                medium = Medium(raw_medium.upper())
-            except (ValueError, AttributeError):
-                logger.warning(
-                    "_parse_tier_filter: unknown medium %r; skipping entry",
-                    raw_medium,
-                )
-                continue
-        raw_locality = entry.get(MATCHER_LOCALITY_KEY)
-        if raw_locality is not None:
-            try:
-                locality = Locality(raw_locality.upper())
-            except (ValueError, AttributeError):
-                logger.warning(
-                    "_parse_tier_filter: unknown locality %r; skipping entry",
-                    raw_locality,
-                )
-                continue
-        matchers.append(TierMatcher(medium=medium, locality=locality))
-    if not matchers:
-        if not raw:  # input was [] — user explicitly wants nothing
-            return TierFilter(matchers=())
-        # all entries were invalid — fall back to ALL
-        return TierFilter.ALL
-    return TierFilter(matchers=tuple(matchers))
-
-
-class _RequestTokens(NamedTuple):
-    num_computed_tokens: int
-    num_in_flight_tokens: int
-    num_prompt_tokens: int
-    num_tokens: int
-
-
-@dataclass(slots=True)
-class _VllmReqContext(ReqContext):
-    _scheduler: "OffloadingConnectorScheduler" = field(
-        kw_only=True, repr=False, compare=False
-    )
-    _hashes: Sequence[bytes] = field(kw_only=True, repr=False, compare=False)
-    _hash_indices: dict[bytes, int] = field(
-        default_factory=dict, init=False, repr=False
-    )
-    _indexed_hash_count: int = field(default=0, init=False, repr=False)
-    _enumerated_hash_count: int = field(default=0, init=False, repr=False)
-
-    def _update_hash_index(self) -> None:
-        hashes = self._hashes
-        stop = len(hashes)
-        last = self._indexed_hash_count - 1
-        # A change to the last indexed chained hash invalidates the prefix.
-        if last >= 0 and (last >= stop or self._hash_indices.get(hashes[last]) != last):
-            self._hash_indices.clear()
-            self._enumerated_hash_count = 0
-            self._indexed_hash_count = 0
-        if self._indexed_hash_count < stop:
-            self._hash_indices.update(
-                (hashes[i], i) for i in range(self._indexed_hash_count, stop)
-            )
-            self._indexed_hash_count = stop
-
-    def get_offload_key_position(self, key: OffloadKey) -> int | None:
-        position = self._offload_key_positions.get(key)
-        if position is not None:
-            return position
-        group = self._scheduler._group_configs_by_id.get(get_offload_group_idx(key))
-        if group is not None:
-            self._update_hash_index()
-            idx = self._hash_indices.get(get_offload_block_hash(key))
-            if idx is not None and (idx + 1) % group.hashes_per_chunk == 0:
-                return (idx + 1) * self._scheduler.config.tokens_per_hash
-        return None
-
-    def get_prefix_keys(self, end_token: int | None) -> Sequence[OffloadKey]:
-        # KVCR needs earlier resident keys even when only the tail transferred.
-        self._update_hash_index()
-        start = self._enumerated_hash_count
-        stop = len(self._hashes)
-        config = self._scheduler.config
-        if end_token is not None:
-            stop = min(stop, end_token // config.tokens_per_hash)
-        if start < stop:
-            for group in config.kv_group_configs:
-                stride = group.hashes_per_chunk
-                first = (start // stride + 1) * stride - 1
-                for i in range(first, stop, stride):
-                    key = make_offload_key(self._hashes[i], group.group_idx)
-                    self.set_offload_key_position(key, (i + 1) * config.tokens_per_hash)
-            self._enumerated_hash_count = stop
-        return ReqContext.get_prefix_keys(self, end_token)
-
-    @property
-    def _request_tokens(self) -> Request | _RequestTokens:
-        tokens = self.get_state(_RequestTokens)
-        if tokens is not None:
-            return tokens
-        return self._scheduler._req_status[self.req_id].req
-
-    @property
-    def num_computed_tokens(self) -> int:
-        return self._request_tokens.num_computed_tokens
-
-    @property
-    def num_in_flight_tokens(self) -> int:
-        return self._request_tokens.num_in_flight_tokens
-
-    @property
-    def num_prompt_tokens(self) -> int:
-        return self._request_tokens.num_prompt_tokens
-
-    @property
-    def num_tokens(self) -> int:
-        return self._request_tokens.num_tokens
-
-
-def _create_req_context(
-    req: Request,
-    scheduler: "OffloadingConnectorScheduler",
+def _manager_lookup(
+    scheduler,
+    key: OffloadKey,
+    req_context: ReqContext,
     *,
-    block_hashes: Sequence[bytes] = (),
-) -> ReqContext:
+    probe: _LookupProbe,
+) -> LookupResult:
+    # Off-step refreshes do not block the scheduler, so keep them out of the
+    # blocking-lookup metrics. Omitting the argument on the normal path also
+    # keeps simple manager doubles working.
+    if probe.scheduling:
+        return scheduler.manager.lookup(key, req_context)
+    return scheduler.manager.lookup(key, req_context, record_sync=False)
+
+
+def _create_req_context(req: Request) -> ReqContext:
     params = req.kv_transfer_params
-    load_filter = TierFilter.ALL
-    if params:
-        raw = params.get(KV_LOAD_TIERS_KEY)
-        if raw is not None:
-            load_filter = _parse_tier_filter(raw)
-    return _VllmReqContext(
+    return ReqContext(
         req_id=req.request_id,
         kv_transfer_params=params,
         kv_hints=req.kv_hints,
         session_id=req.session_id,
-        load_tier_filter=load_filter,
-        _scheduler=scheduler,
-        _hashes=block_hashes,
+        load_tier_filter=parse_load_tier_filter(params),
+        num_computed_tokens=req.num_computed_tokens,
+        num_in_flight_tokens=req.num_in_flight_tokens,
+        num_prompt_tokens=req.num_prompt_tokens,
+        num_tokens=req.num_tokens,
     )
 
 
@@ -312,6 +189,10 @@ class _StoreJobSink:
             )
         return manager.prepare_store(keys, req_context, trigger=self._trigger)
 
+    @property
+    def transfers_completed(self) -> bool:
+        return self._scheduler._retry_drains
+
     def record_allocation_failure(self) -> None:
         self._scheduler._connector_stats.increase_counter(
             _ConnectorMetricName.ALLOCATION_FAILURE
@@ -344,7 +225,7 @@ class _StoreJobSink:
         )
 
 
-class OffloadingConnectorScheduler:
+class OffloadingConnectorScheduler(OffloadingParent):
     """Implementation of Scheduler side methods"""
 
     _offloading_enabled = True
@@ -372,7 +253,7 @@ class OffloadingConnectorScheduler:
             for group_idx, group in enumerate(kv_cache_config.kv_cache_groups)
             if group.host_resident in offload_pool_kinds
         )
-        self.manager: OffloadingManager = spec.get_manager()
+        self.manager: OffloadingManager = spec.get_manager(self)
         # Under async_init the engine serves without offloading until every
         # worker has reported ready.
         self._offloading_enabled = not spec.async_init
@@ -419,6 +300,14 @@ class OffloadingConnectorScheduler:
         )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
+        # Core keeps the latest common-grid decode state only when retention
+        # is 0. Snapshot that block in request_finished, before it is freed.
+        self._store_finished_decode = (
+            vllm_config.cache_config.enable_prefix_caching
+            and self.config.retention_interval == 0
+            and self.config.supports_handoff
+            and not self.config.offload_prompt_only
+        )
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
         # Requests loading synchronously in the current engine step
         self._current_batch_sync_loads: set[ReqId] = set()
@@ -475,14 +364,19 @@ class OffloadingConnectorScheduler:
         handler_classes: list[type[StoreTriggerHandler]] = []
         if self.config.supports_handoff:
             handler_classes.append(OnHandoffStoreHandler)
-        handler_classes.append(OnComputeStoreHandler)
+        for trigger in self.config.store_triggers:
+            handler_cls = _STORE_HANDLER_CLASSES.get(trigger)
+            if handler_cls is None:
+                raise ValueError(f"Unsupported store trigger: {trigger!r}")
+            handler_classes.append(handler_cls)
         self._store_handlers: dict[StoreTrigger, StoreTriggerHandler] = {
             handler_cls.trigger: handler_cls(self.config, self._events_tracker)
             for handler_cls in handler_classes
         }
 
-    # Read by has_pending_push_work(). Declared on the class so an instance
-    # built without __init__ still reads False rather than raising.
+    # Read by has_pending_push_work() and the store sinks. Declared on the
+    # class so an instance built without __init__ still reads False rather
+    # than raising.
     _retry_drains = False
 
     # Holds the manager lock for the current schedule(), or None between steps.
@@ -598,18 +492,19 @@ class OffloadingConnectorScheduler:
         in_readable_prefix = True
         defer_lookup = False
         for local_idx, key in enumerate(keys):
-            result = self.manager.lookup(key, req_context)
+            result = _manager_lookup(self, key, req_context, probe=probe)
             match result:
                 case LookupResult.HIT | LookupResult.HIT_PENDING:
                     # HIT_PENDING is present, just not readable yet (a store or
                     # promotion is in flight). It counts as a hit, and the
                     # request defers until the committed set is readable.
-                    self._events_tracker.record_lookup(
-                        req,
-                        group_config,
-                        start_chunk_idx + local_idx,
-                        key,
-                    )
+                    if probe.scheduling:
+                        self._events_tracker.record_lookup(
+                            req,
+                            group_config,
+                            start_chunk_idx + local_idx,
+                            key,
+                        )
                     if result is LookupResult.HIT_PENDING:
                         # A rescan sees the latest state of a key.
                         probe.readable_keys.discard(key)
@@ -646,7 +541,7 @@ class OffloadingConnectorScheduler:
         consecutive_hits = 0
         required_window = initial_window_size or sliding_window_size
         for idx in range(len(keys) - 1, -1, -1):
-            match self.manager.lookup(keys[idx], req_context):
+            match _manager_lookup(self, keys[idx], req_context, probe=probe):
                 case LookupResult.HIT:
                     probe.readable_keys.add(keys[idx])
                     consecutive_hits += 1
@@ -719,6 +614,7 @@ class OffloadingConnectorScheduler:
             state.lookup_hit_end_chunk_idx = 0
 
         full_attention_hit_boundary: int | None = None
+        req_context = req_status.make_req_context()
         while lookup_groups:
             looked_up_sliding_window: bool = False
             full_attention_deferred = False
@@ -780,7 +676,7 @@ class OffloadingConnectorScheduler:
                     looked_up_full_attention = True
                     num_hit_chunks = self._maximal_prefix_lookup(
                         offload_keys,
-                        req_status.req_context,
+                        req_context,
                         req_status.req,
                         group_config,
                         start_chunk_idx,
@@ -818,7 +714,7 @@ class OffloadingConnectorScheduler:
                     num_hit_chunks = self._sliding_window_lookup(
                         offload_keys,
                         required_window,
-                        req_status.req_context,
+                        req_context,
                         initial_window,
                         probe=probe,
                     )
@@ -911,16 +807,18 @@ class OffloadingConnectorScheduler:
             max_num_new_tokens,
             probe=probe,
         )
-        # The tail search may look past the readable prefix; the junction may
-        # not, since a pending chunk would pin state the recompute lacks.
-        junction_boundary = probe.readable_full_attention_boundary
-        if junction_boundary is None:
-            junction_boundary = full_attention_hit_boundary
-        req_status.junction_boundary = junction_boundary
-        if num_hit_tokens is not None and junction_boundary is not None:
-            self._maybe_register_shared_prefix_junction(
-                req_status, junction_boundary, num_hit_tokens
-            )
+        if probe.scheduling:
+            # The tail search may look past the readable prefix; the junction
+            # may not, since a pending chunk would pin state the recompute
+            # lacks.
+            junction_boundary = probe.readable_full_attention_boundary
+            if junction_boundary is None:
+                junction_boundary = full_attention_hit_boundary
+            req_status.junction_boundary = junction_boundary
+            if num_hit_tokens is not None and junction_boundary is not None:
+                self._maybe_register_shared_prefix_junction(
+                    req_status, junction_boundary, num_hit_tokens
+                )
         return num_hit_tokens
 
     def _lookup_partial_tail_hit(
@@ -996,20 +894,29 @@ class OffloadingConnectorScheduler:
                 pending |= key in (self._chunks_being_loaded or ())
                 if group_state.lookup_hit_end_chunk_idx <= bridge_chunk_idx:
                     unconfirmed_bridge_keys.append((group_config, key))
-            for group_config, key in unconfirmed_bridge_keys:
-                result = self.manager.lookup(key, req_status.req_context)
-                if result is LookupResult.MISS:
-                    max_boundary = bridge_boundary - tokens_per_hash
-                    break
-                if result in (LookupResult.HIT, LookupResult.HIT_PENDING):
-                    self._events_tracker.record_lookup(
-                        req_status.req, group_config, bridge_chunk_idx, key
-                    )
-                if result is LookupResult.HIT:
-                    probe.readable_keys.add(key)
-                else:
-                    probe.readable_keys.discard(key)
-                pending |= result is LookupResult.RETRY
+            if unconfirmed_bridge_keys:
+                req_context = req_status.make_req_context()
+                for group_config, key in unconfirmed_bridge_keys:
+                    result = _manager_lookup(self, key, req_context, probe=probe)
+                    if result is LookupResult.MISS:
+                        max_boundary = bridge_boundary - tokens_per_hash
+                        break
+                    if (
+                        result
+                        in (
+                            LookupResult.HIT,
+                            LookupResult.HIT_PENDING,
+                        )
+                        and probe.scheduling
+                    ):
+                        self._events_tracker.record_lookup(
+                            req_status.req, group_config, bridge_chunk_idx, key
+                        )
+                    if result is LookupResult.HIT:
+                        probe.readable_keys.add(key)
+                    else:
+                        probe.readable_keys.discard(key)
+                    pending |= result is LookupResult.RETRY
         bridge_pending = pending
         # A tail of this request may lie below a sibling's longer full-attention
         # prefix. A block-aligned boundary there is a complete chunk, which the
@@ -1019,7 +926,10 @@ class OffloadingConnectorScheduler:
                 continue
             loads_bridge = boundary >= bridge_boundary
             hit, boundary_pending = self._lookup_partial_tail(
-                req_status, boundary, loads_bridge and bridge_pending, probe=probe
+                req_status,
+                boundary,
+                loads_bridge and bridge_pending,
+                probe=probe,
             )
             if hit:
                 req_status.partial_tail_boundary = boundary
@@ -1048,7 +958,7 @@ class OffloadingConnectorScheduler:
         another request is still loading a required key or bridge chunk.
         """
         req = req_status.req
-        req_context = req_status.req_context
+        req_context = req_status.make_req_context()
         pending = bridge_pending
         for group_config in self.config.kv_group_configs:
             key = req_status.register_boundary_key(group_config.group_idx, boundary)
@@ -1056,10 +966,13 @@ class OffloadingConnectorScheduler:
             # is ready, while its earlier GPU load is still in flight.  Do
             # not schedule the same partial-tail transfer twice.
             pending |= key in (self._chunks_being_loaded or ())
-            result = self.manager.lookup(key, req_context)
+            result = _manager_lookup(self, key, req_context, probe=probe)
             if result is LookupResult.MISS:
                 return False, False
-            if result in (LookupResult.HIT, LookupResult.HIT_PENDING):
+            if (
+                result in (LookupResult.HIT, LookupResult.HIT_PENDING)
+                and probe.scheduling
+            ):
                 self._events_tracker.record_partial_lookup(
                     req, group_config, boundary, key
                 )
@@ -1101,23 +1014,52 @@ class OffloadingConnectorScheduler:
 
     def on_new_request(self, request: Request) -> None:
         """Called when a new request is added to the scheduler."""
-        req_context = _create_req_context(
-            request, self, block_hashes=request.block_hashes
-        )
         req_status = RequestOffloadState(
             config=self.config,
             req=request,
-            req_context=req_context,
             offloading_context=RequestOffloadingContext(),
         )
         self._req_status[request.request_id] = req_status
         try:
             with self._manager_locked():
-                req_status.offloading_context = self.manager.on_new_request(req_context)
+                req_status.offloading_context = self.manager.on_new_request(
+                    req_status.make_req_context()
+                )
         except Exception:
             del self._req_status[request.request_id]
             raise
         self._events_tracker.on_new_request(request, self.config.kv_group_configs)
+
+    def refresh_request(self, req_id: str) -> None:
+        """Refresh one deferred lookup at the manager's safe point.
+
+        The request's last poll deferred, so re-running the walk now lets
+        commit_hits() queue the promotions; the manager flushes them
+        afterwards.
+        """
+        if not self._offloading_enabled or not self.access_mode.can_read:
+            return
+        req_status = self._req_status.get(req_id)
+        if req_status is None or req_status.finished_signaled:
+            return
+        if req_status.finished_context is not None:
+            return
+        if req_status.req.is_finished():
+            return
+        if req_status.deferred_lookup_start_time is None:
+            return
+        if req_status.transfer_jobs or req_status.load_failed:
+            return
+        probe = _LookupProbe(scheduling=False)
+        num_hit_tokens = self._lookup(
+            req_status,
+            req_status.last_max_num_new_tokens,
+            probe=probe,
+        )
+        if num_hit_tokens:
+            num_hit_tokens = self._commit_load(req_status, num_hit_tokens, probe)
+        if num_hit_tokens == 0:
+            self._release_plan(req_status)
 
     def get_num_new_matched_tokens(
         self,
@@ -1164,6 +1106,7 @@ class OffloadingConnectorScheduler:
             return None, False
 
         req_status.num_locally_computed_tokens = num_computed_tokens
+        req_status.last_max_num_new_tokens = max_num_new_tokens
 
         num_hit_tokens: int | None
         probe = _LookupProbe()
@@ -1191,12 +1134,21 @@ class OffloadingConnectorScheduler:
                     req_status.deferred_lookup_start_time = lookup_start
             else:
                 self._maybe_observe_lookup_async_delay(req_status)
+        if num_hit_tokens == 0:
+            self._release_plan(req_status)
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
 
         sync_load = self._reserve_sync_load(
             req_status, num_computed_tokens, num_hit_tokens
         )
         return num_hit_tokens, bool(num_hit_tokens) and not sync_load
+
+    def _release_plan(self, req_status: RequestOffloadState) -> None:
+        """Release any prior committed load plan for this request."""
+        if req_status.load_sources:
+            self.manager.commit_hits((), req_status.make_req_context())
+            req_status.load_sources = {}
+        req_status.partial_tail_boundary = None
 
     def _commit_load(
         self,
@@ -1216,7 +1168,7 @@ class OffloadingConnectorScheduler:
             return 0
 
         # Commit to the keys this load reads; None means they cannot all be served.
-        sources = self.manager.commit_hits(keys, req_status.req_context)
+        sources = self.manager.commit_hits(keys, req_status.make_req_context())
         if sources is None:
             logger.debug(
                 "Offloading manager refused to commit %d keys for %s; "
@@ -1226,7 +1178,8 @@ class OffloadingConnectorScheduler:
             )
             req_status.partial_tail_boundary = None
             req_status.load_sources = {}
-            self._pin_junction_for_recompute(req_status)
+            if probe.scheduling:
+                self._pin_junction_for_recompute(req_status)
             return 0
 
         req_status.load_sources = dict(sources)
@@ -1398,6 +1351,15 @@ class OffloadingConnectorScheduler:
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
     ):
+        # A deferred async load arrives from update_from_output(), outside
+        # schedule(): hold the manager for this call only.
+        in_step = self._step_region is not None
+        with nullcontext() if in_step else self.manager.lock:
+            self._update_state_after_alloc(request, blocks, num_external_tokens)
+
+    def _update_state_after_alloc(
+        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+    ):
         req_status = self._req_status[request.request_id]
         num_locally_computed_tokens = req_status.num_locally_computed_tokens
         if num_external_tokens == 0:
@@ -1415,14 +1377,11 @@ class OffloadingConnectorScheduler:
                 )
             # Core dropped the external hit after the connector committed it.
             # Release whatever the commit took; a no-op if nothing was.
-            self._acquire_step()
-            self.manager.commit_hits((), req_status.req_context)
-            req_status.load_sources = {}
+            self._release_plan(req_status)
             return
 
         # prepare_load() below pins keys that get_num_new_matched_tokens()
         # already saw as HIT, so both must sit inside the same region.
-        self._acquire_step()
 
         sync_load = request.request_id in self._current_batch_sync_loads
 
@@ -1513,7 +1472,9 @@ class OffloadingConnectorScheduler:
         for handler in self._store_handlers.values():
             handler.on_load_scheduled(req_status, num_cached_tokens)
 
-        src_spec = self.manager.prepare_load(keys_to_load, req_status.req_context)
+        src_spec = self.manager.prepare_load(
+            keys_to_load, req_status.make_req_context()
+        )
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )
@@ -1656,8 +1617,13 @@ class OffloadingConnectorScheduler:
                                 chunk_end - chunk_start
                             )
             if self._sliding_window_groups:
+                preempted = (
+                    scheduler_output.preempted_req_ids or ()
+                    if StoreTrigger.ON_PREEMPTION in self._store_handlers
+                    else ()
+                )
                 for req_id, req_status in self._req_status.items():
-                    if req_id in drains:
+                    if req_id in drains or req_id in preempted:
                         continue
                     # ends is the pre-extend length: later positions are fresh
                     # allocations from this step.
@@ -1728,8 +1694,12 @@ class OffloadingConnectorScheduler:
             job_id,
         )
 
+        if trigger is StoreTrigger.ON_PREEMPTION:
+            # Flush before this step's forward can overwrite the freed GPU blocks.
+            self._current_batch_jobs_to_flush.add(job_id)
+
         if req_status.req.is_finished():
-            # Register non-sliding-window blocks for flush detection.
+            # A finished source can already be allocated this step.
             for bid in job_status.deferred_fence_block_ids or ():
                 self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
                 if bid in self._current_batch_write_candidate_block_ids:
@@ -1858,7 +1828,7 @@ class OffloadingConnectorScheduler:
                 if req_id in self._draining_req_ids:
                     continue
                 req_status.finished_signaled = True
-                self.manager.on_request_finished(req_status.req_context)
+                self.manager.on_request_finished(req_status.make_req_context())
                 if not req_status.transfer_jobs:
                     self._remove_request(req_id)
         self._current_batch_load_jobs = {}
@@ -1958,8 +1928,6 @@ class OffloadingConnectorScheduler:
             self._connector_stats.aggregate(transfer_stats)
 
         transfers: list[CompletedTransfer] = []
-        # Removed only after on_step_end(): an unfrozen ReqContext reads its
-        # counters from _req_status.
         done_req_ids: list[ReqId] = []
         for job_id, count in meta.completed_jobs.items():
             assert count > 0
@@ -1983,6 +1951,8 @@ class OffloadingConnectorScheduler:
             job_status = self._job_statuses[job_id]
             if job_id in meta.failed_jobs:
                 job_status.failed = True
+            if job_id in meta.fatal_jobs:
+                job_status.fatal = True
             job_status.pending_count -= count
             if job_status.pending_count > 0:
                 continue
@@ -2001,9 +1971,10 @@ class OffloadingConnectorScheduler:
                 transfers.append(
                     CompletedTransfer(
                         keys=job_status.keys,
-                        req_context=req_status.req_context,
+                        req_context=req_status.make_req_context(),
                         trigger=job_status.trigger,
                         success=not job_status.failed,
+                        fatal=job_status.fatal,
                     )
                 )
             else:
@@ -2018,9 +1989,10 @@ class OffloadingConnectorScheduler:
                 transfers.append(
                     CompletedTransfer(
                         keys=job_status.keys,
-                        req_context=req_status.req_context,
+                        req_context=req_status.make_req_context(),
                         trigger=None,
                         success=not job_status.failed,
+                        fatal=job_status.fatal,
                     )
                 )
                 if self._chunks_being_loaded:
@@ -2084,6 +2056,7 @@ class OffloadingConnectorScheduler:
     def request_finished(
         self,
         request: Request,
+        block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         """Called when a request has finished, before its blocks are freed.
 
@@ -2095,40 +2068,40 @@ class OffloadingConnectorScheduler:
             returned by the engine.
 
         """
-        req_status = self._req_status.get(request.request_id)
-        req_context = (
-            req_status.req_context
-            if req_status is not None
-            else _create_req_context(request, self)
-        )
-        # Freeze at logical completion, independent of deferred tier callbacks.
-        req_context.set_state(
-            _RequestTokens(
-                request.num_computed_tokens,
-                request.num_in_flight_tokens,
-                request.num_prompt_tokens,
-                request.num_tokens,
-            )
-        )
-
-        if req_status is None:
-            # Untracked request (offloading never started): no in-flight jobs,
-            # nothing was deferred, so finalize immediately.
-            with self._manager_locked():
+        # The tier-poll thread may be draining an off-step lookup for this
+        # request. Hold the manager lock across the finish bookkeeping so its
+        # eligibility check and lookup cannot interleave with this.
+        with self._manager_locked():
+            req_status = self._req_status.get(request.request_id)
+            if req_status is None:
+                # Untracked request (offloading never started): no in-flight
+                # jobs, nothing was deferred, so finalize immediately.
+                req_context = _create_req_context(request)
                 self.manager.on_new_request(req_context)
                 self.manager.on_request_finished(req_context)
-            return False, None
+                return False, None
 
-        self._maybe_observe_lookup_async_delay(req_status)
+            # Freeze at logical completion, independent of deferred tier
+            # callbacks.
+            req_status.freeze_context()
 
-        # Keep req_status alive: the store handlers process finished_req_ids
-        # on the next step, and the cleanup follows their store jobs.
-        # Register deferred fences so future block reuse triggers a flush via
-        # _block_id_to_pending_jobs.
-        for job_id in req_status.transfer_jobs:
-            job_status = self._job_statuses[job_id]
-            for bid in job_status.deferred_fence_block_ids or ():
-                self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
+            self._maybe_observe_lookup_async_delay(req_status)
+
+            if self._store_finished_decode and block_ids:
+                # Save the exact sources before Core drops the request block
+                # table.
+                req_status.finished_boundary_state_offloads = (
+                    collect_finished_decode_states(self.config, req_status, block_ids)
+                )
+
+            # Keep req_status alive: the store handlers process finished_req_ids
+            # on the next step, and the cleanup follows their store jobs.
+            # Register deferred fences so future block reuse triggers a flush
+            # via _block_id_to_pending_jobs.
+            for job_id in req_status.transfer_jobs:
+                job_status = self._job_statuses[job_id]
+                for bid in job_status.deferred_fence_block_ids or ():
+                    self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
 
         return False, None
 
@@ -2195,7 +2168,7 @@ class OffloadingConnectorScheduler:
         for req_id, status in list(self._req_status.items()):
             if status.req.is_finished():
                 if not status.finished_signaled:
-                    self.manager.on_request_finished(status.req_context)
+                    self.manager.on_request_finished(status.make_req_context())
                 self._remove_request(req_id)
 
         # Reset offloading manager cache

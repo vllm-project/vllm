@@ -11,9 +11,7 @@ use std::result::Result;
 use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::{StreamExt as _, TryStreamExt as _, future, pin_mut};
@@ -53,7 +51,7 @@ use crate::routes::output_log::LoggedOutput;
 use crate::state::AppState;
 use crate::utils::npy_base64;
 use crate::utils::{
-    InstrumentStreamExt as _, openai_sse_stream, resolve_request_context, sse_response,
+    InstrumentStreamExt as _, Json, openai_sse_stream, resolve_request_context, sse_response,
     unix_timestamp,
 };
 
@@ -62,9 +60,8 @@ use crate::utils::{
 pub async fn generate(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<GenerateRequest>, JsonRejection>,
+    Json(mut body): Json<GenerateRequest>,
 ) -> Result<Response, ApiError> {
-    let Json(mut body) = body?;
     let request_context =
         resolve_request_context(&headers, "generate-tokens-", body.request_id.as_deref())?;
     let lora_resolution = state.resolve_model_with_loras(body.model.as_deref()).await;
@@ -79,9 +76,10 @@ pub async fn generate(
     }
     media.raw = body.content_parts.take().unwrap_or_default();
     let has_content_parts = !media.raw.is_empty();
+    let mm_cache = state.chat.mm_cache_pins();
     let mm_features = state
         .chat
-        .prepare_media(media, &mut body.token_ids)
+        .prepare_media(media, &mut body.token_ids, mm_cache.as_ref())
         .instrument(vllm_chat::mm_request_span(&request_context.request_id))
         .await
         .map_err(|e| {
@@ -135,6 +133,7 @@ pub async fn generate(
     .instrument(request_span.clone())
     .await
     .map_err(|error| text_request_error("failed to submit raw generate request", error))?;
+    drop(mm_cache);
 
     if stream {
         let chunk_streams = text_streams
