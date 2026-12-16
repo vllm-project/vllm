@@ -1048,14 +1048,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             getattr(layers.get(name), "use_sp_shardq", False)
             for name in self.layer_names
         )
-        # 0 leaves the floor to sparse_mla_shard_q_min_tokens alone.
-        self.shardq_min_seq_len = max(
-            (
-                getattr(layers.get(name), "shardq_min_seq_len", 0)
-                for name in self.layer_names
-            ),
-            default=0,
-        )
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
@@ -1606,10 +1598,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         split = (
             build_shardq_split(
-                common_attn_metadata,
-                self.vllm_config,
-                self.use_sp_shardq,
-                self.shardq_min_seq_len,
+                common_attn_metadata, self.vllm_config, self.use_sp_shardq
             )
             if self.use_shardq
             else None

@@ -172,10 +172,9 @@ class AttentionConfig:
     GLM-5.3-Flash, Kimi-K3 DSA, Mistral Large 4) shard on
     `ROCM_AITER_MLA_SPARSE` with an `fp8_ds_mla` KV cache or
     `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1` (both gfx950 only), and only
-    with fewer than 16 local heads (e.g. HY4 at TP8). DeepSeek-V4.1, and
-    GLM-5.3-Flash where its attention does not shard, shard only their indexer
-    prefill this way on ROCm and all-gather the top-k back, with their
-    attention sharded by head."""
+    with fewer than 16 local heads (e.g. HY4 at TP8). DeepSeek-V4.1 on ROCm
+    shards only its indexer prefill this way and all-gathers the top-k back,
+    with its attention sharded by head."""
 
     sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] = "default"
     """ShardQ projection and communication mode. "default" uses head-sharded

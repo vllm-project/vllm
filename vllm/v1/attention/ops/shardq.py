@@ -23,7 +23,6 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from vllm.config import CUDAGraphMode
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -150,30 +149,16 @@ def can_use_sequence_parallel_shardq(
     return -(-input_tokens // tp_size) == -(-num_tokens // tp_size)
 
 
-def shardq_allowed(vllm_config: "VllmConfig") -> bool:
-    """The ShardQ rules every backend shares; DCP rules are the caller's."""
-    parallel_config = vllm_config.parallel_config
-    cudagraph_mode = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
-    return (
-        vllm_config.attention_config.sparse_mla_shard_q
-        and parallel_config.tensor_parallel_size > 1
-        and parallel_config.prefill_context_parallel_size == 1
-        and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
-    )
-
-
 def build_shardq_split(
     common_attn_metadata: "CommonAttentionMetadata",
     vllm_config: "VllmConfig",
     sequence_parallel: bool = False,
-    min_seq_len: int = 0,
 ) -> ShardQSplit | None:
     """This step's `zigzag_split` over the TP group of the tokens after the
     decodes (requests of at most `max_decode_query_len` tokens). None when
     too few tokens follow the decodes, none of their requests is longer than
-    the top-k or reaches `min_seq_len`, their mean context is too short, a
-    rank would own no tokens, or the decode boundary does not match the
-    sparse-MLA metadata's.
+    the top-k, their mean context is too short, a rank would own no tokens, or
+    the decode boundary does not match the sparse-MLA metadata's.
     """
     decode_threshold = max_decode_query_len(vllm_config)
     num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
@@ -199,8 +184,7 @@ def build_shardq_split(
     seq_lens = common_attn_metadata.seq_lens_cpu_upper_bound
     assert seq_lens is not None
     topk_tokens = vllm_config.model_config.hf_text_config.index_topk
-    max_seq_len = int(seq_lens[num_decodes:num_reqs].max())
-    if max_seq_len <= topk_tokens or max_seq_len < min_seq_len:
+    if int(seq_lens[num_decodes:num_reqs].max()) <= topk_tokens:
         return None
     query_lens = common_attn_metadata.query_start_loc_cpu.diff()
     prefill_lens = query_lens[num_decodes:num_reqs].numpy()

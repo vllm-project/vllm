@@ -1,13 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ShardQ pool-id all-gather restores token order across TP ranks."""
+"""The ROCm kpool indexer scores a ShardQ attention layer's rows compactly."""
+
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 import torch.multiprocessing as mp
 
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
@@ -16,109 +24,16 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import set_forward_context
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_open_port
-from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerPrefillMetadata,
-)
-from vllm.v1.attention.ops.rocm_aiter_mla_sparse import exchange_shardq_topk
-from vllm.v1.attention.ops.shardq import ShardQSplit, zigzag_split
 
-SELECT_K = 512
 KPOOL = 4
-PREFIX = "model.layers.3.self_attn.indexer.k_cache"
 
 
-def _top_pools(scores, num_valid, num_pools):
-    """The selection kernel's layout: ascending pool ids, -1 past a row's pools."""
-    pools = torch.arange(num_pools, device=scores.device)
-    masked = scores.masked_fill(pools[None, :] >= num_valid[:, None], -float("inf"))
-    ids = masked.topk(SELECT_K, dim=-1).indices.to(torch.int32)
-    kept = torch.arange(SELECT_K, device=scores.device)[None, :] < num_valid[:, None]
-    ids = torch.where(kept, ids, num_pools).sort(dim=-1).values
-    return torch.where(ids == num_pools, -1, ids)
-
-
-def _selection_round_trip(rank, world, port, num_pools):
-    from vllm.models.glm5next.common.attention import Glm5NextIndexerCache
-
-    torch.accelerator.set_device_index(rank)
-    cfg = VllmConfig()
-    with set_current_vllm_config(cfg):
-        k_cache = Glm5NextIndexerCache(
-            head_dim=132,
-            dtype=torch.uint8,
-            prefix=PREFIX,
-            cache_config=cfg.cache_config,
-            index_kpool=KPOOL,
-        )
-        k_cache.gather_shardq_topk = True
-        cfg.compilation_config.static_forward_context = {PREFIX: k_cache}
-        init_distributed_environment(
-            world_size=world,
-            rank=rank,
-            distributed_init_method=f"tcp://127.0.0.1:{port}",
-            local_rank=rank,
-        )
-        ensure_model_parallel_initialized(world, 1)
-        torch.manual_seed(0)
-        query_lens = np.array([601, 64, 200])
-        context_lens = np.array([131000, 0, 12000])
-        rows = int(query_lens.sum())
-        # The indexer is replicated, so every rank scores a given row identically.
-        scores = torch.randn(rows, num_pools, device="cuda")
-        positions = torch.cat(
-            [
-                torch.arange(c, c + q, device="cuda")
-                for c, q in zip(context_lens, query_lens)
-            ]
-        )
-        num_valid = (positions // KPOOL + 1).clamp(max=num_pools)
-        expected = _top_pools(scores, num_valid, num_pools)
-
-        split = ShardQSplit(0, *zigzag_split(query_lens, world))
-        mine = torch.from_numpy(split.local_token_ids).cuda()
-        got = torch.full_like(expected, -7)
-        got[: mine.numel()] = _top_pools(scores[mine], num_valid[mine], num_pools)
-        with set_forward_context(None, cfg):
-            exchange_shardq_topk(
-                PREFIX,
-                DeepseekV32IndexerPrefillMetadata([], shardq_split=split),
-                got,
-                SELECT_K,
-                num_pools,
-            )
-        assert torch.equal(got, expected)
-        destroy_model_parallel()
-        destroy_distributed_environment()
-
-
-@pytest.mark.distributed(num_gpus=2)
-@pytest.mark.parametrize("num_pools", [32767, 40000])
-def test_shardq_selection_matches_unsharded(num_pools):
-    """Scoring only a rank's own tokens and gathering selects the same pools."""
-    world = 2
-    if torch.accelerator.device_count() < world:
-        pytest.skip(f"needs {world} GPUs")
-    mp.spawn(
-        _selection_round_trip, args=(world, get_open_port(), num_pools), nprocs=world
-    )
-
-
-def _cdiv(a, b):
-    return -(-a // b)
-
-
-def _shared_split_round_trip(rank, world, port, num_spec):
-    from types import SimpleNamespace
-
+def _compact_rows_match_unsharded(rank, world, port, num_spec):
     from transformers import Glm5NextTextConfig
 
-    from vllm.config import CacheConfig, ParallelConfig, SchedulerConfig
-    from vllm.forward_context import set_forward_context
-    from vllm.models.glm5next.amd.sparse_indexer import (
-        _SHARDQ_MIN_SEQ_LEN,
-        SparseAttnIndexerKpool,
-    )
+    from vllm.models.glm5next.amd.sparse_indexer import SparseAttnIndexerKpool
     from vllm.models.glm5next.common.attention import Glm5NextIndexerCache
     from vllm.models.glm5next.common.model import get_sparse_topk_buffer_width
     from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -166,8 +81,8 @@ def _shared_split_round_trip(rank, world, port, num_spec):
         )
         init_workspace_manager(device)
 
-        # A decode, then ragged prefills past the floor. With speculation, only
-        # ShardQ counts the 1-token request as a decode.
+        # A decode, then ragged prefills. With speculation, only ShardQ counts
+        # the 1-token request as a decode.
         reqs = [(17000, 1), (16384, 96), (20000, 161)]
         if num_spec:
             reqs = [(18000, 2), *reqs]
@@ -175,11 +90,8 @@ def _shared_split_round_trip(rank, world, port, num_spec):
         seq_lens = [c + q for c, q in zip(context_lens, query_lens)]
         num_tokens = sum(query_lens)
         width = get_sparse_topk_buffer_width(text_cfg)
-        # A layer that opted in, one that did not (MTP), a reference, and one
-        # whose attention runs ShardQ.
-        prefixes = [
-            f"model.layers.{i}.self_attn.indexer.k_cache" for i in (3, 45, 7, 11)
-        ]
+        # A reference layer, and one whose attention runs ShardQ.
+        prefixes = [f"model.layers.{i}.self_attn.indexer.k_cache" for i in (3, 7)]
         ops = []
         for prefix in prefixes:
             k_cache = Glm5NextIndexerCache(
@@ -204,13 +116,11 @@ def _shared_split_round_trip(rank, world, port, num_spec):
                     skip_k_cache_insert=True,
                 )
             )
-        assert ops[0].enable_shardq()
-        assert ops[1].enable_shardq(scores_split=False)
-        ops[3].k_cache.use_shardq = True
+        ops[1].k_cache.use_shardq = True
 
         # The same random keys on every rank, written per pool state.
         per_block = block_size // KPOOL
-        num_blocks = [_cdiv(_cdiv(s, KPOOL), per_block) for s in seq_lens]
+        num_blocks = [cdiv(cdiv(s, KPOOL), per_block) for s in seq_lens]
         first = np.concatenate(([0], np.cumsum(num_blocks)[:-1]))
         kv_cache = torch.zeros(
             (sum(num_blocks), per_block, head_dim + 4), dtype=torch.uint8, device=device
@@ -224,7 +134,7 @@ def _shared_split_round_trip(rank, world, port, num_spec):
             block_table[r, : num_blocks[r]] = torch.arange(
                 first[r], first[r] + num_blocks[r]
             )
-            states = torch.arange(_cdiv(s, KPOOL))
+            states = torch.arange(cdiv(s, KPOOL))
             state_slots.append(
                 (first[r] + states // per_block) * per_block + states % per_block
             )
@@ -239,50 +149,35 @@ def _shared_split_round_trip(rank, world, port, num_spec):
         for op in ops:
             op.k_cache.kv_cache = kv_cache
 
-        def make_common(reqs, block_table, slot_mapping):
-            qsl = torch.tensor([0, *np.cumsum([q for _, q in reqs])], dtype=torch.int32)
-            seq = torch.tensor([c + q for c, q in reqs], dtype=torch.int32)
-            return CommonAttentionMetadata(
-                query_start_loc=qsl.to(device),
-                query_start_loc_cpu=qsl,
-                seq_lens=seq.to(device),
-                seq_lens_cpu_upper_bound=seq,
-                num_reqs=len(reqs),
-                num_actual_tokens=int(qsl[-1]),
-                max_query_len=max(q for _, q in reqs),
-                max_seq_len=int(seq.max()),
-                block_table_tensor=block_table,
-                slot_mapping=slot_mapping,
-                causal=True,
-            )
-
+        qsl = torch.tensor([0, *np.cumsum(query_lens)], dtype=torch.int32)
+        seq = torch.tensor(seq_lens, dtype=torch.int32)
+        common = CommonAttentionMetadata(
+            query_start_loc=qsl.to(device),
+            query_start_loc_cpu=qsl,
+            seq_lens=seq.to(device),
+            seq_lens_cpu_upper_bound=seq,
+            num_reqs=len(reqs),
+            num_actual_tokens=num_tokens,
+            max_query_len=max(query_lens),
+            max_seq_len=int(seq.max()),
+            block_table_tensor=block_table,
+            slot_mapping=torch.cat(token_slots).to(device),
+            causal=True,
+        )
         spec = ops[0].k_cache.get_kv_cache_config(cfg).spec
-
-        def build(layer_names, common):
-            return DeepseekV32IndexerMetadataBuilder(
+        reference, sharded = (
+            DeepseekV32IndexerMetadataBuilder(
                 kv_cache_spec=spec,
-                layer_names=layer_names,
+                layer_names=[prefix],
                 vllm_config=cfg,
                 device=device,
                 block_table_width=bt_width,
             ).build(0, common)
-
-        common = make_common(reqs, block_table, torch.cat(token_slots).to(device))
-        shared, replicated = build(prefixes[:2], common), build(prefixes[2:3], common)
-        attn_shardq = build(prefixes[3:], common)
-        split = shared.prefill.shardq_split
-        assert split is not None and replicated.prefill.shardq_split is None
-        assert (split.num_decode_tokens > shared.num_decode_tokens) == bool(num_spec)
-        # The split starts at the floor, not one token below it.
-        at_floor = [
-            build(
-                prefixes[:1],
-                make_common([(s - 96, 96)], block_table[-1:], common.slot_mapping[:96]),
-            ).prefill.shardq_split
-            is not None
-            for s in (_SHARDQ_MIN_SEQ_LEN - 1, _SHARDQ_MIN_SEQ_LEN)
-        ]
-        assert at_floor == [False, True]
+            for prefix in prefixes
+        )
+        assert reference.prefill.shardq_split is None
+        rows = sharded.prefill.shardq_gather_indices
+        assert rows is not None
 
         q = torch.randn((num_tokens, 32, head_dim), device=device)
         q = q.to(current_platform.fp8_dtype())
@@ -292,48 +187,17 @@ def _shared_split_round_trip(rank, world, port, num_spec):
         positions = torch.cat(
             [torch.arange(c, s) for c, s in zip(context_lens, seq_lens)]
         ).to(device)
-        metadata = dict(zip(prefixes, (shared, shared, replicated, attn_shardq)))
-        rows = shared.prefill.shardq_gather_indices
-        assert torch.equal(attn_shardq.prefill.shardq_gather_indices, rows)
+        metadata = dict(zip(prefixes, (reference, sharded)))
         with set_forward_context(metadata, cfg):
-            outs = [
-                op(
-                    hidden, q, k, weights, index_kpool=KPOOL, positions=positions
-                ).clone()
-                for op in ops[:3]
-            ]
-            # ShardQ attention reads this rank's rows compactly, ungathered.
-            attn_rows = ops[3](
-                hidden,
-                q[rows],
-                k,
-                weights[rows],
-                index_kpool=KPOOL,
-                positions=positions,
-            )[: rows.numel()].clone()
-            # The Indexer projects only this rank's rows in a ShardQ step.
-            compact = ops[0](
-                hidden,
-                q[rows],
-                k,
-                weights[rows],
-                index_kpool=KPOOL,
-                positions=positions,
+            expected, got = (
+                op(hidden, q, k, weights, index_kpool=KPOOL, positions=positions)
+                .clone()
+                .sort(dim=-1)
+                .values
+                for op in ops
             )
-        expected = outs[2].sort(dim=-1).values
         assert (expected[:, -1] >= 0).all()
-        differing = [
-            int((out.sort(dim=-1).values != ref).any(dim=-1).sum())
-            for out, ref in (
-                (outs[0], expected),
-                (outs[1], expected),
-                (compact, expected),
-                (attn_rows, expected[rows]),
-            )
-        ]
-        assert differing == [0, 0, 0, 0], (
-            f"rows differing (opted in, not, compact q, ShardQ attention): {differing}"
-        )
+        assert torch.equal(got[: rows.numel()], expected[rows])
         destroy_model_parallel()
         destroy_distributed_environment()
 
@@ -341,15 +205,15 @@ def _shared_split_round_trip(rank, world, port, num_spec):
 @pytest.mark.distributed(num_gpus=2)
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm kpool indexer")
 @pytest.mark.parametrize("num_spec", [0, 1])
-def test_layer_reading_a_shared_split_restores_token_order(monkeypatch, num_spec):
-    """A layer that did not opt in, like MTP on draft prefill, still gathers,
-    and a layer whose attention runs ShardQ gets its rows compactly."""
+def test_shardq_rows_match_unsharded(monkeypatch, num_spec):
+    """Under ShardQ attention, each rank's compact top-k rows equal the rows
+    an unsharded indexer selects for the same tokens."""
     world = 2
     if torch.accelerator.device_count() < world:
         pytest.skip(f"needs {world} GPUs")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     mp.spawn(
-        _shared_split_round_trip,
+        _compact_rows_match_unsharded,
         args=(world, get_open_port(), num_spec),
         nprocs=world,
     )
