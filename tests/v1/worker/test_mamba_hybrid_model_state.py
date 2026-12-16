@@ -1054,3 +1054,39 @@ def test_recoverssm_align_tracks_mixed_batch_state_and_neutralizes_copy_bias(
     assert state._mamba_state_idx_gpu.tolist() == expected_state_indices
     expected_accepted = [9, 1, 9, 2, 9]
     assert state.num_accepted_tokens_gpu.tolist() == expected_accepted
+
+
+def test_extra_common_attn_kwargs_share_one_is_prefilling_view() -> None:
+    """Every KV cache group of a step gets the same is_prefilling view; a new
+    request count or a new is_prefilling tensor gets a fresh one."""
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
+
+    is_prefilling = torch.tensor([True, False, True, False])
+    metadata = MambaHybridAttnMetadata(
+        is_prefilling=is_prefilling, mamba_prefill_checkpoints={1: {0: (16, 7)}}
+    )
+    views = [
+        metadata.get_extra_common_attn_kwargs(group_id, 2)["is_prefilling"]
+        for group_id in range(3)
+    ]
+    assert views[1] is views[0] and views[2] is views[0]
+    assert views[0].data_ptr() == is_prefilling.data_ptr()
+    assert views[0].tolist() == [True, False]
+    assert metadata.get_extra_common_attn_kwargs(1, 2)["mamba_prefill_checkpoints"] == {
+        0: (16, 7)
+    }
+    assert "mamba_prefill_checkpoints" not in metadata.get_extra_common_attn_kwargs(
+        0, 2
+    )
+
+    assert metadata.get_extra_common_attn_kwargs(0, 3)["is_prefilling"].tolist() == [
+        True,
+        False,
+        True,
+    ]
+    metadata.is_prefilling = torch.tensor([False, True, True, True])
+    assert metadata.get_extra_common_attn_kwargs(0, 3)["is_prefilling"].tolist() == [
+        False,
+        True,
+        True,
+    ]

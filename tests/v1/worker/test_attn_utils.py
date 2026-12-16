@@ -70,6 +70,7 @@ from vllm.v1.worker.gpu.attn_utils import (
     get_query_lens_mismatch_unsupported_backend,
 )
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import (
     AttentionGroup,
@@ -452,6 +453,125 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
         kv_cache_config=kv_cache_config,
     )
     assert attn_metadata == {"target": "Target"}
+
+
+def test_build_attn_metadata_reuses_mamba_metadata_without_common_metadata(
+    monkeypatch,
+):
+    """A KV cache group whose attention groups all re-gather cached Mamba
+    metadata gets update_block_table() without a CommonAttentionMetadata
+    being built for it; every other group still builds one."""
+
+    class Builder:
+        def __init__(self, name, supports_update_block_table):
+            self.name = name
+            self.supports_update_block_table = supports_update_block_table
+            self.calls: list[tuple] = []
+
+        def build(self, common_prefix_len, common_attn_metadata, **kwargs):
+            self.calls.append(("build", common_attn_metadata))
+            return (self.name, common_attn_metadata)
+
+        def update_block_table(self, metadata, block_table, slot_mapping):
+            self.calls.append(("update", metadata, block_table, slot_mapping))
+            return (self.name, metadata, block_table, slot_mapping)
+
+    def mamba_spec():
+        # Equal but distinct per group, as each group's layers declare it.
+        return MambaSpec(block_size=16, shapes=((16, 64),), dtypes=(torch.float16,))
+
+    attn_spec = new_kv_cache_spec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+    )
+    # KV cache groups: Mamba (builds), Mamba (reuses), Mamba + attention
+    # (reuses, but the attention group builds), attention, Mamba with a prefill
+    # checkpoint (builds), Mamba without update support (builds).
+    layout = [
+        [("m0", True, mamba_spec())],
+        [("m1", True, mamba_spec())],
+        [("m2", True, mamba_spec()), ("a2", False, attn_spec)],
+        [("a3", False, attn_spec)],
+        [("m4", True, mamba_spec())],
+        [("m5", False, mamba_spec())],
+    ]
+    builders = {
+        name: Builder(name, supports_update)
+        for groups in layout
+        for name, supports_update, _ in groups
+    }
+    attn_groups = [
+        [
+            AttentionGroup(
+                AttentionBackend,  # type: ignore[type-abstract]
+                [name],
+                spec,
+                kv_cache_group_id=gid,
+                metadata_builders=[builders[name]],
+            )
+            for name, _, spec in groups
+        ]
+        for gid, groups in enumerate(layout)
+    ]
+    num_groups = len(layout)
+    kv_cache_config: Any = SimpleNamespace(kv_cache_groups=[None] * num_groups)
+
+    constructed = []
+    real_common = attn_utils.CommonAttentionMetadata
+
+    def counting_common(**kwargs):
+        common = real_common(**kwargs)
+        constructed.append(common)
+        return common
+
+    monkeypatch.setattr(attn_utils, "CommonAttentionMetadata", counting_common)
+
+    query_start_loc = torch.tensor([0, 3, 6], dtype=torch.int32)
+    block_tables = [
+        torch.arange(8, dtype=torch.int32).reshape(2, 4) + 100 * g
+        for g in range(num_groups)
+    ]
+    slot_mappings = torch.arange(num_groups * 6, dtype=torch.int64).view(num_groups, 6)
+    is_prefilling = torch.zeros(4, dtype=torch.bool)
+    attn_metadata = attn_utils.build_attn_metadata(
+        attn_groups,
+        num_reqs=2,
+        num_tokens=6,
+        query_start_loc_gpu=query_start_loc,
+        query_start_loc_cpu=query_start_loc,
+        max_query_len=3,
+        seq_lens=torch.tensor([10, 20], dtype=torch.int32),
+        max_seq_len=20,
+        block_tables=block_tables,
+        slot_mappings=slot_mappings,
+        kv_cache_config=kv_cache_config,
+        seq_lens_cpu_upper_bound=torch.tensor([10, 20], dtype=torch.int32),
+        model_specific_attn_metadata=MambaHybridAttnMetadata(
+            is_prefilling=is_prefilling,
+            mamba_prefill_checkpoints={4: {0: (16, 7)}},
+        ),
+    )
+
+    assert list(attn_metadata) == ["m0", "m1", "m2", "a2", "a3", "m4", "m5"]
+    # Only group 1 skips the CommonAttentionMetadata.
+    built_for = [
+        next(g for g, table in enumerate(block_tables) if table is c.block_table_tensor)
+        for c in constructed
+    ]
+    assert built_for == [0, 2, 3, 4, 5]
+    source = attn_metadata["m0"]
+    assert builders["m0"].calls == [("build", constructed[0])]
+    for name, gid in (("m1", 1), ("m2", 2)):
+        (call,) = builders[name].calls
+        assert call[0] == "update" and call[1] is source
+        assert call[2] is block_tables[gid]
+        assert call[3].data_ptr() == slot_mappings[gid].data_ptr()
+        assert call[3].shape == slot_mappings[gid].shape
+        assert attn_metadata[name] == (name, *call[1:])
+    for name, common in (("a2", 1), ("a3", 2), ("m4", 3), ("m5", 4)):
+        assert builders[name].calls == [("build", constructed[common])]
+    assert constructed[3].mamba_prefill_checkpoints == {0: (16, 7)}
+    for common in constructed:
+        torch.testing.assert_close(common.is_prefilling, is_prefilling[:2])
 
 
 def test_varlen_cudagraph_unsupported_backend_checks_scoped_bounds():

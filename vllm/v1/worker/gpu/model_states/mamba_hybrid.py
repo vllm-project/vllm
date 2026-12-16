@@ -48,7 +48,17 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     def get_extra_common_attn_kwargs(
         self, kv_cache_group_id: int, num_reqs: int
     ) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {"is_prefilling": self.is_prefilling[:num_reqs]}
+        # Every KV cache group of a step asks for the same view of this
+        # per-step object; slice it once.
+        cached = self.__dict__.get("_is_prefilling_view")
+        if (
+            cached is None
+            or cached[0] is not self.is_prefilling
+            or cached[1] != num_reqs
+        ):
+            cached = (self.is_prefilling, num_reqs, self.is_prefilling[:num_reqs])
+            self.__dict__["_is_prefilling_view"] = cached
+        kwargs: dict[str, Any] = {"is_prefilling": cached[2]}
         if (
             self.mamba_prefill_checkpoints is not None
             and (ckpts := self.mamba_prefill_checkpoints.get(kv_cache_group_id))
