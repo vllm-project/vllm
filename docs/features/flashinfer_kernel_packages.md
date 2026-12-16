@@ -40,5 +40,5 @@ is served only if that op is a site. Without compilation, vLLM on CUDA prefers i
 
 A package with a setup step keeps state derived from the weights. With FlashInfer
 0.7.7+ vLLM refuses it alongside sleep mode, EPLB, weight transfer, CPU offload,
-`reload_weights` or `reset_weights`, and engine start fails if it is routed to a
-compiled norm.
+loading weights from a peer engine (model share), `reload_weights` or
+`reset_weights`, and engine start fails if it is routed to a compiled norm.
