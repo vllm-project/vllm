@@ -1132,7 +1132,10 @@ def test_read_leases_rejects_expired_renew_and_report():
 
 
 @pytest.mark.asyncio
-async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(pair):
+@pytest.mark.parametrize("kv_checksums", [None, b"cs-stale"])
+async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(
+    pair, kv_checksums
+):
     """Overwritten KV read after lease expiry is invalidated by DoneAck."""
     producer = pair.producer
     decoder = pair.decoder
@@ -1146,17 +1149,23 @@ async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(pair
         return None
 
     decoder._hold_read_lease = no_renew  # type: ignore[method-assign]
-    send_meta = pair.ready("xfer-stale", "p-req-stale", [[2]])
+    send_meta = pair.ready(
+        "xfer-stale", "p-req-stale", [[2]], kv_checksums=kv_checksums
+    )
     send_meta.expire_time = time.perf_counter() + 0.2
     pair.read({"d-req-stale": ("xfer-stale", [[10]])})
     await wait_read_start(pair.engine, 0)
 
-    await asyncio.sleep(0.25)
+    early = decoder.get_transfer_results()
+    assert not early.finished_recving
+    expected = {} if kv_checksums is None else {"d-req-stale": kv_checksums}
+    assert early.kv_checksums == expected
 
-    async def expire_sends() -> None:
+    async def expired() -> bool:
         producer._expire_sends()
+        return "xfer-stale" not in producer.reqs_need_send
 
-    await run_on(producer.sender_loop, expire_sends())
+    await wait_for(lambda: run_on(producer.sender_loop, expired()))
     assert finished_sent(producer) == {"p-req-stale"}
     assert "xfer-stale" not in producer.reqs_need_send
 
@@ -1166,6 +1175,7 @@ async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(pair
 
     assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-stale"}
     assert decoder.get_block_ids_with_load_errors() == {10}
+    assert not decoder.get_transfer_results().kv_checksums
 
 
 @pytest.mark.asyncio
@@ -1191,10 +1201,12 @@ async def test_missing_done_ack_fails_unconfirmed_request_within_timeout(pair):
 
 @pytest.mark.asyncio
 async def test_pull_delivers_kv_checksums_across_waves(pair):
-    """Producer KV checksums arrive across waves for pulled requests only."""
+    """Each wave reports its checksums once, without waiting for DoneAck."""
     producer = pair.producer
     decoder = pair.decoder
     pair.fill()
+    gate = threading.Event()
+    pair.engine.read_gates = [gate]
 
     pair.ready("xfer-1", "p-req-1", [[2]], kv_checksums=b"checksum-1")
     pair.read(
@@ -1205,6 +1217,10 @@ async def test_pull_delivers_kv_checksums_across_waves(pair):
         }
     )
     await wait_read_start(pair.engine, 0)
+    early = decoder.get_transfer_results()
+    assert not early.finished_recving
+    assert early.kv_checksums == {"d-req-1": b"checksum-1"}
+    gate.set()
 
     meta_wave2 = send_metadata("p-req-2", "xfer-2", [[3]], kv_checksums=b"checksum-2")
     meta_hit = send_metadata(
@@ -1216,10 +1232,7 @@ async def test_pull_delivers_kv_checksums_across_waves(pair):
     await wait_for(lambda: decoder.finished_recving_reqs == {"d-req-1", "d-req-2"})
     results = decoder.get_transfer_results()
     assert results.finished_recving == {"d-req-1", "d-req-2"}
-    assert results.kv_checksums == {
-        "d-req-1": b"checksum-1",
-        "d-req-2": b"checksum-2",
-    }
+    assert results.kv_checksums == {"d-req-2": b"checksum-2"}
     assert pair.decoder_kv[10].tolist() == [3] * pair.decoder_block_bytes
     assert pair.decoder_kv[11].tolist() == [4] * pair.decoder_block_bytes
     await wait_for(
@@ -1229,8 +1242,8 @@ async def test_pull_delivers_kv_checksums_across_waves(pair):
 
 
 @pytest.mark.asyncio
-async def test_pull_omits_kv_checksums_on_failed_read(pair):
-    """Failed reads must not report producer checksums while healthy siblings do."""
+async def test_pull_reports_kv_checksums_even_if_read_fails(pair):
+    """Receiving checksums does not mask a read failure or affect its sibling."""
     producer = pair.producer
     decoder = pair.decoder
     pair.fill()
@@ -1249,43 +1262,6 @@ async def test_pull_omits_kv_checksums_on_failed_read(pair):
     results = decoder.get_transfer_results()
     assert results.finished_recving == {"d-req-fail", "d-req-ok"}
     assert decoder.get_block_ids_with_load_errors() == {10}
-    assert results.kv_checksums == {"d-req-ok": b"cs-ok"}
+    assert results.kv_checksums == {"d-req-fail": b"cs-fail", "d-req-ok": b"cs-ok"}
     await wait_for(lambda: producer.finished_sending_reqs >= {"p-req-fail", "p-req-ok"})
     assert finished_sent(producer) == {"p-req-fail", "p-req-ok"}
-
-
-@pytest.mark.asyncio
-async def test_pull_omits_kv_checksums_on_expired_read_lease(pair):
-    """Expired read leases must not report producer checksums."""
-    producer = pair.producer
-    decoder = pair.decoder
-    producer._kv_lease_duration = 0.2
-    pair.producer_kv[4].fill_(7)
-    gate = threading.Event()
-    pair.engine.read_gates = [gate]
-
-    async def no_renew(*args, **kwargs) -> None:
-        return None
-
-    decoder._hold_read_lease = no_renew  # type: ignore[method-assign]
-    stale_meta = pair.ready(
-        "xfer-stale", "p-req-stale", [[4]], kv_checksums=b"cs-stale"
-    )
-    stale_meta.expire_time = time.perf_counter() + 0.2
-    pair.read({"d-req-stale": ("xfer-stale", [[12]])})
-    await wait_read_start(pair.engine, 0)
-
-    await asyncio.sleep(0.25)
-
-    async def expire_sends() -> None:
-        producer._expire_sends()
-
-    await run_on(producer.sender_loop, expire_sends())
-    assert finished_sent(producer) == {"p-req-stale"}
-    gate.set()
-
-    await wait_for(lambda: decoder.finished_recving_reqs == {"d-req-stale"})
-    results = decoder.get_transfer_results()
-    assert results.finished_recving == {"d-req-stale"}
-    assert decoder.get_block_ids_with_load_errors() == {12}
-    assert results.kv_checksums == {}

@@ -739,7 +739,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         lease_task: asyncio.Task | None = None
         lease_timeout = self._read_lease_timeout()
         awaiting_ack: dict[TransferId, set[ReqId]] = {}
-        received_kv_checksums: dict[ReqId, bytes] = {}
         ack_deadline: float | None = None
         peer_lost = False
         loop = asyncio.get_running_loop()
@@ -804,9 +803,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                             )
                         reply = self._decode_pull_reply(ret_msg)
                         if isinstance(reply, MooncakePullDoneAck):
-                            self._apply_done_ack(
-                                reply, awaiting_ack, pull_metas, received_kv_checksums
-                            )
+                            self._apply_done_ack(reply, awaiting_ack, pull_metas)
                             if ack_deadline is not None and not awaiting_ack:
                                 break
                             continue
@@ -865,11 +862,9 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                         }
                         answered_reqs.update(meta.req_blocks)
                         if response.kv_checksums:
-                            for req_id in resolved:
-                                if (
-                                    checksums := response.kv_checksums.get(req_id)
-                                ) is not None:
-                                    received_kv_checksums[req_id] = checksums
+                            for req_id, checksums in response.kv_checksums.items():
+                                if req_id in resolved:
+                                    self._received_kv_checksums.put((req_id, checksums))
                         if resolved:
                             wave_reqs = {
                                 req_id: transfer_id
@@ -1003,27 +998,17 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         ack: MooncakePullDoneAck,
         awaiting_ack: dict[TransferId, set[ReqId]],
         pull_metas: dict[ReqId, PullReqMeta],
-        received_kv_checksums: dict[ReqId, bytes],
     ) -> None:
         """Settle confirmed transfers and fail any whose lease had lapsed."""
         expired = set(ack.expired_ids or ())
         for transfer_id in ack.transfer_ids:
             reqs = awaiting_ack.pop(transfer_id, ())
-            if not reqs:
-                continue
-            if transfer_id in expired:
+            if reqs and transfer_id in expired:
                 self._fail_requests(
                     pull_metas,
                     reqs,
                     "read lease expired on prefiller before read finished",
                 )
-                continue
-            for req_id in reqs:
-                pull_meta = pull_metas.get(req_id)
-                if pull_meta is None or pull_meta.failed:
-                    continue
-                if (checksums := received_kv_checksums.pop(req_id, None)) is not None:
-                    self._received_kv_checksums.put((pull_meta.d_req_id, checksums))
 
     def _resolve_peer_layout(
         self,
