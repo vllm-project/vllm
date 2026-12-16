@@ -12,6 +12,7 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
@@ -48,6 +49,7 @@ from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.norm import AllReduceBoundary, residual_norm
+from .token_shard import TokenShard, token_sharded_stream_supported
 
 logger = init_logger(__name__)
 
@@ -130,16 +132,20 @@ class ErgoDecoderLayer(nn.Module):
         attention_input: torch.Tensor,
         next_norm: RMSNorm,
         next_input: torch.Tensor | None = None,
+        shard: TokenShard | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Takes the normed attention input, returns the new residual and the
         input of `next_norm`'s projection (the next block or the head), into
-        `next_input` when given."""
-        if self.mono is not None:
+        `next_input` when given. With `shard`, all of them hold the current
+        rank's tokens and the branches arrive reduce-scattered."""
+        if self.mono is not None and shard is None:
             out = self.mono(self, positions, residual, attention_input)
             if out is not None:
                 return out
-        residual, ffn_input = (self.attn_boundary or residual_norm)(
-            self.attention(positions, attention_input),
+        attn_boundary = self.attn_boundary if shard is None else None
+        ffn_boundary = self.ffn_boundary if shard is None else None
+        residual, ffn_input = (attn_boundary or residual_norm)(
+            self.attention(positions, attention_input, shard),
             residual,
             self.post_attention_norm.weight,
             self.post_attention_residual.branch_coefficient,
@@ -149,11 +155,11 @@ class ErgoDecoderLayer(nn.Module):
         )
         shared = shared_scale = None
         if isinstance(self.feed_forward, ErgoMoE):
-            ffn_output, shared = self.feed_forward(ffn_input)
+            ffn_output, shared = self.feed_forward(ffn_input, shard)
             shared_scale = self.feed_forward.shared_expert_output_norm.scale
         else:
-            ffn_output = self.feed_forward(ffn_input)
-        return (self.ffn_boundary or residual_norm)(
+            ffn_output = self.feed_forward(ffn_input, shard)
+        return (ffn_boundary or residual_norm)(
             ffn_output,
             residual,
             self.post_ffn_norm.weight,
@@ -202,9 +208,15 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         self.max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         attn, ffn = (ROUTES.on(f"ergo_boundary_{r}") for r in ("attn", "ffn"))
         multi_rank = parallel_config.tensor_parallel_size > 1
-        if multi_rank and (attn or ffn):
+        # A token-sharded step reduce-scatters the sublayers' TP partials, so
+        # every boundary receives them; unsharded steps reduce them there.
+        token_shard = token_sharded_stream_supported(vllm_config)
+        if multi_rank and (attn or ffn or token_shard):
             for layer in self.layers:
-                layer.defer_reductions(attn, ffn)
+                layer.defer_reductions(attn or token_shard, ffn or token_shard)
+        self.token_shard_min_tokens = (
+            envs.VLLM_RESIDUAL_SP_MIN_TOKENS if token_shard else 0
+        )
         self.vocab_table = None
         self.use_vocab_table = ROUTES.on("ergo_vocab_embed")
         if self.use_vocab_table and not replicated_vocab_table_enabled():
@@ -232,13 +244,27 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             ffn = layer.feed_forward
             if isinstance(ffn, ErgoMoE) and ffn.experts._fused_output_is_reduced:
                 # An experts kernel that reduces its own output has no partial.
-                ROUTES.fail("ergo_boundary_ffn", "the experts reduce their output")
+                if ROUTES.on("ergo_boundary_ffn"):
+                    ROUTES.fail("ergo_boundary_ffn", "the experts reduce their output")
+                if self.token_shard_min_tokens:
+                    logger.warning_once(
+                        "Ergo token-sharded residual stream disabled: the "
+                        "experts reduce their output"
+                    )
+                    self.token_shard_min_tokens = 0
                 ffn.experts.routed_experts.moe_config.skip_final_all_reduce = False
                 ffn.shared_down_proj.reduce_results = True
                 layer.ffn_boundary = None
-        layers = [m for m in layers if m.attn_boundary or m.ffn_boundary]
+        layers = [
+            m
+            for m in layers
+            if any(
+                b is not None and ROUTES.on(b.route)
+                for b in (m.attn_boundary, m.ffn_boundary)
+            )
+        ]
         if not layers:
-            return
+            return  # only the token-sharded stream defers the reductions
         from amd_kernels.norm import prepare_ergo_boundary_comm
 
         tp = get_tp_group()
@@ -260,7 +286,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             comms.append(comm)
         for layer in layers:
             for boundary in (layer.attn_boundary, layer.ffn_boundary):
-                if boundary is not None:
+                if boundary is not None and ROUTES.on(boundary.route):
                     boundary.comms = comms
         self._warm_up_boundaries(layers[-1])
 
@@ -271,7 +297,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         hidden = self.config.hidden_size
         weight = layer.post_ffn_norm.weight
         for boundary in (layer.attn_boundary, layer.ffn_boundary):
-            if boundary is None:
+            if boundary is None or not boundary.comms:
                 continue
             for comm in boundary.comms:
                 # Below and from the combined variant's first row count.
@@ -386,12 +412,27 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             residual = inputs_embeds.float()
             hidden_states = self.layers[0].attention_norm(residual).to(self.dtype)
         aux_rows, out_rows = self._staging(num_tokens)
+        shard = None
+        if (
+            self.token_shard_min_tokens
+            and num_tokens >= self.token_shard_min_tokens
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            shard = TokenShard(num_tokens)
+            residual = shard.local(residual)
+            hidden_states = shard.local(hidden_states)
         aux_hidden_states: list[torch.Tensor] = []
         hidden = self.config.hidden_size
         for layer_id, layer in enumerate(self.layers):
             # The aux state of layer i is the output of layer i - 1.
             if layer_id in self.aux_hidden_state_layers:
-                if aux_rows is None:
+                if shard is not None:
+                    aux = shard.gather(residual.to(self.dtype))
+                    if aux_rows is not None:
+                        j = len(aux_hidden_states)
+                        aux = aux_rows[:, j * hidden : (j + 1) * hidden].copy_(aux)
+                    aux_hidden_states.append(aux)
+                elif aux_rows is None:
                     aux_hidden_states.append(residual.to(self.dtype))
                 else:
                     # amd_kernels route `ergo_aux_staging`
@@ -406,8 +447,13 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 residual,
                 hidden_states,
                 next_norm,
-                out_rows if last else None,
+                out_rows if last and shard is None else None,
+                shard,
             )
+        if shard is not None:
+            hidden_states = shard.gather(hidden_states)
+            if out_rows is not None:
+                hidden_states = out_rows.copy_(hidden_states)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states

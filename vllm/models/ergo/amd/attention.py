@@ -19,6 +19,7 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 
 from ..configs import ErgoConfig
 from .akr_attention import ErgoAttentionKernels, decode_only
+from .token_shard import TokenShard
 
 
 class ErgoAttention(nn.Module):
@@ -102,8 +103,17 @@ class ErgoAttention(nn.Module):
     def process_weights_after_loading(self) -> None:
         self.akr.load(self)
 
-    def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        return self.akr.wo_proj(self, self.core(positions, x))
+    def forward(
+        self,
+        positions: torch.Tensor,
+        x: torch.Tensor,
+        shard: TokenShard | None = None,
+    ) -> torch.Tensor:
+        """With `shard`, `x` and the output hold the current rank's tokens."""
+        if shard is not None:
+            x = shard.gather(x)
+        output = self.akr.wo_proj(self, self.core(positions, x))
+        return output if shard is None else shard.reduce_scatter(output)
 
     def core(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """The attention output before `wo` (its input)."""
