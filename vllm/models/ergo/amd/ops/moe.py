@@ -388,12 +388,22 @@ class AkrExperts:
         self.ring_tables: torch.Tensor | None = None
 
     def ring_supported(self) -> bool:
-        """Whether the experts kernel runs the ring placement (`ring_tables`)."""
+        """Whether the experts kernel runs the ring placement (`ring_tables`) on
+        `ring_policy`'s table layout."""
+        import importlib
         import inspect
         import sys
 
+        from .. import ring_policy as RP
+
         host = sys.modules[type(self.weights).__module__]
-        return "ring_tables" in inspect.signature(host.mxfp4_experts).parameters
+        if "ring_tables" not in inspect.signature(host.mxfp4_experts).parameters:
+            return False
+        kernel = importlib.import_module(f"{host.__package__}.kernel")
+        layout = ("T_PHASE", "T_MASK", "T_SLOT", "T_COUNT", "T_WORDS")
+        return kernel.RING_LAYERS == RP.LAYERS and all(
+            getattr(kernel, n) == getattr(RP, n) for n in layout
+        )
 
     def attach_ring(self, pool: Any, layer: int) -> None:
         """Run MoE layer `layer`'s experts on the ring placement of `pool`

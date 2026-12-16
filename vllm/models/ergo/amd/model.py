@@ -54,7 +54,7 @@ from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.norm import AllReduceBoundary, residual_norm
-from .ring_policy import LAYERS as RING_LAYERS
+from .ring_policy import ring_refusals
 
 logger = init_logger(__name__)
 
@@ -445,6 +445,12 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
     def validate_weight_reload(self) -> None:
         """Refuses a reload before any weight is written (`reload_weights`
         resets the layers before it calls `load_weights`)."""
+        if self.ring is not None:
+            # an update rewrites the own experts, not the next rank's copies
+            raise NotImplementedError(
+                "Ergo ring_expert_copies keeps copies of the previous rank's "
+                "experts; reloading or updating weights is not supported."
+            )
         if self.mono is not None:
             # built after the first load (`ErgoMonoModelState`)
             raise NotImplementedError(
@@ -574,15 +580,8 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
 
             if reasons := config_refusals(vllm_config):
                 raise ValueError("Ergo --monokernel: " + "; ".join(reasons))
-        pc = vllm_config.parallel_config
-        ring = vllm_config.kernel_config.ring_expert_copies
-        tep8 = pc.tensor_parallel_size == 8 and pc.enable_expert_parallel
-        layers = config.num_hidden_layers <= RING_LAYERS
-        if ring and not self.use_mono and not (tep8 and ring <= 32 and layers):
-            raise ValueError(
-                "ring_expert_copies needs TP8 with expert parallelism, at most 32 "
-                f"copies a block and at most {RING_LAYERS} layers"
-            )
+        if not self.use_mono and (reasons := ring_refusals(vllm_config)):
+            raise ValueError("Ergo: " + "; ".join(reasons))
         self.model = ErgoModel(vllm_config=vllm_config, prefix=f"{prefix}model")
         if self.use_mono:
             from .mono.runtime import expert_refusals
