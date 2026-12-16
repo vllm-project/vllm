@@ -113,13 +113,12 @@ def test_gsm8k_correctness(config_filename):
     """Test GSM8K correctness for a given model configuration."""
     eval_config = yaml.safe_load(config_filename.read_text(encoding="utf-8"))
 
-    if (
-        not current_platform.is_cuda()
-        and "Qwen3-30B-A3B-MXFP4A16" in eval_config["model_name"]
+    if "Qwen3-30B-A3B-MXFP4A16" in eval_config["model_name"] and not (
+        current_platform.is_cuda()
+        or (current_platform.is_rocm() and not current_platform.supports_mx())
     ):
         pytest.skip(
-            "Skipping Qwen3-30B-A3B-MXFP4A16 on non-CUDA platforms. "
-            "Marlin kernels are not supported."
+            "Qwen3-30B-A3B-MXFP4A16 runs only on CUDA and ROCm without native MX."
         )
 
     if (
@@ -163,12 +162,7 @@ def test_gsm8k_correctness(config_filename):
     server_args = shlex.split(server_args_str) if server_args_str else []
 
     # Add standard server arguments
-    server_args.extend(
-        [
-            "--trust-remote-code",
-            "--disable-uvicorn-access-log",
-        ]
-    )
+    server_args.append("--disable-uvicorn-access-log")
 
     startup_max_wait_seconds = eval_config.get(
         "startup_max_wait_seconds", DEFAULT_STARTUP_MAX_WAIT_SECONDS
