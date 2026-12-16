@@ -127,6 +127,7 @@ def _tap_sum(
     `preloaded` or, with READ_CACHE, from the cache (else they are zero)."""
     dtype = cache_ptr.dtype.element_ty
     acc = tl.zeros(cur.shape, dtype=tl.float32)
+    current: tl.constexpr = 0 if dyn_ptr is not None else W - 1
     for k in tl.static_range(W):
         lag = k if dyn_ptr is not None else W - 1 - k
         src = pos - lag
@@ -134,32 +135,36 @@ def _tap_sum(
         in_win = valid & (src >= 0)
         intra = in_win & (row >= qstart)
         cached = in_win & (row < qstart)
-        xt = (
-            tl.load(
-                x_ptr + tl.maximum(row, 0)[:, None] * stride_x + coff[None, :],
-                mask=c_mask[None, :] & intra[:, None],
-                other=0.0,
+        # The current row is already in registers and cannot be a cache tap.
+        if k == current:
+            xt = tl.where(intra[:, None], cur.to(tl.float32), 0.0)
+        else:
+            xt = (
+                tl.load(
+                    x_ptr + tl.maximum(row, 0)[:, None] * stride_x + coff[None, :],
+                    mask=c_mask[None, :] & intra[:, None],
+                    other=0.0,
+                )
+                .to(dtype)
+                .to(tl.float32)
             )
-            .to(dtype)
-            .to(tl.float32)
-        )
-        if preloaded is not None:
-            xt += preloaded[k]
-        elif READ_CACHE:
-            xt += _cached_taps(
-                cache_ptr,
-                cache_col,
-                stride_c_blk,
-                stride_c_n,
-                N,
-                c_mask,
-                block_table_ptr,
-                stride_bt,
-                max_blocks,
-                req,
-                src,
-                cached,
-            )
+            if preloaded is not None:
+                xt += preloaded[k]
+            elif READ_CACHE:
+                xt += _cached_taps(
+                    cache_ptr,
+                    cache_col,
+                    stride_c_blk,
+                    stride_c_n,
+                    N,
+                    c_mask,
+                    block_table_ptr,
+                    stride_bt,
+                    max_blocks,
+                    req,
+                    src,
+                    cached,
+                )
         value = xt
         if dyn_ptr is not None:
             w = tl.load(
@@ -247,7 +252,6 @@ def _conv(
         cached0 = _cached_tap(*taps, 3)
         cached1 = _cached_tap(*taps, 2)
         cached2 = _cached_tap(*taps, 1)
-        cached3 = _cached_tap(*taps, 0)
 
     dtype = cache_ptr.dtype.element_ty
     cur = tl.load(x_ptr + toff[:, None] * stride_x + coff[None, :], mask=tc_mask)
@@ -288,7 +292,7 @@ def _conv(
     # Only tiles with a token among the first W - 1 of a request read taps
     # from the cache; SKIP_IDLE_CACHE branches around the others' loads once.
     if CACHE_FIRST:
-        preloaded = (cached0, cached1, cached2, cached3)
+        preloaded = (cached0, cached1, cached2)
         acc = _tap_sum(*tap_args, W, dyn_ptr, stride_dyn, HEAD_DIM, preloaded)
     elif not SKIP_IDLE_CACHE or tile_reads_cache:
         acc = _tap_sum(*tap_args, W, dyn_ptr, stride_dyn, HEAD_DIM, READ_CACHE=True)
