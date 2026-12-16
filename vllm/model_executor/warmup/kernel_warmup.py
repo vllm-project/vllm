@@ -47,10 +47,10 @@ from vllm.model_executor.warmup.replayssm_warmup import (
     replayssm_autotune_warmup,
     replayssm_lifecycle_warmup,
 )
-from vllm.model_executor.warmup.triton_autotune import triton_autotune
 from vllm.model_executor.warmup.rocm_mxfp4_indexer_warmup import (
     rocm_mxfp4_indexer_warmup,
 )
+from vllm.model_executor.warmup.triton_autotune import triton_autotune
 from vllm.model_executor.warmup.watermark_sample_warmup import (
     watermark_sample_warmup,
 )
