@@ -44,8 +44,8 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
-EPLBPolicyOption = Literal["default"]
-DCPCommBackend = Literal["ag_rs", "a2a"]
+EPLBPolicyOption = Literal["default", "lpt_2d"]
+DCPCommBackend = Literal["ag_rs", "a2a", "flashinfer_a2a_fused"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
     "torch_nccl", "torch_gloo", "torch_xccl", "nixl", "pynccl", "symm_mem"
@@ -222,7 +222,10 @@ class EPLBConfig:
 
     policy: EPLBPolicyOption | str | None = None
     """Built-in or platform-defined policy name. None selects the platform default
-    ("default" on built-in platforms). Validated by the platform.
+    ("default" on built-in platforms). Validated by the platform. "lpt_2d"
+    balances the expert load of decode steps and of prefill-carrying steps as
+    two objectives and, once a layer is close to balanced, moves only a few
+    replicas per rearrangement.
     """
 
     communicator: EPLBCommunicatorBackend | str | None = None
@@ -611,6 +614,11 @@ class ParallelConfig:
     - "a2a": All-to-All exchange of partial outputs + LSE, then
       combine with Triton kernel. Reduces NCCL calls from 3 to 2
       per layer for MLA models.
+    - "flashinfer_a2a_fused": FlashInfer's fused A2A exchange + LSE reduce in one
+      kernel. Requires FlashInfer >= 0.7.6, an MLA model, DCP ranks in one
+      NVLink domain, and no PCP. Switches the worker's PyTorch symmetric-memory
+      backend to NCCL. Batches larger than the DCP workspace use the "a2a"
+      combine.
 
     `None` selects the model default, which is "ag_rs" unless the model
     overrides it via [`set_dcp_defaults`][vllm.config.ParallelConfig.set_dcp_defaults].
@@ -828,6 +836,16 @@ class ParallelConfig:
                 f"Got TP={tp}, PCP={pcp}, DCP={dcp}; valid DCP sizes are "
                 f"{sorted({1, pcp, tp * pcp})}."
             )
+
+        if self.dcp_comm_backend == "flashinfer_a2a_fused" and dcp > 1:
+            # Deferred so the FlashInfer import stays off other DCP paths.
+            from vllm.utils.flashinfer import has_flashinfer_dcp_a2a_lse_reduce
+
+            if not (current_platform.is_cuda() and has_flashinfer_dcp_a2a_lse_reduce()):
+                raise ValueError(
+                    "dcp_comm_backend='flashinfer_a2a_fused' requires CUDA and "
+                    "FlashInfer >= 0.7.6."
+                )
 
         return self
 

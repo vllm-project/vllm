@@ -143,9 +143,9 @@ generation.
 
 Watermarking requires speculative decoding to use standard rejection sampling
 and a model-based method (`dflash`, `dspark`, `eagle`, `eagle3`, or `mtp`).
-Parallel drafting is supported only by `dflash` and `dspark`. DFlash drafters
-with a candidate head (`DFlash2DraftModel`, `LiLiCorrDraftModel`) are not
-supported.
+Parallel drafting is supported only by `dflash`, including DFlash2
+(`DFlash2DraftModel`), and `dspark`. LiLiCorr (`LiLiCorrDraftModel`)
+and DSpine (`DSpineDraftModel`) drafters are not supported.
 
 With greedy drafts, which are the default, a draft is accepted only when it
 equals the token that non-speculative watermarked decoding would sample. Every
