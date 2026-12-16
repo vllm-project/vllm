@@ -605,7 +605,8 @@ class GuideLLM(BenchDriver):
             raise RuntimeError(f"Invalid GuideLLM request totals in {json_path}")
 
         def successful(field: str) -> dict:
-            return (metrics.get(field) or {}).get("successful") or {}
+            stats = (metrics.get(field) or {}).get("successful") or {}
+            return {} if stats.get("count") == 0 else stats
 
         def percentile(field: str, p: str) -> float | None:
             return (successful(field).get("percentiles") or {}).get(p)
@@ -623,16 +624,14 @@ class GuideLLM(BenchDriver):
             "ttft_p50": percentile("time_to_first_token_ms", "p50"),
             "ttft_p95": percentile("time_to_first_token_ms", "p95"),
             "ttft_p99": percentile("time_to_first_token_ms", "p99"),
+            "itl_mean": successful("inter_token_latency_ms").get("mean"),
+            "itl_p50": percentile("inter_token_latency_ms", "p50"),
+            "itl_p95": percentile("inter_token_latency_ms", "p95"),
+            "itl_p99": percentile("inter_token_latency_ms", "p99"),
         }
-        # GuideLLM reports zero-valued statistics for empty ITL distributions.
-        itl = successful("inter_token_latency_ms")
-        if itl and itl.get("count") != 0:
-            result["itl_mean"] = itl.get("mean")
-            for p in ("p50", "p95", "p99"):
-                result[f"itl_{p}"] = percentile("inter_token_latency_ms", p)
         benchmark.pop("requests", None)
         json_path.write_text(json.dumps(report, indent=2))
-        return {k: v for k, v in result.items() if v is not None}
+        return result
 
 
 def compare(
@@ -645,6 +644,22 @@ def compare(
         data = json.loads((d / "results.json").read_text())
         runs = {r["name"]: r for r in data["results"]}
         return data, runs
+
+    def load_budget(session: Path, data: dict, run: dict) -> int | str | None:
+        path = run.get("config_path")
+        if not path:
+            # Older sessions recorded a single budget in results.json.
+            return data.get("sync_load_budget_bytes")
+        try:
+            config = (session / path).resolve()
+            if not config.is_relative_to(session.resolve()):
+                return "unavailable"
+            extra = json.loads(config.read_text())["kv_connector_extra_config"]
+            if not isinstance(extra, dict):
+                return "unavailable"
+            return extra.get("sync_load_budget_bytes")
+        except (OSError, ValueError, KeyError, TypeError):
+            return "unavailable"
 
     def counters(run: dict) -> dict:
         return {
@@ -665,20 +680,18 @@ def compare(
     data_a, a = load(session_a)
     data_b, b = load(session_b)
     names = sorted(a.keys() & b.keys())
-    show_budget = (
-        "sync_load_budget_bytes" in data_a or "sync_load_budget_bytes" in data_b
-    )
     sessions = (("A", session_a, data_a, a), ("B", session_b, data_b, b))
     for label, session, data, runs in sessions:
         print(f"{label} = {session.name}")
         print(f"  Mode: {data['mode']}")
-        if show_budget:
-            budget = data.get("sync_load_budget_bytes", "unspecified")
-            print(f"  sync_load_budget_bytes: {budget}")
         print(f"  Scenarios: {', '.join(sorted(runs)) or 'None'}")
     for name in names:
         print(f"\n{name}")
-        if show_budget:
+        budgets = {
+            label: load_budget(session, data, runs[name])
+            for label, session, data, runs in sessions
+        }
+        if any(value is not None for value in budgets.values()):
             for label, _, data, runs in sessions:
                 if data["mode"] == "gpu":
                     continue
@@ -692,11 +705,12 @@ def compare(
                 print(
                     f"  {label}: {run.get('status', 'unknown')}, KV load bytes: {total}"
                 )
+                budget = budgets[label]
+                value = budget if budget is not None else "unspecified"
+                print(f"    sync_load_budget_bytes: {value}")
         print(f"{'source':<8}  {'A':>14}  {'B':>14}  {'change':>9}  metric")
         for metric in METRICS:
             va, vb = a[name].get(metric), b[name].get(metric)
-            if metric.startswith("itl_") and va is None and vb is None:
-                continue
             baseline = float(va) if va is not None else None
             candidate = float(vb) if vb is not None else None
             change = "n/a"

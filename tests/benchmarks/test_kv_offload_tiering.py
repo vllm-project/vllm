@@ -21,7 +21,9 @@ def test_tiering_itl(tmp_path, capsys):
         report.write_text(json.dumps({"benchmarks": [{"metrics": metrics}]}))
         return driver._parse_report(report)
 
-    assert not any(key.startswith("itl_") for key in parse())
+    empty = parse()
+    assert empty["itl_mean"] is None
+    assert empty["itl_p95"] is None
     sessions = []
     for name, p95 in (("a", 10), ("b", 12)):
         itl.update(count=100, mean=8, percentiles={"p50": 7, "p95": p95, "p99": 15})
@@ -43,4 +45,26 @@ def test_tiering_itl(tmp_path, capsys):
     assert any(
         row.split() == ["GuideLLM", "10.00", "12.00", "+20.00%", "itl_p95"]
         for row in rows
+    )
+
+
+def test_compare_tiering_configs(tmp_path, capsys):
+    """Resolve each budget relative to its session, including an explicit zero."""
+    for label, budget in (("a", 0), ("b", 1024)):
+        session = tmp_path / label
+        session.mkdir()
+        config = {"kv_connector_extra_config": {"sync_load_budget_bytes": budget}}
+        (session / "config.json").write_text(json.dumps(config))
+        run = {"name": "mixed", "config_path": "config.json"}
+        (session / "results.json").write_text(
+            json.dumps({"mode": "cpu", "results": [run]})
+        )
+
+    compare(tmp_path / "a", tmp_path / "b")
+    output = capsys.readouterr().out
+    assert "sync_load_budget_bytes: 0" in output
+    assert "sync_load_budget_bytes: 1024" in output
+    assert any(
+        row.split() == ["GuideLLM", "None", "None", "n/a", "itl_p95"]
+        for row in output.splitlines()
     )
