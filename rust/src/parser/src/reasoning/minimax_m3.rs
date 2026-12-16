@@ -104,7 +104,7 @@ impl ReasoningParser for MiniMaxM3ReasoningParser {
 
     fn finish(&mut self) -> Result<ReasoningDelta> {
         let mut delta = ReasoningDelta::default();
-        if !self.leading_end_buffer.is_empty() {
+        if !self.leading_end_buffer.is_fully_empty() {
             let pending = self.leading_end_buffer.take();
             self.at_response_start = false;
             append_delta(&mut delta, self.inner.push(pending));

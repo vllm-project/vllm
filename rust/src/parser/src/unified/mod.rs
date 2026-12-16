@@ -80,7 +80,7 @@ impl UnifiedParserOutput {
     /// A piece with empty text but non-empty attributions (zero-width tokens
     /// only) is still kept: the tokens count as reasoning.
     pub fn push_reasoning(&mut self, delta: DecodedText) {
-        if delta.is_empty() {
+        if delta.is_fully_empty() {
             return;
         }
         if let Some(UnifiedParserEvent::Reasoning(last_text)) = self.events.last_mut() {

@@ -78,7 +78,10 @@ impl DecodedText {
     }
 
     /// Return true when both the text and the attributions are empty.
-    pub fn is_empty(&self) -> bool {
+    ///
+    /// A piece that holds only zero-width tokens has no text and is not fully
+    /// empty; test `text.is_empty()` to ask whether there is text.
+    pub fn is_fully_empty(&self) -> bool {
         self.text.is_empty() && self.attributions.is_empty()
     }
 
@@ -182,7 +185,7 @@ impl DecodedText {
 
     /// Append another decoded fragment, rebasing its token anchors.
     pub fn append(&mut self, other: Self) {
-        if self.is_empty() {
+        if self.is_fully_empty() {
             *self = other;
             return;
         }
