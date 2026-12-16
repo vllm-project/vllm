@@ -50,6 +50,12 @@ def ag_gemm(
     num_tokens: int,
     fused: bool,
 ) -> torch.Tensor:
+    if fused and linear.weight.dtype == torch.float8_e4m3fn:
+        from .fp8_sequence_parallel import fp8_ag_gemm
+
+        output = fp8_ag_gemm(linear, x, num_tokens)
+        if output is not None:
+            return output
     if fused and can_sp_all_gather_matmul(x, linear.weight):
         output = sp_all_gather_matmul(x, linear.weight)[:num_tokens]
         if linear.bias is not None and not linear.skip_bias_add:
@@ -61,6 +67,12 @@ def ag_gemm(
 
 def gemm_rs(linear: RowParallelLinear, x: torch.Tensor, fused: bool) -> torch.Tensor:
     weight = linear.weight
+    if fused and weight.dtype == torch.float8_e4m3fn:
+        from .fp8_sequence_parallel import fp8_gemm_rs
+
+        result = fp8_gemm_rs(linear, x)
+        if result is not None:
+            return result
     if (
         fused
         and x.dtype == weight.dtype == torch.bfloat16
@@ -89,18 +101,23 @@ def gemm_rs(linear: RowParallelLinear, x: torch.Tensor, fused: bool) -> torch.Te
 def _use_residual_sequence_parallel(vllm_config: VllmConfig) -> bool:
     """Whether dense Qwen3.5 may shard its residual stream; other setups run
     plain TP."""
+    if envs.VLLM_RESIDUAL_SP_MIN_TOKENS <= 0:
+        return False
+    if vllm_config.quant_config is not None:
+        from .fp8_sequence_parallel import supports_fp8_sp
+
+        if not supports_fp8_sp(vllm_config.quant_config):
+            return False
     parallel_config = vllm_config.parallel_config
     compilation_config = vllm_config.compilation_config
     speculative_config = vllm_config.speculative_config
     return (
-        envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
-        and parallel_config.tensor_parallel_size > 1
+        parallel_config.tensor_parallel_size > 1
         and parallel_config.pipeline_parallel_size == 1
         and parallel_config.prefill_context_parallel_size == 1
         and parallel_config.decode_context_parallel_size == 1
         and vllm_config.model_config.hf_text_config.model_type == "qwen3_5_text"
         and vllm_config.model_config.dtype == torch.bfloat16
-        and vllm_config.quant_config is None
         and compilation_config.mode == CompilationMode.NONE
         and not parallel_config.use_ubatching
         # LoRA wrappers do not use the explicit SP projections.
