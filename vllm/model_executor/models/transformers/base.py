@@ -1113,7 +1113,7 @@ class Base(
             module = self.get_submodule(fused.rpartition(".")[0])
         except AttributeError:
             return None
-        # A LoRA layer wraps it after the first load (e.g. reloading weights)
+        # A LoRA layer wraps it when adapters load (`lora_split_rows`)
         if isinstance(module, BaseLayerWithLoRA):
             module = module.base_layer
         return module, shard_id
