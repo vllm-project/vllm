@@ -2315,6 +2315,10 @@ class VllmConfig:
                     "deepep_low_latency",
                     "deepep_high_throughput",
                     "nixl_ep",
+                    # MoonEP's prepare/finalize run its collectives on the
+                    # comm stream and give each microbatch its own prefetch
+                    # slots under DBO.
+                    "moonep",
                 ]
             assert a2a_backend in supported_backends, (
                 "Microbatching currently only supports the "

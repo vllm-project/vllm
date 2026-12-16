@@ -19,11 +19,12 @@ skipped by the grouped GEMM.
 
 Weight layout: MoonEP's `prefetch_weight` takes each projection as its own
 contiguous tensor, so gate and up are separate tensors rather than vLLM's
-interleaved `[E, 2I, H]` `w13`. The modular kernel passes `w1`/`w2`
-from the layer (`w1` is the gate compute view); the full
-`MoonEPExpertWeights` is picked up from the layer in
+interleaved `[E, 2I, H]` `w13`. The layer's `w13_weight`/`w2_weight` are
+the gate/down views of prefetch slot set 0; the per-slot-set
+`MoonEPExpertWeights` are picked up from the layer in
 `process_weights_after_loading` and shared with
-`MoonEPPrepareAndFinalize` via `post_init_setup`.
+`MoonEPPrepareAndFinalize` via `post_init_setup`. `apply` reads the
+calling microbatch's slot set, so it ignores the `w1`/`w2` it is passed.
 """
 
 import torch
@@ -34,6 +35,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
+)
+from vllm.model_executor.layers.fused_moe.prepare_finalize.moonep import (
+    MoonEPExpertWeights,
+    select_slot_set,
 )
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
@@ -84,10 +89,10 @@ class MoonEPExperts(mk.FusedMoEExpertsModular):
                 "MoonEPExperts implements plain silu(gate) * up only; SwiGLU "
                 "variants with alpha/beta/clamp parameters are not supported"
             )
-        self._expert_weights = None
+        self._expert_weights: tuple[MoonEPExpertWeights, ...] | None = None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        # The gate/up/down compute views built by
+        # The per-slot-set gate/up/down compute views built by
         # convert_to_unquantized_kernel_format; MoonEPPrepareAndFinalize
         # reads them from here (post_init_setup) for weight prefetch.
         weights = getattr(layer, "_moonep_expert_weights", None)
@@ -98,7 +103,7 @@ class MoonEPExperts(mk.FusedMoEExpertsModular):
         self._expert_weights = weights
 
     @property
-    def expert_weights(self):
+    def expert_weights(self) -> tuple[MoonEPExpertWeights, ...] | None:
         return self._expert_weights
 
     @staticmethod
@@ -194,6 +199,9 @@ class MoonEPExperts(mk.FusedMoEExpertsModular):
             "process_weights_after_loading() not called"
         )
         assert expert_tokens_meta is not None
+        # The slot set prepare() just prefetched this microbatch's
+        # redundant experts into.
+        weights = select_slot_set(self._expert_weights)
         # MoonEPPrepareAndFinalize returns route weights in NvS order as the
         # dispatched topk_weights, and per-row segment lengths as
         # expert_tokens_meta.
@@ -203,10 +211,10 @@ class MoonEPExperts(mk.FusedMoEExpertsModular):
             expert_tokens_meta.expert_num_tokens, dim=0, dtype=torch.int32
         )
 
-        assert cu_seqlens.numel() == w1.size(0)
+        assert cu_seqlens.numel() == weights.gate.size(0)
 
-        gate = moonep_grouped_gemm(hidden_states, w1, cu_seqlens)
-        up = moonep_grouped_gemm(hidden_states, self._expert_weights.up, cu_seqlens)
+        gate = moonep_grouped_gemm(hidden_states, weights.gate, cu_seqlens)
+        up = moonep_grouped_gemm(hidden_states, weights.up, cu_seqlens)
         act = torch.nn.functional.silu(gate)
         act.mul_(up)
         if not apply_router_weight_on_input:
@@ -214,4 +222,4 @@ class MoonEPExperts(mk.FusedMoEExpertsModular):
             # applied to the activations by prepare(), before dispatch.
             act.mul_(route_weights_nvs.to(act.dtype).unsqueeze(-1))
         # Padding rows past the last segment come out zero-filled.
-        output.copy_(moonep_grouped_gemm(act, w2, cu_seqlens))
+        output.copy_(moonep_grouped_gemm(act, weights.down, cu_seqlens))

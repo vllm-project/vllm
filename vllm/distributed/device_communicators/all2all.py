@@ -1336,9 +1336,16 @@ class MoonEPAll2AllManager(All2AllManagerBase):
         super().__init__(cpu_group, tcp_store_group)
         self._device_group = device_group
         self.handle_cache = Cache()
-        # Process-global prefetch slots shared by every MoE layer; the
-        # layers place their expert weights through it at load time.
-        self.expert_weight_pools = MoonEPExpertWeightPools(self._group)
+        # Process-global prefetch slots shared by every MoE layer, one slot
+        # set per microbatch; the layers place their expert weights through
+        # it at load time.
+        parallel_config = get_current_vllm_config().parallel_config
+        self.expert_weight_pools = MoonEPExpertWeightPools(
+            self._group,
+            num_slot_sets=(
+                parallel_config.num_ubatches if parallel_config.use_ubatching else 1
+            ),
+        )
 
     @property
     def _group(self):

@@ -458,7 +458,9 @@ def convert_to_unquantized_kernel_format(
             w13_weight, w2_weight
         )
         layer._moonep_expert_weights = weights
-        return weights.gate, weights.down
+        # One set of views per microbatch; the layer parameters only carry
+        # the shapes, so slot set 0 stands in for all of them.
+        return weights[0].gate, weights[0].down
 
     if unquantized_backend == UnquantizedMoeBackend.AITER:
         _zero_intermediate_padding(moe_config, w13_weight, w2_weight)

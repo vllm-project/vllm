@@ -31,6 +31,8 @@ Limitations:
 """
 
 import os
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Any, NamedTuple
 
 import torch
@@ -43,6 +45,13 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
+from vllm.model_executor.layers.fused_moe.utils import count_expert_num_tokens
+from vllm.v1.worker.ubatching import (
+    dbo_current_ubatch_id,
+    dbo_enabled,
+    dbo_switch_to_compute_sync,
+    dbo_yield_and_switch_from_compute_to_comm,
+)
 
 MOONEP_DEFAULT_TOKEN_PADDING = 128
 MOONEP_DEFAULT_NUM_SMS = 32
@@ -51,14 +60,17 @@ MOONEP_WEIGHT_TILE = 128
 
 
 class MoonEPExpertWeights(NamedTuple):
-    """One MoE layer's expert weights in MoonEP's compute layout.
+    """One MoE layer's expert weights in MoonEP's compute layout, for one
+    prefetch slot set.
 
     `gate`/`up`/`down` are contiguous `[2 * epn, ...]` compute views:
     rows `[0, epn)` are this rank's own experts (global ids
-    `[ep_rank * epn, (ep_rank + 1) * epn)`), rows `[epn, 2 * epn)` alias
-    this rank's slice of the process-global prefetch pool, filled by
-    `Buffer.prefetch_weight`. `*_prefetch_buffer` are the `[R, epn, ...]`
-    all-rank pool views that `prefetch_weight` writes through.
+    `[ep_rank * epn, (ep_rank + 1) * epn)`, the same physical memory in
+    every slot set), rows `[epn, 2 * epn)` alias this rank's slice of the
+    slot set's process-global prefetch pool, filled by
+    `Buffer.prefetch_weight`. `*_prefetch_buffer` are the slot set's
+    `[R, epn, ...]` all-rank pool views that `prefetch_weight` writes
+    through.
 
     The prefetch slots never need re-zeroing between calls: the planner
     marks unused slots with `-1` in `plan.experts_to_copy` (skipped by
@@ -210,7 +222,7 @@ class MoonEPExpertWeightPools:
     One instance per EP group (owned by the MoonEP all2all manager). The
     pools are created collectively on first use and shared by every MoE
     layer, so the extra memory is `epn` expert weights per projection per
-    rank in total, not per layer.
+    rank per slot set in total, not per layer.
 
     Why the local experts live in CUDA VMM allocations rather than
     `torch.empty`: the expert GEMM addresses weights by row in one
@@ -234,15 +246,15 @@ class MoonEPExpertWeightPools:
       prefetch halves would remove the need for VMM-backed local weights;
       that is the tuned grouped GEMM item of RFC #52095.
 
-    Single-inflight invariant: every same-shaped layer's prefetch rows
-    `[epn, 2 * epn)` alias the same physical slots, so layer N+1's
-    `prefetch_weight` must not start before layer N's expert GEMMs have
-    finished reading them. The current path holds this trivially:
-    `MoonEPPrepareAndFinalize` is synchronous (`supports_async` is
-    False) and prefetch runs on the main stream right before the compute
-    that consumes it. Enabling MoonEP's async prefetch / DBO requires
-    per-inflight-layer (double-buffered) pools or explicit cross-layer
-    events; see `check_synchronous_use`.
+    Slot sets: same-shaped layers share a slot set's physical prefetch
+    rows, so at most one prefetch may be in flight per slot set. Under DBO
+    one microbatch's prefetch overlaps the other's expert GEMMs, so each
+    microbatch gets its own slot set (see `select_slot_set`). Within a slot
+    set, a peer's next-layer prefetch cannot overwrite rows this rank still
+    reads: it first passes the barriers of the next dispatch, which this
+    rank reaches only after its combine, queued behind the GEMM. That
+    needs MoonEP on the calling stream (`async_finish=False`) with its
+    barriers on (`inter_rank_sync=True`).
 
     Relies on MoonEP's VMM primitives (`moonep._C.nvl_dist_alloc` /
     `nvl_dist_map`) and two private helpers in `moonep.buffer`
@@ -255,30 +267,26 @@ class MoonEPExpertWeightPools:
     makes the `[2 * epn]` view contiguous.
     """
 
-    def __init__(self, group: dist.ProcessGroup | None):
+    def __init__(self, group: dist.ProcessGroup | None, num_slot_sets: int = 1):
+        if num_slot_sets < 1:
+            raise ValueError(f"num_slot_sets must be at least 1, got {num_slot_sets}")
         self.group = group
-        self._pools: dict[tuple[str, tuple[int, ...], torch.dtype], Any] = {}
+        self.num_slot_sets = num_slot_sets
+        self._pools: dict[tuple[str, tuple[int, ...], torch.dtype, int], Any] = {}
         self._use_fabric: bool | None = None
-
-    @staticmethod
-    def check_synchronous_use(prepare_finalize: mk.FusedMoEPrepareAndFinalize):
-        # A hard check rather than assert: violating this corrupts expert
-        # weights silently, and assert is stripped under python -O.
-        if prepare_finalize.supports_async():
-            raise RuntimeError(
-                "MoonEPExpertWeightPools shares one prefetch pool across layers; "
-                "async prefetch requires per-inflight-layer pools or explicit "
-                "cross-layer events"
-            )
 
     def build_expert_weights(
         self, w13_local: torch.Tensor, w2_local: torch.Tensor
-    ) -> MoonEPExpertWeights:
+    ) -> tuple[MoonEPExpertWeights, ...]:
         """Place a layer's local experts into MoonEP's compute layout.
 
         Args:
             w13_local: `[epn, 2I, H]` BF16, gate rows first.
             w2_local: `[epn, H, I]` BF16.
+
+        Returns:
+            One `MoonEPExpertWeights` per slot set. The local rows of all
+            of them share one physical copy of the weights.
 
         """
         epn, intermediate_size = _validate_local_expert_weights(w13_local, w2_local)
@@ -286,18 +294,23 @@ class MoonEPExpertWeightPools:
         gate_local = w13_local[:, :intermediate_size, :]
         up_local = w13_local[:, intermediate_size:, :]
 
-        gate, gate_prefetch = self._place_local_experts("gate", gate_local)
-        up, up_prefetch = self._place_local_experts("up", up_local)
-        down, down_prefetch = self._place_local_experts("down", w2_local)
+        gates = self._place_local_experts("gate", gate_local)
+        ups = self._place_local_experts("up", up_local)
+        downs = self._place_local_experts("down", w2_local)
 
-        return MoonEPExpertWeights(
-            gate=gate,
-            up=up,
-            down=down,
-            gate_prefetch_buffer=gate_prefetch,
-            up_prefetch_buffer=up_prefetch,
-            down_prefetch_buffer=down_prefetch,
-            num_local_experts=epn,
+        return tuple(
+            MoonEPExpertWeights(
+                gate=gate,
+                up=up,
+                down=down,
+                gate_prefetch_buffer=gate_prefetch,
+                up_prefetch_buffer=up_prefetch,
+                down_prefetch_buffer=down_prefetch,
+                num_local_experts=epn,
+            )
+            for (gate, gate_prefetch), (up, up_prefetch), (down, down_prefetch) in zip(
+                gates, ups, downs, strict=True
+            )
         )
 
     def close(self) -> None:
@@ -307,42 +320,56 @@ class MoonEPExpertWeightPools:
 
     def _place_local_experts(
         self, projection: str, local_weight: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Copy `local_weight` `[epn, ...]` into a VMM chunk mapped right in
-        front of this rank's prefetch slots.
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Copy `local_weight` `[epn, ...]` into one VMM chunk and map it
+        right in front of this rank's prefetch slots of every slot set.
 
         Returns:
-            The `[2 * epn, ...]` compute view (local rows, then the
-            prefetch slots) and the `[R, epn, ...]` all-rank prefetch view.
+            Per slot set, the `[2 * epn, ...]` compute view (local rows,
+            then the slot set's prefetch slots) and the slot set's
+            `[R, epn, ...]` all-rank prefetch view.
 
         """
         epn = local_weight.size(0)
         expert_shape = tuple(local_weight.shape[1:])
-        pool = self._get_or_create_prefetch_pool(
-            projection, expert_shape, epn, local_weight.dtype
-        )
+        pools = [
+            self._get_or_create_prefetch_pool(
+                projection, expert_shape, epn, local_weight.dtype, slot_set
+            )
+            for slot_set in range(self.num_slot_sets)
+        ]
+        # All slot sets of a projection have the same chunk shape.
+        chunk_shape = pools[0].chunk_shape
+        use_fabric = pools[0].use_fabric
 
         local_chunk, local_chunk_shareable = _allocate_vmm_chunk(
-            pool.chunk_shape, local_weight.dtype, pool.use_fabric
+            chunk_shape, local_weight.dtype, use_fabric
         )
         try:
-            both_chunks = pool.map_local_chunk_before_prefetch_slots(
-                local_chunk_shareable
-            )
+            # In fd mode the handle must stay open until every slot set has
+            # mapped the chunk.
+            both_chunks = [
+                pool.map_local_chunk_before_prefetch_slots(local_chunk_shareable)
+                for pool in pools
+            ]
         finally:
-            if not pool.use_fabric:
+            if not use_fabric:
                 os.close(int(local_chunk_shareable.item()))
-        # The compute-view mapping now keeps the physical chunk alive, so the
+        # The compute-view mappings now keep the physical chunk alive, so the
         # allocation's own mapping can go.
         del local_chunk
 
         # Local weights occupy the end of their (padded) chunk so that they
         # abut the prefetch payload at the start of the pool chunk.
-        padded_epn = pool.chunk_shape[0]
-        compute_view = both_chunks[padded_epn - epn : padded_epn + epn]
-        compute_view[:epn].copy_(local_weight)
+        padded_epn = chunk_shape[0]
+        compute_views = [m[padded_epn - epn : padded_epn + epn] for m in both_chunks]
+        # One copy: every slot set's local rows map the same physical chunk.
+        compute_views[0][:epn].copy_(local_weight)
 
-        return compute_view, pool.all_rank_view
+        return [
+            (view, pool.all_rank_view)
+            for view, pool in zip(compute_views, pools, strict=True)
+        ]
 
     def _get_or_create_prefetch_pool(
         self,
@@ -350,8 +377,9 @@ class MoonEPExpertWeightPools:
         expert_shape: tuple[int, ...],
         epn: int,
         dtype: torch.dtype,
+        slot_set: int,
     ) -> _MoonEPPrefetchPool:
-        key = (projection, (epn, *expert_shape), dtype)
+        key = (projection, (epn, *expert_shape), dtype, slot_set)
         pool = self._pools.get(key)
         if pool is not None:
             return pool
@@ -418,6 +446,36 @@ def _allocate_vmm_chunk(
     return chunk, shareable
 
 
+def select_slot_set(
+    weights: tuple[MoonEPExpertWeights, ...],
+) -> MoonEPExpertWeights:
+    """Return the calling microbatch's slot set of a layer's expert weights."""
+    ubatch_id = dbo_current_ubatch_id()
+    # A hard check rather than assert: two microbatches sharing a slot set
+    # corrupt expert weights silently, and assert is stripped under -O.
+    if ubatch_id >= len(weights):
+        raise RuntimeError(
+            f"MoonEP microbatch {ubatch_id} has no prefetch slot set: the "
+            f"expert weights were placed with {len(weights)} slot set(s), "
+            "but MoonEPExpertWeightPools needs one per microbatch."
+        )
+    return weights[ubatch_id]
+
+
+class _DispatchState(NamedTuple):
+    """What a microbatch's finalize needs from its prepare.
+
+    Also keeps `cu_seqlens` alive until finalize: under DBO it comes from
+    the comm stream and is read on the compute stream, so freed in prepare
+    it could be reused by the other microbatch's dispatch under the read.
+    """
+
+    buffer: Any
+    plan: Any
+    cu_seqlens: torch.Tensor
+    num_tokens: int
+
+
 MOONEP_MIN_DISPATCH_TOKENS = 128
 
 
@@ -472,6 +530,12 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     experts, and stashes the `plan` for `finalize` (the same pattern
     DeepEP-HT uses for its handle). Downstream expert compute must consume
     the expert-grouped `[NvS, H]` layout via `cu_seqlens`.
+
+    Under DBO the collectives run on the comm stream (`_comm_region`) and
+    each microbatch has its own dispatch state and prefetch slot set. The
+    microbatches may share a `moonep.Buffer`: every MoonEP call runs on
+    that one stream in the same order on all ranks, behind MoonEP's
+    barriers, and with zero-copy off no tensor aliases the Buffer.
     """
 
     def __init__(
@@ -480,7 +544,7 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         max_tokens_per_rank: int,
         num_dispatchers: int,
         num_global_experts: int,
-        expert_weights: MoonEPExpertWeights | None = None,
+        expert_weights: tuple[MoonEPExpertWeights, ...] | None = None,
     ):
         super().__init__()
         self.buffer_pool = buffer_pool
@@ -490,11 +554,8 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self.expert_weights = expert_weights
         self._fused_experts: Any = None
 
-        # dispatch state consumed by finalize (and the expert runner)
-        self._plan: Any = None
-        self._cu_seqlens: torch.Tensor | None = None
-        self._num_tokens: int = 0
-        self._buffer: Any = None  # the pool buffer used by the current step
+        # Dispatch state consumed by finalize, per microbatch id.
+        self._states: dict[int, _DispatchState] = {}
 
     def post_init_setup(self, fused_experts: mk.FusedMoEExperts) -> None:
         # The expert weights are attached to the experts by their
@@ -502,11 +563,9 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # reference and resolve them lazily in prepare().
         self._fused_experts = fused_experts
 
-    def _resolve_expert_weights(self) -> MoonEPExpertWeights:
+    def _resolve_expert_weights(self) -> tuple[MoonEPExpertWeights, ...]:
         if self.expert_weights is None and self._fused_experts is not None:
-            weights = getattr(self._fused_experts, "expert_weights", None)
-            if isinstance(weights, MoonEPExpertWeights):
-                self.expert_weights = weights
+            self.expert_weights = getattr(self._fused_experts, "expert_weights", None)
         # Redundant experts' weights must be in the prefetch slots before
         # the expert compute reads them; skipping prefetch silently corrupts
         # output.
@@ -516,11 +575,15 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
         return self.expert_weights
 
+    def _current_state(self) -> _DispatchState:
+        state = self._states.get(dbo_current_ubatch_id())
+        assert state is not None, "prepare() has not been called"
+        return state
+
     @property
     def num_dispatched_slots(self) -> int:
-        """`NvS` of the buffer selected by the current step's prepare()."""
-        assert self._buffer is not None, "prepare() has not been called"
-        return int(self._buffer._ctx["NvS"])
+        """`NvS` of the buffer selected by this microbatch's prepare()."""
+        return int(self._current_state().buffer._ctx["NvS"])
 
     def num_dispatchers(self) -> int:
         return self.num_dispatchers_
@@ -542,15 +605,37 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def supports_async(self) -> bool:
         return False
 
+    def supports_dbo(self) -> bool:
+        # prepare()/finalize() hand their collectives to the comm stream
+        # themselves (see _comm_region) and keep per-microbatch state and
+        # prefetch slots, so the synchronous path is DBO-safe.
+        return True
+
+    @contextmanager
+    def _comm_region(self) -> Generator[None]:
+        """Scope the MoonEP collectives run in.
+
+        Without DBO they run on the calling stream. Under DBO they run on
+        the comm stream while the other microbatch computes, and the
+        compute stream waits for them on exit. MoonEP is eager-only, so
+        there is no graph-capture case.
+        """
+        if not dbo_enabled():
+            yield
+            return
+        dbo_yield_and_switch_from_compute_to_comm()
+        try:
+            yield
+        finally:
+            dbo_switch_to_compute_sync()
+
     @property
     def cu_seqlens(self) -> torch.Tensor:
-        assert self._cu_seqlens is not None, "prepare() has not been called"
-        return self._cu_seqlens
+        return self._current_state().cu_seqlens
 
     @property
     def plan(self) -> Any:
-        assert self._plan is not None, "prepare() has not been called"
-        return self._plan
+        return self._current_state().plan
 
     def _pad_to_capacity(
         self,
@@ -573,10 +658,8 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # with zero route weight — the same convention as the capacity
         # padding rows below. Wasted compute, never wrong output.
         invalid = topk_ids < 0
-        topk_ids = torch.where(invalid, torch.zeros_like(topk_ids), topk_ids)
-        topk_weights = torch.where(
-            invalid, torch.zeros_like(topk_weights), topk_weights
-        ).contiguous()
+        topk_ids = torch.where(invalid, 0, topk_ids)
+        topk_weights = torch.where(invalid, 0.0, topk_weights).contiguous()
         topk_ids = topk_ids.contiguous()
         if num_tokens == capacity:
             return a1, topk_ids, topk_weights, num_tokens
@@ -604,9 +687,11 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         if quant_config.quant_dtype is not None:
             raise NotImplementedError("MoonEP does not support quantized dispatch.")
         assert num_experts == self.num_global_experts
-        assert self._plan is None, (
+        ubatch_id = dbo_current_ubatch_id()
+        assert ubatch_id not in self._states, (
             "MoonEPPrepareAndFinalize.prepare() called again before finalize()"
         )
+        weights = select_slot_set(self._resolve_expert_weights())
         if apply_router_weight_on_input:
             assert topk_ids.size(1) == 1, (
                 "apply_router_weight_on_input requires top-1 routing"
@@ -623,33 +708,34 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             dp_meta = None
         if dp_meta is not None:
             num_tokens = int(dp_meta.num_tokens_across_dp_cpu.max())
-        capacity, self._buffer = self.buffer_pool.get(num_tokens)
+        capacity, buffer = self.buffer_pool.get(num_tokens)
 
-        a1, topk_ids, topk_weights, self._num_tokens = self._pad_to_capacity(
+        a1, topk_ids, topk_weights, num_real_tokens = self._pad_to_capacity(
             a1, topk_ids, topk_weights, capacity
         )
-        tokens_per_expert = torch.bincount(
-            topk_ids.reshape(-1).to(dtype=torch.int64),
-            minlength=num_experts,
-        ).to(dtype=torch.int32)
-
-        hidden_nvsh, route_weights_nvs, cu_seqlens, plan = self._buffer.dispatch(
-            a1,
-            topk_weights,
-            topk_ids,
-            tokens_per_expert,
+        # Count global IDs on device before MoonEP replans the expert placement.
+        tokens_per_expert = count_expert_num_tokens(
+            topk_ids, num_experts, expert_map=None
         )
-        self._plan = plan
-        self._cu_seqlens = cu_seqlens
 
-        # Synchronous on purpose: the prefetch slots are shared by every
-        # layer (see MoonEPExpertWeightPools), so this must complete on the
-        # main stream before the expert GEMMs and before the next layer's
-        # prefetch. Do not switch to async_finish=True without giving each
-        # in-flight layer its own slots.
-        MoonEPExpertWeightPools.check_synchronous_use(self)
-        self._buffer.prefetch_weight(
-            plan=plan, **self._resolve_expert_weights().prefetch_kwargs()
+        # MoonEP's defaults, spelled out because the slot-set and
+        # shared-Buffer reasoning above depends on them.
+        with self._comm_region():
+            hidden_nvsh, route_weights_nvs, cu_seqlens, plan = buffer.dispatch(
+                a1,
+                topk_weights,
+                topk_ids,
+                tokens_per_expert,
+                async_finish=False,
+                inter_rank_sync=True,
+                zero_copy=False,
+                router_weights_zero_copy=False,
+            )
+            buffer.prefetch_weight(
+                plan=plan, async_finish=False, **weights.prefetch_kwargs()
+            )
+        self._states[ubatch_id] = _DispatchState(
+            buffer, plan, cu_seqlens, num_real_tokens
         )
 
         # Segment sizes per [2 * epn] weight row. NOTE: NvS rows are
@@ -681,11 +767,20 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             "MoonEP requires TopKWeightAndReduceNoOP, got "
             f"{type(weight_and_reduce_impl).__name__}"
         )
-        combined, _, _ = self._buffer.combine(
-            plan=self.plan,
-            hidden_nvsh=fused_expert_output,
-            route_weights_nvs=None,
-        )
-        output.copy_(combined[: self._num_tokens])
-        self._plan = None
-        self._cu_seqlens = None
+        state = self._states.pop(dbo_current_ubatch_id())
+        # Same flags as in prepare(); the experts applied the route weights.
+        with self._comm_region():
+            combined, _, _ = state.buffer.combine(
+                plan=state.plan,
+                hidden_nvsh=fused_expert_output,
+                route_weights_nvs=None,
+                async_finish=False,
+                inter_rank_sync=True,
+                zero_copy=False,
+                router_weights_zero_copy=False,
+            )
+        output.copy_(combined[: state.num_tokens])
+        if dbo_enabled():
+            # Allocated on the comm stream, read here on the compute stream:
+            # the other microbatch's combine is not ordered after this copy.
+            combined.record_stream(torch.cuda.current_stream())
