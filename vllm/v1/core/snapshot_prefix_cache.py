@@ -619,11 +619,12 @@ class SnapshotIndex:
         end = position // bs
         if end > len(tables[gid]):
             return None
-        window = list(tables[gid][start:end])
+        table = tables[gid]
+        window = None
         # Check the last block first: when a window is missing, it is usually
         # the last block that is missing, so the probe stops after one check.
         for i in reversed(range(start, end)):
-            block = window[i - start]
+            block = table[i]
             key = make_block_hash_with_group_id(
                 self._key(request.block_hashes, (i + 1) * bs), gid
             )
@@ -631,8 +632,10 @@ class SnapshotIndex:
                 continue
             if block.block_hash is not None or (copy := self._owned_copy(key)) is None:
                 return None
+            if window is None:
+                window = list(table[start:end])
             window[i - start] = copy
-        return window
+        return window if window is not None else list(table[start:end])
 
     def _windows_at(
         self,
