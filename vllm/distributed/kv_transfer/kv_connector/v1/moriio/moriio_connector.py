@@ -804,20 +804,14 @@ class MoRIIOConnectorScheduler:
         # blocks below N - reach, while the recomputed token N - 1 still
         # attends to N - sliding_window: without extra retained tokens, one
         # position the decoder would read from the null block. Both peers cut
-        # the transfer at N - 1 (_write_prompt_tokens). Set
-        # "write_swa_backoff": false in kv_connector_extra_config, on both
-        # peers alike, to turn it off.
+        # the transfer at N - 1 (_write_prompt_tokens). There is no switch for
+        # it: it follows from the mode and the KV cache groups alone, so the
+        # two peers cannot disagree on where the transfer ends.
         self._write_load_backoff = int(
             self.mode == MoRIIOMode.WRITE
             and not self._has_mamba
             and self._is_hma_required
             and any(self._group_window_reach)
-            and str(
-                self.kv_transfer_config.kv_connector_extra_config.get(
-                    "write_swa_backoff", True
-                )
-            ).lower()
-            not in ("0", "false", "no", "off")
         )
         # Without Mamba, the WRITE-mode prompt-block clamp selects the same
         # prompt span on both peers for sliding-window groups too, so

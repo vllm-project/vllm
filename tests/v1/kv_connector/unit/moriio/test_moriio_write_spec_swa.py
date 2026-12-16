@@ -104,7 +104,6 @@ def _vllm_config(
     kv_role: str,
     lookahead: int,
     prefill_context_kv_only: bool,
-    backoff: bool,
     dcp_size: int = 1,
 ):
     return SimpleNamespace(
@@ -114,7 +113,6 @@ def _vllm_config(
                 "host_ip": "127.0.0.1",
                 "handshake_port": 6001,
                 "notify_port": 6002,
-                "write_swa_backoff": backoff,
             },
             kv_role=kv_role,
         ),
@@ -142,7 +140,6 @@ def _scheduler(
     kv_role: str,
     lookahead: int = 0,
     prefill_context_kv_only=True,
-    backoff=True,
     extra_retained_tokens: int = 0,
     dcp_size: int = 1,
     fa_dcp_sharded=False,
@@ -152,7 +149,6 @@ def _scheduler(
             kv_role=kv_role,
             lookahead=lookahead,
             prefill_context_kv_only=prefill_context_kv_only,
-            backoff=backoff,
             dcp_size=dcp_size,
         ),
         "engine",
@@ -241,7 +237,6 @@ def test_write_spec_swa_still_rejected_with_mamba(kv_role):
                 kv_role=kv_role,
                 lookahead=6,
                 prefill_context_kv_only=True,
-                backoff=True,
             ),
             "engine",
             config,
@@ -249,18 +244,14 @@ def test_write_spec_swa_still_rejected_with_mamba(kv_role):
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
-@pytest.mark.parametrize("backoff", [True, False])
-def test_write_swa_decode_loads_all_but_the_last_token(backoff):
-    consumer = _scheduler("kv_consumer", lookahead=6, backoff=backoff)
+def test_write_swa_decode_loads_all_but_the_last_token():
+    consumer = _scheduler("kv_consumer", lookahead=6)
     req = SimpleNamespace(
         num_prompt_tokens=159, kv_transfer_params={"do_remote_prefill": True}
     )
-    expected = 158 if backoff else 159
-    assert consumer.get_num_new_matched_tokens(req, 0) == (expected, True)
+    assert consumer.get_num_new_matched_tokens(req, 0) == (158, True)
     req.num_prompt_tokens = 1
-    assert consumer.get_num_new_matched_tokens(req, 0) == (
-        (0, False) if backoff else (1, True)
-    )
+    assert consumer.get_num_new_matched_tokens(req, 0) == (0, False)
 
 
 # Lengths around the FA (128) / SWA (32) block and window (128) boundaries.
@@ -274,19 +265,16 @@ _LENGTHS = [
 @pytest.mark.parametrize("n", _LENGTHS)
 @pytest.mark.parametrize("lookahead", [0, 6, 40])
 @pytest.mark.parametrize("chunked", [False, True])
-@pytest.mark.parametrize("backoff", [True, False])
 @pytest.mark.parametrize("extra", [0, 3])
 def test_write_spec_swa_prefill_and_decode_lists_pair_by_position(
-    n, lookahead, chunked, backoff, extra
+    n, lookahead, chunked, extra
 ):
     # `extra` is the sliding-window cache manager's extra_retained_tokens
     # (num_reprefillable_tokens: 0 for DSpark, > 0 for multi-token drafters).
     producer = _scheduler(
-        "kv_producer", lookahead=lookahead, backoff=backoff, extra_retained_tokens=extra
+        "kv_producer", lookahead=lookahead, extra_retained_tokens=extra
     )
-    consumer = _scheduler(
-        "kv_consumer", lookahead=6, backoff=backoff, extra_retained_tokens=extra
-    )
+    consumer = _scheduler("kv_consumer", lookahead=6, extra_retained_tokens=extra)
     req = SimpleNamespace(
         num_prompt_tokens=n, kv_transfer_params={"do_remote_prefill": True}
     )
@@ -294,7 +282,7 @@ def test_write_spec_swa_prefill_and_decode_lists_pair_by_position(
     if num_loaded == 0:
         # Nothing to load: the decode releases the prefill's blocks instead
         # of sending a notify (update_state_after_alloc).
-        assert backoff and n == 1
+        assert n == 1
         return
     computed_before = max(0, n - 64) if chunked else 0
     p_tables, freed = _prefill_tables(n, lookahead, computed_before, extra)
@@ -317,13 +305,13 @@ def test_write_spec_swa_prefill_and_decode_lists_pair_by_position(
     # Sliding window: contiguous, up to the last loaded block, from the
     # decoder's first retained block (so its extra retained blocks are filled
     # too), and from the block holding the first token the decoder's first
-    # computed token attends to: token N - 1 with the backoff (positions from
-    # N - window), else the first sampled token N (from N - (window - 1)).
+    # computed token attends to: the decode computes token N - 1 itself, which
+    # attends to positions from N - window.
     swa_pos = [_pos(b) for b in save[SWA]]
     assert swa_pos == list(range(swa_pos[0], swa_pos[-1] + 1))
     assert swa_pos[-1] == cdiv(num_loaded, SWA_BLOCK) - 1
     assert swa_pos[0] == _swa_skipped_blocks(num_loaded, extra)
-    first_attended = max(0, n - SWA_WINDOW) if backoff else max(0, n - SWA_WINDOW + 1)
+    first_attended = max(0, n - SWA_WINDOW)
     assert swa_pos[0] <= first_attended // SWA_BLOCK
     # The ring's single block.
     assert save[RING] == [_block_id(0, RING, 0)]
