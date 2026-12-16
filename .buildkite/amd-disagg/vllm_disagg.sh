@@ -31,7 +31,8 @@
 #      NODE_RANK=1 bash vllm_disagg.sh decode
 #      bash vllm_disagg.sh bench
 #
-# Cluster config: cluster.sh (sourced). Model flags: models.yaml.
+# Cluster config: cluster.sh, or the file named by CLUSTER_ENV_IN or CLUSTER_ENV
+# (CLUSTER_ENV_IN wins if both are set); sourced. Model flags: models.yaml.
 # Parallelism: WIDE_EP_MODE=0 tp (independent TP servers) | 1 ep (DP+EP groups).
 # =============================================================================
 set -euo pipefail
@@ -87,7 +88,7 @@ resolve_parallel_sizes() {
 # ----------------------------------------------------------------- load config
 # Sources cluster.sh and resolves WIDE_EP_MODE -> PARALLEL_MODE (tp|ep).
 load_config() {
-    CLUSTER_ENV="${CLUSTER_ENV:-${SCRIPT_DIR}/cluster.sh}"
+    CLUSTER_ENV="${CLUSTER_ENV_IN:-${CLUSTER_ENV:-${SCRIPT_DIR}/cluster.sh}}"
     [[ -f "${CLUSTER_ENV}" ]] || die "cluster env file not found: ${CLUSTER_ENV}"
     # shellcheck disable=SC1090
     source "${CLUSTER_ENV}"
@@ -289,6 +290,8 @@ PY
 
 # Read model-specific flags from models.yaml (mode + role aware) into globals:
 #   MODEL_BASE_FLAGS / MODEL_ROLE_FLAGS / MODEL_EXPERIMENTAL_FLAGS -> MODEL_CONFIG
+# CLUSTER_SERVE_FLAGS (optional; cluster env file or environment) is appended
+# after them, so it overrides models.yaml. Same rules: no spaces inside a value.
 # Also exports the model's env: block (only if not already set; caller env wins).
 load_model_flags() {
     [[ -f "${MODELS_YAML}" ]] || die "models.yaml not found: ${MODELS_YAML}"
@@ -324,7 +327,7 @@ for k, v in env.items():
         print(f"export {k}={q(v)}")
 PY
 )"
-    MODEL_CONFIG="${MODEL_BASE_FLAGS} ${MODEL_ROLE_FLAGS} ${MODEL_EXPERIMENTAL_FLAGS}"
+    MODEL_CONFIG="${MODEL_BASE_FLAGS} ${MODEL_ROLE_FLAGS} ${MODEL_EXPERIMENTAL_FLAGS} ${CLUSTER_SERVE_FLAGS:-}"
 }
 
 # Build the TP-mode (WIDE_EP_MODE=0) serve command into the global CMD array.

@@ -43,6 +43,11 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
 )
+from vllm.model_executor.model_loader.reload import (
+    finish_reload,
+    record_metadata_for_reloading,
+    start_reload,
+)
 from vllm.model_executor.models.interfaces import SupportsMultiModal
 from vllm.model_executor.models.transformers import causal
 from vllm.model_executor.models.transformers.base import Base
@@ -757,6 +762,7 @@ def replace_vocab_embeddings(model, **config_kwargs):
 
     stub = nn.Module()
     stub.model = model
+    stub._input_embeddings = set(model.get_input_embeddings().modules())
     stub.config = PreTrainedConfig(
         vocab_size=VOCAB_SIZE, num_positions=NUM_POSITIONS, **config_kwargs
     )
@@ -945,21 +951,32 @@ def test_attention_layer_index_is_the_modules_own():
     text_config = model.config.get_text_config()
     assert len(model.layers) * 2 == text_config.num_hidden_layers
 
-    attentions = [
-        model.get_submodule(f"layers.{i}.self_attn.{j}") for i in (0, 1) for j in (0, 1)
-    ]
+    names = [f"layers.{i}.self_attn.{j}" for i in (0, 1) for j in (0, 1)]
+    attentions = [model.get_submodule(name) for name in names]
     fusers: list[AttentionFuser] = []
     for attn in attentions:
         fuser = AttentionFuser.match(None, attn)
         assert fuser is not None
         fusers.append(fuser)
-    assert [f.layer_index(a) for f, a in zip(fusers, attentions)] == [0, 1, 2, 3]
+    indices = [f.layer_index(a, n) for f, a, n in zip(fusers, attentions, names)]
+    assert indices == [0, 1, 2, 3]
 
     # Not dispatching to vLLM yet, as a vision tower never would be. The vLLM
     # config is not consulted, only the one the module was built with.
     assert not any(f.validate(a, None) for f, a in zip(fusers, attentions))
     text_config._attn_implementation = VLLM_ATTN_IMPL
     assert all(f.validate(a, None) for f, a in zip(fusers, attentions))
+
+
+def test_attention_layer_index_falls_back_to_position():
+    """Encoders like NomicBERT don't declare `layer_idx` on their attention."""
+    model = build_model("nomic_bert")
+    for i in range(NUM_LAYERS):
+        attention = model.get_submodule(f"layers.{i}.self_attn")
+        assert not hasattr(attention, "layer_idx")
+        fuser = AttentionFuser.match(None, attention)
+        assert fuser is not None
+        assert fuser.layer_index(attention, f"model.layers.{i}.self_attn") == i
 
 
 def test_attention_dispatch_is_required():
@@ -1539,8 +1556,9 @@ def test_split_into_vllm_fused_qkv(lora, dist_init, default_vllm_config):
     `att_proj`), also once LoRA wraps it (reloading weights in place)."""
     model = nn.Module()
     model.self_attn = nn.Module()
-    qkv = QKVParallelLinear(8, head_size=2, total_num_heads=4, total_num_kv_heads=1)
-    model.self_attn.qkv_proj = MergedQKVParallelLinearWithLoRA(qkv) if lora else qkv
+    model.self_attn.qkv_proj = qkv = QKVParallelLinear(
+        8, head_size=2, total_num_heads=4, total_num_kv_heads=1, bias=False
+    )
     split = WeightConverter(
         source_patterns="query_key_value",
         target_patterns=["q_proj", "k_proj", "v_proj"],
@@ -1552,11 +1570,20 @@ def test_split_into_vllm_fused_qkv(lora, dist_init, default_vllm_config):
             f"model.self_attn.{p}_proj": ("model.self_attn.qkv_proj", p) for p in "qkv"
         }
     )
-    fused = torch.rand(12, 8)
+    fused = torch.arange(12 * 8, dtype=torch.float32).reshape(12, 8)
+    weights = [("model.attention.query_key_value.weight", fused)]
 
-    Base.load_weights(stub, [("model.attention.query_key_value.weight", fused)])
+    if lora:
+        record_metadata_for_reloading(stub)
+        model.self_attn.qkv_proj = wrapper = MergedQKVParallelLinearWithLoRA(qkv)
+        start_reload(stub)
+    loaded = Base.load_weights(stub, weights)
+    if lora:
+        finish_reload(stub, default_vllm_config.model_config, fused.device)
+        assert model.self_attn.qkv_proj is wrapper
 
-    torch.testing.assert_close(qkv.weight, fused)
+    assert loaded == {"model.self_attn.qkv_proj.weight"}
+    assert torch.equal(qkv.weight, fused)
 
 
 def test_joining_into_a_quantized_module_is_rejected():

@@ -57,9 +57,13 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kMxfp8Static,
 )
+from vllm.models.nemotron_shortcut.nvidia.moe.clamped_experts import (
+    NemotronShortcutFusedTritonExperts,
+)
 from vllm.models.nemotron_shortcut.nvidia.moe.config import (
     NemotronShortcutMoEConfig,
     activation_clamp,
+    ordered_mxfp8_finalize,
 )
 from vllm.models.nemotron_shortcut.nvidia.moe.flashinfer import (
     NemotronShortcutCuteDslMxfp8Experts,
@@ -388,14 +392,19 @@ class NemotronShortcutMoEMethod(FusedMoEMethodBase):
     """Unquantized experts.
 
     FlashInfer's CUTLASS fused MoE where it implements the clamp, else the
-    Triton reference experts; `--moe-backend triton` forces the latter.
+    Triton reference experts; `--moe-backend triton` forces the latter. With
+    LoRA, vLLM's fused Triton experts, which apply MoE LoRA. NVFP4 and MXFP8
+    experts refuse LoRA.
     """
 
     def __init__(self, moe: FusedMoEConfig) -> None:
         super().__init__(moe)
         self.moe_quant_config = FusedMoEQuantConfig.make()
         experts_cls: type[mk.FusedMoEExperts] = NemotronShortcutTritonExperts
-        if (
+        if moe.is_lora_enabled:
+            # vLLM's fused Triton experts apply MoE LoRA.
+            experts_cls = NemotronShortcutFusedTritonExperts
+        elif (
             moe.moe_backend != "triton"
             and moe.in_dtype == torch.bfloat16
             and NemotronShortcutFlashInferExperts.is_supported_config(
@@ -453,7 +462,16 @@ def select_mxfp8_experts(moe: FusedMoEConfig) -> type[mk.FusedMoEExperts]:
     Only these two implement the clamp, so any other `--moe-backend` errors
     instead of silently running a plain ReLU².
     """
+    if moe.is_lora_enabled:
+        raise NotImplementedError(
+            "Nemotron Shortcut MXFP8 experts do not support LoRA; exclude them "
+            "with --lora-target-modules"
+        )
     backend = moe.moe_backend
+    if ordered_mxfp8_finalize():
+        if backend not in ("auto", "flashinfer_cutedsl"):
+            raise ValueError("Ordered MXFP8 finalize requires flashinfer_cutedsl")
+        backend = "flashinfer_cutedsl"
     if backend in ("auto", "flashinfer_cutedsl"):
         supported, reason = NemotronShortcutCuteDslMxfp8Experts.is_supported_config(
             NemotronShortcutCuteDslMxfp8Experts,
@@ -696,9 +714,12 @@ class NemotronShortcutRoutedExperts(RoutedExperts):
                 "every EP rank sees every token"
             )
         if nvfp4:
-            return NemotronShortcutModelOptNvFp4MoEMethod(
-                cast(ModelOptNvFp4Config, quant_config), moe_config
-            )
+            if moe_config.is_lora_enabled:
+                raise NotImplementedError(
+                    "Nemotron Shortcut NVFP4 experts do not support LoRA yet; "
+                    "exclude them with --lora-target-modules"
+                )
+            return NemotronShortcutModelOptNvFp4MoEMethod(quant_config, moe_config)
         if mxfp8:
             return NemotronShortcutModelOptMxfp8MoEMethod(moe_config)
         return NemotronShortcutMoEMethod(moe_config)
