@@ -2,20 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Warm up the Triton fused MoE expert GEMMs before serving.
 
-``fused_moe_kernel`` is the expert GEMM whenever DeepGEMM declines the shape.
-The most common case is ``N <= 512``, which every shard of a model with a
-small ``moe_intermediate_size`` hits at high TP -- GLM-5.2-FP8 at TP=8 gives
-``N=256``, so its MoE runs on Triton for every request.
+`fused_moe_kernel` is the expert GEMM whenever DeepGEMM declines the shape.
+The most common case is `N <= 512`, which every shard of a model with a
+small `moe_intermediate_size` hits at high TP -- GLM-5.2-FP8 at TP=8 gives
+`N=256`, so its MoE runs on Triton for every request.
 
 Startup never compiles every variant that real batches select. Two things
-vary with the token count ``M``: the tile config, and the 16-divisibility of
-``EM`` and ``num_valid_tokens``, which Triton specializes on. Profiling and
+vary with the token count `M`: the tile config, and the 16-divisibility of
+`EM` and `num_valid_tokens`, which Triton specializes on. Profiling and
 CUDA graph capture only reach a few of the combinations, so the first request
 landing on an uncompiled one pays the Triton JIT mid-serving.
 
-This walks the ``M`` values that can select a distinct tile config, each
+This walks the `M` values that can select a distinct tile config, each
 paired with a neighbour that flips the 16-divisibility of
-``num_valid_tokens`` so both divisibility variants get compiled, and runs
+`num_valid_tokens` so both divisibility variants get compiled, and runs
 the expert GEMMs once for every value.
 """
 
@@ -82,7 +82,7 @@ def _naive_block_assignment_max_m(
     """Largest M that still takes the naive block assignment path.
 
     Mirrors the condition in `_prepare_expert_assignment`, which is a
-    ``naive_block_assignment`` constexpr to the kernel.
+    `naive_block_assignment` constexpr to the kernel.
     """
     if expert_map is not None:
         return 0
@@ -90,16 +90,16 @@ def _naive_block_assignment_max_m(
 
 
 def _divisibility_companion(m: int, top_k: int, max_tokens: int) -> int | None:
-    """An M near ``m`` whose ``num_valid_tokens`` flips 16-divisibility.
+    """An M near `m` whose `num_valid_tokens` flips 16-divisibility.
 
-    ``num_valid_tokens`` is ``M * top_k``, and Triton keys its 16-divisibility
+    `num_valid_tokens` is `M * top_k`, and Triton keys its 16-divisibility
     separately, so a tile config needs both a divisible and a non-divisible
-    representative. ``m + 1`` does not guarantee that: with ``top_k=1`` neither
+    representative. `m + 1` does not guarantee that: with `top_k=1` neither
     24 nor 25 is divisible. Scan the 16 neighbours that span every residue,
     preferring larger M but falling back to smaller ones at the token budget.
 
-    Returns ``None`` when no neighbour flips the predicate, which happens when
-    ``top_k`` is a multiple of 16 -- then ``M * top_k`` is always divisible and
+    Returns `None` when no neighbour flips the predicate, which happens when
+    `top_k` is a multiple of 16 -- then `M * top_k` is always divisible and
     the non-divisible variant does not exist.
     """
     want_divisible = (m * top_k) % 16 != 0
@@ -142,13 +142,13 @@ def _sample_local_expert_ids(
 ) -> torch.Tensor | None:
     """Sample routed expert ids that this rank actually owns.
 
-    ``topk_ids`` carries global ids. Under expert parallelism ``expert_map``
-    maps a global id to a local one, or to ``-1`` when the expert lives on
-    another rank, and ``moe_align_block_size`` drops the invalid ones before the
+    `topk_ids` carries global ids. Under expert parallelism `expert_map`
+    maps a global id to a local one, or to `-1` when the expert lives on
+    another rank, and `moe_align_block_size` drops the invalid ones before the
     GEMMs. Sampling the local id range would therefore warm nothing on every
     rank whose slice does not start at 0, so draw from the owned global ids.
 
-    Returns ``None`` when the rank owns no expert, since then there is no expert
+    Returns `None` when the rank owns no expert, since then there is no expert
     GEMM to warm.
     """
     if expert_map is None:
