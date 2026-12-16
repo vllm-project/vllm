@@ -22,7 +22,7 @@ MODELS = [
             image_placeholder=(
                 "Picture 1:<|IMAGE_START|><|image@placeholder|><|IMAGE_END|>"
             ),
-            hf_ppl=11.94014835357666,
+            hf_ppl=9.307825088500977,
         ),
         # ~58 GiB of bf16 weights must fit in the harness's 0.7 memory budget
         marks=[large_gpu_mark(min_gb=120)],
