@@ -229,13 +229,35 @@ def test_prefill_kernel_matches_recurrence(lengths, heads, householder, backend)
     a = torch.randn(tokens, heads, device=device, dtype=torch.bfloat16)
     b = torch.randn(tokens, n, heads, device=device, dtype=torch.bfloat16)
     initial = torch.randn(len(lengths), heads, VALUE, KEY, device=device) * 0.1
-    starts = torch.tensor([0, *lengths], device=device).cumsum(0).to(torch.int32)
+    starts_cpu = torch.tensor([0, *lengths], device="cpu").cumsum(0, dtype=torch.int32)
+    starts = starts_cpu.to(device)
     decay = -mixer.A_log.float().exp() * F.softplus(a.float() + mixer.dt_bias)
-    out, last = gdp_prefill(
-        q, k, v, decay, b.float().sigmoid(), initial.clone(), starts, backend=backend
-    )
+    beta = b.float().sigmoid()
+
+    def run():
+        return gdp_prefill(
+            q,
+            k,
+            v,
+            decay,
+            beta,
+            initial.clone(),
+            starts,
+            backend=backend,
+            cu_seqlens_cpu=starts_cpu,
+        )
+
+    out, last = run()
+    if backend == "cake":
+        # After setup, Cake must not read sequence offsets back from the GPU.
+        previous = torch.cuda.get_sync_debug_mode()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            out, last = run()
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
     expected = torch.empty(tokens, heads, VALUE, device=device)
-    for request, (start, stop) in enumerate(zip(starts[:-1], starts[1:])):
+    for request, (start, stop) in enumerate(zip(starts_cpu[:-1], starts_cpu[1:])):
         state = initial[request : request + 1].clone()
         for t in range(int(start), int(stop)):
             row = slice(t, t + 1)
@@ -648,6 +670,8 @@ def test_split_prefill_matches_two_passes(lengths, offsets):
     split = plan_gdp_checkpoint_split(list(offsets), list(lengths), device)
     series = all(o % gdp_series.CADENCE_TOKENS == 0 for o in offsets)
     assert split is not None and (split.series_rows is not None) == series
+    assert torch.equal(split.cu_seqlens_1_cpu, split.cu_seqlens_1.cpu())
+    assert torch.equal(split.cu_seqlens_2_cpu, split.cu_seqlens_2.cpu())
     counts = dict(gdp_series._COUNTS)
     actual_ssm, actual_conv = ssm.clone(), conv.clone()
     actual_out = mixer._split_prefill(

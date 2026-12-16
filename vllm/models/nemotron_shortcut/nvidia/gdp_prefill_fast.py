@@ -97,6 +97,7 @@ def _flashinfer_call(
     output,
     *,
     backend="auto",
+    cu_seqlens_cpu=None,
 ):
     from flashinfer.gdp_prefill import chunk_gated_delta_product
 
@@ -113,6 +114,7 @@ def _flashinfer_call(
         use_qk_l2norm_in_kernel=False,
         output=output,
         backend=backend,
+        cu_seqlens_cpu=cu_seqlens_cpu,
     )
 
 
@@ -279,6 +281,7 @@ def gdp_prefill(
     output: torch.Tensor | None = None,
     *,
     backend: Literal["auto", "cudnn", "cake"] = "auto",
+    cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # Recorded launches are cuDNN-only.
     if backend != "auto":
@@ -293,6 +296,7 @@ def gdp_prefill(
             cu_seqlens,
             output,
             backend=backend,
+            cu_seqlens_cpu=cu_seqlens_cpu,
         )
     device = q.device
     stream = torch._C._cuda_getCurrentRawStream(device.index)
