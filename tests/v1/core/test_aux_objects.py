@@ -647,25 +647,23 @@ def test_object_run_and_worker_step_batching(rows_first):
 
 
 @pytest.mark.parametrize(
-    "key_prefix,types,bs,fa_id,partial,replay,caching,expected",
+    "key_prefix,types,bs,partial,replay,caching,expected",
     [
         (
             "job",
             (SlidingWindowManager, FullAttentionManager),
             (16, 32),
-            1,
             False,
             0,
             True,
             (1, 32),
         ),
-        ("job", (FullAttentionManager,), (32,), None, True, 0, True, (0, 16)),
-        (None, (FullAttentionManager,), (32,), None, False, 64, False, (0, 32)),
+        ("job", (FullAttentionManager,), (32,), True, 0, True, (0, 16)),
+        (None, (FullAttentionManager,), (32,), False, 64, False, (0, 32)),
         (
             "job",
             (FullAttentionManager,),
             (32,),
-            None,
             False,
             64,
             True,
@@ -675,7 +673,6 @@ def test_object_run_and_worker_step_batching(rows_first):
             "job",
             (FullAttentionManager,),
             (32,),
-            None,
             False,
             0,
             False,
@@ -685,22 +682,17 @@ def test_object_run_and_worker_step_batching(rows_first):
     ids=["swa-alongside", "partial-hash", "no-prefix", "prefix-replay", "no-caching"],
 )
 def test_scheduler_connector_config_validation(
-    key_prefix, types, bs, fa_id, partial, replay, caching, expected
+    key_prefix, types, bs, partial, replay, caching, expected
 ):
-    managers = [object.__new__(t) for t in types]
-    for m, size in zip(managers, bs, strict=True):
-        m.block_size = size
     kv = SimpleNamespace(
         enable_caching=caching,
-        coordinator=SimpleNamespace(
-            single_type_managers=managers,
-            full_attention_group_id=fa_id,
-            enable_partial_hash_hits=partial,
-        ),
-        block_pool=SimpleNamespace(hash_block_size=_BLOCK),
+        group_block_sizes=bs,
+        hash_block_size=_BLOCK,
+        enable_partial_hash_hits=partial,
         kv_cache_config=SimpleNamespace(
             kv_cache_groups=[
-                SimpleNamespace(prefix_replay_tokens=replay) for _ in managers
+                SimpleNamespace(manager_cls=t, prefix_replay_tokens=replay)
+                for t in types
             ]
         ),
     )
