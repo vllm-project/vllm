@@ -18,6 +18,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     MixtureOfExperts,
@@ -74,6 +75,10 @@ class ErgoDecoderLayer(nn.Module):
             )
         self.post_ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_ffn_residual = ErgoResidual(hidden_size)
+        self.layer_id = layer_id
+        # `--monokernel`: the launch that runs this MoE layer on the steps it
+        # serves, set after loading (`mono.runtime.ErgoMono`)
+        self.mono = None
 
     def forward(
         self,
@@ -84,6 +89,10 @@ class ErgoDecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Takes the normed attention input, returns the new residual and the
         input of `next_norm`'s projection (the next block or the head)."""
+        if self.mono is not None:
+            out = self.mono(self, positions, residual, attention_input)
+            if out is not None:
+                return out
         residual, ffn_input = residual_norm(
             self.attention(positions, attention_input),
             residual,
@@ -112,7 +121,7 @@ class ErgoDecoderLayer(nn.Module):
         )
 
 
-class ErgoModel(nn.Module, EagleModelMixin):
+class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
@@ -137,9 +146,24 @@ class ErgoModel(nn.Module, EagleModelMixin):
         self.norm = RMSNorm(
             config.hidden_size, config.rms_norm_eps, dtype=torch.float32
         )
+        # `--monokernel`: built after loading (`mono.runtime.ErgoMonoModelState`)
+        self.mono = None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def validate_weight_reload(self) -> None:
+        """Refuses a reload before any weight is written (`reload_weights`
+        resets the layers before it calls `load_weights`)."""
+        if self.mono is not None:
+            # built after the first load (`ErgoMonoModelState`)
+            raise NotImplementedError(
+                "Ergo --monokernel keeps copies of weights it derives once "
+                "after loading (the MXFP8 shared expert, TP-sharded experts); "
+                "reloading or updating weights (e.g. for RL) is not supported. "
+                "--monokernel refuses a weight-transfer config at startup; "
+                "restart the engine (without --monokernel to update weights)."
+            )
 
     def forward(
         self,
@@ -192,7 +216,19 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
         self.config = config
+        self.use_mono = vllm_config.kernel_config.monokernel
+        if self.use_mono:
+            from .mono.runtime import config_refusals
+
+            if reasons := config_refusals(vllm_config):
+                raise ValueError("Ergo --monokernel: " + "; ".join(reasons))
         self.model = ErgoModel(vllm_config=vllm_config, prefix=f"{prefix}model")
+        if self.use_mono:
+            from .mono.runtime import expert_refusals
+
+            # before the weights load
+            if reasons := expert_refusals(self.model):
+                raise ValueError("Ergo --monokernel: " + "; ".join(reasons))
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,
@@ -232,6 +268,15 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         return self.model(input_ids, positions, inputs_embeds)
 
+    def get_model_state_cls(self):
+        if self.use_mono:
+            from .mono.runtime import ErgoMonoModelState
+
+            return ErgoMonoModelState
+        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+        return DefaultModelState
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
@@ -250,6 +295,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
             yield name, weight
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        self.model.validate_weight_reload()
         return AutoWeightsLoader(self).load_weights(
             self._transpose_in_out(weights), mapper=self.hf_to_vllm_mapper
         )
