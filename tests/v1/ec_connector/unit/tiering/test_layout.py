@@ -51,7 +51,11 @@ def model_namespace(tmp_path, monkeypatch):
             max_model_len=128,
             **options,
         )
-        ec = ECTransferConfig(ec_connector="ECTieringConnector", ec_role="ec_both")
+        ec = ECTransferConfig(
+            ec_connector="ECTieringConnector",
+            ec_role="ec_both",
+            ec_connector_extra_config={"ec_cpu_bytes": 1 << 20},
+        )
         ec.mm_encoder_output_widths = {"image": output_width}
         config = VllmConfig(
             model_config=model, ec_transfer_config=ec, **(config_options or {})
@@ -198,7 +202,12 @@ def test_namespace_isolates_processing_and_kernel_config(tmp_path, model_namespa
     assert (
         base
         == model_namespace(
-            config_options={"parallel_config": ParallelConfig(tensor_parallel_size=2)}
+            config_options={
+                "parallel_config": ParallelConfig(
+                    tensor_parallel_size=2,
+                    distributed_executor_backend="mp",
+                )
+            }
         ).digest()
     )
 
@@ -330,7 +339,9 @@ def test_request_adapter_name_and_path_isolate_all_encoder_cache_keys(
             max_model_len=128,
         ),
         ec_transfer_config=ECTransferConfig(
-            ec_connector="ECTieringConnector", ec_role="ec_both"
+            ec_connector="ECTieringConnector",
+            ec_role="ec_both",
+            ec_connector_extra_config={"ec_cpu_bytes": 1 << 20},
         ),
         lora_config=LoRAConfig(enable_tower_connector_lora=tower, max_lora_rank=8),
     )
