@@ -11,10 +11,10 @@ from vllm.utils.mem_constants import MiB_bytes
 
 
 def test_tensors_nbytes_sums_nested_tensors():
-    a = torch.empty(100, dtype=torch.uint8)
+    a = torch.empty(25, dtype=torch.float32)
     b = torch.empty(50, dtype=torch.uint8)
     assert tensors_nbytes(a) == 100
-    assert tensors_nbytes((a, b, "skip")) == 150
+    assert tensors_nbytes((a, (b, "skip"))) == 150
     assert tensors_nbytes("not-a-tensor") == 0
 
 
@@ -29,8 +29,8 @@ def test_vision_rope_shape_cache_evicts_when_byte_budget_exceeded():
     half = entry_bytes // 2
 
     for i in range(n_entries):
-        cos = torch.empty(half, dtype=torch.uint8)
-        sin = torch.empty(half, dtype=torch.uint8)
+        cos = torch.empty(half, dtype=torch.uint8, device="meta")
+        sin = torch.empty(half, dtype=torch.uint8, device="meta")
         empty = torch.empty(0, dtype=torch.int32)
         assert cache.put_if_fits(i, (cos, sin, empty, empty, empty))
 
@@ -45,7 +45,7 @@ def test_vision_rope_shape_cache_skips_entry_larger_than_budget():
         getsizeof=tensors_nbytes,
     )
     oversized = torch.empty(
-        VISION_ROPE_SHAPE_CACHE_BYTES + MiB_bytes, dtype=torch.uint8
+        VISION_ROPE_SHAPE_CACHE_BYTES + MiB_bytes, dtype=torch.uint8, device="meta"
     )
     assert cache.put_if_fits("big", oversized) is False
     assert "big" not in cache

@@ -13,9 +13,11 @@ engine -- where the `TrainerWeightTransferEngine` contract puts it -- rather tha
 in every caller.
 """
 
+import socket
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
+from time import monotonic, sleep
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 import torch
 
@@ -26,73 +28,88 @@ from vllm.distributed.weight_transfer.base import (
     WeightSource,
 )
 from vllm.distributed.weight_transfer.m2n_common import (
+    M2N_WIRE_SCHEMA_VERSION,
     M2NMesh,
     M2NParamMeta,
+    M2NTransferRoute,
+    M2NWireParam,
     Placements,
+    agree_destination_placements,
+    build_m2n_transfer_routes,
+    candidate_placements,
+    check_complete_plan_agreement,
+    check_data_plane_agreement,
+    check_multi_communicator_launch_order,
+    check_runtime_ready_agreement,
+    check_source_plan_agreement,
     check_transferable,
-    comm_ptr,
+    create_m2n_communicator,
+    decode_route_unique_ids,
+    expected_local_shape,
     import_m2n,
-    publish_destination_placements,
+    m2n_param_meta,
+    prepare_m2n_local_runtime,
     resolve_layout,
+    source_plan_digest,
     to_mesh,
     to_placements,
-    validate_layout,
 )
-from vllm.distributed.weight_transfer.m2n_source import M2NWeightSource
 from vllm.distributed.weight_transfer.nccl_common import (
-    decode_nccl_unique_id,
-    trainer_init,
-    uid_init_process_group,
+    stateless_init_metadata_group,
 )
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
-    from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+    from vllm.distributed.utils import StatelessProcessGroup
 
 logger = init_logger(__name__)
 
 __all__ = ["M2NTrainerInitInfo", "M2NTrainerWeightTransferEngine"]
 
 
-def _dtype_name(dtype: torch.dtype) -> str:
-    """Short name for a dtype, e.g. `bfloat16`, for the worker-side init dict."""
-    return str(dtype).split(".")[-1]
-
-
 @dataclass(kw_only=True)
 class M2NTrainerInitInfo(TrainerInitInfo):
     """Trainer-side init info for nccl_m2n.
 
-    `rank` (from `TrainerInitInfo`) is this trainer process's rank; it is also
-    its rank in the shared communicator, since the trainer occupies
-    `[0, num_trainer_ranks)`. Rank 0 drives the control plane.
+    `rank` (from `TrainerInitInfo`) is this trainer process's global metadata
+    rank. Each transfer route maps participating trainer ranks into its own
+    communicator-local source order. Rank 0 drives the control plane.
     """
 
     backend: ClassVar[str] = "nccl_m2n"
 
-    master_address: str | None = None
-    master_port: int | None = None
+    master_address: str
+    master_port: int
     world_size: int
     """Trainer ranks + all inference workers."""
     num_trainer_ranks: int = 1
     dst_mesh_dims: tuple[int, int] | None = None
-    """How the inference ranks are laid out: axis 0 replicates and axis 1
-    shards. The trainer declares it so both sides describe the destination
-    identically; defaults to a flat `(num_workers, 1)`, which is all a
-    replicated destination needs."""
+    """Inference mesh (axis 0 replicates, axis 1 shards), common to every
+    parameter; defaults to `(num_workers, 1)`."""
+    nccl_unique_ids_b64: list[str] | None = field(default=None, repr=False)
+    """Optional pre-shared NCCL UIDs, one per transfer route in first-occurrence
+    order of the source groups; TCP remains the metadata plane."""
     max_cta: int | None = None
-    nccl_unique_id_b64: str | None = field(default=None, repr=False)
+    listen_socket: socket.socket | None = field(default=None, repr=False, compare=False)
+    """Optional rank-zero TCPStore reservation; never sent to workers."""
 
     @property
     def destination_mesh_dims(self) -> tuple[int, int]:
         """`dst_mesh_dims`, or a flat mesh over every inference worker."""
         if self.dst_mesh_dims is not None:
-            return self.dst_mesh_dims
+            return tuple(self.dst_mesh_dims)
         return (self.world_size - self.num_trainer_ranks, 1)
 
     def __post_init__(self) -> None:
         """Reject rank counts or destination meshes that cannot form a group."""
-        _ = self.nccl_unique_id_bytes
+        if not isinstance(self.master_address, str) or not self.master_address:
+            raise ValueError("`master_address` must name the metadata rendezvous")
+        if (
+            not isinstance(self.master_port, int)
+            or isinstance(self.master_port, bool)
+            or not 0 < self.master_port < 65536
+        ):
+            raise ValueError("`master_port` must be a valid metadata port")
         if not 0 < self.num_trainer_ranks < self.world_size:
             raise ValueError(
                 f"`num_trainer_ranks` ({self.num_trainer_ranks}) must leave at "
@@ -101,7 +118,11 @@ class M2NTrainerInitInfo(TrainerInitInfo):
         num_workers = self.world_size - self.num_trainer_ranks
         if self.dst_mesh_dims is not None:
             dims = tuple(self.dst_mesh_dims)
-            if len(dims) != 2 or dims[0] * dims[1] != num_workers:
+            try:
+                mesh = M2NMesh(dims, self.num_trainer_ranks)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid `dst_mesh_dims` {dims}: {exc}") from exc
+            if mesh.size != num_workers:
                 raise ValueError(
                     f"`dst_mesh_dims` {dims} must be two dims covering the "
                     f"{num_workers} inference workers"
@@ -111,22 +132,22 @@ class M2NTrainerInitInfo(TrainerInitInfo):
                 f"trainer `rank` ({self.rank}) must be below "
                 f"`num_trainer_ranks` ({self.num_trainer_ranks})"
             )
-
-    @property
-    def nccl_unique_id_bytes(self) -> bytes | None:
-        return decode_nccl_unique_id(
-            master_address=self.master_address,
-            master_port=self.master_port,
-            nccl_unique_id_b64=self.nccl_unique_id_b64,
-            ctx="M2NTrainerInitInfo",
-        )
+        if self.listen_socket is not None:
+            if self.rank != 0:
+                raise ValueError("only trainer rank zero may reserve the TCPStore")
+            if not isinstance(self.listen_socket, socket.socket):
+                raise TypeError("listen_socket must be a socket.socket")
+            if self.listen_socket.fileno() < 0:
+                raise ValueError("listen_socket is already closed")
 
 
 class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitInfo]):
     """Trainer-side engine: sends every rank's local shard, once per parameter.
 
-    Called on every trainer rank. All ranks join the communicator and run every
-    reshard; only rank 0 touches the control plane.
+    Called on every trainer rank. Each rank joins its owning route; only
+    rank 0 touches the control plane. The source's `iter_local()`
+    supplies each rank's owned shards in metadata order. Disjoint owner groups
+    use independent transfer routes.
     """
 
     init_info_cls = M2NTrainerInitInfo
@@ -135,23 +156,25 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self,
         *,
         client: VLLMWeightSyncClient,
-        source: M2NWeightSource,
-        is_controller: bool,
-        num_trainer_ranks: int,
+        source: WeightSource,
+        is_sender: bool,
+        rank: int = 0,
     ) -> None:
         """Hold the client and source; `trainer_init` fills in the group."""
-        super().__init__(client=client, source=source, is_sender=is_controller)
-        self.source: M2NWeightSource = source
-        self.is_controller = is_controller
-        self.num_trainer_ranks = num_trainer_ranks
-        self.group: PyNcclCommunicator | None = None
+        super().__init__(client=client, source=source, is_sender=is_sender, rank=rank)
+        self._routes: tuple[M2NTransferRoute, ...] = ()
+        self._route_communicators: dict[int, Any] = {}
+        self._route_streams: dict[int, torch.cuda.Stream] = {}
+        self._trainer_rank = rank
         self._m2n: Any = None
         self._handle: Any = None
         self._metas: list[M2NParamMeta] = []
-        self._src_mesh: M2NMesh | None = None
+        self._wire_params: list[M2NWireParam] = []
+        self._source_digest = ""
         self._dst_mesh: M2NMesh | None = None
-        self._dst_placements: list[Placements | None] = []
-        self._executor: ThreadPoolExecutor | None = None
+        self._dst_placements: list[Placements | None] | None = None
+        self._metadata_group: StatelessProcessGroup | None = None
+        self._num_trainer_ranks = 0
 
     @classmethod
     def trainer_init(
@@ -161,253 +184,583 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         client: VLLMWeightSyncClient,
         source: WeightSource | None = None,
     ) -> Self:
-        """Build the engine and rendezvous with the inference side.
-
-        Runs on *every* trainer rank. Rank 0 additionally ships the transfer
-        plan to the workers and drives the control plane; the other ranks only
-        build local state and join the communicator. Every rank participates
-        in every reshard and sends its local shard.
-
-        The ordering here is not arbitrary -- see the comments inline. In
-        short: validate before anything blocks; start the init RPC without
-        waiting (workers join the communicator inside that RPC, so it cannot
-        return until this side has joined too); then join the NCCL
-        communicator; then create the M2N handle; and only then wait for the RPC
-        to finish.
-        """
-        # The base WeightSource carries name/dtype/shape but not layout, which
-        # is not enough to plan a reshard. Fail here rather than at the first
-        # missing attribute deep inside the send loop.
-        if not isinstance(source, M2NWeightSource):
-            raise TypeError(
-                "nccl_m2n needs per-parameter layouts, so its source must be an "
-                f"M2NWeightSource (e.g. DTensorModuleSource); got "
-                f"{type(source).__name__}"
+        """Build the engine on every trainer rank, rendezvous with the workers,
+        and run the initial sync that agrees destination placements. Rank 0 also
+        drives the worker control plane."""
+        if source is None:
+            raise ValueError(
+                "nccl_m2n trainer weight transfer requires a WeightSource."
             )
-
-        # Trainer-side weight transfer engine for this rank. `__init__` only
-        # holds the client and source; the communicator, meshes, and M2N handle
-        # are filled in below.
         engine = cls(
             client=client,
             source=source,
-            is_controller=init_info.rank == 0,
-            num_trainer_ranks=init_info.num_trainer_ranks,
+            is_sender=init_info.is_sender,
+            rank=init_info.rank,
         )
-        engine._m2n = import_m2n()
-
-        engine._src_mesh = source.mesh()
-        if engine._src_mesh.size != init_info.num_trainer_ranks:
-            raise ValueError(
-                f"source mesh covers {engine._src_mesh.size} ranks, but there "
-                f"are {init_info.num_trainer_ranks} trainer ranks"
-            )
-
-        # Validate the whole plan before any rendezvous. A layout m2n cannot
-        # express is a mismatched collective at send time, which hangs rather
-        # than raises -- so every precondition is checked while an exception can
-        # still propagate to the caller.
-        engine._metas = cast(list[M2NParamMeta], source.metadata())
-        for meta in engine._metas:
-            check_transferable(meta.name, meta.dtype, meta.shape)
-            mesh, placements = resolve_layout(engine._src_mesh, meta.placements)
-            validate_layout(mesh, placements, meta.shape, "source")
-
-        rendezvous: Future | None = None
-        if engine.is_controller:
-            engine._executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="m2n-weight-sync"
-            )
-            # Only trainer rank 0 starts the control-plane RPC. Workers join
-            # the communicator inside it, so submit it first, join below, and
-            # wait for it at the end.
-            rendezvous = engine._executor.submit(
-                client.init_weight_transfer_engine,
-                engine._worker_init_info(init_info),
-            )
-
-        # Every trainer rank joins -- reshard is collective over the whole
-        # communicator. Trainer ranks take
-        # [0, num_trainer_ranks) and the workers follow, which is the
-        # contiguous-interval layout m2n requires of both meshes.
-        unique_id_bytes = init_info.nccl_unique_id_bytes
-        if unique_id_bytes is not None:
-            engine.group = uid_init_process_group(
-                unique_id_bytes,
-                rank=init_info.rank,
-                world_size=init_info.world_size,
-                device=torch.accelerator.current_device_index(),
-            )
-        else:
-            assert init_info.master_address is not None
-            assert init_info.master_port is not None
-            engine.group = trainer_init(
-                {
-                    "master_address": init_info.master_address,
-                    "master_port": init_info.master_port,
-                    "world_size": init_info.world_size,
-                },
-                rank=init_info.rank,
-            )
-
-        # The trainer declares the inference topology; the worker uses exactly
-        # this, so neither side has to infer the other's factorization.
-        engine._dst_mesh = M2NMesh(
-            init_info.destination_mesh_dims, init_info.num_trainer_ranks
-        )
-        engine._dst_placements = engine._receive_destination_plan(
-            init_info.num_trainer_ranks
-        )
-        logger.info(
-            "nccl_m2n trainer ready: %d parameters, trainer ranks [0, %d), "
-            "inference ranks [%d, %d)",
-            len(engine._metas),
-            init_info.num_trainer_ranks,
-            init_info.num_trainer_ranks,
-            init_info.world_size,
-        )
-
-        # Created after the group so a failed rendezvous does not leave a live
-        # handle behind; shutdown() releases it once caller streams are synced.
-        engine._handle = engine._m2n.Handle.create(
-            engine._m2n.Config(max_cta=init_info.max_cta)
-        )
-
-        # Now safe to collect: both sides have joined, so the RPC has returned
-        # or raised. Doing this last means a worker-side init failure surfaces
-        # here, as an exception from trainer_init, rather than at the first send.
-        if rendezvous is not None:
-            rendezvous.result()
+        engine._initialize(init_info, source)
+        try:
+            engine.send_weights()
+        except BaseException:
+            try:
+                engine.shutdown()
+            except BaseException:
+                logger.exception("failed to clean up nccl_m2n after initial sync")
+            raise
         return engine
 
-    def _receive_destination_plan(
-        self, first_worker_rank: int
-    ) -> list[Placements | None]:
-        """Receive and validate the inference-side per-parameter placements."""
-        if self.group is None or self._dst_mesh is None:
-            raise RuntimeError(
-                "destination plan requires the communicator and destination mesh"
+    def _initialize(
+        self,
+        init_info: M2NTrainerInitInfo,
+        source: WeightSource,
+    ) -> None:
+        """Run source validation, metadata agreement, and NCCL rendezvous."""
+        self._num_trainer_ranks = init_info.num_trainer_ranks
+        self._trainer_rank = init_info.rank
+        local_source_error: str | None = None
+        try:
+            if not source.implements_iter_local():
+                raise TypeError(
+                    "nccl_m2n sends each rank's local shard, but "
+                    f"{type(source).__name__} does not implement iter_local()"
+                )
+            self._m2n = import_m2n()
+            self._prepare_source_plan(source, init_info.num_trainer_ranks)
+        except Exception as exc:
+            local_source_error = f"{type(exc).__name__}: {exc}"
+            self._metas = []
+            self._wire_params = []
+            self._source_digest = source_plan_digest([])
+
+        executor: ThreadPoolExecutor | None = None
+        init_future: Future[None] | None = None
+        if self.is_sender:
+            executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="m2n-weight-sync"
+            )
+            init_future = executor.submit(
+                self.client.init_weight_transfer_engine,
+                self._worker_init_info(init_info),
+            )
+        metadata_group: StatelessProcessGroup | None = None
+        handle = None
+        route_communicators: dict[int, Any] = {}
+        route_streams: dict[int, torch.cuda.Stream] = {}
+        try:
+            reservation = init_info.listen_socket
+            try:
+                metadata_group = stateless_init_metadata_group(
+                    init_info.master_address,
+                    init_info.master_port,
+                    init_info.rank,
+                    init_info.world_size,
+                    listen_socket=reservation,
+                )
+            finally:
+                init_info.listen_socket = None
+                if reservation is not None:
+                    reservation.close()
+            plan_digest = check_source_plan_agreement(
+                metadata_group,
+                self._wire_params,
+                expected_digest=self._source_digest,
+                local_error=local_source_error,
             )
 
-        # The first inference worker publishes one placement per parameter.
-        # Every trainer rank receives the complete plan in this single,
-        # initialization-time broadcast.
-        placements = publish_destination_placements(
-            self.group, first_worker_rank, None, len(self._metas)
-        )
-        # The send loop matches placements to metadata by position, so reject
-        # an incomplete or oversized plan before entering any M2N collective.
-        if len(placements) != len(self._metas):
-            raise RuntimeError(
-                f"inference side planned {len(placements)} parameters, but "
-                f"this trainer announced {len(self._metas)}"
+            self._dst_mesh = M2NMesh(
+                init_info.destination_mesh_dims, init_info.num_trainer_ranks
             )
-        # Check every worker-selected destination against the corresponding
-        # global parameter shape before the first transfer.
-        for meta, placement in zip(self._metas, placements):
-            mesh, resolved = resolve_layout(self._dst_mesh, placement)
-            validate_layout(mesh, resolved, meta.shape, "destination")
-        return placements
+            self._routes = build_m2n_transfer_routes(
+                self._wire_params,
+                num_trainer_ranks=init_info.num_trainer_ranks,
+                world_size=init_info.world_size,
+                dst_mesh_dims=init_info.destination_mesh_dims,
+            )
+            unique_ids: tuple[bytes | None, ...] = (None,) * len(self._routes)
+            data_plane_error: str | None = None
+            try:
+                unique_ids = decode_route_unique_ids(
+                    init_info.nccl_unique_ids_b64, len(self._routes)
+                )
+                check_multi_communicator_launch_order(len(self._routes))
+            except Exception as exc:
+                data_plane_error = f"{type(exc).__name__}: {exc}"
+            check_data_plane_agreement(
+                metadata_group,
+                unique_ids,
+                data_plane_error,
+                routes=self._routes,
+            )
+
+            participates = any(
+                init_info.rank in route.source_ranks for route in self._routes
+            )
+            runtime_error: str | None = None
+            nccl = None
+            device = None
+            if participates:
+                try:
+                    nccl, device, handle = prepare_m2n_local_runtime(
+                        self._m2n, init_info.max_cta
+                    )
+                except Exception as exc:
+                    runtime_error = f"{type(exc).__name__}: {exc}"
+            check_runtime_ready_agreement(metadata_group, runtime_error)
+            if participates:
+                assert nccl is not None and device is not None and handle is not None
+
+            communicator_error: str | None = None
+            for route_index, (route, unique_id) in enumerate(
+                zip(self._routes, unique_ids, strict=True)
+            ):
+                try:
+                    communicator = create_m2n_communicator(
+                        nccl, metadata_group, unique_id, route.members
+                    )
+                    if communicator is not None:
+                        route_communicators[route_index] = communicator
+                        route_streams[route_index] = torch.cuda.Stream(device=device)
+                except Exception as exc:
+                    communicator_error = communicator_error or (
+                        f"route {route_index}: {type(exc).__name__}: {exc}"
+                    )
+            check_runtime_ready_agreement(
+                metadata_group, communicator_error, "communicator_init"
+            )
+
+            self._sync_trainer_init_outcome(metadata_group, init_future)
+            logger.info(
+                "nccl_m2n trainer ready: %d parameters, %d transfer routes, "
+                "trainer ranks [0, %d), inference ranks [%d, %d)",
+                len(self._metas),
+                len(self._routes),
+                init_info.num_trainer_ranks,
+                init_info.num_trainer_ranks,
+                init_info.world_size,
+            )
+            logger.info("nccl_m2n source plan digest: %s", plan_digest)
+        except BaseException:
+            self._metadata_group = None
+            self._dst_placements = None
+            self._dst_mesh = None
+            self._routes = ()
+            self._route_streams = {}
+            for communicator in reversed(tuple(route_communicators.values())):
+                try:
+                    communicator.abort()
+                except BaseException:
+                    logger.exception(
+                        "failed to abort partially initialized nccl_m2n communicator"
+                    )
+            route_communicators.clear()
+            if handle is not None:
+                try:
+                    handle.destroy()
+                except BaseException:
+                    logger.exception(
+                        "failed to destroy partially initialized nccl_m2n handle"
+                    )
+            raise
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
+
+        self._metadata_group = metadata_group
+        self._handle = handle
+        self._route_communicators = route_communicators
+        self._route_streams = route_streams
+
+    def _sync_trainer_init_outcome(
+        self,
+        metadata_group: "StatelessProcessGroup",
+        init_future: Future[None] | None,
+    ) -> None:
+        """Require every trainer to observe rank zero's worker-init result."""
+        self._metadata_group = metadata_group
+        if not self.is_sender:
+            error, _, _ = self._receive_outcome()
+            if error is not None:
+                raise RuntimeError(
+                    "nccl_m2n worker initialization failed on trainer rank zero: "
+                    + error
+                )
+            return
+        assert init_future is not None
+        try:
+            init_future.result()
+        except BaseException as exc:
+            self._publish_outcome(exc)
+            raise
+        self._publish_outcome(None)
 
     def _worker_init_info(self, init_info: M2NTrainerInitInfo) -> dict[str, Any]:
         """Handshake payload: rendezvous, both meshes, and the transfer plan."""
-        assert self._src_mesh is not None
         payload: dict[str, Any] = {
+            "schema_version": M2N_WIRE_SCHEMA_VERSION,
             "master_address": init_info.master_address,
             "master_port": init_info.master_port,
-            "nccl_unique_id_b64": init_info.nccl_unique_id_b64,
+            "nccl_unique_ids_b64": init_info.nccl_unique_ids_b64,
             "rank_offset": init_info.num_trainer_ranks,
             "world_size": init_info.world_size,
-            "src_mesh_dims": list(self._src_mesh.dims),
             "dst_mesh_dims": list(init_info.destination_mesh_dims),
-            "names": [m.name for m in self._metas],
-            "dtype_names": [_dtype_name(m.dtype) for m in self._metas],
-            "shapes": [list(m.shape) for m in self._metas],
-            "src_placements": [
-                None if m.placements is None else list(m.placements)
-                for m in self._metas
-            ],
+            "source_digest": self._source_digest,
+            "params": [param.to_dict() for param in self._wire_params],
             "max_cta": init_info.max_cta,
         }
         return {key: value for key, value in payload.items() if value is not None}
 
-    def send_weights(self) -> None:
-        """Drive one update round: start, reshard concurrently, then finish."""
-        if self._handle is None or self.group is None:
-            raise RuntimeError("nccl_m2n trainer engine is not initialized")
-
-        update: Future | None = None
-        if self.is_controller:
-            self.client.start_weight_update()
-            # The workers reshard from inside `update_weights`, concurrently
-            # with the sends below.
-            assert self._executor is not None
-            update = self._executor.submit(
-                self.client.update_weights,
-                {"names": [m.name for m in self._metas]},
+    def _prepare_source_plan(
+        self, source: WeightSource, num_trainer_ranks: int
+    ) -> None:
+        """Build and validate this rank's immutable source plan."""
+        self._metas = [
+            m2n_param_meta(meta, num_trainer_ranks) for meta in source.metadata
+        ]
+        names: set[str] = set()
+        for meta in self._metas:
+            if meta.name in names:
+                raise ValueError(
+                    "nccl_m2n source metadata contains duplicate parameter "
+                    f"'{meta.name}'"
+                )
+            names.add(meta.name)
+            check_transferable(meta.name, meta.dtype, meta.shape)
+            expected_local_shape(meta)
+        self._wire_params = [
+            M2NWireParam(
+                name=meta.name,
+                dtype_name=str(meta.dtype).split(".")[-1],
+                shape=meta.shape,
+                src_mesh_dims=meta.source_layout.mesh.dims,
+                src_placements=meta.source_layout.placements,
+                owners=(
+                    None
+                    if source_meta.owners == tuple(range(num_trainer_ranks))
+                    else source_meta.owners
+                ),
             )
+            for meta, source_meta in zip(self._metas, source.metadata)
+        ]
+        self._source_digest = source_plan_digest(self._wire_params)
 
+    def send_weights(self) -> None:
+        """Drive one update, replaying it once after a finish failure."""
+        participates = any(
+            self._trainer_rank in route.source_ranks for route in self._routes
+        )
+        if not self._routes or (participates and self._handle is None):
+            raise RuntimeError("nccl_m2n trainer engine is not initialized")
+        if self._send_weight_round(retry_finish=True):
+            self._send_weight_round(retry_finish=False)
+
+    def _send_weight_round(self, *, retry_finish: bool) -> bool:
+        """Run one complete update attempt; return whether to replay it."""
+        if not self.is_sender:
+            return self._follow_weight_round()
+        dispatched = transferred = False
+        reported_failure = False
+        executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="m2n-sync")
         try:
-            self._send()
-        finally:
-            if update is not None:
+            self.client.start_weight_update()
+            update = executor.submit(
+                self.client.update_weights, {"names": [m.name for m in self._metas]}
+            )
+            # Surface an immediate worker-side rejection before trainers send.
+            if update.done():
                 update.result()
-
-        if self.is_controller:
+            dispatched = True
+            self._publish(None)
+            sent: Future[None] = Future()
+            transfer = executor.submit(self._wait_for_transfer, update, sent)
+            try:
+                self._send()
+            except BaseException as exc:
+                sent.set_exception(exc)
+            else:
+                sent.set_result(None)
+            failure = transfer.result()
+            if failure is not None:
+                reported_failure = True
+                raise failure
+            transferred = True
             self.client.finish_weight_update()
+        except BaseException as exc:
+            requires_reinit = dispatched and not transferred
+            retry = transferred and retry_finish
+            try:
+                if not dispatched:
+                    self._publish(exc)
+                if not reported_failure:
+                    self._publish_outcome(exc, requires_reinit, retry)
+            except BaseException:
+                requires_reinit = True
+                retry = False
+                logger.exception("failed to publish nccl_m2n round failure")
+            if requires_reinit:
+                self._abort_data_plane()
+            if retry:
+                return True
+            raise
+        else:
+            self._publish_outcome(None)
+            return False
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    def _wait_for_transfer(
+        self, update: Future[None], sent: Future[None]
+    ) -> BaseException | None:
+        """Watch the store while caller-thread sends and worker receives run."""
+        group = self._metadata_group
+        assert group is not None
+        pending = set(range(1, self._num_trainer_ranks))
+        deadline = None
+        try:
+            while True:
+                if update.done():
+                    update.result()
+                caller_done = sent.done()
+                if caller_done:
+                    sent.result()
+                for rank in tuple(pending):
+                    if group.has_pending_obj(rank):
+                        pending.remove(rank)
+                        error = self._recv(rank)
+                        if error is not None:
+                            raise RuntimeError(
+                                f"trainer rank {rank} failed to send: {error}"
+                            )
+                if caller_done:
+                    if not pending:
+                        break
+                    if deadline is None:
+                        deadline = monotonic() + group.store.timeout.total_seconds()
+                    elif monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"trainers did not report: {sorted(pending)}"
+                        )
+                sleep(0.001)
+            update.result()
+        except BaseException as exc:
+            if update.done() and not update.cancelled() and update.exception() is None:
+                try:
+                    self.client.finish_weight_update()
+                except BaseException:
+                    logger.exception("failed to finish nccl_m2n after trainer error")
+            try:
+                self._publish_outcome(exc, requires_reinit=True)
+            except BaseException:
+                logger.exception("failed to publish nccl_m2n transfer failure")
+            return exc
+        return None
+
+    def _follow_weight_round(self) -> bool:
+        """Non-sender side of `_send_weight_round`."""
+        failure: BaseException | None = None
+        try:
+            dispatch_error = self._recv(0)
+            if dispatch_error is None:
+                try:
+                    self._send()
+                except BaseException as exc:
+                    failure = exc
+                self._send_obj(
+                    None if failure is None else f"{type(failure).__name__}: {failure}"
+                )
+            error, requires_reinit, retry = self._receive_outcome()
+        except BaseException as exc:
+            self._abort_data_plane()
+            if failure is None:
+                raise
+            raise failure from exc
+        if requires_reinit:
+            self._abort_data_plane()
+        if failure is not None:
+            raise failure
+        if error is not None and not retry:
+            raise RuntimeError(f"nccl_m2n update failed on trainer rank zero: {error}")
+        return retry
+
+    def _publish(self, message: Any) -> None:
+        """Send one rank-zero message to every other trainer."""
+        if isinstance(message, BaseException):
+            message = f"{type(message).__name__}: {message}"
+        assert self._metadata_group is not None
+        for rank in range(1, self._num_trainer_ranks):
+            self._metadata_group.send_obj(message, rank)
+
+    def _publish_outcome(
+        self,
+        failure: BaseException | None,
+        requires_reinit: bool = False,
+        retry: bool = False,
+    ) -> None:
+        """Publish the outcome, retaining the store for peers on reusable rounds."""
+        if self._num_trainer_ranks <= 1:
+            return
+        error = None if failure is None else f"{type(failure).__name__}: {failure}"
+        self._publish((error, requires_reinit, retry))
+        if requires_reinit:
+            return
+        for rank in range(1, self._num_trainer_ranks):
+            if self._recv(rank) != "outcome_ack":
+                raise RuntimeError(f"trainer rank {rank} sent an invalid outcome ack")
+
+    def _receive_outcome(self) -> tuple[str | None, bool, bool]:
+        """Acknowledge outcomes when the round can finish on all trainers."""
+        outcome = self._recv(0)
+        if not outcome[1]:
+            self._send_obj("outcome_ack")
+        return outcome
+
+    def _send_obj(self, message: Any) -> None:
+        assert self._metadata_group is not None
+        self._metadata_group.send_obj(message, 0)
+
+    def _recv(self, rank: int) -> Any:
+        assert self._metadata_group is not None
+        return self._metadata_group.recv_obj(rank)
+
+    def _agree_destination_plan(self) -> list[Placements | None]:
+        """Join the workers' first-update placement and complete-plan agreement."""
+        assert self._metadata_group is not None and self._dst_mesh is not None
+        candidates = [
+            candidate_placements(meta, self._dst_mesh) for meta in self._metas
+        ]
+        placements = agree_destination_placements(
+            self._metadata_group, self._metas, self._dst_mesh, candidates
+        )
+        check_complete_plan_agreement(
+            self._metadata_group, self._source_digest, self._dst_mesh, placements
+        )
+        return placements
 
     def _send(self) -> None:
-        """Reshard each local shard into its worker-planned destination."""
-        assert self.group is not None
-        assert self._src_mesh is not None
-        assert self._dst_mesh is not None
+        """Consume this trainer's owned shards on its canonical route stream."""
+        assert self.source is not None
+        if self._dst_placements is None:
+            self._dst_placements = self._agree_destination_plan()
+        route_index = next(
+            (
+                index
+                for index, route in enumerate(self._routes)
+                if self._trainer_rank in route.source_ranks
+            ),
+            None,
+        )
+        if route_index is None:
+            return
+        route = self._routes[route_index]
         m2n = self._m2n
-        comm = comm_ptr(self.group)
-        stream = torch.cuda.current_stream()
-
-        for index, (name, tensor) in enumerate(self.source):
-            meta = self._metas[index]
-            if name != meta.name:
-                raise RuntimeError(
-                    f"weight source yielded '{name}' at position {index}, but "
-                    f"its metadata declared '{meta.name}'; the source must "
-                    "iterate in a stable order"
+        communicator = self._route_communicators[route_index]
+        stream = self._route_streams[route_index]
+        # Optimizer work may have used another stream.
+        torch.accelerator.synchronize(torch.accelerator.current_device_index())
+        with torch.cuda.stream(stream):
+            iterator = iter(self.source.iter_local())
+            for index in route.param_indices:
+                meta = self._metas[index]
+                try:
+                    name, shard = next(iterator)
+                except StopIteration as exc:
+                    raise RuntimeError(
+                        "weight source yielded too few parameters: "
+                        f"parameter {meta.name!r} is missing"
+                    ) from exc
+                if name != meta.name:
+                    raise RuntimeError(
+                        f"weight source yielded {name!r}, expected {meta.name!r}"
+                    )
+                local_shape = expected_local_shape(meta)
+                if shard.dtype != meta.dtype or tuple(shard.shape) != local_shape:
+                    raise ValueError(
+                        f"parameter {name!r} source returned {shard.dtype} "
+                        f"{tuple(shard.shape)}, expected "
+                        f"{meta.dtype} {local_shape}"
+                    )
+                src_mesh, src_placements = resolve_layout(
+                    meta.source_layout.mesh, meta.source_layout.placements
                 )
-            shard = tensor.detach().contiguous()
-            src_mesh, src_placements = resolve_layout(self._src_mesh, meta.placements)
-            dst_mesh, dst_placements = resolve_layout(
-                self._dst_mesh, self._dst_placements[index]
-            )
-            m2n.reshard(
-                shard,
-                None,
-                comm,
-                stream,
-                src_mesh=to_mesh(m2n, src_mesh),
-                src_placements=to_placements(m2n, src_placements),
-                dst_mesh=to_mesh(m2n, dst_mesh),
-                dst_placements=to_placements(m2n, dst_placements),
-                handle=self._handle,
-            )
-            # A custom source may yield temporary storage allocated on another
-            # stream. M2N retains only its device pointer for asynchronous work,
-            # so tell the allocator not to reuse that storage until this stream
-            # has finished with it. For storage allocated on this stream,
-            # record_stream is effectively a no-op.
-            shard.record_stream(stream)
-
-        # As in the other weight-transfer backends, wait before returning
-        # rather than relying on same-stream ordering. The caller may then
-        # safely mutate parameters or continue work on another stream.
+                dst_mesh, dst_placements = resolve_layout(
+                    route.dst_mesh, self._dst_placements[index]
+                )
+                m2n.reshard(
+                    shard,
+                    None,
+                    communicator,
+                    stream,
+                    src_mesh=to_mesh(m2n, src_mesh),
+                    src_placements=to_placements(m2n, src_placements),
+                    dst_mesh=to_mesh(m2n, dst_mesh),
+                    dst_placements=to_placements(m2n, dst_placements),
+                    handle=self._handle,
+                )
+                shard.record_stream(stream)
+            try:
+                name, _ = next(iterator)
+            except StopIteration:
+                pass
+            else:
+                raise RuntimeError(f"source yielded more parameters: {name!r}")
         stream.synchronize()
 
+    def _abort_data_plane(self) -> None:
+        """Abort every local communicator without waiting on CUDA streams."""
+        handle, self._handle = self._handle, None
+        communicators = list(self._route_communicators.values())
+        self._route_communicators = {}
+        streams, self._route_streams = self._route_streams, {}
+        self._routes = ()
+
+        for communicator in reversed(communicators):
+            try:
+                communicator.abort()
+            except BaseException:
+                logger.exception("failed to abort nccl_m2n communicator")
+        if handle is not None:
+            try:
+                handle.destroy()
+            except BaseException:
+                logger.exception("failed to destroy nccl_m2n handle")
+        self._dst_placements = None
+        self._dst_mesh = None
+        self._m2n = None
+        # Keep stream wrappers alive until communicator abort and handle
+        # destruction have completed.
+        del streams
+
     def shutdown(self) -> None:
-        """Destroy the m2n handle, join the helper thread, and drop the group."""
-        if self._handle is not None:
-            torch.accelerator.synchronize()
-            self._handle.destroy()
-            self._handle = None
-        if self._executor is not None:
-            self._executor.shutdown()
-            self._executor = None
-        self.group = None
+        """Finish pending GPU work and release M2N communication state."""
+        handle, self._handle = self._handle, None
+        communicators = list(self._route_communicators.values())
+        self._route_communicators = {}
+        streams, self._route_streams = self._route_streams, {}
+        self._routes = ()
+        self._metadata_group = None
+        self._dst_placements = None
+        self._dst_mesh = None
+        self._m2n = None
+
+        first_error: BaseException | None = None
+
+        def attempt(action: Any, message: str) -> None:
+            nonlocal first_error
+            try:
+                action()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+                logger.exception(message)
+
+        if handle is not None or communicators:
+            attempt(torch.accelerator.synchronize, "failed to synchronize nccl_m2n")
+        if handle is not None:
+            attempt(handle.destroy, "failed to destroy nccl_m2n handle")
+        for communicator in reversed(communicators):
+            attempt(
+                communicator.abort,
+                "failed to abort nccl_m2n communicator",
+            )
+        # Keep stream wrappers alive through communicator cleanup.
+        del streams
+        if first_error is not None:
+            raise first_error
