@@ -733,7 +733,10 @@ class MultiModalDataParser:
     ) -> tuple[DecodedFrames | MediaWithBytes[DecodedFrames], dict[str, Any] | None]:
         if isinstance(video, MediaWithBytes):
             new_video, metadata = self._get_video_with_metadata(video.media)
-            return MediaWithBytes(new_video, video.original_bytes), metadata
+            return (
+                MediaWithBytes(new_video, video.original_bytes, video.io_config),
+                metadata,
+            )
         if isinstance(video, tuple):
             frames, metadata = video
             return _convert_pil_frames(frames), metadata
@@ -802,7 +805,7 @@ class MultiModalDataParser:
         data_items: list[AudioItem | None]
         if (
             (is_list_of(data, float) and len(data) > 0)
-            or (isinstance(data, (np.ndarray, torch.Tensor)) and data.ndim == 1)
+            or (isinstance(data, (np.ndarray, torch.Tensor)) and data.ndim in (1, 2))
             or isinstance(data, tuple)
         ):
             data_items = [data]
@@ -819,6 +822,8 @@ class MultiModalDataParser:
                 continue
 
             audio, orig_sr = self._get_audio_with_sr(data_item)
+            if isinstance(audio, np.ndarray) and any(s < 0 for s in audio.strides):
+                audio = np.ascontiguousarray(audio)
             if orig_sr is None:
                 new_audio = audio
             else:
