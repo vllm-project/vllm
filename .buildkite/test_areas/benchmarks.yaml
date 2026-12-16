@@ -10,9 +10,9 @@ steps:
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
-  - benchmarks/attention_benchmarks/batch_spec.py
   - rust/src/bench/tests/python_serve_flags.txt
   - tests/benchmarks/
+  - benchmarks/attention_benchmarks/batch_spec.py
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/benchmarks/
