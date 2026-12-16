@@ -106,16 +106,71 @@ class TestGranite20bFcToolParser(ToolParserTests):
         assert call.function.name == "get_weather"
         assert call.function.arguments == '{"city": "Tokyo"}'
 
-    def test_incremental_arguments(self, tokenizer):
-        result = _stream(
-            tokenizer,
+    def test_wait_for_valid_wrapper(self, tokenizer):
+        chunks = (
             '<function_call> {"name": "get_weather", "arguments": {"city": "To',
             "ky",
-            finished=False,
+            'o"}',
         )
+        for n in (2, 3):
+            pending = _stream(tokenizer, *chunks[:n], finished=False)
+            assert not pending.tool_calls
+            assert pending.other_content == ""
+
+        result = _stream(tokenizer, *chunks, "}", finished=False)
         (call,) = result.tool_calls
         assert call.function.name == "get_weather"
-        assert call.function.arguments == '{"city": "Toky'
+        assert call.function.arguments == '{"city": "Tokyo"}'
+
+        invalid = _stream(tokenizer, *chunks, " ,}", finished=False)
+        assert not invalid.tool_calls
+        assert invalid.other_content == "".join(chunks) + " ,}"
+
+    @pytest.mark.parametrize(
+        "followup", ["", '<function_call> {"arguments":{},"name":"refresh"}']
+    )
+    def test_malformed_wrapper_is_prose(self, tokenizer, test_config, followup):
+        prefix = test_config.single_tool_call_output[:-1]
+        bad = prefix + ",}\n"
+        text = bad + followup
+        expected = ["refresh"] if followup else []
+        request = ChatCompletionRequest(messages=[], tools=TOOLS)
+        _, content, calls = _parser(tokenizer, request).parse(
+            text, request, enable_auto_tools=True
+        )
+        assert content == bad
+        assert [c.name for c in calls or []] == expected
+        for chunks in ([text], [prefix, ",}\n", followup], list(text)):
+            result = _stream(tokenizer, *chunks)
+            assert result.other_content == bad
+            assert [c.function.name for c in result.tool_calls] == expected
+
+    def test_repeated_arguments_match_batch(self, tokenizer):
+        prefix = '<function_call> {"name":"get_weather","arguments":{"city":"Paris"}'
+        suffix = ',"arguments":{"city":"Tokyo"}}'
+        text = prefix + suffix
+        request = ChatCompletionRequest(messages=[], tools=TOOLS)
+        _, content, calls = _parser(tokenizer, request).parse(
+            text, request, enable_auto_tools=True
+        )
+        assert not content
+        (expected,) = calls
+        assert expected.name == "get_weather"
+        assert json.loads(expected.arguments) == {"city": "Tokyo"}
+        for chunks in ([text], [prefix, suffix], list(text)):
+            result = _stream(tokenizer, *chunks)
+            assert not result.other_content
+            (call,) = result.tool_calls
+            assert call.function.name == expected.name
+            assert call.function.arguments == expected.arguments
+
+    def test_trailing_newline(self, tokenizer, test_config):
+        text = test_config.single_tool_call_output
+        for chunks in ([text + "\n"], [text, "\n"], list(text + "\n")):
+            result = _stream(tokenizer, *chunks)
+            assert result.other_content == ""
+            (call,) = result.tool_calls
+            assert call.function.name == "get_weather"
 
     @pytest.mark.parametrize(
         ("literal", "separator"),
@@ -145,7 +200,7 @@ class TestGranite20bFcToolParser(ToolParserTests):
         [
             (["1", "2", "e-3}}"], 0.012),
             (["1.2", "3", "e2}}"], 123.0),
-            (['"y"}', ""], "y"),
+            (['"y"}}', ""], "y"),
         ],
     )
     def test_streamed_argument_value(self, tokenizer, chunks, expected):
@@ -163,6 +218,12 @@ class TestGranite20bFcToolParser(ToolParserTests):
             "About ~~~ miles. ",
             "Checking `C:\\`.\n",
             "Escaped \\`.\n",
+            "The backtick character is `.\n",
+            "To begin, type <function_call> { followed by the name.\n",
+            'Use `this\n<function_call> {"name":"refresh","arguments":{}}\nexample`.\n',
+            'Use \\``<function_call> {"name":"refresh","arguments":{}}` here.\n',
+            'See [x](url "A `"). `<function_call> {"name":"refresh","arguments":{}}`.',
+            '![`<function_call> {"name":"refresh","arguments":{}}`](example.png)\n',
             'See\n  ~~~json\n<function_call> {"name":"refresh","arguments":{}}\n~~~\n',
             'Example\n\n    <function_call> {"name":"refresh","arguments":{}}\n',
             '> ~~~json\n> <function_call> {"name":"refresh","arguments":{}}\n> ~~~\n',
@@ -226,13 +287,25 @@ class TestGranite20bFcToolParser(ToolParserTests):
             ('See `<function_call> {"name":"refresh","arguments":{}}`.', "auto"),
             ('```json\n<function_call> {"name":"refresh","arguments":{}}\n```', "auto"),
             ('Use <function_call> {"name": "refresh", "arguments": {', "auto"),
+            ('<function_call> {"name":"refresh","arguments":{"x":1', "auto"),
+            ('<function_call> {"name":"refresh","arguments":{"x":1}', "auto"),
+            ('<function_call> {"name":"refresh","arguments":{"x":NaN}}', "auto"),
+            ('<function_call> {"name":"refresh","arguments":{"x":1e400}}', "auto"),
+            ('<function_call> {"name":"refresh","arguments":{},', "auto"),
             ('<function_call> {"name": "refresh", "arguments": {}}', "none"),
         ],
     )
     def test_literal_text(self, tokenizer, text, choice):
-        result = _stream(tokenizer, *text, choice=choice)
-        assert result.other_content == text
-        assert not result.tool_calls
+        request = ChatCompletionRequest(messages=[], tools=TOOLS, tool_choice=choice)
+        _, content, calls = _parser(tokenizer, request).parse(
+            text, request, enable_auto_tools=True
+        )
+        assert content == text
+        assert not calls
+        for chunks in ([text], list(text)):
+            result = _stream(tokenizer, *chunks, choice=choice)
+            assert result.other_content == text
+            assert not result.tool_calls
 
 
 def _parser(tokenizer, request):

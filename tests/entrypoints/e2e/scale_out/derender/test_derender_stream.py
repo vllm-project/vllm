@@ -15,6 +15,9 @@ import pytest
 import pytest_asyncio
 
 from tests.entrypoints.e2e.scale_out.derender.utils import stream_chat_derender
+from tests.entrypoints.unit_tests.scale_out.derender.test_derender import (
+    _make_generate_response,
+)
 from tests.entrypoints.unit_tests.scale_out.derender.test_derender_stream import (
     MODEL_NAME,
     _generate_logprobs,
@@ -23,9 +26,7 @@ from tests.entrypoints.unit_tests.scale_out.derender.test_derender_stream import
 from tests.utils import RemoteLaunchRenderServer, RemoteOpenAIServer
 from vllm.tokenizers import get_tokenizer
 
-pytestmark = pytest.mark.skip_rust_frontend(
-    "`vllm launch render` does not start the Rust frontend yet"
-)
+pytestmark = pytest.mark.skip_rust_frontend("Rust does not implement derender yet")
 
 
 @pytest.fixture(scope="module")
@@ -420,20 +421,8 @@ async def test_stream_parsed_matches_batch_reasoning(
     assert streamed["reasoning"] == batch_msg.get("reasoning")
 
 
-@pytest.mark.asyncio
-async def test_granite_call_after_prose_in_final_chunk(tokenizer):
-    text = (
-        "Let me check.\n"
-        '<function_call> {"name":"get_weather","arguments":{"city":"Tokyo"}}'
-    )
-    ids = tokenizer.encode(text, add_special_tokens=False)
-    sizes = [1, len(ids) - 1]
-    request = {
-        "model": MODEL_NAME,
-        "messages": [{"role": "user", "content": "Weather?"}],
-        "tools": _PARSER_TOOLS,
-        "tool_choice": "auto",
-    }
+@pytest.fixture(scope="module")
+def granite_server():
     args = [
         "--enforce-eager",
         "--enable-scale-out",
@@ -442,15 +431,82 @@ async def test_granite_call_after_prose_in_final_chunk(tokenizer):
         "granite-20b-fc",
     ]
     with RemoteOpenAIServer(MODEL_NAME, args) as server:
-        async with httpx.AsyncClient(base_url=server.url_for(""), timeout=30) as client:
+        yield server
+
+
+_GRANITE_CALL = '<function_call> {"name":"get_weather","arguments":{"city":"Paris"}}'
+_GRANITE_BAD = _GRANITE_CALL[:-1] + " ,}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "last", "content", "city"),
+    [
+        (
+            "Let",
+            " me check.\n" + _GRANITE_CALL.replace("Paris", "Tokyo"),
+            "Let me check.\n",
+            "Tokyo",
+        ),
+        (
+            "The backtick character is `.",
+            "\n" + _GRANITE_CALL,
+            "The backtick character is `.\n",
+            "Paris",
+        ),
+        (
+            "To begin, type <function_call> { followed by the name.",
+            "\n" + _GRANITE_CALL,
+            "To begin, type <function_call> { followed by the name.\n",
+            "Paris",
+        ),
+        (_GRANITE_CALL, "\n", None, "Paris"),
+        (_GRANITE_CALL[:-1], " ,}", _GRANITE_BAD, None),
+        (_GRANITE_CALL[:-3], '"}', _GRANITE_CALL[:-1], None),
+    ],
+    ids=["prose", "backtick", "brace", "newline", "malformed", "truncated"],
+)
+async def test_granite_call_after_prose_in_final_chunk(
+    granite_server, tokenizer, first, last, content, city
+):
+    ids = tokenizer.encode(first + last, add_special_tokens=False)
+    cut = len(tokenizer.encode(first, add_special_tokens=False))
+    assert tokenizer.decode(ids) == first + last
+    assert tokenizer.decode(ids[:cut]) == first
+    request = {
+        "model": MODEL_NAME,
+        "messages": [{"role": "user", "content": "Weather?"}],
+        "tools": _PARSER_TOOLS,
+        "tool_choice": "auto",
+    }
+    reason = "tool_calls" if city else "stop"
+    expected = [("get_weather", {"city": city})] if city else []
+    async with httpx.AsyncClient(
+        base_url=granite_server.url_for(""), timeout=30
+    ) as client:
+        batch = await client.post(
+            "/v1/chat/completions/derender",
+            json={
+                "model": MODEL_NAME,
+                "generate_response": _make_generate_response(ids),
+                "chat_request": request,
+            },
+        )
+        assert batch.status_code == 200, batch.text
+        (choice,) = batch.json()["choices"]
+        assert choice["finish_reason"] == reason
+        assert choice["message"].get("content") == content
+        functions = [c["function"] for c in choice["message"].get("tool_calls") or []]
+        assert [(f["name"], json.loads(f["arguments"])) for f in functions] == expected
+        for sizes in ([len(ids)], [cut, len(ids) - cut]):
             result = await stream_chat_derender(
                 client, ids, sizes, request, prompt_tokens=0, prompt_token_ids=[]
             )
-    assert result["finish_reason"] == "tool_calls"
-    assert result["content"] == "Let me check.\n"
-    (call,) = result["tool_calls"]
-    assert call["name"] == "get_weather"
-    assert json.loads(call["arguments"]) == {"city": "Tokyo"}
+            assert result["finish_reason"] == reason
+            assert result["content"] == content
+            assert [
+                (c["name"], json.loads(c["arguments"])) for c in result["tool_calls"]
+            ] == expected
 
 
 @pytest.mark.asyncio
