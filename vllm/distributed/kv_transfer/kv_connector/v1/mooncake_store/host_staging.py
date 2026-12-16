@@ -39,6 +39,49 @@ logger = init_logger(__name__)
 # Alignment of each key's slot in a staging buffer.
 STAGING_ALIGNMENT = 256
 
+# Staging budget per transfer thread when `host_staging_bytes` is unset and the
+# GPU needs staging: two 256 MiB buffers, each holding several KV keys.
+DEFAULT_HOST_STAGING_BYTES = 512 * 1024 * 1024
+
+
+def uses_host_page_tables(device_index: int) -> bool:
+    """Whether the GPU reads pageable host memory through the host's page tables.
+
+    This holds on a hardware-coherent host link such as NVLink-C2C (Grace).
+    There the driver copies pageable memory without its CPU bounce copy, so the
+    context lock is not held for long and staging is not needed.
+    """
+    from cuda.bindings import driver as drv
+
+    attribute = (
+        drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES
+    )
+    err, device = drv.cuDeviceGet(device_index)
+    if err == drv.CUresult.CUDA_SUCCESS:
+        err, value = drv.cuDeviceGetAttribute(attribute, device)
+    if err != drv.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuDeviceGetAttribute({attribute}) failed: {err}")
+    return bool(value)
+
+
+def resolve_host_staging_bytes(configured: int | None, device_index: int) -> int:
+    """The staging budget per transfer thread; 0 disables staging.
+
+    An explicit `host_staging_bytes` wins. Unset, staging is on with
+    `DEFAULT_HOST_STAGING_BYTES` on CUDA GPUs that reach host memory over a
+    non-coherent link (PCIe), and off elsewhere, including NVLink-C2C.
+    """
+    if configured is not None:
+        return configured
+    if not current_platform.is_cuda():
+        return 0
+    try:
+        coherent = uses_host_page_tables(device_index)
+    except (ImportError, RuntimeError) as e:
+        logger.warning("Mooncake host staging left off: %s", e)
+        return 0
+    return 0 if coherent else DEFAULT_HOST_STAGING_BYTES
+
 
 @dataclass(frozen=True)
 class StagingBatch:
