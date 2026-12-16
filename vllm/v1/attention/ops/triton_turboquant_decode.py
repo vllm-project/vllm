@@ -748,6 +748,7 @@ def triton_turboquant_decode_attention(
         BLOCK_DV=cfg["BLOCK_D"],
         Lv=D,
         OUTPUT_FP16=1 if out_dtype == torch.float16 else 0,
+        SPLIT_PAGE_SIZE=block_size if grouped_k4v4 else 1,
         num_warps=4,
         num_stages=2,
     )

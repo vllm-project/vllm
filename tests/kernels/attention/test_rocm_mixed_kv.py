@@ -194,6 +194,23 @@ def test_mixed_attention_matches_reconstructed_cache(
             grouped_k4v4=True,
         )
         torch.testing.assert_close(tiled, grouped, atol=0, rtol=0)
+        if not selected_pages:
+            packed_only = fused_attention(
+                decode_queries,
+                packed,
+                None,
+                None,
+                table,
+                decode_offsets,
+                *args[6:],
+                num_splits=32,
+                lse=lse,
+                grouped_k4v4=True,
+            )
+            torch.testing.assert_close(
+                packed_only, expected[[0, 6]], atol=0.008, rtol=0.016
+            )
+            torch.testing.assert_close(lse, expected_lse[[0, 6]], atol=0.008, rtol=0)
     if not selected_pages:
         packed_args = (query, packed, None, None, *args[4:])
         predicted = fused_attention(*packed_args, num_splits=4)

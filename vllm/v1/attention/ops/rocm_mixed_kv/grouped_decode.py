@@ -3,6 +3,7 @@
 """ROCm grouped decode for TurboQuant K4/V4 pages with a native sidecar."""
 
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.ops.triton_decode_attention import _page_split_bounds
 
 
 @triton.jit
@@ -53,9 +54,7 @@ def grouped_stage1(
     kv_head = tl.program_id(1)
     split = tl.program_id(2)
     length = tl.load(Lengths + batch)
-    split_len = tl.cdiv(length, NUM_KV_SPLITS)
-    lower = split * split_len
-    upper = tl.minimum(lower + split_len, length)
+    lower, upper = _page_split_bounds(length, split, NUM_KV_SPLITS, BLOCK_SIZE)
     if lower >= upper:
         return
     row = tl.load(Rows + batch) if HAS_TABLE_ROWS else batch
@@ -79,45 +78,45 @@ def grouped_stage1(
     acc = tl.zeros((BLOCK_HEADS, HEAD_DIM), tl.float32)
     running_max = tl.full((BLOCK_HEADS,), -float("inf"), tl.float32)
     running_sum = tl.zeros((BLOCK_HEADS,), tl.float32)
-    epochs = tl.arange(0, BLOCK_KV)
-    # A tile of query heads shares one unpack of the keys and values.
-    # Native keys use the original queries, while packed keys use rotated queries.
+    offsets = tl.arange(0, BLOCK_KV)
+    nibbles = dim // 2
+    shift = (dim % 2) * 4
+
+    # Whole-page splits let a tile share a single address and format decision.
     for begin in range(lower, upper, BLOCK_KV):
-        pos = begin + epochs
-        visible = pos < upper
-        page = tl.load(
-            Table + row.to(tl.int64) * stride_tb + pos // BLOCK_SIZE, visible, 0
-        )
-        offset = pos % BLOCK_SIZE
-        base = page.to(tl.int64) * stride_cb + offset * stride_ct + kv_head * stride_ch
-        packed = visible
-        if HAS_NATIVE:
-            slot = tl.load(Slots + page, visible, -1)
-            native = visible & (slot >= 0)
-            packed = visible & ~native
-        nibbles = dim // 2
-        shift = (dim % 2) * 4
-        k_codes = tl.load(Cache + base[:, None] + nibbles[None, :], packed[:, None], 0)
-        k = tl.load(Centroids + ((k_codes.to(tl.int32) >> shift[None, :]) & 15))
-        norm = _load_half(Cache, base + HEAD_DIM // 2, packed)
-        norm *= tl.rsqrt(tl.sum(k * k, 1) + 1e-16)
-        k = (k * norm[:, None]).to(tl.bfloat16)
-        scores = tl.dot(q, tl.trans(k))
-        vbase = base + HEAD_DIM // 2 + 2
-        v_codes = tl.load(Cache + vbase[:, None] + nibbles[None, :], packed[:, None], 0)
-        v_int = ((v_codes.to(tl.int32) >> shift[None, :]) & 15).to(tl.float32)
-        v_scale = _load_half(Cache, vbase + HEAD_DIM // 2, packed)
-        v_zero = _load_half(Cache, vbase + HEAD_DIM // 2 + 2, packed)
-        values = (v_int * v_scale[:, None] + v_zero[:, None]).to(tl.bfloat16)
-        if HAS_NATIVE:  # noqa: SIM102 (compile-time guard for optional buffers)
-            if tl.sum(native.to(tl.int32), 0) != 0:
-                addresses = (
-                    (slot.to(tl.int64) * BLOCK_SIZE + offset) * NUM_KV_HEADS + kv_head
-                )[:, None] * HEAD_DIM + dim[None, :]
-                nk = tl.load(NativeK + addresses, native[:, None], 0).to(tl.bfloat16)
-                nv = tl.load(NativeV + addresses, native[:, None], 0).to(tl.bfloat16)
-                scores = tl.where(native[None, :], tl.dot(nq, tl.trans(nk)), scores)
-                values = tl.where(native[:, None], nv, values)
+        visible = begin + offsets < upper
+        page = tl.load(Table + row.to(tl.int64) * stride_tb + begin // BLOCK_SIZE)
+        slot = tl.load(Slots + page) if HAS_NATIVE else -1
+        if HAS_NATIVE and slot >= 0:
+            addresses = (
+                (slot.to(tl.int64) * BLOCK_SIZE + offsets) * NUM_KV_HEADS + kv_head
+            )[:, None] * HEAD_DIM + dim[None, :]
+            nk = tl.load(NativeK + addresses, visible[:, None], 0).to(tl.bfloat16)
+            values = tl.load(NativeV + addresses, visible[:, None], 0).to(tl.bfloat16)
+            scores = tl.dot(nq, tl.trans(nk))
+        else:
+            base = (
+                page.to(tl.int64) * stride_cb
+                + offsets * stride_ct
+                + kv_head * stride_ch
+            )
+            # Packed keys use rotated queries. Values stay in their original space.
+            k_codes = tl.load(
+                Cache + base[:, None] + nibbles[None, :], visible[:, None], 0
+            )
+            k = tl.load(Centroids + ((k_codes.to(tl.int32) >> shift[None, :]) & 15))
+            norm = _load_half(Cache, base + HEAD_DIM // 2, visible)
+            norm *= tl.rsqrt(tl.sum(k * k, 1) + 1e-16)
+            k = (k * norm[:, None]).to(tl.bfloat16)
+            scores = tl.dot(q, tl.trans(k))
+            vbase = base + HEAD_DIM // 2 + 2
+            v_codes = tl.load(
+                Cache + vbase[:, None] + nibbles[None, :], visible[:, None], 0
+            )
+            v_int = ((v_codes.to(tl.int32) >> shift[None, :]) & 15).to(tl.float32)
+            v_scale = _load_half(Cache, vbase + HEAD_DIM // 2, visible)
+            v_zero = _load_half(Cache, vbase + HEAD_DIM // 2 + 2, visible)
+            values = (v_int * v_scale[:, None] + v_zero[:, None]).to(tl.bfloat16)
         scores = tl.where(visible[None, :], scores * ATTN_SCALE, -float("inf"))
         new_max = tl.maximum(running_max, tl.max(scores, 1))
         rescale = tl.exp(running_max - new_max)
