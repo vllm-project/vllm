@@ -15,6 +15,7 @@ from torch import nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -33,6 +34,8 @@ from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import (
 )
 from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
 
+logger = init_logger(__name__)
+
 
 class TreeVerifyMixin(DefaultModelState):
     """Model-state mixin that verifies draft trees with the runner's tree
@@ -44,7 +47,9 @@ class TreeVerifyMixin(DefaultModelState):
     (`InputBatch.spec_tree_path`) to the commit. Place it before the model
     state of the target.
 
-    It overrides five hooks of that model state, and each calls the base.
+    It overrides six hooks of that model state, and each calls the base.
+    `custom_sampler` turns the fused top-k / top-p samplers of the runner's
+    sampler off, so that the target draws every token with its keyed noise.
     `initialize_kv_cache` binds the commit after the base bound its own
     state. `preprocess_state` makes the speculator's parents the chain for
     the drafts of a step that is no tree step, before the runner reads them.
@@ -157,6 +162,24 @@ class TreeVerifyMixin(DefaultModelState):
             )
             == num_nodes
         )
+
+    def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
+        """Turn the fused top-k / top-p samplers of the runner's sampler off
+        (`use_flashinfer`, `use_xpu_sampler`) and return what the base
+        returns: the stock model states keep the runner's samplers.
+
+        The target then draws every token with the noise it keys by the seed
+        of the request and the position, never with a fused sampler, whose
+        draw a proposer cannot predict.
+        """
+        if sampler.use_flashinfer or sampler.use_xpu_sampler:
+            logger.info(
+                "Tree verification turns the fused top-k / top-p sampler off: "
+                "the target draws every token with its keyed noise."
+            )
+        sampler.use_flashinfer = False
+        sampler.use_xpu_sampler = False
+        return super().custom_sampler(sampler)
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables

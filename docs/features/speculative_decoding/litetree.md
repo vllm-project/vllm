@@ -176,12 +176,13 @@ For a request that samples at temperature 1.0, the tree head gives weight
 (`litetree_sampled_token_weight`) to the token it predicts the target's
 sampler will pick: it computes the noise that sampler keys by the seed of the
 request and the position, with the seed vLLM draws for a request without a
-`seed`. At another temperature the head makes no such prediction. The tree
-sampler draws through the server's regular sampler, which samples a request
-without a `seed` that sets `top_k` or `top_p` with FlashInfer's fused top-k /
-top-p sampler where that sampler is available; the fused sampler does not use
-the keyed noise, so the prediction does not apply to such a request either.
-The emitted tokens are exactly the target's sampling either way.
+`seed`. At another temperature the head makes no such prediction. vLLM can
+sample a request without a `seed` that sets `top_k` or `top_p` with
+FlashInfer's fused top-k / top-p sampler, which draws with noise of its own.
+A LiteTree server does not use that sampler, which the model state turns off
+at start-up: the target always draws with the keyed noise, so the prediction
+applies with or without a `seed`. The emitted tokens are exactly the target's
+own sampling.
 
 ### Commit
 
@@ -278,6 +279,9 @@ LiteTree makes the other checks of the list.
   for LiteTree), such as prompt chunks and a step that the model's context
   limit cuts short, run the chain forward; drafts from the tree head are then
   matched as a chain, still by sample-and-match.
+- FlashInfer's fused top-k / top-p sampler is off for the whole server, also
+  on steps without drafts and whatever `VLLM_USE_FLASHINFER_SAMPLER` is set
+  to; see [Sample-and-match](#sample-and-match).
 - Not validated: GPUs other than GB300 (compute capability 10.3), LoRA
   adapters, multimodal inputs, a server with prefix caching disabled
   (`--no-enable-prefix-caching`), and requests that set `min_tokens`,

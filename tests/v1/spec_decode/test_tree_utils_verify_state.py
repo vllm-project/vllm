@@ -284,6 +284,96 @@ def test_bind_tree_layers_refuses_a_layer_that_verifies_no_trees():
     assert "1 tree layers and these others: ['SimpleNamespace']" in message
 
 
+def test_custom_sampler_turns_the_fused_samplers_off_and_returns_the_base_result(
+    monkeypatch,
+):
+    """`custom_sampler` gets the sampler that the runner then hands to its
+    tree sampler. It turns the two fused top-k / top-p samplers of that
+    sampler off, writes nothing else, and returns what the base returns:
+    None for the stock model states, which keeps the runner's samplers, as
+    the runner requires of a server that drafts trees. A base with samplers
+    of its own is asked with the same sampler, and its answer is returned."""
+    model_state = make_model_state([])
+    flags_off = {"use_flashinfer": False, "use_xpu_sampler": False}
+    sampler = SimpleNamespace(use_flashinfer=True, use_xpu_sampler=True)
+
+    assert model_state.custom_sampler(sampler) is None
+
+    assert vars(sampler) == flags_off
+
+    own_samplers = (SimpleNamespace(), None)
+    asked = []
+    monkeypatch.setattr(
+        BaseState,
+        "custom_sampler",
+        lambda self, sampler: asked.append(sampler) or own_samplers,
+    )
+    sampler = SimpleNamespace(use_flashinfer=True, use_xpu_sampler=True)
+
+    assert model_state.custom_sampler(sampler) is own_samplers
+
+    assert_same_objects(asked, [sampler])
+    assert vars(sampler) == flags_off
+
+
+@pytest.mark.parametrize("fused_sampler", ["use_flashinfer", "use_xpu_sampler"])
+def test_stock_sampler_draws_with_no_fused_sampler_after_custom_sampler(
+    fused_sampler,
+):
+    """`custom_sampler` writes two attributes of the stock `Sampler` by
+    name, so the names are held here against `Sampler.sample` itself. With
+    either fused sampler on, `Sampler.sample` asks for a fused draw of a
+    request without a seed that sets `top_p`, a draw that no proposer can
+    predict; after the hook it asks for a draw with the keyed noise.
+
+    The sampler is built without its constructor, which needs a GPU, as the
+    fields that `Sampler.sample` reads up to the draw: a flag under another
+    name, or one flag more, is a field that is missing here."""
+    model_state = make_model_state([])
+    batch = make_input_batch([0] * NUM_NODES, torch.device("cpu"))
+    row_top_p = torch.full((NUM_NODES,), 0.95)
+    fused_draws = []
+
+    def sample_random(
+        logits, expanded_idx_mapping, idx_mapping_np, pos, top_k, top_p, use_fused
+    ):
+        fused_draws.append(use_fused)
+        return logits, logits
+
+    sampler = object.__new__(Sampler)
+    # What comes before and after the choice of the draw is not run.
+    sampler.apply_sampling_params = lambda logits, *args, **kwargs: logits
+    sampler._sample_random = sample_random
+    # One request that is not greedy, sets `top_p` and has no seed of its own.
+    sampler.sampling_states = SimpleNamespace(
+        get_top_k_top_p=lambda expanded_idx_mapping, idx_mapping_np: (None, row_top_p),
+        any_greedy=lambda idx_mapping_np: False,
+        any_explicit_seed=lambda idx_mapping_np: False,
+    )
+    sampler.use_flashinfer = fused_sampler == "use_flashinfer"
+    sampler.use_xpu_sampler = fused_sampler == "use_xpu_sampler"
+
+    def sample():
+        sampler.sample(
+            torch.zeros(NUM_NODES, VOCAB),
+            batch.expanded_idx_mapping,
+            batch.idx_mapping,
+            batch.idx_mapping_np,
+            batch.positions,
+            batch.input_ids,
+            batch.expanded_local_pos,
+            batch.seq_lens_cpu_upper_bound.numpy(),
+        )
+
+    sample()
+    assert fused_draws == [True]
+
+    assert model_state.custom_sampler(sampler) is None
+
+    sample()
+    assert fused_draws == [True, False]
+
+
 @pytest.mark.parametrize(
     ("cudagraph_mode", "accepted"),
     [
