@@ -118,10 +118,6 @@ class Ernie45ToolParser(ToolParser):
                 logger.warning(
                     "Regex timeout occurred when matching tool call pattern."
                 )
-                logger.debug(
-                    "Regex timeout occurred when matching user input: %s",
-                    model_output,
-                )
                 return ExtractedToolCallInformation(
                     tools_called=False, tool_calls=[], content=model_output
                 )

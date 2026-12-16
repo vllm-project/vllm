@@ -94,7 +94,10 @@ class HYV3ToolParser(ToolParser):
             if tool.function.name == function_name:
                 if tool.function.parameters is None:
                     return {}
-                return tool.function.parameters.get("properties", {}).get(arg_key, {})
+                properties = tool.function.parameters.get("properties", {})
+                if not isinstance(properties, dict):
+                    return {}
+                return properties.get(arg_key, {})
         logger.warning("No tool named '%s'.", function_name)
         return {}
 
@@ -408,10 +411,6 @@ class HYV3ToolParser(ToolParser):
                 self._stream_regex_timed_out = True
                 logger.warning(
                     "Regex timeout occurred when matching tool call pattern."
-                )
-                logger.debug(
-                    "Regex timeout occurred when matching user input: %s",
-                    model_output,
                 )
                 return ExtractedToolCallInformation(
                     tools_called=False, tool_calls=[], content=model_output

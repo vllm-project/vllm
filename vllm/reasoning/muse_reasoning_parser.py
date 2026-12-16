@@ -448,10 +448,6 @@ class MuseReasoningParser(ReasoningParser):
             return reasoning, content
         except TimeoutError:
             logger.warning("Regex timeout occurred when matching reasoning pattern.")
-            logger.debug(
-                "Regex timeout occurred when matching user input: %s",
-                model_output,
-            )
             return None, model_output
 
     def extract_reasoning_streaming(
