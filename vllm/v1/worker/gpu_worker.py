@@ -86,7 +86,11 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
-from vllm.preload.model_share import ModelShareEngine
+from vllm.preload.model_share import (
+    ModelShareEngine,
+    abort_async_model_load,
+    wait_for_async_model_load,
+)
 from vllm.preload.utils import ExternalWeightCharges
 from vllm.profiler.wrapper import (
     create_graph_capture_profiler,
@@ -1315,6 +1319,8 @@ class Worker(WorkerBase):
 
             rocm_aiter_ops.log_untuned_gemm_shapes()
 
+        wait_for_async_model_load(self.model_runner.model)
+
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
         self._maybe_activate_jit_monitor()
@@ -1947,7 +1953,9 @@ class Worker(WorkerBase):
         # Release GPU resources held by the model runner so that memory
         # can be reclaimed when running in-process
         if model_runner := getattr(self, "model_runner", None):
-            unbind_model_loader(getattr(model_runner, "model", None))
+            model = getattr(model_runner, "model", None)
+            abort_async_model_load(model)
+            unbind_model_loader(model)
             model_runner.shutdown()
 
         # Finish communicator retirement before distributed shutdown. Release
@@ -1985,6 +1993,17 @@ def init_worker_distributed_environment(
         moe_backend=getattr(vllm_config.kernel_config, "moe_backend", None),
     )
     set_custom_all_reduce(not parallel_config.disable_custom_all_reduce)
+    if (
+        parallel_config.dcp_comm_backend == "flashinfer_a2a_fused"
+        and parallel_config.decode_context_parallel_size > 1
+    ):
+        # FlashInfer's DCP workspace needs this process-wide backend, which
+        # must be selected before any communicator allocates.
+        from vllm.distributed.device_communicators.symm_mem import (
+            select_nccl_symm_mem_backend,
+        )
+
+        select_nccl_symm_mem_backend()
 
     init_method = distributed_init_method or "env://"
 
