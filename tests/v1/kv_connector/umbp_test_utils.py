@@ -452,6 +452,7 @@ def make_scheduler_output(
             SimpleNamespace(req_ids=[]) if cached_reqs is None else cached_reqs
         ),
         num_scheduled_tokens=dict(scheduled_tokens or {}),
+        total_num_scheduled_tokens=sum((scheduled_tokens or {}).values()),
         kv_connector_block_state=block_state,
         new_block_ids_to_zero=None,
     )
