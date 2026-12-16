@@ -193,6 +193,8 @@ class KVCacheEvictionEvent:
     lifetime_seconds: float
     idle_seconds: float
     reuse_gaps_seconds: tuple[float, ...]
+    # Kind of the block's KV cache group, e.g. "full_attention".
+    kv_cache_kind: str = "unknown"
 
 
 @dataclass(slots=True)

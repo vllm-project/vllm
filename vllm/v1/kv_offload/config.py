@@ -64,6 +64,9 @@ class OffloadingGroupConfig:
     # Chunks of this group the tier keeps for one request, or None when
     # attention reaches back without a bound (a full layer).
     sliding_window_size_in_chunks: int | None = None
+    # Kind of the group's layers as reported in KV cache events, e.g.
+    # "full_attention", "sliding_window" or "mamba". A metrics label only.
+    kv_cache_kind: str = "unknown"
 
 
 @dataclass(frozen=True, slots=True)

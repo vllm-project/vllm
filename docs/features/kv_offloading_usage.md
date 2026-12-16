@@ -300,6 +300,8 @@ A demand is a consumer asking for the chunk: a scheduled CPU-to-GPU load, a peer
 | `vllm:kv_offload_cpu_chunk_idle_before_evict_seconds` | Capacity eviction of a used chunk | Seconds since the last demand. For an unused chunk this equals the lifetime, so it is not observed. |
 | `vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds` | First demand of a residency | Seconds from readiness to the first demand. |
 
+Every metric also carries a `kv_cache_kind` label with the kind of the chunk's KV cache group (`full_attention`, `sliding_window`, `mamba`, ...).
+
 A failed or partial store and a cache reset record nothing. All times use the monotonic clock of this engine, never the peer's.
 
 ## Custom Eviction Policies

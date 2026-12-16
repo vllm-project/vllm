@@ -665,6 +665,11 @@ class BlockPool:
         if block.block_hash is None:
             # A block without a hash has no entries in the cache yet.
             block.set_block_hash(block_hash_with_group_id, num_tokens=num_tokens)
+            if self.metrics_collector is not None:
+                # Residency is sampled only for blocks that can be hit.
+                self.metrics_collector.on_block_cached(
+                    block, get_group_id(block_hash_with_group_id)
+                )
         elif (
             block.block_hash == block_hash_with_group_id
             or self.cached_block_hash_to_block.contain(
@@ -692,6 +697,9 @@ class BlockPool:
         assert dst_block.block_hash is None
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         num_tokens = src_block.block_hash_num_tokens
+        if self.metrics_collector is not None:
+            # The cached copy carries on the sampled residency of the source.
+            self.metrics_collector.on_block_moved(src_block, dst_block)
         moved_hashes = self._remove_cached_block_hashes(src_block)
         for block_hash in moved_hashes:
             # `num_tokens` only applies to the first (primary) insertion.
@@ -719,27 +727,19 @@ class BlockPool:
         if self._reuse_watchers:
             self._notify_reuse(ret)
 
-        # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
-            if self.metrics_collector:
-                for block in ret:
+            for block in ret:
+                # Most blocks were never cached, so skip the call when possible.
+                # The metrics collector samples only hashed blocks, so it has
+                # nothing to record for the others either.
+                if block.block_hash is not None:
                     self._maybe_evict_cached_block(block)
-                    assert block.ref_cnt == 0
-                    block.ref_cnt = 1
-                    self.metrics_collector.on_block_allocated(block)
-            else:
-                for block in ret:
-                    # Most blocks were never cached, so skip the call when possible.
-                    if block.block_hash is not None:
-                        self._maybe_evict_cached_block(block)
-                    assert block.ref_cnt == 0
-                    block.ref_cnt = 1
+                assert block.ref_cnt == 0
+                block.ref_cnt = 1
         else:
             for block in ret:
                 assert block.ref_cnt == 0
                 block.ref_cnt = 1
-                if self.metrics_collector:
-                    self.metrics_collector.on_block_allocated(block)
         return ret
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
@@ -844,6 +844,7 @@ class BlockPool:
         blocks_to_evict_last = []
         blocks_to_evict_first = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
+        metrics_collector = self.metrics_collector
         for block in ordered_blocks:
             if block.is_null:  # never pooled; its ref_cnt is not maintained
                 continue
@@ -854,6 +855,10 @@ class BlockPool:
                 continue
             block.ref_cnt -= 1
             if block.ref_cnt == 0:
+                if metrics_collector is not None and block.block_hash is not None:
+                    # A cached block is idle from its last release, not from
+                    # its last hit: the owning request may hold it for minutes.
+                    metrics_collector.on_block_released(block)
                 if block.block_hash is None or not self.enable_caching:
                     # LIFO reuse of non-cached blocks for better GPU locality.
                     blocks_to_evict_first.append(block)

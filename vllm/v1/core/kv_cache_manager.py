@@ -178,6 +178,20 @@ class KVCacheManager:
         # this comment because when the log stats is enabled there are still
         # potential configs we could expose in the future.
         self.prefix_cache_stats = PrefixCacheStats() if collect_stats else None
+        self.kv_cache_event_metadata = tuple(
+            (
+                get_kv_cache_kind(
+                    group.manager_config, group.kv_cache_specs.values()
+                ).value,
+                getattr(group.manager_config.params, "sliding_window", None),
+            )
+            for group in kv_cache_config.kv_cache_groups
+        )
+        if self.metrics_collector is not None:
+            # Before the coordinator: pools built with it copy the kinds.
+            self.metrics_collector.set_group_kinds(
+                [kind for kind, _ in self.kv_cache_event_metadata]
+            )
 
         self.coordinator = get_kv_cache_coordinator(
             kv_cache_config=kv_cache_config,
@@ -234,15 +248,6 @@ class KVCacheManager:
         # admitting waiting/preempted requests, to avoid frequent preemptions.
         assert watermark >= 0.0, "watermark must be non-negative"
         self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
-        self.kv_cache_event_metadata = tuple(
-            (
-                get_kv_cache_kind(
-                    group.manager_config, group.kv_cache_specs.values()
-                ).value,
-                getattr(group.manager_config.params, "sliding_window", None),
-            )
-            for group in kv_cache_config.kv_cache_groups
-        )
 
         # Pre-constructed KVCacheBlocks with no blocks, callers should use this
         # via create_kv_cache_blocks instead of creating new ones to avoid GC

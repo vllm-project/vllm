@@ -165,11 +165,14 @@ def test_hisparse_host_residency_reported_as_hisparse_metrics():
     with patch("time.monotonic_ns", return_value=6_000_000_000):
         device.evict_blocks({1})
 
-    assert collector.drain_events() == [KVCacheEvictionEvent(5.0, 5.0, ())]
+    assert collector.drain_events() == [
+        KVCacheEvictionEvent(5.0, 5.0, (), kv_cache_kind="full_attention")
+    ]
     stats = scheduler.get_kv_connector_stats()
     assert stats is not None
     assert stats.data["host_block_lifetime_seconds"] == [2.0]
-    assert stats.data["host_block_idle_before_evict_seconds"] == [2.0]
+    # Idle counts from the free at t=4, not from caching at t=2.
+    assert stats.data["host_block_idle_before_evict_seconds"] == [0.0]
 
 
 def test_no_forward_enqueues_deferred_hisparse_transfers(
