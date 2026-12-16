@@ -7,8 +7,8 @@ use xgrammar_structural_tag::format::Format;
 use crate::output_grammar::{self, OutputGrammarContext};
 
 use super::{
-    DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningError,
-    ReasoningParser, Result,
+    DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
+    Result,
 };
 
 /// Internal HY reasoning stage used by the unified HY parsers.
@@ -30,18 +30,9 @@ impl HyReasoningParser {
     }
 }
 
+// No `create`: suffix discovery belongs to the unified HY parser so its
+// reasoning and tool delimiters always use the same tokenizer-derived value.
 impl ReasoningParser for HyReasoningParser {
-    // Suffix discovery belongs to the unified HY parser so its reasoning and
-    // tool delimiters always use the same tokenizer-derived value.
-    fn create(_tokenizer: DynTokenizer) -> Result<Box<dyn ReasoningParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Err(ReasoningError::DummyUnifiedParser {
-            name: "hy".to_string(),
-        })
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.inner.initialize(prompt_token_ids)
     }

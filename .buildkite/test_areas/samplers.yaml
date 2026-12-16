@@ -2,22 +2,29 @@ group: Samplers
 depends_on: 
   - image-build
 steps:
-- label: ":nvidia: (H200 MIG 18GB) Samplers"
-  device: h200_18gb
+# FlashInfer 0.7+ top-k masking requires >16 SMs, which excludes H200 MIG
+# slices (16 SMs); L4 provides 58 SMs and 24 GiB VRAM.
+- label: ":nvidia: (L4) Samplers"
+  device: l4
+  num_devices: 1
   key: samplers-test
   automatic_shard: true
-  timeout_in_minutes: 60
+  timeout_in_minutes: 75
   source_file_dependencies:
   - vllm/model_executor/layers
   - vllm/sampling_metadata.py
+  - vllm/v1/sample/
   - tests/samplers
+  - tests/v1/sample/test_topk_topp_sampler.py
   - tests/conftest.py
   - vllm/entrypoints/generate/beam_search
+  working_dir: "/vllm-workspace/"
   commands:
     # VLLM_USE_FLASHINFER_SAMPLER defaults to 1 now, so we need to pin both
     # values explicitly to still cover the PyTorch-native (Triton) path.
-    - VLLM_USE_FLASHINFER_SAMPLER=0 pytest -v -s samplers -k "not test_beam_search_passes_multimodal_data"
-    - VLLM_USE_FLASHINFER_SAMPLER=1 pytest -v -s samplers -k "not test_beam_search_passes_multimodal_data"
+    - VLLM_USE_FLASHINFER_SAMPLER=0 pytest -v -s tests/samplers -k "not test_beam_search_passes_multimodal_data"
+    - VLLM_USE_FLASHINFER_SAMPLER=1 pytest -v -s tests/samplers -k "not test_beam_search_passes_multimodal_data"
+    - pytest -v -s tests/v1/sample/test_topk_topp_sampler.py
   mirror:
     amd:
       automatic_shard: true
@@ -37,11 +44,13 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       commands:
-      - pytest -v -s samplers -k "not test_beam_search_passes_multimodal_data"
+      - pytest -v -s tests/samplers -k "not test_beam_search_passes_multimodal_data"
 
-# Qwen2-Audio-7B leaves no room for KV cache on a 16 GiB slice.
-- label: ":nvidia: (H200 MIG 35GB) Samplers Multimodal Beam Search"
-  device: h200_35gb
+# FlashInfer 0.7+ top-k masking needs >16 SMs (excludes 16-SM H200 MIG);
+# Qwen2-Audio-7B with max_model_len=2048 fits on L4 (58 SMs, 24 GiB).
+- label: ":nvidia: (L4) Samplers Multimodal Beam Search"
+  device: l4
+  num_devices: 1
   key: samplers-multimodal-beam-search
   automatic_shard: true
   timeout_in_minutes: 30
@@ -50,9 +59,10 @@ steps:
   - tests/samplers
   - tests/conftest.py
   - vllm/entrypoints/generate/beam_search
+  working_dir: "/vllm-workspace/"
   commands:
-    - VLLM_USE_FLASHINFER_SAMPLER=0 pytest -v -s samplers/test_beam_search.py::test_beam_search_passes_multimodal_data
-    - VLLM_USE_FLASHINFER_SAMPLER=1 pytest -v -s samplers/test_beam_search.py::test_beam_search_passes_multimodal_data
+    - VLLM_USE_FLASHINFER_SAMPLER=0 pytest -v -s tests/samplers/test_beam_search.py::test_beam_search_passes_multimodal_data
+    - VLLM_USE_FLASHINFER_SAMPLER=1 pytest -v -s tests/samplers/test_beam_search.py::test_beam_search_passes_multimodal_data
   mirror:
     amd:
       automatic_shard: true
@@ -61,7 +71,7 @@ steps:
       device: mi355_dpx
       num_devices: 1
       timeout_in_minutes: 45
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -73,4 +83,4 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       commands:
-      - pytest -v -s samplers/test_beam_search.py::test_beam_search_passes_multimodal_data
+      - pytest -v -s tests/samplers/test_beam_search.py::test_beam_search_passes_multimodal_data

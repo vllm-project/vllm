@@ -16,7 +16,7 @@ from vllm.utils.import_utils import has_torchcodec_image_decoding
 from vllm.utils.serial_utils import numpy2tensor, tensor2base64
 from vllm.utils.sparse_utils import (
     check_sparse_tensor_invariants_threadsafe,
-    check_torch_archive_size,
+    load_torch_payload,
     safe_to_dense,
 )
 
@@ -49,9 +49,10 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         image_mode: str | None = "RGB",
         *,
         decoded_budget: MediaDecodedBudget | None = None,
+        max_filesize_mb: int | float | None = 256,
         **kwargs,
     ) -> None:
-        super().__init__()
+        super().__init__(max_filesize_mb=max_filesize_mb)
 
         # Target mode for loaded images; `None` keeps the original mode
         # (i.e. no conversion, alpha channel is preserved as-is).
@@ -120,6 +121,7 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         }
 
     def load_bytes(self, data: bytes) -> MediaWithBytes[Image.Image | torch.Tensor]:
+        self._validate_encoded_size(len(data))
         try:
             # Opening only parses the header, so the limits below are checked
             # before any pixel data is decoded.
@@ -163,9 +165,11 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
     def load_base64(
         self, media_type: str, data: str
     ) -> MediaWithBytes[Image.Image | torch.Tensor]:
+        self._validate_base64_size(data)
         return self.load_bytes(pybase64.b64decode(data, validate=True))
 
     def load_file(self, filepath: Path) -> MediaWithBytes[Image.Image | torch.Tensor]:
+        self._validate_encoded_size(filepath.stat().st_size)
         return self.load_bytes(filepath.read_bytes())
 
     def encode_base64(
@@ -196,11 +200,7 @@ class ImageEmbeddingMediaIO(MediaIO[torch.Tensor]):
         super().__init__()
 
     def _load_pickled_torch(self, data: bytes) -> torch.Tensor:
-        check_torch_archive_size(data, parameter="image_embeds")
-        buffer = BytesIO(data)
-        with check_sparse_tensor_invariants_threadsafe():
-            tensor = torch.load(buffer, weights_only=True)
-            return safe_to_dense(tensor, parameter="image_embeds")
+        return load_torch_payload(data, parameter="image_embeds")
 
     def _load_numpy(self, data: bytes) -> torch.Tensor:
         with BytesIO(data) as buffer:
