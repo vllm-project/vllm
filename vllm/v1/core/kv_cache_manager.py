@@ -76,67 +76,35 @@ class KVCacheBlocks:
         allow_none: Literal[False] = False,
         *,
         group_ids: Sequence[int] | None = None,
-    ) -> tuple[list[int], ...]: ...
-
-    @overload
-    def get_block_ids(
-        self,
-        allow_none: Literal[True] = True,
-        *,
-        group_ids: Sequence[int] | None = None,
-    ) -> tuple[list[int], ...] | None: ...
-
-    def get_block_ids(
-        self,
-        allow_none: bool = False,
-        *,
-        group_ids: Sequence[int] | None = None,
-    ) -> tuple[list[int], ...] | None:
-        """Converts the KVCacheBlocks instance to block_ids.
-
-        Args:
-            allow_none: Return None when every selected group is empty.
-            group_ids: KV cache groups to include. Includes all groups by default.
-
-        Returns:
-            tuple[list[int], ...]: A tuple of lists where:
-                - the outer tuple corresponds to KV cache groups
-                - each inner list contains the block_ids of the blocks in that
-                  group
-
-        """
-        groups = (
-            self.blocks
-            if group_ids is None
-            else tuple(self.blocks[group_id] for group_id in group_ids)
-        )
-        if allow_none and all(len(group) == 0 for group in groups):
-            return None
-        return tuple([blk.block_id for blk in group] for group in groups)
-
-    @overload
-    def get_block_ids_array(
-        self,
-        allow_none: Literal[False] = False,
-        *,
-        group_ids: Sequence[int] | None = None,
     ) -> tuple[array.array[int], ...]: ...
 
     @overload
-    def get_block_ids_array(
+    def get_block_ids(
         self,
         allow_none: Literal[True] = True,
         *,
         group_ids: Sequence[int] | None = None,
     ) -> tuple[array.array[int], ...] | None: ...
 
-    def get_block_ids_array(
+    def get_block_ids(
         self,
         allow_none: bool = False,
         *,
         group_ids: Sequence[int] | None = None,
     ) -> tuple[array.array[int], ...] | None:
-        """Converts the KVCacheBlocks instance to per-group int32 arrays."""
+        """Converts the KVCacheBlocks instance to per-group int32 arrays.
+
+        Args:
+            allow_none: Return None when every selected group is empty.
+            group_ids: KV cache groups to include. Includes all groups by default.
+
+        Returns:
+            tuple[array.array[int], ...]: A tuple of int32 arrays where:
+                - the outer tuple corresponds to KV cache groups
+                - each inner array contains the block_ids of the blocks in that
+                  group
+
+        """
         groups = (
             self.blocks
             if group_ids is None
@@ -942,7 +910,7 @@ class KVCacheManager:
         """Get the blocks of a request."""
         return self.create_kv_cache_blocks(self.coordinator.get_blocks(request_id))
 
-    def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
+    def get_block_ids(self, request_id: str) -> tuple[array.array[int], ...]:
         """Get the block ids of a request."""
         return self.get_blocks(request_id).get_block_ids()
 
@@ -964,11 +932,11 @@ class KVCacheManager:
                 for spec in group.kv_cache_specs.values()
             )
             if not is_attention or issubclass(group.manager_cls, CrossAttentionManager):
-                clipped_block_ids.append(ids)
+                clipped_block_ids.append(ids.tolist())
                 continue
 
             num_valid_blocks = cdiv(num_computed_tokens, manager.block_size)
-            clipped_block_ids.append(ids[:num_valid_blocks])
+            clipped_block_ids.append(ids[:num_valid_blocks].tolist())
         return tuple(clipped_block_ids)
 
     def estimate_cached_tokens(self, request: Request) -> int:

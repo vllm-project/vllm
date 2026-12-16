@@ -1524,7 +1524,7 @@ def test_hybrid_read_writes_the_state_block_a_full_local_hit_resumes_from():
     recv = output.kv_connector_metadata.reqs_to_recv[first.request_id]
     # The block of the locally recomputed last token has no remote source.
     assert len(first_attn_blocks) == 3
-    assert recv.local_block_ids[0] == first_attn_blocks[:2]
+    assert recv.local_block_ids[0] == list(first_attn_blocks[:2])
     assert recv.remote_block_ids[0] == [10, 11]
     scheduler.update_from_output(output, create_model_runner_output([first]))
     _, output = _schedule_remote_prefill(scheduler, 2, num_tokens)

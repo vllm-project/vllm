@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Compare the with and without prefix caching."""
 
+import array
 import copy
 import gc
 import weakref
@@ -1136,7 +1137,7 @@ def test_hisparse_writes_back_prefix_without_allocating_hot_blocks(
     assert _allocate_scheduled(manager, request, num_new_tokens=len(tokens)) is not None
     blocks = manager.get_block_ids(request.request_id)
     assert len(blocks[2]) == 2
-    assert blocks[3] == []
+    assert not blocks[3]
 
     transfers = _build_transfer_command(manager).page_transfers
     assert len(transfers) == 2
@@ -1172,7 +1173,7 @@ def test_hisparse_writes_back_prefix_without_allocating_hot_blocks(
     assert num_computed == 2 * HISPARSE_BLOCK_SIZE
     blocks = manager.get_block_ids(request.request_id)
     assert len(blocks[2]) == 2
-    assert blocks[3] == []
+    assert not blocks[3]
 
 
 @pytest.mark.parametrize("num_device_groups", [1, 3])
@@ -1714,7 +1715,7 @@ def test_hisparse_device_request_can_grow_without_hot_capacity():
     # Three free blocks fit the next indexer/device pages, but not a hot buffer.
     assert manager.block_pool.get_num_free_blocks() == 3
     assert _allocate_scheduled(manager, request, num_new_tokens=1) is not None
-    assert manager.get_block_ids(request.request_id)[3] == []
+    assert not manager.get_block_ids(request.request_id)[3]
 
 
 def test_hisparse_capacity_query_does_not_require_hot_blocks():
@@ -1948,7 +1949,7 @@ def test_hisparse_prefix_hit_under_pressure_revives_surviving_copies(
         for page in range(3)
     ]
     _, indexer, _, hot = manager.get_block_ids("resumed")
-    gpu_ids = [block_id for block_id in indexer + device_ids + hot if block_id]
+    gpu_ids = [block_id for block_id in (*indexer, *device_ids, *hot) if block_id]
     assert len(gpu_ids) == len(set(gpu_ids))
 
 
@@ -2548,7 +2549,7 @@ def test_block_ids_for_computed_tokens_use_dcp_block_size(dcp):
     num_computed_blocks = cdiv(62, block_size)
     assert len(block_ids) == num_computed_blocks + 1
     assert manager.get_block_ids_for_computed_tokens("0", 62) == (
-        block_ids[:num_computed_blocks],
+        block_ids[:num_computed_blocks].tolist(),
     )
 
 
@@ -2577,7 +2578,9 @@ def test_prefill(hash_fn):
     blocks = manager.allocate_slots(
         req0, 55, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
-    assert blocks is not None and blocks.get_block_ids() == ([1, 2, 3, 4],)
+    assert blocks is not None and blocks.get_block_ids() == (
+        array.array("i", [1, 2, 3, 4]),
+    )
 
     # Check full block metadata
     parent_block_hash = None
@@ -2602,13 +2605,13 @@ def test_prefill(hash_fn):
     req1 = make_request("1", common_token_ids + unique_token_ids, block_size, hash_fn)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
     assert len(req1.block_hashes) == 3
-    assert computed_blocks.get_block_ids() == ([1, 2, 3],)
+    assert computed_blocks.get_block_ids() == (array.array("i", [1, 2, 3]),)
     assert num_computed_tokens == 3 * 16
     num_new_tokens = 53 - 3 * 16
     blocks = manager.allocate_slots(
         req1, num_new_tokens, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
-    assert blocks is not None and blocks.get_block_ids() == ([5],)
+    assert blocks is not None and blocks.get_block_ids() == (array.array("i", [5]),)
     for block in computed_blocks.blocks[0]:
         assert block.ref_cnt == 2
 
@@ -2635,13 +2638,15 @@ def test_prefill(hash_fn):
     req2 = make_request("2", common_token_ids + unique_token_ids, block_size, hash_fn)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req2)
     assert len(req2.block_hashes) == 3
-    assert computed_blocks.get_block_ids() == ([1, 2, 3],)
+    assert computed_blocks.get_block_ids() == (array.array("i", [1, 2, 3]),)
     assert num_computed_tokens == 3 * 16
     num_new_tokens = 53 - 3 * 16
     blocks = manager.allocate_slots(
         req2, num_new_tokens, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
-    assert blocks is not None and blocks.get_block_ids() == ([5],)  # reuse partial [5]
+    assert blocks is not None and blocks.get_block_ids() == (
+        array.array("i", [5]),
+    )  # reuse partial [5]
 
     # Although we only have 6 free blocks, we have 8 blocks in
     # the free block queue due to lazy removal.
@@ -2661,7 +2666,7 @@ def test_prefill(hash_fn):
     )
     # This block ID order also checks the eviction order.
     assert blocks is not None and blocks.get_block_ids() == (
-        [5, 4, 6, 7, 8, 9, 10, 3, 2, 1],
+        array.array("i", [5, 4, 6, 7, 8, 9, 10, 3, 2, 1]),
     )
 
     assert free_block_queue.num_free_blocks == 0
@@ -2733,9 +2738,9 @@ def test_prefill_hybrid_model():
         req0, 55, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
     assert blocks is not None and blocks.get_block_ids() == (
-        [1, 2, 3, 4],
-        [5, 6, 7, 8],
-        [9, 10, 11, 12],
+        array.array("i", [1, 2, 3, 4]),
+        array.array("i", [5, 6, 7, 8]),
+        array.array("i", [9, 10, 11, 12]),
     )
 
     # Check full block metadata
@@ -2763,13 +2768,21 @@ def test_prefill_hybrid_model():
     req1 = make_request("1", common_token_ids + unique_token_ids, block_size, hash_fn)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
     assert len(req1.block_hashes) == 3
-    assert computed_blocks.get_block_ids() == ([1, 2, 3], [0, 6, 7], [0, 10, 11])
+    assert computed_blocks.get_block_ids() == (
+        array.array("i", [1, 2, 3]),
+        array.array("i", [0, 6, 7]),
+        array.array("i", [0, 10, 11]),
+    )
     assert num_computed_tokens == 3 * 16
     num_new_tokens = 53 - 3 * 16
     blocks = manager.allocate_slots(
         req1, num_new_tokens, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
-    assert blocks is not None and blocks.get_block_ids() == ([13], [14], [15])
+    assert blocks is not None and blocks.get_block_ids() == (
+        array.array("i", [13]),
+        array.array("i", [14]),
+        array.array("i", [15]),
+    )
     for block_per_group in computed_blocks.blocks:
         for block in block_per_group:
             if block != manager.block_pool.null_block:
@@ -3472,7 +3485,9 @@ def test_prefill_plp():
     blocks = manager.allocate_slots(
         req0, 55, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
-    assert blocks is not None and blocks.get_block_ids() == ([1, 2, 3, 4],)
+    assert blocks is not None and blocks.get_block_ids() == (
+        array.array("i", [1, 2, 3, 4]),
+    )
     req0_block_hashes = [b.block_hash for b in blocks.blocks[0]]
 
     # Check full block metadata
@@ -3499,13 +3514,13 @@ def test_prefill_plp():
     req1 = make_request("1", common_token_ids + unique_token_ids, block_size, hash_fn)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
     assert len(req1.block_hashes) == 3
-    assert computed_blocks.get_block_ids() == ([1, 2, 3],)
+    assert computed_blocks.get_block_ids() == (array.array("i", [1, 2, 3]),)
     assert num_computed_tokens == 3 * 16
     num_new_tokens = 53 - 3 * 16
     blocks = manager.allocate_slots(
         req1, num_new_tokens, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
-    assert blocks is not None and blocks.get_block_ids() == ([5],)
+    assert blocks is not None and blocks.get_block_ids() == (array.array("i", [5]),)
     for block in computed_blocks.blocks[0]:
         assert block.ref_cnt == 2
 
@@ -3542,7 +3557,7 @@ def test_prefill_plp():
     block_ids = blocks.get_block_ids()
     # Duplicate cached blocks have different ids but same hashes vs request #0
     assert [b.block_hash for b in blocks.blocks[0]] == req0_block_hashes
-    assert block_ids != ([1, 2, 3, 4],)
+    assert block_ids != (array.array("i", [1, 2, 3, 4]),)
 
     # Request #2 block hashes are valid since request #0 hashes are.
     # Check block reference counts.
@@ -3574,7 +3589,9 @@ def test_decode():
     blocks = manager.allocate_slots(
         req0, 55, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
-    assert blocks is not None and blocks.get_block_ids() == ([1, 2, 3, 4],)
+    assert blocks is not None and blocks.get_block_ids() == (
+        array.array("i", [1, 2, 3, 4]),
+    )
 
     # Append slots without allocating a new block.
     req0.num_computed_tokens = 55
@@ -3665,12 +3682,12 @@ def test_evict():
     # Touch the first 2 blocks.
     req2 = make_request("2", list(range(2 * 16 + 3)), block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req2)
-    assert computed_blocks.get_block_ids() == ([1, 2],)
+    assert computed_blocks.get_block_ids() == (array.array("i", [1, 2]),)
     assert num_computed_tokens == 2 * 16
     blocks = manager.allocate_slots(
         req2, 3, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
-    assert blocks is not None and blocks.get_block_ids() == ([6],)
+    assert blocks is not None and blocks.get_block_ids() == (array.array("i", [6]),)
     assert manager.block_pool.free_block_queue.num_free_blocks == 7
 
 
@@ -4085,7 +4102,7 @@ def test_mm_prefix_caching():
         req0, 59, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
     assert blocks is not None
-    assert blocks.get_block_ids() == ([1, 2, 3, 4],)
+    assert blocks.get_block_ids() == (array.array("i", [1, 2, 3, 4]),)
     req0.num_computed_tokens = 59
 
     # Append slots without allocating a new block.
@@ -4163,7 +4180,7 @@ def test_cache_key_salting():
         req0, 59, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
     assert blocks is not None
-    assert blocks.get_block_ids() == ([1, 2, 3, 4],)
+    assert blocks.get_block_ids() == (array.array("i", [1, 2, 3, 4]),)
     req0.num_computed_tokens = 59
 
     # Append slots without allocating a new block.
@@ -4301,7 +4318,9 @@ def test_reset_prefix_cache():
     all_token_ids = full_block_token_ids + unique_token_ids
     req0 = make_request("0", all_token_ids, block_size, sha256)
     blocks = manager.allocate_slots(req0, 55)
-    assert blocks is not None and blocks.get_block_ids() == ([1, 2, 3, 4],)
+    assert blocks is not None and blocks.get_block_ids() == (
+        array.array("i", [1, 2, 3, 4]),
+    )
 
     unique_token_ids = [4] * 7
     all_token_ids = full_block_token_ids + unique_token_ids
@@ -4312,7 +4331,7 @@ def test_reset_prefix_cache():
     blocks = manager.allocate_slots(
         req1, 7, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
-    assert blocks is not None and blocks.get_block_ids() == ([5],)
+    assert blocks is not None and blocks.get_block_ids() == (array.array("i", [5]),)
 
     # Failed to reset prefix cache because some blocks are not freed yet.
     assert not manager.reset_prefix_cache()
@@ -5381,7 +5400,10 @@ def test_different_block_size():
         req0, 7 * block_size, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
     assert blocks is not None
-    assert blocks.get_block_ids() == ([1, 2, 3, 4], [5, 6, 7, 8, 9, 10, 11])
+    assert blocks.get_block_ids() == (
+        array.array("i", [1, 2, 3, 4]),
+        array.array("i", [5, 6, 7, 8, 9, 10, 11]),
+    )
     req1 = make_request("1", common_token_ids[: 7 * block_size + 1], block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
     assert len(computed_blocks.blocks[0]) == 3
@@ -5531,7 +5553,7 @@ def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
     assert blocks is not None
     _, draft_ids = blocks.get_block_ids()
     # The 40-token prefill backs drafter blocks from (40 - 10) // 4 = 7 on.
-    assert draft_ids[:7] == [0] * 7 and 0 not in draft_ids[7:]
+    assert list(draft_ids[:7]) == [0] * 7 and 0 not in draft_ids[7:]
     manager.free(req0)
 
     token_ids = list(range(num_shared_tokens))
@@ -5547,7 +5569,9 @@ def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
     assert num_computed_tokens == num_shared_tokens
     _, draft_hit_ids = computed_blocks.get_block_ids()
     num_hit_blocks = num_shared_tokens // block_size
-    assert draft_hit_ids == [0] * min(9, num_hit_blocks) + draft_ids[9:num_hit_blocks]
+    assert list(draft_hit_ids) == [0] * min(9, num_hit_blocks) + list(
+        draft_ids[9:num_hit_blocks]
+    )
 
     blocks = manager.allocate_slots(
         req1,
@@ -6541,7 +6565,11 @@ def test_cache_hit_local_and_external_three_groups_preempt_and_reallocate():
     # Preempt: free the request; its blocks return to the pool (full ones stay
     # cached/evictable) and the coordinator forgets it.
     manager.free(request)
-    assert manager.get_blocks("test").get_block_ids() == ([], [], [])
+    assert manager.get_blocks("test").get_block_ids() == (
+        array.array("i"),
+        array.array("i"),
+        array.array("i"),
+    )
 
     # Reallocate the same request id against fresh cache-hit blocks taken from
     # the current free-queue head, mirroring a preempted request being
@@ -6550,7 +6578,11 @@ def test_cache_hit_local_and_external_three_groups_preempt_and_reallocate():
     # not double-allocate across groups.
     _cross_group_cache_hit(manager, "test", num_groups=3)
     _assert_no_double_allocation(manager, "test")
-    assert manager.get_blocks("test").get_block_ids() != ([], [], [])
+    assert manager.get_blocks("test").get_block_ids() != (
+        array.array("i"),
+        array.array("i"),
+        array.array("i"),
+    )
 
 
 def test_cache_hit_local_and_external_two_groups_preempt_and_reallocate():
@@ -6562,11 +6594,17 @@ def test_cache_hit_local_and_external_two_groups_preempt_and_reallocate():
     _assert_no_double_allocation(manager, "test")
 
     manager.free(request)
-    assert manager.get_blocks("test").get_block_ids() == ([], [])
+    assert manager.get_blocks("test").get_block_ids() == (
+        array.array("i"),
+        array.array("i"),
+    )
 
     _cross_group_cache_hit(manager, "test", num_groups=2)
     _assert_no_double_allocation(manager, "test")
-    assert manager.get_blocks("test").get_block_ids() != ([], [])
+    assert manager.get_blocks("test").get_block_ids() != (
+        array.array("i"),
+        array.array("i"),
+    )
 
 
 def test_swa_free_split_keeps_cached_tail_ahead_of_scratch():

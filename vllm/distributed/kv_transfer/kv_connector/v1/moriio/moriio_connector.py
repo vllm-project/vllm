@@ -1188,7 +1188,9 @@ class MoRIIOConnectorScheduler:
         ):
             self._write_recvs_in_flight.setdefault(request_id, False)
         if params.get("do_remote_decode") and self.mode == MoRIIOMode.WRITE:
-            local_block_ids: BlockIds = blocks.get_block_ids()
+            local_block_ids: BlockIds = tuple(
+                list(group) for group in blocks.get_block_ids()
+            )
             self._reqs_need_save[request.request_id] = (request, local_block_ids)
             self._unfinished_write_sends.add(request_id)
             # Snapshot params now so chunked-prefill build_connector_meta
@@ -1209,7 +1211,9 @@ class MoRIIOConnectorScheduler:
                                 # destination blocks before this hook runs. Pair
                                 # the attention and recurrent-state suffixes
                                 # independently.
-                                block_ids = blocks.get_block_ids()
+                                block_ids = tuple(
+                                    list(group) for group in blocks.get_block_ids()
+                                )
                                 attn_block_groups, mamba_block_groups = (
                                     self.split_block_groups(block_ids)
                                 )
@@ -1291,7 +1295,9 @@ class MoRIIOConnectorScheduler:
                                 # for attention-only hybrid models while
                                 # accounting for the locally recomputed tail.
                                 local_block_ids = self.get_exchange_clipped_blocks(
-                                    blocks.get_block_ids()
+                                    tuple(
+                                        list(group) for group in blocks.get_block_ids()
+                                    )
                                 )
                                 adjusted_remote_block_ids = []
                                 aligned_local_block_ids: list[list[int]] = []
@@ -1422,11 +1428,12 @@ class MoRIIOConnectorScheduler:
                     if self._has_mamba or self._is_hma_required:
                         block_notify_list = list(
                             self._clamp_to_prompt_blocks(
-                                request, blocks.get_block_ids()
+                                request,
+                                tuple(list(group) for group in blocks.get_block_ids()),
                             )
                         )
                     else:
-                        block_notify_list = blocks.get_block_ids()[0]
+                        block_notify_list = list(blocks.get_block_ids()[0])
                         # The hashed leading blocks are the local prefix-cache
                         # hit and already hold this KV; P writes the rest.
                         num_skip_blocks = len(block_notify_list) - len(
@@ -1543,7 +1550,7 @@ class MoRIIOConnectorScheduler:
             assert block_state is not None
             current_blocks = block_state.get_block_ids(req.request_id)
             assert current_blocks is not None
-            block_ids = current_blocks
+            block_ids = tuple(list(group) for group in current_blocks)
         return self._clamp_to_prompt_blocks(req, block_ids)
 
     def _compute_stream_writes_read_destinations(

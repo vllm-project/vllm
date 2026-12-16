@@ -9714,7 +9714,7 @@ def _seed_hybrid_prefix(
         fa_ids, group_mamba_ids = manager.get_block_ids(fill.request_id)
         mamba_ids.append(group_mamba_ids[i])
     manager.free(fill)
-    return fa_ids, mamba_ids
+    return list(fa_ids), mamba_ids
 
 
 @pytest.mark.parametrize(

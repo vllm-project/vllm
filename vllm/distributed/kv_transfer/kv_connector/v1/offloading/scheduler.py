@@ -293,7 +293,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._full_attention_groups: tuple[int, ...] = tuple(full_attention_groups)
         self._sliding_window_groups: tuple[int, ...] = tuple(sliding_window_groups)
         # Bound by the connector once the scheduler's KV cache manager exists.
-        self._core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None = None
+        self._core_block_ids: Callable[[ReqId], tuple[Sequence[int], ...]] | None = None
         self._lookup_groups = self._full_attention_groups + self._sliding_window_groups
         self._mamba_align_size: int | None = resolve_mamba_align_size(
             spec, kv_cache_config
@@ -2129,7 +2129,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self._events_tracker.prune_retired_requests()
 
     def bind_core_block_ids(
-        self, core_block_ids: Callable[[ReqId], tuple[list[int], ...]]
+        self, core_block_ids: Callable[[ReqId], tuple[Sequence[int], ...]]
     ) -> None:
         """Bind the scheduler's lookup of a request's current block ids.
 
@@ -2160,7 +2160,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self._reset_cache(core_block_ids)
 
     def _reset_cache(
-        self, core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None
+        self, core_block_ids: Callable[[ReqId], tuple[Sequence[int], ...]] | None
     ) -> None:
         # Flush all in-flight jobs
         self._current_batch_jobs_to_flush.update(self._job_statuses.keys())

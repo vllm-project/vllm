@@ -1288,7 +1288,7 @@ class UMBPStoreConnectorScheduler:
             # block also needs that block's page. It comes from core's current
             # table: the tracker's grows only with eager stores.
             pages: list[tuple[int, int, int]] = []
-            block_ids: tuple[list[int], ...] | None = None
+            block_ids: tuple[Sequence[int], ...] | None = None
             for group_id in self.kv_cache_config.prefix_cacheable_group_ids:
                 group = self.kv_cache_config.kv_cache_groups[group_id]
                 if not issubclass(group.manager_cls, FullAttentionManager):
@@ -1344,7 +1344,7 @@ class UMBPStoreConnectorScheduler:
         self,
         request: Any,
         tracker: RequestTracker,
-        block_groups: tuple[list[int], ...],
+        block_groups: tuple[Sequence[int], ...],
         num_external_tokens: int,
     ) -> BlockLoadBatch:
         """Batch the logical objects selected by the external hit window."""

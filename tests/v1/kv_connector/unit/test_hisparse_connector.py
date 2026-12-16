@@ -552,7 +552,7 @@ def test_scheduled_prefix_hit_publishes_revived_copies():
     update = metadata.residency_updates[resumed.request_id]
     assert update.pages == [0, 1, 2, 3]
     assert update.block_ids[0][:3] == copy_ids[:3]
-    assert manager.get_block_ids(resumed.request_id)[2] == core_row
+    assert list(manager.get_block_ids(resumed.request_id)[2]) == core_row
     assert core_row[:3] == [0, 0, 0]
 
 

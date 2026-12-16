@@ -1882,7 +1882,7 @@ class Scheduler(SchedulerInterface):
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
-                req_to_new_blocks[req.request_id].get_block_ids_array(),
+                req_to_new_blocks[req.request_id].get_block_ids(),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
                 # Recomputing a failed KV load can roll a request back below them.
@@ -2250,7 +2250,7 @@ class Scheduler(SchedulerInterface):
                 ]
                 new_token_ids.append(token_ids)
             new_block_ids.append(
-                req_to_new_blocks[req_id].get_block_ids_array(allow_none=True)
+                req_to_new_blocks[req_id].get_block_ids(allow_none=True)
             )
             num_computed_tokens.append(req.num_computed_tokens)
             num_output_tokens.append(

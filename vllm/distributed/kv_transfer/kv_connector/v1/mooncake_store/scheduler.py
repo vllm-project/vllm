@@ -290,8 +290,9 @@ class MooncakeStoreScheduler:
         self.client.discard(request.request_id)
         local_block_ids: tuple[list[int], ...] = ()
         if num_external_tokens > 0:
-            local_block_ids = blocks.get_block_ids(
-                group_ids=self._store_group_ids,
+            local_block_ids = tuple(
+                list(group)
+                for group in blocks.get_block_ids(group_ids=self._store_group_ids)
             )
 
         self._unfinished_requests[request.request_id] = (request, local_block_ids)
@@ -533,7 +534,7 @@ class MooncakeStoreScheduler:
                 f"Missing current block table for store request {req_meta.req_id}"
             )
             req_meta.block_ids = tuple(
-                block_ids[group_id] for group_id in self._store_group_ids
+                list(block_ids[group_id]) for group_id in self._store_group_ids
             )
 
     def _reference_save_blocks(self, requests: list[ReqMeta]) -> None:

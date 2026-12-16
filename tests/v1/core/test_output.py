@@ -224,21 +224,21 @@ def test_from_request_keeps_computed_prompt_embeds_unless_stripped() -> None:
     assert new_req.prompt_embeds is request.prompt_embeds
 
 
-def test_kv_cache_blocks_get_block_ids_array() -> None:
+def test_kv_cache_blocks_get_block_ids() -> None:
     blocks = KVCacheBlocks(
         (
             [KVCacheBlock(1), KVCacheBlock(4), KVCacheBlock(9)],
             [KVCacheBlock(2)],
         )
     )
-    arrs = blocks.get_block_ids_array()
+    arrs = blocks.get_block_ids()
     assert len(arrs) == 2
     assert all(isinstance(g, array.array) and g.typecode == "i" for g in arrs)
     assert tuple(g.tolist() for g in arrs) == ([1, 4, 9], [2])
 
-    selected = blocks.get_block_ids_array(group_ids=(1,))
+    selected = blocks.get_block_ids(group_ids=(1,))
     assert selected == (array.array("i", [2]),)
 
     empty = KVCacheBlocks(([], []))
-    assert empty.get_block_ids_array(allow_none=True) is None
-    assert empty.get_block_ids_array() == (array.array("i"), array.array("i"))
+    assert empty.get_block_ids(allow_none=True) is None
+    assert empty.get_block_ids() == (array.array("i"), array.array("i"))

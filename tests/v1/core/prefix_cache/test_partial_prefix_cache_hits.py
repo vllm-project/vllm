@@ -508,7 +508,7 @@ def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue():
     # worker's block table is append-only), and no new mamba block is handed
     # to the worker. The prefix-cache entry is moved to a private copy that
     # the queued block copy fills before the next forward.
-    assert new_blocks.get_block_ids()[1] == []
+    assert not new_blocks.get_block_ids()[1]
     assert manager.get_blocks("0").get_block_ids()[1][1] == partial_mamba_block_id
     copies, _ = manager.take_kv_cache_block_copies()
     cow_copy = next(c for c in copies if c.src_block_id == partial_mamba_block_id)
@@ -1114,7 +1114,7 @@ def test_external_mamba_hit_same_block_uses_running_cow_on_continue():
     continuation_blocks = manager.allocate_slots(request, num_new_tokens=1)
     assert continuation_blocks is not None
 
-    assert continuation_blocks.get_block_ids()[1] == []
+    assert not continuation_blocks.get_block_ids()[1]
     assert manager.get_blocks("0").get_block_ids()[1][1] == source_block_id
     copies, _ = manager.take_kv_cache_block_copies()
     cow_copy = next(c for c in copies if c.src_block_id == source_block_id)

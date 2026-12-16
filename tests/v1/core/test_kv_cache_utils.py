@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import array
 import hashlib
 import importlib
 import json
@@ -619,7 +620,10 @@ def test_kv_cache_blocks_selects_requested_groups():
         )
     )
 
-    assert blocks.get_block_ids(group_ids=(0, 2)) == ([1], [3])
+    assert blocks.get_block_ids(group_ids=(0, 2)) == (
+        array.array("i", [1]),
+        array.array("i", [3]),
+    )
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])

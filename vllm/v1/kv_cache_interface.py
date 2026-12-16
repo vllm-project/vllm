@@ -10,7 +10,7 @@ from enum import IntEnum, StrEnum, unique
 from fractions import Fraction
 from functools import cached_property
 from math import prod
-from typing import TYPE_CHECKING, NamedTuple, Self
+from typing import TYPE_CHECKING, NamedTuple, Self, TypeVar
 
 import torch
 
@@ -950,6 +950,9 @@ class KVCacheStage:
     """The stage's layers."""
 
 
+_BlockGroupT = TypeVar("_BlockGroupT", bound=Sequence[int])
+
+
 @dataclass
 class KVCacheConfig:
     """The KV cache configuration of a model."""
@@ -1052,8 +1055,8 @@ class KVCacheConfig:
         }
 
     def select_transfer_block_ids(
-        self, block_ids: Sequence[list[int]]
-    ) -> tuple[list[int], ...]:
+        self, block_ids: Sequence[_BlockGroupT]
+    ) -> tuple[_BlockGroupT, ...]:
         """Select block IDs for externally transferable cache groups."""
         if len(block_ids) != len(self.kv_cache_groups):
             raise ValueError(
