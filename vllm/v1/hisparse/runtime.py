@@ -827,6 +827,7 @@ class HiSparseRuntime:
         self.cache_ops: Any = None
         self.host_pool: HiSparseHostPool | None = None
         self.request_state_indices: torch.Tensor | None = None
+        self.request_owner_ids: torch.Tensor | None = None
         self.device_group_index = -1
         self._swap_step.clear()
         self._swap_staged.clear()
@@ -1000,58 +1001,6 @@ class HiSparseRuntime:
         group.swap_stats.zero_()
         group.copy_stream.wait_stream(compute_stream)
 
-    def reset_taken_over_rows(
-        self,
-        owner_ids: torch.Tensor,
-        state_indices: torch.Tensor,
-    ) -> None:
-        """Reset RPLRU state for state rows a new request has taken over.
-
-        `owner_ids[i]` identifies the request at batch row `i` and
-        `state_indices[i]` is its state row. Rows whose owner changed lose
-        the previous request's priorities, step clock, and slot order, so
-        dead rows cannot hold hot capacity against the new request's loads
-        and the step clock restarts instead of growing for the server's
-        lifetime. Runs device-side; callers invoke it only on steps where
-        a new request appears.
-        """
-        group = self.index_group
-        if group.slot_priorities is None:
-            return
-        assert group.request_steps is not None
-        assert group.state_owners is not None
-        # Scatter batch-row owners into state-row order without a host
-        # sync; padding rows land in the spare last slot.
-        padded = torch.full(
-            (group.state_owners.numel() + 1,),
-            -1,
-            dtype=torch.int64,
-            device=group.state_owners.device,
-        )
-        padded.index_copy_(
-            0,
-            torch.where(
-                state_indices >= 0,
-                state_indices,
-                group.state_owners.numel(),
-            ),
-            owner_ids,
-        )
-        owners_by_state = padded[:-1]
-        taken_over = (owners_by_state >= 0) & (owners_by_state != group.state_owners)
-        rows = taken_over.unsqueeze(1)
-        group.device_global_indices.masked_fill_(rows, -1)
-        group.slot_priorities.masked_fill_(rows, torch.iinfo(torch.int32).min)
-        group.lru_slots.copy_(
-            torch.where(
-                rows, group.lru_init.expand_as(group.lru_slots), group.lru_slots
-            )
-        )
-        group.request_steps.masked_fill_(taken_over, 0)
-        group.state_owners.copy_(
-            torch.where(taken_over, owners_by_state, group.state_owners)
-        )
-
     def invalidate_sorted_slots(
         self,
         sorted_slots: torch.Tensor,
@@ -1140,6 +1089,12 @@ class HiSparseRuntime:
         swap_device_physical_rows = shared.swap_device_physical_rows[shared_rows]
         swap_counts = shared.swap_counts[shared_rows]
 
+        owner_ids = (
+            self.request_owner_ids[first_request:]
+            if group.slot_priorities is not None and self.request_owner_ids is not None
+            else None
+        )
+
         # Rows past num_valid_rows and rows without request state come out as
         # -1 so the attention kernel masks them.
         self.cache_ops.hisparse_resolve_residency(
@@ -1170,6 +1125,8 @@ class HiSparseRuntime:
             num_valid_rows,
             group.slot_priorities,
             group.request_steps,
+            group.state_owners if owner_ids is not None else None,
+            owner_ids,
             self.rplru_initial_age,
             advance_rplru_step,
         )
@@ -1559,8 +1516,13 @@ def initialize_hisparse_runtime_buffers(
     request_state_indices = torch.full(
         (max_num_reqs,), -1, dtype=torch.int32, device=device
     )
+    # Per-batch-row RPLRU owner ids (-1 = no owner); filled only under rplru.
+    request_owner_ids = torch.full(
+        (max_num_reqs,), -1, dtype=torch.int64, device=device
+    )
     for cache_handle in cache_handles:
         cache_handle.runtime.request_state_indices = request_state_indices
+        cache_handle.runtime.request_owner_ids = request_owner_ids
 
 
 def create_hisparse_cache_handle(
