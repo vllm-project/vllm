@@ -118,6 +118,7 @@ async def test_argument_embeds_follow_template_order(
     content = torch.full((1, hidden_size), 1.0)
     first = torch.full((2, hidden_size), 2.0)
     second = torch.full((3, hidden_size), 3.0)
+    third = torch.full((4, hidden_size), 4.0)
     function = {
         "name": "example",
         "arguments": '{"b":"","a":"","plain":true}',
@@ -139,7 +140,11 @@ async def test_argument_embeds_follow_template_order(
                         "type": "function",
                         "function": {
                             "name": "example",
-                            "arguments": '{"text": "plain", "prompt_embeds": false}',
+                            "arguments": (
+                                '{"text": "plain", "prompt_embeds": false, '
+                                '"secret": ""}'
+                            ),
+                            "prompt_embeds": {"secret": _encode_tensor(third)},
                         },
                     },
                 ],
@@ -161,7 +166,8 @@ async def test_argument_embeds_follow_template_order(
     call = calls[0]
     assert call["type"] == "function"
     assert call["function"] == function
-    assert "prompt_embeds" not in conversation[0]["tool_calls"][0]["function"]
+    for call in conversation[0]["tool_calls"]:
+        assert "prompt_embeds" not in call["function"]
     assert mm_data is not None
     template = _compile_jinja_template(
         "{{ messages[0].tool_calls[0].function.arguments | tojson(sort_keys=True) }}"
@@ -173,10 +179,13 @@ async def test_argument_embeds_follow_template_order(
     tensors, normalized = _filter_prompt_embeds_by_template(
         conversation, source_tensors, rendered
     )
-    torch.testing.assert_close(torch.cat(tensors), torch.cat([first, second, content]))
+    torch.testing.assert_close(
+        torch.cat(tensors), torch.cat([first, second, third, content])
+    )
     assert template.render(messages=normalized) == (
         '{"a": "<prompt_embeds>", "b": "<prompt_embeds>", "plain": true}'
-        '{"prompt_embeds": false, "text": "plain"}<prompt_embeds>'
+        '{"prompt_embeds": false, "secret": "<prompt_embeds>", "text": "plain"}'
+        "<prompt_embeds>"
     )
 
     content_marker = cast(str, conversation[0]["content"])
