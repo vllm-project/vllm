@@ -149,12 +149,12 @@ def test_compute_expert_num_tokens_from_numel(
     )
 
 
-@pytest.mark.parametrize("numel", [8192, 8193, 32768, 131072])
+@pytest.mark.parametrize("numel", [0, 512, 513, 4096, 4097, 32768, 131072])
 @pytest.mark.parametrize(
     ("num_experts", "ep_size"), [(128, 1), (128, 4), (256, 1), (256, 4), (257, 1)]
 )
 @pytest.mark.parametrize("topk_ids_dtype", [torch.int32, torch.int64])
-def test_compute_expert_num_tokens_large_hist(
+def test_compute_expert_num_tokens_hist(
     numel: int, num_experts: int, ep_size: int, topk_ids_dtype: torch.dtype
 ):
     shape = (numel // 8, 8) if numel % 8 == 0 else (numel,)
@@ -175,12 +175,13 @@ def test_compute_expert_num_tokens_large_hist(
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA.")
+@pytest.mark.parametrize("num_tokens", [64, 4096])
 @pytest.mark.parametrize("use_expert_map", [False, True])
-def test_compute_expert_num_tokens_hist_cudagraph(use_expert_map: bool):
+def test_compute_expert_num_tokens_cudagraph(num_tokens: int, use_expert_map: bool):
     num_experts = 256
     num_local_experts = 64 if use_expert_map else num_experts
     gen = torch.Generator(device=DEVICE).manual_seed(0)
-    static_ids = torch.empty((4096, 8), device=DEVICE, dtype=torch.int32)
+    static_ids = torch.empty((num_tokens, 8), device=DEVICE, dtype=torch.int32)
     static_ids.random_(-1, num_experts, generator=gen)
     expert_map = None
     if use_expert_map:
