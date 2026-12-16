@@ -4,13 +4,18 @@ from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.datastructures import State
 
+from vllm.engine.protocol import EngineClient
+from vllm.entrypoints.openai.decisions.state import init_decisions_state
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import (
     load_aware_call,
     validate_json_request,
     with_cancellation,
 )
+from vllm.entrypoints.serve.utils.request_logger import RequestLogger
+from vllm.tasks import SupportedTask
 
 from .protocol import StructuredDecisionRequest
 from .serving import ServingStructuredDecisions
@@ -50,3 +55,24 @@ async def create_structured_decision(
 
 def register_structured_decisions_api_router(app: FastAPI):
     app.include_router(router)
+
+
+def init_structured_decisions_state(
+    engine_client: EngineClient,
+    state: State,
+    request_logger: RequestLogger | None,
+    supported_tasks: tuple[SupportedTask, ...],
+):
+    strategy = init_decisions_state(
+        engine_client,
+        state,
+        request_logger,
+        supported_tasks,
+    )
+    state.serving_structured_decisions = (
+        ServingStructuredDecisions(
+            state.openai_serving_models, strategy, request_logger=request_logger
+        )
+        if strategy is not None
+        else None
+    )

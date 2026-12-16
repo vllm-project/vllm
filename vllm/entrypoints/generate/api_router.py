@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from fastapi import FastAPI
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from argparse import Namespace
@@ -17,8 +16,6 @@ if TYPE_CHECKING:
     from vllm.tasks import SupportedTask
 else:
     RequestLogger = object
-
-logger = init_logger(__name__)
 
 
 def register_generate_api_routers(app: FastAPI):
@@ -56,12 +53,6 @@ def register_generate_api_routers(app: FastAPI):
 
     register_generative_scoring_api_router(app)
 
-    from .structured_decisions.api_router import (
-        register_structured_decisions_api_router,
-    )
-
-    register_structured_decisions_api_router(app)
-
 
 async def init_generate_state(
     engine_client: "EngineClient",
@@ -69,10 +60,8 @@ async def init_generate_state(
     args: "Namespace",
     request_logger: RequestLogger | None,
     supported_tasks: tuple["SupportedTask", ...],
-    default_chat_template_kwargs: dict[str, Any],
 ):
     from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
-    from vllm.renderers.chat_utils import load_chat_template
 
     # The Cohere serving handler depends on the optional `cohere` SDK for
     # its wire-format protocol models, and is additionally gated on the
@@ -104,8 +93,6 @@ async def init_generate_state(
         getattr(args, "fingerprint_value", None),
     )
 
-    resolved_chat_template = load_chat_template(args.chat_template)
-
     # Render endpoints are always backed by OnlineRenderer so that chat,
     # completion, and Responses rendering work on both generate-mode and
     # render-only servers. Created in init_app_state.
@@ -116,8 +103,6 @@ async def init_generate_state(
             state.openai_serving_models,
             state.online_renderer,
             request_logger=request_logger,
-            chat_template=resolved_chat_template,
-            chat_template_content_format=args.chat_template_content_format,
             return_tokens_as_token_ids=args.return_tokens_as_token_ids,
             enable_auto_tools=args.enable_auto_tool_choice,
             tool_parser=args.tool_call_parser,
@@ -128,7 +113,6 @@ async def init_generate_state(
             enable_force_include_usage=args.enable_force_include_usage,
             enable_per_request_metrics=args.enable_per_request_metrics,
             enable_log_outputs=args.enable_log_outputs,
-            default_chat_template_kwargs=default_chat_template_kwargs,
         )
         if "generate" in supported_tasks
         else None
@@ -139,10 +123,6 @@ async def init_generate_state(
         response_role=args.response_role,
         online_renderer=state.online_renderer,
         request_logger=request_logger,
-        chat_template=resolved_chat_template,
-        chat_template_content_format=args.chat_template_content_format,
-        default_chat_template_kwargs=default_chat_template_kwargs,
-        trust_request_chat_template=args.trust_request_chat_template,
         return_tokens_as_token_ids=args.return_tokens_as_token_ids,
         enable_auto_tools=args.enable_auto_tool_choice,
         exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
@@ -172,6 +152,8 @@ async def init_generate_state(
             return_tokens_as_token_ids=args.return_tokens_as_token_ids,
             enable_prompt_tokens_details=args.enable_prompt_tokens_details,
             enable_force_include_usage=args.enable_force_include_usage,
+            enable_log_outputs=args.enable_log_outputs,
+            enable_log_deltas=args.enable_log_deltas,
             enable_per_request_metrics=args.enable_per_request_metrics,
         )
         if "generate" in supported_tasks
@@ -184,8 +166,6 @@ async def init_generate_state(
             args.response_role,
             online_renderer=state.online_renderer,
             request_logger=request_logger,
-            chat_template=resolved_chat_template,
-            chat_template_content_format=args.chat_template_content_format,
             return_tokens_as_token_ids=args.return_tokens_as_token_ids,
             enable_auto_tools=args.enable_auto_tool_choice,
             tool_parser=args.tool_call_parser,
@@ -195,8 +175,8 @@ async def init_generate_state(
             enable_force_include_usage=args.enable_force_include_usage,
             enable_log_outputs=args.enable_log_outputs,
             enable_log_deltas=args.enable_log_deltas,
-            default_chat_template_kwargs=default_chat_template_kwargs,
             disabled_thinking_effort=args.anthropic_disabled_thinking_effort,
+            max_tokenize_tokens=args.max_tokenize_tokens,
         )
         if "generate" in supported_tasks
         else None
@@ -208,8 +188,6 @@ async def init_generate_state(
             args.response_role,
             online_renderer=state.online_renderer,
             request_logger=request_logger,
-            chat_template=resolved_chat_template,
-            chat_template_content_format=args.chat_template_content_format,
             return_tokens_as_token_ids=args.return_tokens_as_token_ids,
             enable_auto_tools=args.enable_auto_tool_choice,
             tool_parser=args.tool_call_parser,
@@ -217,7 +195,8 @@ async def init_generate_state(
             reasoning_parser=args.structured_outputs_config.reasoning_parser,
             enable_prompt_tokens_details=args.enable_prompt_tokens_details,
             enable_force_include_usage=args.enable_force_include_usage,
-            default_chat_template_kwargs=default_chat_template_kwargs,
+            enable_log_outputs=args.enable_log_outputs,
+            enable_log_deltas=args.enable_log_deltas,
             is_reasoning_model=args.cohere_is_reasoning_model,
         )
         if CohereServingChatV2 is not None and "generate" in supported_tasks
@@ -230,34 +209,4 @@ async def init_generate_state(
         engine_client,
         state.openai_serving_models,
         request_logger=request_logger,
-    )
-
-    from .structured_decisions.serving import ServingStructuredDecisions
-    from .structured_decisions.strategies import ReadContext, select_read_strategy
-
-    strategy = None
-    if "generate" in supported_tasks:
-        try:
-            strategy_cls = select_read_strategy(engine_client.model_config)
-            strategy = strategy_cls(
-                ReadContext(
-                    engine_client=engine_client,
-                    online_renderer=state.online_renderer,
-                    chat_template=resolved_chat_template,
-                    chat_template_content_format=args.chat_template_content_format,
-                    default_chat_template_kwargs=default_chat_template_kwargs,
-                )
-            )
-        except ValueError as e:
-            # Info, since every model without a read strategy lands here.
-            logger.info("/v1/systemone is disabled: %s", e)
-            strategy = None
-    state.serving_structured_decisions = (
-        ServingStructuredDecisions(
-            state.openai_serving_models,
-            strategy,
-            request_logger=request_logger,
-        )
-        if strategy is not None
-        else None
     )

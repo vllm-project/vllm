@@ -6,29 +6,11 @@ from functools import partial
 import torch
 
 from vllm.config import VllmConfig
-from vllm.utils.torch_utils import supports_xpu_graph
-from vllm.v1.worker.gpu.model_runner import (
-    GPUModelRunner as GPUModelRunnerV2,
-)
-from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
 
 
 class XPUModelRunner(GPUModelRunner):
-    """A model runner for XPU devices."""
-
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ):
-        with _torch_cuda_wrapper():
-            super().__init__(vllm_config, device)
-        # FIXME: To be verified.
-        self.cascade_attn_enabled = False
-
-
-class XPUModelRunnerV2(GPUModelRunnerV2):
     """A model runner for XPU devices."""
 
     def __init__(
@@ -52,6 +34,15 @@ class XPUMMEncoderModelRunner(MMEncoderModelRunner):
             super().__init__(vllm_config, device)
 
 
+class _XpuEvent(torch.xpu.Event):
+    """A class (not a function) so `torch.cuda.Event | None` annotations work.
+    torch.xpu.Event does not accept the `blocking` or `external` kwargs that
+    torch.cuda.Event supports, so drop them."""
+
+    def __new__(cls, *args, blocking=None, external=None, **kwargs):
+        return super().__new__(cls, *args, **kwargs)
+
+
 @contextmanager
 def _torch_cuda_wrapper():
     # Replace cuda APIs with xpu APIs. Each callable gets its own functools.partial
@@ -63,15 +54,9 @@ def _torch_cuda_wrapper():
     torch.cuda.stream = partial(torch.xpu.stream)
     torch.cuda.set_stream = partial(torch.xpu.set_stream)
 
-    # torch.xpu.Event does not accept the ``blocking`` kwarg that
-    # torch.cuda.Event supports, so drop it here.
-    def _xpu_event(*args, blocking=None, **kwargs):
-        return torch.xpu.Event(*args, **kwargs)
-
-    torch.cuda.Event = _xpu_event
-    if supports_xpu_graph():
-        torch.cuda.graph = partial(torch.xpu.graph)
-        torch.cuda.CUDAGraph = torch.xpu.XPUGraph
-        torch.cuda.graph_pool_handle = partial(torch.xpu.graph_pool_handle)
-        torch.cuda.is_current_stream_capturing = torch.xpu.is_current_stream_capturing
+    torch.cuda.Event = _XpuEvent
+    torch.cuda.graph = partial(torch.xpu.graph)
+    torch.cuda.CUDAGraph = torch.xpu.XPUGraph
+    torch.cuda.graph_pool_handle = partial(torch.xpu.graph_pool_handle)
+    torch.cuda.is_current_stream_capturing = torch.xpu.is_current_stream_capturing
     yield

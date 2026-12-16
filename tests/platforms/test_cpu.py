@@ -39,9 +39,8 @@ def _cpu_config(
     resolved_dtype: str,
     architecture: str | None = None,
     layer_types: tuple[str, ...] = ("linear_attention",),
-) -> SimpleNamespace:
+) -> VllmConfig:
     model_config = SimpleNamespace(
-        disable_cascade_attn=False,
         architecture=architecture or model_type,
         has_inner_state=True,
         use_mla=False,
