@@ -3772,7 +3772,7 @@ def test_sleep_unregisters_and_restores_kv_caches():
 @pytest.mark.asyncio
 async def test_send_kv_to_decode_orphan_timeout_and_cleanup(monkeypatch):
     """An unclaimed transfer must not occupy a sender until the abort timeout."""
-    monkeypatch.setattr(envs, "VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT", 0)
+    monkeypatch.setitem(vars(envs), "VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT", 0)
     config, caches = _single_layer_cache()
     with mooncake_register_worker(config, kv_role="kv_producer") as (worker, _):
         try:
