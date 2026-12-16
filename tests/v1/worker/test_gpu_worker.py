@@ -3,7 +3,7 @@
 
 import gc
 import json
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -144,6 +144,7 @@ def _loading_worker(monkeypatch, load_model, release_weight_page_cache=False):
                 release_weight_page_cache=release_weight_page_cache
             ),
             weight_transfer_config=None,
+            model_share_config=None,
         ),
         model_runner=SimpleNamespace(
             load_model=load_model, intermediate_tensors=None, pp_handler=None
@@ -393,26 +394,32 @@ def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_b
 
 
 @pytest.mark.parametrize(
-    "extensible,cudagraphs,estimate_enabled,estimate,warns",
+    "extensible,cudagraphs,estimate_enabled,estimate,warns,floor",
     [
         # With the extensible cache: the estimate is 0 by design, and neither
         # flag value warns about unaccounted graph memory.
-        (True, True, True, 0, False),
-        (True, True, False, 0, False),
+        (True, True, True, 0, False, 0),
+        (True, True, False, 0, False, 0),
         # Fallback (extensible cache off).
-        (False, True, True, 3, False),
-        (False, True, False, 3, True),
+        (False, True, True, 3, False, 0),
+        (False, True, False, 3, True, 0),
         # No graphs to capture and the flag at 1.
-        (False, False, True, 0, False),
+        (False, False, True, 0, False, 0),
+        # The platform's transient floor applies only without the extensible
+        # cache, and to the peak activation as well (the suggested
+        # --kv-cache-memory).
+        (True, True, True, 0, False, 5),
+        (False, True, True, 3, False, 5),
     ],
 )
 def test_cudagraph_memory_profile_runs_only_when_applied(
-    monkeypatch, extensible, cudagraphs, estimate_enabled, estimate, warns
+    monkeypatch, extensible, cudagraphs, estimate_enabled, estimate, warns, floor
 ):
     """The graph memory estimate is a throwaway capture pass; with the
     estimate disabled it is neither run nor subtracted from the KV cache
     budget, and the disabled-estimate warning only fires when graph memory
-    goes unaccounted for."""
+    goes unaccounted for. The platform's transient floor raises the profiled
+    peak when the extensible cache is off."""
     from vllm.config import CUDAGraphMode
 
     estimate *= GiB_bytes
@@ -464,6 +471,11 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
     )
     monkeypatch.setattr(gpu_worker.current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(
+        gpu_worker.current_platform,
+        "kv_cache_transient_reserve_bytes",
+        lambda _: floor * GiB_bytes,
+    )
+    monkeypatch.setattr(
         gpu_worker.logger, "warning", lambda msg, *args: warnings.append(msg)
     )
     monkeypatch.setenv(
@@ -476,8 +488,10 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
     if estimate_enabled:
         expected_calls.append("profile_cudagraph_memory")
     assert calls == expected_calls
-    expected = 52 * GiB_bytes - (estimate if estimate_enabled else 0)
-    assert available == expected
+    estimate_applied = estimate if estimate_enabled else 0
+    floor_applied = 0 if extensible else floor * GiB_bytes
+    assert available == 52 * GiB_bytes - estimate_applied - floor_applied
+    assert worker.peak_activation_memory == floor_applied + estimate_applied
     disabled_warnings = [
         msg for msg in warnings if "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0" in msg
     ]
@@ -757,6 +771,7 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64),
         compilation_config=compilation_config,
         model_runner=SimpleNamespace(
+            model=None,
             is_pooling_model=False,
             maybe_remove_all_loras=lambda lora_config: None,
             lora_config=None,
@@ -971,7 +986,9 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
     )
     monkeypatch.setattr(extensible_kv_cache, "has_kv_transfer_group", lambda: False)
     monkeypatch.setattr(
-        extensible_kv_cache, "get_kv_connector", lambda config, kv_caches: None
+        extensible_kv_cache,
+        "get_kv_connector",
+        lambda config, kv_cache_config, kv_caches, output_copy_stream: None,
     )
     bound: dict[str, torch.Tensor] = {}
 
@@ -1009,6 +1026,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
         attn_groups=[],
         speculator=None,
         device=torch.device("cpu"),
+        output_copy_stream=None,
         kv_caches_by_layer={
             "host": host,
             "host_reader": host,
@@ -1276,3 +1294,104 @@ def test_probe_forward_leaves_serving_state(fails):
     assert (error is not None and "injected" in error) == fails
     assert not connector.disabled
     assert not worker.iteration_timer.method_calls
+
+
+@contextmanager
+def _record_ctx(events: list[str], name: str):
+    events.append(f"enter:{name}")
+    try:
+        yield
+    finally:
+        events.append(f"exit:{name}")
+
+
+def test_load_model_isolates_weights_and_runtime_contexts(monkeypatch):
+    events: list[str] = []
+
+    def fake_load_model(
+        *,
+        load_dummy_weights=False,
+        weights_allocation_context=None,
+        runtime_allocation_context=None,
+    ):
+        assert weights_allocation_context is not None
+        assert runtime_allocation_context is not None
+        with weights_allocation_context:
+            events.append("load_weights")
+        with runtime_allocation_context:
+            events.append("init_runtime")
+
+    worker = _loading_worker(monkeypatch, load_model=fake_load_model)
+    worker._maybe_get_memory_pool_context = lambda tag: _record_ctx(
+        events, f"pool:{tag}"
+    )
+    worker._scoped_allocator_max_split = lambda max_split_size_mb: _record_ctx(
+        events, "max_split"
+    )
+    worker._external_weight_charges = SimpleNamespace(
+        track=lambda: _record_ctx(events, "ext_charges"), fallback_bytes=0
+    )
+
+    gpu_worker.Worker.load_model(worker)
+
+    assert events == [
+        "enter:pool:weights",
+        "enter:max_split",
+        "enter:ext_charges",
+        "load_weights",
+        "exit:ext_charges",
+        "exit:max_split",
+        "exit:pool:weights",
+        "enter:pool:runtime",
+        "init_runtime",
+        "exit:pool:runtime",
+    ]
+
+
+def test_model_runner_load_model_scopes_weights_and_runtime_pools(monkeypatch):
+    from vllm.config.compilation import CompilationMode
+    from vllm.v1.worker.gpu import model_runner as mrv2
+
+    events: list[str] = []
+    dummy_model = torch.nn.Linear(2, 2)
+    monkeypatch.setattr(
+        mrv2,
+        "get_model_loader",
+        lambda _: SimpleNamespace(
+            load_model=lambda **kwargs: (events.append("load_weights"), dummy_model)[1]
+        ),
+    )
+    monkeypatch.setattr(mrv2, "log_layer_backends", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        mrv2,
+        "DeviceMemoryProfiler",
+        lambda: nullcontext(SimpleNamespace(consumed_memory=0)),
+    )
+
+    runner = object.__new__(mrv2.GPUModelRunner)
+    runner.vllm_config = SimpleNamespace(
+        load_config=SimpleNamespace(), model_config=None
+    )
+    runner.load_config = runner.vllm_config.load_config
+    runner.lora_config = None
+    runner.use_aux_hidden_state_outputs = False
+    runner.speculator = None
+    runner.compilation_config = SimpleNamespace(mode=CompilationMode.NONE)
+    runner.eplb = SimpleNamespace(prepare_load=lambda: None)
+    runner.jit_warmup_registry = SimpleNamespace(activate=nullcontext)
+    runner._init_runtime_state = lambda **kwargs: events.append("init_runtime")
+
+    mrv2.GPUModelRunner.load_model(
+        runner,
+        weights_allocation_context=_record_ctx(events, "weights"),
+        runtime_allocation_context=_record_ctx(events, "runtime"),
+    )
+
+    assert events == [
+        "enter:weights",
+        "load_weights",
+        "exit:weights",
+        "enter:runtime",
+        "init_runtime",
+        "exit:runtime",
+    ]

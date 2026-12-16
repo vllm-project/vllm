@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for ECExampleConnector."""
 
+import hashlib
 import os
 from unittest.mock import Mock, patch
 
@@ -624,7 +625,8 @@ class TestFilenameGeneration:
         mm_hash = "test_folder_hash"
         folder = connector._generate_foldername_debug(mm_hash)
 
-        assert folder == os.path.join(temp_storage, mm_hash)
+        digest = hashlib.sha256(mm_hash.encode()).hexdigest()
+        assert folder == os.path.join(os.path.realpath(temp_storage), f"id-{digest}")
         assert os.path.isdir(folder)  # Should be created
 
     def test_generate_filename(self, mock_vllm_config_producer, temp_storage):
@@ -637,7 +639,12 @@ class TestFilenameGeneration:
         mm_hash = "test_file_hash"
         filename = connector._generate_filename_debug(mm_hash)
 
-        expected = os.path.join(temp_storage, mm_hash, "encoder_cache.safetensors")
+        digest = hashlib.sha256(mm_hash.encode()).hexdigest()
+        expected = os.path.join(
+            os.path.realpath(temp_storage),
+            f"id-{digest}",
+            "encoder_cache.v2.safetensors",
+        )
         assert filename == expected
         assert os.path.isdir(os.path.dirname(filename))  # Folder created
 
