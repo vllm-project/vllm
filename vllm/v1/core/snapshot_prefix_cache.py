@@ -307,7 +307,11 @@ class SnapshotIndex:
         self.pool._retain_block_hashes(block, self._kept_keys(block))
 
     def _own(self, node: SnapshotNode, gid: int, block: KVCacheBlock) -> None:
-        self.owner.setdefault(block.block_id, []).append((node, gid))
+        entries = self.owner.get(block.block_id)
+        if entries is None:
+            self.owner[block.block_id] = [(node, gid)]
+        else:
+            entries.append((node, gid))
 
     def _disown(self, node: SnapshotNode, block: KVCacheBlock) -> bool:
         """Drop `node`'s claims on `block`; True if no node holds it now."""
@@ -669,20 +673,23 @@ class SnapshotIndex:
                 if window is not None:
                     windows[p] = window
             positions = list(windows)
+        # Full attention pins only the last node: each node of its dense chain
+        # is the parent of the next, so unpinning it on the way changes nothing.
+        tip = rs.tip
         for p in positions:
             key = self._key(request.block_hashes, p)
             node = self.nodes.get(key)
             if node is None:
                 if self.sub_block and not self._cover(request, tables, p):
                     continue
-                if rs.tip is None and rs.num_hit:
+                if tip is None and rs.num_hit:
                     # A truncated hit: extend the deepest snapshot on the
                     # request's path, whose blocks other requests hold.
                     anchor = self._deepest_on_path(request.block_hashes, p)
                     if anchor is not None:
                         self._move_pin(rs, anchor)
-                        pos0 = anchor.position
-                node = self._new_node(rs.tip, pos0, p, key, tables, windows.get(p))
+                        tip, pos0 = anchor, anchor.position
+                node = self._new_node(tip, pos0, p, key, tables, windows.get(p))
                 if node is None:
                     rs.committing = False
                     logger.debug("Snapshot commit of %s stopped", request.request_id)
@@ -690,9 +697,15 @@ class SnapshotIndex:
             else:
                 if self.hybrid and node.state is None:
                     self._set_state(node, windows[p])
-                self._adopt_tails(node, tables)
-            self._move_pin(rs, node)
-            pos0 = p
+                if self.tail_reach:
+                    self._adopt_tails(node, tables)
+                # A leaf passed on the way gets a child or the pin.
+                self._pop_candidate(node)
+            if self.hybrid:
+                self._move_pin(rs, node)
+            tip, pos0 = node, p
+        if tip is not None:
+            self._move_pin(rs, tip)
         for window in states.values():
             for block in window:
                 if block.block_id not in self.owner:
@@ -800,7 +813,8 @@ class SnapshotIndex:
         for gid in self.kv_group_ids:
             for block in blocks[gid]:
                 self._own(node, gid, block)
-        self._adopt_tails(node, tables)
+        if self.tail_reach:
+            self._adopt_tails(node, tables)
         if window is not None:
             self._set_state(node, window)
         self.nodes[key] = node
@@ -854,8 +868,13 @@ class SnapshotIndex:
         if rs.tip is None:
             return
         if rs.tip.alive and not self.hybrid:
+            # No node of the chain is a candidate: the tip is pinned and the
+            # others have children.
+            clock = self.clock
             for node in rs.tip.chain():
-                self._touch(node)
+                clock += 1
+                node.last_use = clock
+            self.clock = clock
         self._unpin(rs.tip)
 
     def _deprioritize_superseded_state(self, request: Request, rs: _ReqState) -> None:
@@ -1211,14 +1230,16 @@ class SnapshotBlockPool(BlockPool):
         block: KVCacheBlock,
         num_tokens: int | None,
     ) -> None:
-        new = block.block_hash != block_hash_with_group_id and not (
-            self.cached_block_hash_to_block.contain(
+        gid = get_group_id(block_hash_with_group_id)
+        new = (
+            gid in self.index.pending_group_ids
+            and block.block_hash != block_hash_with_group_id
+            and not self.cached_block_hash_to_block.contain(
                 block_hash_with_group_id, block.block_id
             )
         )
         super()._insert_block_hash(block_hash_with_group_id, block, num_tokens)
-        gid = get_group_id(block_hash_with_group_id)
-        if new and gid in self.index.pending_group_ids:
+        if new:
             assert num_tokens is not None
             self.index.pending_states.append(
                 (gid, block, num_tokens, block_hash_with_group_id)
