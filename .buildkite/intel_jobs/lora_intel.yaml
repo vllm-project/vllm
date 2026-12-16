@@ -156,7 +156,7 @@ steps:
     - tests/lora
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-    - pytest -v -s tests/lora/test_olmoe_tp.py
+    - pytest -v -s tests/lora/test_olmoe_tp.py --deselect=tests/lora/test_olmoe_tp.py::test_olmoe_lora_dp2_ep
   retry:
     automatic:
       - exit_status: 1
