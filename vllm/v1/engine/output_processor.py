@@ -36,7 +36,6 @@ from vllm.v1.engine import (
     EngineCoreOutput,
     EngineCoreRequest,
     FinishReason,
-    SpecDecodeDelta,
 )
 from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 from vllm.v1.engine.logprobs import LogprobsProcessor
@@ -238,7 +237,7 @@ class RequestState:
         self.num_cached_tokens = 0
         self.num_cache_creation_tokens = 0
         self.remote_prefill_cached_tokens = remote_prefill_cached_tokens
-        # Accumulate engine verification deltas until this sequence finishes.
+        # Accumulate verification steps until this sequence finishes.
         self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
 
         self.stats = (
@@ -839,19 +838,16 @@ class OutputProcessor:
                 req_state.observe_prefill(engine_core_output)
                 req_state.is_prefilling = False
 
-            if isinstance(
-                delta := engine_core_output.spec_decode_delta, SpecDecodeDelta
-            ):
+            stats = engine_core_output.spec_decode_stats
+            if stats is not None:
                 if req_state.spec_decode_metrics is None:
                     req_state.spec_decode_metrics = RequestSpecDecodeMetrics.new(
-                        delta.num_spec_tokens
+                        stats.num_spec_tokens
                     )
-                for drafted, accepted, verified in delta.steps:
+                for drafted, accepted, verified in stats.steps:
                     req_state.spec_decode_metrics.observe(
-                        drafted, accepted, verified, detailed=delta.detailed
+                        drafted, accepted, verified, detailed=stats.detailed
                     )
-            elif engine_core_output.spec_decode_metrics is not None:
-                req_state.spec_decode_metrics = engine_core_output.spec_decode_metrics
 
             request_error = None
             if (

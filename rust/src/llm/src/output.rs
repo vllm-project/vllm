@@ -12,8 +12,8 @@ use futures::{Stream, StreamExt as _, pin_mut};
 use serde::{Deserialize, Serialize};
 use vllm_engine_core_client::protocol::logprobs::Logprobs;
 use vllm_engine_core_client::protocol::output::{
-    AuxObject, EngineCoreFinishReason, RequestError, RequestSpecDecodeMetrics, SpecDecodeDelta,
-    StopReason,
+    AuxObject, EngineCoreFinishReason, RequestError, RequestSpecDecodeMetrics,
+    SpecDecodeOutputStats, StopReason,
 };
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
@@ -183,14 +183,14 @@ fn finish_reason_from_engine(
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpecDecodeSnapshot {
     pub totals: Arc<RequestSpecDecodeMetrics>,
-    later_deltas: Vec<(usize, Box<SpecDecodeDelta>)>,
+    later_stats: Vec<(usize, Box<SpecDecodeOutputStats>)>,
 }
 
 impl From<RequestSpecDecodeMetrics> for SpecDecodeSnapshot {
     fn from(metrics: RequestSpecDecodeMetrics) -> Self {
         Self {
             totals: Arc::new(metrics),
-            later_deltas: Vec::new(),
+            later_stats: Vec::new(),
         }
     }
 }
@@ -201,15 +201,15 @@ impl SpecDecodeSnapshot {
     pub fn into_metrics(self, kept_tokens: Option<usize>) -> RequestSpecDecodeMetrics {
         let mut totals = Arc::unwrap_or_clone(self.totals);
         if let Some(limit) = kept_tokens {
-            for (offset, delta) in self.later_deltas.into_iter().rev() {
+            for (offset, stats) in self.later_stats.into_iter().rev() {
                 if offset < limit {
                     break;
                 }
-                for (drafted, accepted, verified) in delta.steps {
+                for (drafted, accepted, verified) in stats.steps {
                     totals.histogram[accepted as usize] -= 1;
                     totals.num_draft_tokens -= drafted;
                     totals.num_verified_tokens -= verified;
-                    if delta.detailed {
+                    if stats.detailed {
                         totals.per_step_drafted.pop();
                         totals.per_step_accepted.pop();
                         totals.per_step_verified.pop();
@@ -412,7 +412,7 @@ impl GenerateOutputStream {
     fn merge_delivery(&mut self, delivery: EngineCoreStreamDelivery) -> Result<GenerateOutput> {
         // Match rather than iterate, so the common single output is converted
         // without first being moved into an iterator.
-        let mut later_deltas = Vec::new();
+        let mut later_stats = Vec::new();
         let mut merged = match delivery {
             EngineCoreStreamDelivery::One(output) => self.convert_output(output)?.0,
             EngineCoreStreamDelivery::Many(outputs) => {
@@ -420,11 +420,11 @@ impl GenerateOutputStream {
                 let first = outputs.next().expect("deliveries are never empty");
                 let mut merged = self.convert_output(first)?.0;
                 for raw in outputs {
-                    let (output, delta) = self.convert_output(raw)?;
-                    if let Some(delta) = delta
-                        && !delta.steps.is_empty()
+                    let (output, stats) = self.convert_output(raw)?;
+                    if let Some(stats) = stats
+                        && !stats.steps.is_empty()
                     {
-                        later_deltas.push((merged.token_ids.len(), delta));
+                        later_stats.push((merged.token_ids.len(), stats));
                     }
                     merged.merge(output);
                 }
@@ -439,7 +439,7 @@ impl GenerateOutputStream {
         merged.spec_decode_metrics = totals.map(|totals| {
             Box::new(SpecDecodeSnapshot {
                 totals,
-                later_deltas,
+                later_stats,
             })
         });
         Ok(merged)
@@ -449,7 +449,7 @@ impl GenerateOutputStream {
     fn convert_output(
         &mut self,
         raw: EngineCoreStreamOutput,
-    ) -> Result<(GenerateOutput, Option<Box<SpecDecodeDelta>>)> {
+    ) -> Result<(GenerateOutput, Option<Box<SpecDecodeOutputStats>>)> {
         let received_at = current_unix_timestamp_secs();
         self.request_metrics.observe_output(raw.timestamp, received_at, &raw.output);
         let weight_versions =
@@ -502,12 +502,12 @@ impl GenerateOutputStream {
         {
             self.request_metrics.record_finished(received_at, finish_reason.clone());
         }
-        if let Some(delta) = raw.spec_decode_delta.as_deref() {
-            let SpecDecodeDelta {
+        if let Some(stats) = raw.spec_decode_stats.as_deref() {
+            let SpecDecodeOutputStats {
                 num_spec_tokens,
                 detailed,
                 steps,
-            } = delta;
+            } = stats;
             let snapshot = self.spec_decode_metrics.get_or_insert_with(|| {
                 Arc::new(RequestSpecDecodeMetrics {
                     num_spec_tokens: u64::from(*num_spec_tokens),
@@ -533,8 +533,6 @@ impl GenerateOutputStream {
                     }
                 }
             }
-        } else if let Some(snapshot) = raw.spec_decode_metrics {
-            self.spec_decode_metrics = Some(Arc::from(snapshot));
         }
         let output = GenerateOutput {
             request_id: raw.request_id,
@@ -553,7 +551,7 @@ impl GenerateOutputStream {
             timestamps: self.request_metrics.timestamps(),
         };
 
-        Ok((output, raw.spec_decode_delta))
+        Ok((output, raw.spec_decode_stats))
     }
 }
 

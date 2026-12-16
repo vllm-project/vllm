@@ -21,10 +21,10 @@ from vllm.v1.engine import (
     EngineCoreEventType,
     EngineCoreRequest,
     FinishReason,
-    SpecDecodeDelta,
 )
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.metrics.stats import PrefillStats
+from vllm.v1.spec_decode.metrics import SpecDecodeOutputStats
 from vllm.v1.structured_output.request import StructuredOutputRequest
 from vllm.v1.token_buffer import TokenBuffer
 from vllm.v1.utils import ConstantList
@@ -406,13 +406,13 @@ class Request:
         events, self.events = self.events, []
         return events
 
-    def take_spec_decode_delta(
+    def take_spec_decode_stats(
         self, num_spec_tokens: int, detailed: bool
-    ) -> SpecDecodeDelta | None:
+    ) -> SpecDecodeOutputStats | None:
         if self.pending_spec_decode_steps is None:
             return None
         steps, self.pending_spec_decode_steps = self.pending_spec_decode_steps, []
-        return SpecDecodeDelta(num_spec_tokens, detailed, steps)
+        return SpecDecodeOutputStats(num_spec_tokens, detailed, steps)
 
     def take_prefill_stats(self) -> PrefillStats | None:
         if self.prefill_stats is None:

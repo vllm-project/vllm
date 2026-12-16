@@ -42,7 +42,6 @@ from vllm.v1.engine import (
     EngineCoreOutputs,
     EngineCoreRequest,
     FinishReason,
-    SpecDecodeDelta,
 )
 from vllm.v1.engine.output_processor import (
     OutputProcessor,
@@ -60,6 +59,7 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import SamplingMaskLists
+from vllm.v1.spec_decode.metrics import SpecDecodeOutputStats
 
 
 @pytest.mark.parametrize("flat_logprobs", [False, True])
@@ -2244,7 +2244,7 @@ def test_spec_decode_metrics_accumulate_until_finish(stop, reason, detailed):
         step = EngineCoreOutput(
             request_id="r",
             new_token_ids=ids,
-            spec_decode_delta=SpecDecodeDelta(3, detailed, steps),
+            spec_decode_stats=SpecDecodeOutputStats(3, detailed, steps),
             finish_reason=FinishReason.LENGTH if i == 2 else None,
         )
         (out,) = frontend.process_outputs([step]).request_outputs

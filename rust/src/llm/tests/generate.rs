@@ -21,7 +21,7 @@ use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
 use vllm_engine_core_client::protocol::output::{
     EngineCoreEvent, EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput,
-    EngineCoreOutputs, RequestBatchOutputs, SpecDecodeDelta,
+    EngineCoreOutputs, RequestBatchOutputs, SpecDecodeOutputStats,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
@@ -373,7 +373,7 @@ async fn check_merged_stream_outputs(server_interval: u32, request_interval: Opt
                         Some(token_logprobs(token_ids)),
                         None,
                     );
-                    output.spec_decode_delta = Some(Box::new(SpecDecodeDelta {
+                    output.spec_decode_stats = Some(Box::new(SpecDecodeOutputStats {
                         num_spec_tokens: 3,
                         detailed: true,
                         steps: vec![(3, step as u32 % 3, 2)],

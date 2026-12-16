@@ -2851,7 +2851,7 @@ class Scheduler(SchedulerInterface):
                         stop_reason=request.stop_reason,
                         events=request.take_events(),
                         prefill_stats=prefill_stats,
-                        spec_decode_delta=request.take_spec_decode_delta(
+                        spec_decode_stats=request.take_spec_decode_stats(
                             self.num_spec_tokens,
                             self.spec_decode_metrics_level == "detailed",
                         ),

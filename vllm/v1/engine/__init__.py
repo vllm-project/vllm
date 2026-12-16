@@ -18,13 +18,10 @@ from vllm.outputs import RequestError
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.v1.kv_hints import KvHintsEnvelope
-from vllm.v1.metrics.stats import (
-    PrefillStats,
-    RequestSpecDecodeMetrics,
-    SchedulerStats,
-)
+from vllm.v1.metrics.stats import PrefillStats, SchedulerStats
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplingMaskLists
 from vllm.v1.serial_utils import UtilityResult
+from vllm.v1.spec_decode.metrics import SpecDecodeOutputStats
 
 # Type for pause_generation mode parameter.
 # - "abort": Abort all in-flight requests immediately (default).
@@ -309,13 +306,6 @@ class EngineCoreEvent(msgspec.Struct):
         return cls(event_type, timestamp)
 
 
-class SpecDecodeDelta(msgspec.Struct, array_like=True):  # type: ignore[call-arg]
-    num_spec_tokens: int
-    detailed: bool
-    # (drafted, accepted, verified) for each verification since the last output.
-    steps: list[tuple[int, int, int]]
-
-
 class EngineCoreOutput(
     msgspec.Struct,
     array_like=True,  # type: ignore[call-arg]
@@ -351,8 +341,7 @@ class EngineCoreOutput(
 
     new_sampling_mask: SamplingMaskLists | None = None
 
-    # Terminal snapshot from older engine cores. Keep its wire position.
-    spec_decode_metrics: RequestSpecDecodeMetrics | None = None
+    spec_decode_stats: SpecDecodeOutputStats | None = None
 
     # [num_scored_rows, num_token_ids]; appended last for array_like compatibility.
     prompt_token_id_logprobs: torch.Tensor | None = None
@@ -366,9 +355,6 @@ class EngineCoreOutput(
     watermarking: bool | None = None
 
     aux_objects: list[tuple[str, int, int]] | None = None
-
-    # An older Omni engine can append its multimodal output map in this slot.
-    spec_decode_delta: SpecDecodeDelta | dict[str, msgspec.Raw] | None = None
 
     @property
     def finished(self) -> bool:

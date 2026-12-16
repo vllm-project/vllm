@@ -139,10 +139,9 @@ pub struct EngineCoreOutput {
     pub mm_cache_miss_hashes: Option<Vec<String>>,
     #[serde(default)]
     pub new_sampling_mask: Option<MaybeWireSamplingMask>,
-    /// Per-request speculative-decoding acceptance metrics, set on the final
-    /// output when `--per-request-spec-decode-metrics` is enabled.
-    #[serde(default)]
-    pub spec_decode_metrics: Option<Box<RequestSpecDecodeMetrics>>,
+    /// Verification steps for this request since its previous output.
+    #[serde(default, deserialize_with = "deserialize_spec_decode_stats")]
+    pub spec_decode_stats: Option<Box<SpecDecodeOutputStats>>,
     /// Log probabilities of `SamplingParams.prompt_logprob_token_ids`, set on
     /// the first output of a request that asked for them.
     #[serde(default)]
@@ -160,9 +159,6 @@ pub struct EngineCoreOutput {
     /// output when `AuxOutputConfig.object_key_prefix` is set.
     #[serde(default)]
     pub aux_objects: Option<Vec<AuxObject>>,
-    /// Verify steps since the previous output. Older engines send a terminal snapshot.
-    #[serde(default, deserialize_with = "deserialize_spec_decode_delta")]
-    pub spec_decode_delta: Option<Box<SpecDecodeDelta>>,
 }
 
 /// One entry of an auxiliary-output object listing: token positions
@@ -206,52 +202,24 @@ impl RequestError {
 
 /// Compact engine wire format. Each step contains (drafted, accepted, verified).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize_tuple, Deserialize_tuple)]
-pub struct SpecDecodeDelta {
+pub struct SpecDecodeOutputStats {
     pub num_spec_tokens: u32,
     pub detailed: bool,
     pub steps: Vec<(u64, u32, u64)>,
 }
 
-// Older Omni engines put their multimodal output map in this extension slot.
-fn deserialize_spec_decode_delta<'de, D: serde::Deserializer<'de>>(
+fn deserialize_spec_decode_stats<'de, D: serde::Deserializer<'de>>(
     de: D,
-) -> std::result::Result<Option<Box<SpecDecodeDelta>>, D::Error> {
-    use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor, value::SeqAccessDeserializer};
-
-    struct DeltaVisitor;
-    impl<'de> Visitor<'de> for DeltaVisitor {
-        type Value = Option<Box<SpecDecodeDelta>>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a spec-decode delta, a legacy Omni output map, or nil")
-        }
-
-        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_map<A: MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(
-            self,
-            seq: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            let delta = SpecDecodeDelta::deserialize(SeqAccessDeserializer::new(seq))?;
-            if delta.steps.iter().any(|(_, accepted, _)| *accepted > delta.num_spec_tokens) {
-                return Err(serde::de::Error::custom(
-                    "accepted tokens exceed the histogram width",
-                ));
-            }
-            Ok(Some(Box::new(delta)))
-        }
+) -> std::result::Result<Option<Box<SpecDecodeOutputStats>>, D::Error> {
+    let stats = Option::<Box<SpecDecodeOutputStats>>::deserialize(de)?;
+    if let Some(stats) = &stats
+        && stats.steps.iter().any(|(_, accepted, _)| *accepted > stats.num_spec_tokens)
+    {
+        return Err(serde::de::Error::custom(
+            "accepted tokens exceed the histogram width",
+        ));
     }
-    de.deserialize_any(DeltaVisitor)
+    Ok(stats)
 }
 
 /// Raw per-sequence speculative-decoding accumulator.
@@ -654,8 +622,6 @@ mod tests {
             .clone();
         // Omni appends multimodal_output, is_segment_finished, and
         // new_prompt_len_snapshot. Unknown payloads may contain nested values.
-        // This frame came from Omni before the delta slot was added.
-        assert_eq!(fields.pop(), Some(OpaqueValue::Nil));
         fields.extend([
             OpaqueValue::Map(vec![(
                 "audio".into(),
@@ -732,12 +698,11 @@ mod tests {
                             num_nans_in_logits: 0,
                             mm_cache_miss_hashes: None,
                             new_sampling_mask: None,
-                            spec_decode_metrics: None,
+                            spec_decode_stats: None,
                             prompt_token_id_logprobs: None,
                             error: None,
                             watermarking: None,
                             aux_objects: None,
-                            spec_decode_delta: None,
                         },
                     ],
                     scheduler_stats: None,

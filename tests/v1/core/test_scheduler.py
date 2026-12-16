@@ -79,7 +79,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SlidingWindowManager,
 )
-from vllm.v1.engine import CheckpointState, FinishReason, SpecDecodeDelta
+from vllm.v1.engine import CheckpointState, FinishReason
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
@@ -105,6 +105,7 @@ from vllm.v1.outputs import (
     make_empty_encoder_model_runner_output,
 )
 from vllm.v1.request import Request, RequestStatus
+from vllm.v1.spec_decode.metrics import SpecDecodeOutputStats
 from vllm.v1.structured_output import StructuredOutputGrammar, StructuredOutputManager
 
 from .utils import (
@@ -3373,15 +3374,15 @@ def test_schedule_spec_decoding_stats(
     # Each output carries only the counts verified for its own request.
     for i, out in enumerate(engine_core_outputs[0].outputs):
         assert out.request_id == req_ids[i]
-        delta = out.spec_decode_delta
-        assert isinstance(delta, SpecDecodeDelta)
-        assert delta.num_spec_tokens == num_spec_tokens
-        assert not delta.detailed
+        stats = out.spec_decode_stats
+        assert isinstance(stats, SpecDecodeOutputStats)
+        assert stats.num_spec_tokens == num_spec_tokens
+        assert not stats.detailed
         if spec_tokens[i]:
             k = len(spec_tokens[i])
-            assert delta.steps == [(k, accepted_per_req[i], k)]
+            assert stats.steps == [(k, accepted_per_req[i], k)]
         else:
-            assert delta.steps == []
+            assert stats.steps == []
 
 
 def _run_spec_verify_steps(
@@ -3452,8 +3453,8 @@ def test_per_request_spec_decode_detailed_records_per_step(
         num_drafted_per_round=drafted_per_step,
         num_verified_per_round=verified_per_step,
     )
-    assert isinstance(prefill.spec_decode_delta, SpecDecodeDelta)
-    assert prefill.spec_decode_delta.steps == []
+    assert isinstance(prefill.spec_decode_stats, SpecDecodeOutputStats)
+    assert prefill.spec_decode_stats.steps == []
     for output, drafted, verified, accepted in zip(
         outputs,
         drafted_per_step or [3, 3, 3],
@@ -3461,9 +3462,9 @@ def test_per_request_spec_decode_detailed_records_per_step(
         [3, 1, 0],
         strict=True,
     ):
-        delta = output.spec_decode_delta
-        assert isinstance(delta, SpecDecodeDelta) and delta.detailed
-        assert delta.steps == [(drafted, accepted, verified)]
+        stats = output.spec_decode_stats
+        assert isinstance(stats, SpecDecodeOutputStats) and stats.detailed
+        assert stats.steps == [(drafted, accepted, verified)]
 
 
 def test_per_request_spec_decode_preserves_verification_without_output():
@@ -3472,10 +3473,10 @@ def test_per_request_spec_decode_preserves_verification_without_output():
     )
     scheduler.num_sampled_tokens_per_step = 0  # diffusion has no bonus token
     prefill, emitted = _run_spec_verify_steps(scheduler, [([1, 2], []), ([3], [3])])
-    assert isinstance(prefill.spec_decode_delta, SpecDecodeDelta)
-    assert prefill.spec_decode_delta.steps == []
-    assert isinstance(emitted.spec_decode_delta, SpecDecodeDelta)
-    assert emitted.spec_decode_delta.steps == [(2, 0, 2), (1, 1, 1)]
+    assert isinstance(prefill.spec_decode_stats, SpecDecodeOutputStats)
+    assert prefill.spec_decode_stats.steps == []
+    assert isinstance(emitted.spec_decode_stats, SpecDecodeOutputStats)
+    assert emitted.spec_decode_stats.steps == [(2, 0, 2), (1, 1, 1)]
 
 
 def test_spec_decode_stats_keep_batch_after_empty_draft():
@@ -3517,7 +3518,7 @@ def test_per_request_spec_decode_acceptance_disabled_by_default():
     scheduler = create_scheduler(num_speculative_tokens=3)
     assert scheduler.spec_decode_metrics_level == "none"
     outputs = _run_spec_verify_steps(scheduler, [([1, 2, 3], [1, 2, 3, 4])])
-    assert all(output.spec_decode_delta is None for output in outputs)
+    assert all(output.spec_decode_stats is None for output in outputs)
 
 
 def test_spec_decoding_stats_empty_output():

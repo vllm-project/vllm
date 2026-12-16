@@ -11,8 +11,9 @@ import msgspec
 import pytest
 
 from vllm.outputs import CompletionOutput
-from vllm.v1.engine import EngineCoreOutput, SpecDecodeDelta
+from vllm.v1.engine import EngineCoreOutput
 from vllm.v1.metrics.stats import RequestSpecDecodeMetrics
+from vllm.v1.spec_decode.metrics import SpecDecodeOutputStats
 
 
 def _metrics(pairs, num_spec_tokens=3, detailed=False):
@@ -113,35 +114,11 @@ def test_observe_records_proposed_and_accepted_independently():
     assert d["num_draft_tokens"] == 5  # proposed summed independently: 2 + 3
 
 
-def test_engine_core_output_round_trips_spec_decode_metrics():
-    # Previous cores send a full snapshot and have no trailing delta field.
-    metrics = _metrics([(3, 0), (3, 3), (3, 2)], detailed=True)
-    out = EngineCoreOutput(
-        request_id="r1", new_token_ids=[1, 2], spec_decode_metrics=metrics
-    )
+@pytest.mark.parametrize("stats", [None, SpecDecodeOutputStats(3, True, [(3, 1, 2)])])
+def test_engine_core_output_round_trips_spec_decode_stats(stats):
+    out = EngineCoreOutput(request_id="r", new_token_ids=[1], spec_decode_stats=stats)
     decoder = msgspec.msgpack.Decoder(EngineCoreOutput)
-    old_frame = msgspec.msgpack.decode(msgspec.msgpack.encode(out))[:-1]
-    decoded = decoder.decode(msgspec.msgpack.encode(old_frame))
-    assert decoded.spec_decode_delta is None
-    omni = decoder.decode(
-        msgspec.msgpack.encode([*old_frame, {"audio": [0, 1]}, False, None])
-    )
-    assert isinstance(omni.spec_decode_delta, dict)
-    assert omni.spec_decode_metrics == decoded.spec_decode_metrics
-    assert decoded.spec_decode_metrics.histogram == [1, 0, 1, 1]
-    assert decoded.spec_decode_metrics.num_draft_tokens == 9
-    assert decoded.spec_decode_metrics.per_step_accepted == [0, 3, 2]
-
-    without = EngineCoreOutput(request_id="r2", new_token_ids=[1])
-    decoded_without = decoder.decode(msgspec.msgpack.encode(without))
-    assert decoded_without.spec_decode_metrics is None
-    assert decoded_without.spec_decode_delta is None
-
-    delta = SpecDecodeDelta(3, True, [(3, 1, 2)])
-    out = EngineCoreOutput(request_id="r", new_token_ids=[1], spec_decode_delta=delta)
-    frame = msgspec.msgpack.encode(out)
-    assert msgspec.msgpack.decode(frame)[-1] == [3, True, [[3, 1, 2]]]
-    assert decoder.decode(frame).spec_decode_delta == delta
+    assert decoder.decode(msgspec.msgpack.encode(out)).spec_decode_stats == stats
 
 
 def _completion_output(**kwargs):
