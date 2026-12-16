@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton kernels for Qwen4Exp QSA index selection."""
 
+from functools import cache
+
 import torch
 
 import vllm.envs as envs
@@ -397,6 +399,14 @@ def warmup_qsa_mqa_paged_decode(
     return profiles
 
 
+@cache
+def _is_h20(device: torch.device) -> bool:
+    return (
+        current_platform.is_cuda()
+        and torch.cuda.get_device_name(device) == "NVIDIA H20"
+    )
+
+
 def _prefill_logits(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -430,6 +440,16 @@ def _prefill_logits(
     else:
         # safe default for non-SM100 GPUs (fits in 99 KiB smem without spills)
         TILE_R, STAGES, num_warps = 32, 2, 8
+        if (
+            k_cache.dtype == torch.bfloat16
+            and q.shape[1:] == (4, 128)
+            and k_cache.shape[1] in (144, 272)
+            and page_table.shape[0] == 1
+            and num_queries >= 512
+            and logits_width >= 2048
+            and _is_h20(q.device)
+        ):
+            STAGES = 3
     BLOCK_N = 64
     K_TILES = 16
     grid = (
