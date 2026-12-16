@@ -134,7 +134,7 @@ class KVConnectorFactory:
         elif connector_name in cls._registry:
             if connector_name == "NixlConnector":
                 mode = kv_transfer_config.get_from_extra_config("transfer_mode", "pull")
-                if mode not in ("pull", "push"):
+                if mode not in ("pull", "push", "auto"):
                     raise ValueError(f"Invalid NixlConnector transfer_mode: {mode!r}")
                 connector_name = f"Nixl{mode.capitalize()}Connector"
             connector_cls = cls._registry[connector_name]()
@@ -222,6 +222,12 @@ KVConnectorFactory.register_connector(
     "NixlPushConnector",
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl",
     "NixlPushConnector",
+)
+
+KVConnectorFactory.register_connector(
+    "NixlAutoConnector",
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl",
+    "NixlAutoConnector",
 )
 
 KVConnectorFactory.register_connector(

@@ -1001,7 +1001,7 @@ class NixlBaseConnectorWorker:
         # a block in one allocation.
         self._has_packed_cache = KVCacheLayout[self.kv_cache_layout].is_block_outermost
         if (
-            self._TRANSFER_MODE == "pull"
+            self._TRANSFER_MODE != "push"
             and self.pp_size > 1
             and self._has_packed_cache
         ):
@@ -1060,6 +1060,7 @@ class NixlBaseConnectorWorker:
         remote_dcp_size: int = 1,
         remote_pp_size: int = 1,
         notif_agents_only: bool = False,
+        receiving: bool | None = None,
     ) -> tuple[dict[tuple[int, int], str], float]:
         """Do a NIXL handshake with a remote instance."""
         if self._is_csa_linear:
@@ -1180,7 +1181,7 @@ class NixlBaseConnectorWorker:
                     ) from e
 
                 validate_remote_parallel_config(self.pcp_size, self.dcp_size, metadata)
-                if self._TRANSFER_MODE == "push":
+                if self._TRANSFER_MODE != "pull":
                     validate_push_block_sizes(self, metadata)
 
                 # Ensure engine id matches.
@@ -1204,6 +1205,7 @@ class NixlBaseConnectorWorker:
                         metadata.dcp_size,
                         remote_pp_rank=remote_pp_rank,
                         remote_pp_size=remote_pp_size,
+                        receiving=receiving,
                     )
                 setup_agent_time = time.perf_counter()
                 logger.debug(
@@ -1230,19 +1232,7 @@ class NixlBaseConnectorWorker:
         and how many of the stage's ranks push to this one.
         """
         assert self.transfer_topo is not None
-        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
-        regions = {
-            (self._region_by_layer[name], group_by_layer[name])
-            for layer_names in metadata.region_members
-            for name in layer_names
-            if name in self._region_by_layer
-        }
-        senders = set[int]().union(
-            *self._tp_byte_ranges(
-                metadata, list(regions), remote_tp_size, 1, receiving=True
-            )
-        )
-        self._push_senders[metadata.engine_id][remote_pp_rank] = len(senders)
+        self._record_push_senders(metadata, remote_pp_rank, remote_tp_size)
         self.transfer_topo.register_remote_engine(
             metadata.engine_id,
             EngineTransferInfo(
@@ -1256,6 +1246,23 @@ class NixlBaseConnectorWorker:
             ),
         )
         return self.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
+
+    def _record_push_senders(
+        self, metadata: NixlAgentMetadata, remote_pp_rank: int, remote_tp_size: int
+    ) -> None:
+        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        regions = {
+            (self._region_by_layer[name], group_by_layer[name])
+            for layer_names in metadata.region_members
+            for name in layer_names
+            if name in self._region_by_layer
+        }
+        senders = set[int]().union(
+            *self._tp_byte_ranges(
+                metadata, list(regions), remote_tp_size, 1, receiving=True
+            )
+        )
+        self._push_senders[metadata.engine_id][remote_pp_rank] = len(senders)
 
     def initialize_host_xfer_buffer(self, kv_caches: dict[str, torch.Tensor]) -> None:
         """Initialize transfer buffer in CPU mem for accelerators
@@ -1371,6 +1378,7 @@ class NixlBaseConnectorWorker:
         dcp_size: int = 1,
         pp_size: int = 1,
         notif_agents_only: bool = False,
+        receiving: bool | None = None,
     ) -> Future[tuple[dict[tuple[int, int], str], float]] | None:
         """Ensure a handshake is in-flight (or already done) for *engine_id*.
 
@@ -1396,6 +1404,7 @@ class NixlBaseConnectorWorker:
                 dcp_size,
                 pp_size,
                 notif_agents_only,
+                receiving,
             )
             self._handshake_futures[engine_id] = fut
 
@@ -2041,6 +2050,7 @@ class NixlBaseConnectorWorker:
         remote_dcp_size: int = 1,
         remote_pp_rank: int = 0,
         remote_pp_size: int = 1,
+        receiving: bool | None = None,
     ) -> str:
         """Add the remote NIXL agent and prepare the descriptors for reading cache
         blocks from remote.
@@ -2088,6 +2098,8 @@ class NixlBaseConnectorWorker:
         tp_ratio < 0 (P_TP > D_TP) are supported by the 3-read transfer.
         """  # noqa: E501
         engine_id = nixl_agent_meta.engine_id
+        if receiving is None:
+            receiving = self._TRANSFER_MODE != "push"
         # TODO re-evaluate refreshing for scaling/recovery
         remote_ranks = (remote_pp_rank, remote_tp_rank)
         if remote_ranks in self._remote_agents.get(engine_id, {}):
@@ -2132,7 +2144,7 @@ class NixlBaseConnectorWorker:
                 "KV cache groups on both sides."
             )
         # The push WRITE path is not validated with split remote blocks.
-        if self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull":
+        if self._has_mamba and self.use_mla and receiving:
             self._split_remote_blocks(nixl_agent_meta)
         stage = self._add_remote_stage(
             nixl_agent_meta, pairs, remote_pp_rank, remote_pp_size
@@ -2195,7 +2207,7 @@ class NixlBaseConnectorWorker:
                 [(local, group) for _, local, group in pairs],
                 remote_tp_size,
                 remote_dcp_size,
-                receiving=self._TRANSFER_MODE == "pull",
+                receiving=receiving,
             )
             # Every stage adds the ranks its cache groups move with.
             source_ranks = [set(r) for r in self.source_ranks.get(engine_id, [])]

@@ -629,6 +629,7 @@ class FakeNixlConnectorWorker(NixlConnectorWorker):
         remote_dcp_size: int = 1,
         remote_pp_size: int = 1,
         notif_agents_only: bool = False,
+        receiving: bool | None = None,
     ) -> tuple[dict[tuple[int, int], str], float]:
         # Mimic slow _nixl_handshake, as well as bypass zmq communication.
         time.sleep(self._hand_shake_latency)
