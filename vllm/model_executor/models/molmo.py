@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from itertools import islice
-from typing import Annotated
+from itertools import accumulate, islice
+from typing import Annotated, Any
 
 import numpy as np
 import torch
@@ -64,10 +64,19 @@ from vllm.multimodal.processing import (
     cached_encode,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.utils import torch_utils
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -75,6 +84,7 @@ from .interfaces import (
 )
 from .utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     make_empty_intermediate_tensors_factory,
     make_layers,
@@ -1206,7 +1216,9 @@ class MolmoMultiModalProcessor(BaseMultiModalProcessor[MolmoProcessingInfo]):
         return dict(
             images=MultiModalFieldConfig.flat_from_sizes("image", num_crops),
             image_masks=MultiModalFieldConfig.flat_from_sizes("image", num_crops),
-            image_input_idx=MultiModalFieldConfig.flat_from_sizes("image", num_crops),
+            image_input_idx=MultiModalFieldConfig.flat_from_sizes(
+                "image", num_crops, keep_on_cpu=True
+            ),
             num_crops=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
             img_patch_id=MultiModalFieldConfig.shared(
                 "image", num_images, keep_on_cpu=True
@@ -1274,7 +1286,12 @@ class MolmoMultiModalProcessor(BaseMultiModalProcessor[MolmoProcessingInfo]):
     dummy_inputs=MolmoDummyInputsBuilder,
 )
 class MolmoForCausalLM(
-    nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA, SupportsQuant
+    nn.Module,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsLoRA,
+    SupportsQuant,
+    SupportsEncoderCudaGraph,
 ):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_substr={
@@ -1386,41 +1403,212 @@ class MolmoForCausalLM(
             num_crops=num_crops,
         )
 
-    def _process_image_input(
+    @staticmethod
+    def _get_image_masks(
+        images: torch.Tensor, image_masks: torch.Tensor | None
+    ) -> torch.Tensor:
+        if image_masks is not None:
+            return image_masks
+        return torch.ones(images.shape[:2], device=images.device, dtype=torch.float32)
+
+    def _encode_image_crops(
         self,
-        image_input: MolmoImageInputs,
-    ) -> list[torch.Tensor]:
-        images = image_input["images"]
-        image_masks = image_input["image_masks"]
-        image_input_idx = image_input["image_input_idx"]
-        num_crops = image_input["num_crops"]
-
-        # Call the vision backbone on the whole batch at once
-        image_features = self.vision_backbone(
+        images: torch.Tensor,
+        image_masks: torch.Tensor | None,
+    ) -> torch.Tensor:
+        return self.vision_backbone(
             images=images.unsqueeze(0),
-            image_masks=None if image_masks is None else image_masks.unsqueeze(0),
-        ).squeeze(0)
+            image_masks=self._get_image_masks(images, image_masks).unsqueeze(0),
+        ).flatten(0, 2)
 
-        # Only the features corresponding to patch tokens are relevant
-        # Re-order the features using the image_input_idx tensor
+    def _gather_image_features(
+        self,
+        image_features: torch.Tensor,
+        image_input_idx: torch.Tensor,
+        crop_counts: list[int],
+    ) -> list[torch.Tensor]:
+        # The processor keeps indices on the host so filtering and sorting
+        # can run outside the graph without synchronizing with the encoder.
+        tokens_per_crop = self._encoder_tokens_per_crop
         results = []
-        num_crops_list = num_crops.tolist()
         for feats, img_idx in zip(
-            image_features.split(num_crops_list),
-            image_input_idx.split(num_crops_list),
+            image_features[: sum(crop_counts) * tokens_per_crop].split(
+                [n * tokens_per_crop for n in crop_counts]
+            ),
+            image_input_idx.split(crop_counts),
         ):
-            is_valid = img_idx >= 0
-            valid_img_idx = img_idx[is_valid]
-            order = torch.argsort(valid_img_idx)
-            results.append(feats[is_valid][order])
+            img_idx = img_idx.flatten()
+            valid = (img_idx >= 0).nonzero(as_tuple=True)[0]
+            order = valid[img_idx.index_select(0, valid).argsort()]
+            if order.device != feats.device:
+                if torch_utils.PIN_MEMORY:
+                    order = torch_utils.async_tensor_h2d(order, feats.device)
+                else:
+                    # Without pinned memory, this host index copy may sync.
+                    with gpu_sync_allowed():
+                        order = order.to(feats.device, non_blocking=True)
+            # index_select owns its storage, including for the identity order.
+            results.append(feats.index_select(0, order))
         return results
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         image_input = self._parse_and_validate_image_input(**kwargs)
-        if image_input is None:
+        if image_input is None or image_input["num_crops"].numel() == 0:
             return []
 
-        return self._process_image_input(image_input)
+        image_features = self._encode_image_crops(
+            image_input["images"], image_input["image_masks"]
+        )
+        return self._gather_image_features(
+            image_features,
+            image_input["image_input_idx"],
+            image_input["num_crops"].tolist(),
+        )
+
+    @property
+    def _encoder_tokens_per_crop(self) -> int:
+        return math.prod(self.vision_backbone.llm_patches_per_crop)
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        vision = self.vision_backbone
+        mm_config = self.multimodal_config
+        dynamic_fp8 = (
+            mm_config.mm_encoder_attn_dtype == "fp8"
+            and mm_config.mm_encoder_fp8_scale_path is None
+        )
+        graph_safe = (
+            not isinstance(vision, StageMissingLayer)
+            and not dynamic_fp8
+            and all(p.device.type != "cpu" for p in vision.parameters())
+        )
+        return EncoderCudaGraphConfig(
+            modalities=["image"] if graph_safe else [],
+            buffer_keys=["images", "image_masks"],
+            out_hidden_size=self.config.hidden_size,
+            eager_fallback_fast_path=True,
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        # Every image has a global crop and at least one local crop.
+        min_budget = 2 * self._encoder_tokens_per_crop
+        _, max_budget = super().get_encoder_cudagraph_budget_range(vllm_config)
+        return min_budget, max(min_budget, max_budget)
+
+    def get_encoder_cudagraph_item_specs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list[EncoderItemSpec]:
+        num_crops = mm_kwargs.get("num_crops")
+        if num_crops is None or num_crops.numel() == 0:
+            return []
+
+        crop_counts = num_crops.tolist()
+        tokens_per_crop = self._encoder_tokens_per_crop
+        return [
+            EncoderItemSpec(
+                input_size=n,
+                output_tokens=int((img_idx >= 0).sum()),
+                path_output_tokens={"default": n * tokens_per_crop},
+            )
+            for n, img_idx in zip(
+                crop_counts, mm_kwargs["image_input_idx"].split(crop_counts)
+            )
+        ]
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        crop_counts = mm_kwargs["num_crops"]
+        if indices == list(range(len(crop_counts))):
+            return mm_kwargs
+
+        offsets = list(accumulate(crop_counts.tolist(), initial=0))
+        selected = {**mm_kwargs, "num_crops": crop_counts[indices]}
+        for key in ("images", "image_masks", "image_input_idx"):
+            if (value := mm_kwargs.get(key)) is None:
+                continue
+            selected[key] = (
+                torch.cat([value[offsets[i] : offsets[i + 1]] for i in indices])
+                if indices
+                else value[:0]
+            )
+        return selected
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        num_crops = max(1, token_budget // self._encoder_tokens_per_crop)
+        num_patches = math.prod(self.vision_backbone.image_num_patch)
+        patch_dim = self.vision_backbone.image_vit.patch_embedding.in_features
+        return EncoderCudaGraphCaptureInputs(
+            values={
+                "images": torch.zeros(
+                    num_crops,
+                    num_patches,
+                    patch_dim,
+                    device=device,
+                    dtype=self.vision_backbone.dtype,
+                ),
+                "image_masks": torch.zeros(
+                    num_crops, num_patches, device=device, dtype=torch.float32
+                ),
+            }
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        images = mm_kwargs["images"]
+        return EncoderCudaGraphReplayBuffers(
+            values={
+                "images": images,
+                "image_masks": self._get_image_masks(
+                    images, mm_kwargs.get("image_masks")
+                ),
+            }
+        )
+
+    def encoder_cudagraph_forward(
+        self, values: dict[str, torch.Tensor], path: str = "default"
+    ) -> torch.Tensor:
+        return self._encode_image_crops(values["images"], values["image_masks"])
+
+    def encoder_eager_forward(
+        self, mm_kwargs: dict[str, Any], path: str = "default"
+    ) -> torch.Tensor:
+        return self._encode_image_crops(
+            mm_kwargs["images"], mm_kwargs.get("image_masks")
+        )
+
+    def postprocess_encoder_output(
+        self,
+        outputs: dict[str, torch.Tensor],
+        indices: list[int],
+        per_item_out_tokens: list[int],
+        dest: dict[int, torch.Tensor] | list[torch.Tensor | None],
+        clone: bool = False,
+        batch_mm_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        assert batch_mm_kwargs is not None
+        features = self._gather_image_features(
+            outputs["default"],
+            batch_mm_kwargs["image_input_idx"],
+            batch_mm_kwargs["num_crops"].tolist(),
+        )
+        for index, feature in zip(indices, features):
+            dest[index] = feature
 
     def forward(
         self,
