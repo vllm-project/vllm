@@ -229,36 +229,44 @@ class ErgoRoutedExperts(RoutedExperts):
         copy_weight_(expert_data, loaded_weight.narrow(dim, rows * tp_rank, rows))
 
 
-CeGathers = tuple["SdmaAllGather", "SdmaAllGather"]
+CeGathers = tuple["SdmaAllGather", "SdmaAllGather", "SdmaAllGather"]
 
 
 def copy_engine_gathers(
-    max_tokens: int, top_k: int, inter_slice: int, hidden_slice: int, layers: int
+    max_tokens: int,
+    top_k: int,
+    inter_slice: int,
+    hidden_slice: int,
+    shared_slice: int,
+    layers: int,
 ) -> CeGathers | None:
     """SDMA all-gathers of the MXFP8 intermediate (`[routes, I / tp]` codes
-    and their e8m0 scales) and of the BF16 routed rows (`[tokens, H / tp]`)
-    for the `layers` MoE layers of one model, each running one exchange of
-    both a step; None where the copy engines are unusable (both then go over
-    RCCL). Collective over TP; the caller closes them."""
+    and their e8m0 scales), of the BF16 routed rows (`[tokens, H / tp]`) and
+    of the shared expert's MXFP8 intermediate (`[tokens, I_shared / tp]`) for
+    the `layers` MoE layers of one model, each running one exchange of each a
+    step; None where the copy engines are unusable (all then go over RCCL).
+    Collective over TP; the caller closes them."""
     from vllm.distributed.device_communicators.rocm_sdma_all_gather import SdmaAllGather
     from vllm.distributed.pp_transport.copy_engine import CopyEngineUnavailable
 
     made: list[SdmaAllGather] = []
     try:
-        for rows, widths in (
-            (max_tokens * top_k, (inter_slice, inter_slice // 32)),
-            (max_tokens, (2 * hidden_slice,)),
+        for rows, widths, chunks in (
+            (max_tokens * top_k, (inter_slice, inter_slice // 32), CE_CHUNKS),
+            (max_tokens, (2 * hidden_slice,), CE_CHUNKS),
+            # the shared intermediate: one exchange of the whole step
+            (max_tokens, (shared_slice, shared_slice // 32), 1),
         ):
             # Two steps of exchanges: with one step launched while the
             # previous one runs, `begin` re-arms finished exchanges only.
             ring = 2 * layers
-            made.append(SdmaAllGather(get_tp_group(), rows, widths, CE_CHUNKS, ring))
+            made.append(SdmaAllGather(get_tp_group(), rows, widths, chunks, ring))
     except CopyEngineUnavailable as err:
         logger.warning("Ergo TP experts: all-gathers over RCCL (%s)", err)
         for gather in made:
             gather.close()
         return None
-    return made[0], made[1]
+    return made[0], made[1], made[2]
 
 
 class HsplitExperts:
@@ -266,14 +274,16 @@ class HsplitExperts:
     expert on its down projection's hidden rows (`moe.shared_down_proj`):
     writes into `output` the finalized routed rows (each route normed with its
     expert's scale and weighted, summed over the top-k) plus the shared
-    expert's normed row, from the shared intermediate `shared_act` this
-    rank's shared up projection left for the step."""
+    expert's normed row, from the shared intermediate this rank's shared up
+    projection handed over for the step (`take_shared`)."""
 
     def __init__(self, moe, experts, mxfp8: bool):
         self.moe, self.experts, self.mxfp8 = moe, experts, mxfp8
         self.routed: RoutedExperts = moe.experts.routed_experts
         routed, self.eps = self.routed, moe.eps
+        # the step's shared intermediate, or whether it is on the copy engines
         self.shared_act: torch.Tensor | None = None
+        self._shared_pushed = False
         tp = get_tp_group()
         self.tp_size, self.tp_rank = tp.world_size, tp.rank_in_group
         num_experts, hidden_slice, _ = routed.w2_weight.shape
@@ -285,6 +295,20 @@ class HsplitExperts:
         inter_slice = routed.w13_weight.shape[1]
         self._w2_like = like.expand(num_experts, self.hidden, inter_slice // 2)
         self._w1_like = like.expand(num_experts, 1, hidden_slice // 2)
+
+    def take_shared(self, act: torch.Tensor) -> None:
+        """This step's shared intermediate `act` (`[tokens, I_shared / tp]`):
+        on a copy-engine step its gather starts now, ahead of the routing and
+        the routed chain; otherwise the chain gathers it with the routed one."""
+        num_tokens = act.shape[0]
+        mxfp8 = self.mxfp8 and num_tokens * self.routed.top_k >= MXFP8_MIN_ROUTES
+        gathers = self._copy_engine_gathers(num_tokens) if mxfp8 else None
+        if gathers is None:
+            self.shared_act = act
+            return
+        gathers[2].begin()
+        gathers[2].push(0, 0, list(self._quant(act)))
+        self._shared_pushed = True
 
     def __call__(
         self,
@@ -299,17 +323,15 @@ class HsplitExperts:
         ones = torch.ones(num_tokens, top_k, dtype=torch.float32, device=x.device)
         mxfp8 = self.mxfp8 and num_routes >= MXFP8_MIN_ROUTES
         act, self.shared_act = self.shared_act, None
-        assert act is not None
+        pushed, self._shared_pushed = self._shared_pushed, False
         gathers = self._copy_engine_gathers(num_tokens) if mxfp8 else None
+        assert (gathers is not None) == pushed and pushed == (act is None)
         if gathers is None:
             routes, shared = self._experts(x, topk_ids, ones, mxfp8, act)
             mine = self._finalize(routes, topk_weights, topk_ids, shared)
             self._all_gather(mine, output)
         else:
-            shared = self._shared_rows(*self._gather_shared(act))
-            self._experts_pipelined(
-                output, x, topk_weights, topk_ids, ones, shared, *gathers
-            )
+            self._experts_pipelined(output, x, topk_weights, topk_ids, ones, *gathers)
 
     def _copy_engine_gathers(self, num_tokens: int) -> CeGathers | None:
         """The SDMA all-gathers for an eager step of `CE_MIN_TOKENS` tokens up
@@ -384,13 +406,6 @@ class HsplitExperts:
         split = g[rows:].view(tokens, b.shape[1] // w, self.tp_size, w)
         return g[:rows], split.transpose(1, 2).reshape(tokens, -1)
 
-    def _gather_shared(self, act):
-        """Every rank's shared intermediate `act` (`[tokens, I_shared / tp]`)
-        in MXFP8, gathered over RCCL: (codes, scales) of the whole
-        intermediate."""
-        tp = get_tp_group()
-        return tuple(tp.all_gather(t, dim=-1) for t in self._quant(act))
-
     def _shared_rows(self, act, scales=None) -> torch.Tensor:
         """`[tokens, H / tp]`: the shared expert's down projection on this
         rank's hidden rows of the whole intermediate `act` (bf16, or MXFP8
@@ -404,18 +419,27 @@ class HsplitExperts:
         return self.moe.shared_down_proj(act)[0]
 
     def _experts_pipelined(
-        self, output, x, topk_weights, topk_ids, ones, shared, inter_gather, out_gather
+        self,
+        output,
+        x,
+        topk_weights,
+        topk_ids,
+        ones,
+        inter_gather,
+        out_gather,
+        shared_gather,
     ) -> None:
         """The routed rows into `output` with the MXFP8 intermediate and the
         routed rows gathered on the copy engines. Stage 1 by token chunk, each
         chunk's intermediate pushed as it lands, so its copies run under the
         next chunk's stage 1 and the previous chunk's stage 2; then per chunk
         the sort (routing only, while the copies are in flight), the gather,
-        stage 2, and the finalize of this rank's columns with the shared rows
-        `shared`, pushed in turn; last every chunk's rows gathered into
-        `output`. Each push follows an
-        all-reduce of the sums that every rank enters after its previous
-        gathers from the same buffer."""
+        stage 2, and the finalize of this rank's columns with the shared rows,
+        pushed in turn; last every chunk's rows gathered into `output`. The
+        shared down projection runs after stage 1, while the first chunk's
+        copies land, on the shared intermediate `take_shared` pushed. Each push
+        follows an all-reduce of the sums that every rank enters after its
+        previous gathers from the same buffer."""
         num_tokens, top_k = topk_ids.shape
         bounds = [num_tokens * c // CE_CHUNKS for c in range(CE_CHUNKS + 1)]
         chunks = list(itertools.pairwise(bounds))
@@ -424,6 +448,7 @@ class HsplitExperts:
         for c, (t0, t1) in enumerate(chunks):
             act = self._stage1(x[t0:t1], topk_ids[t0:t1], ones[t0:t1])
             inter_gather.push(c, t0 * top_k, self._quant(act))
+        shared = self._shared_rows(*shared_gather.gather(0, 0, num_tokens))
         w2 = self.routed.w2_weight
         for c, (t0, t1) in enumerate(chunks):
             srt = relu2_route_sort(

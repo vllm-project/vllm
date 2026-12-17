@@ -280,6 +280,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             moes[0].top_k,
             routed.w13_weight.shape[1],
             routed.w2_weight.shape[1],
+            moes[0].shared_up_proj.output_size_per_partition,
             len(moes),
         )
         if gathers is None:

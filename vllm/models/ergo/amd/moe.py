@@ -762,7 +762,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             # The shared expert rides the routed chain, which adds its normed
             # rows to the routed rows.
             up, _ = self.shared_up_proj(x)
-            self.hsplit_experts.shared_act = self.shared_act_fn(up)
+            self.hsplit_experts.take_shared(self.shared_act_fn(up))
             shared = None
         else:
             shared = self._shared_expert(x)

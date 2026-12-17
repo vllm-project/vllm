@@ -109,8 +109,8 @@ eager steps of 2048+ tokens. The shared expert's down projection is split by
 hidden rows too, and rides the routed experts' chain. `moe_experts` (and with
 it `moe_router` and `shared_overlap`) and `shared_ffn` then take the stock
 path; the other routes, and `--monokernel` on the same weights, apply as above.
-This trades prefill speed for faster decode steps at one or two requests;
-expert parallelism stays the faster choice for prefill.
+TP-sharded experts decode faster at one or two requests, and prefill runs at
+about expert parallelism's speed.
 
 | Route | Replaces | Rows | Needs |
 | --- | --- | --- | --- |
