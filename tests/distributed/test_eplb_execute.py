@@ -13,6 +13,7 @@ import vllm.distributed.eplb.rebalance_execute as rebalance_exec
 import vllm.utils.gpu_sync_debug as gsd
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.eplb.eplb_communicator import (
+    NixlEplbCommunicator,
     create_eplb_communicator,
     has_nixl,
 )
@@ -29,6 +30,47 @@ from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.platforms import current_platform
 
 from .eplb_utils import distributed_run, set_env_vars_and_device
+
+
+def _test_nixl_disconnect_releases_peer_metadata(env, world_size):
+    set_env_vars_and_device(env)
+    with set_current_vllm_config(VllmConfig()):
+        ensure_model_parallel_initialized(
+            tensor_model_parallel_size=world_size, pipeline_model_parallel_size=1
+        )
+    group = get_tp_group()
+    rank = group.rank_in_group
+    weights = [[torch.full((2, 16), float(rank), device="cuda")]]
+    buffer = [torch.empty_like(weights[0][0])]
+    communicator = create_eplb_communicator(group, "nixl", weights, buffer)
+    assert isinstance(communicator, NixlEplbCommunicator)
+    old = torch.arange(world_size * 2).reshape(1, -1)
+    target = old.roll(2, dims=1)
+    rearrange_expert_weights_inplace(
+        old, target, weights, buffer, group.device_group, communicator
+    )
+    torch.testing.assert_close(
+        weights[0][0], torch.full_like(weights[0][0], float((rank - 1) % world_size))
+    )
+    peer = (rank - 1) % world_size
+    agent = communicator._remote_agents[peer]
+    assert communicator._nixl_wrapper.check_remote_metadata(agent)
+    communicator.disconnect_ranks([peer])
+    assert not communicator._nixl_wrapper.check_remote_metadata(agent)
+    assert peer not in communicator._remote_agents
+    assert peer not in communicator._remote_send_meta
+    communicator.disconnect_ranks([peer])
+    for remaining in communicator._remote_agents.values():
+        assert communicator._nixl_wrapper.check_remote_metadata(remaining)
+
+
+@pytest.mark.skipif(not has_nixl(), reason="Requires NIXL")
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_nixl_disconnect_releases_peer_metadata_after_reshuffle(world_size):
+    """Disconnect invalidates a mapped peer without dropping surviving peers."""
+    if torch.accelerator.device_count() < world_size:
+        pytest.skip(f"Need at least {world_size} CUDA GPUs")
+    distributed_run(_test_nixl_disconnect_releases_peer_metadata, world_size)
 
 
 def test_async_eplb_worker_stops_before_model_teardown(
