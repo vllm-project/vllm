@@ -623,6 +623,8 @@ class AkrExperts:
         assert self.offset == pool.rank * pool.block, (self.offset, pool.rank)
         ext, n = pool.ext[layer], pool.block + pool.slots
         w = self.weights
+        # only in the row layout: an amd_kernels without it takes no `w2_rows`
+        rows = {"w2_rows": True} if self.w2_rows else {}
         self.ring_weights = relu2_norm_expert_weights(
             ext["w13"].view(torch.uint8).view(n, *w.w1.shape[1:]),
             ext["w13s"],
@@ -630,6 +632,7 @@ class AkrExperts:
             ext["w2s"],
             self.top_k,
             shuffled=True,
+            **rows,
         )
         self.ring_norm = ext["enorm"].view(n, -1)
         self.ring, self.ring_layer = pool, layer
@@ -641,10 +644,15 @@ class AkrExperts:
         return self.weights.w2_rows
 
     @classmethod
-    def prepare(cls, moe, experts, reason: str | None) -> "AkrExperts | None":
+    def prepare(
+        cls, moe, experts, reason: str | None, relaid: bool = False
+    ) -> "AkrExperts | None":
+        """`relaid`: w2 is already in the row layout (the ring moved the storage
+        of a layer prepared before), so it is wrapped as it is."""
         from amd_kernels.moe import (
             prepare_expert_routing,
             prepare_relu2_norm_expert_weights,
+            relu2_norm_expert_weights,
         )
 
         routed = moe.experts.routed_experts
@@ -657,17 +665,23 @@ class AkrExperts:
                 reason = "this rank's experts are not one contiguous block"
         if reason is None:
             qc = experts.quant_config
-            # with `w2_rows`, w2 is re-laid in place for the route's calls
-            weights = prepare_relu2_norm_expert_weights(
+            args = (
                 routed.w13_weight,
                 qc.w1_scale,
                 routed.w2_weight,
                 qc.w2_scale,
                 moe.top_k,
-                shuffled=True,
-                tokens=moe.max_step_rows if moe.relu2_row_skip else 1,
-                w2_rows=moe.relu2_row_skip,
             )
+            if relaid:
+                weights = relu2_norm_expert_weights(*args, shuffled=True, w2_rows=True)
+            else:
+                # with `w2_rows`, w2 is re-laid in place for the route's calls
+                weights = prepare_relu2_norm_expert_weights(
+                    *args,
+                    shuffled=True,
+                    tokens=moe.max_step_rows if moe.relu2_row_skip else 1,
+                    w2_rows=moe.relu2_row_skip,
+                )
             if isinstance(weights, str):
                 reason = weights
         if not covered("moe.relu2_norm_experts", reason):
