@@ -25,6 +25,7 @@ from urllib3.util import Url, parse_url
 import vllm.envs as envs
 from vllm.connections import (
     HTTPConnection,
+    HTTPRedirectNotAllowedError,
     MediaDownloadSizeExceededError,
     MediaFetchDeadlineExceededError,
     MediaRequestDownloadBudget,
@@ -110,8 +111,9 @@ def _wrap_media_fetch_error(
 ) -> VLLMUnprocessableEntityError | Exception:
     """Convert media fetch exceptions to VLLMUnprocessableEntityError.
 
-    Invalid media URLs (4xx responses except 408/429 and malformed URLs) and
-    exceeded media fetch deadlines produce a 422 Unprocessable Entity error.
+    Invalid media URLs (4xx responses except 408/429, a final 3xx when redirects
+    are off, and malformed URLs) and exceeded media fetch deadlines produce a 422
+    Unprocessable Entity error.
 
     Transient errors (5xx, DNS failures, connection errors, socket timeouts)
     are retried inside `HTTPConnection.get_bytes`/`async_get_bytes`. When
@@ -176,7 +178,7 @@ def _wrap_media_fetch_error(
             value=url,
         )
 
-    if isinstance(exc, MediaFetchDeadlineExceededError):
+    if isinstance(exc, (HTTPRedirectNotAllowedError, MediaFetchDeadlineExceededError)):
         return VLLMUnprocessableEntityError(
             f"Failed to fetch media from URL: {exc}",
             parameter=request_field,
