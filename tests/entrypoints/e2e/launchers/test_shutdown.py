@@ -16,7 +16,7 @@ import psutil
 import pytest
 from prometheus_client.parser import text_string_to_metric_families
 
-from tests.utils import RemoteOpenAIServer
+from tests.utils import RemoteOpenAIServer, find_server_process
 from vllm.utils.network_utils import get_open_port
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
@@ -651,11 +651,7 @@ async def test_request_reaching_draining_engine_is_retryable():
 
     with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
         client = remote_server.get_async_client(timeout=60)
-        [engine_core] = [
-            child
-            for child in psutil.Process(remote_server.proc.pid).children(recursive=True)
-            if "EngineCore" in " ".join(child.cmdline())
-        ]
+        engine_core = find_server_process(remote_server, "EngineCore")
 
         # Keeps the drain open while the new request arrives.
         inflight_request = asyncio.create_task(
@@ -666,18 +662,21 @@ async def test_request_reaching_draining_engine_is_retryable():
                 extra_body={"ignore_eos": True},
             )
         )
-        await _wait_for_running_request(remote_server.url_for("metrics"))
+        try:
+            await _wait_for_running_request(remote_server.url_for("metrics"))
 
-        # Signal only the engine, so that the frontend still accepts requests.
-        engine_core.send_signal(signal.SIGTERM)
-        with pytest.raises(openai.InternalServerError) as exc_info:
-            await client.completions.create(
-                model=MODEL_NAME, prompt="Hello", max_tokens=1
-            )
-        assert exc_info.value.status_code == 503
-
-        assert not inflight_request.done()
-        inflight_request.cancel()
+            # Signal only the engine, so that the frontend still accepts requests.
+            engine_core.send_signal(signal.SIGTERM)
+            with pytest.raises(openai.InternalServerError) as exc_info:
+                await client.completions.create(
+                    model=MODEL_NAME, prompt="Hello", max_tokens=1
+                )
+            assert exc_info.value.status_code == 503
+            assert not inflight_request.done()
+        finally:
+            # Disconnect, so that the server does not drain this request on exit.
+            inflight_request.cancel()
+            await asyncio.gather(inflight_request, return_exceptions=True)
 
 
 @pytest.mark.asyncio

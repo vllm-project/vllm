@@ -2119,9 +2119,7 @@ class EngineCoreProc(EngineCore):
             message="Server is shutting down. Please retry on another instance.",
             retryable=True,
         )
-        self._send_finish_outputs_to_client(
-            [request.request_id], request.client_index, FinishReason.ERROR, error
-        )
+        self._reject_add(request, error)
         return True
 
     def _reject_add_while_paused(self, request: Request) -> bool:
@@ -2137,6 +2135,10 @@ class EngineCoreProc(EngineCore):
             message="Generation is paused. Please retry after it resumes.",
             retryable=True,
         )
+        self._reject_add(request, error)
+        return True
+
+    def _reject_add(self, request: Request, error: RequestError) -> None:
         self._send_finish_outputs_to_client(
             [request.request_id], request.client_index, FinishReason.ERROR, error
         )
@@ -2144,7 +2146,6 @@ class EngineCoreProc(EngineCore):
             # Let the KV connector free any remote blocks held for it.
             request.abort_immediately = True
             self.add_request(request)
-        return True
 
     def _reject_utility_in_shutdown(
         self, client_idx: int, call_id: int, method_name: str

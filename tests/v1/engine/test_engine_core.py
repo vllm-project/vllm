@@ -3,6 +3,7 @@
 
 import copy
 import gc
+import queue
 import time
 import uuid
 from collections import deque
@@ -52,6 +53,7 @@ from vllm.v1.fault_tolerance.engine_core_sentinel import (
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import Request, RequestStatus
 
 from ...utils import create_new_process_for_each_test, multi_gpu_test
 
@@ -983,6 +985,40 @@ def test_pause_generation_rejects_new_requests(mode, user_pause, kind, rejected)
     core.add_request.reset_mock()
     core._handle_client_request(EngineCoreRequestType.ADD, (request, 0))
     core.add_request.assert_called_once_with(request, 0)
+
+
+@pytest.mark.parametrize("kv_transfer_params", [None, {"do_remote_prefill": True}])
+def test_shutdown_rejects_new_requests(kv_transfer_params):
+    """A draining engine rejects new requests with a retryable error, and a
+    rejected P/D request still reaches the scheduler, already aborted, so that
+    the connector frees the remote blocks."""
+    core, scheduler = _pausable_engine_core_proc()
+    core.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+    core.output_queue = queue.Queue()
+    request = Request(
+        request_id="r",
+        client_index=1,
+        prompt_token_ids=[0],
+        sampling_params=SamplingParams(
+            max_tokens=1, extra_args={"kv_transfer_params": kv_transfer_params}
+        ),
+        pooling_params=None,
+    )
+
+    core._handle_client_request(EngineCoreRequestType.ADD, (request, 0))
+
+    client_index, outputs = core.output_queue.get_nowait()
+    [output] = outputs.outputs
+    assert (client_index, output.request_id) == (1, "r")
+    assert output.finish_reason == FinishReason.ERROR
+    assert output.error.code == "engine_shutting_down" and output.error.retryable
+    if kv_transfer_params:
+        scheduler.add_request.assert_called_once_with(request)
+        scheduler.finish_requests.assert_called_once_with(
+            ["r"], RequestStatus.FINISHED_ABORTED
+        )
+    else:
+        scheduler.add_request.assert_not_called()
 
 
 @pytest.mark.parametrize(
