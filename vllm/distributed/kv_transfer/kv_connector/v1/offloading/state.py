@@ -86,6 +86,13 @@ class GroupOffloadConfig(NamedTuple):
             )
         return window
 
+    def load_window_start(self, num_tokens: int) -> int:
+        """Index of the first chunk needed for a hit ending at num_tokens."""
+        window = self.load_window_size_in_chunks(num_tokens)
+        if window is None:
+            return 0
+        return max(0, cdiv(num_tokens, self.tokens_per_chunk) - window)
+
 
 def resolve_mamba_align_size(
     spec: "OffloadingSpec", kv_cache_config: KVCacheConfig
@@ -590,7 +597,9 @@ class RequestOffloadState:
     def freeze_context(self) -> None:
         self.finished_context = self.make_req_context()
 
-    def make_req_context(self) -> ReqContext:
+    def make_req_context(
+        self, *, local_prefix_groups: Sequence[Sequence[OffloadKey]] = ()
+    ) -> ReqContext:
         if self.finished_context is not None:
             return self.finished_context
         return _VllmReqContext(
@@ -603,6 +612,7 @@ class RequestOffloadState:
             num_in_flight_tokens=self.req.num_in_flight_tokens,
             num_prompt_tokens=self.req.num_prompt_tokens,
             num_tokens=self.req.num_tokens,
+            local_prefix_groups=local_prefix_groups,
             _key_index=self.key_index,
         )
 

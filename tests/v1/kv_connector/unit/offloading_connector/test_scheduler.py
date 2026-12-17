@@ -7776,6 +7776,56 @@ def _full_and_swa_groups(
     ]
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("load_tokens", [0, 8], ids=["dropped", "loaded"])
+@pytest.mark.parametrize("window,stale_chunks", [(None, 0), (8, 2), (12, 1), (16, 0)])
+def test_mixed_hit_refreshes_resident_cpu_prefix(
+    request_runner, load_tokens, window, stale_chunks
+):
+    """Only an accepted load should refresh the local part of each hit window."""
+    runner = request_runner(
+        block_size=4 if window else 8,
+        num_gpu_blocks=20,
+        async_scheduling=False,
+        kv_cache_groups=_full_and_swa_groups(8, 4, window) if window else None,
+    )
+    scheduler = runner.connector_scheduler
+    manager = CPUOffloadingManager(num_chunks=7 if window else 3)
+    scheduler.manager = manager
+    runner.new_request([1] * 17)
+    request = runner.scheduler.requests[str(runner.req_id)]
+    hashes = request.block_hashes
+    full = [make_offload_key(h, 0) for h in (hashes[1::2] if window else hashes)]
+    swa = [make_offload_key(h, 1) for h in hashes] if window else []
+    other = make_offload_key(b"other", 0)
+    trigger = StoreTrigger.ON_COMPUTE
+    for ctx, keys in [(ReqContext("seed"), full + swa), (ReqContext("other"), [other])]:
+        manager.prepare_store(keys, ctx, trigger=trigger)
+        manager.complete_store(keys, ctx, trigger=trigger)
+        manager.on_request_finished(ctx)
+
+    assert scheduler.get_num_new_matched_tokens(request, 8) == (8, True)
+    blocks = [[KVCacheBlock(1), KVCacheBlock(2)]]
+    if window:
+        blocks.append([KVCacheBlock(i) for i in range(3, 7)])
+    scheduler.update_state_after_alloc(
+        request, KVCacheBlocks(tuple(blocks)), load_tokens
+    )
+    assert manager.is_evictable(full[0])
+    assert manager.is_evictable(full[1]) is (load_tokens == 0)
+
+    # A cold return needs the dense prefix and just the last window of SWA.
+    if load_tokens:
+        expected = [*reversed(swa[:stale_chunks]), other]
+    else:
+        expected = [(swa or full)[-1]]
+    result = manager.prepare_store(
+        to_keys(range(len(expected))), ReqContext("pressure"), trigger=trigger
+    )
+    assert result is not None
+    assert result.evicted_keys == expected
+
+
 def _demanded_keys(runner, offload_keys_per_group: list[list], num_tokens: int) -> set:
     """Keys a cold consumer's lookup scan would demand for `num_tokens`.
 

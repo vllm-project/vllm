@@ -89,6 +89,8 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
   second counter.
 - Route invariant updates through one mutator that applies the change and fires
   the hook. Do not snapshot state that a lock already protects.
+- Keep local prefix reuse in the eviction policy. Only transferred keys
+  acquire load pins and count as load demand.
 - Hints are advisory unless the contract says otherwise.
 
 ## Failure
