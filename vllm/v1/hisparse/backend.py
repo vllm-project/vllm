@@ -97,13 +97,7 @@ class CUDAHiSparseBackend(HiSparseBackend):
     supports_shared_host_pool = True
 
     def check_available(self) -> None:
-        names = (
-            "hisparse_resolve_residency",
-            "hisparse_invalidate_written_slots",
-            "hisparse_gather_plan",
-            "hisparse_gather_compact",
-        )
-        if not all(hasattr(torch.ops._C_cache_ops, name) for name in names):
+        if not all(hasattr(torch.ops._C_cache_ops, n) for n in _HISPARSE_OP_NAMES):
             raise RuntimeError(
                 "HiSparse requires its compiled _C_cache_ops CUDA kernels. "
                 "Rebuild vLLM from source with csrc/hisparse_kernels.cu."
