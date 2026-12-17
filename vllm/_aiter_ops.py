@@ -3118,13 +3118,15 @@ class rocm_aiter_ops:
         return cls._AITER_ENABLED and cls._gdn_triton_kernels_importable()
 
     @staticmethod
-    def _kda_gluon_decode_importable() -> bool:
+    def _kda_gluon_decode_has_kernel() -> bool:
         try:
-            from aiter.ops.triton.attention import kda  # noqa: F401
-
-            return True
+            from aiter.ops.triton.attention import kda
         except (ImportError, ModuleNotFoundError):
             return False
+        # AITER binds the kernel only on the GPUs it supports.
+        return (
+            getattr(kda, "fused_recurrent_kda_packed_decode_kernel", None) is not None
+        )
 
     @classmethod
     @if_aiter_supported
@@ -3132,18 +3134,18 @@ class rocm_aiter_ops:
         """Check if AITER's Gluon KDA decode kernels can run here.
 
         `aiter.ops.triton.attention.kda` (conv + gated delta rule + gated
-        RMSNorm in one launch, plain and speculative decode) ships CDNA4+
-        (gfx950, gfx1250) builds only, and is absent in older aiter releases.
+        RMSNorm in one launch, plain and speculative decode) binds a kernel
+        only on the GPUs its build supports, and is absent in older aiter
+        releases.
         """
-        from vllm.platforms.rocm import get_cdna_version, on_gfx1250
+        from vllm.platforms.rocm import on_gfx1250
 
         # Not yet validated for Kimi-K3 on gfx1250, which keeps the Triton
         # decode there.
         return (
             cls._AITER_ENABLED
-            and get_cdna_version() >= 4
             and not on_gfx1250()
-            and cls._kda_gluon_decode_importable()
+            and cls._kda_gluon_decode_has_kernel()
         )
 
     @classmethod
