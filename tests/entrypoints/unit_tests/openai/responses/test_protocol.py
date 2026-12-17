@@ -142,6 +142,127 @@ def test_input_item_parsing_leaves_non_assistant_items_alone() -> None:
     assert request.input == [item]
 
 
+# The item Codex sends a subagent when the parent's model is not OpenAI's: the
+# envelope in `input_text`, the task itself, unencrypted, in `encrypted_content`.
+_CODEX_TASK_HEADER = (
+    "Message Type: NEW_TASK\nTask name: /root/child\nSender: /root\nPayload:\n"
+)
+_CODEX_AGENT_MESSAGE = {
+    "type": "agent_message",
+    "id": "amsg_0000",
+    "author": "/root",
+    "recipient": "/root/child",
+    "content": [
+        {"type": "input_text", "text": _CODEX_TASK_HEADER},
+        {
+            "type": "encrypted_content",
+            "encrypted_content": "Reply with the single word: ALPHA",
+        },
+    ],
+    "agent": {"agent_name": "/root/child"},
+}
+
+
+def test_agent_message_reaches_the_model_as_one_user_message() -> None:
+    """The envelope and the payload stay one message, as Codex wrote it."""
+    request = ResponsesRequest.model_validate(
+        {
+            "input": [
+                {"role": "user", "content": "Relay the task below."},
+                _CODEX_AGENT_MESSAGE,
+            ]
+        }
+    )
+
+    messages = construct_input_messages(
+        request_instructions=None, request_input=request.input
+    )
+
+    assert messages[1] == {
+        "type": "message",
+        "role": "user",
+        "content": [
+            {
+                "type": "input_text",
+                "text": _CODEX_TASK_HEADER + "Reply with the single word: ALPHA",
+            },
+        ],
+    }
+
+
+def test_agent_message_renders_like_the_equivalent_user_message() -> None:
+    """A subagent's answer to its parent, as in a plain-text agent_message,
+    produces the same chat messages as sending its text as a user message."""
+    agent_message = {
+        "type": "agent_message",
+        "id": "amsg_test_001",
+        "author": "/root/subagent",
+        "recipient": "/root",
+        "content": [{"type": "input_text", "text": "hello"}],
+    }
+    user_message = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "hello"}],
+    }
+
+    def chat_messages(item):
+        request = ResponsesRequest.model_validate({"input": [item]})
+        return construct_input_messages(
+            request_instructions=None, request_input=request.input
+        )
+
+    assert chat_messages(agent_message) == chat_messages(user_message)
+
+
+def test_agent_message_keeps_images_in_place() -> None:
+    image = {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+    request = ResponsesRequest.model_validate(
+        {
+            "input": [
+                {
+                    "type": "agent_message",
+                    "author": "/root",
+                    "recipient": "/root/child",
+                    "content": [
+                        {"type": "input_text", "text": "Compare "},
+                        {"type": "input_text", "text": "this:"},
+                        image,
+                        {"type": "encrypted_content", "encrypted_content": "and say"},
+                    ],
+                }
+            ]
+        }
+    )
+
+    (parsed,) = request.input
+    assert parsed["role"] == "user"
+    assert parsed["content"] == [
+        {"type": "input_text", "text": "Compare this:"},
+        {**image, "detail": "auto"},
+        {"type": "input_text", "text": "and say"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        None,
+        [{"type": "input_audio", "input_audio": {"data": "", "format": "wav"}}],
+        [{"type": "encrypted_content"}],
+    ],
+)
+def test_malformed_agent_message_rejected(content) -> None:
+    item = {
+        "type": "agent_message",
+        "author": "/root",
+        "recipient": "/root/child",
+        "content": content,
+    }
+    with pytest.raises(VLLMValidationError, match="agent_message"):
+        ResponsesRequest.model_validate({"input": [item]})
+
+
 def test_input_list_validation_stops_at_first_invalid_item() -> None:
     valid_item = {"role": "user", "content": "hello"}
     invalid_item = {"type": "message", "role": "user"}

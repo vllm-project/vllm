@@ -3,16 +3,27 @@
 """Triton kernel for the KV block checksums (see `checksum.py`) of several
 layers of one layout, in one launch."""
 
+from typing import NamedTuple
+
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.backends.utils import dcp_local_to_global_index
 
 # Pieces one program sums.
 _CHUNK = 16 * 1024
 
 
+class DCPLayout(NamedTuple):
+    """Token distribution within a KV cache block."""
+
+    rank: int
+    size: int
+    interleave: int
+
+
 # One variant per layout; the output may have any number of columns.
-@triton.jit(do_not_specialize=["out_stride"])
+@triton.jit(do_not_specialize=["out_stride", "cp_rank"])
 def _layers_checksum_kernel(
     pieces_ptr,  # int [num_blocks, kernel_blocks, heads, tokens, pieces]
     stride_block,
@@ -26,10 +37,13 @@ def _layers_checksum_kernel(
     valid_tokens_ptr,  # int64 [num_rows]
     out_ptr,  # int64 [num_rows, num_columns], accumulated into
     out_stride,
+    cp_rank,
     kernel_blocks: tl.constexpr,
     heads: tl.constexpr,
     tokens: tl.constexpr,
     num_pieces: tl.constexpr,
+    CP_SIZE: tl.constexpr,
+    CP_INTERLEAVE: tl.constexpr,
     PIECE_BITS: tl.constexpr,
     CHUNK: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -69,6 +83,10 @@ def _layers_checksum_kernel(
         head = offsets // slice_size % heads
         kernel_block = offsets // (heads * slice_size)
         token_index = kernel_block * tokens + token
+        if CP_SIZE > 1:
+            token_index = dcp_local_to_global_index(
+                token_index, cp_rank, CP_SIZE, CP_INTERLEAVE
+            )
         mask = (offsets < chunk_end) & (token_index < valid_tokens)
         x = tl.load(
             block_ptr
@@ -103,6 +121,7 @@ def layers_checksum(
     valid_tokens: torch.Tensor,
     out: torch.Tensor,
     aligned: bool,
+    dcp: DCPLayout,
 ) -> None:
     """Add each layer's weighted piece sum of each block row into its column
     of `out`.
@@ -120,6 +139,7 @@ def layers_checksum(
         valid_tokens: `[n]` int64 tokens to include from each block's start.
         out: `[n, num_columns]` int64 accumulator with unit column stride.
         aligned: Every address in `layers` is a multiple of 16 bytes.
+        dcp: How this group distributes tokens across ranks.
 
     """
     _, kernel_blocks, heads, tokens, num_pieces = pieces.shape
@@ -134,10 +154,13 @@ def layers_checksum(
         valid_tokens,
         out,
         out.stride(0),
+        dcp.rank,
         kernel_blocks,
         heads,
         tokens,
         num_pieces,
+        CP_SIZE=dcp.size,
+        CP_INTERLEAVE=dcp.interleave,
         PIECE_BITS=8 * pieces.element_size(),
         CHUNK=_CHUNK,
         BLOCK=min(triton.next_power_of_2(num_pieces_in_block), 1024),
