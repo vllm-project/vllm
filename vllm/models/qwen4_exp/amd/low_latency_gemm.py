@@ -33,7 +33,7 @@ _MEASURED_CU_COUNTS = (304,)
 _SKINNY_MAX_TOKENS = 5
 
 
-class Qwen4ExpTgemmLinearMethod(UnquantizedLinearMethod):
+class _Qwen4ExpTgemmApply:
     def apply(
         self,
         layer: nn.Module,
@@ -42,19 +42,15 @@ class Qwen4ExpTgemmLinearMethod(UnquantizedLinearMethod):
     ) -> torch.Tensor:
         if bias is None:
             return qwen4_exp_rocm_tgemm(x, layer.weight)
-        return super().apply(layer, x, bias)
+        return super().apply(layer, x, bias)  # type: ignore[misc]
 
 
-class Qwen4ExpTgemmEmbeddingMethod(UnquantizedEmbeddingMethod):
-    def apply(
-        self,
-        layer: nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if bias is None:
-            return qwen4_exp_rocm_tgemm(x, layer.weight)
-        return super().apply(layer, x, bias)
+class Qwen4ExpTgemmLinearMethod(_Qwen4ExpTgemmApply, UnquantizedLinearMethod):
+    pass
+
+
+class Qwen4ExpTgemmEmbeddingMethod(_Qwen4ExpTgemmApply, UnquantizedEmbeddingMethod):
+    pass
 
 
 def qwen4_exp_rocm_tgemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:

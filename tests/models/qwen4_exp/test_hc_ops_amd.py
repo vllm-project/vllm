@@ -308,10 +308,13 @@ def test_gated_residual_combine_and_mix(
             low_latency_gemm.Qwen4ExpTgemmLinearMethod()
         )
         mm = aiter_tgemm.mm
+        up_shape = up_weight.shape
 
-        def mm_spy(x, *args, **kwargs):
-            tgemm_calls.append(x.shape[0])
-            return mm(x, *args, **kwargs)
+        # On gfx950 the generic path also calls tgemm.mm, for the down projection.
+        def mm_spy(x, w, *args, **kwargs):
+            if w.shape == up_shape:
+                tgemm_calls.append(x.shape[0])
+            return mm(x, w, *args, **kwargs)
 
         monkeypatch.setattr(aiter_tgemm, "mm", mm_spy)
 
