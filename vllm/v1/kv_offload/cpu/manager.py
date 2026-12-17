@@ -676,9 +676,7 @@ class CPUOffloadingManager(OffloadingManager):
             return
         stored_chunks = state.stored_chunks
         # Keys a request-scoped invalidate drops are not retained.
-        keys = (
-            state.seen_keys - stored_chunks.keys() if stored_chunks else state.seen_keys
-        )
+        keys = state.seen_keys - (stored_chunks or {}).keys()
         # After policy finalization and all of the request's prepare_store calls.
         outcomes = self._retention.on_request_finished(req_context, keys)
         self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
