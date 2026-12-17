@@ -590,9 +590,15 @@ class RequestOffloadState:
     def freeze_context(self) -> None:
         self.finished_context = self.make_req_context()
 
-    def make_req_context(self) -> ReqContext:
+    def make_req_context(
+        self, load_tier_filter: TierFilter | None = None
+    ) -> ReqContext:
+        """Build the request's context; `load_tier_filter`, if given, replaces
+        the request's own for this call."""
         if self.finished_context is not None:
             return self.finished_context
+        if load_tier_filter is None:
+            load_tier_filter = self.load_tier_filter
         return _VllmReqContext(
             req_id=self.req.request_id,
             kv_transfer_params=self.req.kv_transfer_params,
