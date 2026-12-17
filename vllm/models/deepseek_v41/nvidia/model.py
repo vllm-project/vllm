@@ -918,18 +918,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if (
             self.parallel_config.prefill_context_parallel_size > 1
             and cudagraph_mode != CUDAGraphMode.NONE
+            and vllm_config.num_speculative_tokens > 0
         ):
             from vllm.v1.attention.backends.mla.indexer import (
                 _supports_varlen_paged_mqa_logits,
                 _use_flattening,
             )
 
-            if not cudagraph_mode.separate_routine():
-                raise NotImplementedError(
-                    "DeepSeek-V4.1 PCP supports CUDA graphs only with "
-                    "FULL_DECODE_ONLY or FULL_AND_PIECEWISE."
-                )
-            if vllm_config.num_speculative_tokens > 0 and not (
+            if not (
                 _use_flattening(vllm_config) or _supports_varlen_paged_mqa_logits()
             ):
                 raise NotImplementedError(

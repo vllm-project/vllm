@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
@@ -1574,13 +1575,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 cp_interleave=self.cp_kv_cache_interleave_size,
             )
             if self.pcp_world_size > 1:
-                compressed_slot_mapping = get_pcp_group().all_gather(
-                    self.compressed_slot_mapping_buffer[:padded_num_tokens],
-                    dim=0,
-                )
                 compressed_slot_mapping = self.pcp_compressed_slot_mapping_buffer[
-                    : compressed_slot_mapping.numel()
-                ].copy_(compressed_slot_mapping)
+                    : padded_num_tokens * self.pcp_world_size
+                ]
+                dist.all_gather_into_tensor(
+                    compressed_slot_mapping,
+                    self.compressed_slot_mapping_buffer[:padded_num_tokens],
+                    group=get_pcp_group().device_group,
+                )
 
         # PCP decode sharding keeps a zero-token placeholder on ranks that own
         # no request in a step so collectives retain a uniform rank shape. Do

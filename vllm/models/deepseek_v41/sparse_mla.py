@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import torch
+import torch.distributed as dist
 
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
@@ -97,11 +98,16 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         if self.pcp_size > 1:
             metadata.cache_slot_mapping = common_attn_metadata.slot_mapping
             assert cm.positions is not None
-            positions = get_pcp_group().all_gather(cm.positions, dim=0)
             # FULL graphs retain the capture-time metadata tensor addresses.
-            metadata.cache_positions = self.cache_positions_buffer[
-                : positions.numel()
-            ].copy_(positions)
+            positions = self.cache_positions_buffer[
+                : cm.positions.numel() * self.pcp_size
+            ]
+            dist.all_gather_into_tensor(
+                positions,
+                cm.positions.contiguous(),
+                group=get_pcp_group().device_group,
+            )
+            metadata.cache_positions = positions
         return metadata
 
 
@@ -252,12 +258,15 @@ class DeepseekV4SparseMLAMetadataBuilder(
                 out=self.compressed_slot_mapping_buffer,
             )
             if self.pcp_size > 1:
-                slot_mapping = get_pcp_group().all_gather(
-                    self.compressed_slot_mapping_buffer[: local_slots.numel()], dim=0
-                )
+                local_slots_num = local_slots.numel()
                 slot_mapping = self.pcp_compressed_slot_mapping_buffer[
-                    : slot_mapping.numel()
-                ].copy_(slot_mapping)
+                    : local_slots_num * self.pcp_size
+                ]
+                dist.all_gather_into_tensor(
+                    slot_mapping,
+                    self.compressed_slot_mapping_buffer[:local_slots_num],
+                    group=get_pcp_group().device_group,
+                )
 
         return DeepseekV4FlashMLAMetadata(
             num_reqs=cm.num_reqs,
