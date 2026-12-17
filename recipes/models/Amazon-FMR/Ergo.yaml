@@ -955,7 +955,7 @@ presets:
       - "--max-model-len"
       - "1048576"
       - "--max-num-seqs"
-      - "64"
+      - "32"
       - "--quantization-config.moe.activation"
       - "mxfp8"
     json_args:
