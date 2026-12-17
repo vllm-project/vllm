@@ -28,8 +28,8 @@ from vllm.distributed.aux_output_connector.object_store import (
     AuxObjectWriter,
     AuxRowsMisaligned,
     cp_token_ranges,
-    read_aux_hidden_states,
-    read_aux_hidden_states_batch,
+    read_aux_tensors,
+    read_aux_tensors_batch,
     verify_aux_rows,
 )
 from vllm.distributed.aux_output_connector.worker import (
@@ -172,14 +172,14 @@ def test_worker_standalone_hidden_states_end_to_end_and_cp_read(monkeypatch):
     wait_for_writer(worker._writer)
 
     # Full read back: BF16 bit-exact + verify_aux_rows pass
-    got_hs, got_tids, got_pos = read_aux_hidden_states(store, spans)
+    got_hs, got_tids, got_pos = read_aux_tensors(store, spans, HIDDEN_STATES)
     assert got_hs.dtype == torch.bfloat16
     assert torch.equal(got_hs, hidden)
     verify_aux_rows(token_ids.numpy(), np.arange(n_tok), got_tids, got_pos)
 
     # Pre-allocated torch.bfloat16 CPU tensor receives scatter directly (zero copy).
     out_bf16 = torch.empty((n_tok + 4, 16), dtype=torch.bfloat16)
-    got_out, _, _ = read_aux_hidden_states(store, spans, out=out_bf16)
+    got_out, _, _ = read_aux_tensors(store, spans, HIDDEN_STATES, out=out_bf16)
     assert got_out.dtype == torch.bfloat16
     assert got_out.shape == (n_tok, 16)
     assert got_out.data_ptr() == out_bf16.data_ptr()
@@ -194,8 +194,8 @@ def test_worker_standalone_hidden_states_end_to_end_and_cp_read(monkeypatch):
     # Selective CP=4 Zigzag read (rank 0 -> [0, 2) and [14, 16))
     ranges = cp_token_ranges(n_tok, 0, 4, zigzag=True)
     batch_out_buf = torch.empty((1, 4, 16), dtype=torch.bfloat16)
-    batch_out = read_aux_hidden_states_batch(
-        store, [spans], out=batch_out_buf, token_ranges_list=[ranges]
+    batch_out = read_aux_tensors_batch(
+        store, [spans], HIDDEN_STATES, out=batch_out_buf, token_ranges_list=[ranges]
     )
     cp_hs, cp_tids, cp_pos = batch_out[0]
     expected_cp = torch.cat([hidden[0:2], hidden[14:16]], dim=0)
@@ -236,7 +236,7 @@ def test_non_owning_pp_rank_skips_field_binding_and_writer(monkeypatch):
     worker.close()
 
 
-def test_read_aux_hidden_states_preallocated_out_and_fp16():
+def test_read_aux_tensors_generic_field_preallocated_out_and_fp16():
     store = DictObjectStore()
     writer = AuxObjectWriter(store, timeout_s=5.0)
     fp16 = torch.randn((8, 12), dtype=torch.float16)
@@ -245,20 +245,20 @@ def test_read_aux_hidden_states_preallocated_out_and_fp16():
         [
             (
                 "run/g/b0",
-                {"hidden_states": fp16[:4].numpy(), "token_ids": tids[:4]},
-                {"start": "0", "hidden_states_dtype": "float16"},
+                {"custom_embeds": fp16[:4].numpy(), "token_ids": tids[:4]},
+                {"start": "0", "custom_embeds_dtype": "float16"},
             ),
             (
                 "run/g/b1",
-                {"hidden_states": fp16[4:].numpy(), "token_ids": tids[4:]},
-                {"start": "4", "hidden_states_dtype": "float16"},
+                {"custom_embeds": fp16[4:].numpy(), "token_ids": tids[4:]},
+                {"start": "4", "custom_embeds_dtype": "float16"},
             ),
         ]
     )
     wait_for_writer(writer)
     out = np.empty((8, 12), dtype=np.float16)
-    got, got_tids, got_pos = read_aux_hidden_states(
-        store, [("run/g/b0", 0, 4), ("run/g/b1", 4, 8)], out=out
+    got, got_tids, got_pos = read_aux_tensors(
+        store, [("run/g/b0", 0, 4), ("run/g/b1", 4, 8)], "custom_embeds", out=out
     )
     assert got.dtype == torch.float16
     assert torch.equal(got, fp16)

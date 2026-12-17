@@ -56,7 +56,7 @@ def _snapshot_hidden_states(
     if hs.dtype == torch.bfloat16:
         hs = hs.view(torch.int16)
     return hs.clone(memory_format=torch.contiguous_format), {
-        "hidden_states_dtype": dtype_name
+        f"{HIDDEN_STATES}_dtype": dtype_name
     }
 
 

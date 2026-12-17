@@ -445,7 +445,7 @@ def read_aux_spans(
     return rows, token_ids, positions
 
 
-def _hidden_out_to_numpy(buf: torch.Tensor | np.ndarray) -> np.ndarray:
+def _tensor_out_to_numpy(buf: torch.Tensor | np.ndarray) -> np.ndarray:
     """View a caller-provided CPU `torch.Tensor` (including `bfloat16`) or
     NumPy array as the contiguous NumPy destination buffer expected by
     `read_aux_spans_batch`."""
@@ -458,34 +458,34 @@ def _hidden_out_to_numpy(buf: torch.Tensor | np.ndarray) -> np.ndarray:
     return (buf.view(torch.int16) if buf.dtype == torch.bfloat16 else buf).numpy()
 
 
-def _rows_to_hidden_tensor(rows: np.ndarray, metadata: dict[str, str]) -> torch.Tensor:
+def _rows_to_tensor(
+    rows: np.ndarray, metadata: dict[str, str], field: str
+) -> torch.Tensor:
     import torch
 
     tensor = torch.from_numpy(np.ascontiguousarray(rows))
-    target = getattr(torch, metadata.get("hidden_states_dtype", ""), None)
+    target = getattr(torch, metadata.get(f"{field}_dtype", ""), None)
     if isinstance(target, torch.dtype) and tensor.dtype != target:
         return tensor.view(target)
     return tensor
 
 
-def read_aux_hidden_states(
+def read_aux_tensors(
     store: AuxObjectStore,
     spans: Sequence[tuple[str, int, int]],
+    field: str,
     timeout_s: float = 600.0,
     *,
     out: torch.Tensor | np.ndarray | None = None,
     token_ranges: Sequence[tuple[int, int]] | None = None,
 ) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:
-    """Read `"hidden_states"` spans as a CPU `torch.Tensor` with its original
-    dtype restored (`bfloat16` rows travel as `int16` bit patterns), plus the
-    bound `token_ids` and `positions` for `verify_aux_rows`. Passing a
-    pre-allocated CPU `torch.Tensor` (including `torch.bfloat16`) or NumPy
-    `out` buffer avoids per-call mmap page faults. Passing `token_ranges`
-    (e.g., from `cp_token_ranges`) fetches only the objects overlapping those
-    ranges."""
-    return read_aux_hidden_states_batch(
+    """Read `field` spans as a CPU `torch.Tensor` with its original dtype
+    restored from `f"{field}_dtype"` metadata (e.g. `bfloat16` stored as
+    `int16` bit patterns), plus bound `token_ids` and `positions`."""
+    return read_aux_tensors_batch(
         store,
         [spans],
+        field,
         timeout_s=timeout_s,
         out=[out] if out is not None else None,
         token_ranges_list=[token_ranges] if token_ranges is not None else None,
@@ -768,28 +768,29 @@ def read_aux_spans_batch(
     ]
 
 
-def read_aux_hidden_states_batch(
+def read_aux_tensors_batch(
     store: AuxObjectStore,
     spans_list: Sequence[Sequence[tuple[str, int, int]]],
+    field: str,
     timeout_s: float = 600.0,
     *,
     out: Sequence[torch.Tensor | np.ndarray] | torch.Tensor | np.ndarray | None = None,
     token_ranges_list: Sequence[Sequence[tuple[int, int]] | None] | None = None,
 ) -> list[tuple[torch.Tensor, np.ndarray, np.ndarray]]:
-    """Batch-read `"hidden_states"` for multiple sequences using double-buffered
-    RDMA `batch_get_into`, optional CP `token_ranges_list`, and pre-allocated
-    CPU `torch.Tensor` or NumPy `out` buffers."""
-    np_out = [_hidden_out_to_numpy(b) for b in out] if out is not None else None
+    """Batch-read `field` as CPU `torch.Tensor`s using double-buffered RDMA
+    `batch_get_into`, optional CP `token_ranges_list`, and pre-allocated
+    CPU `torch.Tensor` (including `bfloat16`) or NumPy `out` buffers."""
+    np_out = [_tensor_out_to_numpy(b) for b in out] if out is not None else None
     raw = read_aux_spans_batch(
         store,
         spans_list,
-        field="hidden_states",
+        field=field,
         timeout_s=timeout_s,
         out=np_out,
         token_ranges_list=token_ranges_list,
     )
     return [
-        (_rows_to_hidden_tensor(rows, meta), tids, pos) for rows, tids, pos, meta in raw
+        (_rows_to_tensor(rows, meta, field), tids, pos) for rows, tids, pos, meta in raw
     ]
 
 
