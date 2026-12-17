@@ -114,26 +114,6 @@ endif()
 #
 find_package(Torch REQUIRED)
 
-# Supported NVIDIA architectures.
-# This check must happen after find_package(Torch) because that's when CMAKE_CUDA_COMPILER_VERSION gets defined
-if(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
-   CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.4)
-  # Rubin (10.7) can run SM100 family code, but CUDA 13.4 also supports
-  # targeting it directly.
-  set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.7;11.0;12.0")
-elseif(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
-   CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
-   # starting from CUDA 12.9 and Blackwell (10.0), we use family-specific targets (10.0f, 12.0f, etc)
-   # to support the whole generation without specifying all sub-architectures
-   # see: https://developer.nvidia.com/blog/nvidia-blackwell-and-nvidia-cuda-12-9-introduce-family-specific-architecture-features/
-  set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;11.0;12.0")
-elseif(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
-   CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
-  set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.1;10.3;12.0;12.1")
-else()
-  set(CUDA_SUPPORTED_ARCHS "7.0;7.5;8.0;8.6;8.7;8.9;9.0")
-endif()
-
 #
 # spinloop extension (pure CXX; must stay above the non-CUDA device branch so
 # CPU builds define the target before the early return)
@@ -215,6 +195,25 @@ endif()
 
 
 if(VLLM_GPU_LANG STREQUAL "CUDA")
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.8)
+    message(FATAL_ERROR
+      "Building vLLM from source requires CUDA Toolkit 12.8 or newer "
+      "(found ${CMAKE_CUDA_COMPILER_VERSION}).")
+  elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.9)
+    message(DEPRECATION
+      "CUDA 12.8 support will be removed in a future release. "
+      "Upgrade to CUDA 12.9 or newer to build DeepGEMM, FlashMLA and DeepSelect.")
+  endif()
+
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.4)
+    # Rubin can run SM100 family code and can also be targeted directly.
+    set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.7;11.0;12.0")
+  elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+    set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;11.0;12.0")
+  else()
+    set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.1;10.3;12.0;12.1")
+  endif()
+
   #
   # For cuda we want to be able to control which architectures we compile for on
   # a per-file basis in order to cut down on compile time. So here we extract
@@ -269,7 +268,6 @@ endif()
 # Set compression mode for CUDA >=13.x.
 #
 if(VLLM_GPU_LANG STREQUAL "CUDA" AND
-   DEFINED CMAKE_CUDA_COMPILER_VERSION AND
    CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
   list(APPEND VLLM_GPU_FLAGS "--compress-mode=size")
 endif()
@@ -530,13 +528,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       12.8: 12.0a 12.1a
       13.0: 12.0f # overrides 12.0a 12.1a
     )
-    set(SM90_PLUS_ARCHS 12.0: 9.0a ${SM100_ARCHS} ${SM120_ARCHS})
+    set(SM90_PLUS_ARCHS 12.8: 9.0a ${SM100_ARCHS} ${SM120_ARCHS})
     set(NVLINK_MULTICAST_ARCHS 9.0a 10.0a 10.3a 13.0: 10.0f 10.3f)
 
     #
     # Machete kernels (Hopper only)
     #
-    cuda_archs_for_compiler(MACHETE_ARCHS "${CUDA_ARCHS}" 12.0: 9.0a)
+    cuda_archs_for_compiler(MACHETE_ARCHS "${CUDA_ARCHS}" 9.0a)
     if(MACHETE_ARCHS)
       # Sources are generated for preselected input type pairs and schedules.
       generate_cuda_sources(machete
@@ -591,9 +589,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       generate_cuda_sources(marlin
         "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py"
         ARGS ${CUDA_ARCHS_STR})
-      if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
-        set(MARLIN_COMPILE_OPTIONS "-static-global-template-stub=false")
-      endif()
+      set(MARLIN_COMPILE_OPTIONS "-static-global-template-stub=false")
       file(GLOB MARLIN_FP16_SRCS
         "csrc/quantization/marlin/sm80_kernel_*_float16.cu")
       optional_cuda_sources(marlin_fp16
@@ -650,7 +646,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   # (CUTLASS 2.x) for older archs (8.9 for FP8).
   #
   optional_cuda_sources(scaled_mm_c3x_sm90
-    ARCHS 12.0: 9.0a
+    ARCHS 9.0a
     SRCS
       "csrc/quantization/w8a8/cutlass/scaled_mm_c3x_sm90.cu"
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm90_fp8.cu"
@@ -694,7 +690,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   # CUTLASS MoE kernels
   #
   optional_cuda_sources(grouped_mm_c3x_sm90
-    ARCHS 12.3: 9.0a
+    ARCHS 9.0a
     SRCS "csrc/quantization/w8a8/cutlass/moe/grouped_mm_c3x_sm90.cu"
     DEFINES ENABLE_CUTLASS_MOE_SM90=1
   )
@@ -748,7 +744,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   )
 
   optional_cuda_sources(w4a8
-    ARCHS 12.0: 9.0a
+    ARCHS 9.0a
     SRCS
       "csrc/quantization/cutlass_w4a8/w4a8_mm_entry.cu"
       "csrc/quantization/cutlass_w4a8/w4a8_grouped_mm_entry.cu"
@@ -832,17 +828,19 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     SRCS "csrc/quantization/hadamard/hadacore/hadamard_transform_cuda.cu"
   )
 
-  # Fused MQA logits + top-k prefill kernel (SM100 family). It compiles against
-  # DeepGEMM's headers, so DeepGEMM is fetched here.
-  include(cmake/external_projects/deepgemm.cmake)
-  optional_cuda_sources(fused_mqa_topk
-    ARCHS 12.9: 10.0f
-    SRCS "csrc/attention/dsa/fused_mqa_topk/fused_mqa_topk.cu"
-    DEFINES VLLM_ENABLE_FUSED_MQA_TOPK=1
-    INCLUDE_DIRECTORIES
-      "${deepgemm_SOURCE_DIR}/deep_gemm/include"
-      "${deepgemm_SOURCE_DIR}/third-party/cutlass/include"
-  )
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
+    # Fused MQA logits + top-k prefill kernel (SM100 family). It compiles against
+    # DeepGEMM's headers, so DeepGEMM is fetched here.
+    include(cmake/external_projects/deepgemm.cmake)
+    optional_cuda_sources(fused_mqa_topk
+      ARCHS 12.9: 10.0f
+      SRCS "csrc/attention/dsa/fused_mqa_topk/fused_mqa_topk.cu"
+      DEFINES VLLM_ENABLE_FUSED_MQA_TOPK=1
+      INCLUDE_DIRECTORIES
+        "${deepgemm_SOURCE_DIR}/deep_gemm/include"
+        "${deepgemm_SOURCE_DIR}/third-party/cutlass/include"
+    )
+  endif()
 
   # if CUDA endif
   endif()
@@ -1229,9 +1227,6 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
       "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py"
       ARGS ${CUDA_ARCHS_STR}
         "${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/marlin_moe_wna16")
-    if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
-      set(MARLIN_COMPILE_OPTIONS "-static-global-template-stub=false")
-    endif()
     file(GLOB MARLIN_MOE_SRCS "csrc/moe/marlin_moe_wna16/sm80_kernel_*.cu")
     optional_cuda_sources(marlin_moe
       ARCHS 8.0+PTX
@@ -1436,9 +1431,11 @@ endif()
 
 # For CUDA we also build and ship some external projects.
 if (VLLM_GPU_LANG STREQUAL "CUDA")
-    include(cmake/external_projects/deepselect.cmake)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
+        include(cmake/external_projects/deepselect.cmake)
+        include(cmake/external_projects/flashmla.cmake)
+    endif()
     include(cmake/external_projects/fmha_sm100.cmake)
-    include(cmake/external_projects/flashmla.cmake)
     include(cmake/external_projects/flashkda.cmake)
     include(cmake/external_projects/tml_fa4.cmake)
 

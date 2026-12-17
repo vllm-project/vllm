@@ -247,7 +247,7 @@ endfunction()
 #
 # Example:
 #   cuda_archs_for_compiler(OUT "9.0;10.0"
-#     12.0: 9.0a
+#     9.0a
 #     12.8: 10.0a 10.1a 10.3a
 #     13.0: 10.0f 10.7f)
 #   OUT is "9.0a;10.0a" with CUDA 12.9 and "9.0a;10.0f" with CUDA 13.0.
