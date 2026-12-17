@@ -143,7 +143,7 @@ def test_shared_dp_discovery_visits_all_nodes(rank):
 
 
 def _shared_dp_dma_process(
-    rank: int, rendezvous: str, mismatch: bool, iterations: int = 1
+    rank: int, rendezvous: str, mismatch: str | None, iterations: int = 1
 ) -> None:
     """Exercise independent address spaces even on a machine with one GPU."""
     from tests.v1.simple_kv_offload.test_scheduler import (
@@ -173,9 +173,13 @@ def _shared_dp_dma_process(
     config = _make_vllm_config()
     config.parallel_config.data_parallel_rank = rank
     config.parallel_config.data_parallel_size = 2
-    if mismatch and rank == 1:
-        config.cache_config.prefix_caching_hash_algo = "sha256_cbor"
     kv_cache_config = _make_kv_cache_config(4, num_groups=2)
+    if rank == 1 and mismatch == "hash":
+        config.cache_config.prefix_caching_hash_algo = "sha256_cbor"
+    if rank == 1 and mismatch == "layout":
+        # Equal-sized segments can hold different layers on the two peers.
+        first, second = kv_cache_config.kv_cache_tensors
+        first.offset, second.offset = second.offset, first.offset
     assert config.kv_transfer_config is not None
     config.kv_transfer_config.kv_connector_extra_config = {
         "cpu_offload_shared": True,
@@ -189,15 +193,19 @@ def _shared_dp_dma_process(
     gpu_caches = allocate_kv_cache(
         kv_cache_config, torch.device("cuda"), KVCacheLayout.LBNHC
     )
-    for layer, (name, cache) in enumerate(gpu_caches.items()):
-        gpu_caches[name] = cache.view(torch.int8).view(4, _BYTES_PER_BLOCK)
-        gpu_caches[name].fill_(31 + rank + layer * 10)
+    gpu_bytes = [
+        cache.view(torch.int8).view(4, _BYTES_PER_BLOCK)
+        for cache in gpu_caches.values()
+    ]
+    assert len(gpu_bytes) == 2
+    for layer, gpu in enumerate(gpu_bytes):
+        gpu.fill_(31 + rank + layer * 10)
     pool = None
     try:
         with patch(
             "vllm.v1.simple_kv_offload.shared_offload.get_dp_group", return_value=group
         ):
-            if mismatch:
+            if mismatch is not None:
                 with pytest.raises(ValueError, match="DP hash/model/KV layout"):
                     connector.register_kv_caches(gpu_caches)
                 return
@@ -212,7 +220,7 @@ def _shared_dp_dma_process(
         assert not os.path.exists(worker.shared_region.mmap_path)
         pool = SharedCPUBlockPool(worker.handshake_metadata, BLOCK_SIZE)
         for iteration in range(iterations):
-            for layer, gpu in enumerate(gpu_caches.values()):
+            for layer, gpu in enumerate(gpu_bytes):
                 gpu[0].fill_(31 + rank + layer * 10 + iteration)
             destination = pool.get_new_blocks(1)[0]
             assert destination.block_id // 4 == rank
@@ -261,7 +269,7 @@ def _shared_dp_dma_process(
             while (received := connector.get_finished(set())[1]) is None:
                 assert time.monotonic() < deadline
             assert received == {"peer-replay"}
-            for layer, gpu in enumerate(gpu_caches.values()):
+            for layer, gpu in enumerate(gpu_bytes):
                 assert torch.all(
                     gpu[1] == 31 + (1 - rank) + layer * 10 + iteration
                 ).item()
@@ -280,11 +288,11 @@ def _shared_dp_dma_process(
 
 @pytest.mark.parametrize(
     "mismatch,iterations",
-    [(False, 1), (False, 32), (True, 1)],
-    ids=["peer_dma", "eviction_pressure", "hash_mismatch"],
+    [(None, 1), (None, 32), ("hash", 1), ("layout", 1)],
+    ids=["peer_dma", "eviction_pressure", "hash_mismatch", "layout_mismatch"],
 )
 def test_shared_dp_multiprocess_dma_restores_peer_bytes(
-    tmp_path: Path, mismatch: bool, iterations: int
+    tmp_path: Path, mismatch: str | None, iterations: int
 ) -> None:
     """Two workers copy to disjoint slots and restore each other's actual KV bytes."""
     torch.multiprocessing.spawn(

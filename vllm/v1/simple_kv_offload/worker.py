@@ -141,7 +141,9 @@ class SimpleCPUOffloadWorker:
         if self.disk_mode:
             self._init_disk_mode(unique_gpu_caches, total_bytes_per_block, self.device)
         else:
-            self._init_cpu_mode(unique_gpu_caches, total_bytes_per_block, self.device)
+            self._init_cpu_mode(
+                unique_gpu_caches, total_bytes_per_block, self.device, kv_caches
+            )
 
     def _resolve_num_cpu_blocks(self, capacity_bytes: int, bytes_per_block: int) -> int:
         local_capacity = capacity_bytes // bytes_per_block
@@ -189,6 +191,7 @@ class SimpleCPUOffloadWorker:
         unique_gpu_caches: dict[str, torch.Tensor],
         total_bytes_per_block: int,
         device: torch.device,
+        kv_views: "KVCacheViews",
     ) -> None:
         logger.info(
             "SimpleCPUOffloadWorker [CPU]: %d tensors, %d CPU blocks (%.2f GB)",
@@ -204,7 +207,7 @@ class SimpleCPUOffloadWorker:
             )
 
         if self.cpu_offload_shared:
-            self._init_shared_cpu_mode(unique_gpu_caches, pin_memory)
+            self._init_shared_cpu_mode(unique_gpu_caches, kv_views, pin_memory)
         else:
             self.cpu_kv_caches = self._alloc_cpu_caches(unique_gpu_caches, pin_memory)
 
@@ -254,7 +257,10 @@ class SimpleCPUOffloadWorker:
         return cpu_kv_caches
 
     def _init_shared_cpu_mode(
-        self, gpu_caches: dict[str, torch.Tensor], pin_memory: bool
+        self,
+        gpu_caches: dict[str, torch.Tensor],
+        kv_views: "KVCacheViews",
+        pin_memory: bool,
     ) -> None:
         from vllm.v1.simple_kv_offload.shared_offload import allocate_shared_offload
 
@@ -267,6 +273,7 @@ class SimpleCPUOffloadWorker:
                 self.kv_cache_config,
                 gpu_caches,
                 self.num_cpu_blocks,
+                kv_views=kv_views,
                 pin_memory=pin_memory,
             )
         )

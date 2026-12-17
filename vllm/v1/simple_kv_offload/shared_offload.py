@@ -4,6 +4,7 @@
 
 import os
 import uuid
+from bisect import bisect_right
 from typing import Any
 
 import torch
@@ -19,7 +20,7 @@ from vllm.logger import init_logger
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.kv_cache_utils import resolve_none_hash_seed
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadHandshake
@@ -93,20 +94,32 @@ def allocate_shared_offload(
     gpu_caches: dict[str, torch.Tensor],
     blocks_per_rank: int,
     *,
+    kv_views: KVCacheViews,
     pin_memory: bool = False,
 ) -> tuple[SharedOffloadRegion, dict[str, torch.Tensor], SimpleCPUOffloadHandshake]:
-    """Allocate one layer-major mmap shared by the DP workers on each node."""
+    """Allocate one shared mmap for the device segments of local DP workers."""
     group = get_dp_group()
-    layout = tuple(
-        (name, tuple(t.shape[1:]), str(t.dtype)) for name, t in gpu_caches.items()
-    )
+    # Equal-sized segments can hold different layers. Compare offsets within
+    # each segment because peers may have different GPU block counts.
+    segments = [s for s in kv_views.memory.segments if s.pool == 0]
+    starts = [s.offset for s in segments]
+    layer_layout = []
+    for name, spans in kv_views.memory.layer_spans.items():
+        for span in spans:
+            if span.pool != 0:
+                continue
+            index = bisect_right(starts, span.offset) - 1
+            offset = span.offset - starts[index]
+            layer_layout.append((name, index, offset, span.length))
     signature = (
         hash_config(config.model_config),
         hash_config(config.cache_config),
         shared_hash_signature(config),
         repr(kv_cache_config.kv_cache_groups),
         blocks_per_rank,
-        layout,
+        tuple(s.block_stride for s in segments),
+        kv_views.kernel_block_sizes,
+        sorted(layer_layout),
     )
     signatures: list[Any] = [None] * group.world_size
     torch.distributed.all_gather_object(signatures, signature, group=group.cpu_group)
@@ -128,8 +141,7 @@ def allocate_shared_offload(
     region_id = f"simple_{session}_{local_ranks[0]}"
     num_blocks = blocks_per_rank * local_size
     total_bytes = sum(t[0].nbytes for t in gpu_caches.values()) * num_blocks
-    # A single chunk contains the entire pool, with one contiguous array per
-    # layer. Keeping each layer's block stride matches the existing DMA backend.
+    # Keep the device segments' block strides for the existing DMA backend.
     region = SharedOffloadRegion(
         engine_id=region_id,
         num_chunks=1,
