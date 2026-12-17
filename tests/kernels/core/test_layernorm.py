@@ -131,6 +131,26 @@ def test_rms_norm_weightless(
         )
 
 
+@pytest.mark.parametrize(
+    "residual_shape,weight_shape,error",
+    [
+        ((1, 8), (8,), "input and residual must have the same shape"),
+        ((1, 2, 8), (8,), "input and residual must have the same shape"),
+        ((2, 8), (4,), "weight must have shape"),
+        ((2, 8), (1, 8), "weight must have shape"),
+    ],
+)
+def test_fused_add_rms_norm_rejects_invalid_shapes(
+    residual_shape: tuple[int, ...], weight_shape: tuple[int, ...], error: str
+) -> None:
+    x = torch.empty(2, 8, device=CUDA_DEVICES[0])
+    # Keep full-sized storage even if the shape checks regress.
+    residual = torch.empty_like(x).resize_(residual_shape)
+    weight = x.new_empty(8).resize_(weight_shape)
+    with pytest.raises(RuntimeError, match=error):
+        torch.ops._C.fused_add_rms_norm(x, residual, weight, 1e-5)
+
+
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("add_residual", ADD_RESIDUAL)
