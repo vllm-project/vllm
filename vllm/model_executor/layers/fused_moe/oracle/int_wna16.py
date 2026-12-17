@@ -58,6 +58,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
+from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
 logger = init_logger(__name__)
 
@@ -1413,10 +1414,10 @@ def _convert_moe_wna16_humming_tensors(
     }
     if has_zero_point:
         qzeros = tensors["qzeros"]
-        # With a single scale group the transposed qzeros is already contiguous
-        # on its size-1 axis, so `contiguous()` keeps a stride `view` rejects.
-        zero_point = qzeros.transpose(-1, -2).clone(
-            memory_format=torch.contiguous_format
+        # A single-group qzeros is contiguous on its size-1 axis, leaving
+        # `contiguous()` a no-op with a stride `view` rejects.
+        zero_point = canonicalize_singleton_dim_strides(
+            qzeros.transpose(-1, -2).contiguous()
         )
         output["zero_point"] = (
             zero_point.view(torch.int32).transpose(-1, -2).contiguous()
