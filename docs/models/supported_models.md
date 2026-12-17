@@ -526,6 +526,15 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 !!! note
     LoRA on `BeamForCausalLM` has been validated with BF16 checkpoints only.
 
+!!! note
+    On ROCm with tensor and expert parallelism, `ErgoForCausalLM` can run the
+    attention of its sequence-parallel steps (`VLLM_RESIDUAL_SP_MIN_TOKENS`) with
+    Ulysses: two all-to-all exchanges of tokens for heads replace the all-gather and
+    reduce-scatter of the hidden states. It is off by default; enable it with
+    `--additional-config '{"ulysses_prefill": "full"}'`. Every rank then keeps the
+    full BF16 QKV and output projection weights (about 18 GiB per GPU at TP8), which
+    leaves less memory for the KV cache.
+
 ## List of Multimodal Language Models
 
 The following modalities are supported depending on the model:

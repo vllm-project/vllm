@@ -79,6 +79,26 @@ def sequence_parallel_supported(vllm_config: VllmConfig) -> bool:
     )
 
 
+def ulysses_prefill_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether the sequence-parallel steps run Ulysses attention: two
+    all-to-alls swap tokens for heads, and full QKV and O weights replace the
+    all-gather and reduce-scatter around attention."""
+    extra = vllm_config.additional_config
+    mode = extra.get("ulysses_prefill", "off") if isinstance(extra, dict) else "off"
+    if mode not in ("off", "full"):
+        raise ValueError(f'ulysses_prefill must be "off" or "full", got {mode!r}.')
+    if mode == "off":
+        return False
+    if not sequence_parallel_supported(vllm_config):
+        logger.warning(
+            "Ergo ulysses_prefill is ignored: it needs sequence parallelism "
+            "(TP > 1 with expert parallelism, VLLM_RESIDUAL_SP_MIN_TOKENS > 0, no "
+            "QuickReduce quantization, DP / PP / context parallel 1)."
+        )
+        return False
+    return True
+
+
 class ErgoDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -237,6 +257,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                     attn or self.sequence_parallel, ffn or self.sequence_parallel
                 )
         self.sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
+        self.ulysses_prefill = ulysses_prefill_enabled(vllm_config)
         self.vocab_table = None
         self.use_vocab_table = ROUTES.on("ergo_vocab_embed")
         if self.use_vocab_table and not replicated_vocab_table_enabled():
@@ -271,7 +292,9 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                         "Ergo sequence parallelism disabled: the "
                         "experts reduce their output"
                     )
-                    self.sequence_parallel = False
+                    self.sequence_parallel = self.ulysses_prefill = False
+                    for m in self.layers:
+                        m.attention.ulysses_weights = None
                 ffn.experts.routed_experts.moe_config.skip_final_all_reduce = False
                 ffn.shared_down_proj.reduce_results = True
                 layer.ffn_boundary = None
@@ -602,6 +625,16 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         self.model.validate_weight_reload()
-        return AutoWeightsLoader(self).load_weights(
+        loaded = AutoWeightsLoader(self).load_weights(
             self._transpose_in_out(weights), mapper=self.hf_to_vllm_mapper
         )
+        if self.model.ulysses_prefill:
+            # Built at load so that the KV cache sizing accounts for them.
+            nbytes = sum(
+                layer.attention.build_ulysses_weights() for layer in self.model.layers
+            )
+            logger.info(
+                "Ergo Ulysses prefill: full QKV/O weights built (%.2f GiB).",
+                nbytes / 2**30,
+            )
+        return loaded
