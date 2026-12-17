@@ -194,16 +194,19 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
         return [WNA16MoEBackend.XPU]
 
     backends = [
-        # Native HIP kernels, gated on gfx11 / gfx1100 / gfx1151 by
+        # Native HIP kernels, gated on gfx11 / gfx1100 by
         # _supports_current_device(). RDNA3_INT4_INT8 is only tried for a
         # kInt8Dynamic32Sym activation request (see _filter_by_activation).
         WNA16MoEBackend.RDNA3_INT4_INT8,
         WNA16MoEBackend.RDNA3,
-        WNA16MoEBackend.RDNA3_INT4_BF16,
         # Gated on gfx942 by _supports_current_device().
         *([WNA16MoEBackend.AITER] if current_platform.is_rocm() else []),
         # HIP decode + Triton prefill, gated on gfx115x.
         WNA16MoEBackend.RDNA_HYBRID,
+        # WMMA prefill + Triton decode, gated on gfx1151. Behind RDNA_HYBRID,
+        # so it takes the int4 layers that backend rejects: checkpoints other
+        # than compressed-tensors, zero points, group sizes 32 and 64.
+        WNA16MoEBackend.RDNA3_INT4_BF16,
         WNA16MoEBackend.FLASHINFER_TRTLLM,
         WNA16MoEBackend.MARLIN,
         WNA16MoEBackend.BATCHED_MARLIN,

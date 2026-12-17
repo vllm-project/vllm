@@ -9,10 +9,10 @@ keeps fp16/bf16 activations with fp32 accumulation, and consumes the same
 `moe_align_block_size` routing with 64-row blocks. Smaller batches run the
 Triton kernels on the same tensors.
 
-The kernel is tuned and tested on gfx1151 only, where the WNA16 oracle selects
-these experts by default (`--moe-backend rdna3_int4_bf16` forces them). The
-oracle only offers them for layers the kernel can run, see
-`_rdna3_int4_bf16_incompatibility_reason` in `oracle/int_wna16.py`.
+The kernel is tuned and tested on gfx1151 only. The WNA16 oracle selects these
+experts there for the layers the kernel can run (see
+`_rdna3_int4_bf16_incompatibility_reason` in `oracle/int_wna16.py`) that
+`rdna_hybrid` does not take; `--moe-backend rdna3_int4_bf16` forces them.
 """
 
 import functools
