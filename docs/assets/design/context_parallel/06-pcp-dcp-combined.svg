@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1244 770" width="1244" height="770">
+<rect x="0" y="0" width="1244" height="770" fill="#ffffff" />
+<g transform="translate(32.0, 32.0)">
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="22" font-weight="700" fill="#1e1e1e" opacity="1" text-anchor="middle"><tspan x="590.0" y="18.0">Combined PCP + DCP Architecture</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#495057" opacity="1" text-anchor="middle"><tspan x="590.0" y="42.7">Sparse MLA  ·  ag_rs Merge Path  ·  Per-Layer Prefill &amp; Decode Coordination</tspan></text>
+<rect x="380.0" y="70.0" width="420.0" height="42.0" rx="10.5" ry="10.5" fill="#f1f3f5" stroke="#1e1e1e" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="600" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="590.0" y="91.0">Global Step Batch  (Mixed Prefill + Decode)</tspan></text>
+<path d="M 480.0 114.0 L 306.4 142.9" fill="none" stroke="#1971c2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="300.0,144.0 308.0,137.1 309.8,147.9" fill="#1971c2" opacity="1" />
+<path d="M 700.0 114.0 L 873.6 142.9" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="880.0,144.0 870.2,147.9 872.0,137.1" fill="#6741d9" opacity="1" />
+<rect x="24.0" y="148.0" width="548.0" height="446.0" rx="12.0" ry="12.0" fill="#e7f5ff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#1971c2" opacity="1" text-anchor="start"><tspan x="40.0" y="172.3">Prefill Path  (Sparse MLA · Virtual Batch)</tspan></text>
+<rect x="64.0" y="192.0" width="468.0" height="54.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="298.0" y="210.9">Head-Tail Split</tspan><tspan x="298.0" y="227.1">(Replicate if Empty Chunk)</tspan></text>
+<path d="M 298.0 248.0 L 298.0 263.5" fill="none" stroke="#1971c2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="298.0,270.0 292.5,261.0 303.5,261.0" fill="#1971c2" opacity="1" />
+<rect x="64.0" y="274.0" width="468.0" height="54.0" rx="12.0" ry="12.0" fill="#f3f0ff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#6741d9" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="298.0" y="292.9">PCP KV Gather</tspan><tspan x="298.0" y="309.1">Latent KV + RoPE K + Indexer K</tspan></text>
+<path d="M 298.0 330.0 L 298.0 345.5" fill="none" stroke="#1971c2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="298.0,352.0 292.5,343.0 303.5,343.0" fill="#1971c2" opacity="1" />
+<rect x="64.0" y="356.0" width="468.0" height="54.0" rx="12.0" ry="12.0" fill="#ebfbee" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#2f9e44" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="298.0" y="374.9">PCP Mask ∩ DCP Owner Write</tspan><tspan x="298.0" y="391.1">(Single Owner per Token)</tspan></text>
+<path d="M 298.0 412.0 L 298.0 427.5" fill="none" stroke="#1971c2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="298.0,434.0 292.5,425.0 303.5,425.0" fill="#1971c2" opacity="1" />
+<rect x="64.0" y="438.0" width="468.0" height="54.0" rx="12.0" ry="12.0" fill="#fff4e6" stroke="#e8590c" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#e8590c" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="298.0" y="456.9">Global-Plan DCP KV Gather</tspan><tspan x="298.0" y="473.1">(Uniform Collective Size)</tspan></text>
+<path d="M 298.0 494.0 L 298.0 509.5" fill="none" stroke="#1971c2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="298.0,516.0 292.5,507.0 303.5,507.0" fill="#1971c2" opacity="1" />
+<rect x="64.0" y="520.0" width="468.0" height="52.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="600" fill="#1971c2" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="298.0" y="546.0">Local Q Attention</tspan></text>
+<rect x="608.0" y="148.0" width="548.0" height="446.0" rx="12.0" ry="12.0" fill="#f3f0ff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#6741d9" opacity="1" text-anchor="start"><tspan x="624.0" y="172.3">Decode Path  (Replicated Across PCP)</tspan></text>
+<rect x="648.0" y="192.0" width="468.0" height="54.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="882.0" y="210.9">Replicated Decode Q</tspan><tspan x="882.0" y="227.1">(PCP 0 Canonical · Owner KV Write)</tspan></text>
+<path d="M 768.0 248.0 L 760.7 264.1" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="758.0,270.0 756.7,259.5 766.7,264.1" fill="#6741d9" opacity="1" />
+<path d="M 996.0 248.0 L 1003.3 264.1" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="1006.0,270.0 997.3,264.1 1007.3,259.5" fill="#6741d9" opacity="1" />
+<rect x="648.0" y="274.0" width="222.0" height="54.0" rx="12.0" ry="12.0" fill="#e6fcf5" stroke="#0ca678" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#0ca678" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="759.0" y="292.9">DCP = PCP</tspan><tspan x="759.0" y="309.1">No Q Gather</tspan></text>
+<rect x="894.0" y="274.0" width="222.0" height="54.0" rx="12.0" ry="12.0" fill="#fff5f5" stroke="#e03131" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#e03131" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="1005.0" y="292.9">DCP &gt; PCP</tspan><tspan x="1005.0" y="309.1">TP all_gather Q</tspan></text>
+<path d="M 758.0 330.0 L 821.8 350.1" fill="none" stroke="#0ca678" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="828.0,352.0 817.8,354.5 821.1,344.1" fill="#0ca678" opacity="1" />
+<path d="M 1006.0 330.0 L 942.2 350.1" fill="none" stroke="#e03131" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="936.0,352.0 942.9,344.1 946.2,354.5" fill="#e03131" opacity="1" />
+<rect x="648.0" y="356.0" width="468.0" height="54.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="882.0" y="383.0">Local Sharded Attn  →  (Oᵣ, LSEᵣ)</tspan></text>
+<path d="M 882.0 412.0 L 882.0 427.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="882.0,434.0 876.5,425.0 887.5,425.0" fill="#6741d9" opacity="1" />
+<rect x="648.0" y="438.0" width="468.0" height="54.0" rx="12.0" ry="12.0" fill="#fff4e6" stroke="#e8590c" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#e8590c" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="882.0" y="456.9">DCP all_reduce  (LSE Merge)</tspan><tspan x="882.0" y="473.1">AG LSE → Rescale → all_reduce</tspan></text>
+<path d="M 882.0 494.0 L 882.0 509.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="882.0,516.0 876.5,507.0 887.5,507.0" fill="#6741d9" opacity="1" />
+<rect x="648.0" y="520.0" width="468.0" height="52.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#6741d9" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="882.0" y="546.0">TP Head Slice  (when DCP &gt; PCP)</tspan></text>
+<path d="M 298.0 596.0 L 298.0 621.5" fill="none" stroke="#2f9e44" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="298.0,628.0 292.5,619.0 303.5,619.0" fill="#2f9e44" opacity="1" />
+<path d="M 882.0 596.0 L 882.0 621.5" fill="none" stroke="#2f9e44" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="882.0,628.0 876.5,619.0 887.5,619.0" fill="#2f9e44" opacity="1" />
+<rect x="24.0" y="632.0" width="1132.0" height="74.0" rx="12.0" ry="12.0" fill="#ebfbee" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<rect x="56.0" y="646.0" width="310.0" height="46.0" rx="11.5" ry="11.5" fill="#ffffff" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="211.0" y="669.0">Output Proj &amp; FFN / MoE</tspan></text>
+<path d="M 370.0 669.0 L 419.5 669.0" fill="none" stroke="#2f9e44" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="426.0,669.0 417.0,674.5 417.0,663.5" fill="#2f9e44" opacity="1" />
+<rect x="432.0" y="646.0" width="260.0" height="46.0" rx="11.5" ry="11.5" fill="#ffffff" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="562.0" y="669.0">Remaining Layers</tspan></text>
+<path d="M 696.0 669.0 L 745.5 669.0" fill="none" stroke="#2f9e44" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="752.0,669.0 743.0,674.5 743.0,663.5" fill="#2f9e44" opacity="1" />
+<rect x="758.0" y="646.0" width="366.0" height="46.0" rx="11.5" ry="11.5" fill="#f3f0ff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#6741d9" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="941.0" y="669.0">Cross-PCP all_gather &amp; Restore</tspan></text>
+</g>
+</svg>
