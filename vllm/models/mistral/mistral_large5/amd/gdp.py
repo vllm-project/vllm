@@ -200,13 +200,15 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         self.head_k_dim = config.linear_key_head_dim
         self.head_v_dim = config.linear_value_head_dim
         num_key_heads = config.linear_num_key_heads
-        num_value_heads = config.linear_num_value_heads
+        # AITER's gated RMSNorm fusion discovers this global head count
+        # through GatedDeltaNetAttention layers in the static forward context.
+        self.num_v_heads = config.linear_num_value_heads
         self.local_k_heads = num_key_heads // self.tp_size
-        self.local_v_heads = num_value_heads // self.tp_size
+        self.local_v_heads = self.num_v_heads // self.tp_size
 
         self.q_dim = num_key_heads * self.head_k_dim
         self.k_dim = self.q_dim * self.num_householder
-        self.output_dim = num_value_heads * self.head_v_dim
+        self.output_dim = self.num_v_heads * self.head_v_dim
         self.v_dim = self.output_dim * self.num_householder
         qkv_dims = [self.q_dim, self.k_dim, self.v_dim]
         self.wqkv_gate = MergedColumnParallelLinear(
@@ -218,7 +220,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         self.w_decay_beta = MergedColumnParallelLinear(
             self.hidden_size,
-            [num_value_heads, num_value_heads * self.num_householder],
+            [self.num_v_heads, self.num_v_heads * self.num_householder],
             bias=False,
             prefix=f"{prefix}.w_decay_beta",
         )
