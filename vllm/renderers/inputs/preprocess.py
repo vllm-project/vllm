@@ -12,6 +12,7 @@ from typing import (
     overload,
 )
 
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import (
     EmbedsPrompt,
     EngineInput,
@@ -21,6 +22,7 @@ from vllm.inputs import (
     TextPrompt,
     TokensPrompt,
 )
+from vllm.lora.request import LoRARequest
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.collection_utils import is_list_of
 
@@ -77,6 +79,22 @@ def conversation_to_seq(
         Sequence[list["ChatCompletionMessageParam"]],
         conversation_or_conversations,
     )
+
+
+def lora_request_to_seq(
+    lora_request: LoRARequest | None | Sequence[LoRARequest | None],
+    num_requests: int,
+) -> Sequence[LoRARequest | None]:
+    if isinstance(lora_request, Sequence):
+        if len(lora_request) != num_requests:
+            raise VLLMValidationError(
+                f"The lengths of prompts ({num_requests}) "
+                f"and lora_request ({len(lora_request)}) must be the same."
+            )
+
+        return lora_request
+
+    return [lora_request] * num_requests
 
 
 DecoderOnlyDictPrompt: TypeAlias = TextPrompt | TokensPrompt | EmbedsPrompt
