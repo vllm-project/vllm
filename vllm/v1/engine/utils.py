@@ -453,6 +453,7 @@ def set_assigned_physical_gpu_ids_for_dp_rank(
         user_assigned_gpu_ids=user_assigned_gpu_ids,
     )
     vllm_config.parallel_config.assigned_physical_gpu_ids = physical_gpu_ids
+    vllm_config.parallel_config.assigned_visible_device_ids = None
 
 
 def get_physical_gpu_ids_for_local_dp_rank(
