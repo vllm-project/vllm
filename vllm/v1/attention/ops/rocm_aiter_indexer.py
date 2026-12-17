@@ -68,7 +68,7 @@ def decode_logits_workspace(num_rows: int, max_model_len: int) -> torch.Tensor:
 
 
 @functools.lru_cache
-def decode_cu_count() -> int:
+def _decode_cu_count() -> int:
     try:
         return torch.cuda.get_device_properties(0).multi_processor_count
     except Exception:
@@ -715,7 +715,7 @@ def rocm_fp8_paged_mqa_logits_triton(
     # constant. All terms are static at launch, so the grid stays CUDA-graph-safe.
     rows = batch_size * next_n
     tiles_cap = (max_model_len + BLOCK_KV - 1) // BLOCK_KV
-    N_SPLITS = max(1, min(max(1, decode_cu_count()), tiles_cap, 1024 // rows))
+    N_SPLITS = max(1, min(max(1, _decode_cu_count()), tiles_cap, 1024 // rows))
     _fp8_paged_mqa_logits_decode_kernel[(rows, N_SPLITS)](
         q_fp8,
         kv_val,

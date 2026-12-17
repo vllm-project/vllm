@@ -1349,7 +1349,7 @@ def test_decode_num_splits_heuristic(monkeypatch) -> None:
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
 
     # Pin the CU count so the heuristic is deterministic off-device.
-    monkeypatch.setattr(mod, "decode_cu_count", lambda: 256)
+    monkeypatch.setattr(mod, "_decode_cu_count", lambda: 256)
 
     # A batch that already fills the device should not be split.
     assert mod._decode_num_splits(256, 1, avg_main_len=128.0, avg_extra_len=0.0) == 1
@@ -1373,7 +1373,7 @@ def test_decode_num_splits_heuristic(monkeypatch) -> None:
 def test_decode_num_splits_gfx950(monkeypatch) -> None:
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
 
-    monkeypatch.setattr(mod, "decode_cu_count", lambda: 256)
+    monkeypatch.setattr(mod, "_decode_cu_count", lambda: 256)
     assert mod._decode_gfx950_num_splits(1, 1, 128, 8192) == 32
     assert mod._decode_gfx950_num_splits(17, 1, 128, 32) == 4
     assert mod._decode_gfx950_num_splits(512, 1, 128, 7812) == 1

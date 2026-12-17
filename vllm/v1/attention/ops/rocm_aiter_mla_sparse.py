@@ -10,14 +10,26 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.mxfp4_mla.read import load_mxfp4_rows
-from vllm.v1.attention.ops.rocm_aiter_indexer import (
-    _ON_GFX942,
-    _ON_GFX950,
-    decode_cu_count,
-    get_cdna_version,
-)
+
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import _ON_GFX942, _ON_GFX950, get_cdna_version
+else:
+    _ON_GFX942 = False
+    _ON_GFX950 = False
+
+    def get_cdna_version() -> int:
+        return 0
+
 
 logger = init_logger(__name__)
+
+
+@functools.lru_cache
+def _decode_cu_count() -> int:
+    try:
+        return torch.cuda.get_device_properties(0).multi_processor_count
+    except Exception:
+        return 256  # For gfx950 arch, gated behind a fallback path for other archs.
 
 
 @functools.cache
@@ -1917,7 +1929,7 @@ def _decode_num_splits(
     base = max(1, num_queries * heads_blocks)
     # Target ~1 workgroup per CU: enough to fill the device while keeping the
     # reduce cost (which grows with split count) small. Tuned on gfx950.
-    cu = max(1, decode_cu_count())
+    cu = max(1, _decode_cu_count())
     # Per-wave overhead penalty: higher values discourage split counts that
     # spill into extra GPU waves. Tuned on gfx950.
     mu = 0.04
@@ -1953,7 +1965,7 @@ def _decode_gfx950_num_splits(
     block_k: int = 32,
 ) -> int:
     base = max(1, num_queries * heads_blocks)
-    cu = max(1, decode_cu_count())
+    cu = max(1, _decode_cu_count())
     target_workgroups = 2 * cu
     num_splits = min(
         32,
@@ -2364,7 +2376,7 @@ def _rocm_sparse_attn_decode_ragged_triton(
         _ON_GFX950 and adaptive_splits and base_workgroups >= 16 and num_splits > 4
     )
     one_wave_splits = (
-        max(1, decode_cu_count() // base_workgroups)
+        max(1, _decode_cu_count() // base_workgroups)
         if adaptive_splits and 16 <= base_workgroups < 64
         else num_splits
     )
