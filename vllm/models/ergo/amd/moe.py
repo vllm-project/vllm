@@ -12,7 +12,6 @@ from torch import nn
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config import VllmConfig
 from vllm.config.quantization import user_activation_override
-from vllm.distributed import get_tp_group
 from vllm.distributed.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -509,6 +508,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             self.akr_experts is not None
             or self.akr_shared is not None
             or self.akr_fused_ep is not None
+            or self.tp_fused is not None
         ):
             raise RuntimeError(
                 "Weight reload is unsupported with the Ergo amd_kernels MoE routes; "
@@ -765,9 +765,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             up, _ = self.shared_up_proj(x)
             # the shared expert's rows of this rank, then the fused TP launch
             # adds their normed rows to the routed rows
-            act = get_tp_group().all_gather(self.shared_act_fn(up), dim=-1)
-            shared_rows = self.hsplit_experts._shared_rows(act)
-            return self.tp_fused(x, shared_rows), None
+            act = tensor_model_parallel_all_gather(self.shared_act_fn(up), -1)
+            return self.tp_fused(x, self.shared_down_proj(act)[0]), None
         if self.hsplit_experts is not None:
             # The shared expert rides the routed chain, which adds its normed
             # rows to the routed rows.

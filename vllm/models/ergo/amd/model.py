@@ -524,7 +524,8 @@ def store_aux_hidden_state(residual: torch.Tensor, out: torch.Tensor) -> torch.T
 @functools.cache
 def _mono_model_state_cls(mono: type, base: type) -> type:
     """The mono's model state on top of the routes' (the DSpark drafter routes'
-    warm-up and health check): both extend DefaultModelState."""
+    warm-up and health check, the TP fused experts' health check): both extend
+    DefaultModelState."""
     return type("ErgoMonoRocmModelState", (mono, base), {})
 
 
@@ -609,7 +610,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         return self.model(input_ids, positions, inputs_embeds)
 
     def get_model_state_cls(self):
-        # the DSpark drafter routes' warm-up and health check (see akr_spec)
+        # the routes' warm-ups and health checks (see akr_spec)
         base = model_state_cls()
         if not self.use_mono:
             return base

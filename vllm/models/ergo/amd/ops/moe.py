@@ -32,6 +32,12 @@ so one all-reduce yields whole rows for the per-expert norm; and the
   copy engines, stage 2 reads every rank's MXFP8 intermediate where it landed
   (`moe.relu2_gemm2_mxfp8`), in place of the gather into rows, the sorts and
   AITER's stage 2.
+- `tp_fused`: under TP-sharded experts with MXFP8 activations on a TP4 / TP8
+  group of one node, the steps whose rows the entry takes run the routed
+  experts and the shared expert's normed rows in one cross-rank launch after a
+  sort launch (`moe.relu2_norm_tensor_parallel`), on the no-sort router's MXFP8
+  rows and its own copy of the gate (+4 MiB per layer), in place of the whole
+  TP chain after the shared up projection.
 
 Every route serves the rows its entry accepts; anything else runs the stock
 path. `amd_kernels` imports are lazy.

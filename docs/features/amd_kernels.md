@@ -125,7 +125,7 @@ about expert parallelism's speed.
 | `shared_overlap` | shared expert GEMMs on the aux stream beside the routed experts | | `moe_experts` |
 | `tp_stage1` | the TP-sharded experts' BF16-activation stage 1 + intermediate quant on copy-engine steps, on MXFP8 hidden rows | 1024-16384 a chunk | TP-sharded experts, MXFP8 activations, copy-engine gathers |
 | `tp_stage2` | the TP-sharded experts' intermediate gather into rows, sorts and stage 2 on copy-engine steps: stage 2 reads every rank's intermediate where it landed | 1024-16384 a chunk | TP-sharded experts, MXFP8 activations, copy-engine gathers |
-| `tp_fused` | the TP-sharded experts' chain (stage 1, intermediate exchange, stage 2, combine with the shared expert's normed rows) in one cross-rank launch after a sort launch, on the router's MXFP8 rows | 17-64 | TP-sharded experts |
+| `tp_fused` | the TP-sharded experts' chain (stage 1, intermediate exchange, stage 2, combine with the shared expert's normed rows) in one cross-rank launch after a sort launch, on the no-sort router's MXFP8 rows and its own gate copy (+4 MiB per layer) | TP8 1-56, TP4 21-56 (the entry's rows) | TP-sharded experts, MXFP8 activations, a TP4 / TP8 group on one node |
 | `ergo_boundary_attn` / `ergo_boundary_ffn` | TP all-reduce + residual / sandwich norms (+ next input norm) in one launch | 1-16384 (without a shared-expert term: 4-112, 4096-16384) | |
 | `ergo_vocab_embed` | vocab-parallel embedding + all-reduce + layer-0 input norm | all | `ergo_replicated_vocab_table` |
 | `ergo_aux_staging` | concatenation of DSpark aux hidden states and DBO micro-batch outputs | all | |

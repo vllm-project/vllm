@@ -645,20 +645,61 @@ class HsplitExperts:
             output.copy_(tp.all_gather(mine, dim=-1))
 
 
-# Steps of route `tp_fused`: the fused launch takes up to 64 rows; smaller steps
-# are the monokernel's.
-TP_FUSED_MIN_ROWS = 17
-TP_FUSED_MAX_ROWS = 64
 # One fused-launch engine per device, shared by the layers (its IPC pool and
 # control words are collective to create).
 _tp_fused_engine: dict[torch.device, "TensorParallelExperts"] = {}
+# Whether the next poll waits for its copy: the first poll, and the first after
+# a graph capture (whose warm-up calls ran no poll).
+_tp_fused_sync_poll = True
+
+
+def _tp_fused_kw(moe) -> dict:
+    """The fused launch's group and shape arguments for `moe`'s layer."""
+    tp = get_tp_group()
+    w13 = moe.experts.routed_experts.w13_weight
+    return dict(
+        rank=tp.rank_in_group,
+        world=tp.world_size,
+        group=tp.cpu_group,
+        device=moe.router_bias.device,
+        hidden=moe.gate.weight.shape[1],
+        inter=w13.shape[1] * tp.world_size,
+        top_k=moe.top_k,
+    )
+
+
+def _tp_fused_reason(moe) -> str | None:
+    """Why route `tp_fused` cannot serve this model, or None. Every rank decides
+    alike (config and group facts only)."""
+    import inspect
+
+    from vllm.distributed.parallel_state import in_the_same_node_as
+
+    try:
+        from amd_kernels.moe import (
+            prepare_expert_routing,
+            relu2_norm_tensor_parallel_blocker,
+        )
+    except ImportError as err:
+        return f"amd_kernels has no TP fused launch ({err})"
+    if "sort" not in inspect.signature(prepare_expert_routing).parameters:
+        return "amd_kernels' expert routing cannot skip the sort"
+    if not moe.mxfp8_activations:
+        return "the routed activations resolve to BF16, not MXFP8"
+    if not all(in_the_same_node_as(get_tp_group().cpu_group, source_rank=0)):
+        return "the TP group spans nodes"
+    kw = _tp_fused_kw(moe)
+    return relu2_norm_tensor_parallel_blocker(
+        kw.pop("rank"), kw.pop("world"), kw.pop("group"), kw.pop("device"), **kw
+    )
 
 
 class TpFusedExperts:
-    """Route `tp_fused`: one layer's routed experts and shared term on the
-    fused TP launch. The router gives MXFP8 rows and the global top-k (no
-    sort); the sort launch and the fused launch then leave every rank holding
-    the whole rows (routed plus the shared expert's normed rows)."""
+    """Route `tp_fused`: one layer's routed experts and shared term on
+    amd-kernels' tensor-parallel fused launch, at the step sizes its blocker
+    takes. The router gives MXFP8 rows and the global top-k (no sort); the sort
+    launch and the fused launch then leave every rank holding the whole rows
+    (routed plus the shared expert's normed rows)."""
 
     def __init__(self, moe, experts, routing, engine) -> None:
         self.moe, self.routing, self.engine = moe, routing, engine
@@ -669,26 +710,21 @@ class TpFusedExperts:
                   routed.w2_weight.view(u8), qc.w2_scale.view(u8))  # fmt: skip
         self.norm_scale = routed.expert_output_norm_scale
         self.shared_scale = moe.shared_expert_output_norm.scale
+        self._serves: dict[int, bool] = {}
 
     @classmethod
     def prepare(cls, moe, experts) -> "TpFusedExperts | None":
+        global _tp_fused_sync_poll
         if not ROUTES.on("tp_fused"):
             return None
-        import inspect
-
-        try:
-            from amd_kernels.moe import prepare_expert_routing
-            from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.tp import (
-                TensorParallelExperts,
-            )
-        except ImportError as err:
-            ROUTES.fail("tp_fused", f"amd_kernels has no TP fused launch ({err})")
+        if reason := _tp_fused_reason(moe):
+            ROUTES.fail("tp_fused", reason)
             return None
-        if "sort" not in inspect.signature(prepare_expert_routing).parameters:
-            ROUTES.fail("tp_fused", "amd_kernels' expert routing cannot skip the sort")
-            return None
+        from amd_kernels.moe import (
+            prepare_expert_routing,
+            prepare_relu2_norm_tensor_parallel,
+        )
 
-        tp = get_tp_group()
         routing = prepare_expert_routing(
             moe.gate.weight.data,
             moe.router_bias.data,
@@ -698,30 +734,47 @@ class TpFusedExperts:
             sort=False,
         )
         if isinstance(routing, str):
-            logger.warning("Ergo TP fused experts off: %s", routing)
+            ROUTES.fail("tp_fused", routing)
             return None
         dev = moe.router_bias.device
         first = dev not in _tp_fused_engine
         if first:
             # collective: every rank creates it at its first MoE layer
-            _tp_fused_engine[dev] = TensorParallelExperts(
-                tp.rank_in_group, tp.world_size, tp.cpu_group, dev
+            kw = _tp_fused_kw(moe)
+            engine = prepare_relu2_norm_tensor_parallel(
+                kw.pop("rank"), kw.pop("world"), kw.pop("group"), kw.pop("device"), **kw
             )
-        engine = _tp_fused_engine[dev]
-        self = cls(moe, experts, routing, engine)
+            if isinstance(engine, str):
+                ROUTES.fail("tp_fused", engine)
+                return None
+            _tp_fused_engine[dev] = engine
+            _tp_fused_sync_poll = True
+        self = cls(moe, experts, routing, _tp_fused_engine[dev])
         if first:
-            engine.warm_up(*self.w, self.norm_scale, shared_scale=self.shared_scale)
-            logger.info(
-                "Ergo TP fused experts (route tp_fused): %d..%d rows",
-                TP_FUSED_MIN_ROWS,
-                TP_FUSED_MAX_ROWS,
+            self.engine.warm_up(
+                *self.w, self.norm_scale, shared_scale=self.shared_scale
             )
+            logger.info("Ergo TP fused experts: route tp_fused on")
         return self
 
     def serves(self, x: torch.Tensor) -> bool:
-        return TP_FUSED_MIN_ROWS <= x.shape[0] <= TP_FUSED_MAX_ROWS
+        """Whether the fused launch takes a step of `x`'s rows (the library's
+        measured row ranges); the same on every rank."""
+        rows = x.shape[0]
+        if (served := self._serves.get(rows)) is None:
+            from amd_kernels.moe import relu2_norm_tensor_parallel_blocker
+
+            kw = _tp_fused_kw(self.moe)
+            reason = relu2_norm_tensor_parallel_blocker(
+                kw.pop("rank"), kw.pop("world"), kw.pop("group"), kw.pop("device"),
+                rows=rows, **kw,
+            )  # fmt: skip
+            served = self._serves[rows] = reason is None
+        return served
 
     def __call__(self, x: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
+        global _tp_fused_sync_poll
+        _tp_fused_sync_poll |= torch.cuda.is_current_stream_capturing()
         r = self.routing(x.contiguous())
         out = self.engine(
             r.codes, r.scales, *self.w, r.topk_weights, r.topk_ids, self.norm_scale,
@@ -731,12 +784,20 @@ class TpFusedExperts:
 
 
 def poll_tp_fused() -> None:
-    """Fail-stop when a fused launch set its sticky error word (a wait for a
-    peer rank passed its deadline, or the routing differed between ranks).
-    Graph replays never reach Python, so the model state polls this every step;
-    the read is asynchronous (no host sync)."""
+    """Fail-stop when any rank's fused launch set its sticky error (a wait for a
+    peer passed its deadline, or the ranks' routing differed): the launch raises
+    a rank's error in every rank's control words, so each rank, the output rank
+    included, reads the group's state. Graph replays never reach Python, so the
+    model state polls this every step on every rank; the read is asynchronous
+    (no host sync), except on the first poll and the first after a graph
+    capture, which wait, so a startup failure stops the server before a step's
+    output."""
+    global _tp_fused_sync_poll
+    if torch.cuda.is_current_stream_capturing():
+        return
+    wait, _tp_fused_sync_poll = _tp_fused_sync_poll, False
     for engine in _tp_fused_engine.values():
-        if err := engine.poll_errors():
+        if err := engine.poll_errors(wait=wait):
             raise RuntimeError(
                 f"Ergo TP fused experts: rank {engine.rank} error word {err} "
                 "(a wait for a peer rank timed out, or the ranks' routing differed)"
