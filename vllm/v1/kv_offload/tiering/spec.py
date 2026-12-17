@@ -338,10 +338,11 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
         for tier_config, tier_cls in cls._get_secondary_tiers(extra_config):
             for name, metric in tier_cls.build_metric_definitions(tier_config).items():
-                assert TIER_LABEL not in metric.labelnames, (
-                    f"{tier_cls.__name__} must not declare the reserved label "
-                    f"{TIER_LABEL!r}"
-                )
+                if TIER_LABEL in metric.labelnames:
+                    raise ValueError(
+                        f"{tier_cls.__name__} must not declare the reserved label "
+                        f"{TIER_LABEL!r}"
+                    )
                 metrics[name] = replace(
                     metric, labelnames=(TIER_LABEL, *metric.labelnames)
                 )

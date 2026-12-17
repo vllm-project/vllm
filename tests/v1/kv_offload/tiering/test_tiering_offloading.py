@@ -527,7 +527,7 @@ def test_tiering_spec_rejects_secondary_metric_with_reserved_label():
             "build_metric_definitions",
             return_value={"reads": metric},
         ),
-        pytest.raises(AssertionError, match="reserved label 'tier'"),
+        pytest.raises(ValueError, match="reserved label 'tier'"),
     ):
         tier = {"type": "MetricsSecondaryTierManager", "module_path": __name__}
         TieringOffloadingSpec.build_metric_definitions({"secondary_tiers": [tier]})
