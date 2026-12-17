@@ -23,6 +23,7 @@ from vllm.distributed.device_communicators.shm_broadcast import (
 from vllm.logger import init_logger
 from vllm.utils.host_memory import exclude_from_core_dump
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.v1.kv_offload.cpu.memory import CPUOffloadMemoryConfig
 
 logger = init_logger(__name__)
 
@@ -61,28 +62,11 @@ _MIN_SEGMENT_BYTES = 1 << 30
 REGION_SEGMENTS = 32
 _PR_SET_THP_DISABLE = 41
 _PR_GET_THP_DISABLE = 42
-_CPU_MEMORY_BACKENDS = ("default", "shm", "thp")
 
 
 def parse_use_thp(extra_config: dict[str, Any]) -> bool:
     """Return whether the CPU KV region should request transparent huge pages."""
-    value = extra_config.get("cpu_memory_backend", "default")
-    backend = str(value).strip().lower()
-    if backend not in _CPU_MEMORY_BACKENDS:
-        raise ValueError(
-            f"Invalid cpu_memory_backend {value!r}; supported values are "
-            f"{', '.join(repr(value) for value in _CPU_MEMORY_BACKENDS)}."
-        )
-    if backend == "thp":
-        if not sys.platform.startswith("linux"):
-            raise ValueError(
-                "cpu_memory_backend='thp' is only supported on Linux"
-            )
-        if _MADV_HUGEPAGE is None:
-            raise ValueError(
-                "cpu_memory_backend='thp' requires mmap.MADV_HUGEPAGE support"
-            )
-    return backend == "thp"
+    return CPUOffloadMemoryConfig.from_extra_config(extra_config).use_thp
 
 
 @functools.cache
@@ -274,6 +258,19 @@ def _libc_madvise() -> Callable[[int, int, int], int]:
     return madvise_fn
 
 
+def _truncate_file(fd: int, length: int, *, use_hugetlbfs: bool) -> None:
+    try:
+        os.ftruncate(fd, length)
+    except OSError as e:
+        if use_hugetlbfs:
+            raise RuntimeError(
+                f"Could not allocate {length} bytes for the CPU KV offload "
+                "region from HugeTLB pages. Reserve enough hugepages on the "
+                "host and allow them in the container."
+            ) from e
+        raise
+
+
 class SharedOffloadRegion:
     """Single mmap-backed memory region shared across all workers for a
     vLLM instance.  Workers coordinate via the filesystem: the first worker
@@ -324,12 +321,16 @@ class SharedOffloadRegion:
         populate: bool = True,
         mmap_path: str | None = None,
         use_thp: bool = False,
+        use_hugetlbfs: bool = False,
+        hugepage_size: int = _HUGEPAGE_SIZE,
         registrar: HostRegistrar | None = None,
     ) -> None:
         assert not private or (
             unlink_owner and barrier is None and populate_shard is None
         )
         assert not (private and join_only)
+        assert not (use_thp and use_hugetlbfs)
+        assert hugepage_size in (2 << 20, 1 << 30)
         self.page_size = mmap.PAGESIZE
         assert kv_bytes_per_chunk % self.page_size == 0
         # The runtime that registered pinned ranges is also the one that
@@ -341,31 +342,50 @@ class SharedOffloadRegion:
         self.total_size_bytes = self.num_chunks * self._row_stride
         self.cpu_page_size = cpu_page_size
         self.use_thp = use_thp
+        self.use_hugetlbfs = use_hugetlbfs
+        self.hugepage_size = hugepage_size
         self._thp_range = (0, 0)
         self._mmap_offset = 0
+        # HugeTLB files must be sized to whole hugepages. Keep the logical
+        # capacity unchanged and map the rounded-up backing size.
+        self.mapped_size_bytes = (
+            round_up(self.total_size_bytes, hugepage_size)
+            if use_hugetlbfs
+            else self.total_size_bytes
+        )
 
         self.mmap_path = mmap_path or os.path.join(
             SHM_PATH, f"vllm_offload_{engine_id}.mmap"
         )
-        num_segments = min(num_segments, self.total_size_bytes // _MIN_SEGMENT_BYTES)
-        if use_thp:
-            # Each segment file is mapped from its own offset 0. Align every
-            # segment boundary so that each file starts on a PMD boundary
-            # within the aligned reservation.
-            alignment = _thp_pmd_size()
+        if use_hugetlbfs:
+            # HugeTLB pages are pre-reserved and a MAP_FIXED mapping must be
+            # hugepage-aligned; keep the hugetlbfs path to one file/mapping.
+            num_segments = 1
+            alignment = hugepage_size
         else:
-            alignment = 2 << 20 if num_chunks == 1 else self._row_stride
+            num_segments = min(
+                num_segments, self.total_size_bytes // _MIN_SEGMENT_BYTES
+            )
+            if use_thp:
+                # Each segment file is mapped from its own offset 0. Align every
+                # segment boundary so that each file starts on a PMD boundary
+                # within the aligned reservation.
+                alignment = _thp_pmd_size()
+            else:
+                alignment = 2 << 20 if num_chunks == 1 else self._row_stride
         segment_bytes = round_up(
-            cdiv(self.total_size_bytes, max(1, num_segments)), alignment
+            cdiv(self.mapped_size_bytes, max(1, num_segments)), alignment
         )
         # (path, offset, length) per file.
         self._segments = [
             (
                 f"{self.mmap_path}.{i}" if i else self.mmap_path,
                 offset,
-                min(segment_bytes, self.total_size_bytes - offset),
+                min(segment_bytes, self.mapped_size_bytes - offset),
             )
-            for i, offset in enumerate(range(0, self.total_size_bytes, segment_bytes))
+            for i, offset in enumerate(
+                range(0, self.mapped_size_bytes, segment_bytes)
+            )
         ]
         self._mmap_identities: dict[str, tuple[int, int]] = {}
         self.rank = rank
@@ -421,27 +441,37 @@ class SharedOffloadRegion:
                         with contextlib.suppress(FileNotFoundError):
                             os.unlink(path)
                 if creator_memory_check is not None:
-                    creator_memory_check(self.total_size_bytes)
+                    creator_memory_check(self.mapped_size_bytes)
                 region_dir = os.path.dirname(os.path.abspath(self.mmap_path))
-                check_shm_free_space(
-                    self.total_size_bytes,
-                    shm_path=region_dir,
-                    allocation_name=f"CPU KV offload shared region in {region_dir}",
-                )
+                if not use_hugetlbfs:
+                    check_shm_free_space(
+                        self.mapped_size_bytes,
+                        shm_path=region_dir,
+                        allocation_name=(
+                            f"CPU KV offload shared region in {region_dir}"
+                        ),
+                    )
                 for path, _, length in self._segments[1:]:
                     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
                     try:
                         stat = os.fstat(fd)
                         self._mmap_identities[path] = (stat.st_dev, stat.st_ino)
-                        os.ftruncate(fd, length)
-                    finally:
+                        _truncate_file(fd, length, use_hugetlbfs=use_hugetlbfs)
+                    except Exception:
                         os.close(fd)
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(path)
+                        raise
+                    os.close(fd)
                 # Joiners wait for the first file, so size it last.
-                os.ftruncate(self.fd, self._segments[0][2])
+                _truncate_file(
+                    self.fd, self._segments[0][2], use_hugetlbfs=use_hugetlbfs
+                )
                 logger.info(
-                    "Created mmap file %s (%.2f GB)",
+                    "Created mmap file %s (%.2f GB logical, %.2f GB mapped)",
                     self.mmap_path,
                     self.total_size_bytes / 1e9,
+                    self.mapped_size_bytes / 1e9,
                 )
 
             single = len(self._segments) == 1
@@ -468,17 +498,17 @@ class SharedOffloadRegion:
             elif single:
                 self.mmap_obj = mmap.mmap(
                     self.fd,
-                    self.total_size_bytes,
+                    self.mapped_size_bytes,
                     flags=mmap.MAP_SHARED,
                     prot=mmap.PROT_READ | mmap.PROT_WRITE,
                 )
             else:
                 reservation = os.memfd_create("vllm_offload_reservation")
                 try:
-                    os.ftruncate(reservation, self.total_size_bytes)
+                    os.ftruncate(reservation, self.mapped_size_bytes)
                     self.mmap_obj = mmap.mmap(
                         reservation,
-                        self.total_size_bytes,
+                        self.mapped_size_bytes,
                         flags=mmap.MAP_SHARED,
                         prot=mmap.PROT_READ | mmap.PROT_WRITE,
                     )
