@@ -146,8 +146,8 @@ empty stubs. Kernel dispatch identifies other RDNA3 targets as unvalidated.
 | Prefill | WMMA | MFMA | Streamed WMMA, FP16-expanded WMMA, and packed HIP |
 
 For RDNA4 targets, CMake compiles the kernels in `csrc/attention/octave_rdna4/`
-into the same `_C` extension. The kernels use the same Octave cache formats
-and causal metadata. Dense prefill selects a path based on the chunk size,
+into the same `_C_stable_libtorch` extension. The kernels use the same Octave
+cache formats and causal metadata. Dense prefill selects a path based on the chunk size,
 prefix length, query/head tiling, and available workspace. Streamed prefill
 reads the packed prefix directly. Expanded prefill unpacks the prefix for reuse
 across query positions. The packed path can run with one split and no split

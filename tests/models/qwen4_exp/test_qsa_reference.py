@@ -46,10 +46,6 @@ requires_qsa_metadata_kernels = pytest.mark.skipif(
     not current_platform.is_cuda_alike() or not HAS_TRITON,
     reason="QSA metadata kernels require CUDA or ROCm and Triton",
 )
-requires_sm89 = pytest.mark.skipif(
-    not current_platform.has_device_capability(89),
-    reason="NVFP4 scales need SM89+",
-)
 requires_primts_nvfp4 = pytest.mark.skipif(
     current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="PrimTS NVFP4 requires SM100, SM103, or SM107",
@@ -447,7 +443,6 @@ def _qsa_sparse_paged_attention_reference(
 
 
 @requires_qsa_kernels
-@requires_sm89
 def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
     """Compare written cache bytes with independent QAT quantization."""
     device = torch.device("cuda")
@@ -544,7 +539,10 @@ def nvfp4_reader_inputs():
             block_topk=4,
             compress_ratio=4,
             device=k.device,
-        ),
+        )
+        # Only the SM100 PrimTS readers use it, and sizing it needs clusters.
+        if current_platform.is_device_capability_family(100)
+        else 0,
         dtype=torch.uint8,
         device=k.device,
     )
@@ -3064,9 +3062,8 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
 @requires_qsa_kernels
 @pytest.mark.skipif(
     (cap := current_platform.get_device_capability()) is None
-    or cap < (8, 9)
     or cap.major not in (8, 9),
-    reason="Requires SM89-SM90 FlashInfer default backend",
+    reason="Requires SM80-SM90 FlashInfer default backend",
 )
 def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
     """Verify FlashInfer qsa_sparse_paged_attention NVFP4 path matches reference."""

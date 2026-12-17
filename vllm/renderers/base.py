@@ -68,7 +68,7 @@ from .inputs import (
 )
 from .inputs.preprocess import extract_target_prompt
 from .params import ChatParams, TokenizeParams, merge_kwargs
-from .types import MultiModalRequestPolicy
+from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -76,7 +76,10 @@ if TYPE_CHECKING:
         ChatCompletionMessageParam,
         ConversationMessage,
     )
-    from vllm.renderers.types import ChatTemplateConfig
+    from vllm.renderers.fingerprint import (
+        RenderFingerprint,
+        RenderFingerprintSettings,
+    )
 
 logger = init_logger(__name__)
 
@@ -136,8 +139,9 @@ class BaseRenderer(ABC, Generic[_T]):
             tokenizer = copy.copy(tokenizer)
             self._prepare_tokenizer(tokenizer)
         self.tokenizer = tokenizer
-        self.chat_template_config: ChatTemplateConfig | None = None
+        self.chat_template_config = ChatTemplateConfig()
         self.mm_request_policy = MultiModalRequestPolicy()
+        self.fingerprint_settings: RenderFingerprintSettings | None = None
 
         # Background multimodal warmup task (a future returned by
         # _mm_executor) so it overlaps engine-core initialization while
@@ -245,12 +249,26 @@ class BaseRenderer(ABC, Generic[_T]):
         if isinstance(self.tokenizer, HfTokenizer):
             maybe_make_thread_pool(self.tokenizer, pool_workers + 1)
 
-    def set_chat_template_config(self, config: "ChatTemplateConfig | None") -> None:
-        """Replace startup template defaults, or clear them with None."""
-        self.chat_template_config = config
+    def set_chat_template_config(self, config: ChatTemplateConfig | None) -> None:
+        """Replace startup template defaults, or reset them with None."""
+        self.chat_template_config = config or ChatTemplateConfig()
 
     def set_mm_request_policy(self, policy: MultiModalRequestPolicy) -> None:
         self.mm_request_policy = policy
+
+    def set_fingerprint_settings(self, settings: "RenderFingerprintSettings") -> None:
+        """Give the renderer the server settings its fingerprint records."""
+        self.fingerprint_settings = settings
+        self.__dict__.pop("fingerprint", None)
+
+    @cached_property
+    def fingerprint(self) -> "RenderFingerprint | None":
+        """The render fingerprint (layout `rf1`), or None without one."""
+        from .fingerprint import compute_render_fingerprint
+
+        if self.fingerprint_settings is None:
+            return None
+        return compute_render_fingerprint(self, self.fingerprint_settings)
 
     def _prepare_tokenizer(self, tokenizer: HfTokenizer) -> None:
         """Modify the renderer's copy of an HF tokenizer before it is pooled.
@@ -577,6 +595,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
+            max_output_tokens=None if model_config.runner_type == "generate" else 0,
             do_lower_case=encoder_config.get("do_lower_case", False),
             add_special_tokens=True,
         )
@@ -592,6 +611,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
+            max_output_tokens=None if model_config.runner_type == "generate" else 0,
             do_lower_case=encoder_config.get("do_lower_case", False),
             add_special_tokens=False,
         )
@@ -606,6 +626,12 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> ChatParams:
         """Resolve request reasoning effort and apply startup defaults."""
         config = template_config or self.chat_template_config
+        # Drop unset values even when there are no defaults to merge with, so that
+        # the template and the parsers read the same kwargs.
+        chat_params = replace(
+            chat_params,
+            chat_template_kwargs=merge_kwargs(None, chat_params.chat_template_kwargs),
+        )
         effort = chat_params.reasoning_effort
         if config is not None:
             effort = config.resolve_reasoning_effort(effort)
@@ -633,34 +659,6 @@ class BaseRenderer(ABC, Generic[_T]):
             defaults = merge_kwargs(defaults, template_kwargs)
         return chat_params.with_defaults(
             defaults, default_mm_processor_kwargs=mm_processor_kwargs
-        )
-
-    def resolve_responses_chat_params(
-        self,
-        chat_params: ChatParams,
-        *,
-        template_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
-    ) -> ChatParams:
-        """Preserve explicit Responses template values without startup defaults."""
-        params = self.resolve_chat_params(
-            chat_params,
-            template_kwargs=template_kwargs,
-            mm_processor_kwargs=mm_processor_kwargs,
-        )
-        config = self.chat_template_config
-        if not chat_params.chat_template_kwargs or (
-            config is not None and config.default_chat_template_kwargs
-        ):
-            return params
-
-        passthrough = {
-            key: value
-            for key, value in chat_params.chat_template_kwargs.items()
-            if value in (None, "auto")
-        }
-        return replace(
-            params, chat_template_kwargs=passthrough | params.chat_template_kwargs
         )
 
     def validate_chat_template(
@@ -1127,12 +1125,13 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> MultiModalUUIDItems:
         model_config = self.model_config
 
-        # Skip content hashing when both caches are disabled, but preserve
-        # explicit UUIDs used to identify embeddings across EC instances.
+        # Request-local IDs are unsafe for an EC cache shared by replicas.
+        ec_config = self.config.ec_transfer_config
         if (
             model_config.multimodal_config
             and model_config.multimodal_config.mm_processor_cache_gb == 0
             and not self.config.cache_config.enable_prefix_caching
+            and (ec_config is None or not ec_config.is_ec_transfer_instance)
         ):
             mm_uuid_items = dict(mm_uuid_items)
             for modality, data_count in mm_data_items.get_all_counts().items():
@@ -1186,6 +1185,9 @@ class BaseRenderer(ABC, Generic[_T]):
 
         with set_default_torch_num_threads():
             mm_inputs = mm_processor.apply(mm_processor_inputs, mm_timing_ctx)
+
+        if skip_mm_cache:
+            mm_inputs["skip_mm_cache"] = True
 
         self.update_mm_cache_stats()
 
