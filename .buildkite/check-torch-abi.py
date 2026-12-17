@@ -10,13 +10,9 @@ from pathlib import Path
 from torch_abi_audit import inspect_package
 from torch_abi_audit.report import ExtensionReport, PackageReport
 
-# Temporary allowlist of extensions not yet on the stable ABI.
-# Shrink and remove over time.
-ALLOWED_UNSTABLE_LIBRARIES: tuple[str, ...] = (
-    # ROCm-only legacy extension. Most ROCm ops have moved to
-    # _C_stable_libtorch, but this module still binds libtorch directly.
-    "_rocm_C.abi3.so",
-)
+# Extensions allowed to use the unstable libtorch ABI. Empty: every extension
+# must be on the stable ABI.
+ALLOWED_UNSTABLE_LIBRARIES: tuple[str, ...] = ()
 
 
 def _relative_path(lib: ExtensionReport, package_root: Path) -> str:
