@@ -46,8 +46,8 @@ from ..common.gguf_nvfp4 import (
     find_gguf_file,
     gguf_nvfp4_weights_iterator,
 )
-from ..common.qk_norm_rope import qk_norm_rope_cache
 from ..configs import FlintConfig
+from .qk_norm_rope import qk_norm_rope_cache
 
 
 def _flint_gguf_quant_config(
