@@ -37,6 +37,26 @@ The following metrics are exposed:
 
 --8<-- "gen:metrics-general"
 
+### Mamba checkpoint evictions and reloads
+
+For hybrid Mamba models, enable prefix caching and `--kv-cache-metrics` to
+track when GPU memory pressure leaves full-attention KV without a matching
+Mamba checkpoint. The following counters on `/metrics` count every event,
+independently of `--kv-cache-metrics-sample`.
+
+| Counter | What it counts |
+| --- | --- |
+| `vllm:mamba_checkpoint_early_evictions_total` | A prefix loses its first required Mamba group while all full-attention groups still cache the same prefix hash. Evicting a duplicate copy or lowering eviction priority leaves the count unchanged. |
+| `vllm:mamba_checkpoint_reloads_total` | External KV loads that reread a prefix which all groups except Mamba could still reuse at a lost checkpoint. Each load counts once, even if it spans several lost checkpoints. |
+| `vllm:mamba_checkpoint_reload_tokens_total` | Tokens in the overlap between the external load and the prefix up to the deepest matching lost checkpoint. |
+
+For example, suppose full attention hits 48 tokens but the last usable Mamba
+checkpoint is at token 32 because the checkpoint at 48 was evicted. If the
+connector loads tokens 33 through 64, this adds one reload and 16 reread tokens.
+Local recomputation adds neither. Synchronous loads count at admission and
+asynchronous loads count when vLLM accepts the received KV. The counts describe
+logical KV reuse and do not measure physical storage reads or bytes transferred.
+
 ## Speculative Decoding Metrics
 
 --8<-- "gen:metrics-spec-decode"

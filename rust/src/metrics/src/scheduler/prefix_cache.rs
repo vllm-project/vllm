@@ -71,6 +71,13 @@ impl CachedTokensBySource {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MambaCheckpointStats {
+    pub early_evictions: u64,
+    pub reloads: u64,
+    pub reload_tokens: u64,
+}
+
 /// Stores prefix cache hit statistics.
 /// - `reset`: Whether `reset_prefix_cache` was invoked.
 /// - `queries`: Refers to the number of tokens that were queried.
@@ -91,6 +98,8 @@ pub struct PrefixCacheStats {
     /// `hits` split by the cache tier that supplied them (connector stats only).
     #[serde(default)]
     pub hits_by_source: CachedTokensBySource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mamba: Option<MambaCheckpointStats>,
 }
 
 /// Prefix-cache counters, including the connector-backed external cache path.
@@ -100,6 +109,9 @@ pub struct PrefixCacheMetrics {
     pub external_queries: Family<EngineLabels, U64Counter>,
     pub external_hits: Family<EngineLabels, U64Counter>,
     pub prompt_tokens_cached_by_source: Family<CacheHitSourceLabels, U64Counter>,
+    mamba_early_evictions: Family<EngineLabels, U64Counter>,
+    mamba_reloads: Family<EngineLabels, U64Counter>,
+    mamba_reload_tokens: Family<EngineLabels, U64Counter>,
 }
 
 impl PrefixCacheMetrics {
@@ -139,21 +151,52 @@ impl PrefixCacheMetrics {
             external_hits.clone(),
         );
 
+        let mamba_early_evictions = Family::default();
+        registry.register(
+            "vllm:mamba_checkpoint_early_evictions",
+            "Mamba checkpoints evicted while the corresponding full-attention KV was still cached on the GPU.",
+            mamba_early_evictions.clone(),
+        );
+        let mamba_reloads = Family::default();
+        registry.register(
+            "vllm:mamba_checkpoint_reloads",
+            "External KV loads that reread a GPU prefix after early Mamba checkpoint eviction.",
+            mamba_reloads.clone(),
+        );
+        let mamba_reload_tokens = Family::default();
+        registry.register(
+            "vllm:mamba_checkpoint_reload_tokens",
+            "Full-attention KV tokens reread from external cache after early Mamba checkpoint eviction.",
+            mamba_reload_tokens.clone(),
+        );
+
         Self {
             queries,
             hits,
             external_queries,
             external_hits,
             prompt_tokens_cached_by_source,
+            mamba_early_evictions,
+            mamba_reloads,
+            mamba_reload_tokens,
         }
     }
 
-    pub(super) fn resolve(&self, labels: &EngineLabels) -> PrefixCacheHandles {
+    pub(super) fn resolve(
+        &self,
+        labels: &EngineLabels,
+        kv_cache_metrics: bool,
+    ) -> PrefixCacheHandles {
         PrefixCacheHandles {
             queries: self.queries.get_or_create_owned(labels),
             hits: self.hits.get_or_create_owned(labels),
             external_queries: self.external_queries.get_or_create_owned(labels),
             external_hits: self.external_hits.get_or_create_owned(labels),
+            mamba: kv_cache_metrics.then(|| MambaCheckpointHandles {
+                early_evictions: self.mamba_early_evictions.get_or_create_owned(labels),
+                reloads: self.mamba_reloads.get_or_create_owned(labels),
+                reload_tokens: self.mamba_reload_tokens.get_or_create_owned(labels),
+            }),
             prompt_tokens_cached_by_source: CachedTokensBySource::SOURCES.map(|source| {
                 self.prompt_tokens_cached_by_source.get_or_create_owned(&CacheHitSourceLabels {
                     model_name: labels.model_name.clone(),
@@ -165,11 +208,18 @@ impl PrefixCacheMetrics {
     }
 }
 
+struct MambaCheckpointHandles {
+    early_evictions: U64Counter,
+    reloads: U64Counter,
+    reload_tokens: U64Counter,
+}
+
 pub struct PrefixCacheHandles {
     queries: U64Counter,
     hits: U64Counter,
     external_queries: U64Counter,
     external_hits: U64Counter,
+    mamba: Option<MambaCheckpointHandles>,
     /// One handle per `CachedTokensBySource::SOURCES` entry.
     prompt_tokens_cached_by_source: [U64Counter; 5],
 }
@@ -180,6 +230,12 @@ impl PrefixCacheHandles {
         self.hits.inc_by(local.base.hits);
         // Local prefix-cache hits are the `device` tier.
         self.prompt_tokens_cached_by_source[0].inc_by(local.base.hits);
+
+        if let (Some(handles), Some(stats)) = (&self.mamba, &local.mamba) {
+            handles.early_evictions.inc_by(stats.early_evictions);
+            handles.reloads.inc_by(stats.reloads);
+            handles.reload_tokens.inc_by(stats.reload_tokens);
+        }
 
         if let Some(connector) = connector {
             self.external_queries.inc_by(connector.base.queries);
@@ -194,7 +250,43 @@ impl PrefixCacheHandles {
 
 #[cfg(test)]
 mod tests {
+    use expect_test::expect;
+    use itertools::Itertools as _;
+
     use super::{CachedTokensBySource, PrefixCacheStats};
+    use crate::{Metrics, SchedulerSeriesConfig};
+
+    #[test]
+    fn mamba_checkpoint_counters_follow_kv_cache_metrics() {
+        let metrics = Metrics::new();
+        let wire = rmp_serde::to_vec_named(&serde_json::json!({
+            "reset": false, "requests": 1, "queries": 64, "hits": 16,
+            "preempted_requests": 0, "preempted_queries": 0, "preempted_hits": 0,
+            "mamba": {"early_evictions": 3, "reloads": 2, "reload_tokens": 48}
+        }))
+        .unwrap();
+        let stats: PrefixCacheStats = rmp_serde::from_slice(&wire).unwrap();
+        for engine in 0..2 {
+            let config = SchedulerSeriesConfig {
+                kv_cache_metrics: engine == 1,
+                ..Default::default()
+            };
+            let handles = metrics.scheduler.resolve_handles("model", engine, config);
+            handles.prefix_cache.record(&stats, None);
+        }
+        let series = metrics
+            .render()
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("vllm:mamba_checkpoint_"))
+            .sorted()
+            .join("\n");
+        expect![[r#"
+            vllm:mamba_checkpoint_early_evictions_total{model_name="model",engine="1"} 3
+            vllm:mamba_checkpoint_reload_tokens_total{model_name="model",engine="1"} 48
+            vllm:mamba_checkpoint_reloads_total{model_name="model",engine="1"} 2"#]]
+        .assert_eq(&series);
+    }
 
     #[test]
     fn prefix_cache_stats_hits_by_source_defaults_and_decodes() {
