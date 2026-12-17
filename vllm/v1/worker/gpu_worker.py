@@ -86,7 +86,11 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
-from vllm.preload.model_share import ModelShareEngine
+from vllm.preload.model_share import (
+    ModelShareEngine,
+    abort_async_model_load,
+    wait_for_async_model_load,
+)
 from vllm.preload.utils import ExternalWeightCharges
 from vllm.profiler.wrapper import (
     create_graph_capture_profiler,
@@ -95,7 +99,7 @@ from vllm.profiler.wrapper import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
-from vllm.tracing import instrument
+from vllm.tracing import instrument, startup_timing
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.extensible_tensor import granule_size
 from vllm.utils.flashinfer import warn_if_flashinfer_kernels_missing
@@ -220,6 +224,7 @@ class Worker(WorkerBase):
         distributed_init_method: str,
         is_driver_worker: bool = False,
     ):
+        startup_timing.start(rank)
         self._validate_triton()
 
         super().__init__(
@@ -324,7 +329,8 @@ class Worker(WorkerBase):
         if draft_names and not any(fnmatch_filter(draft_names, p) for p in patterns):
             logger.warning_once(
                 "Level 2 sleep discards draft model weights; reload_weights "
-                "restores only the target. Unless the draft is updated "
+                "restores only a draft stored in the target's checkpoint "
+                "(e.g. MTP). Unless the draft is updated "
                 "separately, set --sleep-preserve-parameter-names 'draft.*' "
                 "to keep them."
             )
@@ -1195,7 +1201,10 @@ class Worker(WorkerBase):
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
-            with self._get_cudagraph_capture_context():
+            with (
+                startup_timing.phase("CUDA graph capture"),
+                self._get_cudagraph_capture_context(),
+            ):
                 cuda_graph_memory_bytes = self.model_runner.capture_model()
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
@@ -1313,6 +1322,9 @@ class Worker(WorkerBase):
             from vllm._aiter_ops import rocm_aiter_ops
 
             rocm_aiter_ops.log_untuned_gemm_shapes()
+
+        wait_for_async_model_load(self.model_runner.model)
+        startup_timing.dump()
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
@@ -1946,8 +1958,15 @@ class Worker(WorkerBase):
         # Release GPU resources held by the model runner so that memory
         # can be reclaimed when running in-process
         if model_runner := getattr(self, "model_runner", None):
-            unbind_model_loader(getattr(model_runner, "model", None))
+            model = getattr(model_runner, "model", None)
+            abort_async_model_load(model)
+            unbind_model_loader(model)
             model_runner.shutdown()
+
+        # Finish communicator retirement before distributed shutdown. Release
+        # model-runner graphs first because live graphs can block NCCL abort.
+        if (worker_sentinel := getattr(self, "worker_sentinel", None)) is not None:
+            worker_sentinel.shutdown()
 
         # Release kept-alive cumem pools while the pluggable allocator wrappers
         # and callbacks are still alive, so MemPool teardown is not deferred to
@@ -1979,6 +1998,17 @@ def init_worker_distributed_environment(
         moe_backend=getattr(vllm_config.kernel_config, "moe_backend", None),
     )
     set_custom_all_reduce(not parallel_config.disable_custom_all_reduce)
+    if (
+        parallel_config.dcp_comm_backend == "flashinfer_a2a_fused"
+        and parallel_config.decode_context_parallel_size > 1
+    ):
+        # FlashInfer's DCP workspace needs this process-wide backend, which
+        # must be selected before any communicator allocates.
+        from vllm.distributed.device_communicators.symm_mem import (
+            select_nccl_symm_mem_backend,
+        )
+
+        select_nccl_symm_mem_backend()
 
     init_method = distributed_init_method or "env://"
 
