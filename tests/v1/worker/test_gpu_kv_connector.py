@@ -596,11 +596,8 @@ def test_consecutive_sync_load_failures_stay_with_their_steps(
     assert not (outputs[0].finished_recving or outputs[1].finished_recving)
 
 
-def test_connector_reads_old_kv_before_block_reuse(
-    vllm_runner, monkeypatch: pytest.MonkeyPatch, tmp_path
-):
+def test_connector_reads_old_kv_before_block_reuse(vllm_runner, tmp_path):
     """Reassigning a KV block must preserve a connector's pending read."""
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     result_path = tmp_path / "reuse_checked"
     config = KVTransferConfig(
         kv_connector="DeferredReadConnector",

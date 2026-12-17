@@ -1433,7 +1433,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     req_id, mrope_position_delta
                 )
             self.block_tables.append_block_ids(
-                req_index, new_req_data.block_ids, overwrite=True
+                req_index, new_req_data.packed_block_ids, overwrite=True
             )
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
 
