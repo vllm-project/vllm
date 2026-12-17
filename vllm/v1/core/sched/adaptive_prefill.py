@@ -23,15 +23,23 @@ class PrefillBudget:
     token_ms: float
     max_tokens: int
     request_limit_ms: float | None = None
-    force_progress: bool = False
+    aged_prefill_ids: frozenset[str] = frozenset()
     used_ms: float = field(default=0.0, init=False)
     _costs: dict[str, float] = field(default_factory=dict, init=False)
+
+    @property
+    def force_progress(self) -> bool:
+        return bool(self.aged_prefill_ids)
 
     def limit(self, request_id: str, tokens: int, context: int) -> int:
         # A conservative context-weighted bootstrap, refined by device feedback.
         unit_ms = self.token_ms * (1.0 + context / 8192)
         available = max(0.0, self.limit_ms - self.used_ms)
-        if self.force_progress and not self._costs and available < unit_ms:
+        if (
+            request_id in self.aged_prefill_ids
+            and not self._costs
+            and available < unit_ms
+        ):
             # One aged token may exceed the soft time target; the controller
             # bounds the number of outstanding steps that can use this escape.
             return min(tokens, self.max_tokens, 1)
@@ -95,6 +103,13 @@ class AdaptivePrefillController:
         self.credit_ms = 0.0
         self.last_progress: dict[str, float] = {}
         self.pending: dict[int, PendingStep] = {}
+        self._budget_deferred_waiting: dict[str, float] = {}
+
+    def record_waiting_grant(self, request_id: str, tokens: int, now: float) -> None:
+        if tokens == 0:
+            self._budget_deferred_waiting.setdefault(request_id, now)
+        else:
+            self._budget_deferred_waiting.pop(request_id, None)
 
     def begin(
         self,
@@ -135,9 +150,19 @@ class AdaptivePrefillController:
         age_candidates = (
             prefill_ids if running_prefill_ids is None else running_prefill_ids
         )
-        aged = any(
-            (now - self.last_progress[rid]) * 1000 >= self.max_wait_ms
+        self._budget_deferred_waiting = {
+            rid: since
+            for rid, since in self._budget_deferred_waiting.items()
+            if rid in prefill_ids and rid not in age_candidates
+        }
+        aged = frozenset(
+            rid
             for rid in prefill_ids & age_candidates
+            if (now - self.last_progress[rid]) * 1000 >= self.max_wait_ms
+        ) | frozenset(
+            rid
+            for rid, since in self._budget_deferred_waiting.items()
+            if (now - since) * 1000 >= self.max_wait_ms
         )
         if aged or decode_reqs == 0:
             # Already-issued work must finish before spending the same reserve.
@@ -157,7 +182,7 @@ class AdaptivePrefillController:
             self.token_ms,
             max_tokens,
             allowance / max(1, len(prefill_ids)),
-            force_progress=aged and len(self.pending) < 2,
+            aged_prefill_ids=aged if len(self.pending) < 2 else frozenset(),
         )
 
     def commit(
