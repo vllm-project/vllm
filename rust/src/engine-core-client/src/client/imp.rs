@@ -404,17 +404,36 @@ impl ClientInner {
         }
     }
 
-    /// Transition the primary engine into `"recovering"` state unless another
-    /// recovery is already in progress.
+    /// Validate and prepare a fault-tolerance instruction before RPC dispatch.
+    ///
+    /// For recovery instructions (`retry`, `scale_down`), transitions the
+    /// primary engine into `"recovering"` state unless another recovery is
+    /// already in progress. For `pause`, requires the engine to be `"healthy"`
+    /// and leaves `ft_state` / `ft_error` untouched.
     pub fn try_begin_fault_recovery(
         &self,
         ft_request: &FaultToleranceRequest,
     ) -> std::result::Result<(), FaultToleranceResult> {
+        let is_pause = ft_request.instruction == "pause";
         let snapshot = {
             let mut guard = self.ft_engine_status.lock();
             let entry = guard
                 .entry(self.ft_primary_rank)
                 .or_insert_with(|| default_healthy_ft_status(self.ft_primary_rank));
+            if is_pause {
+                let current_status =
+                    entry.get("status").and_then(JsonValue::as_str).unwrap_or("healthy");
+                if current_status != "healthy" {
+                    return Err(FaultToleranceResult {
+                        request_id: ft_request.request_id.clone(),
+                        success: false,
+                        reason: Some(format!(
+                            "cannot pause: status is {}",
+                            current_status.to_ascii_uppercase()
+                        )),
+                    });
+                }
+            }
             if entry.get("ft_state").and_then(JsonValue::as_str) == Some("recovering") {
                 return Err(FaultToleranceResult {
                     request_id: ft_request.request_id.clone(),
@@ -422,28 +441,35 @@ impl ClientInner {
                     reason: Some("another recovery is in progress".to_string()),
                 });
             }
-            entry.insert(
-                "ft_state".to_string(),
-                JsonValue::String("recovering".to_string()),
-            );
-            entry.insert(
-                "last_ft_request_id".to_string(),
-                JsonValue::String(ft_request.request_id.clone()),
-            );
-            entry.remove("ft_error");
-            self.build_ft_status_snapshot(&guard)
+            if is_pause {
+                None
+            } else {
+                entry.insert(
+                    "ft_state".to_string(),
+                    JsonValue::String("recovering".to_string()),
+                );
+                entry.insert(
+                    "last_ft_request_id".to_string(),
+                    JsonValue::String(ft_request.request_id.clone()),
+                );
+                entry.remove("ft_error");
+                Some(self.build_ft_status_snapshot(&guard))
+            }
         };
-        self.ft_status_tx.send_replace(snapshot);
+        if let Some(snapshot) = snapshot {
+            self.ft_status_tx.send_replace(snapshot);
+        }
         Ok(())
     }
 
     /// Execute the `handle_fault_tolerance` utility RPC after
     /// [`Self::try_begin_fault_recovery`] succeeded, and record failure state
-    /// if recovery did not succeed.
+    /// if a recovery instruction did not succeed.
     pub async fn execute_fault_recovery(
         self: &Arc<Self>,
         ft_request: FaultToleranceRequest,
     ) -> FaultToleranceResult {
+        let is_pause = ft_request.instruction == "pause";
         let result = match self
             .call_utility::<FaultToleranceResult, _>(FT_UTILITY_METHOD, (&ft_request,), None)
             .await
@@ -460,7 +486,7 @@ impl ClientInner {
             },
         };
 
-        if !result.success {
+        if !result.success && !is_pause {
             // Status pushes replace the cached entry; re-read before recording.
             let snapshot = {
                 let mut guard = self.ft_engine_status.lock();

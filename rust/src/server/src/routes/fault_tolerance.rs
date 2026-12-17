@@ -3,9 +3,7 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -15,6 +13,7 @@ use vllm_engine_core_client::protocol::fault_tolerance::{
 
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::utils::Json;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct ApplyResponse {
@@ -114,9 +113,8 @@ fn validate_payload(body: Value) -> Result<FaultToleranceRequest, ApiError> {
 /// (`process_fault_tolerance_instruction`).
 pub async fn apply(
     State(state): State<Arc<AppState>>,
-    body: Result<Json<Value>, JsonRejection>,
+    Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<ApplyResponse>), ApiError> {
-    let Json(body) = body?;
     let ft_request = validate_payload(body)?;
     let request_id = ft_request.request_id.clone();
 

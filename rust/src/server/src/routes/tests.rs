@@ -19318,6 +19318,162 @@ async fn fault_tolerance_rejects_requests_with_503_and_recovers_via_http_routes(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn fault_tolerance_pause_route_accepts_healthy_and_preserves_failed_status() {
+    use tokio::sync::oneshot;
+    use vllm_engine_core_client::protocol::fault_tolerance::{
+        FT_UTILITY_METHOD, FaultToleranceRequest, FaultToleranceResult,
+    };
+
+    let (pause_seen_tx, pause_seen_rx) = oneshot::channel::<FaultToleranceRequest>();
+    let (finish_pause_tx, finish_pause_rx) = oneshot::channel::<()>();
+
+    let (mut app, state, engine_task) = test_fault_tolerance_app(true, move |dealer, push| {
+        boxed_test_future(async move {
+            // 1. Receive pause RPC, push unhealthy, reply success.
+            let frames = recv_engine_message(dealer).await;
+            assert_eq!(frames[0].as_ref(), &[0x03]);
+            let payload = vllm_engine_core_client::protocol::decode_value(&frames[1])
+                .expect("decode msgpack");
+            let array = payload.as_array().expect("utility payload array");
+            assert_eq!(array[2], rmpv::Value::from(FT_UTILITY_METHOD));
+            let call_id = array[1].as_u64().expect("call_id");
+            let args = array[3].as_array().expect("utility args array");
+            assert_eq!(args.len(), 1);
+            let ft_req: FaultToleranceRequest =
+                rmpv::ext::from_value(args[0].clone()).expect("decode FaultToleranceRequest");
+            let _ = pause_seen_tx.send(ft_req);
+            let _ = finish_pause_rx.await;
+            send_outputs(
+                push,
+                ft_status_outputs(
+                    0,
+                    json!({
+                        "id": 0,
+                        "status": "unhealthy",
+                        "fault_info": "FaultTolerancePause",
+                    }),
+                ),
+            )
+            .await;
+            send_outputs(
+                push,
+                utility_outputs(
+                    call_id,
+                    utility_result_value(FaultToleranceResult {
+                        request_id: "ft-pause-1".to_string(),
+                        success: true,
+                        reason: None,
+                    }),
+                ),
+            )
+            .await;
+
+            // 2. Receive failing scale_down RPC and reply failure.
+            let frames = recv_engine_message(dealer).await;
+            assert_eq!(frames[0].as_ref(), &[0x03]);
+            let payload = vllm_engine_core_client::protocol::decode_value(&frames[1])
+                .expect("decode msgpack");
+            let array = payload.as_array().expect("utility payload array");
+            assert_eq!(array[2], rmpv::Value::from(FT_UTILITY_METHOD));
+            let call_id2 = array[1].as_u64().expect("call_id");
+            send_outputs(
+                push,
+                utility_outputs(
+                    call_id2,
+                    utility_result_value(FaultToleranceResult {
+                        request_id: "ft-sd-fail".to_string(),
+                        success: false,
+                        reason: Some("removed_dp_ranks must be non-empty".to_string()),
+                    }),
+                ),
+            )
+            .await;
+        })
+    })
+    .await;
+
+    let mut status_rx = state.engine_core_client().subscribe_fault_tolerance_status();
+
+    // POST /v1/fault_tolerance/apply with "pause" returns 202 and does not set ft_state="recovering".
+    let (code, body) = post_json(
+        &mut app,
+        "/v1/fault_tolerance/apply",
+        json!({"instruction": "pause", "request_id": "ft-pause-1"}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::ACCEPTED, "{body}");
+
+    let seen_req = tokio::time::timeout(Duration::from_secs(2), pause_seen_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen_req.instruction, "pause");
+    assert_eq!(seen_req.request_id, "ft-pause-1");
+    assert_eq!(
+        serde_json::to_value(state.engine_core_client().fault_tolerance_status()).unwrap(),
+        json!({
+            "schema_version": 1,
+            "total_engines": 1,
+            "engines": [{"id": 0, "status": "healthy"}],
+        })
+    );
+
+    let _ = status_rx.borrow_and_update();
+    finish_pause_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), status_rx.changed())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Failing recovery sets ft_state="failed" + ft_error.
+    let (code, _) = post_json(
+        &mut app,
+        "/v1/fault_tolerance/apply",
+        json!({
+            "instruction": "scale_down",
+            "params": {"removed_dp_ranks": []},
+            "request_id": "ft-sd-fail",
+        }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let snapshot = status_rx.borrow().clone();
+            if snapshot.engines[0].get("ft_state").and_then(|v| v.as_str()) == Some("failed") {
+                break;
+            }
+            status_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let failed_snapshot =
+        serde_json::to_value(state.engine_core_client().fault_tolerance_status()).unwrap();
+
+    // Rejected pause while unhealthy preserves the failed recovery details verbatim.
+    let (code, body) = post_json(
+        &mut app,
+        "/v1/fault_tolerance/apply",
+        json!({"instruction": "pause", "request_id": "ft-pause-2"}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        serde_json::to_value(state.engine_core_client().fault_tolerance_status()).unwrap(),
+        failed_snapshot
+    );
+
+    drop(app);
+    drop(status_rx);
+    AppState::shutdown(state, tokio::time::Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn request_validation_reports_canonical_param_across_routes() {
     let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
         b"engine-openai-validation-params",

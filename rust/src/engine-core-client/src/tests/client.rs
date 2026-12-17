@@ -5383,3 +5383,213 @@ async fn fault_tolerance_records_failed_recovery_after_status_push_and_clears_er
     client.shutdown().await.unwrap();
     engine_task.await.unwrap();
 }
+
+async fn recv_ft_utility_call(
+    dealer: &mut DealerSocket,
+) -> (u64, crate::protocol::fault_tolerance::FaultToleranceRequest) {
+    use crate::protocol::fault_tolerance::{FT_UTILITY_METHOD, FaultToleranceRequest};
+
+    let utility = recv_engine_message(dealer).await;
+    assert_eq!(utility[0].as_ref(), &[0x03]);
+    let payload = decode_value(&utility[1]);
+    let array = payload.as_array().expect("utility payload array");
+    assert_eq!(array[2], Value::from(FT_UTILITY_METHOD));
+    let call_id = array[1].as_u64().expect("call_id");
+    let args = array[3].as_array().expect("utility args array");
+    assert_eq!(args.len(), 1);
+    let ft_req: FaultToleranceRequest =
+        rmpv::ext::from_value(args[0].clone()).expect("decode FaultToleranceRequest");
+    (call_id, ft_req)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fault_tolerance_pause_requires_healthy_and_preserves_state() {
+    use crate::protocol::fault_tolerance::{
+        FT_UTILITY_METHOD, FaultToleranceRequest, FaultToleranceResult,
+    };
+
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let (pause1_seen_tx, pause1_seen_rx) = oneshot::channel::<FaultToleranceRequest>();
+    let (pause1_finish_tx, pause1_finish_rx) = oneshot::channel::<()>();
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        EngineId::from_engine_index(0).to_vec(),
+        move |dealer, push| {
+            Box::pin(async move {
+                // 1. Healthy pause succeeds; hold reply until caller verifies ft_state isn't recovering.
+                let (call1, req1) = recv_ft_utility_call(dealer).await;
+                let _ = pause1_seen_tx.send(req1);
+                let _ = pause1_finish_rx.await;
+                reply_utility(
+                    push,
+                    call1,
+                    utility_result_value(FaultToleranceResult {
+                        request_id: "ft-pause-1".to_string(),
+                        success: true,
+                        reason: None,
+                    }),
+                )
+                .await;
+
+                // 2. Engine-rejected pause (e.g. race) does not set ft_state/ft_error.
+                let (call2, _req2) = recv_ft_utility_call(dealer).await;
+                reply_utility(
+                    push,
+                    call2,
+                    utility_result_value(FaultToleranceResult {
+                        request_id: "ft-pause-race".to_string(),
+                        success: false,
+                        reason: Some("cannot pause: status is DIAGNOSING".to_string()),
+                    }),
+                )
+                .await;
+
+                // 3. Failed recovery sets unhealthy + ft_state=failed + ft_error.
+                let call3 = recv_utility_call(dealer, FT_UTILITY_METHOD).await;
+                push_ft_status(
+                    push,
+                    0,
+                    serde_json::json!({
+                        "id": 0,
+                        "status": "unhealthy",
+                        "fault_info": "FaultTolerancePause",
+                    }),
+                )
+                .await;
+                reply_utility(
+                    push,
+                    call3,
+                    utility_result_value(FaultToleranceResult {
+                        request_id: "ft-scale-fail".to_string(),
+                        success: false,
+                        reason: Some("removed_dp_ranks must be non-empty".to_string()),
+                    }),
+                )
+                .await;
+            })
+        },
+    );
+
+    let client = connect_client_with_ipc(
+        handshake_test_config(
+            handshake_address,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+            0,
+            None,
+        )
+        .with_fault_tolerance(true),
+        &ipc,
+    )
+    .await;
+
+    // 1. Pause while healthy forwards RPC without setting ft_state="recovering".
+    let pause_req = FaultToleranceRequest {
+        instruction: "pause".to_string(),
+        params: serde_json::Map::new(),
+        request_id: "ft-pause-1".to_string(),
+    };
+    let pause_res = tokio::join!(client.handle_fault(pause_req.clone()), async {
+        let seen = timeout(Duration::from_secs(2), pause1_seen_rx).await.unwrap().unwrap();
+        assert_eq!(seen, pause_req);
+        let in_flight = serde_json::to_value(client.fault_tolerance_status()).unwrap();
+        assert_eq!(
+            in_flight,
+            serde_json::json!({
+                "schema_version": 1,
+                "total_engines": 1,
+                "engines": [{"id": 0, "status": "healthy"}],
+            })
+        );
+        pause1_finish_tx.send(()).unwrap();
+    })
+    .0;
+    assert_eq!(
+        pause_res,
+        FaultToleranceResult {
+            request_id: "ft-pause-1".to_string(),
+            success: true,
+            reason: None,
+        }
+    );
+
+    // 2. Engine-rejected pause leaves cached healthy status untouched (no ft_state/ft_error).
+    let race_res = client
+        .handle_fault(FaultToleranceRequest {
+            instruction: "pause".to_string(),
+            params: serde_json::Map::new(),
+            request_id: "ft-pause-race".to_string(),
+        })
+        .await;
+    assert_eq!(
+        race_res,
+        FaultToleranceResult {
+            request_id: "ft-pause-race".to_string(),
+            success: false,
+            reason: Some("cannot pause: status is DIAGNOSING".to_string()),
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(client.fault_tolerance_status()).unwrap(),
+        serde_json::json!({
+            "schema_version": 1,
+            "total_engines": 1,
+            "engines": [{"id": 0, "status": "healthy"}],
+        })
+    );
+
+    // 3. Record a failed recovery while unhealthy, then send pause: must reject locally
+    // without touching ft_state, last_ft_request_id, or ft_error.
+    let fail_res = client
+        .handle_fault(FaultToleranceRequest {
+            instruction: "scale_down".to_string(),
+            params: serde_json::Map::new(),
+            request_id: "ft-scale-fail".to_string(),
+        })
+        .await;
+    assert!(!fail_res.success);
+    let expected_failed = serde_json::json!({
+        "schema_version": 1,
+        "total_engines": 1,
+        "engines": [{
+            "id": 0,
+            "status": "unhealthy",
+            "fault_info": "FaultTolerancePause",
+            "ft_state": "failed",
+            "last_ft_request_id": "ft-scale-fail",
+            "ft_error": "removed_dp_ranks must be non-empty",
+        }],
+    });
+    assert_eq!(
+        serde_json::to_value(client.fault_tolerance_status()).unwrap(),
+        expected_failed
+    );
+
+    let rejected_pause = client
+        .handle_fault(FaultToleranceRequest {
+            instruction: "pause".to_string(),
+            params: serde_json::Map::new(),
+            request_id: "ft-pause-while-unhealthy".to_string(),
+        })
+        .await;
+    assert_eq!(
+        rejected_pause,
+        FaultToleranceResult {
+            request_id: "ft-pause-while-unhealthy".to_string(),
+            success: false,
+            reason: Some("cannot pause: status is UNHEALTHY".to_string()),
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(client.fault_tolerance_status()).unwrap(),
+        expected_failed
+    );
+
+    let _ = shutdown_tx.send(());
+    client.shutdown().await.unwrap();
+    engine_task.await.unwrap();
+}

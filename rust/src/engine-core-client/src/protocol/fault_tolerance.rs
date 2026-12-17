@@ -21,7 +21,7 @@ pub const FT_UTILITY_METHOD: &str = "handle_fault_tolerance";
 ///
 /// Original Python definition:
 /// `vllm/v1/fault_tolerance/utils.py` (`ALLOWED_FT_INSTRUCTIONS`).
-pub const ALLOWED_FT_INSTRUCTIONS: &[&str] = &["retry", "scale_down"];
+pub const ALLOWED_FT_INSTRUCTIONS: &[&str] = &["pause", "retry", "scale_down"];
 
 /// Return whether `instruction` is an allowed fault-tolerance instruction.
 pub fn is_allowed_ft_instruction(instruction: &str) -> bool {
@@ -119,6 +119,7 @@ mod tests {
 
     #[test]
     fn allowed_instructions_match_python() {
+        assert!(is_allowed_ft_instruction("pause"));
         assert!(is_allowed_ft_instruction("retry"));
         assert!(is_allowed_ft_instruction("scale_down"));
         assert!(!is_allowed_ft_instruction("restart"));
