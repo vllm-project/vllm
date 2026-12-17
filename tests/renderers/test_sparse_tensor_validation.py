@@ -12,6 +12,7 @@ bounded by `VLLM_MAX_EMBED_DECODE_BYTES` instead.
 
 import io
 import zipfile
+from unittest.mock import patch
 
 import numpy as np
 import pybase64 as base64
@@ -608,7 +609,7 @@ class TestEmbeddingDecodeSizeLimit:
         assert torch.equal(io_cls().load_base64("", encoded.decode("utf-8")), tensor)
 
 
-def _encode_deflated(tensor: torch.Tensor) -> bytes:
+def _save_deflated(tensor: torch.Tensor) -> bytes:
     """`torch.save` a tensor, then deflate-compress every archive entry."""
     buffer = io.BytesIO()
     torch.save(tensor, buffer)
@@ -621,7 +622,11 @@ def _encode_deflated(tensor: torch.Tensor) -> bytes:
                 source.read(info.filename),
                 compress_type=zipfile.ZIP_DEFLATED,
             )
-    return base64.b64encode(packed.getvalue())
+    return packed.getvalue()
+
+
+def _encode_deflated(tensor: torch.Tensor) -> bytes:
+    return base64.b64encode(_save_deflated(tensor))
 
 
 # `torch.save` writes the whole storage of a view. One row of a 3 MiB zeros
@@ -634,8 +639,14 @@ def compressed_decode_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", str(COMPRESSED_LIMIT_BYTES))
 
 
+def _raw_view_of_large_storage() -> bytes:
+    payload = _save_deflated(torch.zeros(1024, 768)[:1])
+    assert len(payload) < COMPRESSED_LIMIT_BYTES
+    return payload
+
+
 def _view_of_large_storage() -> bytes:
-    encoded = _encode_deflated(torch.zeros(1024, 768)[:1])
+    encoded = base64.b64encode(_raw_view_of_large_storage())
     assert len(encoded) < COMPRESSED_LIMIT_BYTES
     return encoded
 
@@ -661,6 +672,63 @@ class TestCompressedStorageLimit:
 
         with pytest.raises(VLLMValidationError, match=parameter):
             io_cls().load_base64("", encoded)
+
+    @pytest.mark.parametrize("io_cls,parameter", EMBEDDING_MEDIA_IO)
+    def test_media_io_load_file_rejects_view_of_large_storage(
+        self, io_cls, parameter, tmp_path, compressed_decode_limit
+    ):
+        path = tmp_path / "embeds.pt"
+        path.write_bytes(_raw_view_of_large_storage())
+
+        with pytest.raises(VLLMValidationError, match=parameter):
+            io_cls().load_file(path)
+
+    @pytest.mark.parametrize("io_cls,parameter", EMBEDDING_MEDIA_IO)
+    def test_media_io_load_file_rejects_before_torch_load(
+        self, io_cls, parameter, tmp_path, compressed_decode_limit
+    ):
+        path = tmp_path / "embeds.pt"
+        path.write_bytes(_raw_view_of_large_storage())
+
+        with (
+            patch(
+                "vllm.utils.sparse_utils.torch.load",
+                side_effect=AssertionError("torch.load must not run"),
+            ),
+            pytest.raises(VLLMValidationError, match="VLLM_MAX_EMBED_DECODE_BYTES"),
+        ):
+            io_cls().load_file(path)
+
+    @pytest.mark.parametrize("io_cls,parameter", EMBEDDING_MEDIA_IO)
+    def test_media_io_load_file_accepts_deflated_tensor_within_limit(
+        self, io_cls, parameter, tmp_path, compressed_decode_limit
+    ):
+        tensor = torch.randn(10, 768)
+        path = tmp_path / "embeds.pt"
+        path.write_bytes(_save_deflated(tensor))
+
+        assert torch.equal(io_cls().load_file(path), tensor)
+
+    @pytest.mark.parametrize("io_cls,parameter", EMBEDDING_MEDIA_IO)
+    def test_media_io_load_file_maps_unreadable_file_to_validation_error(
+        self, io_cls, parameter, tmp_path
+    ):
+        path = tmp_path / "embeds.pt"
+        path.write_bytes(b"not a torch payload")
+
+        with pytest.raises(VLLMValidationError, match=parameter):
+            io_cls().load_file(path)
+
+    @pytest.mark.parametrize("io_cls,parameter", EMBEDDING_MEDIA_IO)
+    def test_media_io_load_file_maps_storages_to_cpu(self, io_cls, parameter, tmp_path):
+        path = tmp_path / "embeds.pt"
+        torch.save(torch.ones(2, 3), path)
+
+        with patch("vllm.utils.sparse_utils.torch.load", wraps=torch.load) as load:
+            loaded = io_cls().load_file(path)
+
+        torch.testing.assert_close(loaded, torch.ones(2, 3))
+        assert load.call_args.kwargs["map_location"] == torch.device("cpu")
 
     def test_deflated_tensor_within_limit_accepted(
         self, model_config, compressed_decode_limit
