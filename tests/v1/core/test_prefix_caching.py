@@ -8471,6 +8471,62 @@ def test_mamba_checkpoints_evicted_earliest_first(detached):
         assert queue.index(old) < queue.index(new)
 
 
+def _ckpt_steps_all(manager: KVCacheManager, reqs: list[Request], end: int) -> None:
+    """One scheduler step that runs every request up to `end`."""
+    manager.new_step_starts()
+    for req in reqs:
+        assert manager.allocate_slots(req, end - req.num_computed_tokens) is not None
+    _, retained = manager.take_mamba_prefill_checkpoints()
+    manager.block_pool.free_blocks(retained)
+    for req in reqs:
+        req.num_computed_tokens = end
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_mamba_identical_requests_share_retained_checkpoint(detached):
+    """Requests that compute the same checkpoint in one step each cache a copy;
+    from the next step on they retain one shared copy, and the other copies
+    are released, still cached and evictable."""
+    manager = _make_checkpoint_manager(detached)
+    prompt = [i for i in range(3) for _ in range(_CKPT_BLOCK)] + [3] * 4  # 52
+    reqs = [make_request(str(i), prompt, _CKPT_BLOCK, sha256) for i in range(3)]
+    # All requests in one step: none can use another's copy yet.
+    _ckpt_steps_all(manager, reqs, 52 if detached else 48)
+    # Each request retains its own copy.
+    copies = [_retained(manager, req.request_id) for req in reqs]
+    assert len({block.block_id for group in copies for block in group}) == len(
+        reqs
+    ) * len(_RECURRENT_GROUPS)
+    if not detached:
+        _ckpt_steps_all(manager, reqs, 52)
+
+    for i in range(2):
+        manager.new_step_starts()
+        for req in reqs:
+            req.append_output_token_ids(1000 + i)
+            assert manager.allocate_slots(req, 1) is not None
+        _, retained = manager.take_mamba_prefill_checkpoints()
+        manager.block_pool.free_blocks(retained)
+        for req in reqs:
+            req.num_computed_tokens += 1
+        _assert_ref_cnts_balanced(manager)
+    shared = _retained(manager, "0")
+    assert all(_retained(manager, req.request_id) == shared for req in reqs)
+    assert all(block.ref_cnt >= len(reqs) for block in shared)
+    # The other copies are no longer pinned (references balanced above), and
+    # stay cached.
+    others = [b for g in copies for b in g if all(b is not s for s in shared)]
+    assert len(others) == (len(reqs) - 1) * len(_RECURRENT_GROUPS)
+    assert all(block.block_hash is not None for block in others)
+
+    for req in reqs:
+        req.status = RequestStatus.FINISHED_STOPPED
+        manager.free(req)
+    assert all(block.ref_cnt == 0 for block in shared)
+    pool = manager.block_pool
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+
+
 def test_mamba_checkpoint_retention_records_no_cache_access():
     """The retained reference is not a cache access: a checkpoint hit by two
     later requests has exactly the one reuse gap between those hits."""

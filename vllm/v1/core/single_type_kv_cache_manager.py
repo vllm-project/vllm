@@ -2755,6 +2755,40 @@ class MambaManager(SingleTypeKVCacheManager):
             (request_id, self.kv_cache_group_id, block, block.block_hash_num_tokens)
         )
 
+    def _shared_checkpoint_copy(self, block: KVCacheBlock) -> KVCacheBlock:
+        """The copy of `block`'s state that the prefix cache returns for its
+        hash, if it is another block and already materialized, else `block`.
+
+        Requests that compute the same state concurrently each cache their own
+        copy under one hash; retaining that one copy instead of each request's
+        own keeps a single pinned copy, and the others stay evictable."""
+        key = block.block_hash
+        if key is None:
+            return block
+        shared = self.block_pool.cached_block_hash_to_block.get_one_block(key)
+        if (
+            shared is None
+            or shared is block
+            or shared.block_hash_num_tokens != block.block_hash_num_tokens
+            or self.block_pool.is_block_unmaterialized(shared)
+        ):
+            return block
+        return shared
+
+    def _share_retained_checkpoint(self, request_id: str) -> None:
+        """Move the request's retained reference to the shared copy of its
+        checkpoint, once one is materialized (a copy cached in the same step
+        as the request's own is not usable before the next step)."""
+        retained = self._retained_checkpoints.get(request_id)
+        if retained is None:
+            return
+        shared = self._shared_checkpoint_copy(retained[1])
+        if shared is retained[1]:
+            return
+        self.block_pool.touch([shared], record_access=False)
+        self._retained_checkpoints[request_id] = (retained[0], shared)
+        self.block_pool.free_blocks([retained[1]])
+
     def _retain_checkpoint(
         self, request_id: str, block: KVCacheBlock, num_prompt_tokens: int
     ) -> bool:
@@ -2774,6 +2808,7 @@ class MambaManager(SingleTypeKVCacheManager):
         retained = self._retained_checkpoints.get(request_id)
         if retained is not None and retained[0] >= num_tokens:
             return True
+        block = self._shared_checkpoint_copy(block)
         # An extra reference, not a cache access.
         self.block_pool.touch([block], record_access=False)
         self._retained_checkpoints[request_id] = (num_tokens, block)
@@ -2798,6 +2833,7 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
         if self.prefix_caching:
+            self._share_retained_checkpoint(request.request_id)
             self._cache_partial_tail_block(request, num_tokens)
             if num_cached_blocks_after > num_cached_blocks_before:
                 blocks = self.req_to_blocks[request.request_id]
