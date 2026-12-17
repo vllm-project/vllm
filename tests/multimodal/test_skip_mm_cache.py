@@ -120,6 +120,7 @@ def _make_serving_for_build_input() -> tuple[
     )
     online_renderer = MagicMock()
     online_renderer.renderer = renderer
+    serving.renderer = renderer
     serving.online_renderer = online_renderer
     return serving, validate_cache_handles, tracker, online_renderer
 

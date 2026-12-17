@@ -64,7 +64,6 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
-from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.multimodal.s3_transport import S3MMReader
 from vllm.multimodal.tensor_transport import (
     MMTensorMemoryBudget,
@@ -77,6 +76,7 @@ from vllm.multimodal.tensor_transport import (
     validate_mm_tensor_request_size,
 )
 from vllm.outputs import RequestOutput
+from vllm.renderers import MMParams
 from vllm.renderers.chat_utils import AsyncMultiModalItemTracker
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
@@ -360,12 +360,10 @@ class ServingTokens(GenerateBaseServing):
                 "raw content_parts only and a decoder-only multimodal model."
             )
 
+        mm_params = MMParams.from_request(request)
         if request.content_parts:
             try:
-                self.renderer.validate_request_mm_kwargs(
-                    mm_processor_kwargs=request.mm_processor_kwargs,
-                    media_io_kwargs=request.media_io_kwargs,
-                )
+                self.renderer.validate_request_mm_kwargs(mm_params)
             except VLLMValidationError as exc:
                 return self.create_error_response(exc)
 
@@ -376,7 +374,6 @@ class ServingTokens(GenerateBaseServing):
                     "encode_media_fragment requires return_prompt_features."
                 )
             parts = request.content_parts or []
-            fragment_mm_config = self.model_config.get_multimodal_config()
             if (
                 len(request.token_ids) != len(parts)
                 or len(set(request.token_ids)) != 1
@@ -385,16 +382,8 @@ class ServingTokens(GenerateBaseServing):
                     for part in parts
                 )
                 # Per-item option lists would start at index zero on each E.
-                or _contains_list(
-                    fragment_mm_config.merge_mm_processor_kwargs(
-                        request.mm_processor_kwargs or {}
-                    )
-                )
-                or _contains_list(
-                    merge_media_io_kwargs(
-                        fragment_mm_config.media_io_kwargs, request.media_io_kwargs
-                    )
-                )
+                or _contains_list(self.renderer.resolve_mm_processor_kwargs(mm_params))
+                or _contains_list(self.renderer.resolve_media_io_kwargs(mm_params))
             ):
                 return self.create_error_response(
                     "This request cannot be encoded as an independent media fragment.",
@@ -492,7 +481,9 @@ class ServingTokens(GenerateBaseServing):
             return self.create_error_response(e)
 
         try:
-            engine_input = await self.build_engine_input(request, mm_reservations)
+            engine_input = await self.build_engine_input(
+                request, mm_reservations, mm_params
+            )
         except PromptUpdateMismatchError:
             if not fragment:
                 raise
@@ -645,6 +636,7 @@ class ServingTokens(GenerateBaseServing):
         self,
         request: GenerateRequest,
         mm_reservations: list[MMTensorReservation] | None = None,
+        mm_params: MMParams | None = None,
     ) -> EngineInput:
         engine_input: EngineInput
         features = request.features
@@ -680,16 +672,14 @@ class ServingTokens(GenerateBaseServing):
             start = max(
                 (p.offset + p.length for rs in feature_ranges for p in rs), default=0
             )
-            mm_config = self.model_config.multimodal_config
-            media_io_kwargs = merge_media_io_kwargs(
-                mm_config.media_io_kwargs if mm_config else None,
-                request.media_io_kwargs,
-            )
+            if mm_params is None:
+                mm_params = MMParams.from_request(request)
+            media_io_kwargs = self.renderer.resolve_media_io_kwargs(mm_params)
             tracker = AsyncMultiModalItemTracker(
                 self.model_config, media_io_kwargs=media_io_kwargs
             )
             mm_parser = tracker.create_parser(
-                mm_processor_kwargs=request.mm_processor_kwargs
+                mm_processor_kwargs=mm_params.mm_processor_kwargs
             )
             for part in request.content_parts:
                 ptype = part.get("type", "")
@@ -720,13 +710,12 @@ class ServingTokens(GenerateBaseServing):
                 prompt["multi_modal_data"] = mm_data
             if mm_uuids:
                 prompt["multi_modal_uuids"] = mm_uuids
-            if request.mm_processor_kwargs is not None:
-                prompt["mm_processor_kwargs"] = request.mm_processor_kwargs
-            if media_io_kwargs is not None:
-                prompt["media_io_kwargs"] = media_io_kwargs
             try:
                 (engine_input,) = await self.online_renderer.renderer.render_cmpl_async(
-                    [prompt], skip_mm_cache=request.return_prompt_features
+                    [prompt],
+                    None,
+                    mm_params,
+                    skip_mm_cache=request.return_prompt_features,
                 )
             except PromptUpdateMismatchError as e:
                 if not features:

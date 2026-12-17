@@ -172,7 +172,6 @@ class TokenizeChatRequest(OpenAIBaseModel):
                 self.chat_template_kwargs,
                 extra_kwargs,
             ),
-            media_io_kwargs=self.media_io_kwargs,
             reasoning_effort=self.reasoning_effort,
             response_format=self.response_format,
         )

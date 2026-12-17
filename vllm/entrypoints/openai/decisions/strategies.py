@@ -56,7 +56,7 @@ from vllm.multimodal.media import (
 )
 from vllm.outputs import RequestOutput
 from vllm.pooling_params import PoolingParams
-from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
+from vllm.renderers import ChatParams, MMParams, TokenizeParams, merge_kwargs
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
@@ -1044,13 +1044,14 @@ class JointSchemaStrategy(ReadStrategy):
         prompt = TokensPrompt(
             prompt_token_ids=self.prefix + self._tokens(text),
             multi_modal_data=mm_data,
-            mm_processor_kwargs=mm_kwargs,
         )
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
         renderer = self.context.online_renderer.renderer
         try:
-            engine_input = await renderer.process_for_engine_async(prompt, time.time())
+            engine_input = await renderer.process_for_engine_async(
+                prompt, time.time(), MMParams(mm_processor_kwargs=mm_kwargs)
+            )
         except ValueError as e:
             raise StructuredDecisionError(f"media: {e}") from e
         assert engine_input["type"] == "multimodal"
@@ -1240,14 +1241,19 @@ class ClefFlashStrategy(JointSchemaStrategy):
         prompt = TokensPrompt(
             prompt_token_ids=self.prefix + self._tokens(text),
             multi_modal_data=mm_data,
-            mm_processor_kwargs={"videos_kwargs": {"do_sample_frames": False}},
         )
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
         try:
             engine_input = (
                 await self.context.online_renderer.renderer.process_for_engine_async(
-                    prompt, time.time()
+                    prompt,
+                    time.time(),
+                    MMParams(
+                        mm_processor_kwargs={
+                            "videos_kwargs": {"do_sample_frames": False}
+                        }
+                    ),
                 )
             )
         except ValueError as e:
@@ -1405,13 +1411,18 @@ class D3Strategy(ReadStrategy):
         prompt = TokensPrompt(
             prompt_token_ids=self._tokens(prefix),
             multi_modal_data=mm_data,
-            mm_processor_kwargs={"videos_kwargs": {"do_sample_frames": False}},
         )
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
         renderer = self.context.online_renderer.renderer
         try:
-            engine_input = await renderer.process_for_engine_async(prompt, time.time())
+            engine_input = await renderer.process_for_engine_async(
+                prompt,
+                time.time(),
+                MMParams(
+                    mm_processor_kwargs={"videos_kwargs": {"do_sample_frames": False}}
+                ),
+            )
         except ValueError as e:
             raise StructuredDecisionError(f"media: {e}") from e
         assert engine_input["type"] == "multimodal"

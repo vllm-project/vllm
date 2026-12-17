@@ -126,6 +126,42 @@ def recursively_merge_kwargs(
 
 
 @dataclass(frozen=True, slots=True)
+class MMParams:
+    """Media I/O and processor options for one rendering request."""
+
+    mm_processor_kwargs: dict[str, Any] | None = None
+    media_io_kwargs: dict[str, dict[str, Any]] | None = None
+
+    @classmethod
+    def from_request(cls, request: Any) -> "MMParams":
+        return cls(
+            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
+            media_io_kwargs=getattr(request, "media_io_kwargs", None),
+        )
+
+    @classmethod
+    def split_prompt_extras(
+        cls,
+        prompt_extras: dict[str, Any] | None,
+        mm_params: "MMParams | None" = None,
+    ) -> tuple["MMParams", dict[str, Any]]:
+        """Keep explicit MMParams ahead of legacy prompt extras."""
+        if mm_params is not None and not prompt_extras:
+            return mm_params, {}
+        extras = dict(prompt_extras or {})
+        processor = extras.pop("mm_processor_kwargs", None)
+        media = extras.pop("media_io_kwargs", None)
+        if mm_params is not None:
+            if processor is None and media is None:
+                return mm_params, extras
+            if mm_params.mm_processor_kwargs is not None:
+                processor = mm_params.mm_processor_kwargs
+            if mm_params.media_io_kwargs is not None:
+                media = mm_params.media_io_kwargs
+        return cls(mm_processor_kwargs=processor, media_io_kwargs=media), extras
+
+
+@dataclass(frozen=True, slots=True)
 class ChatParams:
     """Configuration to control how to parse chat messages."""
 

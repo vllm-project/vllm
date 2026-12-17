@@ -21,7 +21,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.renderers import BaseRenderer, ChatParams, merge_kwargs
+from vllm.renderers import BaseRenderer, ChatParams, MMParams, merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ChatTemplateContentFormatOption,
@@ -143,17 +143,8 @@ class OfflineInferenceMixin:
         tok_params = renderer.default_cmpl_tok_params.with_kwargs(
             **(tokenization_kwargs or {})
         )
-        prompt_extras = (
-            None
-            if mm_processor_kwargs is None
-            else {"mm_processor_kwargs": mm_processor_kwargs}
-        )
-
-        return renderer.render_cmpl(
-            parsed_prompts,
-            tok_params,
-            prompt_extras=prompt_extras,
-        )
+        mm_params = MMParams(mm_processor_kwargs=mm_processor_kwargs)
+        return renderer.render_cmpl(parsed_prompts, tok_params, mm_params)
 
     def _preprocess_cmpl_one(
         self,
@@ -208,7 +199,6 @@ class OfflineInferenceMixin:
                     ),
                 ),
             ),
-            mm_processor_kwargs=mm_processor_kwargs,
         )
         # The chat template is responsible for emitting BOS/EOS, so do not let
         # the tokenizer add them again unless the caller asks for it. This
@@ -220,17 +210,9 @@ class OfflineInferenceMixin:
             **(tokenization_kwargs or {}),
         }
         tok_params = renderer.default_chat_tok_params.with_kwargs(**tokenization_kwargs)
-        prompt_extras = (
-            None
-            if mm_processor_kwargs is None
-            else {"mm_processor_kwargs": mm_processor_kwargs}
-        )
-
+        mm_params = MMParams(mm_processor_kwargs=mm_processor_kwargs)
         _, engine_inputs = renderer.render_chat(
-            conversations,
-            chat_params,
-            tok_params,
-            prompt_extras=prompt_extras,
+            conversations, chat_params, tok_params, mm_params
         )
 
         return engine_inputs

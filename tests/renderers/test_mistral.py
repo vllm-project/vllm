@@ -49,6 +49,7 @@ class MockModelConfig:
     skip_tokenizer_init: bool = False
     is_encoder_decoder: bool = False
     is_multimodal_model: bool = False
+    multimodal_config: None = None
     supports_multimodal_inputs: bool = False
     renderer_num_workers: int = 1
 

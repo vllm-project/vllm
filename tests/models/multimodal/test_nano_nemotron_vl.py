@@ -46,6 +46,7 @@ from vllm.multimodal.parse import (
 from vllm.multimodal.processing.context import profiling_media
 from vllm.multimodal.utils import encode_image_url
 from vllm.platforms import current_platform
+from vllm.renderers.types import MultiModalPreprocessingConfig
 from vllm.transformers_utils.processors import nano_nemotron_vl as nemotron_processors
 from vllm.transformers_utils.processors.nano_nemotron_vl import (
     DynamicResolutionImageTiler,
@@ -57,6 +58,11 @@ from vllm.transformers_utils.processors.nano_nemotron_vl import (
 # FusedMMInputNorm runs a Triton kernel on GPU platforms, so its inputs must
 # live on the platform's device.
 _DEVICE = torch.device(current_platform.device_type)
+
+
+def _processor_kwargs(device_normalize: bool) -> dict[str, object]:
+    mm_config = MultiModalConfig(mm_device_do_normalize=device_normalize)
+    return MultiModalPreprocessingConfig(mm_config).resolve_mm_processor_kwargs({})
 
 
 @pytest.mark.parametrize("do_cpu_normalize", [True, False])
@@ -163,9 +169,7 @@ def test_nemotron_processor_defers_normalization_to_device(
         "max_model_len": 1024,
     }
     cpu_processor = NanoNemotronVLProcessor(**common_kwargs)
-    device_kwargs = MultiModalConfig(
-        mm_device_do_normalize=True
-    ).merge_mm_processor_kwargs({})
+    device_kwargs = _processor_kwargs(True)
     device_processor = NanoNemotronVLProcessor(**common_kwargs, **device_kwargs)
 
     pixels = np.random.default_rng(0).integers(0, 256, (4, 19, 23, 3), dtype=np.uint8)
@@ -591,9 +595,7 @@ def test_nemotron_device_resize_is_opt_in(
     monkeypatch.setattr(
         nemotron_processors, "_cvcuda_available", lambda: cvcuda_available
     )
-    kwargs = MultiModalConfig(
-        mm_device_do_normalize=device_normalize
-    ).merge_mm_processor_kwargs({})
+    kwargs = _processor_kwargs(device_normalize)
     if device_resize is not None:
         kwargs["device_resize"] = device_resize
     if isinstance(expected, str):
@@ -667,9 +669,7 @@ def test_nemotron_processor_device_resize_sends_source_pixels(
     modality: str, monkeypatch: pytest.MonkeyPatch, default_vllm_config
 ):
     monkeypatch.setattr(nemotron_processors, "_cvcuda_available", lambda: True)
-    device_kwargs = MultiModalConfig(
-        mm_device_do_normalize=True
-    ).merge_mm_processor_kwargs({})
+    device_kwargs = _processor_kwargs(True)
     sources = _sources(modality)
     text, inputs = _preprocess(
         _make_processor(**device_kwargs, device_resize=False), modality, sources
@@ -711,9 +711,7 @@ def test_nemotron_device_resize_profiles_a_real_video_resize(
     monkeypatch: pytest.MonkeyPatch, default_vllm_config
 ):
     monkeypatch.setattr(nemotron_processors, "_cvcuda_available", lambda: True)
-    device_kwargs = MultiModalConfig(
-        mm_device_do_normalize=True
-    ).merge_mm_processor_kwargs({})
+    device_kwargs = _processor_kwargs(True)
     results = {}
     for device_resize in (False, True):
         processor = _make_processor(**device_kwargs, device_resize=device_resize)
@@ -755,9 +753,7 @@ def test_nemotron_device_resize_rounds_fp32_resize_once(
     modality: str, default_vllm_config
 ):
     pytest.importorskip("cvcuda")
-    device_kwargs = MultiModalConfig(
-        mm_device_do_normalize=True
-    ).merge_mm_processor_kwargs({})
+    device_kwargs = _processor_kwargs(True)
     sources = _sources(modality)
     _, raw_inputs = _preprocess(
         _make_processor(**device_kwargs, device_resize=True), modality, sources

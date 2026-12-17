@@ -7,9 +7,8 @@ arguments each passes to `BaseRenderer.render_chat_async` (via shared
 `OnlineRenderer.preprocess_chat`):
 
   - conversation messages
-  - ChatParams fields that affect the HF template / media path
-    (template, content format, template kwargs including tools,
-     media_io_kwargs, mm_processor_kwargs)
+  - ChatParams fields for the template, content format, and template kwargs
+  - MMParams for media I/O and processor overrides
 
 `TokenizeParams`, `prompt_extras`, Harmony / GPT-OSS, prefill / continue,
 prompt cache salt, and truncation are out of scope for this file.
@@ -30,10 +29,10 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.openai.responses.serving import OpenAIServingResponses
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.inputs import tokens_input
-from vllm.renderers import BaseRenderer
+from vllm.renderers import BaseRenderer, MMParams
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import ChatParams
-from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
+from vllm.renderers.types import ChatTemplateConfig, MultiModalPreprocessingConfig
 
 _MODEL = "test-model"
 _USER = [{"role": "user", "content": "Hello"}]
@@ -105,6 +104,7 @@ class CapturedRenderInputs:
 
     messages: list[Any]
     chat_params: ChatParams
+    mm_params: MMParams
 
 
 class RenderCapture:
@@ -120,14 +120,17 @@ class RenderCapture:
             conversations,
             chat_params,
             tok_params=None,
+            mm_params=None,
             *,
             prompt_extras=None,
             skip_mm_cache=False,
         ):
             assert len(conversations) == 1
+            assert mm_params is not None
             self.captured = CapturedRenderInputs(
                 messages=list(conversations[0]),
                 chat_params=chat_params,
+                mm_params=mm_params,
             )
             return [list(conversations[0])], [
                 tokens_input(prompt_token_ids=[0]),
@@ -189,8 +192,10 @@ async def _assert_parity(
         chat_params.chat_template_content_format
         == responses_params.chat_template_content_format
     )
-    assert chat_params.media_io_kwargs == responses_params.media_io_kwargs
-    assert chat_params.mm_processor_kwargs == responses_params.mm_processor_kwargs
+    assert chat.mm_params == responses.mm_params == MMParams(
+        mm_processor_kwargs=chat_req.mm_processor_kwargs,
+        media_io_kwargs=chat_req.media_io_kwargs,
+    )
     assert dict(chat_params.chat_template_kwargs) == dict(
         responses_params.chat_template_kwargs
     )
@@ -232,7 +237,9 @@ def online_renderer(model_config: MockModelConfig, request) -> OnlineRenderer:
         is_mistral_tokenizer=False,
         tokenizer=MagicMock(),
         chat_template_config=ChatTemplateConfig(),
-        mm_request_policy=MultiModalRequestPolicy(trust_request_mm_kwargs=True),
+        mm_preprocessing_config=MultiModalPreprocessingConfig(
+            mm_config=model_config.multimodal_config, trust_request_mm_kwargs=True
+        ),
     )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
 

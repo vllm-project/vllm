@@ -1,19 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from vllm.exceptions import VLLMValidationError
+from vllm.logger import init_logger
+from vllm.multimodal.media.connector import merge_media_io_kwargs
+from vllm.renderers.mm_processor_kwargs import _merge_mm_processor_kwargs
 from vllm.renderers.params import (
     ChatParams,
+    MMParams,
     map_reasoning_effort,
     validate_reasoning_effort_map,
 )
 
 if TYPE_CHECKING:
+    from vllm.config.multimodal import MultiModalConfig
     from vllm.renderers.chat_utils.types import ChatTemplateContentFormatOption
+
+logger = init_logger(__name__)
 
 
 class LiteralChatTemplate(str):
@@ -121,19 +129,73 @@ class ChatTemplateConfig:
 
 
 @dataclass(slots=True)
-class MultiModalRequestPolicy:
-    trust_request_mm_kwargs: bool = False
+class MultiModalPreprocessingConfig:
+    """Renderer trust policy and a shared source of model preprocessing defaults."""
 
-    def validate(
+    mm_config: "MultiModalConfig | None"
+    trust_request_mm_kwargs: bool = False
+    # The render fingerprint records CLI values before model-specific defaults.
+    raw_mm_processor_kwargs: dict[str, Any] | None = None
+    raw_media_io_kwargs: dict[str, dict[str, Any]] | None = None
+
+    @property
+    def media_io_kwargs(self) -> dict[str, dict[str, Any]] | None:
+        return self.mm_config.media_io_kwargs if self.mm_config else None
+
+    @property
+    def mm_processor_kwargs(self) -> dict[str, object] | None:
+        return self.mm_config.mm_processor_kwargs if self.mm_config else None
+
+    def resolve_mm_processor_kwargs(
+        self, overrides: Mapping[str, object] | None
+    ) -> dict[str, object]:
+        if self.mm_config is None:
+            return dict(overrides or {})
+        overrides = overrides or {}
+        merged = _merge_mm_processor_kwargs(
+            self.mm_processor_kwargs or {},
+            overrides,
+        )
+        if self.mm_config.mm_device_do_normalize:
+            # The model expects raw pixels and normalises on device;
+            # overriding these per request would silently double-normalise.
+            for key in ("do_normalize", "do_rescale"):
+                if overrides.get(key):
+                    logger.warning_once(
+                        "mm_device_do_normalize is enabled; ignoring "
+                        "per-request mm_processor_kwargs[%r].",
+                        key,
+                    )
+                merged[key] = False
+        return merged
+
+    def resolve_media_io_kwargs(
+        self, overrides: dict[str, dict[str, Any]] | None
+    ) -> dict[str, dict[str, Any]] | None:
+        return merge_media_io_kwargs(self.media_io_kwargs, overrides)
+
+    def resolve_chat_params(
         self,
-        *,
-        mm_processor_kwargs: dict[str, Any] | None,
-        media_io_kwargs: dict[str, dict[str, Any]] | None,
-    ) -> None:
+        params: ChatParams,
+        mm_params: MMParams,
+    ) -> ChatParams:
+        media = params.media_io_kwargs
+        if self.media_io_kwargs:
+            media = self.resolve_media_io_kwargs(media)
+        if mm_params.media_io_kwargs:
+            media = merge_media_io_kwargs(media, mm_params.media_io_kwargs)
+        processor = params.mm_processor_kwargs
+        if processor is None:
+            processor = mm_params.mm_processor_kwargs
+        if media is params.media_io_kwargs and processor is params.mm_processor_kwargs:
+            return params
+        return replace(params, media_io_kwargs=media, mm_processor_kwargs=processor)
+
+    def validate(self, mm_params: MMParams) -> None:
         if self.trust_request_mm_kwargs:
             return
 
-        if mm_processor_kwargs:
+        if mm_params.mm_processor_kwargs:
             raise VLLMValidationError(
                 "Per-request mm_processor_kwargs are disabled by default because "
                 "they can change multimodal preprocessing resource usage. Start "
@@ -141,7 +203,7 @@ class MultiModalRequestPolicy:
                 "are trusted.",
                 parameter="mm_processor_kwargs",
             )
-        if media_io_kwargs:
+        if mm_params.media_io_kwargs:
             raise VLLMValidationError(
                 "Per-request media_io_kwargs are disabled by default because "
                 "they can change multimodal media loading resource usage. Start "

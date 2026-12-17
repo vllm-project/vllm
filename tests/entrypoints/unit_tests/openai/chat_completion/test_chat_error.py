@@ -21,9 +21,10 @@ from vllm.entrypoints.scale_out.render.serving import ServingRender
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.renderers import MMParams
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.renderers.types import MultiModalRequestPolicy
+from vllm.renderers.types import MultiModalPreprocessingConfig
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.v1.engine.async_llm import AsyncLLM
 
@@ -618,12 +619,17 @@ async def test_online_renderer_rejects_media_io_kwargs_by_default(mm_policy_rend
 
 
 def test_trust_request_mm_kwargs_opt_in_allows_overrides(mm_policy_renderer):
-    mm_policy_renderer.set_mm_request_policy(
-        MultiModalRequestPolicy(trust_request_mm_kwargs=True)
+    mm_policy_renderer.set_mm_preprocessing_config(
+        MultiModalPreprocessingConfig(
+            mm_config=mm_policy_renderer.model_config.multimodal_config,
+            trust_request_mm_kwargs=True,
+        )
     )
     mm_policy_renderer.validate_request_mm_kwargs(
-        mm_processor_kwargs={"use_audio_in_video": True},
-        media_io_kwargs={"video": {"num_frames": 4}},
+        MMParams(
+            mm_processor_kwargs={"use_audio_in_video": True},
+            media_io_kwargs={"video": {"num_frames": 4}},
+        )
     )
 
 

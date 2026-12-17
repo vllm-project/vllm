@@ -111,131 +111,6 @@ def get_video_frame_dimensions(video: Any) -> tuple[int, int, int]:
     return height, width, max(channels, 3)
 
 
-# HuggingFace processors accept a shared flat namespace in addition to the
-# nested processor kwarg scopes ``text_kwargs`` / ``images_kwargs`` /
-# ``videos_kwargs`` / ``audio_kwargs``. vLLM recognizes these scopes when
-# resolving ``mm_processor_kwargs``.
-_HF_PROCESSOR_KWARG_SCOPES = (
-    "text_kwargs",
-    "images_kwargs",
-    "videos_kwargs",
-    "audio_kwargs",
-)
-
-
-def _merge_scoped_mm_processor_value(
-    flat_value: object,
-    scoped_value: object,
-) -> object:
-    """Merge a flat value with an existing, more specific scoped value.
-
-    Mappings are merged recursively; otherwise the scoped value replaces the
-    flat value.
-    """
-    if isinstance(flat_value, Mapping) and isinstance(scoped_value, Mapping):
-        # Merge recursively so scoped leaves override matching flat leaves
-        # without dropping unrelated flat entries.
-        merged = dict(flat_value)
-        for key, value in scoped_value.items():
-            if key in merged:
-                merged[key] = _merge_scoped_mm_processor_value(merged[key], value)
-            else:
-                merged[key] = value
-        return merged
-    return scoped_value
-
-
-def _resolve_mm_processor_kwargs(
-    kwargs: Mapping[str, object],
-    supported_mm_processor_kwargs: Mapping[str, set[str]] | None = None,
-) -> dict[str, object]:
-    """Resolve flat processor kwargs into HuggingFace processor kwarg scopes.
-
-    With `supported_mm_processor_kwargs`, each scope lists the flat keys it
-    supports. Matching flat keys are routed to every scope that supports them,
-    existing scoped values take precedence, and keys not supported by any scope
-    remain flat.
-
-    Without `supported_mm_processor_kwargs`, flat keys already represented in
-    at least one existing mapping-valued scope are removed from the shared flat
-    namespace; all other flat keys are left unchanged because there is no
-    information to determine which scopes should receive them.
-    """
-    resolved = dict(kwargs)
-
-    # Without ``supported_mm_processor_kwargs``, remove flat entries already
-    # represented in at least one existing mapping-valued scope. There is no
-    # information to route the remaining flat entries.
-    if supported_mm_processor_kwargs is None:
-        # Collect all keys represented in existing mapping-valued scopes.
-        # Non-mapping scope values do not contain scoped kwargs and are left
-        # untouched.
-        represented_scoped_keys: set[str] = set()
-        for scoped_key in _HF_PROCESSOR_KWARG_SCOPES:
-            scoped_kwargs = resolved.get(scoped_key)
-            if isinstance(scoped_kwargs, Mapping):
-                represented_scoped_keys.update(scoped_kwargs)
-
-        # Remove flat entries for keys already represented in a scope.
-        for key in represented_scoped_keys:
-            if key not in _HF_PROCESSOR_KWARG_SCOPES:
-                resolved.pop(key, None)
-        return resolved
-
-    # With ``supported_mm_processor_kwargs``, collect the flat kwargs before
-    # routing each one to the processor kwarg scopes that support it.
-    flat_kwargs = {
-        key: value
-        for key, value in resolved.items()
-        if key not in _HF_PROCESSOR_KWARG_SCOPES
-    }
-
-    for key, flat_value in flat_kwargs.items():
-        # Find every processor kwarg scope that supports this flat key. If none
-        # supports it, keep the key in the shared flat namespace.
-        supported_scopes = [
-            scoped_key
-            for scoped_key in _HF_PROCESSOR_KWARG_SCOPES
-            if key in supported_mm_processor_kwargs.get(scoped_key, set())
-        ]
-        if not supported_scopes:
-            continue
-
-        # Add the flat value to each supported destination scope.
-        for scoped_key in supported_scopes:
-            # Start from a copy of the existing scoped kwargs, or an empty scope
-            # if absent.
-            if scoped_key in resolved:
-                scoped_kwargs = resolved[scoped_key]
-                # A scope must be a mapping before keys can be added to it. Do
-                # not replace an explicit non-mapping value.
-                if not isinstance(scoped_kwargs, Mapping):
-                    raise TypeError(f"`{scoped_key}` must be a mapping")
-                scoped_kwargs = dict(scoped_kwargs)
-            else:
-                scoped_kwargs = {}
-
-            # Add the flat value to this scope. Existing scoped values take
-            # precedence.
-            if key in scoped_kwargs:
-                scoped_kwargs[key] = _merge_scoped_mm_processor_value(
-                    flat_value, scoped_kwargs[key]
-                )
-            else:
-                # Assign the flat value to this scope. For mappings, assign a
-                # copy so the same mapping object is not shared between the flat
-                # value and multiple scopes.
-                scoped_kwargs[key] = (
-                    dict(flat_value) if isinstance(flat_value, Mapping) else flat_value
-                )
-            resolved[scoped_key] = scoped_kwargs
-
-        # After routing to every destination, remove the flat copy.
-        resolved.pop(key)
-
-    return resolved
-
-
 @dataclass(slots=True)
 class TimingContext:
     """Helper class to record execution times during multi-modal processing."""
@@ -461,8 +336,13 @@ class InputProcessingContext:
         flat namespace; all other flat keys are left unchanged because there is
         no information to determine which scopes should receive them.
         """
-        mm_config = self.model_config.get_multimodal_config()
-        merged = mm_config.merge_mm_processor_kwargs(kwargs)
+        from vllm.renderers.mm_processor_kwargs import _resolve_mm_processor_kwargs
+        from vllm.renderers.types import MultiModalPreprocessingConfig
+
+        preprocessing = MultiModalPreprocessingConfig(
+            self.model_config.get_multimodal_config()
+        )
+        merged = preprocessing.resolve_mm_processor_kwargs(kwargs)
         return _resolve_mm_processor_kwargs(
             merged,
             supported_mm_processor_kwargs=supported_mm_processor_kwargs,
@@ -648,13 +528,15 @@ class BaseProcessingInfo:
         self,
         mm_kwargs: Mapping[str, object],
     ) -> dict[str, Any]:
-        merged: dict[str, Any] = _resolve_mm_processor_kwargs(
+        from vllm.renderers.mm_processor_kwargs import (
+            _get_effective_mm_processor_kwargs,
+        )
+
+        return _get_effective_mm_processor_kwargs(
             self.ctx.get_merged_mm_kwargs(mm_kwargs),
             supported_mm_processor_kwargs=self.supported_mm_processor_kwargs,
+            mm_processor_defaults=self.mm_processor_defaults,
         )
-        for scope, defaults in self.mm_processor_defaults.items():
-            merged[scope] = {**defaults, **merged.get(scope, {})}
-        return merged
 
     def get_default_tok_params(self) -> TokenizeParams:
         """Construct the default parameters for tokenization."""

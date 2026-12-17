@@ -1,49 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import numpy as np
 import pytest
-from transformers import GPT2Config
 
-from vllm.config import ModelConfig, VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.params import ChatParams
-from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
-
-# ============================================================================
-# Renderer construction
-# ============================================================================
-
-
-@pytest.fixture
-def make_renderer(tmp_path: Path) -> Iterator[Callable[..., HfRenderer]]:
-    """Factory for a tokenizer-less `HfRenderer` on a synthetic GPT2 config."""
-    GPT2Config(architectures=["GPT2LMHeadModel"]).save_pretrained(tmp_path)
-    created: list[HfRenderer] = []
-
-    def _factory(
-        *,
-        chat_template_config: ChatTemplateConfig | None = None,
-        mm_request_policy: MultiModalRequestPolicy | None = None,
-    ) -> HfRenderer:
-        model_config = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
-        renderer = HfRenderer(VllmConfig(model_config=model_config), tokenizer=None)
-        if chat_template_config is not None:
-            renderer.set_chat_template_config(chat_template_config)
-        if mm_request_policy is not None:
-            renderer.set_mm_request_policy(mm_request_policy)
-        created.append(renderer)
-        return renderer
-
-    yield _factory
-    for renderer in created:
-        renderer.shutdown()
-
+from vllm.renderers.types import ChatTemplateConfig
 
 # ============================================================================
 # Small helpers
@@ -60,7 +27,6 @@ def _make_chat_params(
     chat_template_content_format: str = "auto",
     chat_template_kwargs: dict | None = None,
     reasoning_effort: str | None = None,
-    mm_processor_kwargs: dict | None = None,
 ) -> ChatParams:
     return ChatParams(
         chat_template=chat_template,
@@ -69,7 +35,6 @@ def _make_chat_params(
             chat_template_kwargs if chat_template_kwargs is not None else {}
         ),
         reasoning_effort=reasoning_effort,
-        mm_processor_kwargs=mm_processor_kwargs,
     )
 
 
@@ -84,18 +49,6 @@ def _call_validate_chat_template(
         request_chat_template,
         chat_template_kwargs,
         template_config=template_config,
-    )
-
-
-def _call_validate_request_mm_kwargs(
-    renderer: HfRenderer,
-    *,
-    mm_processor_kwargs: dict | None = None,
-    media_io_kwargs: dict | None = None,
-) -> None:
-    renderer.validate_request_mm_kwargs(
-        mm_processor_kwargs=mm_processor_kwargs,
-        media_io_kwargs=media_io_kwargs,
     )
 
 
@@ -275,51 +228,6 @@ class TestValidateChatTemplateOverrideConfig:
 
 
 # ============================================================================
-# validate_request_mm_kwargs
-# ============================================================================
-
-
-class TestValidateRequestMMKwargsUntrusted:
-    """Without trust, either override must be rejected (fail closed)."""
-
-    def test_mm_processor_kwargs_raises(self, make_renderer) -> None:
-        renderer = make_renderer()
-        with pytest.raises(VLLMValidationError, match="mm_processor_kwargs"):
-            _call_validate_request_mm_kwargs(renderer, mm_processor_kwargs={"x": 1})
-
-    def test_media_io_kwargs_raises(self, make_renderer) -> None:
-        renderer = make_renderer()
-        with pytest.raises(VLLMValidationError, match="media_io_kwargs"):
-            _call_validate_request_mm_kwargs(
-                renderer, media_io_kwargs={"image": {"x": 1}}
-            )
-
-    def test_mm_processor_kwargs_checked_first(self, make_renderer) -> None:
-        renderer = make_renderer()
-        with pytest.raises(VLLMValidationError, match="mm_processor_kwargs"):
-            _call_validate_request_mm_kwargs(
-                renderer,
-                mm_processor_kwargs={"a": 1},
-                media_io_kwargs={"image": {"b": 2}},
-            )
-
-
-class TestValidateRequestMMKwargsEmpty:
-    """`None` / empty payloads are not overrides and skip the trust gate."""
-
-    def test_empty_payload_accepted_without_trust(self, make_renderer) -> None:
-        renderer = make_renderer()
-        _call_validate_request_mm_kwargs(
-            renderer, mm_processor_kwargs=None, media_io_kwargs=None
-        )
-        _call_validate_request_mm_kwargs(
-            renderer, mm_processor_kwargs={}, media_io_kwargs={}
-        )
-        with pytest.raises(VLLMValidationError):
-            _call_validate_request_mm_kwargs(renderer, mm_processor_kwargs={"x": 1})
-
-
-# ============================================================================
 # validate_request_chat_template_kwargs
 # ============================================================================
 
@@ -488,24 +396,3 @@ class TestResolveChatParamsTemplateKwargs:
             ),
         )
         assert resolved.chat_template_kwargs == {}
-
-
-class TestResolveChatParamsMMProcessorKwargs:
-    """`mm_processor_kwargs` is forwarded to `ChatParams.with_defaults`."""
-
-    def test_mm_processor_kwargs_forwarded_when_unset(self, make_renderer) -> None:
-        renderer = make_renderer()
-        resolved = _call_resolve(
-            renderer, _make_chat_params(), mm_processor_kwargs={"foo": 1}
-        )
-        assert resolved.mm_processor_kwargs == {"foo": 1}
-
-    def test_mm_processor_kwargs_explicit_not_clobbered(self, make_renderer) -> None:
-        renderer = make_renderer()
-        resolved = _call_resolve(
-            renderer,
-            _make_chat_params(mm_processor_kwargs={"bar": 2}),
-            mm_processor_kwargs={"foo": 1},
-        )
-        assert resolved.mm_processor_kwargs is not None
-        assert resolved.mm_processor_kwargs.get("bar") == 2
