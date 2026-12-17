@@ -1496,6 +1496,7 @@ mod tests {
             PreProcessorConfig::default(),
             PreProcessorConfig::default(),
             HashMap::new(),
+            &Default::default(),
             &registry,
         )
         .unwrap()
@@ -1511,18 +1512,23 @@ mod tests {
                 2.0,
             ))
         };
-        let prepared = info
-            .prepare_videos(
-                vec![clip(2, "two"), clip(5, "five")],
-                vec![None, None],
-                ModelDtype::Float32,
-                None,
-            )
-            .await
-            .unwrap();
+        let support = info.video.as_ref().unwrap();
+        let mut items = Vec::new();
+        for (frames, hash) in [(2usize, "two"), (5, "five")] {
+            let (_, item) = info
+                .preprocess_video_item(
+                    support,
+                    clip(frames, hash),
+                    format!("content:{hash}"),
+                    ModelDtype::Float32,
+                )
+                .await
+                .unwrap();
+            items.push(item);
+        }
 
-        assert_eq!(prepared.items.len(), 2);
-        for (item, (frames, stamps)) in prepared.items.iter().zip([
+        assert_eq!(items.len(), 2);
+        for (item, (frames, stamps)) in items.iter().zip([
             (2usize, &[0.0_f32, 0.5][..]),
             (5, &[0.0, 0.5, 1.0, 1.5, 2.0][..]),
         ]) {

@@ -6,7 +6,7 @@ meta:
   provider: "Amazon FMR"
   description: "1.1T-parameter MoE (55B active): 256 non-gated ReLU² experts (top-8) + one shared expert with per-expert output RMSNorm, GQA attention with sliding window on 3 of every 4 layers, and a separately released DSpark draft."
   date_added: 2026-12-01
-  date_updated: 2026-12-03
+  date_updated: 2026-12-15
   tasks:
     - text
   performance_headline: "~200 output tok/s/GPU at 100 tok/s/user (1K in / 1K out) with DSpark on two 4-GPU GB300 trays (DP2 x TP4)"
@@ -65,7 +65,7 @@ features:
       mi350x: &rocm_dspark
         args:
           - "--speculative-config"
-          - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":6,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+          - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":8,"attention_backend":"ROCM_AITER_FA","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
       mi355x: *rocm_dspark
 
 opt_in_features: []
@@ -153,13 +153,21 @@ variants:
 compatible_strategies:
   - single_node_tep
   - single_node_dep
+  - multi_node_tep
   - multi_node_dep
+  - pd_cluster
 
 strategy_hardware:
   single_node_dep:
     mi350x: supported
     mi355x: supported
+  multi_node_tep:
+    mi350x: unsupported
+    mi355x: unsupported
   multi_node_dep:
+    mi350x: unsupported
+    mi355x: unsupported
+  pd_cluster:
     mi350x: unsupported
     mi355x: unsupported
 
@@ -201,7 +209,6 @@ presets:
     json_args:
       --attention-config: { disable_flashinfer_q_quantization: true, use_trtllm_attention: true, flashinfer_balanced_decode: true, flash_attn_balanced_decode: true }
     env: &blackwell_env
-      VLLM_USE_RUST_FRONTEND: "1"
       VLLM_ENGINE_READY_TIMEOUT_S: "1800"
       VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS: "2048"
       VLLM_ENABLE_GEMM_RS: "1"
@@ -295,6 +302,387 @@ presets:
     env: *gb300_env
     runbook: |
       The engine, router setup and session keys of `gb300_dep2_tp4` on four trays (16 GPUs): one API server per tray, vllm-router `--policy sticky_least_loaded` in front of the four tray endpoints.
+  gb300_agentx_c1:
+    label: "AgentX TP8/EP8, concurrency 1 (2 trays)"
+    hardware: gb300
+    strategy: multi_node_tep
+    variants: [default]
+    workload: "Agentic (InferenceX AgentX)"
+    description: "Concurrency 1 on two 4-GPU GB300 trays: one aggregated TP8/EP8 engine with Ergo's latency-specialized decode, FP8 global KV (BF16 sliding-window KV), block size 128, and the DSpark draft (8 tokens) behind vllm-router."
+    source: { label: "InferenceX #5617", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5617", key: "ergo-fp4-gb300-vllm-agentic-dspark", revision: "7f0e041b5217c954957ed6354c71abe19bd774da" }
+    image: &ergo_gb300_agentx_image
+      vllm: "vllm/vllm-openai:ergo-agentx-arm64-cu130-7db3c47@sha256:eb576fce03c939d89365765127bfe5f4e2d924ebf002fa61f6f788ba0658ad78"
+    select:
+      nodes: 2
+      frontend: rust
+      features: { tool_calling: true, reasoning: true, spec_decoding: true }
+    args:
+      - "--trust-remote-code"
+      - "--enable-prompt-tokens-details"
+      - "--attention-backend"
+      - "FLASHINFER"
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--kv-cache-dtype-skip-layers"
+      - "sliding_window"
+      # The lane's value: the KV pool the point was measured with depends on it.
+      - "--gpu-memory-utilization"
+      - "0.92"
+      - "--block-size"
+      - "128"
+      # Ergo's latency-specialized decode loop; batches above its specialized rows run the stock forward.
+      - "--additional-config"
+      - '{"decode_backend":"latency_specialized"}'
+      - "--enable-batch-sharded-sampling"
+      - "--max-num-batched-tokens"
+      - "8192"
+      - "--max-num-seqs"
+      - "64"
+    json_args:
+      --attention-config: &ergo_agentx_attention { disable_flashinfer_q_quantization: true, use_trtllm_attention: true }
+      --speculative-config: &ergo_agentx_spec { revision: "dd6ea892381880c614a3b6167efb37ebd6dc781f" }
+    env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+      VLLM_ERGO_FUSED_BOUNDARY: "1"
+      VLLM_ERGO_FUSED_BOUNDARY_TMAX: "2048"
+      VLLM_TOPP_SMALL: "1"
+      NCCL_CUMEM_ENABLE: "1"
+      NCCL_MNNVL_ENABLE: "1"
+      # Pooled router connections idle past the 5 s default during warmup.
+      VLLM_HTTP_TIMEOUT_KEEP_ALIVE: "900"
+    points:
+      c1:
+        label: "1"
+        concurrency: 1
+        description: "One aggregated TP8/EP8 engine across two GB300 trays (8 GPUs)."
+    runbook: |
+      The concurrency-1 point of the GB300 AgentX aggregated lane in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (`ergo-fp4-gb300-vllm-agentic-dspark`, [SemiAnalysisAI/InferenceX#5617](https://github.com/SemiAnalysisAI/InferenceX/pull/5617)): one TP8/EP8 engine across two 4-GPU GB300 trays (8 GPUs) behind `vllm-router`. The lane ran the image digest the preset pins (vLLM `0.1.dev27250+g7db3c47c8`); the preset has been measured only on that build.
+
+      **Serving config.**
+      - **Latency-specialized decode:** `--additional-config '{"decode_backend":"latency_specialized"}'` runs pure decode steps on Ergo's specialized low-latency path (batches above its specialized row cap fall back to the stock forward). `VLLM_ERGO_FUSED_BOUNDARY=1` with `VLLM_ERGO_FUSED_BOUNDARY_TMAX=2048` enables the fused layer-boundary kernels up to 2048 tokens, and `VLLM_TOPP_SMALL=1` enables the small-batch top-p path.
+      - **Attention and KV cache:** FlashInfer with trtllm-gen decode and BF16 queries (`--attention-config '{"disable_flashinfer_q_quantization":true,"use_trtllm_attention":true}'`), FP8 KV on the 16 global-attention layers and BF16 KV on the 48 sliding-window layers (`--kv-cache-dtype fp8 --kv-cache-dtype-skip-layers sliding_window`), `--block-size 128` and `--gpu-memory-utilization 0.92`.
+      - **Spec decoding and sampling:** native BF16 `Amazon-FMR/Ergo-dspark` at revision `dd6ea892` (8 draft tokens, `FLASH_ATTN` draft attention, probabilistic drafting, lossless block verification, `--draft-kv-pool`), `--enable-batch-sharded-sampling`, `--max-num-batched-tokens 8192` and `--max-num-seqs 64`.
+      - **Collectives and timeouts:** `NCCL_CUMEM_ENABLE=1`, `NCCL_MNNVL_ENABLE=1`, `VLLM_ENGINE_READY_TIMEOUT_S=7200` and `VLLM_HTTP_TIMEOUT_KEEP_ALIVE=900` (so pooled router connections do not time out during warmup).
+
+      `--additional-config '{"decode_backend":"latency_specialized"}'`, `VLLM_ERGO_FUSED_BOUNDARY*` and `VLLM_TOPP_SMALL` exist only in the image the preset pins, not in vLLM main.
+
+      ### Router
+
+      Start `vllm-router==0.1.17` in front of the head tray's engine (set the engine `--port` to `8100` if the router binds `:8000` on the same host):
+
+      ```bash
+      pip install vllm-router==0.1.17
+      vllm-router \
+        --worker-urls http://<head-tray-ip>:8100 \
+        --host 0.0.0.0 --port 8000 \
+        --policy sticky_least_loaded \
+        --request-timeout-secs 14400 --disable-retries \
+        --prometheus-host 127.0.0.1 --prometheus-port 18000
+      ```
+
+      Send an `X-Session-ID` header per conversation or agent trajectory.
+
+      ### Benchmark-only settings left out
+
+      The lane also passes `--served-model-name Amazon-FMR/Ergo` (equal to the model ID) and `--disable-uvicorn-access-log`, and sets `PYTHONUNBUFFERED=1`. Its job settings (model cache path, health-check polling and benchmark-client environment) are not server settings.
+
+      ### Throughput measurement only (synthetic acceptance)
+
+      To measure throughput the AgentX way, replace block verification with synthetic acceptance at InferenceX's Ergo DSpark golden acceptance length for 8 draft tokens, `4.28`. Only `--speculative-config` changes:
+
+      ```bash
+      --speculative-config '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":8,"attention_backend":"FLASH_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"synthetic","synthetic_acceptance_length":4.28}'
+      ```
+
+      Synthetic acceptance skips real verification. Never use it to serve users or to evaluate accuracy.
+  gb300_agentx_pd:
+    label: "AgentX PD (Dynamo + NIXL + Mooncake DRAM)"
+    hardware: gb300
+    strategy: pd_cluster
+    variants: [default]
+    workload: "Agentic (InferenceX AgentX)"
+    description: "Concurrency 32 to 384 on 12 to 32 GB300 GPUs: disaggregated TP8/EP8 prefill (TP4/EP4 at c48) on DeepGEMM MegaMoE and TP8/EP8 decode with Ergo KVB decode and fused boundary/router-up kernels, served behind Dynamo 1.7.1 with NIXL P/D transfer and an embedded Mooncake 0.3.14 host-DRAM KV store."
+    source: { label: "InferenceX #5617", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5617", key: "ergo-fp4-gb300-vllm-agentic-dspark-disagg", revision: "7f0e041b5217c954957ed6354c71abe19bd774da" }
+    image:
+      vllm: "vllm/vllm-openai:ergo-agentx-arm64-cu130-7db3c47@sha256:eb576fce03c939d89365765127bfe5f4e2d924ebf002fa61f6f788ba0658ad78"
+      dynamo: "1.7.1"
+      pip: ["ai-dynamo-runtime==1.7.1", "ai-dynamo==1.7.1"]
+    select:
+      pd_router: dynamo
+      frontend: rust
+      # Dynamo 1.5's parser map in the builder has no "ergo" entry; the lane runs
+      # vllm serve with Ergo's Rust-frontend parsers behind a dynamo.vllm sidecar
+      # (see the runbook).
+      features: { tool_calling: false, reasoning: false, spec_decoding: true }
+      kv_offload: kv_store_distributed_mooncake
+    args:
+      - "--trust-remote-code"
+      - "--enable-prompt-tokens-details"
+      - "--attention-backend"
+      - "FLASHINFER"
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--kv-cache-dtype-skip-layers"
+      - "sliding_window"
+      - "--no-enable-flashinfer-autotune"
+      # The lane's value: the KV pool the points were measured with depends on it.
+      - "--gpu-memory-utilization"
+      - "0.92"
+      - "--block-size"
+      - "64"
+      - "--prefix-match-unit"
+      - "32"
+      - "--stream-interval"
+      - "1"
+    env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+      VLLM_ENABLE_GEMM_RS: "1"
+      # Empty keeps expandable segments off.
+      PYTORCH_CUDA_ALLOC_CONF: ""
+      NCCL_CUMEM_ENABLE: "1"
+      NCCL_MNNVL_ENABLE: "1"
+      NCCL_NVLS_ENABLE: "1"
+      NCCL_P2P_LEVEL: "NVL"
+      NCCL_NET_PLUGIN: "none"
+      VLLM_USE_NCCL_SYMM_MEM: "0"
+      WITH_NVIDIA_PEERMEM: "0"
+      UCX_TLS: "rc,cuda_copy,cuda_ipc,tcp"
+      UCX_TCP_AF_PRIO: "inet"
+      UCX_MEMTYPE_CACHE: "n"
+      UCX_MEMTYPE_REG_WHOLE: "n"
+      UCX_RCACHE_MAX_UNRELEASED: "1024"
+      VLLM_MOONCAKE_LOAD_RECV_THREADS: "4"
+      MC_SLICE_SIZE: "1048576"
+      MC_MAX_MR_SIZE: "4294967296"
+      MC_ENABLE_DEST_DEVICE_AFFINITY: "1"
+      # Lookups lease only the store keys a hit loads.
+      VLLM_MOONCAKE_STORE_SELECTIVE_LEASE: "1"
+      DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT: "1024"
+      DYN_BACKEND_ADMISSION_ENGINE_REQUEST_WAITING_LIMIT: "1024"
+      DYN_TCP_CONNECT_TIMEOUT: "120"
+      DYN_EVENT_PLANE: "zmq"
+      VLLM_HTTP_TIMEOUT_KEEP_ALIVE: "600"
+    json_args:
+      --attention-config: *ergo_agentx_attention
+      --speculative-config: *ergo_agentx_spec
+      --kv-transfer-config:
+        kv_load_failure_policy: recompute
+        NixlConnector: { kv_role: kv_both, kv_load_failure_policy: fail, kv_buffer_device: cuda, kv_connector_extra_config: { enforce_handshake_compat: false } }
+        MooncakeStoreConnector: { kv_role: kv_both, kv_load_failure_policy: recompute, kv_connector_extra_config: { load_async: true, lookup_async: true, enable_offload: false } }
+    roles:
+      prefill:
+        parallelism: tep
+        nodes: 2
+        args:
+          - "--moe-backend"
+          - "deep_gemm_mega_moe"
+          - "--no-enable-batch-sharded-sampling"
+          - "--draft-kv-pool-cache-fraction"
+          - "12"
+          - "--max-num-seqs"
+          - "32"
+          - "--max-num-batched-tokens"
+          - "32768"
+          - "--long-prefill-token-threshold"
+          - "8192"
+          - "--long-prefill-token-threshold-adaptive"
+          - "--max-num-inflight-kv-loads"
+          - "32"
+        json_args:
+          --speculative-config: { prefill_context_kv_only: true }
+          --kv-transfer-config:
+            MooncakeStoreConnector: { kv_connector_extra_config: { lookup_timeout_s: 3600.0, lookup_from_local_hit: true, lookup_sparse_tails: true, lookup_one_namespace: true } }
+      decode:
+        parallelism: tep
+        nodes: 2
+        args:
+          - "--enable-batch-sharded-sampling"
+          - "--max-num-seqs"
+          - "128"
+          # 128 requests x 9 tokens (8 drafts + 1).
+          - "--max-num-batched-tokens"
+          - "1152"
+          - "--max-num-inflight-kv-loads"
+          - "64"
+          - "--max-async-kv-loads-per-step"
+          - "4"
+          - "--compilation-config"
+          - '{"cudagraph_capture_sizes":[9,18,27,36,45,54,63,72,81,90,99,108,117,126,135,144,153,162,171,180,189,198,207,216,225,234,243,252,261,270,279,288,297,306,315,324,333,342,351,360,369,378,387,396,405,414,423,432,441,450,459,468,477,486,495,504,513,522,531,540,549,558,567,576,585,594,603,612,621,630,639,648,657,666,675,684,693,702,711,720,729,738,747,756,765,774,783,792,801,810,819,828,837,846,855,864,873,882,891,900,909,918,927,936,945,954,963,972,981,990,999,1008,1017,1026,1035,1044,1053,1062,1071,1080,1089,1098,1107,1116,1125,1134,1143,1152]}'
+        json_args:
+          --speculative-config: { attention_backend: "FLASHINFER" }
+          --kv-transfer-config:
+            MooncakeStoreConnector: { kv_connector_extra_config: { enable_lookup: false, skip_save_remote_prefill: true } }
+        env:
+          NCCL_GRAPH_REGISTER: "0"
+          VLLM_ERGO_KVB_DECODE: "1"
+          VLLM_ERGO_FUSED_BOUNDARY: "1"
+          VLLM_ERGO_FUSED_BOUNDARY_TMAX: "2048"
+          VLLM_ERGO_FUSED_ROUTER_UP: "1"
+          VLLM_TOPP_SMALL: "1"
+    # The builder renders one prefill and one decode worker; the point labels give
+    # the lane's worker counts (TP8 workers span two trays; c48 prefill is one tray).
+    points:
+      c32:
+        label: "32 (1P2D)"
+        concurrency: 32
+        description: "One TP8/EP8 prefill worker and two TP8/EP8 decode workers (24 GPUs, 3840 GiB Mooncake DRAM)."
+        roles: &ergo_pd_tp8_roles
+          prefill:
+            env:
+              NCCL_GRAPH_REGISTER: "0"
+              VLLM_ERGO_CE_AG: "1"
+          decode:
+            env:
+              VLLM_ERGO_KVB_CHUNKS_LARGE: "1184"
+              VLLM_ERGO_KVB_LARGE_MIN_REQS: "48"
+      c48:
+        label: "48 (1P1D, TP4 prefill)"
+        concurrency: 48
+        description: "One TP4/EP4 prefill worker on one tray and one TP8/EP8 decode worker on two trays (12 GPUs, 1920 GiB Mooncake DRAM)."
+        roles:
+          prefill:
+            nodes: 1
+            args:
+              - "--max-num-batched-tokens"
+              - "8192"
+              - "--long-prefill-token-threshold"
+              - "4096"
+              - "--max-num-inflight-kv-loads"
+              - "8"
+            json_args:
+              --kv-transfer-config:
+                MooncakeStoreConnector: { kv_connector_extra_config: { lookup_sparse_tails: null, lookup_one_namespace: null } }
+          decode:
+            remove_args: ["--enable-batch-sharded-sampling"]
+            args:
+              - "--max-num-seqs"
+              - "96"
+              # 96 requests x 9 tokens (8 drafts + 1).
+              - "--max-num-batched-tokens"
+              - "864"
+              - "--compilation-config"
+              - '{"cudagraph_capture_sizes":[9,18,27,36,45,54,63,72,81,90,99,108,117,126,135,144,153,162,171,180,189,198,207,216,225,234,243,252,261,270,279,288,297,306,315,324,333,342,351,360,369,378,387,396,405,414,423,432,441,450,459,468,477,486,495,504,513,522,531,540,549,558,567,576,585,594,603,612,621,630,639,648,657,666,675,684,693,702,711,720,729,738,747,756,765,774,783,792,801,810,819,828,837,846,855,864]}'
+            json_args:
+              --kv-transfer-config:
+                MooncakeStoreConnector: { kv_connector_extra_config: { skip_save_remote_prefill: null } }
+      c64:
+        label: "64 (1P2D)"
+        concurrency: 64
+        default: true
+        description: "One TP8/EP8 prefill worker and two TP8/EP8 decode workers (24 GPUs, 3840 GiB Mooncake DRAM)."
+        roles: *ergo_pd_tp8_roles
+      c96:
+        label: "96 (1P2D)"
+        concurrency: 96
+        description: "One TP8/EP8 prefill worker and two TP8/EP8 decode workers (24 GPUs, 3840 GiB Mooncake DRAM)."
+        roles: *ergo_pd_tp8_roles
+      c160:
+        label: "160 (1P2D)"
+        concurrency: 160
+        description: "One TP8/EP8 prefill worker and two TP8/EP8 decode workers (24 GPUs, 3840 GiB Mooncake DRAM)."
+        roles: *ergo_pd_tp8_roles
+      c256:
+        label: "256 (2P2D)"
+        concurrency: 256
+        description: "Two TP8/EP8 prefill workers and two TP8/EP8 decode workers (32 GPUs, 5120 GiB Mooncake DRAM)."
+        roles: *ergo_pd_tp8_roles
+      c320:
+        label: "320 (2P2D)"
+        concurrency: 320
+        description: "Two TP8/EP8 prefill workers and two TP8/EP8 decode workers (32 GPUs, 5120 GiB Mooncake DRAM)."
+        roles: *ergo_pd_tp8_roles
+      c384:
+        label: "384 (2P2D)"
+        concurrency: 384
+        description: "Two TP8/EP8 prefill workers and two TP8/EP8 decode workers (32 GPUs, 5120 GiB Mooncake DRAM)."
+        roles: *ergo_pd_tp8_roles
+    runbook: |
+      The eight disaggregated points of the GB300 AgentX lane in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (`ergo-fp4-gb300-vllm-agentic-dspark-disagg`, [SemiAnalysisAI/InferenceX#5617](https://github.com/SemiAnalysisAI/InferenceX/pull/5617)). The lane ran the image digest the preset pins (vLLM `0.1.dev27250+g7db3c47c8`), Dynamo `1.7.1` (`pip install ai-dynamo-runtime==1.7.1 ai-dynamo==1.7.1`) and Mooncake `0.3.14`; the preset has been measured only on that combination.
+
+      **Worker topologies.** Each TP8/EP8 worker spans two 4-GPU GB300 trays (8 GPUs); the `c48` prefill worker is one TP4/EP4 tray (4 GPUs). The builder renders one prefill and one decode worker; replicate each role's command for the point's worker count:
+      - `c32`, `c64`, `c96`, `c160`: 1 × TP8 prefill + 2 × TP8 decode (6 trays, 24 GPUs, 3840 GiB Mooncake DRAM).
+      - `c48`: 1 × TP4 prefill + 1 × TP8 decode (3 trays, 12 GPUs, 1920 GiB Mooncake DRAM).
+      - `c256`, `c320`, `c384`: 2 × TP8 prefill + 2 × TP8 decode (8 trays, 32 GPUs, 5120 GiB Mooncake DRAM).
+
+      **Serving config.**
+      - **Prefill:** TP8/EP8 (TP4/EP4 at `c48`) with `--moe-backend deep_gemm_mega_moe`, `--no-enable-batch-sharded-sampling`, `--draft-kv-pool-cache-fraction 12`, `--max-num-seqs 32`, `--max-num-batched-tokens 32768` (`8192` at `c48`), `--long-prefill-token-threshold 8192` (`4096` at `c48`) with `--long-prefill-token-threshold-adaptive`, and `--max-num-inflight-kv-loads 32` (`8` at `c48`). `--speculative-config` sets `"prefill_context_kv_only":true` with `FLASH_ATTN` draft attention so prefill populates only the draft's context KV. On TP8 prefill points, `VLLM_ERGO_CE_AG=1` enables the Ergo cross-rank gather optimization and `NCCL_GRAPH_REGISTER=0` disables NCCL graph registration; `c48` leaves both unset.
+      - **Decode:** TP8/EP8 with the default MoE backend, `--max-num-seqs 128` (`96` at `c48`), `--max-num-batched-tokens 1152` (`864` at `c48`, 9 tokens per request for 1 + 8 drafts), `--max-num-inflight-kv-loads 64`, `--max-async-kv-loads-per-step 4`, `FLASHINFER` draft attention, and CUDA graphs captured for multiples of 9 up to 1152 (`864` at `c48`), replacing the PD strategy's `FULL_DECODE_ONLY`. `--enable-batch-sharded-sampling` is on at every point except `c48`. Decode sets `VLLM_ERGO_KVB_DECODE=1` (with `VLLM_ERGO_KVB_CHUNKS_LARGE=1184` and `VLLM_ERGO_KVB_LARGE_MIN_REQS=48` on all points except `c48`), `VLLM_ERGO_FUSED_BOUNDARY=1`, `VLLM_ERGO_FUSED_BOUNDARY_TMAX=2048`, `VLLM_ERGO_FUSED_ROUTER_UP=1` and `VLLM_TOPP_SMALL=1`.
+      - **Both roles:** FlashInfer with BF16 queries (`disable_flashinfer_q_quantization: true`, `use_trtllm_attention: true`), `--no-enable-flashinfer-autotune`, FP8 KV on the 16 global-attention layers and BF16 KV on the 48 sliding-window layers, `--block-size 64`, `--prefix-match-unit 32`, `--gpu-memory-utilization 0.92`, `--stream-interval 1`, native BF16 `Amazon-FMR/Ergo-dspark` at revision `dd6ea892` (8 draft tokens, probabilistic drafting, lossless block verification, `--draft-kv-pool`), `VLLM_ENABLE_GEMM_RS=1`, and `PYTORCH_CUDA_ALLOC_CONF=""` (keeps expandable segments off).
+      - **KV transfer and Mooncake store:** `MultiConnector` (`kv_load_failure_policy: recompute`) wraps `NixlConnector` (`kv_role: kv_both`, `kv_load_failure_policy: fail`, `kv_buffer_device: cuda`, `enforce_handshake_compat: false`) and `MooncakeStoreConnector` (`kv_role: kv_both`, `kv_load_failure_policy: recompute`, `load_async: true`, `lookup_async: true`, `enable_offload: false`). Prefill enables store lookups with `lookup_timeout_s: 3600.0`, `lookup_from_local_hit: true`, and (on TP8 prefill) `lookup_sparse_tails: true` and `lookup_one_namespace: true`. Decode disables store lookups (`enable_lookup: false`) and skips re-saving remote-prefill blocks (`skip_save_remote_prefill: true` on all points except `c48`). Pin `UCX_NET_DEVICES` to the tray's RDMA device ports (`@fabric.rdma-device-ports` in the lane; the builder renders `all`).
+      - **Dynamo sidecar and parsers:** In the lane, each worker runs `vllm serve` (with the Rust frontend and `--enable-auto-tool-choice --tool-call-parser ergo --tool-strict-level function --reasoning-parser ergo`) paired with a `dynamo.vllm` sidecar (`request_plane: tcp`, `event_plane: zmq`, `kv_events: false`). Because Dynamo 1.5's parser map in the builder has no `ergo` entry, the rendered `dynamo.vllm` commands omit `--dyn-tool-call-parser` / `--dyn-reasoning-parser`; run the engine with the Rust frontend and vLLM's Ergo parser flags as above when using the Dynamo 1.7.1 sidecar.
+
+      `VLLM_ERGO_CE_AG`, `VLLM_ERGO_KVB_DECODE`, `VLLM_ERGO_KVB_CHUNKS_LARGE`, `VLLM_ERGO_KVB_LARGE_MIN_REQS`, `VLLM_ERGO_FUSED_BOUNDARY*`, `VLLM_ERGO_FUSED_ROUTER_UP`, `VLLM_TOPP_SMALL`, and the Mooncake options `lookup_sparse_tails`, `lookup_one_namespace` and `skip_save_remote_prefill` exist only in the image the preset pins, not in vLLM main.
+
+      ### Services
+
+      Start etcd, NATS and a Mooncake master once on the infra host:
+
+      ```bash
+      etcd --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://<infra-host>:2379
+      printf 'max_payload: 33554432\n' > nats.conf && nats-server -c nats.conf
+      mooncake_master \
+        --default_kv_lease_ttl=60000 \
+        --eviction_high_watermark_ratio=0.95 \
+        --eviction_ratio=0.10 \
+        --rpc_thread_num=16
+      ```
+
+      Every prefill and decode worker reads its Mooncake store configuration from `MOONCAKE_CONFIG_PATH`, registering 160 GiB of embedded host DRAM per GPU (Mooncake reads `GB` as GiB):
+
+      ```json
+      {"master_server_address": "<infra-host>:50051", "metadata_server": "P2PHANDSHAKE",
+       "global_segment_size": "160GB", "local_buffer_size": "512MB", "protocol": "rdma",
+       "device_name": "<the tray's RDMA devices>", "mode": "embedded", "enable_offload": false}
+      ```
+
+      ### Frontend (Dynamo 1.7.1)
+
+      Write the prefill worker-selection policy (`router_policy.yaml`; `cache_threshold: 1.0` selects the active-request cost tier so prefill goes to the least-loaded worker):
+
+      ```yaml
+      worker_selection:
+        prefill: prefill-least-loaded
+        instances:
+          - name: prefill-least-loaded
+            type: dynamo-two-tier-cost-fn
+            parameters:
+              cache_threshold: 1.0
+      ```
+
+      Start the Dynamo 1.7.1 frontend in KV router mode without KV events and with soft session affinity (keeping a conversation on one decode worker via `X-Dynamo-Session-Id`):
+
+      ```bash
+      export ETCD_ENDPOINTS=http://<infra-host>:2379
+      export NATS_SERVER=nats://<infra-host>:4222
+      export DYN_REQUEST_PLANE=tcp DYN_EVENT_PLANE=zmq
+      export DYN_ROUTER_SESSION_AFFINITY_MODE=soft DYN_ROUTER_TEMPERATURE=0
+      export DYN_ROUTER_TTL_SECS=3600 DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS=3600
+      export DYN_LOG=warn DYN_TCP_CONNECT_TIMEOUT=120 DYN_TCP_CHANNEL_BUFFER=128
+      export DYN_TCP_REQUEST_TIMEOUT=120 DYN_TCP_POOL_SIZE=8192
+      export DYN_TOKENIZER_CACHE=1 DYN_TOKENIZER_CACHE_BYTES=8000000000
+      python3 -m dynamo.frontend \
+        --router-mode kv \
+        --router-session-affinity-ttl-secs 14400 \
+        --no-router-kv-events \
+        --router-policy-config router_policy.yaml
+      ```
+
+      ### Benchmark-only settings left out
+
+      The lane also passes `--served-model-name Amazon-FMR/Ergo` (equal to the model ID) and sets `PYTHONUNBUFFERED=1`. Its job settings (model cache path, health-check polling, disabled OTEL collector and benchmark-client environment) are not server settings.
+
+      ### Throughput measurement only (synthetic acceptance)
+
+      To measure throughput the AgentX way, replace block verification with synthetic acceptance at InferenceX's Ergo DSpark golden acceptance length for 8 draft tokens, `4.28`. Only `--speculative-config` changes, on both roles (keep `"prefill_context_kv_only":true` and `"attention_backend":"FLASH_ATTN"` on prefill, and `"attention_backend":"FLASHINFER"` on decode):
+
+      ```bash
+      # Prefill:
+      --speculative-config '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":8,"attention_backend":"FLASH_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"synthetic","synthetic_acceptance_length":4.28,"prefill_context_kv_only":true}'
+      # Decode:
+      --speculative-config '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":8,"attention_backend":"FLASHINFER","draft_sample_method":"probabilistic","rejection_sample_method":"synthetic","synthetic_acceptance_length":4.28}'
+      ```
+
+      Synthetic acceptance skips real verification. Never use it to serve users or to evaluate accuracy.
   gb200_dep2_tp4:
     label: "DP2 x TP4, EP8, FP8 KV (2 trays)"
     hardware: gb200
@@ -377,7 +765,7 @@ presets:
     variants: [default]
     workload: "Chat / agentic"
     default: true
-    description: "One engine on one 8 x H200 node: attention TP4 and DP2, routed experts EP8 on Marlin (MXFP4 weights), all-gather / reduce-scatter dispatch, one API server per DP rank behind vllm-router, DSpark draft with 8 tokens."
+    description: "One engine on one 8 x H200 node: attention TP4 and DP2, routed experts EP8 on Humming (MXFP4 weights, block-FP8 activations), all-gather / reduce-scatter dispatch, one API server per DP rank behind vllm-router, DSpark draft with 8 tokens."
     select:
       frontend: rust
       features: { tool_calling: true, reasoning: true, spec_decoding: true }
@@ -390,9 +778,6 @@ presets:
       - "2"
       # One API server per DP rank (:8100 and :8101) for vllm-router.
       - "--data-parallel-multi-port-external-lb"
-      # The MegaMoE per-expert norm runs only in the SM100 kernel.
-      - "--moe-backend"
-      - "marlin"
       - "--all2all-backend"
       - "allgather_reducescatter"
       - "--attention-backend"
@@ -400,7 +785,6 @@ presets:
       - "--max-num-seqs"
       - "32"
     env:
-      VLLM_USE_RUST_FRONTEND: "1"
       VLLM_ENGINE_READY_TIMEOUT_S: "1800"
       NCCL_CUMEM_ENABLE: "1"
       # PyTorch symm-mem multimem all-reduce can deadlock from two streams (shared signal pad).
@@ -418,9 +802,112 @@ presets:
         --worker-startup-timeout-secs 1800
       ```
 
-      One aggregated engine on one 8 x H200 node: attention runs TP4 and DP2, and the routed experts run EP8 on Marlin with the MXFP4 expert weights. Expert dispatch and combine are an all-gather and a reduce-scatter over the 8 GPUs. The KV cache is BF16; FlashInfer decodes on XQA.
+      One aggregated engine on one 8 x H200 node: attention runs TP4 and DP2, and the routed experts run EP8 on Humming with the MXFP4 expert weights and block-FP8 activations, the Hopper stand-in for the MXFP8 activations the experts were trained against. Expert dispatch and combine are an all-gather and a reduce-scatter over the 8 GPUs. The KV cache is BF16; FlashInfer decodes on XQA.
 
       Load balance: `--data-parallel-multi-port-external-lb` starts one API server per DP rank, on :8100 and :8101, and vllm-router >= 0.1.17 `--policy sticky_least_loaded` on :8000 fronts both: a session's first request (keyed by `X-Session-ID`) goes to the DP rank with the fewest active sessions and its later turns stay there, so they reuse that rank's prefix cache. Send a session key on every request, as in `gb300_dep2_tp4`.
+
+  mi355x_agentx:
+    label: "AgentX TP8, EP8, amd_kernels + mono"
+    hardware: mi355x
+    strategy: single_node_tep
+    variants: [mxfp4_rocm]
+    workload: "Agentic (InferenceX AgentX)"
+    description: "One TP8 + EP8 engine on one 8 x MI355X node with the amd_kernels Ergo routes and the mono decode kernel at every point: dual-batch overlap and six-token DSpark up to concurrency 16; no dual-batch overlap, shorter prefill intervals, eight-token DSpark and two memory-for-speed amd_kernels options at 32 and 64."
+    source: { label: "InferenceX #5655", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5655", key: "ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels", revision: bce90af49f2205f2daf72c3b7b460c3786ed21e1 }
+    image: "vllm/vllm-openai-rocm:amazon-fmr-ergo-36a9c105@sha256:2e8a615934d4f7bcdab8f24de7ca0e28c955b56fcc7db1c2ef4e411fc6018895"
+    select:
+      features: { tool_calling: true, reasoning: true, spec_decoding: true }
+    args:
+      # The variant's 65,536-token context is too short for AgentX traces; the lane runs the model's full context.
+      - "--max-model-len"
+      - "1048576"
+      - "--override-generation-config"
+      - '{"max_new_tokens": 131072}'
+      - "--monokernel"
+    env:
+      # The variant offers only the Python frontend (the dedicated ROCm image); this lane ran the Rust frontend.
+      VLLM_USE_RUST_FRONTEND: "1"
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+      HSA_DISABLE_COREDUMP_ON_EXCEPTION: "1"
+    json_args:
+      "--speculative-config": { revision: dd6ea892381880c614a3b6167efb37ebd6dc781f, num_speculative_tokens: 6, attention_backend: TRITON_ATTN }
+    points:
+      c1: &dbo_point
+        label: "1"
+        concurrency: 1
+        args: ["--max-num-seqs", "64", "--max-num-batched-tokens", "32768", "--prefill-schedule-interval", "96", "--enable-dbo", "--dbo-prefill-token-threshold", "2048", "--dbo-decode-token-threshold", "65536"]
+      c4: { <<: *dbo_point, label: "4", concurrency: 4 }
+      c8: { <<: *dbo_point, label: "8", concurrency: 8, default: true }
+      c16: { <<: *dbo_point, label: "16", concurrency: 16 }
+      c32:
+        label: "32"
+        concurrency: 32
+        args: ["--max-num-seqs", "24", "--max-num-batched-tokens", "8192", "--prefill-schedule-interval", "24"]
+        env: { VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: "262144" }
+        json_args: &large_c_json
+          "--speculative-config": { num_speculative_tokens: 8 }
+          "--kernel-config": { amd_kernels: { ergo_attn_proj_dual_weights: true, ergo_replicated_vocab_table: true } }
+      c64:
+        label: "64"
+        concurrency: 64
+        args: ["--max-num-seqs", "56", "--max-num-batched-tokens", "16384", "--prefill-schedule-interval", "22"]
+        env: { VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: "262144" }
+        json_args: *large_c_json
+    runbook: |
+      The MI355X AgentX lane `ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels` in
+      [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/)
+      ([SemiAnalysisAI/InferenceX#5655](https://github.com/SemiAnalysisAI/InferenceX/pull/5655)),
+      on the MXFP4 checkpoint and the DSpark draft at revision `dd6ea892`. Throughput runs
+      replaced block verification with synthetic rejection at the golden DSpark acceptance
+      length (3.96 for six tokens, 4.28 for eight, thinking on); the commands above keep
+      block verification.
+
+      The image `amazon-fmr-ergo-36a9c105` is the vLLM nightly `44d15cc` with the Ergo ROCm
+      model (#71245), the `amd_kernels` Ergo routes (#74450, including
+      `VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER`), the mono decode kernel (#74493,
+      `--monokernel`) and `amd_kernels` `v20261215.01+4e5d7fd` (the tag #74450 pins). With the
+      package installed the routes are on by default: attention projection (fused QKV,
+      skinny WO), FP8-KV verify and prefill attention, sliding-window verify, the MoE
+      experts and router, shared and dense FFN, shared-expert overlap, fused layer
+      boundaries and the DSpark draft and verify kernels. A vLLM nightly carries all of this once #74450 and
+      #74493 are merged. Pull the pinned digest
+      (`docker pull vllm/vllm-openai-rocm:amazon-fmr-ergo-36a9c105@sha256:2e8a615934d4f7bcdab8f24de7ca0e28c955b56fcc7db1c2ef4e411fc6018895`),
+      not the `amazon-fmr-ergo` tag of the variant's install step.
+
+      - **Every point** runs `--monokernel`: a decode or verify step of up to 16 rows runs
+        each layer as one fused kernel. The draft runs on Triton attention.
+      - **Concurrency 1-16** run dual-batch overlap on prefill steps of 2048+ tokens (decode
+        steps stay below the 65,536-token decode threshold, so the monokernel never sees a
+        micro-batched step), 32,768-token steps, prefill admitted once every 96 engine
+        steps and six draft tokens.
+      - **Concurrency 32 and 64** (tuned by Aditya Nandakumar) run without dual-batch
+        overlap, with 8,192 / 16,384-token steps, prefill every 24 / 22 steps, eight draft
+        tokens, a 262,144-token context-parallel chunk for long prefills in AITER
+        FlashAttention, and two `amd_kernels` options that trade memory for speed: a second
+        copy of the attention projection weights (`ergo_attn_proj_dual_weights`) and the
+        vocabulary table replicated on every GPU (`ergo_replicated_vocab_table`).
+
+      One-hour AgentX runs on one 8 x MI355X node (agentx-harness 1.0.14, trace set
+      `semianalysis_cc_traces_weka_062126`, a fresh server per point, single run per point,
+      not yet InferenceX CI runs). Concurrency 32 and 64 were measured with the concurrency
+      1-16 settings (dual-batch overlap, 32,768-token steps, interval 96, six draft tokens,
+      `--max-num-seqs` 64), not the settings above:
+
+      | Concurrency | Interactivity p50 / p90 (tokens/s/user) | Total tokens/s per GPU | TTFT p50 / p90 |
+      | --- | ---: | ---: | ---: |
+      | 8 | 338.5 / 282.0 | 7,431 | 0.54 / 1.37 s |
+      | 16 | 297.9 / 225.0 | 13,773 | 0.87 / 2.15 s |
+      | 32 (concurrency 1-16 settings) | 207.7 / 121.1 | 25,997 | 1.60 / 3.85 s |
+      | 64 (concurrency 1-16 settings) | 86.8 / 38.7 | 31,912 | 4.11 / 8.09 s |
+
+      With the concurrency 32 and 64 settings above, Aditya Nandakumar measured one-hour
+      runs on another MI355X node: p90 interactivity 116.8 at 28,250 total tokens/s per GPU
+      at concurrency 32, and 45.3 at 39,110 and 47.9 at 38,850 at concurrency 64 (two runs).
+      Concurrency 1 and 4 were not run for an hour.
+
+      Accuracy with block verification through the InferenceX eval path (concurrency 64,
+      the concurrency 1-16 settings with `--max-num-seqs` 128): GSM8K 5-shot strict match
+      0.9689, GPQA Diamond 0.9167.
 
 notes:
   - title: "Ergo on AMD Instinct MI350X and MI355X"
@@ -433,7 +920,8 @@ notes:
       hardware: [mi350x, mi355x]
       features: [spec_decoding]
     body: |
-      The ROCm configuration uses six draft tokens and Triton attention for the draft. The NVIDIA draft KV pool option is unavailable in this image.
+      The ROCm configuration uses eight draft tokens and AITER FlashAttention for the draft. The NVIDIA draft KV pool option is unavailable in this image.
+      The MI355X AgentX preset (`mi355x_agentx`) instead runs the draft on Triton attention with six draft tokens up to concurrency 16 and eight at 32 and 64, on its own image with the full context and the Rust frontend.
 
 guide: |
   ## Runtime

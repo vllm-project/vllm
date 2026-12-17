@@ -8,7 +8,13 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.config import CUDAGraphMode, DeviceConfig, ModelConfig, VllmConfig
+from vllm.config import (
+    AuxOutputConfig,
+    CUDAGraphMode,
+    DeviceConfig,
+    ModelConfig,
+    VllmConfig,
+)
 from vllm.config.compilation import CompilationMode
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import (
@@ -79,7 +85,6 @@ def _capturer_with_buffer(
     )
     c.pcp_size = pcp_size
     c.pcp_rank = pcp_rank
-    c.pcp_uses_sequence_parallel_moe = False
     return c
 
 
@@ -193,11 +198,7 @@ def test_public_binding_binds_target_model_router(monkeypatch):
 
     monkeypatch.setattr(fused_moe_layer, "MoERunner", DummyFusedMoE)
     calls = []
-    capturer = types.SimpleNamespace(
-        capture=lambda *args: calls.append(args),
-        pcp_size=1,
-        pcp_uses_sequence_parallel_moe=False,
-    )
+    capturer = types.SimpleNamespace(capture=lambda *args: calls.append(args))
 
     bind_routed_experts_capturer(
         types.SimpleNamespace(modules=lambda: [target_module]), capturer
@@ -218,9 +219,7 @@ def test_public_binding_supports_direct_capture_source():
 
     source = DirectCaptureSource()
     calls = []
-    capturer = types.SimpleNamespace(
-        capture=lambda *args: calls.append(args), pcp_uses_sequence_parallel_moe=False
-    )
+    capturer = types.SimpleNamespace(capture=lambda *args: calls.append(args))
 
     bind_routed_experts_capturer(source, capturer)
 
@@ -307,6 +306,30 @@ def test_shared_restorer_uses_current_context_for_each_layer(tmp_path, monkeypat
     assert model[1].restore_calls == 0
 
 
+def test_compact_layers_give_each_bound_layer_a_row(tmp_path, monkeypatch):
+    """Compact rows follow the bound layer ids in order; unbound layers get none."""
+    capturer = _cpu_capturer(tmp_path, monkeypatch)
+    model = torch.nn.ModuleList([_CaptureSource(3), _CaptureSource(1)])
+    capturer.set_capture_layers(bind_routed_experts_capturer(model, capturer))
+
+    with override_forward_context(_forward_context()):
+        model[0](torch.tensor([[1, 2]], dtype=torch.int32))
+        model[1](torch.tensor([[3, 4]], dtype=torch.int32))
+
+    assert capturer.shape_per_token == (2, 2)
+    assert capturer.snapshot_routing_data(1).tolist() == [[[3, 4], [1, 2]]]
+
+
+def test_compact_layers_reject_a_repeated_layer_id(tmp_path, monkeypatch):
+    """Two captures of one layer id would overwrite each other's compact row."""
+    capturer = _cpu_capturer(tmp_path, monkeypatch)
+    model = torch.nn.ModuleList([_CaptureSource(1), _CaptureSource(1)])
+    layer_ids = bind_routed_experts_capturer(model, capturer)
+
+    with pytest.raises(ValueError, match="one routed-experts capture per layer"):
+        capturer.set_capture_layers(layer_ids)
+
+
 _SINK_CONFIG = SimpleNamespace(
     use_ep=False,
     dp_size=1,
@@ -325,22 +348,28 @@ class _ToyMonolithicExperts(CPUExpertsInt4):
     moe_config = _SINK_CONFIG
     quant_config = None
 
-    def __init__(self, offset: int = 0, supports_capture: bool = True):
+    def __init__(self, offset: int = 0):
         self.offset = offset
-        self.supports_capture = supports_capture
 
     @property
     def expects_unquantized_inputs(self) -> bool:
         return True
 
-    def supports_routing_replay_capture(self) -> bool:
-        return self.supports_capture
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
+        return True
 
     def apply(self, hidden_states, *args, routing_replay_out=None, **kwargs):
         if routing_replay_out is not None:
             t = torch.arange(hidden_states.shape[0])
             routing_replay_out[: len(t)] = torch.stack([t, t + 1], 1) + self.offset
         return hidden_states
+
+
+class _ToyMonolithicExpertsWithoutCapture(_ToyMonolithicExperts):
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
+        return False
 
 
 class _MonolithicMoE:
@@ -366,9 +395,7 @@ def _bind_monolithic(
     layer = _MonolithicMoE(experts)
     bind_routed_experts_capturer(
         SimpleNamespace(modules=lambda: [layer]),
-        SimpleNamespace(
-            capture=capture, pcp_size=1, pcp_uses_sequence_parallel_moe=False
-        ),
+        SimpleNamespace(capture=capture),
     )
     return layer
 
@@ -387,9 +414,7 @@ def test_public_binding_gives_monolithic_layers_a_sink(monkeypatch):
 
 def test_public_binding_rejects_monolithic_without_replay_support(monkeypatch):
     with pytest.raises(ValueError, match="monolithic MoE kernel"):
-        _bind_monolithic(
-            monkeypatch, _ToyMonolithicExperts(supports_capture=False), Mock()
-        )
+        _bind_monolithic(monkeypatch, _ToyMonolithicExpertsWithoutCapture(), Mock())
 
 
 @pytest.mark.parametrize(
@@ -451,7 +476,7 @@ def test_monolithic_capture_survives_kernel_rebuilds():
         forward(_ToyMonolithicExperts(offset))
         assert captured[-1] == [[t + offset, t + offset + 1] for t in range(3)]
     with pytest.raises(ValueError, match="not supported"):
-        forward(_ToyMonolithicExperts(supports_capture=False))
+        forward(_ToyMonolithicExpertsWithoutCapture())
 
 
 def test_routed_experts_capturer_single_dp_no_metadata():
@@ -597,7 +622,6 @@ def test_routed_experts_capturer_exposes_output_profile(
             data_parallel_rank=0,
             tensor_parallel_size=1,
             prefill_context_parallel_size=pcp_size,
-            use_sequence_parallel_moe=False,
         ),
     )
 
@@ -978,12 +1002,11 @@ def test_pcp_capture_keeps_no_state_across_layouts(monkeypatch):
 
 @pytest.mark.parametrize("num_local_tokens", [0, 1, 3])
 def test_pcp_sequence_parallel_capture_recovers_the_local_rows(num_local_tokens):
-    """Both producers restore the same rows, including one-token TP padding."""
+    """Both SP layouts restore the same rows; 0/1-token TP0 shards skip gather."""
     capturer = _capturer_with_buffer(dp_rank=1, pcp_size=2, pcp_rank=1, tp_size=2)
     metadata = DPMetadata(num_tokens_across_dp_cpu=torch.tensor([3, num_local_tokens]))
     ctx = _forward_context(dp_metadata=metadata)
     with metadata.sp_local_sizes(2, pcp_size=2, use_ep=True) as sizes:
-        # DP0 owns four shards of size 2. DP1's first PCP rank owns the next two.
         shard_n = (num_local_tokens + 1) // 2
         start = 8 + 2 * shard_n
         rows = torch.arange(2 * sum(sizes), dtype=torch.int32).reshape(-1, 2)
@@ -993,47 +1016,60 @@ def test_pcp_sequence_parallel_capture_recovers_the_local_rows(num_local_tokens)
             override_forward_context(ctx),
             patch(f"{_REC_MODULE}.get_tp_group") as tp_group,
         ):
-            capturer.capture(0, rows, sequence_parallel_ep_gathered=True)
+            capturer.capture(0, rows)
             tp_group.assert_not_called()
             tp_group.return_value.all_gather.return_value = tp_rows
-            capturer.capture(1, tp_rows[shard_n:], sequence_parallel_ep_gathered=False)
-            assert tp_group.call_count == int(shard_n > 0)
+            capturer.capture(1, tp_rows[:shard_n])
+            assert tp_group.call_count == int(num_local_tokens > 1)
 
     torch.testing.assert_close(capturer.device_buffer[:num_local_tokens, 0], expected)
     torch.testing.assert_close(capturer.device_buffer[:num_local_tokens, 1], expected)
     assert (capturer.device_buffer[num_local_tokens:] == -1).all()
 
 
-def test_pcp_binding_uses_the_moe_layers_sequence_parallel_layout(monkeypatch):
-    from vllm.model_executor.layers.fused_moe import layer as fused_moe_layer
-
-    class SequenceParallelMoE(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.layer_id = 0
-            self.router = _make_router()
-            self._quant_method = _make_modular_routed_experts().quant_method
-            self.moe_config = SimpleNamespace(is_sequence_parallel=True)
-            self.routing_rows_are_ep_gathered = False
-
-    monkeypatch.setattr(fused_moe_layer, "MoERunner", SequenceParallelMoE)
-    layer = SequenceParallelMoE()
-    capturer = _capturer_with_buffer(dp_rank=1, tp_size=2, pcp_size=2, pcp_rank=1)
-    bind_routed_experts_capturer(layer, capturer)
-    assert layer.router.capture_fn is not None
-
-    dp_metadata = DPMetadata(num_tokens_across_dp_cpu=torch.tensor([3, 5]))
-    ctx = _forward_context(dp_metadata=dp_metadata)
-    tp_rows = torch.arange(12, dtype=torch.int32).reshape(6, 2)
+def test_pcp_capture_handles_non_ep_dp_local_sizes():
+    """Non-EP DP+PCP sets `local_sizes` per DP rank; DP+PCP slice takes priority."""
+    capturer = _capturer_with_buffer(dp_rank=1, pcp_size=2, pcp_rank=1, tp_size=2)
+    metadata = DPMetadata(num_tokens_across_dp_cpu=torch.tensor([3, 5]))
+    ctx = _forward_context(dp_metadata=metadata)
+    rows = torch.arange(32, dtype=torch.int32).reshape(16, 2)
     with (
+        metadata.sp_local_sizes(1, pcp_size=2, use_ep=False),
         override_forward_context(ctx),
+    ):
+        capturer.capture(0, rows)
+
+    torch.testing.assert_close(capturer.device_buffer[:5, 0], rows[11:16])
+    assert (capturer.device_buffer[5:, 0] == -1).all()
+
+
+def test_pcp_capture_single_dp_tp_layout_priority_and_sp():
+    """Without DP metadata, PCP gather beats TP padding at N=1, and SP works."""
+    capturer = _capturer_with_buffer(pcp_size=2, pcp_rank=1, tp_size=2)
+    pcp_rows = torch.tensor([[10, 11], [20, 21]], dtype=torch.int32)
+    ctx_one = _forward_context(batch_descriptor=BatchDescriptor(num_tokens=1))
+    with (
+        override_forward_context(ctx_one),
         patch(f"{_REC_MODULE}.get_tp_group") as tp_group,
     ):
-        tp_group.return_value.all_gather.return_value = tp_rows
-        layer.router.capture_fn(tp_rows[3:])
+        capturer.capture(0, pcp_rows)
+        tp_group.assert_not_called()
+    torch.testing.assert_close(capturer.device_buffer[:1, 0], pcp_rows[1:2])
 
-    torch.testing.assert_close(capturer.device_buffer[:5, 0], tp_rows[:5])
-    assert (capturer.device_buffer[5:, 0] == -1).all()
+    sp_rows = torch.arange(16, dtype=torch.int32).reshape(8, 2)
+    tp_rows = sp_rows[4:8]
+    ctx_three = _forward_context(batch_descriptor=BatchDescriptor(num_tokens=3))
+    with (
+        override_forward_context(ctx_three),
+        patch(f"{_REC_MODULE}.get_tp_group") as tp_group,
+    ):
+        capturer.capture(1, sp_rows)
+        tp_group.assert_not_called()
+        tp_group.return_value.all_gather.return_value = tp_rows
+        capturer.capture(2, tp_rows[:2])
+        tp_group.return_value.all_gather.assert_called_once()
+    torch.testing.assert_close(capturer.device_buffer[:3, 1], tp_rows[:3])
+    torch.testing.assert_close(capturer.device_buffer[:3, 2], tp_rows[:3])
 
 
 def test_pcp_capture_keeps_an_empty_dp_ranks_rows_empty():
@@ -1053,7 +1089,7 @@ def test_pcp_capture_rejects_unexpected_batch_without_writing(num_rows):
     ctx = _forward_context(batch_descriptor=BatchDescriptor(num_tokens=6))
     with (
         patch(f"{_REC_MODULE}.get_forward_context", return_value=ctx),
-        pytest.raises(AssertionError, match="unexpected PCP topk_ids batch dim"),
+        pytest.raises(AssertionError, match="unexpected topk_ids batch dim"),
     ):
         capturer.capture(0, torch.ones(num_rows, 2, dtype=torch.int32))
     assert (capturer.device_buffer == -1).all()
@@ -1113,9 +1149,14 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(
         "get_pcp_group",
         lambda: SimpleNamespace(is_first_rank=pcp_first, world_size=2),
     )
+    monkeypatch.setattr(
+        aux_output_worker,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_last_rank=True),
+    )
 
     config = SimpleNamespace(
-        aux_output_config=SimpleNamespace(enable_return_routed_experts=True),
+        aux_output_config=AuxOutputConfig(enable_return_routed_experts=True),
         kv_transfer_config=None,
         max_concurrent_batches=2,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
@@ -1173,7 +1214,7 @@ def test_aux_output_worker_connector_default_capacity(monkeypatch):
     monkeypatch.setattr(aux_output_worker, "RoutedExpertsBuffer", buffer_constructor)
 
     config = SimpleNamespace(
-        aux_output_config=SimpleNamespace(max_bytes=None),
+        aux_output_config=AuxOutputConfig(enable_return_routed_experts=True),
         kv_transfer_config=None,
         cache_config=SimpleNamespace(enable_prefix_caching=True),
         scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=32),
