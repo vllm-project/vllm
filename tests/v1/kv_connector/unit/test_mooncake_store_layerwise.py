@@ -22,6 +22,7 @@ import vllm.config as vcfg
 import vllm.envs as envs
 import vllm.v1.core.sched.output as sched_out
 from tests.v1.core.utils import new_kv_cache_group
+from tests.v1.kv_connector.unit.test_mooncake_store_scheduler import _pool_kv_manager
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
@@ -525,6 +526,7 @@ def _open_pair(
     try:
         pool = BlockPool(NUM_BLOCKS, enable_caching=True, hash_block_size=BLOCK_SIZE)
         sched.bind_gpu_block_pool(pool)
+        sched.bind_kv_cache_manager(_pool_kv_manager(pool))
         caches = _allocate_kv_caches(outermost=outermost, seed=seed)
         worker.register_kv_caches(caches)
         yield _ConnectorPair(cfg, sched, worker, pool, caches)

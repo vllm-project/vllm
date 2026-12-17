@@ -1865,6 +1865,13 @@ class MooncakeStoreWorker:
             local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
 
         self.store = MooncakeDistributedStore()
+        self.store_service = MooncakeStoreService(self.store)
+        setup_mooncake_store(
+            self.store, store_config, local_hostname, engine=shared_engine
+        )
+
+        preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
+        self.preferred_segment = preferred_segment
         if self.use_layerwise and not self._capacity_only:
             has_range_get = hasattr(
                 self.store, "batch_get_into_multi_buffer_ranges"
@@ -1884,13 +1891,6 @@ class MooncakeStoreWorker:
                     "MooncakeStoreConnector use_layerwise=True requires "
                     "mooncake-transfer-engine>=0.3.14 with Session API support."
                 )
-        self.store_service = MooncakeStoreService(self.store)
-        setup_mooncake_store(
-            self.store, store_config, local_hostname, engine=shared_engine
-        )
-
-        preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
-        self.preferred_segment = preferred_segment
         self.store_replicate_config = ReplicateConfig()
         self.enable_group_semantics = (
             str(extra_config.get("enable_group_semantics", "False")).strip().lower()
