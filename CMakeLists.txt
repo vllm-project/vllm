@@ -707,7 +707,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
   # moe_data.cu is used by all CUTLASS MoE kernels.
   optional_cuda_sources(moe_data
-    ARCHS 12.3: 9.0a ${SM100_ARCHS} ${SM120_ARCHS}
+    ARCHS ${SM90_PLUS_ARCHS}
     SRCS "csrc/quantization/w8a8/cutlass/moe/moe_data.cu"
   )
 
