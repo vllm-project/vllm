@@ -63,6 +63,10 @@ pub struct HashRequest<'a> {
     pub is_mixed_prompt: bool,
 }
 
+/// Python's C pickler starts a new frame once one reaches 64 KiB, which this
+/// encoder doesn't reproduce, so longer keys are left to the engine.
+const PICKLE_FRAME_SIZE_TARGET: usize = 64 * 1024;
+
 /// How the engine serializes `(parent_hash, tuple(block_tokens), extra_keys)`
 /// before hashing it with SHA-256.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,13 +146,15 @@ impl PromptBlockHasher {
         })
     }
 
-    /// Hash full blocks with their lookahead tokens, or return `None` if
-    /// this frontend cannot encode the prompt's extra keys exactly.
+    /// Return the request's prompt block hashes, or `None` if the engine has to
+    /// compute them because they need inputs this frontend doesn't encode.
     pub fn hash(&self, request: HashRequest<'_>) -> Option<Vec<BlockHash>> {
         // TODO: encode multimodal extra keys, `("mm", identifier, offset)` per
         // item overlapping the block, and the prompt-embeds keys of mixed-mode
         // requests once this frontend supports prompt embeds.
-        if request.has_mm_features || request.has_prompt_embeds || request.is_mixed_prompt {
+        let unsupported =
+            request.has_mm_features || request.has_prompt_embeds || request.is_mixed_prompt;
+        if unsupported {
             return None;
         }
         let lora = request.lora;
@@ -168,13 +174,13 @@ impl PromptBlockHasher {
             }),
             cache_salt,
         };
-        self.hash_blocks(&request.token_ids, &keys)
+        self.hash_prompt(&request.token_ids, &keys)
     }
 
     /// Hash each full block of `token_ids` whose lookahead tokens are also in
     /// the prompt, chained from the engine's `NONE_HASH`. Returns `None` for a
     /// key this frontend can't encode exactly.
-    fn hash_blocks(
+    fn hash_prompt(
         &self,
         token_ids: &[u32],
         keys: &RequestExtraKeys<'_>,
@@ -209,10 +215,6 @@ impl PromptBlockHasher {
             .collect()
     }
 }
-
-/// Python's C pickler starts a new frame once one reaches 64 KiB, which this
-/// encoder doesn't reproduce, so longer keys are left to the engine.
-const PICKLE_FRAME_SIZE_TARGET: usize = 64 * 1024;
 
 /// Whether pickle may write one of these strings as a reference to an
 /// identical object earlier in the key instead of writing it again: pickle's
