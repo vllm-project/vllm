@@ -532,8 +532,8 @@ def _handshake_worker(is_producer: bool, handshake) -> MoRIIOConnectorWorker:
     worker.use_mla = True
     worker._has_mamba = False
     worker._single_kv_cache_group = True
-    worker.layer_to_spec = {}
-    worker._transfer_layer_names = {f"mla{i}" for i in range(4)}
+    worker.layer_to_spec = {f"mla{i}": SPECS["latent"] for i in range(4)}
+    worker._transfer_layer_names = set(worker.layer_to_spec)
     worker.moriio_config = SimpleNamespace(backend="xgmi", transfer_timeout=30.0)
     worker._moriio_handshake = handshake  # type: ignore[method-assign]
     worker._handshake_lock = threading.RLock()
