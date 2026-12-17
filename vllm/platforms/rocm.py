@@ -60,11 +60,6 @@ try:
 except ImportError as e:
     logger.warning("Failed to import from vllm._C_stable_libtorch with %r", e)
 
-try:
-    import vllm._rocm_C  # noqa: F401
-except ImportError as e:
-    logger.warning("Failed to import from vllm._rocm_C with %r", e)
-
 # Models not supported by ROCm.
 _ROCM_UNSUPPORTED_MODELS: list[str] = []
 
@@ -700,10 +695,6 @@ class RocmPlatform(Platform):
         # Not super().import_kernels(): vllm._C isn't built on ROCm.
         with contextlib.suppress(ImportError):
             import vllm._moe_C_stable_libtorch  # noqa: F401
-
-        # Import ROCm-specific extension
-        with contextlib.suppress(ImportError):
-            import vllm._rocm_C  # noqa: F401
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
