@@ -274,12 +274,8 @@ class HiSparseHostPool:
             self.backing = self.registered[:size]
         else:
             check_hisparse_host_memory(size)
-            pool = get_hisparse_backend().allocate_host_pool(size)
-            if pool is not None:
-                self.backing = self.registered = pool
-            else:
-                self.backing, self.registered = allocate_pinned_host_pool(size)
-                self.pinned = [self.registered]
+            self.backing, self.registered = allocate_pinned_host_pool(size)
+            self.pinned = [self.registered]
         return self.backing
 
 
