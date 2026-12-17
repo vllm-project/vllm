@@ -139,3 +139,47 @@ def test_kernel_map_bakes_once_and_uploads_only_if_present(tmp_path, cached, emp
     assert Path(dest).is_relative_to(allowed)
     assert ("test-ci" in bake.split()) is not cached
     assert uploads == ([] if empty else ["upload kernel_symbol_map.json.gz"])
+
+
+@pytest.mark.parametrize("map_on", ["0", "1"])
+def test_pypi_wheel_bakes_even_when_the_image_exists(tmp_path, map_on):
+    status, calls = run_image_build(
+        tmp_path,
+        "R/repo:c1",
+        PYPI_WHEEL="1",
+        MANIFEST_STATUS="0",
+        VLLM_KERNEL_SYMBOL_MAP=map_on,
+    )
+    assert status == 0
+    [call] = calls
+    args = call.split(" | ")[0].split()
+    assert args[-1] == "pypi-wheel"
+    assert ".buildkite/image_build/pypi_wheel.hcl" in args
+    assert "kernel-symbol-map" not in args
+
+
+@pytest.mark.parametrize(
+    "tag, env",
+    [("R/repo:c1-arm64", {}), ("R/repo:c1", {"TORCH_NIGHTLY": "1"})],
+)
+def test_pypi_wheel_skips_other_images(tmp_path, tag, env):
+    status, calls = run_image_build(tmp_path, tag, PYPI_WHEEL="1", **env)
+    assert status == 0
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("filename", "option"),
+    [("arm64.hcl", "cache-to ="), ("image_build_cpu.sh", "--cache-to ")],
+)
+def test_cache_converts_imported_gzip_layers(filename, option):
+    # Metadata jobs have no Docker daemon. Check the cache exporter separately
+    # from the image exporter, which can convert layers only for the image.
+    script = ROOT / ".buildkite/image_build" / filename
+    (cache_to,) = (
+        line
+        for line in script.read_text().splitlines()
+        if line.lstrip().startswith(option)
+    )
+    assert "compression=zstd" in cache_to
+    assert "force-compression=true" in cache_to

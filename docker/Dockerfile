@@ -7,6 +7,61 @@
 # docs/assets/contributing/dockerfile-stages-dependency.png
 
 # =============================================================================
+# STAGE MAP
+# =============================================================================
+# The file is five phases, in this order. A `# ====` banner opens each phase
+# and a `####` banner opens each stage, so searching for `STAGE: <name>` or
+# `PHASE <n>` jumps to it. Stages appear in the order listed here.
+#
+# PHASE 1, build environment (manylinux):
+#   toolchain            compilers, sccache, uv venv           (no Python packages)
+#   ├─ requirement-pins  PyTorch/FlashInfer/Rubin pins plus [tool.uv]
+#   │                    cut out of pyproject.toml (each cached by content)
+#   └─ base              + PyTorch                             (changes only with the pins)
+#
+# PHASE 2, build artifacts (each top-level stage names its phase 1 parent):
+#   hybrid-test-wheels  [base]       mamba-ssm / causal-conv1d wheels for the test image
+#   rust-build-cache    [toolchain]  compiles the Rust frontend           (changes with rust/)
+#   layer-tools         [python]     small image for laying out vLLM's files
+#   └─ rust-build                    stamps the commit's version          (reruns on every commit)
+#   build-deps          [base]       + build requirements
+#   ├─ csrc-build                    compiles the C++/CUDA extensions     (slow; changes with csrc/, cmake/)
+#   │  └─ kernel-symbol-map-build → kernel-symbol-map  CI artifact, only built by its own bake target
+#   └─ build                         packages the full vLLM wheel for PyPI (not used by the images)
+#   extensions-build    [base]       DeepEP wheels
+#   dev                 [base]       + all runtime and dev requirements   (not used by CI)
+#   native-files        [layer-tools]  compiled extensions                  (changes with csrc-build)
+#   rust-files          [layer-tools]  Rust frontend                        (reruns on every commit)
+#   python-files        [layer-tools]  Python files and package metadata    (reruns on every commit)
+#
+# PHASE 3, runtime base (FROM the nvidia/cuda image):
+#   vllm-runtime-base    Python, CUDA JIT tools, PyTorch, FlashInfer kernels, runtime requirements
+#
+# PHASE 4, CI test image (`--target test`):
+#   test-deps  [vllm-runtime-base]  + every test requirement, DeepEP  (changes with requirements/)
+#   test-check [layer-tools]       checks test-deps against vLLM's requirements
+#   test-src   [layer-tools]       records the merge base for the Python-only install test
+#   test       [test-deps]         links in vLLM's three file layers and the source tree
+#
+# PHASE 5, release image (`--target vllm-openai`):
+#   release-deps  [vllm-runtime-base]  + DeepEP, optional KV connectors and EFA, Rubin overrides
+#   release-check [layer-tools]        checks release-deps against vLLM's requirements
+#   vllm-base     [release-deps]       links in vLLM's three file layers; no RUN from here on
+#   └─ vllm-openai-base  + labels
+#      ├─ vllm-sagemaker
+#      └─ vllm-openai          release image (default `docker-bake.hcl` target)
+#         └─ vllm-openai-nonroot  opt-in non-root variant (last stage in file)
+#
+# Start with phase 3, then follow phase 4 for CI or phase 5 for release.
+# Both paths use pins and PyTorch versions from phase 1, and DeepEP and vLLM's
+# native, Rust and Python files from phase 2. CI also uses the hybrid test wheels.
+#
+# Ordering rule: within a stage, steps that change rarely come first. A step
+# reruns when its own inputs change or when any step above it reran, so keep
+# per-commit inputs (the wheel, `COPY .`, `.git`) at the bottom.
+# =============================================================================
+
+# =============================================================================
 # VERSION MANAGEMENT
 # =============================================================================
 # ARG defaults in this Dockerfile are the source of truth for pinned versions.
@@ -55,6 +110,8 @@ ARG EFA_INSTALLER_SHA256=83993044fa4df3dc2f8b5c2f7051d61b9689441be023a2c92ea51d3
 ARG BUILD_BASE_IMAGE=pytorch/manylinux2_28-builder:cuda13.2-9f3983c9d680f3cc243dfa0524efcb881be7869e
 # Using cuda base image with minimal dependencies necessary for JIT compilation (FlashInfer, DeepGEMM, EP kernels)
 ARG FINAL_BASE_IMAGE=nvidia/cuda:${CUDA_VERSION}-base-ubuntu${UBUNTU_VERSION}
+# Lays out vLLM's files. Must have the runtime image's Python version.
+ARG PYTHON_BASE_IMAGE=python:${PYTHON_VERSION}-slim
 
 # By parameterizing the Deadsnakes repository URL, we allow third-party to use
 # their own mirror. When doing so, we don't benefit from the transparent
@@ -103,7 +160,13 @@ ARG UV_KEYRING_PROVIDER=${PIP_KEYRING_PROVIDER}
 # Flag enables built-in KV-connector dependency libs into docker images
 ARG INSTALL_KV_CONNECTORS=false
 
-#################### TOOLCHAIN IMAGE ####################
+# =============================================================================
+# PHASE 1 of 5: BUILD ENVIRONMENT
+# Stages: toolchain, requirement-pins, base.
+# Rust uses the toolchain directly. CUDA builds also need the pinned PyTorch.
+# =============================================================================
+
+#################### STAGE: toolchain ####################
 # Keep the compiler toolchain independent of Python requirements.
 FROM ${BUILD_BASE_IMAGE} AS toolchain
 
@@ -200,15 +263,24 @@ ENV VLLM_ENABLE_CUDA_COMPATIBILITY=0
 
 WORKDIR /workspace
 
-#################### REQUIREMENT PINS ####################
+#################### STAGE: requirement-pins ####################
 # Extract pins so each stage copies only the versions it needs.
 FROM toolchain AS requirement-pins
+ARG CUDA_VERSION
 ARG INSTALL_RUBIN_PRERELEASE
 COPY requirements/cuda.txt /tmp/cuda.txt
+# flashinfer.txt also carries the pins of the FlashInfer dependencies that
+# requirements/cuda.txt pins, so they are installed once, at the pinned version.
 RUN mkdir /pins \
+    && if [ "$(echo $CUDA_VERSION | cut -d. -f1)" = "12" ]; then \
+        sed -i 's/^nvidia-cutlass-dsl\[cu13\]/nvidia-cutlass-dsl/' /tmp/cuda.txt; \
+    fi \
     && grep -E '^(torch|torchaudio|torchvision)==' /tmp/cuda.txt \
         | sed 's/[[:space:]]*#.*$//' > /pins/torch.txt \
-    && test "$(wc -l < /pins/torch.txt)" -eq 3
+    && test "$(wc -l < /pins/torch.txt)" -eq 3 \
+    && grep -E '^(flashinfer-python|nvidia-cutlass-dsl(\[cu13\])?|apache-tvm-ffi|nvidia-cudnn-frontend)[=<>!~]' /tmp/cuda.txt \
+        | sed 's/[[:space:]]*#.*$//' > /pins/flashinfer.txt \
+    && test "$(wc -l < /pins/flashinfer.txt)" -eq 4
 # Keep this file empty for builds that don't use Rubin pins.
 COPY requirements/rubin-prerelease.txt /tmp/rubin-prerelease.txt
 RUN if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
@@ -216,8 +288,11 @@ RUN if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
     else \
         : > /pins/rubin-prerelease.txt; \
     fi
+# Extract only the uv settings that affect test dependencies.
+COPY pyproject.toml tools/ci/extract_uv_config.py /tmp/
+RUN python3 /tmp/extract_uv_config.py /tmp/pyproject.toml /pins/uv-pyproject.toml
 
-#################### BASE BUILD IMAGE ####################
+#################### STAGE: base ####################
 # Install PyTorch here and defer other runtime dependencies until after compilation.
 FROM toolchain AS base
 
@@ -269,9 +344,16 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 # kernel needs PTX, add +PTX to that kernel's CMake arch list instead.
 ARG torch_cuda_arch_list='7.5 8.0 8.6 8.9 9.0 10.0 11.0 12.0'
 ENV TORCH_CUDA_ARCH_LIST=${torch_cuda_arch_list}
-#################### BUILD BASE IMAGE ####################
 
-#################### HYBRID TEST WHEELS IMAGE ####################
+# =============================================================================
+# PHASE 2 of 5: BUILD ARTIFACTS
+# Stages: hybrid-test-wheels, rust-build-cache, layer-tools, rust-build,
+# build-deps, csrc-build, kernel-symbol-map-build, kernel-symbol-map, build,
+# extensions-build, dev, native-files, rust-files, python-files.
+# Build the wheels and file layers that phases 4 and 5 install.
+# =============================================================================
+
+#################### STAGE: hybrid-test-wheels ####################
 # mamba-ssm and causal-conv1d for the hybrid-model tests, built from pinned
 # commits against base's torch. It rebuilds with base, in parallel with the
 # longer csrc-build, so it adds no time to the image build. No arm64 or Rubin
@@ -280,9 +362,6 @@ ENV TORCH_CUDA_ARCH_LIST=${torch_cuda_arch_list}
 # warns, and only the hybrid jobs fail (in check-hybrid-test-deps.py) instead
 # of the whole nightly run.
 FROM base AS hybrid-test-wheels
-ARG TARGETPLATFORM
-ARG INSTALL_RUBIN_PRERELEASE
-ARG PYTORCH_NIGHTLY
 ARG max_jobs=2
 WORKDIR /workspace
 COPY requirements/build/hybrid-test-deps.txt requirements/build/hybrid-test-deps.txt
@@ -296,13 +375,10 @@ RUN --mount=type=cache,target=/opt/uv/cache \
          || { [ "${PYTORCH_NIGHTLY}" = "1" ] \
               && echo "WARNING: mamba-ssm/causal-conv1d failed to build against torch nightly" \
               && rm -rf /wheels/*; }; }
-#################### HYBRID TEST WHEELS IMAGE ####################
 
-#################### RUST BUILD IMAGE ####################
+#################### STAGE: rust-build-cache ####################
 # Rust can build alongside the CUDA extensions without PyTorch.
 FROM toolchain AS rust-build-cache
-ARG USE_SCCACHE
-ARG SCCACHE_ENDPOINT
 
 # Install native tools needed only for Rust builds.
 RUN dnf install -y --setopt=install_weak_deps=False make perl-core \
@@ -331,7 +407,7 @@ ENV CARGO_BUILD_JOBS=4
 ENV SCCACHE_SERVER_PORT=4227
 
 # Build with a stable version so this target snapshot is keyed only by Rust
-# inputs. The child stage below relinks the crates that embed the exact version.
+# inputs. The rust-build stage stamps the exact version into the binary.
 RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,target=/root/.cargo/git,sharing=locked \
     --mount=type=secret,id=aws-credentials,target=/root/.aws/credentials,required=false \
@@ -345,19 +421,42 @@ RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
         sccache --show-stats; \
     fi
 
-# Relink with the exact Git-derived package version.
-FROM rust-build-cache AS rust-build
-# Few crates recompile here, far from the open-file limit, and the job count
-# also caps the thin-LTO threads: lift the cap, as docker/Dockerfile.rocm does.
-ENV CARGO_BUILD_JOBS=default
+#################### STAGE: layer-tools ####################
+# Small image for rust-build, the *-files and *-check stages and test-src, so a
+# Python edit on a fresh builder pulls neither the compilers nor the runtime image.
+FROM ${PYTHON_BASE_IMAGE} AS layer-tools
 
-RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
-    --mount=type=cache,target=/root/.cargo/git,sharing=locked \
-    --mount=type=bind,source=.git,target=.git \
-    SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}" bash tools/build_rust.sh
-#################### RUST BUILD IMAGE ####################
+ARG PYTHON_VERSION
+ARG PIP_INDEX_URL
+ARG PIP_EXTRA_INDEX_URL
 
-#################### BUILD DEPS IMAGE ####################
+RUN python3 -c "import sys; v = '%d.%d' % sys.version_info[:2]; \
+        sys.exit(v != '${PYTHON_VERSION}' and f'PYTHON_BASE_IMAGE has Python {v}')" \
+    && apt-get update -y \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    && git config --system --add safe.directory '*' \
+    && pip install --no-cache-dir --root-user-action=ignore \
+        'packaging>=24.2' \
+        pybase64 \
+        'setuptools>=77.0.3,<81.0.0' \
+        'setuptools-scm>=8.0' \
+        'setuptools-rust>=1.9.0' \
+        wheel
+
+WORKDIR /workspace
+COPY tools/ci/image_layers.py tools/ci/image_layers.py
+
+#################### STAGE: rust-build ####################
+# Stamp the exact Git-derived package version into the cached binary.
+FROM layer-tools AS rust-build
+COPY tools/build_rust.py tools/build_rust.py
+COPY --from=rust-build-cache /workspace/vllm/vllm-rs /workspace/vllm/_rust_*.so vllm/
+RUN --mount=type=bind,source=.git,target=.git \
+    SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}" \
+    python3 tools/build_rust.py --stamp vllm/vllm-rs
+
+#################### STAGE: build-deps ####################
 # Share build requirements between csrc-build and build.
 FROM base AS build-deps
 
@@ -389,7 +488,8 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         --index-strategy unsafe-first-match; \
     fi
 
-#################### CSRC BUILD IMAGE ####################
+#################### STAGE: csrc-build ####################
+# A fixed wheel version keeps Git metadata out of the native build cache key.
 FROM build-deps AS csrc-build
 
 WORKDIR /workspace
@@ -407,9 +507,6 @@ ENV MAX_JOBS=${max_jobs}
 # number of threads used by nvcc
 ARG nvcc_threads=8
 ENV NVCC_THREADS=$nvcc_threads
-
-ARG USE_SCCACHE
-ARG SCCACHE_ENDPOINT
 
 # Flag to control whether to use pre-built vLLM wheels
 ARG VLLM_USE_PRECOMPILED=""
@@ -458,9 +555,7 @@ RUN --mount=type=cache,target=/root/.cache/ccache \
         python3 setup.py bdist_wheel --dist-dir=dist --py-limited-api=cp311; \
     fi
 
-#################### CSRC BUILD IMAGE ####################
-
-#################### KERNEL SYMBOL MAP ####################
+#################### STAGE: kernel-symbol-map-build, kernel-symbol-map ####################
 # Keep the per-commit CI symbol map outside the image build path.
 FROM csrc-build AS kernel-symbol-map-build
 ARG VLLM_KERNEL_SYMBOL_MAP=""
@@ -477,17 +572,64 @@ RUN mkdir -p /kernel-symbol-map \
 FROM scratch AS kernel-symbol-map
 COPY --from=kernel-symbol-map-build /kernel-symbol-map/ /
 
-#################### EXTENSIONS BUILD IMAGE ####################
-# Build DeepEP independently of csrc-build.
-FROM base AS extensions-build
-ARG CUDA_VERSION
-
-# This timeout (in seconds) is necessary when installing some dependencies via uv since it's likely to time out
-ENV UV_HTTP_TIMEOUT=500
-ENV UV_INDEX_STRATEGY="unsafe-best-match"
-ENV UV_LINK_MODE=copy
+#################### STAGE: build ####################
+# Packages the wheel for PyPI from the source tree plus the prebuilt native and
+# Rust artifacts. The images use native-files, rust-files and python-files.
+FROM build-deps AS build
 
 WORKDIR /workspace
+
+# Copy pre-built csrc wheel directly
+COPY --from=csrc-build /workspace/dist /precompiled-wheels
+COPY --exclude=.git . .
+
+# Drop the pre-built Rust artifacts into the source tree. setup.py detects
+# them and ships them as-is, skipping the local Rust build.
+COPY --from=rust-build /workspace/vllm/vllm-rs vllm/vllm-rs
+COPY --from=rust-build /workspace/vllm/_rust_*.so vllm/
+
+ARG GIT_REPO_CHECK=0
+RUN --mount=type=bind,source=.git,target=.git \
+    if [ "$GIT_REPO_CHECK" != "0" ]; then bash tools/check_repo.sh ; fi
+
+ARG vllm_target_device="cuda"
+ENV VLLM_TARGET_DEVICE=${vllm_target_device}
+
+# Skip adding +precompiled suffix to version (preserves git-derived version)
+ENV VLLM_SKIP_PRECOMPILED_VERSION_SUFFIX=1
+
+# Use existing torch for nightly and Rubin prerelease builds
+RUN --mount=type=cache,target=/opt/uv/cache \
+    if [ "${PYTORCH_NIGHTLY}" = "1" ] || \
+        [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
+        python3 tools/use_existing_torch.py --prefix; \
+    fi
+
+# Build the vLLM wheel
+RUN --mount=type=cache,target=/opt/uv/cache \
+    --mount=type=bind,source=.git,target=.git \
+    if [ "${vllm_target_device}" = "cuda" ]; then \
+        export VLLM_USE_PRECOMPILED=1; \
+        export VLLM_PRECOMPILED_WHEEL_LOCATION=$(ls /precompiled-wheels/*.whl); \
+    fi && \
+    python3 setup.py bdist_wheel --dist-dir=dist --py-limited-api=cp311
+
+# Check the size of the CUDA 13 wheel uploaded to PyPI
+COPY .buildkite/check-wheel-size.py check-wheel-size.py
+# sync the default value with .buildkite/check-wheel-size.py
+ARG VLLM_MAX_SIZE_MB=500
+ENV VLLM_MAX_SIZE_MB=$VLLM_MAX_SIZE_MB
+ARG RUN_WHEEL_CHECK=true
+RUN if [ "$RUN_WHEEL_CHECK" = "true" ] && \
+        [ "${CUDA_VERSION%%.*}" = "13" ]; then \
+        python3 check-wheel-size.py dist; \
+    else \
+        echo "Skipping wheel size check."; \
+    fi
+
+#################### STAGE: extensions-build ####################
+# DeepEP wheels. Runs in parallel with csrc-build.
+FROM base AS extensions-build
 
 # Build DeepEP wheels
 COPY tools/ep_kernels/install_python_libraries.sh /tmp/install_python_libraries.sh
@@ -522,82 +664,14 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 # The checksum invalidates installs when the mounted wheels change.
 RUN sha256sum /tmp/ep_kernels_workspace/dist/*.whl \
     > /tmp/ep_kernels_workspace/dist/wheels.sha256
-#################### EXTENSIONS BUILD IMAGE ####################
 
-#################### WHEEL BUILD IMAGE ####################
-FROM build-deps AS build
-
-WORKDIR /workspace
-
-# Copy pre-built csrc wheel directly
-COPY --from=csrc-build /workspace/dist /precompiled-wheels
-# Exclude .git (~362 MB) so it is not exported in the mode=max cache
-# layer on every commit; the RUNs below bind-mount .git when needed.
-COPY --exclude=.git . .
-
-# Drop the pre-built Rust artifacts into the source tree. setup.py detects
-# them and ships them as-is, skipping the local Rust build.
-COPY --from=rust-build /workspace/vllm/vllm-rs vllm/vllm-rs
-COPY --from=rust-build /workspace/vllm/_rust_*.so vllm/
-
-ARG GIT_REPO_CHECK=0
-RUN --mount=type=bind,source=.git,target=.git \
-    if [ "$GIT_REPO_CHECK" != "0" ]; then bash tools/check_repo.sh ; fi
-
-ARG vllm_target_device="cuda"
-ENV VLLM_TARGET_DEVICE=${vllm_target_device}
-
-# Skip adding +precompiled suffix to version (preserves git-derived version)
-ENV VLLM_SKIP_PRECOMPILED_VERSION_SUFFIX=1
-
-# Use existing torch for nightly and Rubin prerelease builds
-RUN --mount=type=cache,target=/opt/uv/cache \
-    if [ "${PYTORCH_NIGHTLY}" = "1" ] || \
-        [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
-        python3 tools/use_existing_torch.py --prefix; \
-    fi
-
-# Build the vLLM wheel
-RUN --mount=type=cache,target=/opt/uv/cache \
-    --mount=type=bind,source=.git,target=.git \
-    if [ "${vllm_target_device}" = "cuda" ]; then \
-        export VLLM_USE_PRECOMPILED=1; \
-        export VLLM_PRECOMPILED_WHEEL_LOCATION=$(ls /precompiled-wheels/*.whl); \
-    fi && \
-    python3 setup.py bdist_wheel --dist-dir=dist --py-limited-api=cp311
-
-# Record the wheel checksum so downstream stages can bust their layer cache
-# when the wheel changes, without copying the wheel itself into the image.
-RUN sha256sum dist/*.whl > dist/wheel.sha256
-
-# Check the size of the CUDA 13 wheel uploaded to PyPI
-COPY .buildkite/check-wheel-size.py check-wheel-size.py
-# sync the default value with .buildkite/check-wheel-size.py
-ARG VLLM_MAX_SIZE_MB=500
-ENV VLLM_MAX_SIZE_MB=$VLLM_MAX_SIZE_MB
-ARG RUN_WHEEL_CHECK=true
-RUN if [ "$RUN_WHEEL_CHECK" = "true" ] && \
-        [ "${CUDA_VERSION%%.*}" = "13" ]; then \
-        python3 check-wheel-size.py dist; \
-    else \
-        echo "Skipping wheel size check."; \
-    fi
-
-#################### WHEEL BUILD IMAGE ####################
-
-#################### DEV IMAGE ####################
+#################### STAGE: dev ####################
+# Development image: base plus all runtime and dev requirements. On the path
+# to neither shipped image.
 FROM base AS dev
 
 ARG PIP_INDEX_URL UV_INDEX_URL
 ARG PIP_EXTRA_INDEX_URL UV_EXTRA_INDEX_URL
-ARG PYTORCH_CUDA_INDEX_BASE_URL
-
-# This timeout (in seconds) is necessary when installing some dependencies via uv since it's likely to time out
-# Reference: https://github.com/astral-sh/uv/pull/1694
-ENV UV_HTTP_TIMEOUT=500
-ENV UV_INDEX_STRATEGY="unsafe-best-match"
-# Use copy mode to avoid hardlink failures with Docker cache mounts
-ENV UV_LINK_MODE=copy
 
 # Install libnuma-dev, required by fastsafetensors (fixes #20384)
 RUN dnf install -y numactl-devel \
@@ -652,9 +726,67 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         --index-strategy unsafe-first-match; \
     fi
 
-#################### DEV IMAGE ####################
-#################### vLLM installation IMAGE ####################
-# image with vLLM installed
+#################### STAGE: native-files ####################
+# The compiled extensions and the sources vendored with them.
+FROM layer-tools AS native-files
+COPY --from=csrc-build /workspace/dist /csrc-wheel
+COPY .buildkite/check-wheel-size.py check-wheel-size.py
+# Catch most oversized PyPI wheels here. The build stage checks the full wheel.
+ARG CUDA_VERSION
+ARG VLLM_MAX_SIZE_MB=500
+ARG RUN_WHEEL_CHECK=true
+RUN if [ "$RUN_WHEEL_CHECK" = "true" ] && [ "${CUDA_VERSION%%.*}" = "13" ]; then \
+        VLLM_MAX_SIZE_MB="${VLLM_MAX_SIZE_MB}" python3 check-wheel-size.py /csrc-wheel; \
+    fi \
+    && python3 tools/ci/image_layers.py native /csrc-wheel/*.whl /out /record.csv
+
+#################### STAGE: rust-files ####################
+FROM layer-tools AS rust-files
+# Copied, so that a named build context can replace rust-build.
+COPY --from=rust-build /workspace/vllm/ vllm/
+RUN python3 tools/ci/image_layers.py rust vllm /out /record.csv \
+    && vllm/vllm-rs --version
+
+#################### STAGE: python-files ####################
+# Python files, package metadata and console scripts.
+FROM layer-tools AS python-files
+
+ARG CUDA_VERSION
+ARG PYTORCH_NIGHTLY
+ARG INSTALL_RUBIN_PRERELEASE
+
+COPY --from=native-files /record.csv /records/native.csv
+COPY --from=rust-files /record.csv /records/rust.csv
+COPY tools/use_existing_torch.py tools/use_existing_torch.py
+COPY pyproject.toml setup.py README.md LICENSE ./
+COPY requirements requirements/
+COPY vllm vllm/
+
+# The source copy is partial, so ask the full checkout whether it is dirty.
+ARG GIT_REPO_CHECK=0
+RUN --mount=type=bind,source=.git,target=.git \
+    --mount=type=bind,target=/src \
+    if [ "$GIT_REPO_CHECK" != "0" ]; then (cd /src && bash tools/check_repo.sh); fi \
+    && DIRTY=$(git -C /src diff --quiet && echo false || echo true) \
+    && export SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=${DIRTY}}" \
+    && if [ "${PYTORCH_NIGHTLY}" = "1" ] || [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
+        python3 tools/use_existing_torch.py --prefix; \
+    fi \
+    && VLLM_SKIP_NATIVE_BUILD=1 VLLM_TARGET_DEVICE=cuda VLLM_CUDA_VERSION="${CUDA_VERSION}" \
+        python3 setup.py bdist_wheel --dist-dir=dist \
+    && pip install --no-index --no-deps --no-compile --root-user-action=ignore \
+        --prefix /out/usr/local dist/*.whl \
+    && python3 tools/ci/image_layers.py python /out /records/native.csv /records/rust.csv \
+    && cp /out/usr/local/lib/python*/dist-packages/vllm-*.dist-info/METADATA /METADATA
+
+# =============================================================================
+# PHASE 3 of 5: RUNTIME BASE
+# Stage: vllm-runtime-base.
+# What the release image and the CI test image share: OS packages, Python,
+# CUDA JIT tools and the runtime Python requirements. No vLLM code yet.
+# =============================================================================
+
+#################### STAGE: vllm-runtime-base ####################
 FROM ${FINAL_BASE_IMAGE} AS vllm-runtime-base
 
 ARG INSTALL_RUBIN_PRERELEASE
@@ -670,7 +802,6 @@ ARG GET_PIP_URL
 
 ENV DEBIAN_FRONTEND=noninteractive
 WORKDIR /vllm-workspace
-
 
 # Python version string for paths (e.g., "314" for 3.14)
 RUN PYTHON_VERSION_STR=$(echo ${PYTHON_VERSION} | sed 's/\.//g') && \
@@ -843,32 +974,61 @@ ENV VLLM_ENABLE_CUDA_COMPATIBILITY=0
 # The final image's compat libraries, which can be newer than torch's CUDA.
 ENV VLLM_CUDA_COMPATIBILITY_PATH=/usr/local/cuda/compat
 
-# ============================================================
-# SLOW-CHANGING DEPENDENCIES BELOW
-# These are the expensive layers that we want to cache
-# ============================================================
-
-# Install PyTorch and core CUDA dependencies
-# This is ~2GB and rarely changes
+# The three installs below go from largest and rarest to change to smallest
+# and most often changed, so a routine dependency bump reruns only the last
+# one and hosts do not pull PyTorch or the FlashInfer kernels again.
 ARG PYTORCH_CUDA_INDEX_BASE_URL
+
+# 1. PyTorch and its CUDA libraries. Reruns only when a PyTorch pin changes.
+COPY --from=requirement-pins /pins/torch.txt /tmp/pins/torch.txt
+COPY --from=requirement-pins /pins/rubin-prerelease.txt /tmp/vllm-requirements/rubin-prerelease.txt
+RUN --mount=type=cache,target=/opt/uv/cache \
+    if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
+        uv pip install --system \
+            --prerelease=allow --index-strategy unsafe-first-match \
+            -r /tmp/vllm-requirements/rubin-prerelease.txt; \
+    else \
+        # The CUDA-specific index goes in --extra-index-url, which uv ranks
+        # above --index-url: see the same install in the base stage.
+        uv pip install --system \
+            -r /tmp/pins/torch.txt \
+            --index-url https://pypi.org/simple \
+            --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
+            --index-strategy unsafe-first-match; \
+    fi
+
+# 2. FlashInfer with its precompiled kernels for all GPU architectures (the
+# default). Keep the installed torch and CUDA bindings: resolving FlashInfer
+# alone can replace the CUDA 13 torch wheel with a CUDA 12 build.
+# `vllm download-kernels` wraps this command but vLLM is only installed in later
+# stages, and running it there would rebuild this large layer for every wheel.
+COPY --from=requirement-pins /pins/flashinfer.txt /tmp/pins/flashinfer.txt
+RUN --mount=type=cache,target=/opt/uv/cache \
+    --mount=type=cache,target=/opt/pip/cache \
+    uv pip freeze --system > /tmp/pins/installed.txt \
+    && if ! grep -q '^torch==' /tmp/pins/installed.txt; then \
+        echo "Expected an installed torch version before installing FlashInfer" >&2; \
+        exit 1; \
+    fi \
+    && grep -E '^(torch|cuda-bindings)==' /tmp/pins/installed.txt > /tmp/pins/constraints.txt \
+    && uv pip install --system -c /tmp/pins/constraints.txt \
+        -r /tmp/pins/flashinfer.txt \
+        --index-url https://pypi.org/simple \
+        --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
+        --index-strategy unsafe-first-match \
+    && PIP_CACHE_DIR=/opt/pip/cache flashinfer download-kernels
+
+# 3. Every other runtime requirement. The packages installed above already
+# satisfy their pins, so this adds only the rest.
 COPY requirements/common.txt /tmp/common.txt
 COPY requirements/cuda.txt /tmp/requirements-cuda.txt
 RUN --mount=type=cache,target=/opt/uv/cache \
-    --mount=type=bind,source=requirements/rubin-prerelease.txt,target=/tmp/vllm-requirements/rubin-prerelease.txt,ro \
-    if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ] && \
-        [ ! -f /tmp/vllm-requirements/rubin-prerelease.txt ]; then \
-        echo "INSTALL_RUBIN_PRERELEASE=true requires requirements/rubin-prerelease.txt" >&2; \
-        exit 1; \
-    fi && \
     if [ "$(echo $CUDA_VERSION | cut -d. -f1)" = "12" ]; then \
         sed -i 's/^nvidia-cutlass-dsl\[cu13\]/nvidia-cutlass-dsl/' /tmp/requirements-cuda.txt; \
         sed -i 's/^humming-kernels\[cu13\]/humming-kernels[cu12]/' /tmp/requirements-cuda.txt; \
     fi && \
     if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
-        uv pip install --system \
-            --prerelease=allow --index-strategy unsafe-first-match \
-            -r /tmp/vllm-requirements/rubin-prerelease.txt \
-        && sed -Ei '/^[[:space:]]*(torch|torchvision|torchaudio)[[:space:]]*==/Id' \
+        sed -Ei '/^[[:space:]]*(torch|torchvision|torchaudio)[[:space:]]*==/Id' \
             /tmp/requirements-cuda.txt \
         && uv pip install --system -r /tmp/requirements-cuda.txt \
         && uv pip install --system \
@@ -881,13 +1041,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
             --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
             --index-strategy unsafe-first-match; \
     fi && \
-    rm /tmp/requirements-cuda.txt /tmp/common.txt
-
-# Install FlashInfer's precompiled kernels for all GPU architectures (the default).
-# `vllm download-kernels` wraps this command but vLLM is only installed in later
-# stages, and running it there would rebuild this large layer for every wheel.
-RUN --mount=type=cache,target=/opt/pip/cache \
-    PIP_CACHE_DIR=/opt/pip/cache flashinfer download-kernels
+    rm -r /tmp/requirements-cuda.txt /tmp/common.txt /tmp/vllm-requirements /tmp/pins
 
 # FlashInfer's PyPI wheel leaves out the sources of its experimental kernels.
 # vLLM JIT-compiles one of them, the Cake NVFP4 MLA decode (`nvfp4` KV cache on
@@ -938,82 +1092,27 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         "timm${TIMM_VERSION}" "runai-model-streamer[s3,gcs,azure]${RUNAI_MODEL_STREAMER_VERSION}" \
         "gguf${GGUF_VERSION}"
 
-# ============================================================
-# VLLM INSTALLATION (depends on build stage)
-# ============================================================
-
-FROM vllm-runtime-base AS vllm-base
-
-ARG PIP_INDEX_URL UV_INDEX_URL
-ARG PIP_EXTRA_INDEX_URL UV_EXTRA_INDEX_URL
-ARG PYTORCH_CUDA_INDEX_BASE_URL
-ARG PIP_KEYRING_PROVIDER UV_KEYRING_PROVIDER
-
-# We can specify the standard or nightly build of PyTorch
-ARG PYTORCH_NIGHTLY
-
-# Install vLLM wheel first, so that torch etc will be installed.
-# Check whether to install torch nightly instead of release for this build.
-COPY --from=base /workspace/torch_lib_versions.txt torch_lib_versions.txt
-# Copy only the wheel checksum (a few bytes) so a wheel change invalidates this
-# install layer. The wheel itself is bind-mounted below and never enters the
-# image. Without this the bind mount is not part of the layer cache key, so a
-# warm BuildKit agent can skip the install and ship a stale wheel.
-COPY --from=build /workspace/dist/wheel.sha256 /tmp/vllm-wheel.sha256
-RUN --mount=type=bind,from=build,src=/workspace/dist,target=/vllm-workspace/dist \
-    --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
-    --mount=type=cache,target=/opt/uv/cache \
-    /tmp/uv_install_cuda.sh "${PYTORCH_NIGHTLY}" "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" dist/*.whl
-
-# Expose the Rust frontend bundled in the wheel on the container's PATH.
-RUN ln -s "$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')/vllm/vllm-rs" /usr/local/bin/vllm-rs \
-    && vllm-rs --version
-
-RUN --mount=type=cache,target=/opt/uv/cache \
-. /etc/environment && \
-uv pip list
-
-# Pytorch now installs NVSHMEM, setting LD_LIBRARY_PATH
-ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH
-
-# Install EP kernels wheels (DeepEP) that have been built in the `extensions-build` stage.
-# As with the vLLM wheel above, copy only the checksum to bust the layer cache
-# and bind-mount the wheel for the actual install to keep it out of the image.
-COPY --from=extensions-build /tmp/ep_kernels_workspace/dist/wheels.sha256 /tmp/ep-kernels-wheels.sha256
-RUN --mount=type=bind,from=extensions-build,src=/tmp/ep_kernels_workspace/dist,target=/vllm-workspace/ep_kernels/dist \
-    --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
-    --mount=type=cache,target=/opt/uv/cache \
-    /tmp/uv_install_cuda.sh 0 "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" ep_kernels/dist/*.whl
-
 # CUDA image changed from /usr/local/nvidia to /usr/local/cuda in 12.8 but will
 # return to /usr/local/nvidia in 13.0 to allow container providers to mount drivers
 # consistently from the host (see https://github.com/vllm-project/vllm/issues/18859).
-# Until then, add /usr/local/nvidia/lib64 before the image cuda path to allow override.
+# Until then, add /usr/local/nvidia/lib64 before the image cuda path (already on
+# LD_LIBRARY_PATH via CUDA_HOME above) to allow override.
 ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib64:${LD_LIBRARY_PATH}
 
-# Copy examples and benchmarks at the end to minimize cache invalidation
-COPY examples examples
-COPY benchmarks benchmarks
-COPY ./vllm/collect_env.py .
-#################### vLLM installation IMAGE ####################
-#################### TEST IMAGE ####################
+# =============================================================================
+# PHASE 4 of 5: CI TEST IMAGE
+# Stages: test-deps, test-packages, test-check, test-src, test.
+# The per-commit CI image (`--target test`). Nothing in the release image
+# comes from this phase.
+# =============================================================================
+
+#################### STAGE: test-deps ####################
 # Stable dependencies for the unit testing image
 FROM vllm-runtime-base AS test-deps
 
-ARG PYTHON_VERSION
-ARG TARGETPLATFORM
-
 ARG PIP_INDEX_URL UV_INDEX_URL
 ARG PIP_EXTRA_INDEX_URL UV_EXTRA_INDEX_URL
-ARG PYTORCH_CUDA_INDEX_BASE_URL
 ARG PIP_KEYRING_PROVIDER UV_KEYRING_PROVIDER
-
-# This timeout (in seconds) is necessary when installing some dependencies via uv since it's likely to time out
-# Reference: https://github.com/astral-sh/uv/pull/1694
-ENV UV_HTTP_TIMEOUT=500
-ENV UV_INDEX_STRATEGY="unsafe-best-match"
-# Use copy mode to avoid hardlink failures with Docker cache mounts
-ENV UV_LINK_MODE=copy
 
 RUN apt-get update -y \
     && apt-get install -y git \
@@ -1022,14 +1121,22 @@ RUN apt-get update -y \
 # We can specify the standard or nightly build of PyTorch
 ARG PYTORCH_NIGHTLY
 
+# Install hybrid test wheels offline. The test lock supplies their dependencies.
+RUN --mount=type=bind,from=hybrid-test-wheels,source=/wheels,target=/tmp/hybrid-test-wheels \
+    --mount=type=cache,target=/opt/uv/cache \
+    if ls /tmp/hybrid-test-wheels/*.whl >/dev/null 2>&1; then \
+        uv pip install --system --no-deps --offline /tmp/hybrid-test-wheels/*.whl \
+        && cp /tmp/hybrid-test-wheels/commits.txt /opt/hybrid-test-deps-commits.txt; \
+    fi
+
 # Install development dependencies (for testing)
 COPY requirements/common.txt requirements/common.txt
 COPY requirements/lint.txt requirements/lint.txt
 COPY requirements/test/cuda.in requirements/test/cuda.in
 COPY requirements/test/cuda.txt requirements/test/cuda.txt
 COPY requirements/dev.txt requirements/dev.txt
-# uv reads `[tool.uv] exclude-dependencies` from here when recompiling below.
-COPY pyproject.toml pyproject.toml
+# Use the extracted uv settings when installing test dependencies.
+COPY --from=requirement-pins /pins/uv-pyproject.toml pyproject.toml
 COPY tools/use_existing_torch.py tools/use_existing_torch.py
 COPY --from=base /workspace/torch_lib_versions.txt torch_lib_versions.txt
 RUN --mount=type=cache,target=/opt/uv/cache \
@@ -1057,10 +1164,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         fi \
     fi
 
-# KV connectors for the P/D and connector suites, so CI jobs never install them
-# at runtime. Lock entries the image lacks are installed hash-verified, and the
-# install must not change any preinstalled package. The test stage checks the
-# finished environment against the lock. Targets the stable x86_64 CUDA 13 image.
+# Install missing KV connectors from the lock on stable x86 CUDA 13.
 COPY requirements/test/kv_connectors_cuda.txt requirements/test/kv_connectors_cuda.txt
 COPY tools/kv_connector_lock.py tools/kv_connector_lock.py
 RUN --mount=type=cache,target=/opt/uv/cache \
@@ -1080,14 +1184,17 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         && rm -f /tmp/kv-before.txt /tmp/kv-after.txt /tmp/kv-new.txt; \
     fi
 
-# Prebuilt hybrid-model test extensions. --no-deps --offline: their dependencies
-# come only from the hash-pinned test requirements installed above.
-RUN --mount=type=bind,from=hybrid-test-wheels,source=/wheels,target=/tmp/hybrid-test-wheels \
+# Resolve runtime dependencies here so installing the wheel cannot change them.
+COPY requirements/cuda.txt requirements/cuda.txt
+RUN --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
     --mount=type=cache,target=/opt/uv/cache \
-    if ls /tmp/hybrid-test-wheels/*.whl >/dev/null 2>&1; then \
-        uv pip install --system --no-deps --offline /tmp/hybrid-test-wheels/*.whl \
-        && cp /tmp/hybrid-test-wheels/commits.txt /opt/hybrid-test-deps-commits.txt; \
-    fi
+    # The same CUDA 12 substitutions setup.py makes in the wheel's requirements.
+    if [ "${CUDA_VERSION%%.*}" = "12" ]; then \
+        sed -i 's/^nvidia-cutlass-dsl\[cu13\]/nvidia-cutlass-dsl/' requirements/cuda.txt; \
+        sed -i 's/^humming-kernels\[cu13\]/humming-kernels[cu12]/' requirements/cuda.txt; \
+    fi \
+    && if [ "${PYTORCH_NIGHTLY}" = "1" ]; then python3 tools/use_existing_torch.py --prefix; fi \
+    && /tmp/uv_install_cuda.sh "${PYTORCH_NIGHTLY}" "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" -r requirements/cuda.txt
 
 # torchao and conch for the Quantization steps, which put /opt/quantization-deps on
 # PYTHONPATH. Kept out of site-packages so other jobs never see them (see
@@ -1106,56 +1213,62 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         exit 1; \
     fi
 
-# image to run unit testing suite
-# note that this uses vllm installed by `pip`
-FROM test-deps AS test
-
-ARG PYTHON_VERSION
-ARG TARGETPLATFORM
-
-ARG PIP_INDEX_URL UV_INDEX_URL
-ARG PIP_EXTRA_INDEX_URL UV_EXTRA_INDEX_URL
-ARG PYTORCH_CUDA_INDEX_BASE_URL
-ARG PIP_KEYRING_PROVIDER UV_KEYRING_PROVIDER
-
-# We can specify the standard or nightly build of PyTorch
-ARG PYTORCH_NIGHTLY
-
-# Install vLLM and EP kernel wheels after the stable test dependencies so
-# source-only changes do not invalidate the dependency layers above.
-COPY --from=base /workspace/torch_lib_versions.txt torch_lib_versions.txt
-COPY --from=build /workspace/dist/wheel.sha256 /tmp/vllm-wheel.sha256
-RUN --mount=type=bind,from=build,src=/workspace/dist,target=/vllm-workspace/dist \
-    --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
-    --mount=type=cache,target=/opt/uv/cache \
-    /tmp/uv_install_cuda.sh "${PYTORCH_NIGHTLY}" "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" dist/*.whl
-
-# Pytorch now installs NVSHMEM, setting LD_LIBRARY_PATH
-ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH
-
-COPY --from=extensions-build /tmp/ep_kernels_workspace/dist/wheels.sha256 /tmp/ep-kernels-wheels.sha256
-RUN --mount=type=bind,from=extensions-build,src=/tmp/ep_kernels_workspace/dist,target=/vllm-workspace/ep_kernels/dist \
-    --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
-    --mount=type=cache,target=/opt/uv/cache \
-    /tmp/uv_install_cuda.sh 0 "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" ep_kernels/dist/*.whl
-
-# See the matching comment in the vllm-base stage.
-ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib64:${LD_LIBRARY_PATH}
-
-# Exclude .git (~362 MB) so it never enters the test image or mode=max cache.
-# The one thing tests read from it, the merge base with main, is recorded in
-# .ci-merge-base from a read-only bind mount below.
-COPY --exclude=.git . /vllm-workspace/
-
-# install development dependencies (for testing)
+# Install the test helpers at their final source paths.
+COPY tests/vllm_test_utils tests/vllm_test_utils
 RUN --mount=type=cache,target=/opt/uv/cache \
     uv pip install --system -e tests/vllm_test_utils
 
-# The installs above may move packages the KV connector layer relied on.
+# Install DeepEP last so wheel changes leave other test dependencies cached.
+COPY --from=extensions-build /tmp/ep_kernels_workspace/dist/wheels.sha256 /tmp/ep-kernels-wheels.sha256
+RUN --mount=type=bind,from=extensions-build,src=/tmp/ep_kernels_workspace/dist,target=/tmp/ep-kernels-dist \
+    --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
+    --mount=type=cache,target=/opt/uv/cache \
+    /tmp/uv_install_cuda.sh 0 "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" /tmp/ep-kernels-dist/*.whl
+
+# Nothing installed after the lock may change its packages.
 RUN if [ "${CUDA_VERSION%%.*}" = "13" ] && [ "${PYTORCH_NIGHTLY}" != "1" ] \
         && [ "$TARGETPLATFORM" != "linux/arm64" ]; then \
         python3 tools/kv_connector_lock.py verify requirements/test/kv_connectors_cuda.txt; \
     fi
+
+#################### STAGE: test-packages, test-check ####################
+# vLLM's files are copied in without resolving dependencies, so check them here.
+FROM test-deps AS test-packages
+RUN cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')" \
+    && mkdir /packages && cp --parents ./*.dist-info/METADATA /packages
+
+FROM layer-tools AS test-check
+COPY --from=test-packages /packages /packages
+COPY --from=python-files /METADATA /METADATA
+RUN python3 tools/ci/image_layers.py check /METADATA /packages \
+        || { echo "Add them to requirements/test/cuda.in and recompile the lock" >&2; exit 1; } \
+    && mkdir /ok
+
+#################### STAGE: test-src ####################
+# The merge base, which the Python-only install test reads because the image has
+# no Git history. A shallow checkout may lack origin/main or a common ancestor
+# (exit 1).
+FROM layer-tools AS test-src
+WORKDIR /src
+RUN --mount=type=bind,source=.git,target=/git \
+    git --git-dir=/git show-ref --verify --quiet refs/remotes/origin/main \
+    && git --git-dir=/git merge-base HEAD origin/main > .ci-merge-base \
+    || { test "$?" = 1 && rm -f .ci-merge-base; }
+
+#################### STAGE: test ####################
+# Link each tree separately so Python edits can reuse compiled layers.
+FROM test-deps AS test
+
+# An empty directory, copied so that a failed check fails the build.
+COPY --link --from=test-check /ok/ /
+COPY --link --from=native-files /out/ /
+COPY --link --from=rust-files /out/ /
+COPY --link --from=python-files /out/ /
+# Keep the vllm package off the import path, and in its own layer so a Python
+# edit reuses the rest of the checkout.
+COPY --link --exclude=.git --exclude=.ci-merge-base --exclude=vllm . /vllm-workspace/
+COPY --link vllm /vllm-workspace/src/vllm/
+COPY --link --from=test-src /src/ /vllm-workspace/
 
 # enable fast downloads from hf (for testing)
 ENV HF_XET_HIGH_PERFORMANCE 1
@@ -1166,35 +1279,35 @@ ENV HF_HUB_DOWNLOAD_TIMEOUT 60
 # Catch GPU<->CPU syncs in execute_model/sample_tokens
 ENV VLLM_GPU_SYNC_CHECK=error
 
-# Copy in the v1 package for testing (it isn't distributed yet)
-COPY vllm/v1 /usr/local/lib/python${PYTHON_VERSION}/dist-packages/vllm/v1
+# =============================================================================
+# PHASE 5 of 5: RELEASE IMAGE
+# Stages: release-deps, release-packages, release-check, vllm-base,
+# vllm-openai-base, vllm-sagemaker, vllm-openai, vllm-openai-nonroot.
+# From here to the end of the file: the image users run
+# (`--target vllm-openai`).
+# =============================================================================
 
-# Source code is used in the `python_only_compile.sh` test
-# We hide it inside `src/` so that this source code
-# will not be imported by other tests
-# A checkout without origin/main has no recorded merge base. Leave the Git
-# diagnostic in the log and remove any stale value copied from the context.
-RUN --mount=type=bind,source=.git,target=/git \
-    mkdir src && mv vllm src/vllm \
-    && { git -c safe.directory='*' --git-dir=/git merge-base HEAD origin/main > .ci-merge-base || rm -f .ci-merge-base; }
-#################### TEST IMAGE ####################
-
-#################### OPENAI API SERVER ####################
-# base openai image with additional requirements, for any subsequent openai-style images
-FROM vllm-base AS vllm-openai-base
-ARG TARGETPLATFORM
-ARG INSTALL_KV_CONNECTORS=false
-ARG EFA_INSTALLER_VERSION
-ARG EFA_INSTALLER_SHA256
-ARG INSTALL_RUBIN_PRERELEASE
-ARG CUDA_VERSION
+#################### STAGE: release-deps ####################
+# Everything the release image installs besides vLLM itself.
+FROM vllm-runtime-base AS release-deps
 
 ARG PIP_INDEX_URL UV_INDEX_URL
 ARG PIP_EXTRA_INDEX_URL UV_EXTRA_INDEX_URL
+ARG PIP_KEYRING_PROVIDER UV_KEYRING_PROVIDER
 
-# This timeout (in seconds) is necessary when installing some dependencies via uv since it's likely to time out
-# Reference: https://github.com/astral-sh/uv/pull/1694
-ENV UV_HTTP_TIMEOUT=500
+ARG PYTORCH_NIGHTLY
+
+# A nightly build first installs the torch that the extensions compiled against.
+COPY --from=base /workspace/torch_lib_versions.txt torch_lib_versions.txt
+COPY --from=extensions-build /tmp/ep_kernels_workspace/dist/wheels.sha256 /tmp/ep-kernels-wheels.sha256
+RUN --mount=type=bind,from=extensions-build,src=/tmp/ep_kernels_workspace/dist,target=/tmp/ep-kernels-dist \
+    --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
+    --mount=type=cache,target=/opt/uv/cache \
+    /tmp/uv_install_cuda.sh "${PYTORCH_NIGHTLY}" "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" /tmp/ep-kernels-dist/*.whl
+
+ARG INSTALL_KV_CONNECTORS=false
+ARG EFA_INSTALLER_VERSION
+ARG EFA_INSTALLER_SHA256
 
 # install kv_connectors if requested
 # Do not add +PTX here; see the main TORCH_CUDA_ARCH_LIST comment above.
@@ -1220,10 +1333,10 @@ RUN --mount=type=bind,source=tools/install_efa.sh,target=/tmp/install_efa.sh,ro 
 
 # Install Rubin prerelease dependencies when explicitly requested. Keep this the
 # last install that resolves dependencies: it restores the torch nightly and the
-# Triton it requires after the vLLM and KV connector installs above. Only the
-# nixl-cu12 cleanup below may follow it.
+# Triton it requires after the installs above. Only the nixl-cu12 cleanup below
+# may follow it.
 RUN --mount=type=cache,target=/opt/uv/cache \
-    --mount=type=bind,source=requirements/rubin-prerelease.txt,target=/tmp/vllm-requirements/rubin-prerelease.txt,ro \
+    --mount=type=bind,from=requirement-pins,source=/pins/rubin-prerelease.txt,target=/tmp/vllm-requirements/rubin-prerelease.txt,ro \
     if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
         echo "Installing Rubin prerelease requirements..." \
         && uv pip install --system \
@@ -1247,8 +1360,36 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         uv pip install --system --no-deps --reinstall "nixl-cu13==${NIXL_CU13_VERSION}"; \
     fi
 
-# Declared below the KV/EFA/Rubin RUNs so rebuilding the same commit with a
-# new build URL or tag does not invalidate them.
+#################### STAGE: release-packages, release-check ####################
+FROM release-deps AS release-packages
+RUN uv pip list
+RUN cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')" \
+    && mkdir /packages && cp --parents ./*.dist-info/METADATA /packages
+
+FROM layer-tools AS release-check
+COPY --from=release-packages /packages /packages
+COPY --from=python-files /METADATA /METADATA
+RUN python3 tools/ci/image_layers.py check /METADATA /packages \
+    && mkdir /ok
+
+#################### STAGE: vllm-base ####################
+# Use only `COPY --link` from here on. A RUN makes the builder pull the image
+# below it, even when only Python files changed.
+FROM release-deps AS vllm-base
+
+# An empty directory, copied so that a failed check fails the build.
+COPY --link --from=release-check /ok/ /
+COPY --link --from=native-files /out/ /
+COPY --link --from=rust-files /out/ /
+COPY --link --from=python-files /out/ /
+COPY --link examples /vllm-workspace/examples
+COPY --link benchmarks /vllm-workspace/benchmarks
+COPY --link vllm/collect_env.py /vllm-workspace/
+
+#################### STAGE: vllm-openai-base ####################
+# Build metadata shared by the openai-style images.
+FROM vllm-base AS vllm-openai-base
+
 ARG VLLM_BUILD_COMMIT
 ARG VLLM_BUILD_PIPELINE
 ARG VLLM_BUILD_URL
@@ -1267,31 +1408,31 @@ LABEL org.opencontainers.image.source="https://github.com/vllm-project/vllm" \
       ai.vllm.build.url="${VLLM_BUILD_URL}" \
       ai.vllm.image.tag="${VLLM_IMAGE_TAG}"
 
+#################### STAGE: vllm-sagemaker ####################
 # define sagemaker first, so it is not default from `docker build`
 FROM vllm-openai-base AS vllm-sagemaker
 
-COPY examples/deployment/sagemaker-entrypoint.sh .
-RUN chmod +x sagemaker-entrypoint.sh
+COPY --link --chmod=755 examples/deployment/sagemaker-entrypoint.sh /vllm-workspace/
 ENTRYPOINT ["./sagemaker-entrypoint.sh"]
 
+#################### STAGE: vllm-openai ####################
 FROM vllm-openai-base AS vllm-openai
 
 # To run the image as non-root, either build the `vllm-openai-nonroot` target
 # below, or in a derived Dockerfile uncomment the following line and ensure
 # any additional layers chgrp-0 / chmod-g+rwX paths they write to. The `vllm`
-# user (UID 2000, GID 0) is already created in the `vllm-base` stage.
+# user (UID 2000, GID 0) is already created in the `vllm-runtime-base` stage.
 # See docs/deployment/docker.md.
 # USER vllm
 ENTRYPOINT ["vllm", "serve"]
-#################### OPENAI API SERVER ####################
 
-#################### OPENAI API SERVER (NON-ROOT, OPT-IN) ####################
+#################### STAGE: vllm-openai-nonroot ####################
 # Non-root-ready variant of `vllm-openai`. Built via:
 #   docker build --target vllm-openai-nonroot -t vllm:openai-nonroot \
 #       -f docker/Dockerfile .
 #
 # Runtime behavior:
-#   * Default USER is `vllm` (UID 2000, GID 0) created in `vllm-base`.
+#   * Default USER is `vllm` (UID 2000, GID 0) created in `vllm-runtime-base`.
 #   * HOME is /home/vllm, pre-created group-0-writable so arbitrary UIDs in
 #     group 0 (OpenShift / `--user <uid>:0`) can also use the image.
 #   * Entrypoint wrapper handles the "UID not in /etc/passwd" case for truly
@@ -1304,4 +1445,3 @@ FROM vllm-openai AS vllm-openai-nonroot
 USER vllm
 WORKDIR /home/vllm
 ENTRYPOINT ["/usr/local/bin/vllm-nonroot-entrypoint.sh"]
-#################### OPENAI API SERVER (NON-ROOT, OPT-IN) ####################

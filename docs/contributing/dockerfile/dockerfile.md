@@ -17,12 +17,54 @@ The edges of the build graph represent:
 
 - `RUN --mount=(.\*)from=...` dependencies (with a dotted line and an empty diamond arrow head)
 
-The `test-deps` stage branches from `vllm-runtime-base` so Git and the test
-requirements remain cached independently of per-commit vLLM wheels and source.
+The stage map at the top of the Dockerfile shows how the build, test and
+release stages fit together. Grouping files that change together lets workers
+reuse layers when only part of the source tree changes.
 
-Mount only the requirement files a dependency stage reads. Mounting the entire
+The `requirement-pins` stage cuts the PyTorch and FlashInfer pins out of
+`requirements/cuda.txt` into one small file each. `base` installs only the
+PyTorch pins, so the native builds on top of it (`csrc-build`,
+`extensions-build`, `hybrid-test-wheels`) recompile when a pin changes, not on
+every edit to `requirements/`. It also passes on
+`requirements/rubin-prerelease.txt`, as an empty file unless
+`INSTALL_RUBIN_PRERELEASE=true`, so an edit to the Rubin pins keeps non-Rubin
+dependency and native-build layers cached, and extracts `[tool.uv]` from
+`pyproject.toml` (verified with `tomllib`, failing closed on mismatch) so
+unrelated `pyproject.toml` edits leave `test-deps` cached. `rust-build-cache`
+branches from `toolchain` and depends on no Python requirements. `vllm-runtime-base` installs PyTorch,
+FlashInfer with its precompiled kernels, and the remaining requirements as
+three layers in that order, so a routine dependency bump rebuilds only the last.
+
+Copy into a stage only the requirement files it reads. Copying the entire
 `requirements/` directory makes unrelated changes, such as ROCm test pins,
 invalidate CUDA dependency layers and their downstream native builds.
+
+The `test-deps` stage branches from `vllm-runtime-base` so Git and the test
+requirements remain cached independently of per-commit vLLM files and source.
+It ends by installing vLLM's own runtime requirements, `tests/vllm_test_utils`,
+and DeepEP.
+
+The test and release images add the same three `COPY --link` layers for vLLM:
+compiled extensions (`native-files`), the Rust frontend (`rust-files`), and
+Python files with the package metadata (`python-files`). Each stage lays out its
+files with `tools/ci/image_layers.py`. `python-files` builds a Python-only wheel
+with `VLLM_SKIP_NATIVE_BUILD=1` and lists the other layers' files in the
+package's `RECORD`. These stages use a small Python image, and nothing after the
+links runs a command, so a fresh builder can add a Python edit to a cached image
+without pulling the compilers or the runtime image.
+
+The layers are copied in without resolving dependencies. `test-check` and
+`release-check` fail the build if the image lacks one of vLLM's requirements.
+The `build` stage still packages the full wheel for PyPI.
+
+The `test` image also adds the source tree, with the `vllm` package in a layer of
+its own, so a Python edit reuses the layer with the tests and docs. A host that
+has the previous commit's image pulls only the layers whose files changed.
+
+The CUDA wheel and test stages exclude Git history from their source copies.
+The Python-only installation test uses `CI_STANDALONE_MERGE_BASE` when set,
+then the commit ID saved by `test-src` in `.ci-merge-base`. If the checkout
+lacks a merge base with `origin/main`, the image omits the file.
 
 The `hybrid-test-wheels` stage builds the `mamba-ssm` and `causal-conv1d`
 wheels that `test-deps` installs. It branches from `base`, so it rebuilds with
@@ -49,7 +91,7 @@ Use the matching `libcurand-dev-*` or `cuda-nvrtc-dev-*` package for cuRAND or
 NVRTC. On a stock `nvidia/cuda` devel image, `dpkg -S` names the package for
 `libnvptxcompiler_static.a`.
 
-When `INSTALL_KV_CONNECTORS=true`, `vllm-openai-base` also installs a minimal
+When `INSTALL_KV_CONNECTORS=true`, `release-deps` also installs a minimal
 AWS EFA userspace (libfabric, aws-ofi-nccl and hwloc), which NIXL's LIBFABRIC
 backend and Mooncake's EFA transport load at runtime. Kernel modules and host
 limits remain host-managed.
