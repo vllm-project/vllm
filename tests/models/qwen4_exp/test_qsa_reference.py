@@ -1039,6 +1039,48 @@ def test_qsa_nvfp4_grouped_graph_padding(nvfp4_reader_inputs, nvfp4_owner):
 
 @requires_qsa_kernels
 @requires_primts_nvfp4
+def test_qsa_nvfp4_device_ragged_rows(nvfp4_reader_inputs, nvfp4_owner):
+    """Adaptive verification trims rows on device, so host offsets are only bounds
+    and must not group query rows."""
+    data = nvfp4_reader_inputs
+
+    def build(offsets: list[int], device_ragged: bool):
+        return qsa_nvfp4_ops.build_qsa_nvfp4_primts_metadata(
+            query_offsets=offsets,
+            num_heads=4,
+            num_kv_heads=2,
+            head_dim=256,
+            page_size=16,
+            max_seq_len=48,
+            block_topk=4,
+            compress_ratio=4,
+            device=data["q"].device,
+            is_prefill=False,
+            eager_plan_limit=2,
+            prefill_plan_limit=4,
+            cache_group=("device-ragged", str(len(offsets)), str(device_ragged)),
+            workspace_buffer=data["workspace"],
+            device_ragged=device_ragged,
+        )
+
+    # Large uniform batches are grouped by their host offsets, except under AV.
+    uniform = list(range(0, 129 * 4, 4))
+    assert build(uniform, device_ragged=False).group > 1
+    assert build(uniform, device_ragged=True).group == 1
+    # The host offsets give 4 rows per request, token_to_req gives 5 and 3.
+    metadata = build([0, 4, 8], device_ragged=True)
+    seq_lens = torch.tensor([7, 34], dtype=torch.int32, device="cuda")
+    out = torch.empty_like(data["q"])
+
+    _nvfp4_owner_runner(data, metadata, seq_lens, False, out, nvfp4_owner)()
+
+    torch.testing.assert_close(
+        out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
+    )
+
+
+@requires_qsa_kernels
+@requires_primts_nvfp4
 @pytest.mark.parametrize("share_topk", [False, True])
 def test_qsa_primts_mtp_reuses_compacted_selection(
     tmp_path, dist_init, nvfp4_reader_inputs, share_topk
