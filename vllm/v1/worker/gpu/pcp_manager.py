@@ -629,21 +629,6 @@ class PCPManager:
                 gathered.ravel(), out=self._moe_is_padding[: gathered.size]
             )
 
-        total_num_logits = num_local_reqs if num_local_tokens > 0 else 0
-        if total_num_logits > 0:
-            cu_num_logits_np = np.arange(num_local_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(
-                num_local_reqs + 1, device=self.device, dtype=torch.int32
-            )
-        else:
-            cu_num_logits_np = np.zeros(num_local_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.zeros(
-                num_local_reqs + 1, device=self.device, dtype=torch.int32
-            )
-        # Local logits are never sampled. The complete hidden-state tensor is
-        # restored first and sampled with the untouched global InputBatch.
-        logits_indices = local_query_start_loc[1:] - 1
-
         local_prefill_len_np = global_batch.prefill_len_np[
             local_to_global_batch_req_idx_np
         ]
@@ -680,6 +665,7 @@ class PCPManager:
                 real_dcp_local_seq_lens_cpu_upper_bound
             )
 
+        # Sampling uses the global batch after the hidden states are restored.
         self._local_batch = replace(
             input_batch,
             req_ids=local_req_ids,
@@ -687,13 +673,9 @@ class PCPManager:
             num_reqs_after_padding=num_reqs_after_padding,
             idx_mapping=local_to_global_req_idx,
             idx_mapping_np=local_to_global_req_idx_np,
-            expanded_idx_mapping=local_to_global_req_idx,
-            expanded_local_pos=input_batch.expanded_local_pos.new_zeros(num_local_reqs),
             num_scheduled_tokens=local_num_scheduled_tokens,
             num_tokens=num_local_tokens,
             num_tokens_after_padding=num_local_tokens_padded,
-            num_draft_tokens=0,
-            num_draft_tokens_per_req=None,
             query_start_loc=local_query_start_loc,
             query_start_loc_np=local_query_start_loc_np[: num_reqs_after_padding + 1],
             seq_lens=seq_lens,
@@ -720,9 +702,6 @@ class PCPManager:
             input_ids=input_buffers.input_ids[:num_local_tokens_padded],
             positions=input_buffers.positions[:num_local_tokens_padded],
             is_padding=is_padding,
-            logits_indices=logits_indices,
-            cu_num_logits=cu_num_logits,
-            cu_num_logits_np=cu_num_logits_np,
             prompt_lens=None,
         )
         return self._local_batch
