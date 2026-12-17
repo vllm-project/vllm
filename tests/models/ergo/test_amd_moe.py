@@ -336,16 +336,27 @@ class FusedEpProbe:
 
 # Ergo's released layout (MXFP4 experts, 256 experts: 32 a rank at EP8, the
 # shape amd_kernels' fused EP kernel is built for), one dense and one MoE
-# layer. Prompts of 515 tokens (65 rows a rank, not a multiple of 8) and 8201
+# layer. Prompts of 1029 tokens (129 rows a rank, not a multiple of 8) and 8201
 # (1026 rows a rank: past MAX_TOKENS = 1024, so chunked).
-_FUSED_EP_PROMPT_LENS = (515, 8201)
+_FUSED_EP_PROMPT_LENS = (1029, 8201)
 
 
+@pytest.mark.parametrize(
+    "quantization_config",
+    [
+        None,
+        {"targets": {"*shared_up_proj": "mxfp8", "*shared_down_proj": "mxfp8"}},
+    ],
+    ids=["bf16_shared", "online_mxfp8_shared"],
+)
 @_spawned_multi_gpu_test(num_gpus=8)
-def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatch):
+def test_fused_ep_prefill_matches_staged(
+    vllm_runner, tmp_path: Path, monkeypatch, quantization_config
+):
     """TP8 + EP on Ergo's MoE shape: sharded prefill with `amd_kernels` fused
-    EP (BF16 replicated shared expert) scores prompts as the staged path
-    (all-gather, experts, reduce-scatter) does."""
+    EP and the replicated shared expert (BF16, or gathered from an online-MXFP8
+    shared expert) scores prompts as the staged path (all-gather, experts,
+    reduce-scatter) does."""
     import json
 
     from tests.models.ergo.amd import mono_reference as M
@@ -377,6 +388,7 @@ def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatc
             worker_extension_cls=f"{__name__}.FusedEpProbe",
             skip_tokenizer_init=True,
             moe_backend="aiter",
+            quantization_config=quantization_config,
             kernel_config={"amd_kernels": {"ergo_fused_ep_prefill": fused}},
             max_model_len=8320,
             max_num_batched_tokens=8320,
