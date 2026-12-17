@@ -518,6 +518,24 @@ void beam_allreduce(torch::stable::Tensor const& input,
                     int64_t world, int64_t rank);
 #endif
 
+#ifdef VLLM_ENABLE_ERGO_KERNELS
+void ergo_allreduce_norm(
+    torch::stable::Tensor const& branch,
+    std::optional<torch::stable::Tensor> shared,
+    std::optional<torch::stable::Tensor> shared_scale,
+    torch::stable::Tensor const& post_weight,
+    torch::stable::Tensor const& branch_coef,
+    torch::stable::Tensor const& residual_coef,
+    torch::stable::Tensor const& residual,
+    torch::stable::Tensor const& next_weight, double eps,
+    torch::stable::Tensor& residual_out, torch::stable::Tensor& next_input,
+    std::optional<torch::stable::Tensor> next_q,
+    std::optional<torch::stable::Tensor> next_scale,
+    std::optional<torch::stable::Tensor> next_scale_swizzled,
+    int64_t buffer_ptrs, torch::stable::Tensor& flags, int64_t multicast_ptr,
+    int64_t local_ptr, int64_t world, int64_t rank, bool one_shot);
+#endif
+
 #ifdef VLLM_ENABLE_INKLING2_KERNELS
 void inkling2_allreduce_conv_mix(
     std::optional<torch::stable::Tensor> x,
@@ -607,6 +625,14 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
                           const torch::stable::Tensor& seqLens,
                           torch::stable::Tensor& indices, int64_t numRows,
                           int64_t stride0, int64_t stride1, int64_t topK);
+
+#ifdef USE_ROCM
+void top_k_per_row_decode_remap(const torch::stable::Tensor& logits,
+                                const torch::stable::Tensor& seqLens,
+                                torch::stable::Tensor& indices,
+                                const torch::stable::Tensor& positions,
+                                int64_t block);
+#endif
 
 void persistent_topk(const torch::stable::Tensor& logits,
                      const torch::stable::Tensor& lengths,
