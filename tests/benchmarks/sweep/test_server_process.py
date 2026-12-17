@@ -7,6 +7,7 @@ import socket
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import cast
 
 import pytest
 
@@ -20,7 +21,9 @@ pytestmark = [
 
 @pytest.mark.parametrize("stop_kwargs", [{}, {"grace_period": 1.0}])
 @pytest.mark.parametrize("parent_exits", [False, True])
-def test_stop_cleans_up_server_process_group(parent_exits: bool, stop_kwargs):
+def test_stop_cleans_up_server_process_group(
+    parent_exits: bool, stop_kwargs, reserve_ports
+):
     """Sweep cleanup must terminate workers even if the server already exited."""
     script = """
 import os
@@ -50,6 +53,10 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1]))) as connection:
                 script,
                 str(listener.getsockname()[1]),
                 str(parent_exits),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(reserve_ports(1)[0]),
             ],
             [],
             show_stdout=True,
@@ -71,21 +78,28 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1]))) as connection:
                     assert process.returncode is not None, "Server was not reaped"
         finally:
             # Keep failing regressions from leaking the deliberately orphaned worker.
-            if server._server_process.returncode is None:
+            process = getattr(server, "_server_process", None)
+            if process is not None and process.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
-                    os.killpg(server._server_process.pid, signal.SIGKILL)
-                server._server_process.wait(timeout=10)
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=10)
+
+
+class _HealthServer(HTTPServer):
+    status = 200
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200)
+        self.send_response(cast(_HealthServer, self.server).status)
         self.end_headers()
 
 
 @contextlib.contextmanager
-def _health_server():
-    with HTTPServer(("127.0.0.1", 0), _HealthHandler) as server:
+def _health_server(status: int):
+    with _HealthServer(("127.0.0.1", 0), _HealthHandler) as server:
+        server.status = status
+        threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             yield server
         finally:
@@ -99,8 +113,7 @@ def _exiting_server(port: int) -> ServerProcess:
 
 def test_start_rejects_address_that_already_answers():
     """A stale listener must not be mistaken for the newly launched server."""
-    with _health_server() as existing:
-        threading.Thread(target=existing.serve_forever, daemon=True).start()
+    with _health_server(200) as existing:
         server = _exiting_server(existing.server_port)
         with pytest.raises(RuntimeError, match="already answers"):
             server.start()
@@ -109,10 +122,10 @@ def test_start_rejects_address_that_already_answers():
 
 def test_wait_until_ready_rejects_answer_after_process_exits():
     """An address that starts answering after launch must not hide a dead server."""
-    with _health_server() as other:
+    with _health_server(503) as other:
         server = _exiting_server(other.server_port)
         server.start()
         server._server_process.wait(timeout=10)
-        threading.Thread(target=other.serve_forever, daemon=True).start()
+        other.status = 200
         with pytest.raises(RuntimeError, match="crashed with return code 0"):
             server.wait_until_ready(timeout=10)
