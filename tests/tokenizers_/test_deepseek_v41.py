@@ -20,8 +20,10 @@ from vllm.renderers.chat_utils import BaseMultiModalItemTracker
 from vllm.renderers.deepseek_v4 import DeepseekV4Renderer, DeepseekV41Renderer
 from vllm.renderers.params import ChatParams
 from vllm.renderers.registry import RENDERER_REGISTRY
+from vllm.tokenizers.deepseek_v4 import get_deepseek_v4_tokenizer
 from vllm.tokenizers.deepseek_v41 import (
     _compile_added_tokens_pattern,
+    _make_plain_tokenizer,
     get_deepseek_v41_tokenizer,
 )
 from vllm.tokenizers.deepseek_v41_encoding import IMAGE_PLACEHOLDER, encode_messages
@@ -848,7 +850,10 @@ def test_truncation_does_not_carry_over_to_escaped_prompts():
     """A truncated prompt leaves its truncation on the HF backend, which the
     plain text tokenizer must not inherit."""
     tokenizer = get_deepseek_v41_tokenizer(_tiny_tokenizer())
-    tokenizer.apply_chat_template([_USER], tokenize=True, truncation=True, max_length=3)
+    tokenizer.encode(
+        "a b c d e f", add_special_tokens=False, truncation=True, max_length=3
+    )
+    assert tokenizer._tokenizer.truncation is not None
     messages = [{"role": "user", "content": "a <think> b c d e f"}]
     assert tokenizer.apply_chat_template(messages, tokenize=True) == _tokenize(messages)
 
@@ -884,3 +889,133 @@ def test_rendering_does_not_modify_the_request():
     _TOK.apply_chat_template(messages, tools=tools, tokenize=True)
     # Same content as the deep copy taken before rendering.
     assert (messages, tools) == expected
+
+
+@pytest.mark.parametrize(
+    "wrap", [get_deepseek_v4_tokenizer, get_deepseek_v41_tokenizer]
+)
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_clean_prompt_span_batch_matches_serial_encoding(monkeypatch, wrap, side):
+    base = _tiny_tokenizer()
+    base.truncation_side = side
+    tok = wrap(base)
+    sizes = []
+    encode_batch = Tokenizer.encode_batch_fast
+
+    def record_batch(self, texts, **kwargs):
+        sizes.append(len(texts))
+        return encode_batch(self, texts, **kwargs)
+
+    monkeypatch.setattr(Tokenizer, "encode_batch_fast", record_batch)
+    for repeat in (1, 512):
+        messages = [{"role": "user", "content": "ab 你🙂\n" * repeat}]
+        prompt = tok.apply_chat_template(messages, tokenize=False)
+        expected = base.encode(prompt, add_special_tokens=False)
+        assert tok.apply_chat_template(messages, tokenize=True) == expected
+    assert len(sizes) == 2 and all(s > 1 for s in sizes)
+    cut = tok.apply_chat_template(
+        messages, tokenize=True, truncation=True, max_length=25
+    )
+    assert cut == (expected[:25] if side == "right" else expected[-25:])
+    assert len(sizes) == 3
+    # HF truncation edge cases must stay bit-exact with base.encode():
+    # (1) max_length alone auto-truncates, (2) "do_not_truncate" disables it,
+    # (3) truncation=True without max_length uses model_max_length.
+    base.model_max_length = 25
+    tok.model_max_length = 25
+    for tk_kwargs in (
+        {"max_length": 25},
+        {"truncation": "do_not_truncate", "max_length": 25},
+        {"truncation": True},
+    ):
+        assert tok.apply_chat_template(
+            messages, tokenize=True, **tk_kwargs
+        ) == base.encode(prompt, add_special_tokens=False, **tk_kwargs)
+    assert len(sizes) == 3
+
+
+@pytest.mark.parametrize(
+    "wrap", [get_deepseek_v4_tokenizer, get_deepseek_v41_tokenizer]
+)
+def test_empty_sequence_normalizer_with_normalized_tokens_batches(monkeypatch, wrap):
+    """Real DeepSeek tokenizers use an empty Sequence normalizer while marking
+    turn/thinking added tokens normalized=True; clean prompts must still batch."""
+    base = _tiny_tokenizer()
+    spec = json.loads(base._tokenizer.to_str())
+    spec["normalizer"] = {"type": "Sequence", "normalizers": []}
+    for token in spec["added_tokens"]:
+        if token["content"] in ("<｜User｜>", "<｜Assistant｜>", "<think>", "</think>"):
+            token["normalized"] = True
+    base = TokenizersBackend(
+        tokenizer_object=Tokenizer.from_str(json.dumps(spec)),
+        bos_token=base.bos_token,
+        eos_token=base.eos_token,
+    )
+    _, can_batch = _make_plain_tokenizer(base)()
+    assert can_batch
+    tok = wrap(base)
+    sizes = []
+    encode_batch = Tokenizer.encode_batch_fast
+
+    def record_batch(self, texts, **kwargs):
+        sizes.append(len(texts))
+        return encode_batch(self, texts, **kwargs)
+
+    monkeypatch.setattr(Tokenizer, "encode_batch_fast", record_batch)
+    messages = [
+        {"role": "user", "content": "ab cd " * 64},
+        {"role": "assistant", "content": "ok", "reasoning_content": "think"},
+        {"role": "user", "content": "next"},
+    ]
+    prompt = tok.apply_chat_template(messages, tokenize=False)
+    expected = base.encode(prompt, add_special_tokens=False)
+    assert tok.apply_chat_template(messages, tokenize=True) == expected
+    assert len(sizes) == 1 and sizes[0] > 1
+
+
+@pytest.mark.parametrize(
+    "flag",
+    ["single_word", "lstrip", "rstrip", "normalized_overlap", "active_normalizer"],
+)
+@pytest.mark.parametrize(
+    "wrap", [get_deepseek_v4_tokenizer, get_deepseek_v41_tokenizer]
+)
+def test_plain_span_batch_defers_for_context_sensitive_tokens(monkeypatch, flag, wrap):
+    base = _tiny_tokenizer()
+    if flag == "normalized_overlap":
+        base.add_tokens([AddedToken("<｜User｜>a", normalized=True)])
+        messages = [{"role": "user", "content": "a"}]
+    elif flag == "active_normalizer":
+        spec = json.loads(base._tokenizer.to_str())
+        spec["normalizer"] = {
+            "type": "Sequence",
+            "normalizers": [{"type": "Lowercase"}],
+        }
+        for token in spec["added_tokens"]:
+            if token["content"] == "<｜User｜>":
+                token["normalized"] = True
+        base = TokenizersBackend(
+            tokenizer_object=Tokenizer.from_str(json.dumps(spec)),
+            bos_token=base.bos_token,
+            eos_token=base.eos_token,
+        )
+        messages = [{"role": "user", "content": "Hello World"}]
+    else:
+        base.add_tokens([AddedToken("turn", normalized=False, **{flag: True})])
+        messages = [{"role": "user", "content": "ab cd " * 64}]
+    _, can_batch = _make_plain_tokenizer(base)()
+    assert not can_batch
+    tok = wrap(base)
+    called = False
+    encode_batch = Tokenizer.encode_batch_fast
+
+    def record_batch(self, texts, **kwargs):
+        nonlocal called
+        called = True
+        return encode_batch(self, texts, **kwargs)
+
+    monkeypatch.setattr(Tokenizer, "encode_batch_fast", record_batch)
+    prompt = tok.apply_chat_template(messages, tokenize=False)
+    expected = base.encode(prompt, add_special_tokens=False)
+    assert tok.apply_chat_template(messages, tokenize=True) == expected
+    assert not called

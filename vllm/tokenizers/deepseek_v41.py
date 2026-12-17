@@ -5,7 +5,7 @@ import copy
 import functools
 import json
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 import regex as re
@@ -214,6 +214,140 @@ def _compile_added_tokens_pattern(tokens: list[str]) -> re.Pattern[str] | None:
     return re.compile(build(trie))
 
 
+def _uses_metaspace(config: dict[str, Any] | None) -> bool:
+    if not config:
+        return False
+    return config.get("type") == "Metaspace" or any(
+        _uses_metaspace(child) for child in config.get("pretokenizers", ())
+    )
+
+
+def _has_effective_normalizer(config: dict[str, Any] | None) -> bool:
+    if not config:
+        return False
+    if config.get("type") == "Sequence":
+        return any(
+            _has_effective_normalizer(child) for child in config.get("normalizers", ())
+        )
+    return True
+
+
+def _has_cross_pass_overlap(non_norm: list[str], norm: list[str]) -> bool:
+    """Return True if a normalized=False and normalized=True added token can
+    overlap, where Rust tokenizers' two-pass split differs from single-pass."""
+    if not non_norm or not norm:
+        return False
+    non_norm_re = _compile_added_tokens_pattern(non_norm)
+    norm_re = _compile_added_tokens_pattern(norm)
+    assert non_norm_re is not None and norm_re is not None
+    if any(non_norm_re.search(t) for t in norm) or any(
+        norm_re.search(t) for t in non_norm
+    ):
+        return True
+    prefixes = {t[:k] for t in non_norm for k in range(1, len(t))}
+    suffixes = {t[k:] for t in non_norm for k in range(1, len(t))}
+    return any(
+        t[:k] in suffixes or t[k:] in prefixes for t in norm for k in range(1, len(t))
+    )
+
+
+def _make_plain_tokenizer(
+    tokenizer: HfTokenizer,
+) -> Callable[[], tuple[tokenizers.Tokenizer, bool]]:
+    """Build a cached plain-text backend (no added vocab) and report whether
+    clean prompts can safely bypass HF single-string encoding via span batching."""
+
+    @functools.cache
+    def get_plain() -> tuple[tokenizers.Tokenizer, bool]:
+        backend = getattr(tokenizer, "_tokenizer", None)
+        if not isinstance(backend, tokenizers.Tokenizer):
+            raise RuntimeError(
+                "DeepSeek V4.1 needs a tokenizers-backed tokenizer to encode "
+                "reserved tokens in text as plain text"
+            )
+        spec = json.loads(backend.to_str())
+        added = spec.get("added_tokens", ())
+        has_normalizer = _has_effective_normalizer(spec.get("normalizer"))
+        norm_tokens = [t["content"] for t in added if t.get("normalized")]
+        non_norm_tokens = [t["content"] for t in added if not t.get("normalized")]
+        # Splitting a clean prompt at added tokens matches self.encode() only
+        # when added tokens match purely by substring without context flags,
+        # active normalization on normalized tokens, or cross-pass overlap.
+        can_batch_clean = (
+            not backend.encode_special_tokens
+            and not _uses_metaspace(spec.get("pre_tokenizer"))
+            and not any(
+                t.get("single_word") or t.get("lstrip") or t.get("rstrip")
+                for t in added
+            )
+            and not (has_normalizer and norm_tokens)
+            and not _has_cross_pass_overlap(non_norm_tokens, norm_tokens)
+        )
+        spec["added_tokens"] = []
+        spec["truncation"] = None
+        spec["padding"] = None
+        return tokenizers.Tokenizer.from_str(json.dumps(spec)), can_batch_clean
+
+    return get_plain
+
+
+def _can_batch_with_kwargs(tokenizer_kwargs: Mapping[Any, Any]) -> bool:
+    """Return whether clean-prompt span batching matches HF truncation semantics."""
+    if not tokenizer_kwargs:
+        return True
+    truncation = tokenizer_kwargs.get("truncation")
+    max_length = tokenizer_kwargs.get("max_length")
+    if truncation is False:
+        return True
+    return (
+        truncation is True
+        and isinstance(max_length, int)
+        and not isinstance(max_length, bool)
+        and max_length >= 0
+    )
+
+
+def _encode_prompt_spans(
+    parts: list[str],
+    added_tokens_re: re.Pattern[str],
+    added_vocab: dict[str, int],
+    plain_backend: tokenizers.Tokenizer,
+    tokenizer_kwargs: Mapping[Any, Any],
+    truncation_side: str = "right",
+) -> list[int]:
+    """Encode prompt parts by splitting unescaped spans on added tokens and
+    batch-encoding plain-text regions with `encode_batch_fast`."""
+    regions: list[str] = []
+    special_ids: list[int] = []
+    run: list[str] = []
+    for index, part in enumerate(parts):
+        if index % 2:
+            run.append(part)
+            continue
+        pos = 0
+        for m in added_tokens_re.finditer(part):
+            run.append(part[pos : m.start()])
+            regions.append("".join(run))
+            run.clear()
+            special_ids.append(added_vocab[m.group(0)])
+            pos = m.end()
+        run.append(part[pos:])
+    regions.append("".join(run))
+    encodings = plain_backend.encode_batch_fast(regions, add_special_tokens=False)
+    ids: list[int] = []
+    for encoding, special_id in zip(encodings, special_ids):
+        ids.extend(encoding.ids)
+        ids.append(special_id)
+    ids.extend(encodings[-1].ids)
+    max_length = tokenizer_kwargs.get("max_length")
+    if tokenizer_kwargs.get("truncation") and max_length is not None:
+        if truncation_side == "left":
+            ids = ids[max(len(ids) - max_length, 0) :]
+        else:
+            ids = ids[:max_length]
+    return ids
+
+
 def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
     """Wrap an HF tokenizer with the V4.1 prompt encoder."""
     wrapped = copy.copy(tokenizer)
@@ -223,23 +357,7 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
     assistant_tokens_re = _compile_added_tokens_pattern(
         [t for t in added_vocab if t not in _ASSISTANT_SPECIAL_TOKENS]
     )
-
-    @functools.cache
-    def plain_tokenizer() -> tokenizers.Tokenizer:
-        # A copy of the backend without the added vocabulary, so reserved
-        # tokens in a text are encoded as the ordinary text they spell, as in
-        # deepseek-recipe.
-        backend = getattr(tokenizer, "_tokenizer", None)
-        if backend is None:
-            raise RuntimeError(
-                "DeepSeek V4.1 needs a tokenizers-backed tokenizer to encode "
-                "reserved tokens in text as plain text"
-            )
-        spec = json.loads(backend.to_str())
-        spec["added_tokens"] = []
-        spec["truncation"] = None
-        spec["padding"] = None
-        return tokenizers.Tokenizer.from_str(json.dumps(spec))
+    get_plain_tokenizer = _make_plain_tokenizer(tokenizer)
 
     class _DeepseekV41Tokenizer(tokenizer.__class__):
         def apply_chat_template(
@@ -318,49 +436,43 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
             if nonce not in prompt:
                 if not kwargs.get("tokenize", True):
                     return prompt
-                return self.encode(prompt, add_special_tokens=False, **tokenizer_kwargs)
-
-            sentinel_re = re.compile(
-                f"{_ESCAPE_OPEN}{nonce}:(.*?){_ESCAPE_CLOSE}", re.DOTALL
-            )
-            # Tokenizing this text again would make the escaped tokens special.
-            if not kwargs.get("tokenize", True):
-                return sentinel_re.sub(lambda m: m.group(1), prompt)
+                if (
+                    added_tokens_re is None
+                    or not _can_batch_with_kwargs(tokenizer_kwargs)
+                    or not isinstance(
+                        getattr(tokenizer, "_tokenizer", None), tokenizers.Tokenizer
+                    )
+                ):
+                    return self.encode(
+                        prompt, add_special_tokens=False, **tokenizer_kwargs
+                    )
+                plain_backend, can_batch_clean = get_plain_tokenizer()
+                if not can_batch_clean:
+                    return self.encode(
+                        prompt, add_special_tokens=False, **tokenizer_kwargs
+                    )
+                parts = [prompt]
+            else:
+                sentinel_re = re.compile(
+                    f"{_ESCAPE_OPEN}{nonce}:(.*?){_ESCAPE_CLOSE}", re.DOTALL
+                )
+                # Tokenizing this text again would make the escaped tokens special.
+                if not kwargs.get("tokenize", True):
+                    return sentinel_re.sub(lambda m: m.group(1), prompt)
+                plain_backend, _ = get_plain_tokenizer()
+                parts = sentinel_re.split(prompt)
 
             # Added tokens outside the sentinels (even split parts) are special;
             # the text between two of them is encoded whole, as in deepseek-recipe.
             assert added_tokens_re is not None
-            regions: list[str] = []
-            special_ids: list[int] = []
-            run: list[str] = []
-            for index, part in enumerate(sentinel_re.split(prompt)):
-                if index % 2:
-                    run.append(part)
-                    continue
-                pos = 0
-                for m in added_tokens_re.finditer(part):
-                    run.append(part[pos : m.start()])
-                    regions.append("".join(run))
-                    run.clear()
-                    special_ids.append(added_vocab[m.group(0)])
-                    pos = m.end()
-                run.append(part[pos:])
-            regions.append("".join(run))
-            encodings = plain_tokenizer().encode_batch_fast(
-                regions, add_special_tokens=False
+            return _encode_prompt_spans(
+                parts,
+                added_tokens_re,
+                added_vocab,
+                plain_backend,
+                tokenizer_kwargs,
+                getattr(self, "truncation_side", "right"),
             )
-            ids: list[int] = []
-            for encoding, special_id in zip(encodings, special_ids):
-                ids.extend(encoding.ids)
-                ids.append(special_id)
-            ids.extend(encodings[-1].ids)
-            max_length = tokenizer_kwargs.get("max_length")
-            if tokenizer_kwargs.get("truncation") and max_length is not None:
-                if getattr(self, "truncation_side", "right") == "left":
-                    ids = ids[max(len(ids) - max_length, 0) :]
-                else:
-                    ids = ids[:max_length]
-            return ids
 
         def num_special_tokens_to_add(self) -> int:
             return len(self.encode(""))
