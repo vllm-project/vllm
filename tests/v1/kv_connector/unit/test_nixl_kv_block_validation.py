@@ -381,7 +381,7 @@ def _make_connector(mode: str):
     return connector, worker, producer
 
 
-def _recv(connector, weight_version: str = "default"):
+def _recv(connector, weight_version: str = "default", while_reading=None):
     meta = NixlConnectorMetadata()
     meta.kv_weight_version = get_weight_version_digest(weight_version)
     meta.add_new_req_to_recv(
@@ -404,6 +404,9 @@ def _recv(connector, weight_version: str = "default"):
     connector.bind_connector_metadata(meta)
     ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
     connector.start_load_kv(ctx)
+    if while_reading is not None:
+        # The data READ is posted; the metadata read is not yet.
+        while_reading()
     return connector.connector_worker.get_transfer_results()
 
 
@@ -441,6 +444,33 @@ def test_pull_validates_before_reporting_the_recv(
     )
     # Metadata reads are not KV transfers.
     assert worker.xfer_stats.num_successful_transfers == 1
+
+
+@pytest.mark.parametrize("republished", [False, True])
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    CopyingFakeNixlWrapper,
+)
+def test_pull_rejects_blocks_reused_while_the_data_read_is_in_flight(
+    dist_init, republished
+):
+    """P frees and reuses a block after D posted its one-sided READ (a lease
+    or notification-count bug on P): the READ may return the new request's KV,
+    so the metadata read that follows the data must catch it, whether P is
+    still rewriting the block or has already published the new content."""
+    connector, worker, producer = _make_connector("enforce")
+    producer.write([20, 21], make_entries(_HASHES[:2]))
+
+    def reuse_block_21():
+        producer.invalidate([21])
+        if republished:
+            producer.write([21], make_entries([_HASHES[7]]))
+
+    result = _recv(connector, while_reading=reuse_block_21)
+
+    assert "req" in result.finished_recving
+    assert "req" in result.failed_recving
+    assert worker.xfer_stats.data["num_kv_block_validation_failures"] == [1]
 
 
 @patch(
