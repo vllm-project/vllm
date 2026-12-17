@@ -22,6 +22,7 @@ import torch
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner, sort_batch_req_ids
+from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 
@@ -92,10 +93,11 @@ def test_spec_decode_batch_is_uniform_decode():
 def test_adaptive_verification_sizes_only_batches_with_drafts():
     decodes = {"d0": (16, 16), "d1": (16, 16)}
     runner = _make_runner(decodes, decode_query_len=8)
-    manager = SimpleNamespace(
-        get_num_tokens=lambda scheduled, drafts, slots: int((scheduled - drafts).sum())
+    runner.adaptive_verification = SimpleNamespace(
+        get_num_tokens=lambda scheduled, drafts, slots, *, has_prefill: int(
+            (scheduled - drafts).sum()
+        )
     )
-    runner.adaptive_verification = manager
     scheduler_output = SimpleNamespace(
         num_scheduled_tokens={req_id: 8 for req_id in decodes},
         total_num_scheduled_tokens=16,
@@ -108,12 +110,16 @@ def test_adaptive_verification_sizes_only_batches_with_drafts():
     assert uniform_tok_count == 8
 
     scheduler_output.scheduled_spec_decode_tokens = {
-        req_id: [1, 2] for req_id in decodes
+        req_id: list(range(7)) for req_id in decodes
     }
     state, uniform_tok_count = runner.gather_batch_req_state(scheduler_output, False)
     assert state is not None
-    assert state.num_tokens == 12
+    assert state.num_tokens == 2
     assert uniform_tok_count is None
+
+    # If all drafts are trimmed, a rank sees at most one request per token.
+    pcp = PCPManager(2, 0, torch.device("cpu"), True, adaptive_verification=True)
+    assert pcp.get_batch_size_for_dispatch(state) == (1, 1)
 
 
 def test_prompt_chunk_of_decode_query_len_is_not_uniform_decode():

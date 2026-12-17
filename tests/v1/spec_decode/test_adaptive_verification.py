@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import parallel_state
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
@@ -25,6 +26,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.states import RequestState
 
 
 def make_manager(
@@ -32,6 +34,7 @@ def make_manager(
 ) -> AdaptiveVerificationManager:
     num_reqs, num_steps = confidences.shape
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    manager.pcp_group = None
     manager.num_speculative_steps = num_steps
     manager._stale_confidences = [SimpleNamespace(np=confidences)]  # type: ignore[list-item]  # CPU-only confidence buffer.
     manager._stale_idx = 0
@@ -56,7 +59,7 @@ def single_rank_tp_group(monkeypatch):
     monkeypatch.setattr(adaptive_module, "get_tp_group", lambda: group)
 
 
-def tp_consensus_worker(rank: int, world_size: int, store: str) -> None:
+def tp_consensus_worker(rank: int, world_size: int, store: str, pcp_size: int) -> None:
     dist.init_process_group(
         "gloo",
         init_method=f"file://{store}",
@@ -64,15 +67,25 @@ def tp_consensus_worker(rank: int, world_size: int, store: str) -> None:
         world_size=world_size,
         timeout=timedelta(seconds=60),
     )
-    # A real TP group, minus the device communicator so it runs on CPU.
+    # Real TP and PCP groups without device communicators so this runs on CPU.
+    ranks = np.arange(world_size).reshape(pcp_size, -1)
     parallel_state._TP = parallel_state.GroupCoordinator(
-        group_ranks=[list(range(world_size))],
+        group_ranks=ranks.tolist(),
         local_rank=0,
         torch_distributed_backend="gloo",
         use_device_communicator=False,
         use_message_queue_broadcaster=True,
         group_name="tp",
     )
+    pcp = None
+    if pcp_size > 1:
+        pcp = parallel_state.GroupCoordinator(
+            group_ranks=ranks.T.tolist(),
+            local_rank=0,
+            torch_distributed_backend="gloo",
+            use_device_communicator=False,
+            group_name="pcp",
+        )
 
     # CPU stand-ins for the Triton budget kernel and the pinned H2D copy.
     def assign_budget(probs, idx_mapping, capacities, budget, survival):
@@ -87,6 +100,7 @@ def tp_consensus_worker(rank: int, world_size: int, store: str) -> None:
     def layout(stale, current, verify_cost_ms):
         """Each rank's batch layout for one step with one draft per request."""
         manager = make_manager(stale, np.array(verify_cost_ms))
+        manager.pcp_group = pcp
         manager._confidence_probs = torch.from_numpy(current)
         manager._batch_draft_capacity = torch.empty(2, dtype=torch.int32)
         manager._num_non_draft_tokens = torch.empty(2, dtype=torch.int32)
@@ -120,21 +134,45 @@ def tp_consensus_worker(rank: int, world_size: int, store: str) -> None:
     current = np.array([[up], [down]] if rank == 0 else [[down], [up]])
     boundary_layouts = layout(stale, current, [1, 1, 1, 1, 1, 100])
 
+    if pcp is not None:
+        pcp.destroy()
     parallel_state._TP.destroy()
     dist.destroy_process_group()
     for layouts in (budget_layouts, boundary_layouts):
         assert layouts == [(4, [0, 1, 3], [0, 2, 4])] * world_size
 
 
-@pytest.mark.parametrize("world_size", [2, 4])
-def test_tp_ranks_agree_on_batch_layout(world_size, tmp_path):
-    """TP ranks must agree on the draft budget and request boundaries even when
+@pytest.mark.parametrize("world_size,pcp_size", [(2, 1), (4, 1), (4, 2)])
+def test_tp_ranks_agree_on_batch_layout(world_size, pcp_size, tmp_path):
+    """TP and PCP ranks must agree on the budget and request boundaries even when
     their draft confidences differ slightly."""
     mp.spawn(
         tp_consensus_worker,
-        args=(world_size, str(tmp_path / "store")),
+        args=(world_size, str(tmp_path / "store"), pcp_size),
         nprocs=world_size,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("logit_limit,expected", [(5, [0, 4, 11]), (4, [0, 1, 8])])
+def test_pcp_mixed_batch_keeps_exact_host_offsets(dist_init, logit_limit, expected):
+    device = torch.device("cuda")
+    manager = AdaptiveVerificationManager(
+        RequestState(2, 16, 16, 3, 32, device),
+        torch.zeros(3, dtype=torch.int32, device=device),
+        num_bonus_tokens=1,
+        max_total_logits=logit_limit,
+        pcp_group=parallel_state.get_pcp_group(),
+    )
+    manager.set_cost_curves([(2, 1.0)], [(8, 1.0), (9, 100.0)])
+    scheduled = np.array([4, 7], dtype=np.int32)
+    drafts = np.array([3, 0], dtype=np.int32)
+    total = manager.get_num_tokens(scheduled, drafts, np.arange(2), has_prefill=True)
+    tokens, _ = manager.compact_batch(drafts, scheduled, np.array([0, 4, 5]))
+    _, offsets, *_ = manager.reallocate_drafts(torch.arange(2, device=device))
+    assert total == expected[-1]
+    assert tokens.tolist() == np.diff(expected).tolist()
+    assert offsets.tolist() == expected
 
 
 @pytest.mark.parametrize(
@@ -257,7 +295,7 @@ def test_manager_checks_target_varlen_cudagraph_bound(
             query_start_loc=object(),
             num_bonus_tokens=1,
             max_total_logits=1,
-            vllm_config=SimpleNamespace(max_concurrent_batches=2),
+            vllm_config=VllmConfig(),
             target_layer_names={"target"},
             additional_attn_cg_support=additional,
         )

@@ -42,8 +42,6 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
             return super().pcp_unsupported_reason(parallel_config)
         if parallel_config.decode_context_parallel_size > 1:
             return "MRV2 DFlash/DFlash2 with PCP requires DCP=1."
-        if self.spec_config.enable_adaptive_verification:
-            return "MRV2 DFlash/DFlash2 with PCP requires fixed-length verification."
         return None
 
     @classmethod

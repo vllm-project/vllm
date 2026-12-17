@@ -11,7 +11,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -29,6 +29,7 @@ _PROFILE_REPLAYS = 5
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.parallel_state import GroupCoordinator
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -302,8 +303,10 @@ class AdaptiveVerificationManager:
         max_total_logits: int,
         copy_admitted_drafts_to_host: bool = False,
         max_concurrent_batches: int = 2,
+        pcp_group: "GroupCoordinator | None" = None,
     ):
         self.req_states = req_states
+        self.pcp_group = pcp_group
         self.num_speculative_steps = req_states.num_speculative_steps
         device = req_states.device
         self._copy_stream = new_d2h_stream(device)
@@ -472,13 +475,18 @@ class AdaptiveVerificationManager:
                 "`enable_adaptive_verification=false` in the speculative config to "
                 "verify a fixed number of drafts instead."
             )
-        self.cost_tables = build_cost_tables_from_curves(
+        draft, verify = build_cost_tables_from_curves(
             draft_curve,
             verify_curve,
             self.req_states.max_num_reqs,
             self.req_states.max_num_batched_tokens,
             self._cudagraph_limit,
         )
+        if self.pcp_group is not None:
+            # The drafter is replicated. Target graphs are profiled per shard.
+            size = self.pcp_group.world_size
+            verify = verify[(np.arange(verify.size) + size - 1) // size]
+        self.cost_tables = draft, verify
         logger.debug("DSpark cost tables: %s", self.cost_tables)
 
     def record_confidences(
@@ -533,6 +541,8 @@ class AdaptiveVerificationManager:
         scheduled_tokens: np.ndarray,
         scheduled_drafts: np.ndarray,
         slots: np.ndarray,
+        *,
+        has_prefill: bool = False,
     ) -> int:
         """Token count once the draft budget is trimmed to fit.
 
@@ -542,6 +552,13 @@ class AdaptiveVerificationManager:
         assert self.cost_tables is not None
         num_reqs = scheduled_tokens.shape[0]
         num_non_draft_tokens = scheduled_tokens - scheduled_drafts
+        num_drafts = int(scheduled_drafts.sum())
+        limit = max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens)
+        if self.pcp_group is not None and has_prefill:
+            # DualChunkSwap needs exact host offsets for mixed batches.
+            draft_budget = num_drafts if num_drafts <= limit else 0
+            self._batch_budget = (scheduled_drafts, num_non_draft_tokens, draft_budget)
+            return int(num_non_draft_tokens.sum()) + draft_budget
         stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
         if self._undrafted is not None:
             stale_confidences = fill_undrafted(
@@ -554,10 +571,7 @@ class AdaptiveVerificationManager:
         valid = steps[None, :] < scheduled_drafts[:, None]
         scores = np.sort(survival_probability[valid])[::-1]
         num_non_draft_tokens_total = int(num_non_draft_tokens.sum())
-        max_draft_budget = min(
-            int(scheduled_drafts.sum()),
-            max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
-        )
+        max_draft_budget = min(num_drafts, limit)
         scores = scores[:max_draft_budget]
         draft_cost_ms, verify_cost_ms = self.cost_tables
         num_sampling_requests = np.count_nonzero(
@@ -590,6 +604,8 @@ class AdaptiveVerificationManager:
         draft_budget, self._draft_stop_threshold = get_tp_group().broadcast_object(
             (draft_budget, draft_stop_threshold), src=0
         )
+        if self.pcp_group is not None:
+            draft_budget = self.pcp_group.broadcast_object(draft_budget, src=0)
         self._batch_budget = (scheduled_drafts, num_non_draft_tokens, draft_budget)
         return num_non_draft_tokens_total + draft_budget
 
@@ -697,6 +713,8 @@ class AdaptiveVerificationManager:
                 )
                 # Equal totals alone do not ensure identical request boundaries.
                 get_tp_group().broadcast(capacities, src=0)
+                if self.pcp_group is not None:
+                    self.pcp_group.broadcast(capacities, src=0)
 
         num_non_draft_tokens_gpu = self._num_non_draft_tokens[:num_reqs]
         async_tensor_h2d(num_non_draft_tokens, out=num_non_draft_tokens_gpu)
@@ -797,4 +815,9 @@ def maybe_create_adaptive_verification_manager(
         max_total_logits=max_total_logits,
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
         max_concurrent_batches=vllm_config.max_concurrent_batches,
+        pcp_group=(
+            get_pcp_group()
+            if vllm_config.parallel_config.pcp_shard_decode_requests
+            else None
+        ),
     )
