@@ -24,11 +24,11 @@ from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.memory import CPUOffloadMemoryConfig
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
-    parse_use_thp,
 )
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 
@@ -197,7 +197,17 @@ class CPUOffloadingSpec(OffloadingSpec):
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self._runtime = get_device_runtime()
-        self.use_thp = parse_use_thp(self.extra_config)
+        self.cpu_memory_config = CPUOffloadMemoryConfig.from_extra_config(
+            self.extra_config
+        )
+        self.cpu_memory_config.validate()
+        self.use_thp = self.cpu_memory_config.use_thp
+        self.use_hugetlbfs = self.cpu_memory_config.use_hugetlbfs
+        if self.use_hugetlbfs and not self._uses_shared_region():
+            raise ValueError(
+                "cpu_memory_backend='hugetlbfs' requires a platform with a "
+                "shared CPU KV offload region"
+            )
 
         # Pre-fault and pin the region in the background; the engine serves
         # without offloading until every worker is ready.
@@ -352,6 +362,11 @@ class CPUOffloadingSpec(OffloadingSpec):
         )
         return self.worker_rank % local_size, local_size
 
+    def _region_mmap_path(self, engine_id: str) -> str | None:
+        if self.cpu_memory_config.path is None:
+            return None
+        return self.cpu_memory_config.mmap_path(engine_id)
+
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         runtime = self._runtime
         mmap_region: SharedOffloadRegion | None = None
@@ -390,7 +405,10 @@ class CPUOffloadingSpec(OffloadingSpec):
                 unlink_owner=prefault_shard is None or prefault_shard[0] == 0,
                 populate_shard=None if self.async_init else prefault_shard,
                 populate=not self.async_init,
+                mmap_path=self._region_mmap_path(engine_id),
                 use_thp=self.use_thp,
+                use_hugetlbfs=self.use_hugetlbfs,
+                hugepage_size=self.cpu_memory_config.hugepage_size,
                 registrar=runtime,
             )
         endpoint = LocalCPUEndpoint(
