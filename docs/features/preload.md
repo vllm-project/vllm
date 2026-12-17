@@ -81,7 +81,7 @@ With MTP, EAGLE or EAGLE3 speculative decoding, both daemon groups skip the pass
 
 A single-rank deployment uses FlashInfer's managed autotune store when the installed FlashInfer provides it. That store is neither seeded between daemons nor published to shared stores, so each single-rank daemon tunes locally.
 
-Autotuning cannot overlap the weight load: it picks a tactic by timing candidates, so tuning while weights are still being copied onto the same GPU would measure the wrong thing. To download FlashInfer's kernels once per machine rather than at each start, prefetch them with `python -m flashinfer download-cubin`. It fetches the whole cubin set, so run it when building an image, not on a serving node.
+FlashInfer can download kernels during the pass. To pay for that download once per image instead, prefetch them with `python -m flashinfer download-cubin` when you build the image. It fetches the whole cubin set, so do not run it on a serving node.
 
 ### Seeding warmup caches between daemons (D2D)
 
