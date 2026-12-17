@@ -3322,8 +3322,8 @@ def test_tiering_manager_reports_the_primary_series_with_no_secondary_tier():
 
 
 def test_tiering_manager_reports_each_secondary_tier_ready(manager_lock):
-    """Readiness uses the info metric's tier labels. The scheduler reports the
-    primary tier, so the manager leaves it out."""
+    """Every stats payload carries one series per secondary tier, labeled like
+    the info metric. The connector reports the primary tier."""
     mock_region = _mock_mmap_region(5)
     parent_ctx = _parent_ctx(mock_region.create_kv_memoryview(), manager_lock)
     secondary_tiers = [
@@ -3342,10 +3342,13 @@ def test_tiering_manager_reports_each_secondary_tier_ready(manager_lock):
         secondary_tiers=secondary_tiers,
     )
 
-    assert manager.tier_readiness() == [
-        ("1:test_metrics", True),
-        ("2:test_metrics", True),
-    ]
+    for _ in range(2):
+        stats = manager.get_stats()
+        assert stats is not None
+        assert stats.data["data"][TieringOffloadingMetrics.TIER_READY] == {
+            ("1:test_metrics",): 1,
+            ("2:test_metrics",): 1,
+        }
 
 
 def test_tiering_manager_reports_a_deferred_tier_ready_once_registered(
@@ -3376,16 +3379,21 @@ def test_tiering_manager_reports_a_deferred_tier_ready_once_registered(
         access_mode="write",
     )
     manager = create(tier, ready)
+
+    def tier_ready() -> dict[tuple[str, ...], int | float]:
+        with manager.lock:
+            stats = manager.get_stats()
+        assert stats is not None
+        return stats.data["data"][TieringOffloadingMetrics.TIER_READY]
+
+    assert tier_ready() == {("1:obj",): 0, ("2:ready",): 1}
     with manager.lock:
-        assert manager.tier_readiness() == [("1:obj", False), ("2:ready", True)]
         manager.on_workers_ready()
     assert started.wait(5)
-    with manager.lock:
-        assert manager.tier_readiness() == [("1:obj", False), ("2:ready", True)]
+    assert tier_ready() == {("1:obj",): 0, ("2:ready",): 1}
     release.set()
     tier._finish_background_init()
-    with manager.lock:
-        assert manager.tier_readiness() == [("1:obj", True), ("2:ready", True)]
+    assert tier_ready() == {("1:obj",): 1, ("2:ready",): 1}
 
 
 def test_tiering_manager_rejects_a_primary_tier_with_two_info_mappings():

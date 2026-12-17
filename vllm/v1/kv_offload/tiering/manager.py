@@ -1867,6 +1867,7 @@ class TieringOffloadingManager(OffloadingManager):
             stats = None
 
         self._metrics.record_backpressure(self.secondary_tiers)
+        self._metrics.record_tier_ready(self.secondary_tiers)
         metrics_stats = self._metrics.take_stats()
         if metrics_stats is not None:
             if stats is None:
@@ -1904,13 +1905,6 @@ class TieringOffloadingManager(OffloadingManager):
             tier_infos.append(tier_info)
 
         return tier_infos
-
-    @override
-    def tier_readiness(self) -> list[tuple[str, bool]]:
-        return [
-            (self._metrics.tier_label(self._tier_index[tier])[0], tier.is_ready())
-            for tier in self.secondary_tiers
-        ]
 
     @override
     def shutdown(self) -> None:

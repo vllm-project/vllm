@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    PRIMARY_TIER,
     OffloadingConnectorStats,
 )
 from vllm.v1.kv_offload.base import LookupResult, OffloadKey, ReqContext
@@ -23,7 +22,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
 
 TierLabel = tuple[str]
-PRIMARY_TIER_LABEL: TierLabel = (PRIMARY_TIER,)
+PRIMARY_TIER_LABEL: TierLabel = ("0:primary",)
 
 
 class _JobMetadataLike(Protocol):
@@ -224,6 +223,14 @@ class TieringMetricsTracker:
                     blocks_dropped,
                     labelvalues=label,
                 )
+
+    def record_tier_ready(self, tiers: list[SecondaryTierManager]) -> None:
+        for i, tier in enumerate(tiers):
+            self._stats.set_gauge(
+                TieringOffloadingMetrics.TIER_READY,
+                int(tier.is_ready()),
+                labelvalues=self.tier_label(i),
+            )
 
     def take_stats(self) -> OffloadingConnectorStats | None:
         active_transfer_stats = OffloadingConnectorStats()

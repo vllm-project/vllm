@@ -35,9 +35,6 @@ _INFO_METRIC_HELP = (
     "configuration, not the instance total."
 )
 
-# The tier label of the medium that the connector offloads to directly.
-PRIMARY_TIER = "0:primary"
-
 
 class _TransferMetricName:
     """Flat metric names for GPU↔offload-medium transfer operations."""
@@ -57,7 +54,7 @@ class _ConnectorMetricName:
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_lookup_async_delay_seconds"
     ALLOCATION_FAILURE = "vllm:kv_offload_allocation_failure"
     DROPPED_CHUNKS = "vllm:kv_offload_dropped_chunks"
-    TIER_READY = "vllm:kv_offload_tier_ready"
+    READY = "vllm:kv_offload_ready"
 
 
 class _TransferType:
@@ -143,6 +140,12 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
                 10,
             ),
         ),
+        _ConnectorMetricName.READY: OffloadingGaugeMetadata(
+            documentation=(
+                "1 once the connector looks up and stores KV, else 0. Under "
+                "async_init it reads 0 until every worker has finished its setup."
+            ),
+        ),
         _ConnectorMetricName.ALLOCATION_FAILURE: OffloadingCounterMetadata(
             documentation=(
                 "Number of KV offload store allocation attempts that failed."
@@ -153,14 +156,6 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
                 "Number of KV offload chunks dropped because a source block "
                 "was reused before the chunk could be stored."
             ),
-        ),
-        _ConnectorMetricName.TIER_READY: OffloadingGaugeMetadata(
-            documentation=(
-                "1 once the tier takes lookups and stores, else 0, labeled by "
-                "tier. A secondary tier reads 1 only once the primary tier does. "
-                "Within a process a series only goes from 0 to 1."
-            ),
-            labelnames=("tier",),
         ),
     }
 

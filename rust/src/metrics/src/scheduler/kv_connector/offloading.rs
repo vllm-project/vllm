@@ -158,6 +158,13 @@ const DEFINITIONS: &[Definition] = &[
         kind: Kind::Histogram(LOOKUP_ASYNC_DELAY_BUCKETS),
     },
     Definition {
+        name: "vllm:kv_offload_ready",
+        help: "1 once the connector looks up and stores KV, else 0. Under async_init it reads 0 \
+               until every worker has finished its setup",
+        labels: &[],
+        kind: Kind::Gauge,
+    },
+    Definition {
         name: "vllm:kv_offload_allocation_failure",
         help: "Number of KV offload store allocation attempts that failed",
         labels: &[],
@@ -407,6 +414,12 @@ const DEFINITIONS: &[Definition] = &[
         help: "Number of blocks dropped due to back-pressure on a secondary tier",
         labels: &["tier"],
         kind: Kind::Counter,
+    },
+    Definition {
+        name: "vllm:kv_offload_tiering_tier_ready",
+        help: "1 once the secondary tier takes lookups and stores, else 0, labeled by tier",
+        labels: &["tier"],
+        kind: Kind::Gauge,
     },
     // `KVCRSecondaryTierManager.build_metric_definitions`, declared only with
     // `enable_telemetry`, which only then reports them.
@@ -706,6 +719,7 @@ mod tests {
                     "vllm:kv_offload_store_size".to_string(),
                     BTreeMap::from([(vec![], OffloadingSample::Observations(vec![2e6, 3e6]))]),
                 ),
+                ("vllm:kv_offload_ready".to_string(), value(1.0)),
                 (
                     "vllm:kv_offload_cpu_cache_resident_perc".to_string(),
                     value(usage),
@@ -736,6 +750,10 @@ mod tests {
                         vec!["1:kvcr".to_string(), "success".to_string()],
                         OffloadingSample::Observations(vec![0.02]),
                     )]),
+                ),
+                (
+                    "vllm:kv_offload_tiering_tier_ready".to_string(),
+                    BTreeMap::from([(vec!["1:kvcr".to_string()], OffloadingSample::Value(1.0))]),
                 ),
                 // Wrong label count for an unlabeled family.
                 (
@@ -771,6 +789,7 @@ mod tests {
             vllm:kv_offload_cpu_chunk_lifetime_seconds_count{model_name="model",engine="0",reason="eviction"} 2
             vllm:kv_offload_cpu_chunk_lifetime_seconds_sum{model_name="model",engine="0",reason="eviction"} 90.0
             vllm:kv_offload_load_bytes_total{model_name="model",engine="0"} 8192.0
+            vllm:kv_offload_ready{model_name="model",engine="0"} 1.0
             vllm:kv_offload_size_count{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 4
             vllm:kv_offload_size_sum{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 10000000.0
             vllm:kv_offload_store_size_count{model_name="model",engine="0"} 4
@@ -779,6 +798,7 @@ mod tests {
             vllm:kv_offload_tiering_chunk_hits_total{model_name="model",engine="0",tier="1:kvcr"} 6.0
             vllm:kv_offload_tiering_promotion_latency_seconds_count{model_name="model",engine="0",tier="1:kvcr",result="success"} 2
             vllm:kv_offload_tiering_promotion_latency_seconds_sum{model_name="model",engine="0",tier="1:kvcr",result="success"} 0.04
+            vllm:kv_offload_tiering_tier_ready{model_name="model",engine="0",tier="1:kvcr"} 1.0
             vllm:kv_offload_total_bytes_total{model_name="model",engine="0",transfer_type="CPU_to_GPU"} 8192.0
             vllm:kv_offload_total_time_total{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 0.5"#]].assert_eq(&kv_offload_series());
     }
