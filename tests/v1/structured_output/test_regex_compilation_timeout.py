@@ -10,6 +10,8 @@ hanging indefinitely, and that timed-out compilation work is killed
 
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 
@@ -80,6 +82,24 @@ class TestCompileRegexWithTimeout:
     def test_normal_regex_compiles_successfully(self):
         result = compile_regex_with_timeout(_fast_compile, r"[a-z]+", pattern=r"[a-z]+")
         assert result == "compiled:[a-z]+"
+
+    @pytest.mark.parametrize("restart", [False, True])
+    def test_concurrent_compiles_share_worker_startup(self, monkeypatch, restart):
+        monkeypatch.setattr("vllm.envs.VLLM_REGEX_COMPILATION_MAX_CONCURRENT", 1)
+        monkeypatch.setattr("vllm.envs.VLLM_REGEX_COMPILATION_TIMEOUT_S", 0.5)
+        if restart:
+            with pytest.raises(ValueError, match="timed out"):
+                compile_regex_with_timeout(_slow_compile, "slow", pattern="slow")
+
+        ready = Barrier(2)
+
+        def compile_one(pattern: str) -> str:
+            ready.wait(timeout=10)
+            return compile_regex_with_timeout(str.upper, pattern, pattern=pattern)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(compile_one, ["first", "second"]))
+        assert results == ["FIRST", "SECOND"]
 
     def test_timeout_raises_value_error(self):
         with (

@@ -139,11 +139,13 @@ class _CompileWorker:
             return None
         return self.process.exitcode
 
-    def ensure_started(self) -> None:
-        if self.is_alive():
-            return
+    def start(self) -> None:
         self.kill()
-        self._start()
+        try:
+            self._start()
+        except BaseException:
+            self.kill()
+            raise
 
     def _start(self) -> None:
         # Resolve the start method at process creation. Caching an earlier
@@ -165,13 +167,11 @@ class _CompileWorker:
         try:
             status, _payload = self.result_queue.get(timeout=_WORKER_STARTUP_TIMEOUT_S)
         except queue.Empty:
-            self.kill()
             raise ValueError(
                 "Regex compilation worker failed to start within "
                 f"{_WORKER_STARTUP_TIMEOUT_S}s."
             ) from None
         if status != "ready":
-            self.kill()
             raise ValueError(
                 "Regex compilation worker sent an unexpected startup message."
             )
@@ -187,7 +187,7 @@ class _CompileWorker:
         if proc is not None and proc.pid is not None and proc.is_alive():
             os.kill(proc.pid, signal.SIGKILL)
             proc.join(timeout=5)
-        elif proc is not None:
+        elif proc is not None and proc.pid is not None:
             proc.join(timeout=1)
         for worker_queue in (job_queue, result_queue):
             if worker_queue is None:
@@ -210,13 +210,10 @@ class _RegexCompilePool:
             raise ValueError(
                 f"VLLM_REGEX_COMPILATION_MAX_CONCURRENT must be at least 1, got {size}."
             )
-        self._size = size
-        self._idle: queue.Queue[_CompileWorker] = queue.Queue()
-        self._workers: list[_CompileWorker] = []
-        for _ in range(size):
-            worker = _CompileWorker()
-            self._workers.append(worker)
-            self._idle.put(worker)
+        self._workers = [_CompileWorker() for _ in range(size)]
+        self._idle = self._workers.copy()
+        self._available = threading.Condition()
+        self._starting = 0
         self._finalizer = weakref.finalize(self, _kill_compile_workers, self._workers)
 
     def submit(
@@ -226,18 +223,35 @@ class _RegexCompilePool:
         timeout: float,
         pattern: str,
     ) -> _T:
+        with self._available:
+            # When all slots are starting, no compilation can free a slot yet.
+            self._available.wait_for(
+                lambda: self._starting < len(self._workers),
+                timeout=_WORKER_STARTUP_TIMEOUT_S,
+            )
+            if not self._available.wait_for(lambda: self._idle, timeout=timeout):
+                raise ValueError(
+                    "Regex compilation could not acquire a compile slot within "
+                    f"{timeout}s (max concurrent: {len(self._workers)}). "
+                    f"Pattern: {_pattern_excerpt(pattern)}"
+                )
+            worker = self._idle.pop()
+            starting = not worker.is_alive()
+            if starting:
+                self._starting += 1
         try:
-            worker = self._idle.get(timeout=timeout)
-        except queue.Empty:
-            excerpt = _pattern_excerpt(pattern)
-            raise ValueError(
-                "Regex compilation could not acquire a compile slot within "
-                f"{timeout}s (max concurrent: {self._size}). Pattern: {excerpt}"
-            ) from None
-        try:
+            if starting:
+                try:
+                    worker.start()
+                finally:
+                    with self._available:
+                        self._starting -= 1
+                        self._available.notify_all()
             return self._run(worker, fn, args, timeout, pattern)
         finally:
-            self._idle.put(worker)
+            with self._available:
+                self._idle.append(worker)
+                self._available.notify()
 
     def _run(
         self,
@@ -247,7 +261,6 @@ class _RegexCompilePool:
         timeout: float,
         pattern: str,
     ) -> _T:
-        worker.ensure_started()
         assert worker.job_queue is not None
         assert worker.result_queue is not None
         worker.job_queue.put((fn, args))
