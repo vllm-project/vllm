@@ -1470,6 +1470,10 @@ class EngineCoreProc(EngineCore):
                     parallel_config=vllm_config.parallel_config,
                 )
 
+            # Cache the tasks for the ready response: the handshake below must not
+            # wait on a worker RPC.
+            self.get_supported_tasks()
+
             # Background Threads and Queues for IO. These enable us to
             # overlap ZMQ socket IO with GPU since they release the GIL,
             # and to overlap some serialization/deserialization with the
