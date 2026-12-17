@@ -20,7 +20,36 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.models.interfaces import (
+    HasInnerState,
+    IsHybrid,
+    MultiModalEmbeddings,
+    SupportsMRoPE,
+    SupportsMultiModal,
+    SupportsPP,
+)
 from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.model_executor.models.qwen2_5_vl import (
+    Qwen2_5_VLDummyInputsBuilder,
+    Qwen2_5_VLImageEmbeddingInputs,
+    Qwen2_5_VLImageInputs,
+    Qwen2_5_VLImagePixelInputs,
+    Qwen2_5_VLVideoEmbeddingInputs,
+    Qwen2_5_VLVideoInputs,
+    Qwen2_5_VLVideoPixelInputs,
+)
+from vllm.model_executor.models.qwen2_vl import (
+    Qwen2VLMultiModalDataParser,
+    Qwen2VLProcessingInfo,
+    _create_qwen2vl_field_factory,
+)
+from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    WeightsMapper,
+    maybe_prefix,
+)
+from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -41,38 +70,7 @@ from vllm.multimodal.processing.processor import (
 )
 from vllm.sequence import IntermediateTensors
 
-from .bailing_moe_v3 import BailingMoeV3ForCausalLM
-from .interfaces import (
-    HasInnerState,
-    IsHybrid,
-    MultiModalEmbeddings,
-    SupportsMRoPE,
-    SupportsMultiModal,
-    SupportsPP,
-    _require_is_multimodal,
-)
-from .qwen2_5_vl import (
-    Qwen2_5_VLDummyInputsBuilder,
-    Qwen2_5_VLImageEmbeddingInputs,
-    Qwen2_5_VLImageInputs,
-    Qwen2_5_VLImagePixelInputs,
-    Qwen2_5_VLVideoEmbeddingInputs,
-    Qwen2_5_VLVideoInputs,
-    Qwen2_5_VLVideoPixelInputs,
-)
-from .qwen2_vl import (
-    Qwen2VLMultiModalDataParser,
-    Qwen2VLProcessingInfo,
-    _create_qwen2vl_field_factory,
-)
-from .qwen3_vl import Qwen3_VisionTransformer
-from .utils import (
-    AutoWeightsLoader,
-    WeightsMapper,
-    _merge_multimodal_embeddings,
-    maybe_prefix,
-)
-from .vision import run_dp_sharded_mrope_vision_model
+from .model import BailingMoeV3ForCausalLM
 
 IMAGE_TOKEN = "<|image_pad|>"
 IMAGE_PLACEHOLDER = f"<|vision_start|>{IMAGE_TOKEN}<|vision_end|>"
@@ -161,9 +159,6 @@ class BailingMoeV3VLProcessingInfo(Qwen2VLProcessingInfo):
             allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
         )
 
-    def get_supported_mm_limits(self) -> Mapping[str, int | None]:
-        return {"image": None, "video": None}
-
     def get_supported_mm_processor_kwargs(self) -> dict[str, set[str]]:
         processor = self.get_hf_processor()
         kwargs = get_type_hints(processor.valid_processor_kwargs)
@@ -172,16 +167,6 @@ class BailingMoeV3VLProcessingInfo(Qwen2VLProcessingInfo):
             "text_kwargs": set(kwargs["text_kwargs"].__annotations__),
             "images_kwargs": vision_kwargs,
             "videos_kwargs": vision_kwargs,
-        }
-
-    def get_mm_max_tokens_per_item(
-        self,
-        seq_len: int,
-        mm_counts: Mapping[str, int],
-    ) -> Mapping[str, int]:
-        return {
-            "image": self.get_max_image_tokens(),
-            "video": self.get_max_video_tokens(seq_len, mm_counts),
         }
 
     def _get_video_size_with_most_features(self, use_hints: bool = True) -> ImageSize:
@@ -688,27 +673,6 @@ class BailingMoeV3VLForConditionalGeneration(
             if vision_input is not None:
                 embeddings += self._process_vision_input(vision_input, modality)
         return embeddings
-
-    def embed_input_ids(
-        self,
-        input_ids: torch.Tensor,
-        multimodal_embeddings: MultiModalEmbeddings | None = None,
-        *,
-        is_multimodal: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        inputs_embeds = self._embed_text_input_ids(
-            input_ids,
-            self.language_model.embed_input_ids,
-            is_multimodal=is_multimodal,
-        )
-        if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
-            return inputs_embeds
-
-        return _merge_multimodal_embeddings(
-            inputs_embeds=inputs_embeds,
-            multimodal_embeddings=multimodal_embeddings,
-            is_multimodal=_require_is_multimodal(is_multimodal),
-        )
 
     def get_mrope_input_positions(
         self,
