@@ -1133,8 +1133,6 @@ class precompiled_wheel_utils:
                             "vllm/cumem_allocator.abi3.so",
                             "vllm/spinloop.abi3.so",
                             "vllm/fs_io_C.abi3.so",
-                            # ROCm-specific libraries
-                            "vllm/_rocm_C.abi3.so",
                         }
                     )
                 if extract_rust_frontend:
@@ -1570,9 +1568,6 @@ if _is_cuda() or _is_hip():
 if not _is_xpu():
     ext_modules.append(CMakeExtension(name="vllm.spinloop"))
     ext_modules.append(CMakeExtension(name="vllm.fs_io_C"))
-
-if _is_hip():
-    ext_modules.append(CMakeExtension(name="vllm._rocm_C"))
 
 if _is_cuda():
     ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
