@@ -453,6 +453,8 @@ class AkrExperts:
         assert self.offset == pool.rank * pool.block, (self.offset, pool.rank)
         ext, n = pool.ext[layer], pool.block + pool.slots
         w = self.weights
+        # only in the row layout: an amd_kernels without it takes no `w2_rows`
+        rows = {"w2_rows": True} if self.w2_rows else {}
         self.ring_weights = relu2_norm_expert_weights(
             ext["w13"].view(torch.uint8).view(n, *w.w1.shape[1:]),
             ext["w13s"],
@@ -460,6 +462,7 @@ class AkrExperts:
             ext["w2s"],
             self.top_k,
             shuffled=True,
+            **rows,
         )
         self.ring_norm = ext["enorm"].view(n, -1)
         self.ring, self.ring_layer = pool, layer
@@ -471,7 +474,11 @@ class AkrExperts:
         return getattr(self.weights, "w2_rows", False)
 
     @classmethod
-    def prepare(cls, moe, experts, reason: str | None) -> "AkrExperts | None":
+    def prepare(
+        cls, moe, experts, reason: str | None, relaid: bool = False
+    ) -> "AkrExperts | None":
+        """`relaid`: w2 is already in the row layout (the ring moved the storage
+        of a layer prepared before), so it is wrapped as it is."""
         from amd_kernels.moe import (
             prepare_expert_routing,
             prepare_relu2_norm_expert_weights,
@@ -494,15 +501,21 @@ class AkrExperts:
                 reason = "the installed amd_kernels has no w2_rows"
         if reason is None:
             qc = experts.quant_config
-            weights = prepare_relu2_norm_expert_weights(
+            args = (
                 routed.w13_weight,
                 qc.w1_scale,
                 routed.w2_weight,
                 qc.w2_scale,
                 moe.top_k,
-                shuffled=True,
-                **skip,
             )
+            if relaid:
+                from amd_kernels.moe import relu2_norm_expert_weights
+
+                weights = relu2_norm_expert_weights(*args, shuffled=True, w2_rows=True)
+            else:
+                weights = prepare_relu2_norm_expert_weights(
+                    *args, shuffled=True, **skip
+                )
             if isinstance(weights, str):
                 reason = weights
         if not covered("moe.relu2_norm_experts", reason):

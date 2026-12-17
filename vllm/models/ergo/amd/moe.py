@@ -532,7 +532,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if self.akr_experts is not None:
             quant_method = self.experts.routed_experts.quant_method
             experts = quant_method.moe_kernel.fused_experts
-            self.akr_experts = AkrExperts.prepare(self, experts, None)
+            self.akr_experts = AkrExperts.prepare(
+                self, experts, None, relaid=self.relu2_row_skip
+            )
 
     def attach_ring(self, pool, layer: int) -> None:
         """Run the experts route on `pool`'s ring placement (`mono.ring`), when
