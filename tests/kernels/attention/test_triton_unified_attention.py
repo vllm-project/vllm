@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.torch_utils import set_random_seed
@@ -64,13 +65,17 @@ def _launch_kwargs(
     chunk_lookback=-1,
     rswa_window=None,
     window_aware_segments=True,
+    num_query_heads=8,
+    head_size=128,
 ):
     """Run the launcher with both kernels mocked. Returns the launch kwargs of
     kernel_unified_attention and of reduce_segments (None if not launched)."""
     query = torch.empty(
-        (num_seqs * query_len, 8, 128), dtype=torch.bfloat16, device="cpu"
+        (num_seqs * query_len, num_query_heads, head_size),
+        dtype=torch.bfloat16,
+        device="cpu",
     )
-    cache = torch.empty((1, 128, 1, 128), dtype=torch.bfloat16, device="cpu")
+    cache = torch.empty((1, 128, 1, head_size), dtype=torch.bfloat16, device="cpu")
     kernel = MagicMock()
     reduce = MagicMock()
     monkeypatch.setattr(attention, "kernel_unified_attention", kernel)
@@ -213,6 +218,53 @@ def test_window_aware_segments_gate(
         assert reduce["SLIDING_WINDOW"] == (1024 if expect_window_segments else 0)
     else:
         assert reduce is None
+
+
+@pytest.mark.parametrize(
+    "capability,query_len,options,expected",
+    [
+        ((9, 0), 1, {}, {"num_stages": 2, "maxnreg": 168}),
+        ((9, 0), 9, {}, {"num_stages": 2, "maxnreg": 168}),
+        ((10, 0), 1, {}, {"num_stages": 2, "maxnreg": 168}),
+        ((10, 3), 1, {}, {"num_stages": 2, "maxnreg": 168}),
+        # SM100's tuned large-head prefill launch (BLOCK_M 32, 8 warps).
+        ((10, 0), 9, {}, {"num_stages": 2, "num_warps": 8}),
+        # The 168-register cap is for BLOCK_M 16 at head size 256 only.
+        ((9, 0), 1, {"head_size": 512}, {}),
+        ((9, 0), 1, {"num_query_heads": 32}, {}),
+        ((9, 0), 1, {"head_size": 128}, {}),
+        ((9, 0), 1, {"window_size": (-1, -1)}, {}),
+        ((9, 0), 9, {"causal": False}, {}),
+        ((8, 0), 1, {}, {}),
+        ((12, 0), 1, {}, {}),
+    ],
+)
+def test_sm90_sm100_window_v_load_launch(
+    monkeypatch, capability, query_len, options, expected
+):
+    """The SM90 / SM100 head-256 window launch (2 stages, 168 registers) only
+    applies to BLOCK_M 16 with default warps; other shapes keep the defaults."""
+    monkeypatch.setattr(attention, "is_batch_invariant", False)
+    monkeypatch.setattr(attention, "is_gfx1100", False)
+    monkeypatch.setattr(attention, "is_gfx1201", False)
+    platform = type(current_platform)
+    monkeypatch.setattr(platform, "is_cuda", lambda self: True)
+    monkeypatch.setattr(platform, "is_xpu", lambda self: False)
+    monkeypatch.setattr(
+        platform,
+        "get_device_capability",
+        classmethod(lambda cls, device_id=0: DeviceCapability(*capability)),
+    )
+    options = {"window_size": (1023, 0), "head_size": 256, **options}
+    kernel, _ = _launch_kwargs(
+        monkeypatch, query_len, _scratch(2 * query_len), **options
+    )
+    launch = {
+        key: kernel[key]
+        for key in ("num_stages", "num_warps", "maxnreg")
+        if key in kernel
+    }
+    assert launch == expected
 
 
 @triton.jit
@@ -954,6 +1006,113 @@ def test_triton_unified_attn(
         torch.testing.assert_close(output, ref_output, atol=atol, rtol=rtol),
         f"{torch.max(torch.abs(output - ref_output))}",
     )
+
+
+@pytest.mark.parametrize(
+    "seq_lens",
+    [
+        [(1, 1328), (1, 37), (1, 600), (1, 2011)],
+        [(1, 1328), (1, 37), (5, 600), (129, 2011)],
+    ],
+)
+@pytest.mark.parametrize("num_heads", [(16, 8), (8, 2)])
+@pytest.mark.parametrize("head_size", HEAD_SIZES)
+@pytest.mark.parametrize("sliding_window", [64, 1024])
+@pytest.mark.parametrize("seq_threshold_3D", SEQ_THRESHOLD_3D_VALUES)
+@torch.inference_mode()
+def test_triton_unified_attn_sliding_window_ignores_nan_outside_window(
+    monkeypatch,
+    seq_lens: list[tuple[int, int]],
+    num_heads: tuple[int, int],
+    head_size: int,
+    sliding_window: int,
+    seq_threshold_3D: int,
+) -> None:
+    """Cached K/V outside a causal sliding window must not reach the output,
+    even when it holds NaN (stale blocks). Decode-only batches with a split-K
+    threshold run the 3D kernel, the others the 2D kernel."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+    reduce_grids = _spy_reduce_segments(monkeypatch)
+    query_lens = [q for q, _ in seq_lens]
+    kv_lens = torch.tensor([k for _, k in seq_lens], dtype=torch.int32)
+    num_query_heads, num_kv_heads = num_heads
+    block_size = 16
+    max_blocks = (int(kv_lens.max()) + block_size - 1) // block_size
+    num_blocks = len(seq_lens) * max_blocks
+    scale = head_size**-0.5
+
+    query = torch.randn(
+        sum(query_lens), num_query_heads, head_size, dtype=torch.bfloat16
+    )
+    key_cache = torch.randn(
+        num_blocks, block_size, num_kv_heads, head_size, dtype=torch.bfloat16
+    )
+    value_cache = torch.randn_like(key_cache)
+    # Distinct blocks per sequence: each cached token belongs to one window.
+    block_tables = torch.randperm(num_blocks, dtype=torch.int32).view(
+        len(seq_lens), max_blocks
+    )
+    cu_query_lens = torch.tensor([0] + query_lens, dtype=torch.int32).cumsum(
+        dim=0, dtype=torch.int32
+    )
+    ref_output = ref_paged_attn(
+        query=query.clone(),
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=query_lens,
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        sliding_window=sliding_window,
+        soft_cap=None,
+    )
+    for i, (query_len, kv_len) in enumerate(seq_lens):
+        pos = torch.arange(max(kv_len - query_len + 1 - sliding_window, 0))
+        blocks = block_tables[i, pos // block_size].long()
+        key_cache[blocks, pos % block_size] = float("nan")
+        value_cache[blocks, pos % block_size] = float("nan")
+
+    num_segments = 16
+    head_size_padded = next_power_of_2(head_size)
+    scratch_rows = seq_threshold_3D * (
+        max(query_lens) if max(query_lens) <= MAX_3D_QUERY_LEN else 1
+    )
+    output = torch.empty_like(query)
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max(query_lens),
+        max_seqlen_k=int(kv_lens.max()),
+        softmax_scale=scale,
+        causal=True,
+        window_size=(sliding_window - 1, 0),
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        seq_threshold_3D=seq_threshold_3D,
+        num_par_softmax_segments=num_segments,
+        softmax_segm_output=torch.empty(
+            (scratch_rows, num_query_heads, num_segments, head_size_padded),
+            dtype=torch.float32,
+        ),
+        softmax_segm_max=torch.empty(
+            (scratch_rows, num_query_heads, num_segments), dtype=torch.float32
+        ),
+        softmax_segm_expsum=torch.empty(
+            (scratch_rows, num_query_heads, num_segments), dtype=torch.float32
+        ),
+        kv_quant_mode=KVQuantMode.NONE,
+    )
+    assert len(reduce_grids) == int(seq_threshold_3D > 0 and max(query_lens) == 1)
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
 
 
 @pytest.mark.parametrize(

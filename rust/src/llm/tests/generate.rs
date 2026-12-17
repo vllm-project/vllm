@@ -182,6 +182,7 @@ fn sample_generate_request(request_id: &str, max_tokens: u32) -> GenerateRequest
         reasoning_parser_kwargs: None,
         reasoning_ended: None,
         lora_request: None,
+        stop_strings: None,
     }
 }
 
@@ -316,6 +317,13 @@ async fn generate_streams_outputs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn generate_merges_outputs_by_stream_interval() {
     init_tracing();
+    // Each combination resolves to an effective interval of three tokens.
+    for (server, request) in [(2, Some(3)), (3, Some(1)), (3, None)] {
+        check_merged_stream_outputs(server, request).await;
+    }
+}
+
+async fn check_merged_stream_outputs(server_interval: u32, request_interval: Option<u32>) {
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
     let engine_id = b"engine-stream-interval".to_vec();
@@ -388,12 +396,11 @@ async fn generate_merges_outputs_by_stream_interval() {
         },
     );
 
-    // The request's interval raises the frontend-level one.
     let llm = connect_async_llm_with_ipc(handshake_address, 7, "test-model", &ipc)
         .await
-        .with_stream_interval(NonZeroU32::new(2).unwrap());
+        .with_stream_interval(NonZeroU32::new(server_interval).unwrap());
     let mut request = sample_generate_request("req-stream-interval", 7);
-    request.sampling_params.stream_interval = NonZeroU32::new(3);
+    request.sampling_params.stream_interval = request_interval.map(|n| NonZeroU32::new(n).unwrap());
     let outputs: Vec<_> = llm
         .generate(request)
         .await
@@ -608,6 +615,7 @@ async fn collect_output_rejects_partial_sampling_mask() {
         spec_decode_metrics: None,
         weight_versions: WeightVersions::new(None, 2),
         routed_experts: Default::default(),
+        aux_objects: None,
         timestamps: Default::default(),
     };
 
@@ -833,6 +841,7 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
                         is_embed: None,
                     },
                     mm_hash: None,
+                    is_metadata_only: false,
                 })
                 .collect(),
         );

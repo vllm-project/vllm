@@ -9,7 +9,7 @@ that holds the vision tower as `self.vision_tower` (a
 
 import math
 from collections.abc import Hashable
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 
@@ -32,7 +32,6 @@ if TYPE_CHECKING:
 class KimiK3EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
     """SupportsEncoderCudaGraph for hosts with `self.vision_tower`."""
 
-    supports_encoder_cudagraph: ClassVar[Literal[True]] = True
     # Replay removes launch overhead, which only pays off up to ~512 output
     # tokens; padded larger graphs are not faster, so larger batches run eagerly.
     _MAX_ENCODER_CUDAGRAPH_TOKEN_BUDGET: ClassVar[int] = 512

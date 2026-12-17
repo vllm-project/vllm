@@ -38,6 +38,7 @@ from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from ..common.dfly_target_reuse import target_kv_layer_names
 from ..common.mrope import set_token_rope
 from ..dfly_config import HYV4DFlySpeculatorConfig
 from .model import HYV4DecoderLayer
@@ -240,6 +241,7 @@ class HYV4DFlyModel(nn.Module):
             ),
             persistent=False,
         )
+        kv_targets = target_kv_layer_names(vllm_config, config.target_kv_layers)
         self.layers = nn.ModuleList(
             [
                 HYV4DFlyDecoderLayer(
@@ -249,6 +251,7 @@ class HYV4DFlyModel(nn.Module):
                     quant_config=quant_config,
                     prefix=f"{prefix}.layers.{i}",
                     topk_indices_buffer=self.topk_indices[i],
+                    kv_sharing_target_layer_name=kv_targets[i],
                 )
                 for i in range(config.num_hidden_layers)
             ]
