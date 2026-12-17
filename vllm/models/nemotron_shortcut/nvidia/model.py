@@ -198,7 +198,11 @@ class NemotronShortcutSparseAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
         )
-        self.attn.indexer_projections = (self.indexer["q_proj"], self.indexer["k_proj"])
+        # Looked up per call: LoRA replaces the indexer's modules after init.
+        self.attn.indexer_projections = lambda: (
+            self.indexer["q_proj"],
+            self.indexer["k_proj"],
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.forward_projected(*self.project(hidden_states))
