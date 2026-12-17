@@ -58,6 +58,29 @@ from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
 
 logger = init_logger(__name__)
 
+# Context from which a mixed batch's decodes get their own unified-attention launch,
+# which splits their keys, on full layers.
+_MIXED_SPLIT_MIN_KV = 8192
+
+
+def _use_unified_attention(
+    head_dim: int, num_heads: int, num_kv_heads: int, d_rel: int, block_size: int
+) -> bool:
+    """Whether a layer runs on AITER's unified attention: if the installed AITER
+    has the relative bias (`rel_bias_supported`) and it takes the layer's shapes
+    on this GPU. Otherwise Inkling2's own kernels."""
+    try:
+        from aiter.ops.triton.attention.unified_attention import rel_bias_supported
+    except ImportError:
+        return False
+    return rel_bias_supported(
+        head_size=head_dim,
+        num_query_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        d_rel=d_rel,
+        block_size=block_size,
+    )
+
 
 class Inkling2AttentionMetadataBuilder(FlashAttentionMetadataBuilder):
     """Orders decode/verify requests first and records the split, so that a
@@ -282,6 +305,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 split_query_len,
                 self.max_decode_query_len,
             )
+        self.use_unified_attention = _use_unified_attention(
+            self.head_dim,
+            self.num_heads,
+            self.num_kv_heads,
+            self.d_rel,
+            vllm_config.cache_config.block_size,
+        )
         self.kv_cache = torch.tensor([])
         forward_context = vllm_config.compilation_config.static_forward_context
         if prefix in forward_context:
@@ -296,6 +326,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             # Weight reloads refill it in place: full CUDA graphs captured
             # its address.
             self.rel_proj_shifted.copy_(shifted)
+        if self.use_unified_attention:
+            proj_t = self.rel_logits_proj.t()
+            if getattr(self, "rel_proj_t", None) is None:
+                self.rel_proj_t = proj_t.contiguous()
+            else:
+                # In place, as above: decode graphs capture its address.
+                self.rel_proj_t.copy_(proj_t)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return Inkling2AttentionBackend
@@ -406,9 +443,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         # Allocated before the metadata check: the memory profile's dummy run
         # has none and must still count these and `gated_rel_attention`'s.
         clipped_q = q.new_empty(q.shape)
-        # Sheared as `rel_attention` reads it (see attention_prologue).
+        # Sheared as `rel_attention` reads it (see attention_prologue), or the
+        # clipped r, from which AITER's unified attention computes the bias.
+        unified = self.use_unified_attention
         rel_logits = q.new_empty(
-            (num_tokens + 128, self.num_heads, self.rel_extent + 256)
+            (num_tokens, self.num_heads, self.d_rel)
+            if unified
+            else (num_tokens + 128, self.num_heads, self.rel_extent + 256)
         )
         if not isinstance(attn_metadata, dict) or kv_cache.numel() == 0:
             out = q.new_zeros(q.shape, dtype=torch.float32)
@@ -448,10 +489,81 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             clip_threshold=self.qk_clip,
             rel_threshold=self.rel_clip,
             norm_eps=self.eps,
+            fold=unified,
         )
-        self._rel_attention(
+        run = self._unified_attention if unified else self._rel_attention
+        run(
             md, clipped_q, key_cache, value_cache, rel_logits, gate, sinks, output
         )
+
+    def _unified_attention(
+        self,
+        md: FlashAttentionMetadata,
+        clipped_q: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        clipped_r: torch.Tensor,
+        gate: torch.Tensor,
+        sinks: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        """Gated attention on AITER's unified attention, which picks the launch
+        grid and the KV split of each call. `o * sigmoid(lse - sink)` is the
+        softmax with the sink as one more key of value 0, AITER's `sinks`."""
+        from aiter.ops.triton.attention.unified_attention import unified_attention
+
+        def attend(reqs: slice, tokens: slice, max_query_len: int) -> None:
+            query_start_loc = md.query_start_loc[reqs.start : reqs.stop + 1]
+            if tokens.start:
+                query_start_loc = query_start_loc - tokens.start
+            unified_attention(
+                clipped_q[tokens],
+                key_cache,
+                value_cache,
+                output[tokens].view(-1, self.num_heads, self.head_dim),
+                cu_seqlens_q=query_start_loc,
+                max_seqlen_q=max_query_len,
+                seqused_k=md.seq_lens[reqs],
+                max_seqlen_k=md.max_seq_len,
+                softmax_scale=self.scaling,
+                causal=True,
+                window_size=(self.window, 0),
+                block_table=md.block_table[reqs],
+                softcap=0.0,
+                q_descale=None,
+                k_descale=None,
+                v_descale=None,
+                sinks=sinks[tokens],
+                output_gate=gate[tokens],
+                rel_bias_r=clipped_r[tokens],
+                rel_bias_proj=self.rel_proj_t,
+            )
+
+        # A full CUDA graph is captured on a full batch and replayed on smaller
+        # ones, so it must cover every token; padding requests have no keys.
+        capturing = torch.cuda.is_current_stream_capturing()
+        num_tokens = clipped_q.shape[0]
+        nt = num_tokens if capturing else md.num_actual_tokens
+        num_reqs, num_decodes = md.seq_lens.shape[0], md.num_decode_reqs
+        if (
+            0 < num_decodes < num_reqs
+            and not capturing
+            and not self.is_local
+            and md.max_seq_len > _MIXED_SPLIT_MIN_KV
+        ):
+            # One launch would walk each decode's whole context in one program.
+            ndt = md.num_decode_tokens
+            max_query_len = min(self.max_decode_query_len, ndt - num_decodes + 1)
+            attend(slice(0, num_decodes), slice(0, ndt), max_query_len)
+            attend(slice(num_decodes, num_reqs), slice(ndt, nt), md.max_query_len)
+        else:
+            attend(slice(0, num_reqs), slice(0, nt), md.max_query_len)
+        if not capturing:
+            output[nt:].zero_()
+        elif md.max_query_len > 1:
+            # Verify batches: no request owns a replay's padding tokens.
+            tokens = torch.arange(num_tokens, device=output.device)
+            output.masked_fill_((tokens >= md.query_start_loc[-1])[:, None], 0.0)
 
     def _rel_attention(
         self,
