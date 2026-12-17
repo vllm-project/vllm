@@ -23,7 +23,8 @@ impl ChatLlm {
     ) -> Result<BeamSearchOutput<ChatEventStream, (Arc<[u32]>, Option<String>)>> {
         // Checked again when the search is prepared; checking first skips
         // rendering and media fetches for a rejected request.
-        vllm_text::validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
+        self.text
+            .validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
         let grammar_param = match request.tool_context.tool_choice {
             ChatToolChoice::Required | ChatToolChoice::Function { .. } => Some("tool_choice"),
             _ if !request.callable_tools().is_empty() => Some("tools"),

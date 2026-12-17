@@ -41,11 +41,6 @@ impl DecodedTokenLogprob {
             rank,
         }
     }
-
-    /// Return the rank when it was reported for this candidate.
-    pub fn known_rank(&self) -> Option<u32> {
-        (self.rank > 0).then_some(self.rank)
-    }
 }
 
 /// One position's decoded token candidates and their logprobs.
