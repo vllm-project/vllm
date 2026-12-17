@@ -1289,7 +1289,10 @@ class Qwen3MoeLLMForCausalLM(Qwen3MoeForCausalLM):
         )
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
-                config.vocab_size, config.hidden_size, quant_config=quant_config
+                config.vocab_size,
+                config.hidden_size,
+                quant_config=quant_config,
+                prefix=maybe_prefix(prefix, "lm_head"),
             )
             if self.config.tie_word_embeddings:
                 self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
@@ -1322,7 +1325,7 @@ class Qwen3OmniMoeThinkerProcessingInfo(Qwen2_5OmniThinkerProcessingInfo):
 
     def get_feature_extractor(self, **kwargs: object):
         hf_processor = self.get_hf_processor(**kwargs)
-        feature_extractor = hf_processor.feature_extractor  # type: ignore
+        feature_extractor = hf_processor.feature_extractor
         assert isinstance(feature_extractor, WhisperFeatureExtractor)
         return feature_extractor
 

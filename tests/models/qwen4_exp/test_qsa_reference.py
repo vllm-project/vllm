@@ -46,10 +46,6 @@ requires_qsa_metadata_kernels = pytest.mark.skipif(
     not current_platform.is_cuda_alike() or not HAS_TRITON,
     reason="QSA metadata kernels require CUDA or ROCm and Triton",
 )
-requires_sm89 = pytest.mark.skipif(
-    not current_platform.has_device_capability(89),
-    reason="NVFP4 scales need SM89+",
-)
 requires_primts_nvfp4 = pytest.mark.skipif(
     current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="PrimTS NVFP4 requires SM100, SM103, or SM107",
@@ -57,6 +53,10 @@ requires_primts_nvfp4 = pytest.mark.skipif(
 requires_triton_nvfp4 = pytest.mark.skipif(
     not current_platform.has_device_capability(110),
     reason="QSA uses the Triton NVFP4 kernel on SM11x-12x only",
+)
+requires_triton_nvfp4_kernel = pytest.mark.skipif(
+    not current_platform.has_device_capability(90),
+    reason="The Triton NVFP4 kernel serves HiSparse on SM90+",
 )
 
 
@@ -81,18 +81,35 @@ _TINY_QSA_TEXT_CONFIG = {
 
 
 @requires_qsa_kernels
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8_e4m3", "nvfp4"])
 def test_qsa_hisparse_starts_with_automatic_cache_layout(
-    tmp_path, vllm_runner, monkeypatch
+    tmp_path, vllm_runner, monkeypatch, kv_cache_dtype
 ):
     from transformers import Qwen4ExpConfig
 
     from vllm import SamplingParams
 
+    if kv_cache_dtype == "nvfp4" and not current_platform.has_device_capability(90):
+        pytest.skip("HiSparse NVFP4 QSA requires SM90+")
     monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     Qwen4ExpConfig(
         architectures=["Qwen4ExpForConditionalGeneration"],
         text_config={
             **_TINY_QSA_TEXT_CONFIG,
+            # QSA NVFP4 requires head_dim 256; partial RoPE keeps the rotary
+            # dims within the 128-dim index head, as in the real model.
+            **(
+                {
+                    "head_dim": 256,
+                    "rope_parameters": {
+                        "rope_type": "default",
+                        "rope_theta": 10000.0,
+                        "partial_rotary_factor": 0.25,
+                    },
+                }
+                if kv_cache_dtype == "nvfp4"
+                else {}
+            ),
             "vocab_size": 128,
             "num_hidden_layers": 2,
             "layer_types": ["linear_attention", "indexed_attention"],
@@ -111,7 +128,7 @@ def test_qsa_hisparse_starts_with_automatic_cache_layout(
         skip_tokenizer_init=True,
         load_format="dummy",
         dtype="bfloat16",
-        kv_cache_dtype="fp8_e4m3",
+        kv_cache_dtype=kv_cache_dtype,
         attention_config={"hisparse_config": {}, "indexer_kv_dtype": "bf16"},
         kv_transfer_config=_HISPARSE_KV_TRANSFER_CONFIG,
         enable_chunked_prefill=True,
@@ -447,7 +464,6 @@ def _qsa_sparse_paged_attention_reference(
 
 
 @requires_qsa_kernels
-@requires_sm89
 def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
     """Compare written cache bytes with independent QAT quantization."""
     device = torch.device("cuda")
@@ -544,7 +560,10 @@ def nvfp4_reader_inputs():
             block_topk=4,
             compress_ratio=4,
             device=k.device,
-        ),
+        )
+        # Only the SM100 PrimTS readers use it, and sizing it needs clusters.
+        if current_platform.is_device_capability_family(100)
+        else 0,
         dtype=torch.uint8,
         device=k.device,
     )
@@ -695,7 +714,7 @@ def test_qsa_nvfp4_readers_match_reference_and_graph(is_prefill, nvfp4_reader_in
 
 
 @requires_qsa_kernels
-@requires_triton_nvfp4
+@requires_triton_nvfp4_kernel
 @pytest.mark.parametrize("num_rows", [1, 8, 64, 256])
 def test_qsa_nvfp4_triton_correctness(num_rows):
     """The Triton NVFP4 kernel matches dense attention over the dequantized
@@ -1700,7 +1719,7 @@ def test_qsa_fused_metadata_matches_pytorch_for_large_padded_prefill() -> None:
 @create_new_process_for_each_test("spawn")
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
 def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> None:
-    """Host and resident pool sizes must reuse the warmed logical-index kernel."""
+    """Host and device pool sizes must reuse the warmed logical-index kernel."""
     from vllm.triton_utils import triton
 
     if fp8 and not current_platform.has_device_capability(89):
@@ -2583,9 +2602,91 @@ def test_qsa_attention_consumes_hisparse_physical_indices(fp8: bool) -> None:
 
 
 @requires_qsa_kernels
-@pytest.mark.parametrize("all_context_pages_resident", [False, True])
+@requires_triton_nvfp4_kernel
+def test_qsa_nvfp4_triton_consumes_hisparse_physical_indices() -> None:
+    """Resolved HiSparse rows into an NVFP4 cache with padded pages bypass the
+    logical block table and read only each row's valid count."""
+    from vllm.v1.hisparse.runtime import PagedCacheView
+
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    num_blocks, block_size, num_kv_heads, cache_head = 4, 16, 2, 144
+    row_width = num_kv_heads * 2 * cache_head
+    block_stride = (2 * block_size + 1) * row_width
+    backing = torch.full(
+        (num_blocks * block_stride,), 7, device="cuda", dtype=torch.uint8
+    )
+    view = PagedCacheView.bind(
+        backing,
+        dtype=torch.uint8,
+        row_width=row_width,
+        byte_offset=block_size * row_width,
+        block_stride=block_stride,
+        num_blocks=num_blocks,
+        block_size=block_size,
+    )
+    attention_cache = view.attention_cache.unflatten(-1, (num_kv_heads, 2 * cache_head))
+    key_cache, value_cache = attention_cache.split(cache_head, dim=-1)
+    slots = torch.arange(num_blocks * block_size, device="cuda")
+    for cache in (key_cache, value_cache):
+        rows = torch.randn(
+            slots.numel(), num_kv_heads, 256, device="cuda", generator=gen
+        ).bfloat16()
+        qsa_nvfp4_ops.qsa_store_nvfp4_cache(cache, slots, rows)
+    selected = torch.tensor(
+        [[55, 2, 43, -1, -1], [16, 63, 33, 6, 30], [-1, -1, -1, -1, -1]],
+        device="cuda",
+        dtype=torch.int32,
+    ).repeat(11, 1)
+    counts = (selected >= 0).sum(dim=1, dtype=torch.int32)
+    # A valid entry past the count must be ignored.
+    selected[0, 3] = 9
+    physical_rows = torch.where(
+        selected >= 0,
+        selected // block_size * view.attention_block_stride + selected % block_size,
+        -1,
+    )
+    num_rows = selected.shape[0]
+    q, gate = torch.randn(
+        2, num_rows, 16, 256, device="cuda", dtype=torch.bfloat16, generator=gen
+    )
+    token_to_req = torch.zeros(num_rows, device="cuda", dtype=torch.int32)
+    identity = torch.arange(num_blocks, device="cuda", dtype=torch.int32)[None]
+    logical = torch.where(
+        torch.arange(selected.shape[1], device="cuda") < counts[:, None], selected, -1
+    )
+    expected = _qsa_sparse_paged_attention_reference(
+        q,
+        _dequantize_nvfp4(key_cache),
+        _dequantize_nvfp4(value_cache),
+        logical,
+        identity,
+        token_to_req,
+        256**-0.5,
+    )
+    expected = (expected.float() * torch.sigmoid(gate.float())).to(expected.dtype)
+
+    out = torch.empty_like(q)
+    qsa_nvfp4_triton(
+        q,
+        key_cache,
+        value_cache,
+        physical_rows,
+        identity.roll(1, dims=1),
+        token_to_req,
+        None,
+        4,
+        out,
+        gate,
+        valid_counts=counts,
+    )
+
+    torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("all_context_pages_on_device", [False, True])
 def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
-    tmp_path, dist_init, workspace_init, all_context_pages_resident: bool
+    tmp_path, dist_init, workspace_init, all_context_pages_on_device: bool
 ) -> None:
     """Unequal active lengths and reordered state slots keep the right KV rows."""
     from dataclasses import replace
@@ -2659,17 +2760,17 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
     original[6].fill_(17)
     original[7].fill_(-19)
     backing = original.flatten().clone()
-    source_table = torch.tensor(
+    host_table = torch.tensor(
         [[1, 2, 0], [3, 4, 5], [6, 6, 6], [7, 7, 7]],
         device="cuda",
         dtype=torch.int32,
     )
-    resident_table = source_table.clone()
-    if not all_context_pages_resident:
-        resident_table[1, 0] = 0
+    device_table = host_table.clone()
+    if not all_context_pages_on_device:
+        device_table[1, 0] = 0
     # Residency uses persistent state rows, independent of this batch's order.
     state_indices = torch.tensor([1, 0, 2, 3], device="cuda", dtype=torch.int32)
-    resident_table = resident_table.index_select(0, state_indices)
+    device_table = device_table.index_select(0, state_indices)
     slots = torch.tensor([31, 32, 79, 80], device="cuda", dtype=torch.int64)
     requests = torch.tensor([0, 0, 1, 1], device="cuda", dtype=torch.int32)
     positions = torch.tensor([15, 16, 31, 32], device="cuda", dtype=torch.int64)
@@ -2699,7 +2800,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
         max_seq_len=33,
         seq_lens=torch.tensor([17, 33], device="cuda", dtype=torch.int32),
         seq_lens_cpu_upper_bound=torch.tensor([17, 33], dtype=torch.int32),
-        block_table_tensor=source_table[:2],
+        block_table_tensor=host_table[:2],
         slot_mapping=slots,
     )
     builder = owner.get_attn_backend().get_builder_cls()(
@@ -2711,7 +2812,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
     all_metadata = {owner.layer_name: builder.build(0, common)}
     for side_cache, table in (
         (owner.indexer.raw_key_cache, torch.tensor([[1], [2]], dtype=torch.int32)),
-        (owner.indexer.compressed_key_cache, source_table[:2]),
+        (owner.indexer.compressed_key_cache, host_table[:2]),
     ):
         spec = side_cache.get_kv_cache_config(vllm_config).spec
         assert isinstance(spec, AttentionSpec)
@@ -2732,20 +2833,20 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
         block_stride=block_size * row_width * backing.element_size(),
         num_blocks=num_blocks,
         block_size=block_size,
-        block_table=resident_table,
+        block_table=device_table,
         slot_mapping=slots,
     )
     assert cache.view is not None
-    cache.source_block_table = source_table
+    cache.host_block_table = host_table
     runtime.request_state_indices = state_indices
-    cache.all_context_pages_resident = all_context_pages_resident
+    cache.all_context_pages_on_device = all_context_pages_on_device
     owner.bind_kv_cache(original.transpose(1, 2))
     host, registered = allocate_pinned_host_pool(original.nbytes)
     try:
         host_rows = host.view(original.dtype).view(-1, row_width)
         host_rows.copy_(original.flatten(2).reshape(-1, row_width).cpu())
-        runtime.bind_source_cache(host_rows, registered_host_pool=registered)
-        if not all_context_pages_resident:
+        runtime.bind_host_cache(host_rows, registered_host_pool=registered)
+        if not all_context_pages_on_device:
             # Only host retains this selected history page.
             cache.view.cache[3].fill_(29)
         new_rows = torch.cat((key, value), dim=-1)
@@ -2758,7 +2859,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
                 reference_k,
                 reference_v,
                 selection,
-                source_table[:2],
+                host_table[:2],
                 requests,
                 dim**-0.5,
             )
@@ -2781,7 +2882,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
             rtol=0,
             atol=0,
         )
-        if not all_context_pages_resident:
+        if not all_context_pages_on_device:
             assert torch.all(cache.view.cache[3] == 29)
     finally:
         release_pinned_state([registered])
@@ -3064,9 +3165,8 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
 @requires_qsa_kernels
 @pytest.mark.skipif(
     (cap := current_platform.get_device_capability()) is None
-    or cap < (8, 9)
     or cap.major not in (8, 9),
-    reason="Requires SM89-SM90 FlashInfer default backend",
+    reason="Requires SM80-SM90 FlashInfer default backend",
 )
 def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
     """Verify FlashInfer qsa_sparse_paged_attention NVFP4 path matches reference."""

@@ -40,7 +40,10 @@ trainer engine.
 
 A new `init_weight_transfer_engine` call, such as one from a trainer that
 restarted without calling `shutdown_weight_transfer_engine`, first destroys the
-worker's previous communicator.
+worker's previous communicator. For recovering a crashed rollout replica from a
+live peer (`--load-format modelexpress`) and rebuilding a multi-replica NCCL
+group with disjoint `rank_offset` slices, see
+[Rollout Fault Tolerance](../../fault_tolerance.md).
 
 ## Trainer Side
 
@@ -321,9 +324,14 @@ Sparse NCCL sends only `O(nnz)` indices and values, in batches of at most 512 Mi
   [Broadcasting ranks](#broadcasting-ranks).
 - **Full tensors on the wire.** Each broadcaster materializes its parameters in full and
   every worker receives all of it, whatever its tensor-parallel shard. For
-  large or expert-parallel models, see [sharded RDT](sharded_rdt.md) or
+  large or expert-parallel models, see the [sharded engine](sharded.md) or
   [NCCL M2N](m2n.md).
 - Sparse NCCL's pipeline-parallel behavior is untested.
+- Sparse NCCL doesn't support quantized checkpoints.
+- **Sparse updates need copy-based weight loaders.** Unchanged elements are
+  staged as NaN and kept by the loader's final `Tensor.copy_`; a loader that
+  writes another way stores the NaN markers. A loader that transforms the
+  incoming weight first (`transformed_weight_loader`) must keep NaN as NaN.
 
 ## Examples
 
