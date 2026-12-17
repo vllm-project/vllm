@@ -2133,3 +2133,45 @@ def test_sharded_draft_logits_cache_writes(num_shards: int):
         is_real = owned < max_num_reqs - 1
         expected = cache[slots[owned].long()] * is_real.view(-1, 1, 1)
         assert torch.equal(local_cache, expected)
+
+
+@pytest.mark.parametrize("use_block_verification", [False, True])
+def test_nan_draft_recovers_from_target(use_block_verification: bool):
+    """An invalid (NaN) proposal is never accepted; resample from the target."""
+    torch.manual_seed(42)
+    logits = torch.full((NARROW_VOCAB_SIZE,), float("-inf"), device=DEVICE)
+    logits[1] = 0.0
+    inputs = _build_rejection_sample_inputs(
+        logits, logits, num_speculative_steps=3, temperature=1.0, num_trials=1
+    )
+    # Corrupt two proposals after sampling, leaving a valid draft after them.
+    inputs["draft_logits"][0, :2] = float("nan")
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=3,
+        use_block_verification=use_block_verification,
+    )
+
+    assert num_sampled.item() == 1
+    assert sampled[0, 0].item() == 1
+
+
+@pytest.mark.parametrize("use_block_verification", [False, True])
+def test_zero_mass_draft_is_rejected(use_block_verification: bool):
+    torch.manual_seed(42)
+    target = torch.tensor([float("-inf"), 0.0], device=DEVICE)
+    inputs = _build_rejection_sample_inputs(
+        target, target.flip(0), num_speculative_steps=1, temperature=1.0, num_trials=1
+    )
+    inputs["draft_sampled"][1] = 1  # p(1) = 1, q(1) = 0.
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=1,
+        use_block_verification=use_block_verification,
+    )
+
+    # The draft is rejected and token 1 (the only target token) is resampled.
+    assert num_sampled.item() == 1
+    assert sampled[0, 0].item() == 1
