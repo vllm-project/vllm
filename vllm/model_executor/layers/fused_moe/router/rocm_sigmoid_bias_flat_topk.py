@@ -175,15 +175,8 @@ def sigmoid_bias_flat_topk(
     routed_scaling_factor: float = 1.0,
 ) -> None:
     """In-place equivalent of aiter.biased_grouped_topk when no group is
-    eliminated, i.e. topk_group >= num_expert_group."""
-    # AITER rejects a bias whose dtype differs from the gating dtype, so
-    # rocm_aiter_ops.biased_grouped_topk casts it before dispatching. Routers
-    # commonly hold a bf16 gating output next to an fp32 correction bias, so
-    # without the same cast here the two paths would score experts at
-    # different precision and this function would not be the equivalent its
-    # docstring claims: selected expert ids can differ.
-    if correction_bias.dtype != gating_output.dtype:
-        correction_bias = correction_bias.to(gating_output.dtype)
+    eliminated, i.e. topk_group >= num_expert_group. Takes the gating output
+    and bias in either dtype and scores in fp32."""
     num_tokens, num_experts = gating_output.shape
     if num_tokens == 0:
         return

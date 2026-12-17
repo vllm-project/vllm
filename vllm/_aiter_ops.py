@@ -4489,8 +4489,6 @@ class rocm_aiter_ops:
         need_renorm: bool,
         routed_scaling_factor: float = 1.0,
     ) -> None:
-        if correction_bias.dtype != gating_output.dtype:
-            correction_bias = correction_bias.to(gating_output.dtype)
         if _flat_sigmoid_bias_topk_is_profitable(
             gating_output,
             correction_bias,
@@ -4512,6 +4510,12 @@ class rocm_aiter_ops:
                 routed_scaling_factor,
             )
             return
+        # AITER's grouped kernel needs the bias in the gating dtype: promote
+        # both to the wider one rather than round the bias.
+        if correction_bias.dtype != gating_output.dtype:
+            dtype = torch.promote_types(gating_output.dtype, correction_bias.dtype)
+            gating_output = gating_output.to(dtype)
+            correction_bias = correction_bias.to(dtype)
         torch.ops.vllm.rocm_aiter_biased_grouped_topk(
             gating_output,
             correction_bias,
