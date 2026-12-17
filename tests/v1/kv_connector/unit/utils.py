@@ -906,6 +906,7 @@ def make_nixl_scheduler(
         sched.side_channel_host = "localhost"
         sched.side_channel_port = 5555
         sched.blocks_per_sw = []
+        sched._sparse_handoff = {}
         sched.is_bidirectional_kv_xfer_enabled = False
     return sched
 

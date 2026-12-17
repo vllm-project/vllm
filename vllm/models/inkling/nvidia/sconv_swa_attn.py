@@ -17,7 +17,7 @@ is padded up to the uniform attention page by `unify_kv_cache_spec_page_size`.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 import torch
 from torch import nn
@@ -122,6 +122,35 @@ class InklingSconvBackend(AttentionBackend):
         return InklingSconvMetadataBuilder
 
 
+def inkling_nixl_handoff(config: VllmConfig) -> Literal["consumer", "producer"] | None:
+    kv = config.kv_transfer_config
+    if kv is None or not kv.kv_connector_extra_config.get("inkling_sparse_handoff"):
+        return None
+    children = kv.kv_connector_extra_config.get("connectors", [])
+    if kv.get_from_extra_config("bidirectional_kv_xfer", False) or any(
+        child.get("kv_connector_extra_config", {}).get("bidirectional_kv_xfer")
+        for child in children
+    ):
+        raise ValueError(
+            "Inkling sparse handoff does not support bidirectional transfer"
+        )
+    if (
+        config.cache_config.prefix_cache_retention_interval != 0
+        or config.parallel_config.use_ubatching
+        or config.parallel_config.decode_context_parallel_size != 1
+    ):
+        raise ValueError("Unsupported Inkling sparse handoff configuration")
+    if kv.kv_connector == "NixlConnector" and kv.kv_role == "kv_consumer":
+        return "consumer"
+    if kv.kv_connector == "MultiConnector" and [
+        (c["kv_connector"], c["kv_role"]) for c in children
+    ] == [("NixlConnector", "kv_producer"), ("OffloadingConnector", "kv_both")]:
+        cpu = children[1].get("kv_connector_extra_config", {})
+        if cpu.get("block_size") is None and int(cpu.get("blocks_per_chunk") or 1) == 1:
+            return "producer"
+    raise ValueError("Unsupported Inkling sparse connector")
+
+
 class InklingConvState(nn.Module, AttentionLayerBase):
     """Per-decoder-layer owner emitting one sliding-window conv-state spec."""
 
@@ -213,6 +242,7 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         # fill in the same step.
         # Connectors read the retention interval even with prefix caching off,
         # and a later microbatch can read conv rows from inside the same step.
+        handoff = inkling_nixl_handoff(vllm_config) if self.sparse_history else None
         if (
             self.sparse_history
             and vllm_config.cache_config.prefix_cache_retention_interval == 0
@@ -222,6 +252,7 @@ class InklingConvState(nn.Module, AttentionLayerBase):
                 spec,
                 sliding_window=self.sliding_window,
                 same_step_hits=False,
+                nixl_handoff=handoff,
                 num_speculative_tokens=vllm_config.num_speculative_tokens,
                 max_in_flight_steps=vllm_config.max_concurrent_batches,
                 num_lookahead_tokens=vllm_config.num_lookahead_tokens,

@@ -101,6 +101,7 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
+    SparseSlidingWindowManager,
 )
 from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import (
@@ -481,6 +482,18 @@ class NixlBaseConnectorWorker:
             empty = np.array([], dtype=np.int32)
             return empty, empty
         return np.concatenate(local_ids), np.concatenate(remote_ids)
+
+    @property
+    def _sparse_conv_alignment(self) -> int | None:
+        for group in self.kv_cache_config.transfer_groups:
+            if issubclass(group.manager_cls, SparseSlidingWindowManager):
+                params = group.manager_config.params
+                assert isinstance(params, SparseSlidingWindowManager.Params)
+                if params.nixl_handoff:
+                    alignment = self.kv_cache_config.cache_hit_alignment_tokens
+                    assert alignment is not None
+                    return alignment
+        return None
 
     def _compat_backend_name(self) -> str:
         """Attention backend name folded into the compatibility hash.
@@ -1199,6 +1212,7 @@ class NixlBaseConnectorWorker:
                         self.vllm_config,
                         self._compat_backend_name(),
                         transfer_mode=self._TRANSFER_MODE,
+                        sparse_conv_alignment=self._sparse_conv_alignment,
                     )
                     raise RuntimeError(
                         f"NIXL compatibility hash mismatch. "
@@ -1543,6 +1557,7 @@ class NixlBaseConnectorWorker:
             self.vllm_config,
             self._compat_backend_name(),
             transfer_mode=self._TRANSFER_MODE,
+            sparse_conv_alignment=self._sparse_conv_alignment,
         )
 
         if self._is_csa_linear and self.use_host_buffer:

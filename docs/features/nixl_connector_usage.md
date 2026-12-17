@@ -481,6 +481,21 @@ Support use case: Prefill with `LBHNC` and decode with `LBNHC` with experimental
 --kv-transfer-config '{..., "enable_permute_local_kv":"True"}'
 ```
 
+## Sparse convolution state for Inkling-2
+
+Set `"inkling_sparse_handoff": true` in the top-level
+`kv_connector_extra_config` on both engines. Prefill uses a `MultiConnector`
+with a NIXL producer followed by CPU offloading with one block per chunk.
+Decode uses a NIXL consumer. Both engines must use the same prefix alignment.
+
+Prefill stops before the last prompt token. Decode pulls the convolution
+blocks for the last reusable prefix and the three rows the final token reads.
+The two sets can overlap.
+
+This option requires four-token convolution blocks after page unification,
+prefix cache retention interval zero and one-way NIXL pull. Disable decode
+context parallelism and microbatching.
+
 ## Metrics Reference
 
 vLLM periodically logs a `KV Transfer metrics` line summarising NIXL transfer
