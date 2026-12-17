@@ -4,7 +4,29 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
+
+
+def completion_summary(run):
+    requests = {}
+    durations = {"short": [], "long": []}
+    for row in run["requests"]:
+        request_id = row["request"]
+        kind = row["kind"]
+        if request_id in requests or kind not in durations:
+            raise ValueError("Invalid request ID or request kind")
+        requests[request_id] = (kind, row["output_tokens"], row["finish_reason"])
+        durations[kind].append(row["duration_ms"])
+    for kind, values in durations.items():
+        if len(values) != run["config"][f"{kind}_requests"]:
+            raise ValueError(f"Incomplete {kind} request cohort")
+    metrics = {}
+    for kind, values in durations.items():
+        metrics[f"{kind}_completion_p95_ms"] = (
+            sorted(values)[math.ceil(0.95 * len(values)) - 1] if values else None
+        )
+    return requests, metrics
 
 
 def compare(baseline, adaptive):
@@ -18,6 +40,10 @@ def compare(baseline, adaptive):
     b = {k: v for k, v in adaptive["config"].items() if k not in ignored}
     if a != b:
         raise ValueError("Workload/model configuration differs")
+    baseline_requests, baseline_completion = completion_summary(baseline)
+    adaptive_requests, adaptive_completion = completion_summary(adaptive)
+    if baseline_requests != adaptive_requests:
+        raise ValueError("Request outputs or finish reasons differ")
     metrics = (
         "decode_token_gap_p99_ms",
         "decode_stream_event_gap_p99_ms",
@@ -25,9 +51,11 @@ def compare(baseline, adaptive):
         "long_ttft_p95_ms",
         "output_tokens_per_s",
     )
+    baseline_metrics = {key: baseline[key] for key in metrics} | baseline_completion
+    adaptive_metrics = {key: adaptive[key] for key in metrics} | adaptive_completion
     result = {}
-    for metric in metrics:
-        x, y = baseline[metric], adaptive[metric]
+    for metric, x in baseline_metrics.items():
+        y = adaptive_metrics[metric]
         result[metric] = {
             "baseline": x,
             "adaptive": y,

@@ -103,9 +103,21 @@ class TestStreamingBenchmark(unittest.TestCase):
         self.assertEqual(result["failures"], 0)
         self.assertIsNotNone(result["decode_token_gap_p99_ms"])
         self.assertTrue(result["all_long_requests_completed"])
-        self.assertEqual(
-            compare(result, result)["output_tokens_per_s"]["change_percent"], 0
-        )
+        comparison = compare(result, result)
+        self.assertEqual(comparison["output_tokens_per_s"]["change_percent"], 0)
+        for kind in ("short", "long"):
+            durations = [
+                row["duration_ms"] for row in result["requests"] if row["kind"] == kind
+            ]
+            self.assertEqual(
+                comparison[f"{kind}_completion_p95_ms"]["baseline"], max(durations)
+            )
+        changed_rows = [row.copy() for row in result["requests"]]
+        changed_rows[0]["output_tokens"] -= 1
+        with self.assertRaisesRegex(ValueError, "Request outputs or finish reasons"):
+            compare(result, {**result, "requests": changed_rows})
+        with self.assertRaisesRegex(ValueError, "Invalid request ID"):
+            compare(result, {**result, "requests": [changed_rows[0]] * len(changed_rows)})
 
     def test_multitoken_chunks_are_not_token_latency(self):
         Handler.mode = "multi"
