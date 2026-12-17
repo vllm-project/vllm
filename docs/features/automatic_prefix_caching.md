@@ -148,7 +148,7 @@ Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemp
 
 | Setup | Snapshot mode |
 | --- | --- |
-| Full attention, including MLA, with one or several KV cache groups (e.g. EAGLE and MTP drafters) | yes |
+| Full attention, including MLA, with one or several KV cache groups (e.g. EAGLE and MTP drafters) | yes; with one cacheable full-attention KV cache group (other groups not prefix-cacheable, e.g. DeepSeek-V4.1's bounded-replay sliding windows), block mode runs (every cached block is a snapshot there, and block mode frees a request's tail blocks first) |
 | Hybrid full attention + Mamba or Gated DeltaNet (e.g. Qwen3.5, Qwen3-Next) | yes |
 | Speculative decoding | yes |
 | Tensor, pipeline and data parallelism | yes |
