@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backends.mla import flashinfer_mla_sparse as fi
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     _DEFAULT_WORKSPACE_BUFFER_SIZE,
@@ -18,9 +19,7 @@ from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
 
 # Reporter config from vllm#50781: GLM-5.2 (64 q heads), TP=8, DCP=8,
 # max_num_batched_tokens=16384, FlashInfer 0.6.14.
-_REPORTER_HEADS_PER_RANK = 64 // 8
-_REPORTER_DCP = 8
-_REPORTER_MAX_TOKENS = 16384
+_REPORTER = dict(dcp_world_size=8, num_heads_per_rank=8, max_num_batched_tokens=16384)
 # From the reported crash: trtllm-gen requested exactly this many bytes for
 # trtllm_gen_softmax_workspace after an 8 MiB counter carve had left
 # 404,750,336 of the 413,138,944-byte default buffer.
@@ -32,21 +31,16 @@ def test_reporter_softmax_carve_is_reproduced_byte_exactly():
     # The crashing step scheduled 12288 tokens (a single 12K-token request);
     # the softmax slab formula must reproduce the kernel's request exactly:
     # 8 * (8 heads/rank * 8 dcp) * 12288 tokens * 256 + 1 MiB guard.
+    step = dict(_REPORTER, max_num_batched_tokens=12288)
     softmax_bytes = compute_trtllm_sparse_mla_workspace_bytes(
-        base_workspace_bytes=0,
-        dcp_world_size=_REPORTER_DCP,
-        num_heads_per_rank=_REPORTER_HEADS_PER_RANK,
-        max_num_batched_tokens=12288,
+        base_workspace_bytes=0, **step
     )
     assert softmax_bytes == _REPORTER_OBSERVED_SOFTMAX_BYTES
 
 
 def test_reporter_config_covers_observed_overflow():
     computed = compute_trtllm_sparse_mla_workspace_bytes(
-        base_workspace_bytes=_DEFAULT_WORKSPACE_BUFFER_SIZE,
-        dcp_world_size=_REPORTER_DCP,
-        num_heads_per_rank=_REPORTER_HEADS_PER_RANK,
-        max_num_batched_tokens=_REPORTER_MAX_TOKENS,
+        _DEFAULT_WORKSPACE_BUFFER_SIZE, **_REPORTER
     )
     assert computed >= (
         _REPORTER_OBSERVED_SOFTMAX_BYTES + _REPORTER_OBSERVED_PRECARVE_BYTES
@@ -65,71 +59,36 @@ def test_non_dcp_size_is_unchanged():
 
 def test_dcp_size_is_capped_at_one_launch():
     # Launches cover at most 65535 tokens, so larger token budgets reuse the slab.
+    sizes = dict(base_workspace_bytes=0, dcp_world_size=2, num_heads_per_rank=8)
     at_limit = compute_trtllm_sparse_mla_workspace_bytes(
-        base_workspace_bytes=0,
-        dcp_world_size=2,
-        num_heads_per_rank=8,
-        max_num_batched_tokens=65535,
+        **sizes, max_num_batched_tokens=65535
     )
     above_limit = compute_trtllm_sparse_mla_workspace_bytes(
-        base_workspace_bytes=0,
-        dcp_world_size=2,
-        num_heads_per_rank=8,
-        max_num_batched_tokens=131072,
+        **sizes, max_num_batched_tokens=131072
     )
     assert above_limit == at_limit
 
 
-def test_combined_pcp_dcp_rejects_flashinfer_sparse():
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=4,
-            decode_context_parallel_size=4,
-        ),
-        model_config=None,
+@pytest.mark.parametrize("pcp,dcp", [(4, 4), (4, 1), (1, 4)])
+def test_flashinfer_sparse_context_parallelism(default_vllm_config, pcp, dcp):
+    parallel = default_vllm_config.parallel_config
+    parallel.prefill_context_parallel_size = pcp
+    parallel.decode_context_parallel_size = dcp
+    reason = FlashInferMLASparseTRTLLMBackend.supports_combination(
+        head_size=576,
+        dtype=torch.bfloat16,
+        kv_cache_dtype="fp8",
+        block_size=64,
+        use_mla=True,
+        has_sink=False,
+        use_sparse=True,
+        use_mm_prefix=False,
+        device_capability=DeviceCapability(10, 0),
     )
-    with patch("vllm.config.get_current_vllm_config", return_value=config):
-        reason = FlashInferMLASparseTRTLLMBackend.supports_combination(
-            head_size=576,
-            dtype=torch.bfloat16,
-            kv_cache_dtype="fp8",
-            block_size=64,
-            use_mla=True,
-            has_sink=False,
-            use_sparse=True,
-            use_mm_prefix=False,
-            device_capability=SimpleNamespace(major=10),
-        )
-
-    assert reason is not None
-    assert "use FLASHMLA_SPARSE" in reason
-
-
-@pytest.mark.parametrize("pcp_size,dcp_size", [(4, 1), (1, 4)])
-def test_single_context_parallel_mode_allows_flashinfer_sparse(
-    pcp_size: int, dcp_size: int
-):
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=pcp_size,
-            decode_context_parallel_size=dcp_size,
-        ),
-        model_config=None,
-    )
-    with patch("vllm.config.get_current_vllm_config", return_value=config):
-        reason = FlashInferMLASparseTRTLLMBackend.supports_combination(
-            head_size=576,
-            dtype=torch.bfloat16,
-            kv_cache_dtype="fp8",
-            block_size=64,
-            use_mla=True,
-            has_sink=False,
-            use_sparse=True,
-            use_mm_prefix=False,
-            device_capability=SimpleNamespace(major=10),
-        )
-
-    assert reason is None
+    if pcp > 1 and dcp > 1:
+        assert reason is not None and "use FLASHMLA_SPARSE" in reason
+    else:
+        assert reason is None
 
 
 def test_default_constant_matches_envs_default(monkeypatch):
@@ -141,47 +100,19 @@ def test_default_constant_matches_envs_default(monkeypatch):
 
 def test_env_unset_returns_computed(monkeypatch):
     monkeypatch.delenv("VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE", raising=False)
-    required = _required_workspace_bytes(
-        dcp_world_size=_REPORTER_DCP,
-        num_heads_per_rank=_REPORTER_HEADS_PER_RANK,
-        max_num_batched_tokens=_REPORTER_MAX_TOKENS,
-    )
-    assert required == compute_trtllm_sparse_mla_workspace_bytes(
-        _DEFAULT_WORKSPACE_BUFFER_SIZE,
-        _REPORTER_DCP,
-        _REPORTER_HEADS_PER_RANK,
-        _REPORTER_MAX_TOKENS,
+    assert _required_workspace_bytes(
+        **_REPORTER
+    ) == compute_trtllm_sparse_mla_workspace_bytes(
+        _DEFAULT_WORKSPACE_BUFFER_SIZE, **_REPORTER
     )
 
 
-def test_env_override_below_computed_is_respected_with_warning(monkeypatch):
-    override = 100 * 1024 * 1024
+@pytest.mark.parametrize("override,warnings", [(100 * 1024**2, 1), (8 * 1024**3, 0)])
+def test_workspace_override_warns_only_below_required(monkeypatch, override, warnings):
     monkeypatch.setenv("VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE", str(override))
-    with patch(
-        "vllm.v1.attention.backends.mla.flashinfer_mla_sparse.logger"
-    ) as mock_logger:
-        required = _required_workspace_bytes(
-            dcp_world_size=_REPORTER_DCP,
-            num_heads_per_rank=_REPORTER_HEADS_PER_RANK,
-            max_num_batched_tokens=_REPORTER_MAX_TOKENS,
-        )
-    assert required == override
-    mock_logger.warning_once.assert_called_once()
-
-
-def test_env_override_above_computed_is_respected_without_warning(monkeypatch):
-    override = 8 * 1024 * 1024 * 1024
-    monkeypatch.setenv("VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE", str(override))
-    with patch(
-        "vllm.v1.attention.backends.mla.flashinfer_mla_sparse.logger"
-    ) as mock_logger:
-        required = _required_workspace_bytes(
-            dcp_world_size=_REPORTER_DCP,
-            num_heads_per_rank=_REPORTER_HEADS_PER_RANK,
-            max_num_batched_tokens=_REPORTER_MAX_TOKENS,
-        )
-    assert required == override
-    mock_logger.warning_once.assert_not_called()
+    with patch.object(fi.logger, "warning_once") as warn:
+        assert _required_workspace_bytes(**_REPORTER) == override
+    assert warn.call_count == warnings
 
 
 def test_prims_ts_shardq_reserves_the_rank_slice():
