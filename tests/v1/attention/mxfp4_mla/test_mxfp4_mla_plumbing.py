@@ -239,7 +239,8 @@ def test_other_dtypes_forward_skip_scale_to_the_base_update(
     not torch.cuda.is_available(),
     reason="_forward_mla imports vllm.platforms.rocm, which queries the GPU",
 )
-def test_long_decode_takes_split_k_with_the_packed_cache(monkeypatch):
+@pytest.mark.parametrize("native", [False, True])
+def test_long_decode_takes_split_k_with_the_packed_cache(monkeypatch, native):
     from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as sparse_mod
 
     def no_single_pass(**kwargs):
@@ -247,6 +248,9 @@ def test_long_decode_takes_split_k_with_the_packed_cache(monkeypatch):
 
     captured: dict[str, Any] = {}
     monkeypatch.setattr(sparse_mod, "rocm_sparse_decode_bf16_num_splits", lambda *a: 4)
+    monkeypatch.setattr(
+        sparse_mod, "rocm_sparse_decode_mxfp4_native_num_splits", lambda *a: 3
+    )
     monkeypatch.setattr(sparse_mod, "rocm_sparse_attn_decode_bf16", captured.update)
     monkeypatch.setattr(sparse_mod, "rocm_sparse_attn_prefill", no_single_pass)
 
@@ -254,6 +258,7 @@ def test_long_decode_takes_split_k_with_the_packed_cache(monkeypatch):
     impl.num_heads = 16
     impl.kv_lora_rank = LATENT
     impl.kv_cache_dtype = "mxfp4_mla"
+    impl.native_mxfp4_decode = native
     impl.scale = LATENT**-0.5
     impl.sinks = None
     metadata = types.SimpleNamespace(
@@ -274,4 +279,5 @@ def test_long_decode_takes_split_k_with_the_packed_cache(monkeypatch):
 
     assert captured["kv_cache_dtype"] == "mxfp4_mla"
     assert captured["kv"].shape == (4, 1, ROW)
-    assert captured["num_splits"] == 4
+    assert captured["num_splits"] == (3 if native else 4)
+    assert captured["native_mxfp4"] is native
