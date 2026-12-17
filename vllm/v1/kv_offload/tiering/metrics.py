@@ -240,6 +240,17 @@ class TieringMetricsTracker:
                     labelvalues=label,
                 )
 
+    def add_tier_label(
+        self, tier_idx: int, tier_stats: OffloadingConnectorStats
+    ) -> None:
+        tier_label = self.tier_label(tier_idx)
+        _, values = tier_stats.metric_sections()
+        for name, label_values in values.items():
+            values[name] = {
+                tier_label + labelvalues: value
+                for labelvalues, value in label_values.items()
+            }
+
     def take_stats(self) -> OffloadingConnectorStats | None:
         active_transfer_stats = OffloadingConnectorStats()
         self._observe_active_transfer_stats(active_transfer_stats)
