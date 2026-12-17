@@ -26,6 +26,7 @@ from ..video import VIDEO_LOADER_REGISTRY, DecodedFrames
 from ..video_decoders import (
     SampledFramesCharge,
     charging_sampled_frames,
+    check_sampled_num_frames,
     incompatible_backend_options,
 )
 from .base import MediaIO, MediaWithBytes
@@ -118,18 +119,18 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
 
         Frames are what bound a video item's decode and encoder cost: fps only
         ever lowers the sampled count (min(num_frames, duration * fps)), so it
-        needs no ceiling of its own."""
+        needs no ceiling of its own. "All frames" (num_frames <= 0) is checked
+        against the limit once the sampled count is known, before decoding."""
         max_num_frames = default_kwargs.get("max_num_frames")
         num_frames = runtime_kwargs.get("num_frames")
         if (
             max_num_frames is not None
-            and num_frames is not None
-            and not 0 < num_frames <= max_num_frames
+            and isinstance(num_frames, int)
+            and num_frames > max_num_frames
         ):
             raise VLLMValidationError(
                 f"Requested video num_frames={num_frames} exceeds the maximum "
-                f"of {max_num_frames} frames this server supports "
-                "(num_frames <= 0, all frames, is not allowed either).",
+                f"of {max_num_frames} frames this server supports.",
                 parameter="media_io_kwargs",
             )
 
@@ -146,12 +147,13 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
         # 128}}'), checked against request values in merge_kwargs(); the
         # server's own default must respect it too.
         max_num_frames = kwargs.pop("max_num_frames", None)
-        if max_num_frames is not None and not 0 < num_frames <= max_num_frames:
+        if max_num_frames is not None and num_frames > max_num_frames:
             raise ValueError(
                 f"Video num_frames={num_frames} exceeds max_num_frames="
                 f"{max_num_frames} in --media-io-kwargs."
             )
         self.num_frames = num_frames
+        self.max_num_frames = max_num_frames
         # `kwargs` contains custom arguments from
         # --media-io-kwargs for this modality, merged with
         # per-request runtime media_io_kwargs via merge_kwargs().
@@ -190,7 +192,13 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
         budget = getattr(self.image_io, "decoded_budget", None)
         # Decoders charge the sampled frames before decoding them, so an
         # oversized sample is rejected before its frames are allocated.
-        frames_charge = None if budget is None else SampledFramesCharge(budget.charge)
+        frames_charge = (
+            None
+            if budget is None and self.max_num_frames is None
+            else SampledFramesCharge(
+                None if budget is None else budget.charge, self.max_num_frames
+            )
+        )
         with charging_sampled_frames(frames_charge):
             video = self.video_loader.load_bytes(
                 data, num_frames=self.num_frames, **self.kwargs
@@ -223,6 +231,7 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
                 raise ValueError("num_frames must be greater than 0 or -1")
             else:
                 frame_parts = data.split(",")
+            check_sampled_num_frames(len(frame_parts), self.max_num_frames)
 
             hwc_frames = [
                 _frame_to_hwc(load_frame(frame_data)) for frame_data in frame_parts

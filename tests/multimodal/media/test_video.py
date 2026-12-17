@@ -828,15 +828,62 @@ def test_video_jpeg_budget_charges_stacked_output(
 CEILINGS = {"num_frames": 128, "fps": 2, "max_num_frames": 128}
 
 
-@pytest.mark.parametrize(
-    "request_kwargs",
-    [{"num_frames": 1024}, {"num_frames": -1}, {"num_frames": 0}],
-)
-def test_video_ceiling_rejects_requests_above_it(request_kwargs):
+@pytest.mark.parametrize("num_frames", [129, 1024])
+def test_video_ceiling_rejects_requests_above_it(num_frames):
     from vllm.exceptions import VLLMValidationError
 
     with pytest.raises(VLLMValidationError, match="exceeds the maximum"):
-        VideoMediaIO.merge_kwargs(CEILINGS, request_kwargs)
+        VideoMediaIO.merge_kwargs(CEILINGS, {"num_frames": num_frames})
+
+
+def test_video_ceiling_accepts_all_frames_requests():
+    """All frames (num_frames=-1) is checked against the video's real count."""
+    merged = VideoMediaIO.merge_kwargs(CEILINGS, {"num_frames": -1})
+    video_io = VideoMediaIO(ImageMediaIO(), **merged)
+    assert video_io.num_frames == -1
+    assert video_io.max_num_frames == 128
+
+
+@pytest.mark.skip_global_cleanup
+def test_video_ceiling_all_frames_served_when_video_fits(tmp_path):
+    data = _write_opencv_test_video(tmp_path, side=32, num_frames=8)
+    video_io = VideoMediaIO(ImageMediaIO(), num_frames=-1, max_num_frames=8)
+
+    frames, _ = video_io.load_bytes(data).media
+
+    assert frames.shape[0] == 8
+
+
+@pytest.mark.skip_global_cleanup
+def test_video_ceiling_all_frames_rejected_before_decoding(tmp_path):
+    from vllm.exceptions import VLLMValidationError
+
+    data = _write_opencv_test_video(tmp_path, side=512, num_frames=8)
+    frame_bytes = 512 * 512 * 3
+    video_io = VideoMediaIO(ImageMediaIO(), num_frames=-1, max_num_frames=4)
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(VLLMValidationError, match="has 8 frames"):
+            video_io.load_bytes(data)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 2 * frame_bytes
+
+
+def test_video_ceiling_all_frames_base64_jpeg():
+    from vllm.exceptions import VLLMValidationError
+
+    data = ",".join(_make_jpeg_b64_frames(6))
+    within = VideoMediaIO(ImageMediaIO(), num_frames=-1, max_num_frames=6)
+    frames, _ = within.load_base64("video/jpeg", data)
+    assert frames.shape[0] == 6
+
+    above = VideoMediaIO(ImageMediaIO(), num_frames=-1, max_num_frames=4)
+    with pytest.raises(VLLMValidationError, match="has 6 frames"):
+        above.load_base64("video/jpeg", data)
 
 
 def test_video_ceiling_accepts_requests_within_it_unchanged():

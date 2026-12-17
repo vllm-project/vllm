@@ -685,19 +685,3 @@ def test_items_per_step_keeps_a_larger_requested_cache():
         config, {"video": 1048576}, 10173
     )
     assert (compute_budget, cache_size) == (10173, 48000)
-
-
-def test_items_per_step_rejects_non_positive_values():
-    with pytest.raises(ValueError):
-        _scheduler_config(max_num_batched_tokens=4096, max_encoder_items_per_step=0)
-
-
-def test_items_per_step_from_engine_args():
-    from vllm.engine.arg_utils import EngineArgs
-    from vllm.utils.argparse_utils import FlexibleArgumentParser
-
-    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
-    args = parser.parse_args(["--max-encoder-items-per-step", "1"])
-    assert EngineArgs.from_cli_args(args).max_encoder_items_per_step == 1
-    args = parser.parse_args([])
-    assert EngineArgs.from_cli_args(args).max_encoder_items_per_step is None

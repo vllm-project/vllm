@@ -187,6 +187,21 @@ For backward compatibility, passing an integer works as before and is interprete
 !!! warning
     These size hints currently only affect activation memory profiling. Encoder cache size is determined by the actual inputs at runtime and is not limited by these hints.
 
+## Multi-modal encoder budget
+
+At startup, vLLM reserves vision-encoder memory for the most multi-modal items one scheduler step may encode. By default that budget is `max_num_batched_tokens`, raised to the largest item the model's processor declares. For VLMs that declare a video filling the whole context, this reserves memory for dozens of videos, and that memory comes out of the KV cache.
+
+`--max-encoder-items-per-step N` caps the per-step encoder budget at `N` times the largest item the server accepts at its media limits. vLLM measures that size at startup and logs it. The scheduler never exceeds the budget, so a burst of large items is encoded over several steps instead of at once. Smaller items, such as images, still share a step. An item larger than the budget is rejected with a 400 error. The default (unset) keeps the behaviour described above.
+
+```bash
+# Reserve encoder memory for one 128-frame video per step
+vllm serve nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4 \
+  --max-encoder-items-per-step 1 \
+  --media-io-kwargs '{"video": {"fps": 2, "num_frames": 128, "max_num_frames": 128}}'
+```
+
+Set `max_num_frames` (see [Limiting frames per video](../features/multimodal_inputs.md#limiting-frames-per-video)) when clients can request their own frame counts, so the measured item covers the largest video the server accepts.
+
 ## Multi-modal processor arguments
 
 For certain models, you can adjust the multi-modal processor arguments to
