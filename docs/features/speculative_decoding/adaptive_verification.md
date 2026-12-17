@@ -83,7 +83,7 @@ Compared to adaptive verification alone, expect:
 | Accepted / drafted tokens | Rises, because unlikely tokens are no longer drafted. The drafter itself is not more accurate. |
 | Mean acceptance length | Drops slightly, because some skipped tokens would have been accepted. |
 
-Draft early exit is not supported with data parallelism, prefill context parallelism, `num_speculative_tokens_per_batch_size`, multi-module MTP or Gemma 4 MTP.
+See [#63030](https://github.com/vllm-project/vllm/pull/63030) for the limitations.
 
 ## Requirements and limitations
 
