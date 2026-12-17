@@ -485,6 +485,7 @@ class EncoderCacheManager:
 def compute_mm_encoder_budget(
     scheduler_config: "SchedulerConfig",
     mm_max_toks_per_item: Mapping[str, int],
+    max_item_embeds: int | None = None,
 ) -> tuple[int, int]:
     """Compute the encoder cache budget based on the model and scheduler
     configurations for a multimodal model.
@@ -493,6 +494,10 @@ def compute_mm_encoder_budget(
         scheduler_config: Scheduler configuration.
         mm_max_toks_per_item: The maximum number of tokens per item for each
             non-text modality.
+        max_item_embeds: Embeddings of the largest item the server accepts
+            (measured from a processed dummy item). With
+            `max_encoder_items_per_step` set, the compute budget is that many
+            of these items instead of the declared maximum.
 
     Returns:
         - Compute budget for encoder execution, measured in number of tokens
@@ -523,24 +528,24 @@ def compute_mm_encoder_budget(
         )
 
     largest_modality = max(mm_max_toks_per_item, key=lambda m: mm_max_toks_per_item[m])
-    explicit = getattr(scheduler_config, "encoder_compute_budget_is_explicit", False)
-    if explicit:
-        # Kept as given: items above it are rejected at admission
-        # (InputProcessor), so neither the step budget nor the cache needs room
-        # for a larger item than the budget itself.
-        encoder_compute_budget = scheduler_config.max_num_encoder_input_tokens
+    items_per_step = getattr(scheduler_config, "max_encoder_items_per_step", None)
+    if items_per_step is not None and max_item_embeds:
+        # Sized from the largest item the server accepts (a processed dummy at
+        # the server's media limits), not from the processor's declared maximum.
+        # Items above it are rejected at admission (InputProcessor), so neither
+        # the step budget nor the cache needs room for a larger one.
+        encoder_compute_budget = items_per_step * max_item_embeds
         min_cache_size = encoder_compute_budget
-        if encoder_compute_budget < max_tokens_per_mm_item:
-            logger.warning(
-                "max_num_encoder_input_tokens=%d is below the largest %s item "
-                "the model's processor declares (%d embeddings). Requests with "
-                "a larger item are rejected; cap video frames with "
-                '--media-io-kwargs \'{"video": {"max_num_frames": N}}\' '
-                "to clamp them instead.",
-                encoder_compute_budget,
-                largest_modality,
-                max_tokens_per_mm_item,
-            )
+        logger.info_once(
+            "Multimodal encoder budget: %d item(s) per step x %d embeddings "
+            "(largest item at the server's media limits) = %d tokens "
+            "(the processor declares up to %d for a %s item).",
+            items_per_step,
+            max_item_embeds,
+            encoder_compute_budget,
+            max_tokens_per_mm_item,
+            largest_modality,
+        )
     else:
         encoder_compute_budget = max(
             scheduler_config.max_num_encoder_input_tokens, max_tokens_per_mm_item

@@ -646,51 +646,58 @@ def test_create_manager_keeps_custom_constructor_compatible(enable_events):
     assert manager.take_events() == expected
 
 
-# ------------------ explicit max_num_encoder_input_tokens ------------------ #
+# ------------------ max_encoder_items_per_step ------------------ #
 def test_encoder_compute_budget_defaults_and_is_raised_to_the_largest_item():
     config = _scheduler_config(max_num_batched_tokens=4096)
     assert config.max_num_encoder_input_tokens == 4096
-    assert not config.encoder_compute_budget_is_explicit
+    assert config.max_encoder_items_per_step is None
 
-    compute_budget, cache_size = compute_mm_encoder_budget(config, {"video": 131072})
-    # Unchanged behaviour: the budget fits one declared-largest item.
-    assert (compute_budget, cache_size) == (131072, 131072)
+    # Unchanged behaviour: the budget fits one declared-largest item, and a
+    # measured item size is ignored without max_encoder_items_per_step.
+    for measured in (None, 10173):
+        compute_budget, cache_size = compute_mm_encoder_budget(
+            config, {"video": 131072}, measured
+        )
+        assert (compute_budget, cache_size) == (131072, 131072)
 
 
-def test_explicit_encoder_compute_budget_is_kept_below_the_largest_item():
+@pytest.mark.parametrize("items", [1, 2, 8])
+def test_items_per_step_sizes_the_budget_from_the_accepted_item(items):
     config = _scheduler_config(
-        max_num_batched_tokens=4096, max_num_encoder_input_tokens=12000
+        max_num_batched_tokens=4096, max_encoder_items_per_step=items
     )
-    assert config.encoder_compute_budget_is_explicit
+    compute_budget, cache_size = compute_mm_encoder_budget(
+        config, {"video": 1048576}, 10173
+    )
+    # Below the declared largest item: items above it are rejected at admission,
+    # so the cache only needs to hold the budget.
+    assert compute_budget == items * 10173
+    assert cache_size == items * 10173
 
-    compute_budget, cache_size = compute_mm_encoder_budget(config, {"video": 131072})
-    # Kept as given; items above it are rejected at admission, so the cache
-    # only needs to hold one budget-sized item.
-    assert compute_budget == 12000
-    assert cache_size == 12000
 
-
-def test_explicit_encoder_compute_budget_keeps_a_larger_requested_cache():
+def test_items_per_step_keeps_a_larger_requested_cache():
     config = _scheduler_config(
         max_num_batched_tokens=4096,
-        max_num_encoder_input_tokens=12000,
+        max_encoder_items_per_step=1,
         encoder_cache_size=48000,
     )
-    compute_budget, cache_size = compute_mm_encoder_budget(config, {"video": 131072})
-    assert (compute_budget, cache_size) == (12000, 48000)
+    compute_budget, cache_size = compute_mm_encoder_budget(
+        config, {"video": 1048576}, 10173
+    )
+    assert (compute_budget, cache_size) == (10173, 48000)
 
 
-def test_explicit_encoder_compute_budget_rejects_non_positive_values():
+def test_items_per_step_rejects_non_positive_values():
     with pytest.raises(ValueError):
-        _scheduler_config(max_num_batched_tokens=4096, max_num_encoder_input_tokens=0)
+        _scheduler_config(max_num_batched_tokens=4096, max_encoder_items_per_step=0)
 
 
-def test_explicit_encoder_compute_budget_from_engine_args():
+def test_items_per_step_from_engine_args():
     from vllm.engine.arg_utils import EngineArgs
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
-    args = parser.parse_args(["--max-num-encoder-input-tokens", "12000"])
-    assert EngineArgs.from_cli_args(args).max_num_encoder_input_tokens == 12000
+    args = parser.parse_args(["--max-encoder-items-per-step", "1"])
+    assert EngineArgs.from_cli_args(args).max_encoder_items_per_step == 1
     args = parser.parse_args([])
-    assert EngineArgs.from_cli_args(args).max_num_encoder_input_tokens is None
+    assert EngineArgs.from_cli_args(args).max_encoder_items_per_step is None

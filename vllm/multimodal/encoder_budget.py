@@ -41,6 +41,10 @@ def get_mm_max_toks_per_item(
     }
 
 
+# Process-wide: several components build a MultiModalBudget at startup.
+_MAX_ACCEPTED_ITEM_EMBEDS: dict[tuple, int] = {}
+
+
 class MultiModalBudget:
     """Helper class to calculate budget information for multi-modal models."""
 
@@ -118,9 +122,13 @@ class MultiModalBudget:
 
         # Encoder budget is computed from all active modalities (including
         # embedding-only ones that need encoder cache space).
+        max_item_embeds = None
+        if scheduler_config.max_encoder_items_per_step is not None:
+            max_item_embeds = self._max_accepted_item_embeds(tower_mm_max_toks_per_item)
         encoder_compute_budget, encoder_cache_size = compute_mm_encoder_budget(
             scheduler_config,
             active_mm_max_toks_per_item,
+            max_item_embeds,
         )
 
         self.encoder_compute_budget = encoder_compute_budget
@@ -140,6 +148,33 @@ class MultiModalBudget:
         self.mm_max_toks_per_item = tower_mm_max_toks_per_item
         self.mm_max_items_per_prompt: Mapping[str, int] = mm_max_items_per_prompt
         self.mm_max_items_per_batch: Mapping[str, int] = mm_max_items_per_batch
+
+    def _max_accepted_item_embeds(self, max_toks_per_item: Mapping[str, int]) -> int:
+        """Embeddings of the largest item the server accepts, over the tower
+        modalities: one processed dummy item per modality, built at the server's
+        media limits (e.g. video `max_num_frames`). Computed once per process."""
+        key = (
+            self.model_config.model,
+            self.max_model_len,
+            repr(sorted(max_toks_per_item)),
+            repr(self.model_config.get_multimodal_config()),
+        )
+        if key not in _MAX_ACCEPTED_ITEM_EMBEDS:
+            largest = 0
+            for modality in max_toks_per_item:
+                with set_default_torch_num_threads():
+                    dummy = self.processor.get_dummy_mm_inputs(
+                        mm_counts={modality: 1}, seq_len=self.max_model_len
+                    )
+                largest = max(
+                    largest,
+                    sum(
+                        p.get_num_embeds()
+                        for p in dummy["mm_placeholders"].get(modality, ())
+                    ),
+                )
+            _MAX_ACCEPTED_ITEM_EMBEDS[key] = largest
+        return _MAX_ACCEPTED_ITEM_EMBEDS[key]
 
     def _get_max_items(
         self,
