@@ -381,6 +381,7 @@ def test_measured_sizing_warns_when_utilization_withholds_memory(
     kv_cache = SimpleNamespace(
         reserved_headroom_bytes=0,
         torch_reserve_growth_bytes=0,
+        margin_floor_bytes=extensible_kv_cache.KV_CACHE_MARGIN_FLOOR_BYTES,
         physical_bytes=gib,
         bytes_per_block=gib,
         blocks_within=lambda num_bytes: num_bytes // gib,
@@ -428,6 +429,7 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     kv_cache = SimpleNamespace(
         reserved_headroom_bytes=7 * gib,
         torch_reserve_growth_bytes=0,
+        margin_floor_bytes=extensible_kv_cache.KV_CACHE_MARGIN_FLOOR_BYTES,
         physical_bytes=gib,
         bytes_per_block=gib,
         blocks_within=lambda num_bytes: num_bytes // gib,
