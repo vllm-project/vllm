@@ -466,9 +466,7 @@ class BlockPool:
     ) -> None:
         if block.block_hash is None:
             block.set_block_hash(block_hash_with_group_id, num_tokens=num_tokens)
-            if block.prev_free_block is not None:
-                self.free_block_queue.remove(block)
-                self._queue_cached_blocks([block])
+            self.free_block_queue.move_to_end(block)
         elif block.block_hash != block_hash_with_group_id:
             self.cached_block_hashes_by_block.setdefault(block.block_id, set()).add(
                 block_hash_with_group_id
@@ -569,9 +567,6 @@ class BlockPool:
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
         """Evict idle copies in FIFO order after empty blocks, before LRU."""
-        if self.checkpoint_cache.nodes:
-            # Idle copies already precede every checkpoint in allocation order.
-            return
         moved = []
         for block in blocks:
             if block.pool is self._weak_self and block.prev_free_block is not None:
@@ -636,18 +631,9 @@ class BlockPool:
                     cached.append(block)
 
         self.free_block_queue.prepend_n(free)
-        if cached:
-            self._queue_cached_blocks(cached)
+        self.free_block_queue.append_n(cached)
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks)
-
-    def _queue_cached_blocks(self, blocks: list[KVCacheBlock]) -> None:
-        # Reuse blocks left outside a checkpoint first. Pools without
-        # checkpoints keep their usual block-level LRU order.
-        if self.checkpoint_cache.nodes:
-            self.free_block_queue.prepend_cached(blocks)
-        else:
-            self.free_block_queue.append_n(blocks)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict the given block IDs from the prefix cache after a failed write.
@@ -686,7 +672,7 @@ class BlockPool:
                     for block_id, key in discarded.items()
                 }
             )
-            self.free_block_queue.prepend_cached(released)
+            self.free_block_queue.append_n(released)
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF

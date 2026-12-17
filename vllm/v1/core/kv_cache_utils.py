@@ -509,12 +509,6 @@ class FreeKVCacheBlockQueue:
 
         self.num_free_blocks += len(blocks)
 
-    def prepend_cached(self, blocks: list[KVCacheBlock]) -> None:
-        """Place blocks first among cached blocks, after offloaded copies."""
-        if blocks:
-            self.insert_before_cached(blocks)
-            self._cached_head = blocks[0]
-
     def insert_before_cached(self, blocks: list[KVCacheBlock]) -> None:
         """Insert blocks right before the first cached block (or at the tail
         if none exist), preserving FIFO order among inserted blocks."""
