@@ -217,7 +217,12 @@ enum KimiK3Mode {
     /// any channel marker. The model may skip thinking and open `response`
     /// directly, which also ends this channel; a generated `think` open moves
     /// to [`KimiK3Mode::Reasoning`].
-    PrefilledReasoning,
+    PrefilledReasoning {
+        /// The reasoning emitted so far in this channel. A `response` close
+        /// here means the model skipped the channel and this text was its
+        /// reply.
+        reasoning: String,
+    },
     /// Inside the `response` channel.
     Response,
     /// After the `response` (or `tools`) channel closed: only a `tools`
@@ -310,7 +315,9 @@ impl KimiK3UnifiedParser {
             return;
         };
         self.mode = match tag.trim() {
-            "think" => KimiK3Mode::PrefilledReasoning,
+            "think" => KimiK3Mode::PrefilledReasoning {
+                reasoning: String::new(),
+            },
             "response" => KimiK3Mode::Response,
             _ => KimiK3Mode::Idle,
         };
@@ -324,13 +331,29 @@ impl KimiK3UnifiedParser {
     ) -> Result<()> {
         match event {
             KimiK3Event::Text => output.push_text(piece.text),
-            KimiK3Event::Reasoning => output.push_reasoning(piece),
+            KimiK3Event::Reasoning => {
+                if let KimiK3Mode::PrefilledReasoning { reasoning } = &mut self.mode {
+                    reasoning.push_str(&piece.text);
+                }
+                output.push_reasoning(piece);
+            }
             // Marker and noise spans are drained and dropped with their tokens.
             KimiK3Event::Skip => {}
             KimiK3Event::ThinkOpen => self.mode = KimiK3Mode::Reasoning,
             KimiK3Event::ThinkClose => self.mode = KimiK3Mode::Idle,
             KimiK3Event::ResponseOpen => self.mode = KimiK3Mode::Response,
-            KimiK3Event::ResponseClose => self.mode = KimiK3Mode::Epilogue,
+            KimiK3Event::ResponseClose => {
+                // The channel's text was emitted as reasoning and cannot be
+                // recalled, so a skipped channel's reply is replayed as
+                // content, like Python's streaming path. The output is the
+                // same however the text is chunked, so non-streaming gets
+                // both fields too.
+                if let KimiK3Mode::PrefilledReasoning { reasoning } =
+                    std::mem::replace(&mut self.mode, KimiK3Mode::Epilogue)
+                {
+                    output.push_text(reasoning);
+                }
+            }
             KimiK3Event::ToolsOpen => self.mode = KimiK3Mode::Tools,
             KimiK3Event::ToolsClose => self.mode = KimiK3Mode::Epilogue,
             KimiK3Event::MessageEnd => self.mode = KimiK3Mode::Done,
@@ -482,7 +505,7 @@ impl UnifiedParser for KimiK3UnifiedParser {
             KimiK3Mode::Idle | KimiK3Mode::Response => {
                 output.push_text(self.buffer.take().text);
             }
-            KimiK3Mode::Reasoning | KimiK3Mode::PrefilledReasoning => {
+            KimiK3Mode::Reasoning | KimiK3Mode::PrefilledReasoning { .. } => {
                 output.push_reasoning(self.buffer.take());
             }
             KimiK3Mode::Epilogue | KimiK3Mode::Done => self.buffer.clear(),
@@ -511,7 +534,7 @@ fn parse_next_kimi_k3_event(
     match mode {
         KimiK3Mode::Idle => parse_idle_event(input),
         KimiK3Mode::Reasoning => parse_reasoning_event(input),
-        KimiK3Mode::PrefilledReasoning => parse_prefilled_reasoning_event(input),
+        KimiK3Mode::PrefilledReasoning { .. } => parse_prefilled_reasoning_event(input),
         KimiK3Mode::Response => parse_response_event(input),
         KimiK3Mode::Epilogue => parse_epilogue_event(input),
         KimiK3Mode::Tools => parse_tools_event(input),
@@ -549,13 +572,16 @@ fn parse_reasoning_event(input: &mut KimiK3Input<'_>) -> ModalResult<KimiK3Event
 /// Parse an event inside the `think` channel the prompt opened.
 ///
 /// Like Python, a `response` open ends reasoning only while the model has not
-/// emitted its own `think` open.
+/// emitted its own `think` open. A `response` close here means the model
+/// skipped the channel and wrote its reply directly (seen on very long
+/// prompts).
 fn parse_prefilled_reasoning_event(input: &mut KimiK3Input<'_>) -> ModalResult<KimiK3Event> {
     let markers = input.markers();
     alt((
         markers.think_close.value(KimiK3Event::ThinkClose),
         markers.think_open.value(KimiK3Event::ThinkOpen),
         markers.response_open.value(KimiK3Event::ResponseOpen),
+        markers.response_close.value(KimiK3Event::ResponseClose),
         markers.end_of_msg.value(KimiK3Event::MessageEnd),
         safe_prefilled_reasoning_event,
     ))
@@ -645,6 +671,7 @@ fn safe_prefilled_reasoning_event(input: &mut KimiK3Input<'_>) -> ModalResult<Ki
             &markers.think_close,
             &markers.think_open,
             &markers.response_open,
+            &markers.response_close,
             &markers.end_of_msg,
         ],
     )
@@ -1157,16 +1184,77 @@ mod tests {
     }
 
     #[test]
+    fn kimi_k3_response_close_ends_skipped_prefilled_reasoning_as_content() {
+        // The model skipped the prompt-opened `think` channel and wrote its
+        // reply there, closed with the `response` closer.
+        let prompt = structural("<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>");
+        let reply = "To find it:\n\n1. **Convert** the coordinates.";
+
+        for tail in [
+            format!("{RESPONSE_CLOSE}<|close|>message{SEP}"),
+            RESPONSE_CLOSE.to_string(),
+        ] {
+            let text = format!("{reply}{tail}");
+            for size in [1, 3, 7, text.len()] {
+                let chunks = char_chunks(&text, size);
+                let chunk_refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+                let mut parser = test_parser();
+                parser.initialize(&prompt).unwrap();
+                let output = collect_stream(&mut parser, &chunk_refs);
+
+                // The reply streams as reasoning and is replayed as content
+                // however it is chunked; the closers reach neither field.
+                assert_eq!(output.reasoning_text(), reply, "{tail:?} chunk size {size}");
+                assert_eq!(output.normal_text(), reply, "{tail:?} chunk size {size}");
+            }
+        }
+
+        // The closing update replays the text earlier updates streamed too.
+        let mut parser = test_parser();
+        parser.initialize(&prompt).unwrap();
+        let first = parser.parse_chunk("To find it:").unwrap();
+        assert_eq!(first.reasoning_text(), "To find it:");
+        assert_eq!(first.normal_text(), "");
+        let closing = format!("\n\n1. **Convert** the coordinates.{RESPONSE_CLOSE}");
+        let second = parser.parse_chunk(&closing).unwrap();
+        assert_eq!(
+            second.reasoning_text(),
+            "\n\n1. **Convert** the coordinates."
+        );
+        assert_eq!(second.normal_text(), reply);
+    }
+
+    #[test]
+    fn kimi_k3_prefilled_reasoning_streams_with_each_update() {
+        let mut parser = test_parser();
+        start_in_reasoning(&mut parser);
+
+        let first = parser.parse_chunk("draft").unwrap();
+        assert_eq!(first.reasoning_text(), "draft");
+
+        let second = parser.parse_chunk(&format!(" more{THINK_CLOSE}{RESPONSE_OPEN}ok")).unwrap();
+        assert_eq!(second.reasoning_text(), " more");
+        assert_eq!(second.normal_text(), "ok");
+        assert!(matches!(
+            second.events.first(),
+            Some(UnifiedParserEvent::Reasoning(_))
+        ));
+    }
+
+    #[test]
     fn kimi_k3_response_open_stays_in_explicitly_opened_reasoning() {
         let mut parser = test_parser();
         start_in_reasoning(&mut parser);
         let output = parser
             .parse_complete(&format!(
-                "{THINK_OPEN}draft {RESPONSE_OPEN}x{THINK_CLOSE}{RESPONSE_OPEN}answer{RESPONSE_CLOSE}"
+                "{THINK_OPEN}draft {RESPONSE_OPEN}x{RESPONSE_CLOSE}{THINK_CLOSE}{RESPONSE_OPEN}answer{RESPONSE_CLOSE}"
             ))
             .unwrap();
 
-        assert_eq!(output.reasoning_text(), format!("draft {RESPONSE_OPEN}x"));
+        assert_eq!(
+            output.reasoning_text(),
+            format!("draft {RESPONSE_OPEN}x{RESPONSE_CLOSE}")
+        );
         assert_eq!(output.normal_text(), "answer");
     }
 
@@ -1577,6 +1665,23 @@ mod tests {
 
         assert_eq!(output.reasoning_text(), format!("config: {THINK_OPEN}"));
         assert_eq!(output.normal_text(), "ok");
+    }
+
+    #[test]
+    fn kimi_k3_ordinary_response_close_text_stays_in_prefilled_reasoning() {
+        let quoted = format!("The block ends with {RESPONSE_CLOSE} so I answer.");
+        let mut ids = structural("The block ends with ");
+        ids.extend(ordinary(RESPONSE_CLOSE));
+        ids.extend(structural(&format!(
+            " so I answer.{THINK_CLOSE}{RESPONSE_OPEN}Answer.{RESPONSE_CLOSE}<|close|>message{SEP}"
+        )));
+
+        let mut parser = test_parser();
+        start_in_reasoning(&mut parser);
+        let output = parse_decoded(&mut parser, decode_ids(&ids));
+
+        assert_eq!(output.reasoning_text(), quoted);
+        assert_eq!(output.normal_text(), "Answer.");
     }
 
     #[test]
