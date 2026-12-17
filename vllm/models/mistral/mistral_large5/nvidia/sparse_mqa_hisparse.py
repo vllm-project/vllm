@@ -171,6 +171,7 @@ class HiSparseMQAAttention(Attention):
             layer_config,
             spec=replace(
                 layer_config.spec,
+                max_tp_shards=1,
                 cache_role=SparseCacheRole.SPARSE,
                 topk_buffer_width=self.index_group.logical_topk_indices.shape[1],
                 is_index_group_leader=self.index_group_index == 0,
