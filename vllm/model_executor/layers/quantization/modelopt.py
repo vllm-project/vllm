@@ -2318,7 +2318,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                         (key, value.upper() if isinstance(value, str) else str(value))
                         for key, value in info.items()
                         if key != "input_quant_algo"
-                        or self.enable_disaggregated_quantization
+                        or self.allow_disaggregated_quantization
                     )
                 )
         return None
@@ -2383,7 +2383,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 if key.startswith(prefix_dot):
                     return value(info)
 
-        if self.enable_disaggregated_quantization and prefix.endswith(".experts"):
+        if self.allow_disaggregated_quantization and prefix.endswith(".experts"):
             for key in self._routed_projection_keys(prefix):
                 if key in self.quantized_layers:
                     return value(self.quantized_layers[key])
@@ -2493,7 +2493,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
 
         quant_algo = self._resolve_quant_algo(prefix)
         input_algo = None
-        if self.enable_disaggregated_quantization:
+        if self.allow_disaggregated_quantization:
             if isinstance(layer, RoutedExperts):
                 candidates = self._quantized_layer_prefix_candidates(prefix)
                 direct = {*candidates, *self._routed_projection_keys(prefix)}

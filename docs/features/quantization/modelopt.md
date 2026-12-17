@@ -43,7 +43,7 @@ following `quantization.quant_algo` values:
   the checkpoint prefix, as Nemotron-H does. Such an embedding cannot be tied to
   the LM head, so checkpoints that tie it are rejected.
 
-With `--enable-disaggregated-quantization`, compatible ModelOpt kernels can
+With `--allow-disaggregated-quantization`, compatible ModelOpt kernels can
 choose between BF16 and NVFP4 activations on the same weights. For example,
 use `{"quant_algo": "W4A16_NVFP4", "group_size": 16, "input_quant_algo": "NVFP4"}`
 with a calibrated `input_scale`. The backend selects one precision for the

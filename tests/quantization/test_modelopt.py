@@ -2453,7 +2453,7 @@ def test_routed_activation_rejection():
             f"{prefix}.0.down_proj": {**recipe, "input_quant_algo": "NVFP4"},
         }
     )
-    config.enable_disaggregated_quantization = True
+    config.allow_disaggregated_quantization = True
     with pytest.raises(ValueError, match="support disaggregated quantization"):
         config.get_quant_method(MagicMock(spec=RoutedExperts), prefix)
 
@@ -2478,7 +2478,7 @@ def test_modelopt_disaggregated_quantization(weight_only, dist_init, workspace_i
         "input_quant_algo": "NVFP4" if weight_only else "BF16",
     }
     quant = _mixed_precision_config({"proj": recipe})
-    quant.enable_disaggregated_quantization = True
+    quant.allow_disaggregated_quantization = True
     config = VllmConfig()
     with set_current_vllm_config(config), torch.device("cuda"):
         layer = ReplicatedLinear(
