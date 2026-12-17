@@ -427,8 +427,8 @@ class DPSupervisor:
         logger.info("Launching vLLM DP Servers")
         context = multiprocessing.get_context("spawn")
         # A child owns one rank, so cap its startup threads at its node share.
-        num_procs = self.args.data_parallel_size_local * _devices_per_rank(self.args)
-        num_threads = str(startup_omp_num_threads(num_procs))
+        num_workers = self.args.data_parallel_size_local * _devices_per_rank(self.args)
+        num_threads = str(startup_omp_num_threads(num_workers))
         with set_env_var(STARTUP_OMP_THREADS_CAP, num_threads):
             for local_rank in range(self.args.data_parallel_size_local):
                 child_args = _build_vllm_dp_server_args(self.args, local_rank)
