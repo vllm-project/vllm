@@ -24,8 +24,9 @@ ROWS = (21, 28)
 EPS = 1e-6
 
 
-def _ring_kernel() -> str | None:
-    """Why the experts kernel cannot run the ring placement, or None."""
+def _ring_kernel(row_skip: bool = False) -> str | None:
+    """Why the experts kernel cannot run the ring placement (on a w2 in the
+    row layout, with `row_skip`), or None."""
     import inspect
 
     try:
@@ -34,6 +35,8 @@ def _ring_kernel() -> str | None:
         return "needs amd_kernels"
     if "ring_tables" not in inspect.signature(host.mxfp4_experts).parameters:
         return "this amd_kernels has no ring placement in its experts kernel"
+    if row_skip and not M.w2_rows_ready():
+        return "this amd_kernels has no row-skip layout of w2"
     return None
 
 
@@ -70,8 +73,11 @@ def _drift(rp, rank: int) -> None:
         rp.install(plan, lambda: 0, 0)
 
 
-def _check(rank: int, device, hot: int) -> None:
-    from amd_kernels.moe import relu2_norm_expert_weights
+def _check(rank: int, device, hot: int, row_skip: bool) -> None:
+    from amd_kernels.moe import (
+        prepare_relu2_norm_expert_weights,
+        relu2_norm_expert_weights,
+    )
 
     from vllm.distributed import get_tp_group
     from vllm.models.ergo.amd import ring_policy as RP
@@ -80,12 +86,19 @@ def _check(rank: int, device, hot: int) -> None:
 
     tp = get_tp_group()
     own = _experts(rank, device)
+    if row_skip:
+        # as at load: w2 is re-laid in place before the ring copies it
+        prepare_relu2_norm_expert_weights(
+            own["w13"], own["w13s"], own["w2"], own["w2s"], TOPK,
+            shuffled=True, tokens=max(ROWS), w2_rows=True,
+        )  # fmt: skip
     rp = RingPool({LAYER: own}, tp, hot, device)
     try:
         if not rp.static:
             _drift(rp, rank)
+        rows = {"w2_rows": True} if row_skip else {}
         weights = relu2_norm_expert_weights(
-            own["w13"], own["w13s"], own["w2"], own["w2s"], TOPK, shuffled=True
+            own["w13"], own["w13s"], own["w2"], own["w2s"], TOPK, shuffled=True, **rows
         )
         akr = AkrExperts(weights, own["enorm"], TOPK, rank * LOCAL, None)
         assert akr.ring_supported()
@@ -132,7 +145,7 @@ def _check(rank: int, device, hot: int) -> None:
         rp.close()
 
 
-def _worker(monkeypatch, tp_size, pp_size, rank, port, hot) -> None:
+def _worker(monkeypatch, tp_size, pp_size, rank, port, hot, row_skip) -> None:
     with monkeypatch.context() as m:
         m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
         device = torch.device(f"cuda:{rank}")
@@ -140,24 +153,27 @@ def _worker(monkeypatch, tp_size, pp_size, rank, port, hot) -> None:
         init_test_distributed_environment(tp_size, pp_size, rank, port)
         ensure_model_parallel_initialized(tp_size, pp_size)
         with torch.inference_mode():
-            _check(rank, device, hot)
+            _check(rank, device, hot, row_skip)
 
 
-def _remote(hot: int):
+def _remote(hot: int, row_skip: bool):
     @ray.remote(num_gpus=1, max_calls=1)
     def run(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
-        _worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port, hot)
+        _worker(
+            monkeypatch, tp_size, pp_size, rank, distributed_init_port, hot, row_skip
+        )
 
     return run
 
 
 @pytest.mark.skipif(not M.on_gfx950(), reason="the experts kernel targets gfx950")
 @pytest.mark.parametrize("hot", [8, 32])
+@pytest.mark.parametrize("row_skip", [False, True], ids=["ep", "row_skip"])
 def test_moe_experts_route_on_the_ring(
-    monkeypatch: pytest.MonkeyPatch, hot: int
+    monkeypatch: pytest.MonkeyPatch, hot: int, row_skip: bool
 ) -> None:
     if torch.accelerator.device_count() < TP:
         pytest.skip(f"needs {TP} GPUs")
-    if (reason := _ring_kernel()) is not None:
+    if (reason := _ring_kernel(row_skip)) is not None:
         pytest.skip(reason)
-    multi_process_parallel(monkeypatch, TP, 1, _remote(hot))
+    multi_process_parallel(monkeypatch, TP, 1, _remote(hot, row_skip))
