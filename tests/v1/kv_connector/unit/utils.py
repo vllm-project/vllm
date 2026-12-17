@@ -80,6 +80,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
+    KVCacheMemory,
     KVCacheSpec,
     KVCacheStage,
     KVCacheViews,
@@ -186,6 +187,22 @@ def allocate_kv_caches(
         vllm_config.cache_config.get_resolved_kv_cache_layout(),
     )
     return kv_cache_config, kv_caches
+
+
+def kv_cache_views(
+    kv_cache_config: KVCacheConfig,
+    caches: dict[str, torch.Tensor],
+    kernel_block_sizes: tuple[int, ...] | None = None,
+) -> KVCacheViews:
+    """Wrap per-layer views the way `allocate_kv_cache` does.
+
+    For connectors that read only the views: the memory description is empty,
+    and an unset kernel block size means the group is not split.
+    """
+    sizes = kernel_block_sizes or tuple(
+        group.block_size for group in kv_cache_config.kv_cache_groups
+    )
+    return KVCacheViews(caches, KVCacheMemory((), (), (), {}), tuple(sizes))
 
 
 def create_vllm_config(

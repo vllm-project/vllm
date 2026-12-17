@@ -2655,6 +2655,18 @@ def test_prefill(hash_fn):
     assert len([b for b in free_block_queue.get_all_free_blocks()]) == 6
 
     manager.free(req2)
+    assert [b.block_id for b in free_block_queue.get_all_free_blocks()] == [
+        5,
+        4,
+        6,
+        7,
+        8,
+        9,
+        10,
+        3,
+        2,
+        1,
+    ]
 
     # Cache miss and eviction.
     req3 = make_request("3", [99] * (16 * 10), block_size, hash_fn)
@@ -2664,9 +2676,8 @@ def test_prefill(hash_fn):
     blocks = manager.allocate_slots(
         req3, 16 * 10, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
-    # This block ID order also checks the eviction order.
     assert blocks is not None and blocks.get_block_ids() == (
-        [5, 4, 6, 7, 8, 9, 10, 3, 2, 1],
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     )
 
     assert free_block_queue.num_free_blocks == 0
