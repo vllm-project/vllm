@@ -119,7 +119,8 @@ class InputBatch:
     # (cudagraph capture) batches, which run the KV-sharing layers in full.
     fast_prefill: "FastPrefillBatchMetadata | None" = None
 
-    # Set only on a PCP rank-local batch.
+    # Set by PCPManager on PCP-partitioned batches, including capture and
+    # profiling batches (see CommonAttentionMetadata.pcp_partitioned).
     pcp: "PCPBatchMetadata | None" = None
 
     # [num_reqs] prefilling rows that schedule one new prompt token (excluding

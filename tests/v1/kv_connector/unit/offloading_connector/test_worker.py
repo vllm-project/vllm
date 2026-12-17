@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import replace
 from typing import cast
 from unittest.mock import MagicMock
 
@@ -786,12 +787,31 @@ def test_register_split_padded_pages_raises():
         worker.register_kv_caches(kv_caches)
 
 
+def _assert_registers_whole_blocks(
+    kv_cache_config: KVCacheConfig, layout: KVCacheLayout
+) -> None:
+    """Row b of the registered tensors holds every byte of block b of every
+    layer and nothing else."""
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    kv_caches = allocate_kv_cache(
+        kv_cache_config, torch.device(f"{DEVICE_TYPE}:0"), layout, [BLOCK_SIZE]
+    )
+    worker, offloading_spec = _make_worker(kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    canonical = offloading_spec.get_worker.call_args[0][0]
+    for canonical_tensor in canonical.tensors:
+        canonical_tensor.tensor[3] = 1
+    for cache in kv_caches.values():
+        assert (cache[3] != 0).all()
+        assert not cache[:3].any() and not cache[4:].any()
+
+
 @pytest.mark.parametrize("layout", list(KVCacheLayout))
 def test_register_kv_caches_covers_whole_page(layout):
-    """Row b of the registered tensors holds every byte of block b of every
-    layer and nothing else, whichever dim order the layout uses."""
+    """Registration covers whole blocks whichever dim order the layout uses."""
     from vllm.v1.kv_cache_interface import compute_layout_strides
-    from vllm.v1.worker.utils import allocate_kv_cache
 
     spec = AttentionSpec(
         block_size=BLOCK_SIZE,
@@ -815,18 +835,35 @@ def test_register_kv_caches_covers_whole_page(layout):
         ],
         kv_cache_groups=[make_kv_cache_group(layers, spec)],
     )
-    kv_caches = allocate_kv_cache(
-        kv_cache_config, torch.device(f"{DEVICE_TYPE}:0"), layout, [BLOCK_SIZE]
-    )
-    worker, offloading_spec = _make_worker(kv_cache_config)
-    worker.register_kv_caches(kv_caches)
+    _assert_registers_whole_blocks(kv_cache_config, layout)
 
-    canonical = offloading_spec.get_worker.call_args[0][0]
-    for canonical_tensor in canonical.tensors:
-        canonical_tensor.tensor[3] = 1
-    for cache in kv_caches.values():
-        assert (cache[3] != 0).all()
-        assert not cache[:3].any() and not cache[4:].any()
+
+def test_register_kv_caches_with_block_stride_past_page():
+    """Layers whose block stride is aligned past their page still each own
+    their block slots, so every layer is offloaded, not the first one's slots
+    as if the layers were packed into them."""
+    spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    stride = 3 * spec.page_size_bytes // 2
+    spec = replace(spec, block_stride_alignment=stride)
+    layers = ["layer0", "layer1"]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=len(layers) * stride * NUM_BLOCKS,
+                layers=layers,
+                layer_stride=stride * NUM_BLOCKS,
+                block_stride=stride,
+            )
+        ],
+        kv_cache_groups=[make_kv_cache_group(layers, spec)],
+    )
+    _assert_registers_whole_blocks(kv_cache_config, KVCacheLayout.LBNHC)
 
 
 @pytest.mark.parametrize("backend", ATTN_BACKENDS)
@@ -1071,12 +1108,10 @@ def test_register_mamba_cache_block_stride_exceeds_page():
         shapes=((BLOCK_SIZE * NUM_KV_HEADS, HEAD_SIZE),),
         dtypes=(DTYPE,),
     )
+    from vllm.v1.worker.utils import allocate_kv_cache
+
     page = spec.page_size_bytes
     block_stride = page + 192
-    backing = torch.zeros(
-        NUM_BLOCKS * block_stride, dtype=torch.int8, device=DEVICE_TYPE
-    )
-    cache = backing.as_strided((NUM_BLOCKS, 1, 1, page), (block_stride, page, page, 1))
     kv_cache_config = KVCacheConfig(
         num_blocks=NUM_BLOCKS,
         kv_cache_tensors=[
@@ -1089,8 +1124,15 @@ def test_register_mamba_cache_block_stride_exceeds_page():
         ],
         kv_cache_groups=[make_kv_cache_group(["mamba0"], spec)],
     )
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device(f"{DEVICE_TYPE}:0"),
+        KVCacheLayout.LBNHC,
+        [BLOCK_SIZE],
+    )
+    cache = kv_caches["mamba0"]
     worker, offloading_spec = _make_worker(kv_cache_config)
-    worker.register_kv_caches({"mamba0": cache})
+    worker.register_kv_caches(kv_caches)
 
     canonical = offloading_spec.get_worker.call_args[0][0]
     assert canonical.tensors
