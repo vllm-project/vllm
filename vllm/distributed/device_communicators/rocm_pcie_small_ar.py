@@ -30,6 +30,8 @@ _PCIE_SMALL_AR_WARMUP_ELEMS = 8
 class RocmPcieSmallAllReduce:
     """Single-block PCIe peer-memory all-reduce for tiny bf16 tensors."""
 
+    _ptr = 0
+
     def __init__(
         self,
         group: ProcessGroup,
@@ -136,7 +138,7 @@ class RocmPcieSmallAllReduce:
         return out
 
     def destroy(self) -> None:
-        if self._ptr:
+        if getattr(self, "_ptr", 0):
             with contextlib.suppress(Exception):
                 ops.pcie_small_ar_destroy(self._ptr)
             self._ptr = 0
