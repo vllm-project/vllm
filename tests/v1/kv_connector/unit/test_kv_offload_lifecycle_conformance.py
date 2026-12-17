@@ -9,10 +9,11 @@ so connector-level lifecycle invariants can be verified uniformly in < 2s:
 - I1 (Zero-hit & exception conservation): zero-hit lookups / empty commits /
   aborted transfers release staged plans, pins, and block reservations.
 - I2 (Subset-safe capacity accounting): `0 <= free <= total_usable`,
-  `in_use + free == total_usable`, and `get_usage() <= 1.0` hold on every step,
-  including async delayed-free windows across single and `MultiConnector`
-  children plus `BlockPool.unpin_blocks(..., on_reuse=...)`. (Once #73356
-  lands, `hold=` / `release_hold` extends the `BlockPool` invariant check.)
+  `1 + in_use + held + free == num_gpu_blocks` (with `held == 0` on `main`
+  today), and `get_usage() <= 1.0` hold on every step, including async
+  delayed-free windows across single and `MultiConnector` children plus
+  `BlockPool.unpin_blocks(..., on_reuse=...)`. (Once #73356 lands,
+  `hold=` / `release_hold` extends `held` and the `BlockPool` check.)
 - I3 (Reset / abort vs. late completion idempotency): late or duplicate async
   completions after `finish_requests(..., FINISHED_ABORTED)` or
   `reset_prefix_cache()` never drive `ref_cnt < 0` or break subsequent reuse.
@@ -159,12 +160,17 @@ KVConnectorFactory.register_connector(
 )
 
 
-def assert_pool_accounting(pool: BlockPool, total_usable: int) -> None:
+def assert_pool_accounting(
+    pool: BlockPool, total_usable: int, *, held: int = 0
+) -> None:
     """Assert I2 pool accounting invariants hold at the current scheduler step."""
+    total_blocks = total_usable + 1
     free = pool.get_num_free_blocks()
     in_use = sum(1 for block in pool.blocks if not block.is_null and block.ref_cnt > 0)
+    assert len(pool.blocks) == total_blocks
     assert 0 <= free <= total_usable
-    assert in_use + free == total_usable
+    assert 0 <= held <= total_usable
+    assert 1 + in_use + held + free == total_blocks
     assert pool.get_usage() <= 1.0 + 1e-9
     assert pool.null_block.ref_cnt == 0
 
@@ -610,7 +616,8 @@ def test_i2_block_pool_unpin_on_reuse_invariants() -> None:
                 assert ok is True
                 assert unpinned_live == {}
 
-            assert_pool_accounting(pool, total_usable)
+            # Once #73356 lands, pass the active in-flight hold count here.
+            assert_pool_accounting(pool, total_usable, held=0)
             assert math.isclose(
                 pool.get_usage(),
                 (total_usable - pool.get_num_free_blocks()) / total_usable,
