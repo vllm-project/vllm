@@ -85,6 +85,7 @@ def ergo_config() -> ParserEngineConfig:
         arg_value_extender=functools.partial(
             json_member_value_extender, key="arguments"
         ),
+        arg_member_key="arguments",
         tool_args_json=True,
         # The reference keeps reasoning and content text as generated.
         strip_trailing_reasoning_whitespace=False,
