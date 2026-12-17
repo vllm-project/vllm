@@ -43,19 +43,6 @@ except ImportError:
     _pcie_ipc_available = False
 
 
-def _pcie_ipc_kernels_load() -> bool:
-    """Whether FlashInfer's PCIe IPC kernels load: from its kernel cache, or
-    JIT-built here, which needs a CUDA toolkit."""
-    try:
-        from flashinfer.comm.pcie_ipc_ar import get_pcie_ipc_comm_module
-
-        get_pcie_ipc_comm_module()
-    except Exception as e:
-        logger.debug("FlashInfer PCIe IPC kernels failed to load: %s", e)
-        return False
-    return True
-
-
 class FlashInferPcieIpcAllReduce:
     """vLLM lifecycle wrapper for FlashInfer's PCIe IPC all-reduce.
 
@@ -147,12 +134,6 @@ class FlashInferPcieIpcAllReduce:
             self._decline(
                 "FlashInfer PCIe IPC all-reduce is disabled: the TP ranks lack "
                 "full CUDA peer access."
-            )
-            return
-        if not _all_ranks_true(tune_group, _pcie_ipc_kernels_load()):
-            self._decline(
-                "FlashInfer PCIe IPC all-reduce is disabled: its kernels are not "
-                "precompiled for this install and could not be built."
             )
             return
 
