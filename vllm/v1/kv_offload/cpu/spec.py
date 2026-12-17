@@ -14,6 +14,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingMetricMetadata,
+    OffloadingParent,
     OffloadingSpec,
     OffloadingWorker,
     StoreTrigger,
@@ -298,7 +299,9 @@ class CPUOffloadingSpec(OffloadingSpec):
         }
 
     @override
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(
+        self, offloading_parent: OffloadingParent | None
+    ) -> OffloadingManager:
         if not self._manager:
             self._manager = CPUOffloadingManager(
                 num_chunks=self.num_chunks, **self._cpu_manager_kwargs()
