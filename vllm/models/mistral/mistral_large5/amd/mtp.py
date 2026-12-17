@@ -194,8 +194,6 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
 
 @support_torch_compile(
     dynamic_arg_dims={
-        "input_ids": 0,
-        "positions": -1,
         "hidden_states": 0,
         "inputs_embeds": 0,
     }
@@ -272,14 +270,9 @@ class MistralLarge5MTPModel(nn.Module):
 
     def forward(
         self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
         hidden_states: torch.Tensor,
-        inputs_embeds: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor,
     ) -> torch.Tensor:
-        del positions
-        if inputs_embeds is None:
-            inputs_embeds = self.embed_input_ids(input_ids)
         if self.norm_e is not None:
             assert self.norm_h is not None
             inputs_embeds = self.norm_e(inputs_embeds)
@@ -394,7 +387,12 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.model(input_ids, positions, hidden_states, inputs_embeds)
+        # TP shards of the input projection can discard the entire embedding
+        # tensor. Keep the vocabulary embedding all-reduce outside the compiled
+        # model so a rank cannot eliminate it as dead code while others call it.
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_input_ids(input_ids)
+        return self.model(hidden_states, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)

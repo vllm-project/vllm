@@ -8,6 +8,10 @@ import sys
 import pytest
 import torch
 
+from vllm.models.mistral.mistral_large5.amd.mtp import (
+    MistralLarge5MTP,
+    _shard_eagle_inputs,
+)
 from vllm.models.mistral.mistral_large5.amd.wide_residual import WideResidualConnection
 from vllm.platforms import current_platform
 
@@ -61,3 +65,34 @@ def test_wide_residual_writes_each_stream(dtype):
         "r,brd->bd", torch.sigmoid(connection.read_logit).to(dtype), expected
     )
     torch.testing.assert_close(connection.read(written), expected_read)
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+@pytest.mark.parametrize("precomputed", [False, True])
+def test_mtp_embeddings_are_resolved_before_rank_local_projection(tp_size, precomputed):
+    input_ids = torch.tensor([2, 3])
+    embeds = torch.arange(16).reshape(2, 8)
+    hidden = torch.arange(16, 32).reshape(2, 8)
+    events = []
+
+    class RankLocalModel(torch.nn.Module):
+        def embed_input_ids(self, ids):
+            events.append("embedding collective")
+            torch.testing.assert_close(ids, input_ids)
+            return embeds
+
+        def forward(self, hidden_states, inputs_embeds):
+            events.append("compiled projection")
+            # The last rank never reads the embedding, but must still join
+            # the vocabulary all-reduce when the caller provides token IDs.
+            return _shard_eagle_inputs(
+                inputs_embeds, hidden_states, tp_size - 1, tp_size
+            )
+
+    draft = MistralLarge5MTP.__new__(MistralLarge5MTP)
+    torch.nn.Module.__init__(draft)
+    draft.model = RankLocalModel()
+    result = draft(input_ids, torch.arange(2), hidden, embeds if precomputed else None)
+    expected_events = [] if precomputed else ["embedding collective"]
+    assert events == [*expected_events, "compiled projection"]
+    torch.testing.assert_close(result, hidden[:, -(16 // tp_size) :])
