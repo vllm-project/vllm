@@ -5,6 +5,8 @@ under TP, packing each token's partial route rows and shared-expert row densely
 so one all-reduce yields whole rows for the per-expert norm; and the
 `amd_kernels` routes of the FFN layers (`kernel_config.amd_kernels`):
 
+- `ergo_fused_ep8`: dispatch, MXFP8 experts and combine for DP8 decode.
+- `ergo_flat_router`: sigmoid + bias top-8, scaling and masking for fused EP.
 - `moe_experts`: one EP rank's routed experts on MXFP8 rows with each expert's
   output RMSNorm and the weighted top-k sum (`moe.relu2_norm_experts`), in
   place of AITER's BF16-activation ReLU² stages and the Triton finalize.
@@ -35,8 +37,20 @@ from ..akr_glue import prepared
 
 ROUTES = AmdKernelsRoutes(
     "ergo_moe",
-    ("moe_experts", "moe_router", "shared_ffn", "dense_ffn", "shared_overlap"),
-    needs={"moe_router": ("moe_experts",), "shared_overlap": ("moe_experts",)},
+    (
+        "moe_experts",
+        "moe_router",
+        "shared_ffn",
+        "dense_ffn",
+        "shared_overlap",
+        "ergo_fused_ep8",
+        "ergo_flat_router",
+    ),
+    needs={
+        "moe_router": ("moe_experts",),
+        "shared_overlap": ("moe_experts",),
+        "ergo_flat_router": ("ergo_fused_ep8",),
+    },
 )
 
 # Smallest step the MoE routes serve.
