@@ -1502,6 +1502,83 @@ def test_request_continues_from_frontend_block_hashes(hash_fn):
     ]
 
 
+@pytest.mark.parametrize(
+    ("lookahead", "initial_tokens", "appended_tokens", "expected_calls"),
+    [
+        # No new full block: skip the hasher.
+        (0, 4, [4, 5, 6], 0),
+        # Complete the next block: call the hasher once.
+        (0, 4, [4, 5, 6, 7], 1),
+        # Lookahead delays eligibility by one token.
+        (1, 5, [5, 6, 7], 0),
+        (1, 5, [5, 6, 7, 8], 1),
+        # One multi-token append can cross multiple block boundaries.
+        (0, 4, list(range(4, 12)), 1),
+    ],
+)
+def test_append_output_token_ids_skips_ineligible_block_hashing(
+    lookahead, initial_tokens, appended_tokens, expected_calls
+):
+    block_size = 4
+    real_hasher = get_request_block_hasher(block_size, sha256, lookahead)
+    num_calls = 0
+
+    def counting_hasher(request):
+        nonlocal num_calls
+        num_calls += 1
+        return real_hasher(request)
+
+    request = Request(
+        request_id="0",
+        prompt_token_ids=list(range(initial_tokens)),
+        sampling_params=SamplingParams(max_tokens=32),
+        pooling_params=None,
+        block_hasher=counting_hasher,
+        hash_block_size=block_size,
+        num_hash_lookahead_tokens=lookahead,
+    )
+
+    # Ignore the initial prompt-hashing call.
+    num_calls = 0
+
+    request.append_output_token_ids(appended_tokens)
+
+    assert num_calls == expected_calls
+
+    fresh = Request(
+        request_id="fresh",
+        prompt_token_ids=list(range(initial_tokens)) + appended_tokens,
+        sampling_params=SamplingParams(max_tokens=32),
+        pooling_params=None,
+        block_hasher=real_hasher,
+    )
+    assert request.block_hashes == fresh.block_hashes
+
+
+def test_append_output_token_ids_custom_hasher_without_metadata_keeps_old_behavior():
+    num_calls = 0
+
+    def custom_hasher(request):
+        nonlocal num_calls
+        num_calls += 1
+        return []
+
+    request = Request(
+        request_id="0",
+        prompt_token_ids=[0],
+        sampling_params=SamplingParams(max_tokens=4),
+        pooling_params=None,
+        block_hasher=custom_hasher,
+    )
+
+    # Ignore construction-time hashing.
+    num_calls = 0
+
+    request.append_output_token_ids(1)
+
+    assert num_calls == 1
+
+
 def test_frontend_block_hashes_count_check():
     from vllm.v1.engine import EngineCoreRequest, PrefixHashConfig
 
