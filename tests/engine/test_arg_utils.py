@@ -397,11 +397,11 @@ def test_disaggregated_quantization_requires_opt_in(tmp_path, caplog_vllm):
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = ["--model", str(tmp_path)]
     config = EngineArgs.from_cli_args(parser.parse_args(args)).create_model_config()
-    assert not config.allow_disaggregated_quantization
+    assert not config.enable_disaggregated_quantization
 
-    args.append("--allow-disaggregated-quantization")
+    args.append("--enable-disaggregated-quantization")
     engine = EngineArgs.from_cli_args(parser.parse_args(args))
-    assert engine.create_model_config().allow_disaggregated_quantization
+    assert engine.create_model_config().enable_disaggregated_quantization
     assert "can reduce accuracy" in caplog_vllm.text
 
 
