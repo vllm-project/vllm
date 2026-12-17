@@ -1222,38 +1222,60 @@ def map_draft_quant_config(
         return
 
     # Other backends may use semantic keys or suffix rules rather than module
-    # names. Preserve their settings and only add the existing layer aliases.
-    if start_layer_id == 0:
-        return
-
-    def offset_local_layer(match: re.Match[str]) -> str:
-        layer_idx = int(match.group(1))
-        if layer_idx >= num_hidden_layers:
-            return match.group(0)
-        return f"layers.{layer_idx + start_layer_id}"
-
+    # names. Preserve their settings and add runtime aliases for the draft.
+    rename_mapper = weight_mapper.get_rename_mapper()
     root = f"{prefix}." if prefix else ""
-    # Each quant family keeps its own exclusion list (fp8 reads skips into
-    # ignored_layers, others into exclude_modules). Alias all of them so
-    # checkpoint-local names match both the global draft layer indices and the
-    # draft module root. Already-global entries are left untouched.
-    for attr in ("exclude_modules", "ignored_layers"):
+    prefixed_layer = (
+        re.compile(rf"^{re.escape(prefix)}\.layers\.(\d+)") if prefix else None
+    )
+    bare_layer = re.compile(r"(?<![A-Za-z0-9_.])layers\.(\d+)")
+
+    def offset_local_layers(exclusion: str) -> str:
+        def replace(match: re.Match[str], *, keep_prefix: bool) -> str:
+            layer_idx = int(match.group(1))
+            if layer_idx >= num_hidden_layers:
+                return match.group(0)
+            if keep_prefix:
+                return f"{prefix}.layers.{layer_idx + start_layer_id}"
+            return f"layers.{layer_idx + start_layer_id}"
+
+        if prefixed_layer is not None:
+            exclusion = prefixed_layer.sub(
+                lambda match: replace(match, keep_prefix=True), exclusion
+            )
+        return bare_layer.sub(
+            lambda match: replace(match, keep_prefix=False), exclusion
+        )
+
+    # Each quant family keeps its exclusions in its own list. Alias all of
+    # them so checkpoint names match the global draft layer indices and the
+    # draft module root, and apply the model's rename mapper first.
+    for attr in (
+        "exclude_modules",
+        "ignored_layers",
+        "modules_to_not_convert",
+        "ignore_list",
+        "ignore",
+    ):
         exclusions = getattr(quant_config, attr, None)
         if not isinstance(exclusions, list):
             continue
         for exclusion in tuple(exclusions):
-            # Accept layers.N or *layers.N, excluding nested names such as
-            # lilicorr.layers.N, which are not decoder-layer indices.
-            global_exclusion = re.sub(
-                r"(?<![A-Za-z0-9_.])layers\.(\d+)", offset_local_layer, exclusion
-            )
-            if global_exclusion == exclusion:
+            if exclusion.startswith("re:"):
                 continue
-            if global_exclusion not in exclusions:
-                exclusions.append(global_exclusion)
+            mapped = rename_mapper.map_name(exclusion)
+            if mapped is None:
+                continue
+            global_exclusion = offset_local_layers(mapped)
+            if global_exclusion != mapped:
+                if global_exclusion not in exclusions:
+                    exclusions.append(global_exclusion)
+            elif not root and mapped != exclusion and mapped not in exclusions:
+                exclusions.append(mapped)
             # fp8 matches exactly, so the draft module tree must also be rooted
-            # at prefix to match the runtime module names.
-            if root and "*" not in exclusion:
+            # at prefix to match the runtime module names. Preserve leading
+            # wildcards and names already rooted at prefix.
+            if root and not global_exclusion.startswith(("*", root)):
                 rooted_exclusion = f"{root}{global_exclusion}"
                 if rooted_exclusion not in exclusions:
                     exclusions.append(rooted_exclusion)
