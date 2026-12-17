@@ -567,6 +567,32 @@ def _template_names(request: ResponsesRequest) -> list[str]:
     return [tool["function"]["name"] for tool in tool_dicts or []]
 
 
+def test_additional_tools_replay_updates_client_tool_search() -> None:
+    def declare(description: str) -> dict:
+        return {
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [{**_TOOL_SEARCH, "description": description}],
+        }
+
+    request = ResponsesRequest.model_validate(
+        {
+            "input": [
+                declare("Search Jira"),
+                *_tool_search_turn([_JIRA]),
+                declare("Search Jira and GitHub"),
+                {"role": "user", "content": "Find related pull requests"},
+            ]
+        }
+    )
+
+    assert _template_names(request) == ["tool_search"]
+    search = request.template_tools()[0]
+    assert search.type == "tool_search"
+    assert search.description == "Search Jira and GitHub"
+    assert [tool.type for tool in request.tools] == ["tool_search", "function"]
+
+
 @pytest.mark.parametrize("strict", [None, True])
 def test_minimal_tool_search_items_render(strict) -> None:
     """Items with only the required fields validate, pair up, and render the

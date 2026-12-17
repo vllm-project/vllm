@@ -203,10 +203,10 @@ def _tool_field(tool: Any, field: str) -> Any:
 def _merge_additional_tools(tools: list[Any], added: list[Any]) -> list[Any]:
     """Append `added` to `tools`, keeping one definition per tool.
 
-    Named tools are keyed by (type, namespace, name). A repeated key replaces
-    the earlier definition in place, so the latest one wins (a client resending
-    its history carries every redefinition), and a namespace that is already
-    present is updated and gains only its new tools.
+    Named tools are keyed by (type, namespace, name). Client-executed
+    `tool_search` has no name and occupies a single slot. A repeated key
+    replaces the earlier definition in place, so the latest one wins when
+    a client resends its history. Existing namespaces gain only new tools.
     """
 
     def is_namespace(tool: Any) -> bool:
@@ -218,8 +218,12 @@ def _merge_additional_tools(tools: list[Any], added: list[Any]) -> list[Any]:
         )
 
     def key(tool: Any, namespace: str | None = None) -> tuple | None:
-        if isinstance(tool, dict) and isinstance(tool.get("name"), str):
+        if not isinstance(tool, dict):
+            return None
+        if isinstance(tool.get("name"), str):
             return (tool.get("type"), namespace, tool["name"])
+        if tool.get("type") == "tool_search" and tool.get("execution") == "client":
+            return ("tool_search", namespace, None)
         return None
 
     # Namespaces get their own tools list, so updating one never mutates input.
