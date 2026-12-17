@@ -64,7 +64,9 @@ _T = TypeVar("_T")
 
 def encode_keys(keys: KVKeys) -> bytes:
     """`keys` without their hashes, which travel in their own frame."""
-    return msgspec.msgpack.encode(list(zip(keys.group_ids, keys.block_sizes, keys.ends)))
+    return msgspec.msgpack.encode(
+        list(zip(keys.group_ids, keys.block_sizes, keys.ends))
+    )
 
 
 def decode_keys(
