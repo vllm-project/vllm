@@ -52,13 +52,24 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
 from .async_worker import start_async_worker
-from .eplb_communicator import EplbCommunicator, create_eplb_communicator
+from .eplb_communicator import (
+    EplbCommunicator,
+    SymmMemEplbCommunicator,
+    create_eplb_communicator,
+)
 from .eplb_utils import CpuGpuEvent
-from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats, PhasedEplbStats
+from .policy import (
+    EPLB_POLICIES,
+    AbstractEplbPolicy,
+    CovarianceEplbPolicy,
+    EplbStats,
+    PhasedEplbStats,
+)
 from .policy.abstract import WindowContext
 from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
     AsyncEplbLayerResult,
+    PackedTransfer,
     copy_rows,
     move_from_buffer,
     rearrange_expert_weights_inplace,
@@ -379,24 +390,51 @@ class EplbModelState:
             src = src.pin_memory()
         dst.copy_(src, non_blocking=True)
 
+    @property
+    def can_pack_layers(self) -> bool:
+        """Use the batch map commit only for native single-replica permutations."""
+        ctx = self.eplb_stats
+        return (
+            type(self) is EplbModelState
+            and isinstance(ctx, WindowContext)
+            and ctx.policy_type is CovarianceEplbPolicy
+            and ctx.num_nodes == 1
+            and ctx.num_replicas == ctx.num_logical
+            and not ctx.elastic
+            and not ctx.fault_tolerant
+        )
+
     def _move_to_workspace(
         self,
         ep_rank: int,
     ) -> None:
         result = self.pending_result
         assert result is not None
-        move_from_buffer(
-            expert_weights=self.model.expert_weights[result.layer_idx],
-            expert_weights_buffers=self.expert_buffer,
-            transfer_metadata=result.transfer_metadata,
-            new_indices=result.new_physical_to_logical_map.numpy(),
-            ep_rank=ep_rank,
-        )
+        metadata = result.transfer_metadata
+        if isinstance(metadata, PackedTransfer):
+            if metadata.packed_layers:
+                metadata.commit(self.model.expert_weights, self.expert_buffer)
+                layers = slice(self.num_committed_layers, result.layer_idx + 1)
+                self.physical_to_logical_map[layers].copy_(
+                    metadata.physical_to_logical, non_blocking=True
+                )
+                # A permutation leaves every replica count at one.
+                self.logical_to_physical_map[layers, :, 0].copy_(
+                    metadata.logical_to_physical, non_blocking=True
+                )
+        else:
+            move_from_buffer(
+                expert_weights=self.model.expert_weights[result.layer_idx],
+                expert_weights_buffers=self.expert_buffer,
+                transfer_metadata=metadata,
+                new_indices=result.new_physical_to_logical_map.numpy(),
+                ep_rank=ep_rank,
+            )
 
-        self._commit_eplb_maps_for_layer(
-            result.new_physical_to_logical_map,
-            result.layer_idx,
-        )
+            self._commit_eplb_maps_for_layer(
+                result.new_physical_to_logical_map,
+                result.layer_idx,
+            )
         self.num_committed_layers = result.layer_idx + 1
 
         if result.layer_idx == self.model.num_moe_layers - 1:
@@ -462,6 +500,8 @@ class EplbState:
         """
         self._should_record_value: bool | None = None
         """Last value written to `should_record_tensor`."""
+        self._clear_window_at: int | None = None
+        """Earliest step for a fresh window after an asynchronous commit."""
         self.step_has_prefill: bool = False
         """Whether the coming step schedules prefill tokens on this rank."""
         self.expert_load_window_has_prefill = torch.zeros(
@@ -738,6 +778,13 @@ class EplbState:
             expert_buffer = communicator.owned_expert_buffer or expert_buffer
             # Compile the copy-back kernels now rather than mid-serving.
             copy_rows(model.expert_weights[0], [0], model.expert_weights[0], [0])
+            if (
+                self.is_async
+                and policy_type == "covariance"
+                and logical_to_physical_map.shape[-1] == 1
+                and isinstance(communicator, SymmMemEplbCommunicator)
+            ):
+                communicator.prepare_packed(model.expert_weights)
         else:
             # A static placement: nothing is recorded and nothing moves.
             self._update_layer_should_record()
@@ -942,20 +989,29 @@ class EplbState:
                 if eplb_model_state.rebalanced and self._all_ranks_result_ready(
                     eplb_model_state
                 ):
+                    pending = eplb_model_state.pending_result
+                    if (
+                        eplb_model_state.num_committed_layers == 0
+                        and pending is not None
+                        and isinstance(pending.transfer_metadata, PackedTransfer)
+                    ):
+                        self._clear_window_at = max(
+                            self._clear_window_at or 0,
+                            self.expert_rearrangement_step
+                            + eplb_model_state.model.num_moe_layers
+                            - 1,
+                        )
                     eplb_model_state._move_to_workspace(ep_rank=ep_group.rank())
-                    if not self._async_rearrangement_in_progress():
-                        # Discard steps recorded under partially moved layouts.
-                        if self.policy.window_planner is not None:
-                            for ms in self.model_states.values():
-                                if isinstance(ms.eplb_stats, WindowContext):
-                                    ms.expert_load_window.zero_()
-                            self.expert_load_window_step = 0
-                        # Start the next interval after the final commit, allowing
-                        # the load window to fill under the new placement.
-                        self.expert_rearrangement_step = 0
+                    if (
+                        self._clear_window_at is None
+                        and not self._async_rearrangement_in_progress()
+                    ):
+                        self._clear_window_at = self.expert_rearrangement_step
+            self._maybe_restart_window()
 
         if (
             rebalance
+            and self._clear_window_at is None
             and self.expert_rearrangement_step
             >= self.expert_rearrangement_step_interval
         ):
@@ -975,6 +1031,21 @@ class EplbState:
             self.rearrange()
 
         self._update_layer_should_record(log_stats=log_stats)
+
+    def _maybe_restart_window(self) -> None:
+        if (
+            self._clear_window_at is None
+            or self.expert_rearrangement_step < self._clear_window_at
+            or self._async_rearrangement_in_progress()
+        ):
+            return
+        if self.policy.window_planner is not None:
+            for ms in self.model_states.values():
+                if isinstance(ms.eplb_stats, WindowContext):
+                    ms.expert_load_window.zero_()
+            self.expert_load_window_step = 0
+        self.expert_rearrangement_step = 0
+        self._clear_window_at = None
 
     def _async_rearrangement_in_progress(self) -> bool:
         return self.is_async and any(
@@ -1437,6 +1508,7 @@ class EplbState:
         """
         if not self.is_async:
             return
+        self._clear_window_at = None
         for model_key, ms in self.model_states.items():
             needs_drain = ms.rebalanced
             if needs_drain:

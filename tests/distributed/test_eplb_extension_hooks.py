@@ -42,7 +42,11 @@ from vllm.distributed.eplb.policy_process import (
     EplbPolicyProcess,
     EplbPolicyProcessError,
 )
-from vllm.distributed.eplb.rebalance_execute import AsyncEplbLayerResult, transfer_layer
+from vllm.distributed.eplb.rebalance_execute import (
+    AsyncEplbLayerResult,
+    plan_packed_transfer,
+    transfer_layer,
+)
 from vllm.distributed.parallel_state import get_ep_group, get_eplb_group
 from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform, PlatformEnum
@@ -389,6 +393,27 @@ def test_covariance_publishes_logical_load_without_moves(
             )
     finally:
         state.stop_async_loop()
+
+
+def test_packed_commit_preserves_window_cadence(cpu_group, monkeypatch):
+    monkeypatch.setattr(torch, "Event", torch.cpu.Event)
+    state = _State(CovarianceEplbPolicy())
+    state.is_async = True
+    state.expert_load_window_size = state.expert_rearrangement_step_interval = 4
+    old = torch.arange(4).repeat(3, 1)
+    ms = _make_model_state(cpu_group, old.clone())
+    ms.model.num_moe_layers = 3
+    ms.rebalanced = True
+    state.model_states["target"] = ms
+    plan = plan_packed_transfer(old, old, 0, 0, 4)
+    ms.pending_result = AsyncEplbLayerResult(2, old, plan, CpuGpuEvent())
+
+    state.step()
+    assert ms.num_committed_layers == 3 and not ms.rebalanced
+    state.step()
+    assert state.expert_rearrangement_step == 2
+    state.step()
+    assert state.expert_rearrangement_step == state.expert_load_window_step == 0
 
 
 def test_sync_commit_updates_maps_before_device_work(model_state):

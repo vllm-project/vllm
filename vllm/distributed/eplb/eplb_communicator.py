@@ -7,7 +7,7 @@ import itertools
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 
 import numpy as np
@@ -35,6 +35,7 @@ from vllm.distributed.utils import is_weak_contiguous
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import PIN_MEMORY
 
@@ -802,6 +803,19 @@ class PyNcclEplbCommunicator(EplbCommunicator):
             self._group_started = False
 
 
+if current_platform.is_cuda():
+    from cuda.bindings import runtime as cudart
+
+    _D2D = cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice
+
+
+def ce_copy_d2d(dst: int, src: int, size: int, stream: int) -> None:
+    """Enqueue a byte range from matching contiguous expert tensors."""
+    (err,) = cudart.cudaMemcpyAsync(dst, src, size, _D2D, stream)
+    if int(err) != 0:
+        raise RuntimeError(f"EPLB cudaMemcpyAsync failed: {err}")
+
+
 class SymmMemEplbCommunicator(EplbCommunicator):
     """Push expert rows into peers' receive buffers over symmetric memory.
 
@@ -860,6 +874,7 @@ class SymmMemEplbCommunicator(EplbCommunicator):
             for rank in range(ep_group.size())
         ]
         self._buffer = as_layer(buffer)
+        self.supports_packed = False
 
         self._stream = None
         self._group_coordinator = group_coordinator
@@ -912,6 +927,59 @@ class SymmMemEplbCommunicator(EplbCommunicator):
                     peer[row].copy_(src, non_blocking=True)
             self._barrier()  # Every push has landed in its receiver's buffer.
         self._sends.clear()
+
+    @torch.inference_mode(False)
+    def prepare_packed(self, expert_weights: Sequence[Sequence[torch.Tensor]]) -> None:
+        """Enable packed transfers only if all ranks can use the same row layout."""
+        valid = all(
+            len(layer) == len(self._buffer)
+            and all(
+                w.is_cuda
+                and w.is_contiguous()
+                and w.device == b.device
+                and w.shape == b.shape
+                and w.dtype == b.dtype
+                for w, b in zip(layer, self._buffer)
+            )
+            for layer in expert_weights
+        )
+        invalid = torch.tensor([not valid], dtype=torch.int32, device="cpu")
+        self._group_coordinator.cpu_all_reduce_(invalid)
+        self.supports_packed = not invalid.item()
+        if not self.supports_packed:
+            return
+
+        slots = self._buffer[0].shape[0]
+        self.packed_indices = torch.empty(
+            2 * slots, dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
+        )
+        self.row_bytes = [t.nbytes // slots for t in self._buffer]
+        self._peer_ptrs = [[t.data_ptr() for t in peer] for peer in self._peer_buffers]
+        self.scatter: list[Callable | None] = [None] * len(self._buffer)
+        if has_cutedsl() and current_platform.has_device_capability(90):
+            from ._packed_scatter import compile_scatter
+
+            for i, width in enumerate(self.row_bytes):
+                if width % 4096 == 0 and all(
+                    layer[i].data_ptr() % 16 == 0 for layer in expert_weights
+                ):
+                    self.scatter[i] = compile_scatter(slots, width // 4)
+
+    def push_packed(
+        self,
+        sends: list[tuple[int, int, int, int]],
+        pointers: dict[int, list[int]],
+    ) -> None:
+        """Land local cycles and peer rows before any rank starts its commit."""
+        with device_stream(self._stream):
+            self._barrier()
+            stream = torch.cuda.current_stream().cuda_stream
+            for layer, src, peer, row in sends:
+                for d, s, n in zip(
+                    self._peer_ptrs[peer], pointers[layer], self.row_bytes
+                ):
+                    ce_copy_d2d(d + row * n, s + src * n, n, stream)
+            self._barrier()
 
     def _barrier(self) -> None:
         with gpu_sync_allowed():

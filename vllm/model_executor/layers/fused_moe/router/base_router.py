@@ -14,7 +14,13 @@ from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.import_utils import has_cutedsl
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+
+if current_platform.is_cuda() and has_cutedsl():
+    from .eplb_cute import map_and_record as _CUTE_MAP_AND_RECORD
+else:
+    _CUTE_MAP_AND_RECORD = None
 
 if current_platform.is_cuda_alike() or current_platform.is_xpu():
 
@@ -125,6 +131,24 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
         )
         map_slots = l2p.shape[1]
         if map_slots == 1:
+            if (
+                _CUTE_MAP_AND_RECORD is not None
+                and topk_ids.is_cuda
+                and topk_ids.dtype == torch.int32
+                and topk_ids.ndim == 2
+                and num_active_experts in (6, 8)
+                and l2p.shape[0] in (256, 384)
+                and expert_load_view.shape[0] == l2p.shape[0]
+            ):
+                _CUTE_MAP_AND_RECORD(
+                    topk_ids_in,
+                    l2p,
+                    out_flat,
+                    expert_load_view,
+                    record_enabled,
+                    num_unpadded_tokens,
+                )
+                return out_flat.view_as(topk_ids)
             _eplb_k0_map_and_record_i32_kernel[(triton.cdiv(numel, 1024),)](
                 topk_ids_in,
                 l2p,
