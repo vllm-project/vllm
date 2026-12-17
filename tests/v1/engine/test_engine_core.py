@@ -3,7 +3,6 @@
 
 import copy
 import gc
-import queue
 import time
 import uuid
 from collections import deque
@@ -53,7 +52,6 @@ from vllm.v1.fault_tolerance.engine_core_sentinel import (
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import Request, RequestStatus
 
 from ...utils import create_new_process_for_each_test, multi_gpu_test
 
@@ -940,14 +938,18 @@ def _pausable_engine_core_proc() -> tuple[EngineCoreProc, MagicMock]:
         pytest.param("abort", False, "new", False, id="sleep-or-elastic-ep"),
         pytest.param("abort", True, "cleanup", False, id="kv-cleanup-marker"),
         pytest.param("abort", True, "session", False, id="open-session-input"),
+        pytest.param("shutdown", False, "new", True, id="shutdown"),
+        pytest.param("shutdown", False, "pd", True, id="shutdown-pd-request"),
+        pytest.param("shutdown", False, "cleanup", False, id="shutdown-kv-cleanup"),
+        pytest.param("shutdown", False, "session", False, id="shutdown-open-session"),
     ],
 )
-def test_pause_generation_rejects_new_requests(mode, user_pause, kind, rejected):
+def test_pause_or_shutdown_rejects_new_requests(mode, user_pause, kind, rejected):
     """`pause_generation` rejects new requests with a retryable error until
     resume, even across a later internal pause; `keep` and internal pauses
-    (sleep, elastic EP) queue them. KV cleanup markers and inputs to an open
-    streaming session are not new work, and a rejected P/D request still reaches
-    the connector as a cleanup marker."""
+    (sleep, elastic EP) queue them. A draining engine rejects them too. KV
+    cleanup markers and inputs to an open streaming session are not new work,
+    and a rejected P/D request still reaches the connector as a cleanup marker."""
     core, scheduler = _pausable_engine_core_proc()
     core.shutdown_state = EngineShutdownState.RUNNING
     core.reject_new_requests = False
@@ -961,10 +963,15 @@ def test_pause_generation_rejects_new_requests(mode, user_pause, kind, rejected)
         kv_transfer_params={"do_remote_prefill": True} if kind == "pd" else None,
     )
 
-    pause = core.pause_generation if user_pause else core.pause_scheduler
-    pause(mode=mode, clear_cache=False)
-    # An internal pause on top (e.g. sleep) leaves the policy alone.
-    core.pause_scheduler(mode="abort", clear_cache=False)
+    if mode == "shutdown":
+        code = "engine_shutting_down"
+        core.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+    else:
+        code = "engine_paused"
+        pause = core.pause_generation if user_pause else core.pause_scheduler
+        pause(mode=mode, clear_cache=False)
+        # An internal pause on top (e.g. sleep) leaves the policy alone.
+        core.pause_scheduler(mode="abort", clear_cache=False)
     core._handle_client_request(EngineCoreRequestType.ADD, (request, 0))
 
     if rejected:
@@ -972,7 +979,7 @@ def test_pause_generation_rejects_new_requests(mode, user_pause, kind, rejected)
             call.args for call in core._send_finish_outputs_to_client.call_args_list
         ]
         assert (req_ids, client_index, reason) == (["r"], 1, FinishReason.ERROR)
-        assert error.code == "engine_paused" and error.retryable
+        assert error.code == code and error.retryable
     else:
         core._send_finish_outputs_to_client.assert_not_called()
     if rejected and kind != "pd":
@@ -981,44 +988,12 @@ def test_pause_generation_rejects_new_requests(mode, user_pause, kind, rejected)
         assert request.abort_immediately == (kind in ("cleanup", "pd"))
         core.add_request.assert_called_once()
 
+    if mode == "shutdown":
+        return
     core.resume_scheduler()
     core.add_request.reset_mock()
     core._handle_client_request(EngineCoreRequestType.ADD, (request, 0))
     core.add_request.assert_called_once_with(request, 0)
-
-
-@pytest.mark.parametrize("kv_transfer_params", [None, {"do_remote_prefill": True}])
-def test_shutdown_rejects_new_requests(kv_transfer_params):
-    """A draining engine rejects new requests with a retryable error, and a
-    rejected P/D request still reaches the scheduler, already aborted, so that
-    the connector frees the remote blocks."""
-    core, scheduler = _pausable_engine_core_proc()
-    core.shutdown_state = EngineShutdownState.SHUTTING_DOWN
-    core.output_queue = queue.Queue()
-    request = Request(
-        request_id="r",
-        client_index=1,
-        prompt_token_ids=[0],
-        sampling_params=SamplingParams(
-            max_tokens=1, extra_args={"kv_transfer_params": kv_transfer_params}
-        ),
-        pooling_params=None,
-    )
-
-    core._handle_client_request(EngineCoreRequestType.ADD, (request, 0))
-
-    client_index, outputs = core.output_queue.get_nowait()
-    [output] = outputs.outputs
-    assert (client_index, output.request_id) == (1, "r")
-    assert output.finish_reason == FinishReason.ERROR
-    assert output.error.code == "engine_shutting_down" and output.error.retryable
-    if kv_transfer_params:
-        scheduler.add_request.assert_called_once_with(request)
-        scheduler.finish_requests.assert_called_once_with(
-            ["r"], RequestStatus.FINISHED_ABORTED
-        )
-    else:
-        scheduler.add_request.assert_not_called()
 
 
 @pytest.mark.parametrize(
