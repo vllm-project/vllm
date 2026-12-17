@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import logging
 import math
 
 import pytest
@@ -156,13 +157,14 @@ def test_qwen3_vl_full_decode_graph_matches_eager(
             cudagraph_metrics=not enforce_eager,
             compilation_config={
                 "cudagraph_mode": "FULL_DECODE_ONLY",
-                "cudagraph_capture_sizes": [1, 2],
+                "decode_cudagraph_capture_request_sizes": [1, 2],
             },
             limit_mm_per_prompt={"image": 1, "video": 0},
             enable_prefix_caching=False,
         ) as model:
             config = model.llm.llm_engine.vllm_config.compilation_config
             assert config.cudagraph_mode.has_full_cudagraphs() is not enforce_eager
+            caplog_vllm.set_level(logging.DEBUG, logger="vllm.compilation.cuda_graph")
             caplog_vllm.clear()
             outputs.append(model.generate_w_logprobs(prompts, params, images=images))
             if not enforce_eager:
@@ -178,6 +180,53 @@ def test_qwen3_vl_full_decode_graph_matches_eager(
         name_0="eager",
         name_1="full decode graph",
     )
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Breakable graphs require CUDA or ROCm"
+)
+def test_qwen3_vl_image_step_in_breakable_cudagraph_does_not_leak(
+    vllm_runner, image_assets, monkeypatch, caplog_vllm
+) -> None:
+    """Replaying an image prefill must not change the next text request."""
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
+    text_prompt = qwen3_vl_chat_template("Name the three primary colors.")
+    image_prompt = qwen3_vl_chat_template(
+        "<|vision_start|><|image_pad|><|vision_end|>", "What is in the image?"
+    )
+    # Keep the image prefill within the 128-token graph.
+    image = image_assets[0].pil_image.resize((224, 224))
+    params = SamplingParams(temperature=0.0, max_tokens=16, logprobs=5)
+
+    with vllm_runner(
+        MODEL,
+        dtype="bfloat16",
+        max_model_len=4096,
+        limit_mm_per_prompt={"image": 1, "video": 0},
+        enable_prefix_caching=False,
+        disable_log_stats=False,
+        cudagraph_metrics=True,
+        compilation_config={
+            "cudagraph_mode": "FULL_AND_PIECEWISE",
+            "prefill_cudagraph_capture_token_sizes": [128],
+            "decode_cudagraph_capture_request_sizes": [4],
+        },
+    ) as model:
+        engine = model.llm.llm_engine
+        assert engine.vllm_config.compilation_config.use_breakable_cudagraph
+        before = model.llm.generate(text_prompt, params)[0].outputs[0]
+        engine.do_log_stats()
+        caplog_vllm.clear()
+        image_inputs = model.get_inputs([image_prompt], images=[image])
+        model.llm.generate(image_inputs, params)
+        engine.do_log_stats()
+        assert re.search(
+            r"(?m)^\|\s+PIECEWISE\s+\|\s+prefill\s+\|", caplog_vllm.text
+        ), "Expected the image prefill to replay a breakable graph"
+        after = model.llm.generate(text_prompt, params)[0].outputs[0]
+
+    assert max_logprob_gap(before, after) < MAX_LOGPROB_GAP
 
 
 @torch.inference_mode()
