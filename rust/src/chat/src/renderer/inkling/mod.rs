@@ -15,7 +15,9 @@ use super::{
 use crate::EffortValue;
 use crate::error::{Error, Result};
 use crate::reasoning::ReasoningControl;
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool};
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantToolCall};
 
 /// Config `model_type` of Inkling2 checkpoints.
@@ -268,10 +270,11 @@ impl InklingChatRenderer {
     fn write_chat_content(
         &self,
         out: &mut Vec<u32>,
+        tool_context: &ResolvedToolContext,
         role_token_id: u32,
         content: &ChatContent,
     ) -> Result<()> {
-        match content {
+        match content.tool_references_as_schema_lines(tool_context).as_ref() {
             ChatContent::Text(text) => {
                 if !text.is_empty() {
                     self.write_text_block(out, role_token_id, None, text)?;
@@ -309,7 +312,7 @@ impl InklingChatRenderer {
                 Err(Error::UnsupportedMultimodalContent("video_url"))
             }
             ChatContentPart::ToolReference { .. } => {
-                Err(Error::UnsupportedContentPart("tool_reference"))
+                unreachable!("tool references are written as schema lines")
             }
         }
     }
@@ -359,13 +362,15 @@ impl InklingChatRenderer {
     fn write_tool_response(
         &self,
         out: &mut Vec<u32>,
+        tool_context: &ResolvedToolContext,
         content: &ChatContent,
         tool_call_id: &str,
         tool_call_id_to_name: &HashMap<String, String>,
     ) -> Result<()> {
         let role_token_id = self.special.message_tool;
         let tool_name = tool_call_id_to_name.get(tool_call_id).map(String::as_str).unwrap_or("");
-        let parts = match content {
+        let content = content.tool_references_as_schema_lines(tool_context);
+        let parts = match content.as_ref() {
             ChatContent::Text(text) => {
                 return self.write_text_block(out, role_token_id, Some(tool_name), text);
             }
@@ -420,13 +425,14 @@ impl ChatRenderer for InklingChatRenderer {
         }
 
         let mut out = Vec::new();
+        let tool_context = &request.tool_context;
         let mut tool_call_id_to_name = HashMap::new();
         let reasoning = resolve_reasoning(ReasoningControl::resolve(
             request,
             &self.default_template_kwargs,
         )?)?;
         let effective_template_kwargs = reasoning.template_kwargs(request);
-        self.write_tool_declarations(&mut out, request.tools())?;
+        self.write_tool_declarations(&mut out, request.listed_tools())?;
         let mut reasoning_effort = if reasoning.is_enabled() {
             reasoning.effort().and_then(EffortValue::as_f64)
         } else {
@@ -444,13 +450,28 @@ impl ChatRenderer for InklingChatRenderer {
 
             match message {
                 ChatMessage::System { content } => {
-                    self.write_chat_content(&mut out, self.special.message_system, content)?;
+                    self.write_chat_content(
+                        &mut out,
+                        tool_context,
+                        self.special.message_system,
+                        content,
+                    )?;
                 }
                 ChatMessage::Developer { content, .. } => {
-                    self.write_chat_content(&mut out, self.special.message_system, content)?;
+                    self.write_chat_content(
+                        &mut out,
+                        tool_context,
+                        self.special.message_system,
+                        content,
+                    )?;
                 }
                 ChatMessage::User { content } => {
-                    self.write_chat_content(&mut out, self.special.message_user, content)?;
+                    self.write_chat_content(
+                        &mut out,
+                        tool_context,
+                        self.special.message_user,
+                        content,
+                    )?;
                 }
                 ChatMessage::Assistant { content } => {
                     self.write_assistant_content(&mut out, content, &mut tool_call_id_to_name)?;
@@ -458,9 +479,11 @@ impl ChatRenderer for InklingChatRenderer {
                 ChatMessage::ToolResponse {
                     content,
                     tool_call_id,
+                    ..
                 } => {
                     self.write_tool_response(
                         &mut out,
+                        tool_context,
                         content,
                         tool_call_id,
                         &tool_call_id_to_name,

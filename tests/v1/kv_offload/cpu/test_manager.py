@@ -216,6 +216,34 @@ def test_on_step_end_reports_the_stored_events_and_stats():
     assert manager.on_step_end(StepEndContext()).events == []
 
 
+def test_on_step_end_quarantines_a_fatal_store():
+    manager = make_cpu_manager(num_chunks=4)
+    stored = to_keys([1])
+    manager.prepare_store(stored, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    stored_chunk_id = manager._policy.get(stored[0]).chunk_id
+
+    manager.on_step_end(
+        StepEndContext(
+            [
+                CompletedTransfer(
+                    stored,
+                    _EMPTY_REQ_CTX,
+                    trigger=StoreTrigger.ON_COMPUTE,
+                    success=False,
+                    fatal=True,
+                )
+            ]
+        )
+    )
+
+    # The failed write left the index but its chunk stays out of the pool.
+    assert manager.lookup(stored[0], _EMPTY_REQ_CTX) is LookupResult.MISS
+    assert stored_chunk_id in manager._quarantined_chunk_ids
+    assert stored_chunk_id not in manager._free_list
+    with pytest.raises(AssertionError, match="quarantined chunks"):
+        manager.reset_cache()
+
+
 def test_on_step_end_completes_loads_and_failed_stores():
     manager = make_cpu_manager(num_chunks=4)
     loaded, failed = to_keys([1]), to_keys([2])
@@ -357,6 +385,67 @@ def test_drain_store_does_not_evict_the_requests_own_prefix():
     assert output is not None
     assert output.evicted_keys == to_keys([1])
     assert manager.lookup(to_key(1), ctx) is LookupResult.MISS
+
+
+@pytest.mark.parametrize("reused_by", ["prepare_load", "prepare_store"])
+def test_drain_store_does_not_evict_the_requests_reused_prefix(reused_by: str):
+    """A drained request's prefix may be chunks it reused from the cache, by
+    loading them or by offering chunks another request stored, as well as
+    chunks it stored. The drain keeps both, but not another request's reused
+    chunk, and retries what does not fit."""
+    manager = make_cpu_manager(num_chunks=5, cache_policy="lru")
+    for req_id, stored in (("writer", [1, 2]), ("other", [9])):
+        writer = make_req_context(req_id)
+        manager.prepare_store(to_keys(stored), writer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store(to_keys(stored), writer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.on_request_finished(writer)
+    # A live request reuses chunk 9; that does not protect it from this drain.
+    reader = make_req_context("reader")
+    manager.prepare_load(to_keys([9]), reader)
+    manager.complete_load(to_keys([9]), reader)
+
+    # The request reuses chunks 1 and 2, then stores chunk 3 itself.
+    ctx = make_req_context("drain")
+    if reused_by == "prepare_load":
+        manager.prepare_load(to_keys([1, 2]), ctx)
+        manager.complete_load(to_keys([1, 2]), ctx)
+    else:
+        output = manager.prepare_store(
+            to_keys([1, 2]), ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert output is not None
+        assert output.keys_to_store == []
+    manager.prepare_store(to_keys([3]), ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(to_keys([3]), ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    # One chunk is free and four are evictable, but only chunk 9 is not the
+    # request's prefix, so two of the three offered chunks fit.
+    output = manager.prepare_store(
+        to_keys([4, 5, 6]), ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+    )
+    assert output is not None
+    assert output.keys_to_store == to_keys([4, 5])
+    assert output.keys_to_retry == to_keys([6])
+    assert output.evicted_keys == to_keys([9])
+    manager.complete_store(to_keys([4, 5]), ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    # Nothing is free and every evictable chunk is the request's prefix.
+    output = manager.prepare_store(
+        to_keys([6]), ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+    )
+    assert output is not None
+    assert output.keys_to_store == []
+    assert output.keys_to_retry == to_keys([6])
+    assert output.evicted_keys == []
+    for key in to_keys([1, 2, 3, 4, 5]):
+        assert manager.lookup(key, ctx) is LookupResult.HIT
+
+    # Outside a drain the same store may evict the reused prefix.
+    output = manager.prepare_store(to_keys([6]), ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert output is not None
+    assert output.keys_to_store == to_keys([6])
+    assert output.evicted_keys == to_keys([2])
+    assert manager.lookup(to_key(2), ctx) is LookupResult.MISS
 
 
 def test_commit_hits_refuses_a_missing_key_and_reports_host():
