@@ -744,6 +744,8 @@ def test_dcp_scales_uniform_type_group_alongside_mamba(spec_kind, expected):
         ),
         (make_kv_cache_group(["layer"], _MAMBA_SPEC), 1),
         (_swa_group(["layer"], _full_attention_spec()), 8),
+        (_swa_group(["layer"], _full_attention_spec(), sliding_window=129), 8),
+        (_swa_group(["layer"], _full_attention_spec(), sliding_window=1), 1),
         (
             make_kv_cache_group_from_specs(
                 {
