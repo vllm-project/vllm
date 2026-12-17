@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+pub use vllm_block_hash::PrefixHashConfig;
 
-pub use crate::prompt_block_hasher::PrefixHashConfig;
 use crate::protocol::dtype::ModelDtype;
 
 /// Decoded engine startup-handshake payload sent on the handshake socket.

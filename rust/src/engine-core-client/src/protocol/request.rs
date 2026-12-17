@@ -7,9 +7,9 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_default::DefaultFromSerde;
 use serde_tuple::{Deserialize_tuple, Serialize_tuple};
+pub use vllm_block_hash::BlockHash;
+use vllm_block_hash::{HashRequest, LoraKey};
 
-pub use crate::prompt_block_hasher::BlockHash;
-use crate::prompt_block_hasher::{HashRequest, LoraKey};
 use crate::protocol::kv_hints::KvHintsEnvelope;
 use crate::protocol::multimodal::MmFeatures;
 use crate::protocol::sampling::EngineCoreSamplingParams;
