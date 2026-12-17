@@ -24,6 +24,10 @@ so one all-reduce yields whole rows for the per-expert norm; and the
   online MXFP8): only with `kernel_config.amd_kernels.ergo_ffn_packed_weights`.
 - `shared_overlap`: under `moe_experts`, the shared expert's GEMMs on the aux
   stream beside the routing and the experts.
+- `tp_stage1`: under TP-sharded experts, stage 1 of the MXFP8 prefill chain on
+  MXFP8 rows, with the GEMM1 epilogue writing the MXFP8 intermediate
+  (`moe.relu2_gemm1_mxfp8`), in place of AITER's BF16-activation stage 1 and
+  the separate quant.
 
 Every route serves the rows its entry accepts; anything else runs the stock
 path. `amd_kernels` imports are lazy.
@@ -55,6 +59,7 @@ ROUTES = AmdKernelsRoutes(
         "shared_ffn",
         "dense_ffn",
         "shared_overlap",
+        "tp_stage1",
     ),
     needs={"moe_router": ("moe_experts",), "shared_overlap": ("moe_experts",)},
 )
@@ -177,6 +182,50 @@ def relu2_topk_sort(
         expert_mask=expert_mask,
         accumulate=False,
     )[:4]
+
+
+def tp_stage1_blocker(
+    w1: torch.Tensor, w1_scale: torch.Tensor, rows: int, top_k: int
+) -> str | None:
+    """Why route `tp_stage1` can't serve a call of `rows` tokens on this
+    layer's TP-sharded experts, or None: `amd_kernels`'
+    `relu2_gemm1_mxfp8_blocker`, from metadata."""
+    try:
+        from amd_kernels.moe import relu2_gemm1_mxfp8_blocker
+    except ImportError:
+        return "amd_kernels has no relu2_gemm1_mxfp8"
+    hidden = 2 * w1.shape[-1]
+
+    def meta(*shape: int, dtype: torch.dtype) -> torch.Tensor:
+        return torch.empty(shape, dtype=dtype, device="meta")
+
+    return relu2_gemm1_mxfp8_blocker(
+        meta(rows, hidden, dtype=torch.float8_e4m3fn),
+        meta(rows, hidden // 32, dtype=torch.uint8),
+        w1,
+        w1_scale,
+        meta(rows, top_k, dtype=torch.int32),
+    )
+
+
+def relu2_tp_stage1_mxfp8(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w1_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Route `tp_stage1`: the MXFP8 ReLU² stage-1 rows of every route over this
+    rank's columns of `w1`, as `[routes, columns]` e4m3 codes and `[routes,
+    columns / 32]` e8m0 (uint8, row-major): the bf16 rows quantized to MXFP8,
+    then `amd_kernels`' `relu2_gemm1_mxfp8`."""
+    from aiter import dtypes
+    from aiter.ops.quant import per_1x32_mx_quant_hip
+    from amd_kernels.moe import relu2_gemm1_mxfp8
+
+    xq, xs = per_1x32_mx_quant_hip(
+        hidden_states, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0, shuffle=False
+    )
+    return relu2_gemm1_mxfp8(xq, xs.view(torch.uint8), w1, w1_scale, topk_ids)
 
 
 def relu2_mxfp4_stage1(

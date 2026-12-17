@@ -102,7 +102,11 @@ def on_gfx950() -> bool:
 
 
 def engine_config(
-    tp: int, quant: dict | None = None, ep: bool = True, max_tokens: int | None = None
+    tp: int,
+    quant: dict | None = None,
+    ep: bool = True,
+    max_tokens: int | None = None,
+    routes: tuple[str, ...] = (),
 ):
     from vllm.engine.arg_utils import EngineArgs
 
@@ -121,10 +125,19 @@ def engine_config(
         quantization_config=quant,
         max_num_batched_tokens=max_tokens,
     ).create_engine_config()
-    # The reference is vLLM's stock modules on their own weight layout: no
-    # `amd_kernels` route repacks the weights the stock layer reads.
-    vc.kernel_config.amd_kernels.enabled = False
+    # The reference is vLLM's stock modules on their own weight layout: of the
+    # `amd_kernels` routes only `routes` run, ones that read that layout as is.
+    akr = vc.kernel_config.amd_kernels
+    akr.enabled = bool(routes)
+    akr.disabled_routes = [r for r in _ergo_routes() if r not in routes]
     return vc
+
+
+def _ergo_routes() -> list[str]:
+    from vllm.models.ergo.amd import akr_attention, akr_glue, akr_spec
+    from vllm.models.ergo.amd.ops import moe
+
+    return [r for m in (akr_attention, akr_glue, akr_spec, moe) for r in m.ROUTES.names]
 
 
 def make_mono(vc, model, widths):
@@ -189,20 +202,26 @@ def _fill(name: str, t: torch.Tensor, rank: int, ep: bool = True) -> None:
 
 
 def build_model(
-    tp: int, rank: int, device, ep: bool = True, max_tokens: int | None = None
+    tp: int,
+    rank: int,
+    device,
+    ep: bool = True,
+    max_tokens: int | None = None,
+    routes: tuple[str, ...] = (),
 ):
     """(vllm config, `ErgoModel`, every MoE layer's MXFP4 experts as loaded:
     layer -> (w13, w13 scale, w2, w2 scale), `[experts, N, K / 2]` and
     `[experts, N, K / 32]` uint8) on this rank: with `ep` its whole experts,
     else its rows of every expert (w13 `r I / tp ..`, w2 `r H / tp ..`). Its
     attention computes nothing (`stand_in_attention`). `max_tokens`: the
-    scheduler's batched-token cap, vLLM's default if None."""
+    scheduler's batched-token cap, vLLM's default if None; `routes`: the
+    `amd_kernels` routes on (`engine_config`)."""
     from vllm.config import set_current_vllm_config
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
     from vllm.models.ergo.amd.model import ErgoModel
     from vllm.utils.torch_utils import set_default_torch_dtype
 
-    vc = engine_config(tp, ep=ep, max_tokens=max_tokens)
+    vc = engine_config(tp, ep=ep, max_tokens=max_tokens, routes=routes)
     with set_current_vllm_config(vc), set_default_torch_dtype(BF16), device:
         model = ErgoModel(vllm_config=vc, prefix="model")
     for name, p in model.named_parameters():

@@ -13,7 +13,9 @@ them.
   in MXFP8 where the layer gathers it so, each route's bf16 row, each pick's
   bf16 normed row; plus the shared expert, its ReLU² rows gathered as the
   routed intermediate is, its down projection whole along K rounded once,
-  normed with its scale and added as the FFN boundary would. At row counts on
+  normed with its scale and added as the FFN boundary would; also with the
+  `tp_stage1` route on, whose MXFP8 intermediate comes from the MXFP8 hidden
+  rows, straight from fp32. At row counts on
   and around each branch's threshold: a bf16 or an MXFP8 intermediate,
   gathered by RCCL or on the copy engines in even and uneven token chunks (one
   exchange after another), and a last-dim or a dim-0 gather of the routed
@@ -24,6 +26,8 @@ them.
   aside for that.
 """
 
+import functools
+
 import pytest
 import ray
 import torch
@@ -32,7 +36,9 @@ from tests.models.common.specialized_decode.reference import bf16_rne, dequant_m
 from tests.models.ergo.amd import mono_reference as M
 from tests.utils import multi_process_parallel
 from vllm.models.ergo.amd.mono import layout as L
+from vllm.models.ergo.amd.ops.moe import tp_stage1_blocker
 from vllm.models.ergo.amd.tp_experts import (
+    CE_CHUNKS,
     CE_MIN_TOKENS,
     GATHER_DIM0_MIN_TOKENS,
     MXFP8_MIN_ROUTES,
@@ -65,21 +71,22 @@ def _gather_last(t: torch.Tensor) -> torch.Tensor:
     return torch.cat(out.unbind(0), dim=-1)
 
 
-def _reference(x, moe, experts, tp: int, rank: int, mxfp8: bool):
+def _reference(x, moe, experts, tp: int, rank: int, mxfp8: bool, a8: bool = False):
     """(the routed output bf16 `[S, H]`, the rows clear of a routing tie)
-    from every rank's rows of the experts `experts` (as loaded)."""
+    from every rank's rows of the experts `experts` (as loaded); `a8`: stage
+    1 on the MXFP8 hidden rows, its ReLU² rows not rounded to bf16."""
     from vllm.distributed import get_tp_group
 
     w13, w13s, w2, w2s = experts
     ids, weights, clear = M.route(x, moe)
     s, k = ids.shape
-    xs = x.to(F64)
+    xs = M.dequant_mxfp8(*M.mxfp8(x.float())).to(F64) if a8 else x.to(F64)
     h = torch.zeros(s, k, L.INTER // tp, dtype=F64, device=x.device)
     for e in ids.unique().tolist():
         t, j = (ids == e).nonzero(as_tuple=True)
-        h[t, j] = bf16_rne(
-            torch.relu(xs[t] @ dequant_mxfp4(w13[e], w13s[e]).T).square()
-        )
+        h[t, j] = torch.relu(xs[t] @ dequant_mxfp4(w13[e], w13s[e]).T).square()
+    if not a8:
+        h = bf16_rne(h)
     h = _gather_last(h)
     if mxfp8:
         h = M.dequant_mxfp8(*M.mxfp8(h.view(s * k, -1))).view(s, k, -1)
@@ -153,40 +160,60 @@ def _check_loader(tp: int, rank: int, device) -> None:
     assert torch.equal(down.data, full[rank * h // tp : (rank + 1) * h // tp])
 
 
-def _check_layer(tp: int, rank: int, device) -> None:
+def _check_layer(tp: int, rank: int, device, tp_stage1: bool = False) -> None:
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
     from vllm.models.ergo.amd.tp_experts import HsplitExperts
 
     # batched tokens up to the largest step, so every step from CE_MIN_TOKENS
     # rows takes the copy engines
-    vc, model, experts = M.build_model(tp, rank, device, ep=False, max_tokens=ROWS[-1])
+    routes = ("tp_stage1",) if tp_stage1 else ()
+    vc, model, experts = M.build_model(
+        tp, rank, device, ep=False, max_tokens=ROWS[-1], routes=routes
+    )
     i = M.MOE_LAYERS[0]
     moe = model.layers[i].feed_forward
     fused = moe.experts.routed_experts.quant_method.moe_kernel.fused_experts
     assert isinstance(fused.hsplit_experts, HsplitExperts)
+    assert fused.hsplit_experts.mxfp8_stage1 == tp_stage1
+    w1 = moe.experts.routed_experts.w13_weight
+    w1_scale = fused.quant_config.w1_scale
     # the copy engines serve the CE_MIN_TOKENS rows (MXFP8 activations)
     assert moe.mxfp8_activations and moe.ce_gathers is not None
     exchanges = moe.ce_gathers[0].exchanges
-    failures = []
-    for s in ROWS:
+    # with the route on, the rows of an MXFP8 intermediate only (the others
+    # never reach it); and at least one step it serves
+    rows = [s for s in ROWS if not tp_stage1 or s * L.TOPK >= MXFP8_MIN_ROUTES]
+    failures, served_steps = [], 0
+    for s in rows:
         g = torch.Generator(device=device).manual_seed(s)  # alike on every rank
         x = torch.randn(s, L.HIDDEN, generator=g, device=device).to(M.BF16)
         with set_current_vllm_config(vc), set_forward_context(None, vc):
             out, shared = moe(x)
         assert shared is None
         mxfp8 = moe.mxfp8_activations and s * L.TOPK >= MXFP8_MIN_ROUTES
-        want, clear = _reference(x, moe, experts[i], tp, rank, mxfp8)
+        # the route serves a call (the step, or each copy-engine chunk) whose
+        # rows its entry accepts
+        calls = [s] if s < CE_MIN_TOKENS else [s // CE_CHUNKS, s - s // CE_CHUNKS]
+        served = {
+            tp_stage1_blocker(w1, w1_scale, rows, L.TOPK) is None for rows in calls
+        }
+        assert len(served) == 1, (s, calls)
+        a8 = mxfp8 and tp_stage1 and served.pop()
+        served_steps += a8
+        want, clear = _reference(x, moe, experts[i], tp, rank, mxfp8, a8)
         want = _folded_reference(want, x, moe, mxfp8)
         assert M.same_on_every_rank(out), s
         c, r = M.cos(out[clear], want[clear]), M.rel(out[clear], want[clear])
         if int((~clear).sum()) > max(1, s // 4) or not (c >= BOUND[0] and r < BOUND[1]):
             failures.append((s, int((~clear).sum()), c, r))
     assert not failures, failures
+    assert served_steps > 0 or not tp_stage1
     assert moe.ce_gathers[0].exchanges - exchanges == sum(
-        s >= CE_MIN_TOKENS for s in ROWS
+        s >= CE_MIN_TOKENS for s in rows
     )
-    _check_graph(vc, moe, experts[i], tp, rank, device)
+    if not tp_stage1:
+        _check_graph(vc, moe, experts[i], tp, rank, device)
 
 
 def _check_graph(vc, moe, experts, tp: int, rank: int, device) -> None:
@@ -232,8 +259,15 @@ def _remote(tp: int, *checks):
 
 
 @pytest.mark.skipif(not M.on_gfx950(), reason="AITER's MXFP4 experts on gfx950")
+@pytest.mark.parametrize("tp_stage1", [False, True])
 @pytest.mark.parametrize("tp", L.SUPPORTED_TPS)
-def test_tp_experts_match_the_reference(monkeypatch: pytest.MonkeyPatch, tp: int):
+def test_tp_experts_match_the_reference(
+    monkeypatch: pytest.MonkeyPatch, tp: int, tp_stage1: bool
+):
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
-    multi_process_parallel(monkeypatch, tp, 1, _remote(tp, _check_loader, _check_layer))
+    if tp_stage1:
+        pytest.importorskip("amd_kernels")
+    layer = functools.partial(_check_layer, tp_stage1=tp_stage1)
+    checks = (layer,) if tp_stage1 else (_check_loader, layer)
+    multi_process_parallel(monkeypatch, tp, 1, _remote(tp, *checks))

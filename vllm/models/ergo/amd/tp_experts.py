@@ -23,6 +23,7 @@ import torch
 
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
+from vllm.model_executor.amd_kernels_routes import covered
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
@@ -35,10 +36,13 @@ from vllm.model_executor.utils import copy_weight_
 from vllm.triton_utils import tl, triton
 
 from .ops.moe import (
+    ROUTES,
     relu2_mxfp4_stage1,
     relu2_mxfp4_stage2,
     relu2_route_sort,
     relu2_topk_sort,
+    relu2_tp_stage1_mxfp8,
+    tp_stage1_blocker,
 )
 
 if TYPE_CHECKING:
@@ -350,6 +354,10 @@ class HsplitExperts:
         self._w1_like = like.expand(num_experts, 1, hidden_slice // 2)
         # unit route weights for the sorts, made before any graph capture
         self._ones = _ones(moe.max_tokens, moe.top_k, routed.w2_weight.device)
+        # amd_kernels route `tp_stage1`: the MXFP8 chain's stage 1 reads the
+        # hidden rows in MXFP8 and writes the intermediate's codes directly,
+        # on the calls its entry serves (`_stage1_mxfp8`)
+        self.mxfp8_stage1 = mxfp8 and ROUTES.on("tp_stage1")
 
     def take_shared(self, act: torch.Tensor) -> None:
         """This step's shared intermediate `act` (`[tokens, I_shared / tp]`):
@@ -419,6 +427,18 @@ class HsplitExperts:
             self.experts.quant_config.w2_scale, srt, block_m,
         )  # fmt: skip
 
+    def _stage1_mxfp8(self, x, topk_ids, ones) -> tuple[torch.Tensor, torch.Tensor]:
+        """The MXFP8 chain's stage-1 rows of this rank's slice as codes and
+        e8m0 (`_quant`'s layout): route `tp_stage1` where it serves the call,
+        else AITER's stage 1 + quant."""
+        w1, w1_scale = self.routed.w13_weight, self.experts.quant_config.w1_scale
+        rows, top_k = topk_ids.shape
+        if self.mxfp8_stage1 and covered(
+            "tp_stage1", tp_stage1_blocker(w1, w1_scale, rows, top_k)
+        ):
+            return relu2_tp_stage1_mxfp8(x, w1, w1_scale, topk_ids)
+        return self._quant(self._stage1(x, topk_ids, ones))
+
     def _quant(self, act) -> tuple[torch.Tensor, torch.Tensor]:
         """MXFP8 codes and e8m0 scales of `act`'s rows, unswizzled. A 32-wide
         block never crosses a rank's slice: every rank's slices are the codes
@@ -443,17 +463,19 @@ class HsplitExperts:
             srt1 = relu2_topk_sort(
                 topk_ids, ones, self.routed.w13_weight, self._w2_like, x.dtype
             )
-        act = self._stage1(x, topk_ids, ones, srt1)
         if mxfp8:
             (codes, sh_codes), (scales, sh_scales) = (
                 self._gather_rows(a, b)
-                for a, b in zip(self._quant(act), self._quant(shared_act))
+                for a, b in zip(
+                    self._stage1_mxfp8(x, topk_ids, ones), self._quant(shared_act)
+                )
             )
             act, act_scale, block_m = codes, scales, MXFP8_BLOCK_M
             shared = self._shared_rows(sh_codes, sh_scales)
         else:
             tp = get_tp_group()
-            act, act_scale, block_m = tp.all_gather(act, dim=-1), None, None
+            act = tp.all_gather(self._stage1(x, topk_ids, ones, srt1), dim=-1)
+            act_scale, block_m = None, None
             shared = self._shared_rows(tp.all_gather(shared_act, dim=-1))
         if srt1 is None:
             srt = relu2_route_sort(
@@ -530,8 +552,11 @@ class HsplitExperts:
         inter_gather.begin()
         out_gather.begin()
         for c, (t0, t1) in enumerate(chunks):
-            act = self._stage1(x[t0:t1], topk_ids[t0:t1], ones[t0:t1])
-            inter_gather.push(c, t0 * top_k, self._quant(act))
+            inter_gather.push(
+                c,
+                t0 * top_k,
+                self._stage1_mxfp8(x[t0:t1], topk_ids[t0:t1], ones[t0:t1]),
+            )
         shared = self._shared_rows(*shared_gather.gather(0, 0, num_tokens))
         w2 = self.routed.w2_weight
         for c, (t0, t1) in enumerate(chunks):
