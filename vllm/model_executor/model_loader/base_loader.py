@@ -99,6 +99,7 @@ class BaseModelLoader(ABC):
             model,
             self.get_all_weights(model_config, model),
             is_checkpoint_format,
+            model_config=model_config,
         )
 
     def create_model(
