@@ -371,6 +371,7 @@ def test_weight_cache_key_tracks_targets(tmp_path):
 
 def test_drafter_lm_head_copy_matches_as_draft_model(use_config, monkeypatch):
     """The quantized lm_head copy a drafter uses, on creation and refresh."""
+    from vllm.model_executor import parameter
     from vllm.model_executor.layers import vocab_parallel_embedding
     from vllm.model_executor.layers.quantization.online import lm_head
     from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -378,6 +379,9 @@ def test_drafter_lm_head_copy_matches_as_draft_model(use_config, monkeypatch):
     )
 
     seen: list = []
+    # The copy's weight is a ModelWeightParameter, which reads the TP group.
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(lm_head, "lm_head_quant_config", lambda q: SimpleNamespace())
     monkeypatch.setattr(
         vocab_parallel_embedding,
