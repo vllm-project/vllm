@@ -108,8 +108,6 @@ class _FakeScheduler(moriio_connector.MoRIIOConnectorScheduler):  # type: ignore
         self.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
         for k, v in attrs.items():
             setattr(self, k, v)
-        if not hasattr(self, "_recompute_last_token"):
-            self._recompute_last_token = getattr(self, "_has_mamba", False)
 
 
 class _FakeConnector(moriio_connector.MoRIIOConnector):  # type: ignore[name-defined]
@@ -1764,6 +1762,7 @@ def _make_register_worker(caches, geoms, *, disable_hma: bool = True):
         is_producer=False,
         dcp_size=1,
         cp_kv_cache_interleave_size=1,
+        sliding_window_reaches=None,
         vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="x")),
             scheduler_config=SimpleNamespace(
@@ -2318,11 +2317,12 @@ def _hit_blocks(block_ids, num_cached):
 def test_hybrid_write_skips_the_local_prefix_hit_of_each_group():
     """P skips D's local prefix hit per group: full attention up to the hit, a
     sliding window up to its hit blocks. The ring buffer is written whole."""
-    sched = _FakeScheduler(_has_mamba=False)
-    sched.kv_cache_config.kv_cache_groups = [
+    sched = _FakeScheduler(_has_mamba=False, blocks_per_sw=[0, 2, 0])
+    sched.kv_cache_config.kv_cache_groups = sched.kv_cache_config.transfer_groups = [
         SimpleNamespace(manager_cls=cls)
         for cls in (FullAttentionManager, SlidingWindowManager, CircularBufferManager)
     ]
+    sched._group_block_sizes = [16, 16, 16]
     # A 16-token window: D's 32-token hit holds window blocks 2-3, and P owns
     # blocks 6-7 at the prompt end.
     window = [0, 0, 20, 21, 0, 0, 26, 27]
@@ -2330,7 +2330,34 @@ def test_hybrid_write_skips_the_local_prefix_hit_of_each_group():
         (_hit_blocks([10, 11, 12, 13], 2), _hit_blocks(window, 2), _hit_blocks([40], 0))
     )
     notified = [[10, 11, 12, 13], window, [40]]
-    assert sched._local_hit_skip_blocks(blocks, notified) == [2, 6, 0]
+    req = SimpleNamespace(num_prompt_tokens=128)
+    assert sched._local_hit_skip_blocks(req, blocks, notified) == [2, 6, 0]
+
+
+def test_hybrid_write_skip_counts_from_the_window_span_start():
+    """A sliding-window group is notified from its prompt span start
+    (_prompt_block_span), so its skip counts from there, not from block 0."""
+    sched = _FakeScheduler(
+        _has_mamba=False,
+        _is_hma_required=True,
+        blocks_per_sw=[0, 4],
+        _group_block_sizes=[16, 16],
+        _group_window_reach=[0, 40],
+        _write_load_backoff=1,
+    )
+    sched.kv_cache_config.kv_cache_groups = sched.kv_cache_config.transfer_groups = [
+        SimpleNamespace(manager_cls=cls)
+        for cls in (FullAttentionManager, SlidingWindowManager)
+    ]
+    # 128-token prompt, D loads 127: the window span starts at
+    # (127 - 40) // 16 = 5. D's prefix cache holds window blocks 5-6.
+    window = [0, 0, 0, 0, 0, 25, 26, 27]
+    full = list(range(10, 18))
+    blocks = KVCacheBlocks((_hit_blocks(full, 3), _hit_blocks(window, 2)))
+    req = SimpleNamespace(num_prompt_tokens=128)
+    notified = list(sched._clamp_to_prompt_blocks(req, blocks.get_block_ids()))
+    assert notified == [full, [25, 26, 27]]
+    assert sched._local_hit_skip_blocks(req, blocks, notified) == [3, 2]
 
 
 def test_mamba_write_skips_the_local_prefix_hit_but_not_the_state():
@@ -2338,7 +2365,8 @@ def test_mamba_write_skips_the_local_prefix_hit_but_not_the_state():
     sched = _FakeScheduler(_has_mamba=True)
     sched.kv_cache_config.transfer_groups = (_attn_group(), _mamba_group())
     blocks = KVCacheBlocks((_hit_blocks([10, 11, 12, 13], 4), _hit_blocks([30], 1)))
-    assert sched._local_hit_skip_blocks(blocks, [[10, 11, 12, 13], [30]]) == [3, 0]
+    req = SimpleNamespace(num_prompt_tokens=64)
+    assert sched._local_hit_skip_blocks(req, blocks, [[10, 11, 12, 13], [30]]) == [3, 0]
 
 
 @pytest.mark.parametrize(
