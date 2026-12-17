@@ -20,7 +20,7 @@ from typing import (
 )
 
 from vllm import envs
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.hashing import xxhash, xxhash_cbor
@@ -1007,6 +1007,108 @@ def resolve_cache_hit_alignment_tokens(
     ):
         return hash_block_size
     return scheduler_block_size
+
+
+def warn_if_mamba_prefill_exceeds_cudagraph_capture(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+    scheduler_block_size: int,
+) -> None:
+    """Warn when hybrid Mamba prefix-caching prefill steps can exceed the
+    configured prefill CUDA graph capture ceiling."""
+    if not (
+        kv_cache_config.has_mamba_layers
+        and vllm_config.cache_config.enable_prefix_caching
+    ):
+        return
+    if getattr(vllm_config.model_config, "enforce_eager", False):
+        return
+
+    compilation_config = vllm_config.compilation_config
+    cudagraph_mode = compilation_config.cudagraph_mode
+    if (
+        not isinstance(cudagraph_mode, CUDAGraphMode)
+        or cudagraph_mode.mixed_mode() == CUDAGraphMode.NONE
+    ):
+        return
+
+    max_prefill_tokens = compilation_config.max_prefill_cudagraph_capture_tokens
+    if (
+        max_prefill_tokens is None
+        and compilation_config.prefill_cudagraph_capture_token_sizes
+    ):
+        max_prefill_tokens = max(
+            compilation_config.prefill_cudagraph_capture_token_sizes
+        )
+    if not max_prefill_tokens or max_prefill_tokens <= 0:
+        return
+
+    scheduler_config = vllm_config.scheduler_config
+    max_num_batched_tokens = scheduler_config.max_num_batched_tokens
+    budget = (
+        scheduler_config.max_num_scheduled_tokens
+        if scheduler_config.max_num_scheduled_tokens is not None
+        else max_num_batched_tokens
+    )
+    num_draft_slots = getattr(
+        vllm_config.speculative_config, "max_num_new_slots_for_drafting", 0
+    )
+    effective_budget = (
+        min(budget, max_num_batched_tokens - num_draft_slots)
+        if max_num_batched_tokens is not None and budget is not None
+        else budget
+    )
+    if effective_budget is None or effective_budget <= max_prefill_tokens:
+        return
+
+    from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+
+    breakable_piecewise_active = (
+        is_breakable_cudagraph_enabled(compilation_config)
+        and cudagraph_mode.has_piecewise_cudagraphs()
+    )
+    breakable_note = (
+        " With breakable piecewise CUDA graphs enabled, uncaptured steps also "
+        "bypass torch.compile and fall back to eager Python, which can "
+        "substantially increase prefill latency."
+        if breakable_piecewise_active
+        else ""
+    )
+    tradeoff_note = (
+        " Raise max_prefill_cudagraph_capture_tokens (via "
+        "-cc.max_prefill_cudagraph_capture_tokens, or adjust "
+        "-cc.prefill_cudagraph_capture_token_sizes if set explicitly) or cap "
+        "--max-num-scheduled-tokens at or below the capture limit; note that "
+        "capturing wider prefill graphs uses additional graph memory "
+        "(reducing available KV cache capacity) and lengthens startup."
+    )
+
+    if scheduler_block_size > max_prefill_tokens:
+        logger.warning_once(
+            "Hybrid Mamba prefix caching uses block-aligned scheduling "
+            "(scheduler_block_size=%d tokens, effective step budget=%d tokens), "
+            "which exceeds max_prefill_cudagraph_capture_tokens=%d. Prefill "
+            "steps above %d tokens will run without prefill CUDA graph replay.%s%s",
+            scheduler_block_size,
+            effective_budget,
+            max_prefill_tokens,
+            max_prefill_tokens,
+            breakable_note,
+            tradeoff_note,
+        )
+    else:
+        logger.warning_once(
+            "Hybrid Mamba prefix caching can schedule prefill steps up to %d "
+            "tokens (scheduler_block_size=%d tokens), which exceeds "
+            "max_prefill_cudagraph_capture_tokens=%d. Prefill steps above %d "
+            "tokens will run without prefill CUDA graph replay.%s%s",
+            effective_budget,
+            scheduler_block_size,
+            max_prefill_tokens,
+            max_prefill_tokens,
+            breakable_note,
+            tradeoff_note,
+        )
 
 
 def get_request_block_hasher(
