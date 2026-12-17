@@ -121,6 +121,27 @@ class CudaGraphPersistence:
             return None
         return self._api.capture_one(desc, forward, pool=pool)
 
+    def capture_one_breakable(
+        self,
+        key: Any,
+        capture_fn: Callable[..., tuple[Any, Any]],
+        *,
+        pool: Any,
+        model: Any,
+        input_addresses: list[int],
+    ) -> tuple[Any, Any] | None:
+        """In place of the capture of one breakable (PIECEWISE) graph entry,
+        keyed by its `BatchDescriptor`. `capture_fn(graph_factory=...,
+        eager_collectives=...)` runs vLLM's capture with the given segment
+        graph class and returns `(capture, output)`; Foundry may also return
+        a restored `BreakableCUDAGraphCapture` without calling it. Returns
+        `(capture, output)`, or None to capture natively."""
+        if not self.active:
+            return None
+        return self._api.capture_one_breakable(
+            key, capture_fn, pool=pool, model=model, input_addresses=input_addresses
+        )
+
 
 _persistence = CudaGraphPersistence()
 
