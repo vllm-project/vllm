@@ -23,9 +23,9 @@ class LayerCacheLayout(Protocol):
         """Yields the tensors that make up one layer's cache."""
 
     def block_length(self, layer_spec: Any, tensor: torch.Tensor) -> int | None:
-        """Bytes of one physical block in ``tensor``.
+        """Bytes of one physical block in `tensor`.
 
-        Returning ``None`` keeps the connector's spec-driven length rule.
+        Returning `None` keeps the connector's spec-driven length rule.
         """
 
 
