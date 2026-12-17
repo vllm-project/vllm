@@ -64,9 +64,6 @@ MIN_ROWS = 1
 # Largest step of `moe_router`: above it the experts re-sort the routing launch's
 # rows, and at 2048 rows the stock gate + router are faster.
 ROUTER_MAX_ROWS = 288
-# Smallest per-rank row count where fused EP dispatch/combine beats all-gather
-# + local experts + reduce-scatter on token-sharded prefill steps.
-FUSED_EP_MIN_ROWS_PER_RANK = 64
 # Largest step of the decode ReLU² MLP routes, by intermediate size: where the
 # layer beats the stock linears (the shared expert beside the experts on the
 # aux stream), measured on TP8 + EP8 MI355X with CUDA graphs.
@@ -585,9 +582,6 @@ class AkrFusedEp:
                 max_tokens,
             )
         return cls(rt, weights, norm_scale, max_tokens)
-
-    def serves(self, num_rows: int) -> bool:
-        return num_rows >= FUSED_EP_MIN_ROWS_PER_RANK
 
     def __call__(
         self,
