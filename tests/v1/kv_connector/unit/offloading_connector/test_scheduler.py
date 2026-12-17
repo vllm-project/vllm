@@ -3,6 +3,7 @@
 import mmap
 import threading
 import weakref
+from array import array
 from collections.abc import Callable, Iterable
 from dataclasses import FrozenInstanceError, replace
 from itertools import chain, repeat
@@ -566,7 +567,7 @@ def _schedule_new_request(
             mm_features=[],
             sampling_params=request.sampling_params,
             pooling_params=None,
-            block_ids=block_ids,
+            packed_block_ids=tuple(array("i", g) for g in block_ids),
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=request.prompt_token_ids,
@@ -8791,7 +8792,10 @@ class TestEagle:
                 mm_features=[],
                 sampling_params=None,
                 pooling_params=None,
-                block_ids=(full_block_ids, swa_block_ids),
+                packed_block_ids=(
+                    array("i", full_block_ids),
+                    array("i", swa_block_ids),
+                ),
                 num_computed_tokens=0,
                 lora_request=None,
                 prefill_token_ids=[],
