@@ -58,6 +58,7 @@ Read the relevant guide before changing code in its area. If it conflicts with t
 - **Tests (`tests/`)**: [`tests/AGENTS.md`](tests/AGENTS.md)
 - **Rust frontend (`rust/`)**: [`rust/AGENTS.md`](rust/AGENTS.md); Rust benchmark client: [`rust/src/bench/AGENTS.md`](rust/src/bench/AGENTS.md)
 - **C++/CUDA kernels (`csrc/`)**: [`csrc/AGENTS.md`](csrc/AGENTS.md)
+- You must read [`cmake/cuda_archs.cmake`](cmake/cuda_archs.cmake) before adding or changing CUDA architecture selection, kernel architecture lists, or `-gencode` flags.
 - **KV offload core (`vllm/v1/kv_offload/`)**: [`vllm/v1/kv_offload/AGENTS.md`](vllm/v1/kv_offload/AGENTS.md)
 - **Offloading connector (`vllm/distributed/kv_transfer/kv_connector/v1/offloading/`, `vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py`)**: [`vllm/distributed/kv_transfer/kv_connector/v1/offloading/AGENTS.md`](vllm/distributed/kv_transfer/kv_connector/v1/offloading/AGENTS.md)
 - **Output parsing**: [`vllm/parser/`](vllm/parser/AGENTS.md), [`vllm/reasoning/`](vllm/reasoning/AGENTS.md), [`vllm/tool_parsers/`](vllm/tool_parsers/AGENTS.md)
