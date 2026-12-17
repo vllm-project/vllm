@@ -67,13 +67,10 @@ def block_causal_block_hasher(
 
 
 class BlockCausalScheduler(Scheduler):
-    def __new__(cls, *args, **kwargs):
-        # The model hook picks this class before async scheduling is decided.
-        vllm_config = kwargs["vllm_config"] if "vllm_config" in kwargs else args[0]
-        if (
-            cls is BlockCausalScheduler
-            and vllm_config.scheduler_config.async_scheduling
-        ):
+    def __new__(cls, vllm_config, *args, **kwargs):
+        # The model hook runs before the platform decides async scheduling.
+        async_scheduling = vllm_config.scheduler_config.async_scheduling
+        if cls is BlockCausalScheduler and async_scheduling:
             cls = BlockCausalAsyncScheduler
         return super().__new__(cls)
 

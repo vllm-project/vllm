@@ -1539,25 +1539,15 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
         model_config = vllm_config.model_config
         hf_config = model_config.hf_config
         scheduler_config = vllm_config.scheduler_config
-        scheduler = "vllm.v1.core.sched.block_causal_scheduler.BlockCausalScheduler"
-        parallel_config = vllm_config.parallel_config
-        unsupported = {
-            "speculative decoding": vllm_config.speculative_config,
-            "KV transfer connectors": vllm_config.kv_transfer_config,
-            "context parallelism": (
-                parallel_config.prefill_context_parallel_size > 1
-                or parallel_config.decode_context_parallel_size > 1
-            ),
-            "micro-batching": parallel_config.use_ubatching,
-            "--enable-prompt-embeds": model_config.enable_prompt_embeds,
-            "--scheduler-cls": scheduler_config.scheduler_cls not in (None, scheduler),
-            "sliding_window": getattr(hf_config, "sliding_window", None) is not None,
-        }
-        if features := [name for name, enabled in unsupported.items() if enabled]:
-            raise ValueError(
-                f"NemotronForDecision block-causal reads do not support "
-                f"{', '.join(features)}"
-            )
+        _configure_decision_scheduler(
+            vllm_config,
+            ("vllm.v1.core.sched.block_causal_scheduler.BlockCausalScheduler",),
+            {
+                "--enable-prompt-embeds": model_config.enable_prompt_embeds,
+                "sliding_window": getattr(hf_config, "sliding_window", None)
+                is not None,
+            },
+        )
         budget = scheduler_config.max_num_batched_tokens
         if budget < spec.max_block_len:
             raise ValueError(
@@ -1580,7 +1570,6 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
             )
             # The engine core and the workers read the spec from the config.
             setattr(hf_config, BLOCK_CAUSAL, spec.to_config())
-        scheduler_config.scheduler_cls = scheduler
 
         attention_config = vllm_config.attention_config
         backends = (AttentionBackendEnum.FLASH_ATTN, AttentionBackendEnum.TRITON_ATTN)
@@ -2019,6 +2008,34 @@ def _verify_slot_overrides(
         model_config.max_model_len = min(model_config.max_model_len, trained_len)
 
 
+def _configure_decision_scheduler(
+    vllm_config: "VllmConfig",
+    schedulers: tuple[str, ...],
+    model_unsupported: dict[str, object],
+) -> None:
+    model_config = vllm_config.model_config
+    cache_config = vllm_config.cache_config
+    parallel = vllm_config.parallel_config
+    scheduler_config = vllm_config.scheduler_config
+    unsupported = {
+        "KV transfer connectors": vllm_config.kv_transfer_config,
+        "--kv-offloading-size": cache_config.kv_offloading_size is not None,
+        "speculative decoding": vllm_config.speculative_config,
+        "context parallelism": (
+            parallel.prefill_context_parallel_size > 1
+            or parallel.decode_context_parallel_size > 1
+        ),
+        "micro-batching": parallel.use_ubatching,
+        "--scheduler-cls": scheduler_config.scheduler_cls not in (None, *schedulers),
+        **model_unsupported,
+    }
+    if features := [name for name, enabled in unsupported.items() if enabled]:
+        raise ValueError(
+            f"{model_config.architecture} does not support {', '.join(features)}"
+        )
+    scheduler_config.scheduler_cls = schedulers[0]
+
+
 def _verify_prefix_lm_serving(
     vllm_config: "VllmConfig",
     model_unsupported: dict[str, object] | None = None,
@@ -2030,28 +2047,16 @@ def _verify_prefix_lm_serving(
     cache_config = vllm_config.cache_config
     scheduler_config = vllm_config.scheduler_config
     prefix_lm = "vllm.v1.core.sched.prefix_lm_scheduler.PrefixLM"
-    prefix_lm_schedulers = (f"{prefix_lm}Scheduler", f"{prefix_lm}AsyncScheduler")
-    unsupported = {
-        "KV transfer connectors": vllm_config.kv_transfer_config,
-        "--kv-offloading-size": cache_config.kv_offloading_size is not None,
-        "speculative decoding": vllm_config.speculative_config,
-        "context parallelism": (
-            vllm_config.parallel_config.prefill_context_parallel_size > 1
-            or vllm_config.parallel_config.decode_context_parallel_size > 1
-        ),
-        "micro-batching": vllm_config.parallel_config.use_ubatching,
-        "--prefix-match-unit": (
-            cache_config.enable_prefix_caching and cache_config.prefix_match_unit
-        ),
-        "--scheduler-cls": (
-            scheduler_config.scheduler_cls not in (None, *prefix_lm_schedulers)
-        ),
-        **(model_unsupported or {}),
-    }
-    if features := [name for name, enabled in unsupported.items() if enabled]:
-        raise ValueError(
-            f"{model_config.architecture} does not support {', '.join(features)}"
-        )
+    _configure_decision_scheduler(
+        vllm_config,
+        (f"{prefix_lm}Scheduler", f"{prefix_lm}AsyncScheduler"),
+        {
+            "--prefix-match-unit": (
+                cache_config.enable_prefix_caching and cache_config.prefix_match_unit
+            ),
+            **(model_unsupported or {}),
+        },
+    )
 
     # Triton applies PrefixLM ranges in every layer, segments_backend in full attention.
     attention_config = vllm_config.attention_config
@@ -2076,7 +2081,6 @@ def _verify_prefix_lm_serving(
 
     # Each prompt is prefilled from its cache hit in one step, or waits.
     scheduler_config.enable_chunked_prefill = False
-    scheduler_config.scheduler_cls = prefix_lm_schedulers[0]
     scheduler_config.long_prefill_token_threshold = 0
     if scheduler_config.max_num_batched_tokens < model_config.max_model_len:
         logger.info(

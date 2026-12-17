@@ -834,6 +834,7 @@ def test_block_causal_reads_attend_over_the_kv_cache(config, backbone):
         ({**BLOCK_CAUSAL_SPEC, "max_blocks": "3"}, {}, "takes integers"),
         (4096, {}, "takes an object"),
         (BLOCK_CAUSAL_SPEC, {"max_num_batched_tokens": 6}, "must be at least"),
+        (BLOCK_CAUSAL_SPEC, {"kv_offloading_size": 1}, "--kv-offloading-size"),
         (
             BLOCK_CAUSAL_SPEC,
             {"layout": OWN_QUESTION},
@@ -853,6 +854,7 @@ def test_block_causal_reads_attend_over_the_kv_cache(config, backbone):
         "not-an-int",
         "not-an-object",
         "block-over-step",
+        "kv-offload",
         "own-question-layout",
         "no-state-end-token",
         "no-tokenizer",
@@ -868,6 +870,7 @@ def test_block_causal_spec_is_checked_at_startup(tmp_path, spec, server, refusal
     with pytest.raises(ValueError, match=re.escape(refusal)):
         VllmConfig(
             model_config=ModelConfig(model=str(tmp_path), skip_tokenizer_init=True),
+            cache_config={"kv_offloading_size": server.get("kv_offloading_size")},
             scheduler_config=SchedulerConfig(
                 max_model_len=128,
                 max_num_seqs=2,
