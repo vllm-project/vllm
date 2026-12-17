@@ -370,9 +370,9 @@ class ErgoMoE(nn.Module):
         if self.tp_experts:
             assert self._tp_shared is not None
             # A modular launch has no offset into the full shared output.
-            if self.nvfp4_experts and output.shape[0] != self._tp_shared.shape[0]:
+            if output.shape[0] != self._tp_shared.shape[0]:
                 raise NotImplementedError(
-                    "Chunked Ergo NVFP4 TP is unsupported; use EP."
+                    "Chunked Ergo TP-sharded experts are unsupported; use EP."
                 )
             rows = tensor_model_parallel_all_reduce(
                 pack_routes(routed, permuted_idx, self._tp_shared)
