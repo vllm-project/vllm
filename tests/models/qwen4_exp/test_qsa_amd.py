@@ -938,7 +938,7 @@ def test_qsa_sparse_paged_attention_skips_selection_padding(
     before their last valid index, and one padding row selects nothing. The
     kernel must attend to every valid index and to no padding.
     """
-    torch.manual_seed(3)
+    set_random_seed(3)
     head_dim = 256
     page_size = 64
     indexer_budget = 2048
