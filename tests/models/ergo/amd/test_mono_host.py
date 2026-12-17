@@ -81,7 +81,10 @@ def test_only_full_graph_captures_run_mono(step, mode):
 def _config(**over):
     """The recipe's configuration (TP8 + EP8, FULL decode graphs)."""
     shapes = dict(zip(L.SHAPE_NAMES, L.SHAPES), num_hidden_layers=64)
-    kernel = dict(monokernel=True, monokernel_tp_experts=False, ring_expert_copies=0)
+    kernel = dict(
+        monokernel=True, monokernel_tp_experts=False, ring_expert_copies=0,
+        ergo_fused_ep_prefill=False,
+    )  # fmt: skip
     par = dict(
         tensor_parallel_size=8, enable_expert_parallel=True, pipeline_parallel_size=1,
         data_parallel_size=1, enable_eplb=False, use_sequence_parallel_moe=False,
@@ -94,6 +97,9 @@ def _config(**over):
             shapes[k] = over.pop(k)
         elif k in kernel:
             kernel[k] = over.pop(k)
+    akr = SimpleNamespace(
+        enabled=True, ergo_fused_ep_prefill=kernel.pop("ergo_fused_ep_prefill")
+    )
     mode = over.pop("cudagraph_mode", CUDAGraphMode.FULL_AND_PIECEWISE)
     timeout = over.pop("watchdog_timeout", 600.0)
     transfer = over.pop("weight_transfer_config", None)
@@ -110,7 +116,7 @@ def _config(**over):
         compilation_config=SimpleNamespace(cudagraph_mode=mode),
         watchdog_config=SimpleNamespace(timeout=timeout),
         weight_transfer_config=transfer,
-        kernel_config=SimpleNamespace(**kernel),
+        kernel_config=SimpleNamespace(**kernel, amd_kernels=akr),
     )
 
 
@@ -156,6 +162,8 @@ def test_the_recipe_is_served(refusals, over):
             "exclude each other",
         ),
         ({"ring_expert_copies": 8, "num_hidden_layers": 80}, "at most 64 layers"),
+        # the fused-EP route's weight views would pin the pre-ring storage
+        ({"ring_expert_copies": 8, "ergo_fused_ep_prefill": True}, "ergo_fused_ep"),
         # the ring's causes the monokernel refuses itself are named once
         ({"ring_expert_copies": 8, "enable_expert_parallel": False}, "needs TP in"),
         ({"ring_expert_copies": 8, "weight_transfer_config": object()}, "no weight"),
@@ -173,6 +181,7 @@ def test_unservable_deployments_are_refused(refusals, over, reason):
         ({"enable_expert_parallel": False}, "needs TP8 with expert parallelism"),
         ({"weight_transfer_config": object()}, "no weight transfer"),
         ({"enable_sleep_mode": True}, "no sleep mode"),
+        ({"ergo_fused_ep_prefill": True}, "ergo_fused_ep_prefill"),
     ],
 )
 def test_the_route_alone_refuses_the_ring(over, reason):
