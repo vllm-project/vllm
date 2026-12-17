@@ -149,7 +149,11 @@ from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_m
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
-from .gpu.warmup import run_kv_cache_sizing_warmup, warmup_kernels
+from .gpu.warmup import (
+    preserve_serving_state,
+    run_kv_cache_sizing_warmup,
+    warmup_kernels,
+)
 from .utils import request_memory
 
 logger = init_logger(__name__)
@@ -1180,9 +1184,12 @@ class Worker(WorkerBase):
             # nearly all the memory warmup may commit: release them, so the
             # sizing steps and capture run beside only the null block.
             kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
-            run_kv_cache_sizing_warmup(
-                self.model_runner, self.execute_model, self.sample_tokens
-            )
+            # Blocks committed for the steps' prompts would take the memory they
+            # measure, so their KV goes to the null block.
+            with preserve_serving_state(self.model_runner):
+                run_kv_cache_sizing_warmup(
+                    self.model_runner, self.execute_model, self.sample_tokens
+                )
             # Measure before capture, whose persistent allocations would
             # hide part of the peak from a later peak - current.
             kv_cache.record_transient_peak()
