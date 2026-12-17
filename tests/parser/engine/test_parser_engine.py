@@ -2406,47 +2406,65 @@ class TestJsonEnvelopeStreamingWithoutArgConverter:
         return name, args
 
     @pytest.mark.parametrize(
-        "payload",
+        ("payload", "expected_name", "expected_args"),
         [
             pytest.param(
                 '{"name": "get_weather", "arguments": {"city": "NYC"}}',
+                "get_weather",
+                {"city": "NYC"},
                 id="arguments_object",
             ),
             pytest.param(
                 '{"name": "post", "arguments": {"note": "hello 😀 world"}}',
+                "post",
+                {"note": "hello 😀 world"},
                 id="unicode_arguments",
             ),
             pytest.param(
                 '{"name": "get_weather", "parameters": {"city": "NYC"}}',
+                "get_weather",
+                {"city": "NYC"},
                 id="parameters_object",
             ),
             pytest.param(
                 '{"arguments": {"city": "NYC"}, "name": "get_weather"}',
+                "get_weather",
+                {"city": "NYC"},
                 id="arguments_before_name",
             ),
             pytest.param(
                 '{"name": "ping", "arguments": {}}',
+                "ping",
+                {},
                 id="empty_arguments",
             ),
             pytest.param(
                 '{"name": "get_weather", "arguments": "{\\"city\\": \\"NYC\\"}"}',
+                "get_weather",
+                {"city": "NYC"},
                 id="string_encoded_arguments",
             ),
             pytest.param(
                 '{"name": "get_weather", "city": "NYC"}',
+                "get_weather",
+                {"city": "NYC"},
                 id="flat_envelope_without_args_key",
             ),
         ],
     )
     @pytest.mark.parametrize("chunk_mode", ["char", "single"])
-    def test_streaming_matches_non_streaming(self, mock_request, payload, chunk_mode):
+    def test_streaming_matches_non_streaming(
+        self, mock_request, payload, expected_name, expected_args, chunk_mode
+    ):
         config = _hermes_config()
         text = f"<tool_call>{payload}</tool_call>"
         non_stream = _make_engine(config).extract_tool_calls(text, mock_request)
         assert non_stream.tools_called is True
         assert len(non_stream.tool_calls) == 1
-        expected_name = non_stream.tool_calls[0].function.name
-        expected_args = non_stream.tool_calls[0].function.arguments
+        non_stream_name = non_stream.tool_calls[0].function.name
+        non_stream_args = non_stream.tool_calls[0].function.arguments
+        assert non_stream_name == expected_name
+        assert json.loads(non_stream_args) == expected_args
 
         chunks = list(text) if chunk_mode == "char" else [text]
         streamed_name, streamed_args = self._stream_tool_call(
@@ -2454,8 +2472,9 @@ class TestJsonEnvelopeStreamingWithoutArgConverter:
         )
 
         assert streamed_name == expected_name
-        assert streamed_args == expected_args
-        assert json.loads(streamed_args) == json.loads(expected_args)
+        assert streamed_name == non_stream_name
+        assert streamed_args == non_stream_args
+        assert json.loads(streamed_args) == expected_args
 
     def test_explicit_tool_name_state_still_streams_raw_args(self):
         """Configs that populate `slot.name` via `EventType.TOOL_NAME` must
