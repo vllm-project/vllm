@@ -10,7 +10,7 @@ services such tiers between steps and the exclusion that makes it safe.
 
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
 from typing import ClassVar
 from unittest.mock import MagicMock
@@ -72,8 +72,12 @@ class _FakeTier(SecondaryTierManager):
         self.shutdown_saw_live_thread: bool | None = None
         self.on_serve = None
 
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        return LookupResult.MISS
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
+        return [LookupResult.MISS] * len(keys)
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         pass
@@ -317,7 +321,7 @@ class _LookingUpTier(_FakeTier):
     def _look_up(self, parent: ParentManager) -> None:
         self.in_serve = True
         try:
-            parent.lookup(OffloadKey(b"\x01" * 8), ReqContext(req_id="peer"))
+            parent.lookup([OffloadKey(b"\x01" * 8)], ReqContext(req_id="peer"))[0]
         finally:
             self.in_serve = False
 
@@ -365,7 +369,7 @@ def test_parent_lookup_while_serving_keeps_the_round_contained(manager_lock):
             assert quiet.polls == 0, "quiet tier was polled off-thread"
 
             # The next step's first lookup still does its poll.
-            manager.lookup(OffloadKey(b"\x02" * 8), _CTX)
+            manager.lookup([OffloadKey(b"\x02" * 8)], _CTX)[0]
             assert quiet.polls == 1
     finally:
         manager.shutdown()
@@ -376,8 +380,12 @@ class _HitTier(_FakeTier):
 
     tolerates_off_thread_polling: ClassVar[bool] = False
 
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        return LookupResult.HIT
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
+        return [LookupResult.HIT] * len(keys)
 
 
 class _PromotingTier(_FakeTier):
@@ -399,7 +407,7 @@ class _PromotingTier(_FakeTier):
         key = OffloadKey(b"\x07" * 8)
         ctx = ReqContext(req_id="peer")
         parent.on_new_request(ctx)
-        assert parent.lookup(key, ctx) is LookupResult.HIT_PENDING
+        assert parent.lookup([key], ctx)[0] is LookupResult.HIT_PENDING
         # Discovery never promotes; the claim queues the promotion.
         claim = parent.claim_hits([key], ctx)
         assert claim.pending_keys == [key]
@@ -858,7 +866,7 @@ def test_commit_hits_pins_readable_keys():
         write = manager.primary_tier.prepare_write([key], ctx)
         assert write is not None
         manager.primary_tier.complete_write(write.keys_to_store, ctx, True)
-        assert manager.primary_tier.lookup(key, ctx) is LookupResult.HIT
+        assert manager.primary_tier.lookup([key], ctx)[0] is LookupResult.HIT
 
         sources = manager.commit_hits([key], ctx)
         assert sources == {key: CacheHitSource.HOST}
