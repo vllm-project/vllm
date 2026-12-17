@@ -8454,7 +8454,8 @@ def test_mamba_checkpoints_evicted_earliest_first(detached):
         assert num_hit == 32
         _ckpt_step(manager, req, 52, num_hit, computed)
     else:
-        for end in (32, 48, 52):
+        # Both states stay in the table under dense retention.
+        for end in (32, 48):
             _ckpt_step(manager, req, end)
     earlier = _checkpoint_blocks(manager, req, 32)
     latest = _checkpoint_blocks(manager, req, 48)
