@@ -4172,9 +4172,7 @@ class MoRIIOConnectorWorker:
         # Per layer when known: an MLA model's drafter can have GQA layers
         # (Kimi-K3.1's DSpark), whose heads split over TP like any GQA cache.
         is_mla = (
-            self._is_mla_cache_layer(layer_name)
-            if layer_name is not None and layer_name in self.layer_to_spec
-            else self.use_mla
+            self.use_mla if layer_name is None else self._is_mla_cache_layer(layer_name)
         )
         consumer_tp_size = remote_tp_size or self.world_size
         if is_mla and consumer_tp_size < self.world_size:
