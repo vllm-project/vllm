@@ -110,7 +110,7 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 | `attn_swa_verify` | verify attention of the sliding-window (BF16 KV) layers | causal | |
 | `attn_prefill_fp8kv` | global-layer prefill / extend attention | <= 4096 new tokens per sequence | |
 | `moe_experts` | AITER ReLU² MXFP4 stages + per-expert norm + weighted top-k sum | all | |
-| `moe_router` | gate GEMM, sigmoid top-8, expert sort and MXFP8 rows in one launch | 1-288 | `moe_experts` |
+| `moe_router` | gate GEMM, sigmoid top-8 and MXFP8 rows in one launch (the experts sort) | 1-288 | `moe_experts` |
 | `shared_ffn` / `dense_ffn` | shared expert / layer-0 dense ReLU² MLP | 1-72 | `ergo_ffn_packed_weights` |
 | `shared_overlap` | shared expert GEMMs on the aux stream beside the routed experts | | `moe_experts` |
 | `ergo_boundary_attn` / `ergo_boundary_ffn` | TP all-reduce + residual / sandwich norms (+ next input norm) in one launch | 1-16384 (without a shared-expert term: 4-112, 4096-16384) | |
