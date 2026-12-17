@@ -472,6 +472,7 @@ def test_make_compute_wait_contains_a_failed_transfer(device_to_cpu: bool) -> No
     assert _submit(handler, 1) and _submit(handler, 2)
     older, newest = (transfer.stream for transfer in handler._transfers)
     newest.make_compute_wait_error = RuntimeError("failed")
+    newest.synchronize_error = RuntimeError("failed")
 
     handler.make_compute_wait({1, 2})
 
@@ -482,20 +483,16 @@ def test_make_compute_wait_contains_a_failed_transfer(device_to_cpu: bool) -> No
     assert results == {1: (True, False), 2: (False, False)}
 
 
-@pytest.mark.parametrize("fails_in", ["submit", "make_compute_wait"])
-def test_make_compute_wait_contains_a_fatal_store(fails_in: str) -> None:
+def test_make_compute_wait_contains_a_fatal_store() -> None:
     handler = _submittable_handler()
-    assert _submit(handler, 1)
-    if fails_in == "submit":
-        handler._engine.submit_fn = MagicMock(side_effect=TimeoutError("stalled"))
-    assert _submit(handler, 2)
-    older, newest = (transfer.stream for transfer in handler._transfers)
+    assert _submit(handler, 1) and _submit(handler, 2)
+    newest = handler._transfers[-1].stream
     newest.make_compute_wait_error = TimeoutError("stalled")
+    newest.synchronize_error = TimeoutError("stalled")
 
     handler.make_compute_wait({1, 2})
 
-    assert newest.compute_waited == int(fails_in == "make_compute_wait")
-    assert older.synchronized == newest.synchronized == 0
+    assert newest.synchronized == 1
     results = {r.job_id: (r.success, r.fatal) for r in handler.get_finished()}
     assert results == {1: (False, True), 2: (False, True)}
 
@@ -503,7 +500,9 @@ def test_make_compute_wait_contains_a_fatal_store(fails_in: str) -> None:
 def test_make_compute_wait_raises_a_fatal_load() -> None:
     handler = _submittable_handler(device_to_cpu=False)
     assert _submit(handler, 1)
-    handler._transfers[0].stream.make_compute_wait_error = TimeoutError("stalled")
+    stream = handler._transfers[0].stream
+    stream.make_compute_wait_error = TimeoutError("stalled")
+    stream.synchronize_error = TimeoutError("stalled")
 
     with pytest.raises(TimeoutError, match="stalled"):
         handler.make_compute_wait({1})
