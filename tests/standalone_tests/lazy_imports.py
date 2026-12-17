@@ -9,14 +9,11 @@ import sys
 # List of modules that should not be imported too early.
 # Lazy import `torch._inductor.async_compile` to avoid creating
 # too many processes before we set the number of compiler threads.
-# Lazy import `cv2` to avoid bothering users who only use text models.
-# `cv2` can easily mess up the environment.
 # `openai`, `fastapi` and `starlette` belong to the frontend layer; `vllm.config`
 # (imported by every process) and the engine core's `vllm.v1.structured_output`
 # must not pull them in.
 module_names = [
     "torch._inductor.async_compile",
-    "cv2",
     "openai",
     "fastapi",
     "starlette",
@@ -31,6 +28,12 @@ for module_name in module_names:
 import vllm  # noqa
 import vllm.config  # noqa
 import vllm.v1.structured_output  # noqa
+import vllm.multimodal  # noqa
+
+# `cv2` is only needed to decode videos and can easily mess up the environment.
+# It is checked here rather than blocked above because its importers catch
+# `ImportError`, which would hide an eager import.
+assert "cv2" not in sys.modules, "cv2 was imported eagerly"
 
 # Resolving config defaults must not import the allreduce fusion pass module:
 # it eagerly imports `flashinfer.comm`, whose import initializes CUDA in the
