@@ -455,31 +455,28 @@ mod tests {
             }),
             pickle.hash(request(&ids))
         );
-        let with_lora = |name, path, cache_salt| HashRequest {
+        // Pickle might write these strings as references to an earlier object:
+        // repeated shared strings, or one that could be a key literal.
+        let lora = |name, path, cache_salt| HashRequest {
             lora: Some(LoraKey { name, path }),
             cache_salt,
             ..request(&ids)
         };
-        // Pickle might write these strings as references to an earlier object:
-        // repeated shared strings, or one that could be a key literal.
-        for (name, path, salt) in [
-            ("a", "a", None),
-            ("", "", None),
-            ("x", "/p", Some("x")),
-            ("lora", "/p", None),
-            ("adapter", "/p", Some("cache_salt")),
+        for request in [
+            lora("a", "a", None),
+            lora("", "", None),
+            lora("x", "/p", Some("x")),
+            lora("lora", "/p", None),
+            lora("adapter", "/p", Some("cache_salt")),
         ] {
-            assert_eq!(
-                pickle.hash(with_lora(name, path, salt)),
-                None,
-                "{name} {path} {salt:?}"
-            );
+            let keys = (request.lora, request.cache_salt);
+            assert_eq!(pickle.hash(request), None, "{keys:?}");
         }
         // Equal strings that CPython doesn't share are distinct objects.
-        assert!(pickle.hash(with_lora("adapter", "/p", Some("adapter"))).is_some());
-        assert!(pickle.hash(with_lora("a", "b", None)).is_some());
+        assert!(pickle.hash(lora("adapter", "/p", Some("adapter"))).is_some());
+        assert!(pickle.hash(lora("a", "b", None)).is_some());
         // CBOR has no memo.
         let cbor = hasher("sha256_cbor", 2, 0);
-        assert!(cbor.hash(with_lora("a", "a", None)).is_some());
+        assert!(cbor.hash(lora("a", "a", None)).is_some());
     }
 }
