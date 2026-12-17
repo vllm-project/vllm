@@ -2661,9 +2661,9 @@ class NixlBaseConnectorWorker:
                 try:
                     xfer_state = self.nixl_wrapper.check_xfer_state(handle)
                     if xfer_state == "DONE":
-                        telemetry = self._try_get_xfer_telemetry(handle)
-                        if telemetry is not None:
-                            self.xfer_stats.record_transfer(telemetry)
+                        self.xfer_stats.record_transfer(
+                            self._try_get_xfer_telemetry(handle)
+                        )
                         self.nixl_wrapper.release_xfer_handle(handle)
                     elif xfer_state == "PROC":
                         in_progress.append(handle)
@@ -2698,20 +2698,17 @@ class NixlBaseConnectorWorker:
     def _try_get_xfer_telemetry(self, handle: int):
         """Return NIXL transfer telemetry, or None when it is unavailable.
 
-        Telemetry is optional. Some NIXL builds are compiled without it and
-        raise from `get_xfer_telemetry` even though the agent was created
-        with `capture_telemetry=True` -- NIXL logs "telemetry is disabled;
-        ignoring telemetry requested through agent config" and carries on.
-
-        A metrics failure must never fail a transfer that NIXL already
-        reported as DONE, so swallow the error and skip the stats sample.
+        A NIXL build without telemetry raises from `get_xfer_telemetry` even
+        when the agent was created with `capture_telemetry=True`. Missing
+        stats must not fail a transfer that NIXL reported as DONE.
         """
         try:
             return self.nixl_wrapper.get_xfer_telemetry(handle)
-        except Exception:
+        except Exception as e:
             logger.warning_once(
-                "NIXL transfer telemetry is unavailable; KV transfer stats "
-                "will be omitted. Transfers are unaffected."
+                "NIXL transfer telemetry is unavailable (%s); KV transfer "
+                "stats will be omitted. Transfers are unaffected.",
+                type(e).__name__,
             )
             return None
 
