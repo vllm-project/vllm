@@ -25,7 +25,7 @@ def _unpack_u4_int32_to_int8(t_packed: torch.Tensor) -> torch.Tensor:
 
 class TorchInt4W4A16LinearKernel(MPLinearKernel):
     """INT4 weight-only (W4A16) linear kernel using PyTorch's native
-    ``torch._weight_int4pack_mm_with_scales_and_zeros`` on XPU.
+    `torch._weight_int4pack_mm_with_scales_and_zeros` on XPU.
     """
 
     @classmethod
@@ -46,50 +46,52 @@ class TorchInt4W4A16LinearKernel(MPLinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
         if not current_platform.is_xpu():
             return False, "TorchInt4W4A16LinearKernel is only supported on XPU"
 
-        if c.act_type not in (torch.bfloat16, torch.float16):
+        if config.act_type not in (torch.bfloat16, torch.float16):
             return (
                 False,
                 "TorchInt4W4A16LinearKernel only supports BF16/FP16 activations",
             )
 
-        if c.weight_type not in _TORCH_INT4_W4A16_SUPPORTED_QUANT_TYPES:
+        if config.weight_type not in _TORCH_INT4_W4A16_SUPPORTED_QUANT_TYPES:
             return (
                 False,
                 (
-                    f"Quant type ({c.weight_type}) not supported by "
+                    f"Quant type ({config.weight_type}) not supported by "
                     "TorchInt4W4A16LinearKernel, supported types are: "
                     f"{_TORCH_INT4_W4A16_SUPPORTED_QUANT_TYPES}"
                 ),
             )
 
-        if c.group_size != -1 and (c.group_size <= 0 or c.group_size % 32 != 0):
+        if config.group_size != -1 and (
+            config.group_size <= 0 or config.group_size % 32 != 0
+        ):
             return (
                 False,
                 (
-                    f"Group size ({c.group_size}) not supported by "
+                    f"Group size ({config.group_size}) not supported by "
                     "TorchInt4W4A16LinearKernel, supported group sizes are "
                     "multiples of 32 or -1"
                 ),
             )
 
-        if c.partition_weight_shape[0] % 32 != 0:
+        if config.partition_weight_shape[0] % 32 != 0:
             return (
                 False,
                 (
-                    f"Input size ({c.partition_weight_shape[0]}) not supported by "
+                    f"Input size ({config.partition_weight_shape[0]}) not supported by "
                     "TorchInt4W4A16LinearKernel, supported sizes are multiples of 32"
                 ),
             )
 
-        if c.zero_points and c.partition_weight_shape[1] % 8 != 0:
+        if config.zero_points and config.partition_weight_shape[1] % 8 != 0:
             return (
                 False,
                 (
-                    f"Output size ({c.partition_weight_shape[1]}) must be a "
+                    f"Output size ({config.partition_weight_shape[1]}) must be a "
                     "multiple of 8 for packed zero-points"
                 ),
             )
