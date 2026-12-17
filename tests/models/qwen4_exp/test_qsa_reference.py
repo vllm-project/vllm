@@ -2985,6 +2985,46 @@ def test_qsa_split_selection_correctness(workspace_init, decode_query_len: int) 
 
 
 @requires_qsa_kernels
+@pytest.mark.parametrize("k", [512, 1024, 2048])
+@pytest.mark.parametrize("extra", [0, 1])
+def test_qsa_selection_at_budget(k: int, extra: int) -> None:
+    """Preserve native order when all blocks fit and score the first excess block."""
+    visible = k + extra
+    num_pages = cdiv(visible, 16)
+    q = torch.ones(3, 4, 64, dtype=torch.bfloat16, device="cuda")
+    cache = q.new_zeros(num_pages, 16, 1, 64)
+    cache.view(-1, 64)[visible - 1] = 1
+    pages = torch.arange(num_pages, dtype=torch.int32, device="cuda").repeat(3, 1)
+    counts = pages.new_tensor([0, 1, visible])
+    expected = pages.new_empty(3, k)
+    decode = torch.empty_like(expected)
+    prefill = torch.empty_like(expected)
+    args = (q, cache, pages, counts, 4 * k, 4, 1)
+    qsa_indexer_ops.qsa_select_paged_decode(*args, expected, topk_backend="persistent")
+    qsa_indexer_ops.qsa_select_paged_decode(
+        *args, decode, topk_backend="persistent", max_seq_len=4 * visible
+    )
+    qsa_indexer_ops.qsa_select_paged_prefill(
+        q,
+        cache,
+        pages,
+        pages.new_tensor([0, 1, 2, 3]),
+        counts,
+        4 * k,
+        4,
+        1,
+        prefill,
+        4 * visible,
+        topk_backend="persistent",
+    )
+    for actual in (decode, prefill):
+        if extra:
+            assert (actual[-1] == visible - 1).any()
+        else:
+            assert torch.equal(actual, expected)
+
+
+@requires_qsa_kernels
 def test_qsa_selection_handles_no_complete_compressed_blocks(workspace_init) -> None:
     q = torch.zeros(2, 4, 8, device="cuda", dtype=torch.bfloat16)
     cache = torch.zeros(1, 16, 1, 8, device="cuda", dtype=torch.bfloat16)

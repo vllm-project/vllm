@@ -474,6 +474,7 @@ def qsa_prefill_logits_width(
 
 # sparse_indexer_topk_backend values QSA supports; "auto" prefers gvr_2.
 QSA_TOPK_BACKENDS = ("auto", "flashinfer_gvr2", "cooperative", "persistent")
+_SUPPORTED_BLOCK_TOPK = (512, 1024, 2048)
 
 
 def use_gvr2_topk(topk_backend: str, block_topk: int, width: int) -> bool:
@@ -483,7 +484,7 @@ def use_gvr2_topk(topk_backend: str, block_topk: int, width: int) -> bool:
         return False
     supported = (
         current_platform.is_device_capability_family(100)
-        and block_topk in (512, 1024, 2048)
+        and block_topk in _SUPPORTED_BLOCK_TOPK
         and width % 4 == 0
         and has_flashinfer_topk_varlen_gvr2()
     )
@@ -614,6 +615,37 @@ def _topk(
     )
 
 
+@triton.jit
+def _select_all_blocks_kernel(
+    visible_ptr, indices_ptr, stride_row, BLOCK_K: tl.constexpr
+):
+    row = tl.program_id(0)
+    visible = tl.load(visible_ptr + row)
+    ids = tl.arange(0, BLOCK_K)
+    tl.store(indices_ptr + row * stride_row + ids, tl.where(ids < visible, ids, -1))
+
+
+def _try_select_all_blocks(
+    visible_blocks: torch.Tensor,
+    block_indices: torch.Tensor,
+    max_seq_len: int | None,
+    token_topk: int,
+    topk_backend: str,
+    width: int,
+) -> bool:
+    # The native top-k kernels emit ascending IDs when all blocks fit,
+    # regardless of scores. Leave FlashInfer's selection order unchanged.
+    if max_seq_len is None or max_seq_len > token_topk:
+        return False
+    rows, k = block_indices.shape
+    if k not in _SUPPORTED_BLOCK_TOPK or use_gvr2_topk(topk_backend, k, width):
+        return False
+    _select_all_blocks_kernel[(rows,)](
+        visible_blocks, block_indices, block_indices.stride(0), k
+    )
+    return True
+
+
 def qsa_select_paged_decode(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -624,6 +656,8 @@ def qsa_select_paged_decode(
     decode_query_len: int,
     block_indices: torch.Tensor,
     topk_backend: str = "auto",
+    *,
+    max_seq_len: int | None = None,
 ) -> None:
     """Score and select compressed blocks for a request-major decode batch.
 
@@ -642,6 +676,7 @@ def qsa_select_paged_decode(
         decode_query_len: Number of query tokens per request.
         block_indices: Compressed-index output buffer.
         topk_backend: One of QSA_TOPK_BACKENDS.
+        max_seq_len: Context length upper bound, valid across all graph replays.
 
     """
     assert token_topk % compress_ratio == 0
@@ -653,6 +688,10 @@ def qsa_select_paged_decode(
     assert visible_blocks.shape == (q.shape[0],)
 
     columns = page_table.shape[1] * k_cache.shape[1]
+    if _try_select_all_blocks(
+        visible_blocks, block_indices, max_seq_len, token_topk, topk_backend, columns
+    ):
+        return
     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
     tiles_per_program = _decode_tiles_per_program(num_requests, columns)
     use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
@@ -732,6 +771,15 @@ def qsa_select_paged_prefill(
     logits_width = qsa_prefill_logits_width(
         max_seq_len, compress_ratio, page_table.shape[1] * k_cache.shape[1]
     )
+    if _try_select_all_blocks(
+        visible_blocks,
+        block_indices,
+        max_seq_len,
+        token_topk,
+        topk_backend,
+        logits_width,
+    ):
+        return
 
     # chunk the inputs to keep temp logits below VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
     # always allocate the worst case to avoid memory fragmentation.
