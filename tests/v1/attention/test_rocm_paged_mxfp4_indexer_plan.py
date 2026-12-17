@@ -20,6 +20,7 @@ if not current_platform.is_rocm():
 from tests.v1.attention.utils import create_vllm_config
 from vllm.config import SpeculativeConfig
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+from vllm.platforms.rocm import on_gfx950
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla import rocm_paged_mxfp4_indexer
 from vllm.v1.attention.backends.mla.indexer import (
@@ -460,6 +461,7 @@ def test_decode_metadata_matches_torch_path(monkeypatch, cls, ratio, adaptive):
         assert out.decode.requires_padding == ref.decode.requires_padding
 
 
+@pytest.mark.skipif(not on_gfx950(), reason="the MXFP4 indexer runs on gfx950 only")
 @pytest.mark.parametrize(
     "cls,ratio,candidate",
     [
