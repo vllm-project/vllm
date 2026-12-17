@@ -66,11 +66,22 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
             runtime_kwargs.pop("max_width", None)
             runtime_kwargs.pop("max_height", None)
             runtime_kwargs.pop("pool_size", None)
-            # The server's max_num_frames is startup-only: a request cannot raise
-            # it, and a request asking for more frames is rejected rather than
-            # silently served with fewer frames than it asked for.
+            # The server's max_num_frames is startup-only. A request for more
+            # frames is rejected, not served with fewer; fps only lowers the
+            # sampled count, and "all frames" is checked once it is known.
             runtime_kwargs.pop("max_num_frames", None)
-            cls._reject_above_ceilings(default_kwargs or {}, runtime_kwargs)
+            max_num_frames = (default_kwargs or {}).get("max_num_frames")
+            num_frames = runtime_kwargs.get("num_frames")
+            if (
+                max_num_frames is not None
+                and isinstance(num_frames, int)
+                and num_frames > max_num_frames
+            ):
+                raise VLLMValidationError(
+                    f"Requested video num_frames={num_frames} exceeds the maximum "
+                    f"of {max_num_frames} frames this server supports.",
+                    parameter="media_io_kwargs",
+                )
             # The decode device determines which device the decoded frames
             # (and thus the processor pipeline) live on; startup-only.
             runtime_kwargs.pop("device", None)
@@ -111,29 +122,6 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
                     merged.pop(name, None)
         return merged
 
-    @staticmethod
-    def _reject_above_ceilings(
-        default_kwargs: dict[str, Any], runtime_kwargs: dict[str, Any]
-    ) -> None:
-        """Reject a request-level num_frames above the server's max_num_frames.
-
-        Frames are what bound a video item's decode and encoder cost: fps only
-        ever lowers the sampled count (min(num_frames, duration * fps)), so it
-        needs no ceiling of its own. "All frames" (num_frames <= 0) is checked
-        against the limit once the sampled count is known, before decoding."""
-        max_num_frames = default_kwargs.get("max_num_frames")
-        num_frames = runtime_kwargs.get("num_frames")
-        if (
-            max_num_frames is not None
-            and isinstance(num_frames, int)
-            and num_frames > max_num_frames
-        ):
-            raise VLLMValidationError(
-                f"Requested video num_frames={num_frames} exceeds the maximum "
-                f"of {max_num_frames} frames this server supports.",
-                parameter="media_io_kwargs",
-            )
-
     def __init__(
         self,
         image_io: ImageMediaIO,
@@ -143,9 +131,8 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
         super().__init__()
 
         self.image_io = image_io
-        # Server-side ceiling (--media-io-kwargs '{"video": {"max_num_frames":
-        # 128}}'), checked against request values in merge_kwargs(); the
-        # server's own default must respect it too.
+        # Server frame limit (--media-io-kwargs '{"video": {"max_num_frames":
+        # 128}}'); the server's own default must respect it too.
         max_num_frames = kwargs.pop("max_num_frames", None)
         if max_num_frames is not None and num_frames > max_num_frames:
             raise ValueError(
