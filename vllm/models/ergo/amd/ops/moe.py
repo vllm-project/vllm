@@ -80,6 +80,11 @@ def relu2_row_skip_refusals(vllm_config) -> list[str]:
             "ergo_relu2_row_skip and monokernel exclude each other: the monokernel "
             "reads the routed w2 in AITER's layout"
         )
+    if akr.ergo_fused_ep_prefill:
+        reasons.append(
+            "ergo_relu2_row_skip and ergo_fused_ep_prefill exclude each other: "
+            "fused EP reads the routed w2 in AITER's layout"
+        )
     pc = vllm_config.parallel_config
     if not pc.enable_expert_parallel:
         reasons.append("ergo_relu2_row_skip needs expert parallelism")
