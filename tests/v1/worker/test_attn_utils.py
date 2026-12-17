@@ -1154,21 +1154,25 @@ def test_allocate_hisparse_kv_caches_host_pool_and_view_less_specs():
         ],
     )
     host_buffers: list[torch.Tensor] = []
+    host_pool = SimpleNamespace(registered=None)
 
     def host_allocator(size: int) -> torch.Tensor:
-        host_buffers.append(torch.zeros(size, dtype=torch.int8))
+        # The registered range starts at the backing and may extend past it.
+        host_pool.registered = torch.zeros(size + page, dtype=torch.int8)
+        host_buffers.append(host_pool.registered[:size])
         return host_buffers[-1]
 
+    host_pool.allocate = host_allocator
     caches = allocate_hisparse_kv_caches(
-        config,
-        torch.device("cpu"),
-        KVCacheLayout.LBHNC,
-        [2, 2, 2],
-        SimpleNamespace(allocate=host_allocator),
+        config, torch.device("cpu"), KVCacheLayout.LBHNC, [2, 2, 2], host_pool
     )
     assert len(config.kv_cache_tensors) == 3
 
     assert [buf.numel() for buf in host_buffers] == [3 * page]
+    # Transports register the host pool's own tensor, not the views' bytes.
+    (host_reg,) = caches.memory.registration_tensors[1]
+    assert host_reg is host_pool.registered
+    assert caches.memory.base_tensors[1] is host_buffers[0]
     assert caches["source"].shape[0] == 3
     assert (
         caches["source"].untyped_storage().data_ptr()
@@ -1555,3 +1559,29 @@ def test_drafter_uses_the_kernel_block_size_the_cache_was_allocated_with(
         drafter, None, kv_cache_config, None, None, target_groups, kernel_block_sizes
     )
     assert built == {"draft": 128}
+
+
+@pytest.mark.parametrize(
+    ("sliding_windows", "suggested_dtype"),
+    [((None, 16), None), ((None, None), "nvfp4"), ((16, 16), "fp8")],
+)
+def test_kv_cache_dtype_recipe_warns_without_interleaved_layers(
+    monkeypatch, sliding_windows, suggested_dtype
+):
+    """A recipe on a model without both layer kinds leaves one dtype unused."""
+    from vllm.config import CacheConfig
+
+    layers = {
+        f"layer.{i}": SimpleNamespace(sliding_window=w)
+        for i, w in enumerate(sliding_windows)
+    }
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    mock_logger = MagicMock()
+    monkeypatch.setattr(attn_utils, "logger", mock_logger)
+    attn_utils.warn_if_kv_cache_dtype_recipe_unused(
+        SimpleNamespace(cache_config=CacheConfig(cache_dtype="nvfp4_swa_fp8"))
+    )
+    if suggested_dtype is None:
+        mock_logger.warning_once.assert_not_called()
+    else:
+        assert mock_logger.warning_once.call_args.args[-1] == suggested_dtype

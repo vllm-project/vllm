@@ -163,6 +163,7 @@ def test_dspark_refuses_unsupported_draft_quantization(architecture, field, valu
         ),
         target_model_config=SimpleNamespace(hf_config=hf_config, architectures=[]),
         dspark_draft_topk=None,
+        use_confidence_head=None,
         quantization=None,
         draft_lm_head_quantization=None,
         num_speculative_tokens=7,
@@ -3766,6 +3767,25 @@ def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
 
 
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("use_confidence_head", "expected"), [(None, "unset"), (False, False)]
+)
+def test_use_confidence_head_false_disables_draft_head(
+    tmp_path: Path, use_confidence_head: bool | None, expected
+):
+    speculative_config = SpeculativeConfig(
+        method="dspark",
+        num_speculative_tokens=1,
+        target_model_config=_write_deepseek_v41_config(tmp_path / "target"),
+        target_parallel_config=ParallelConfig(),
+        use_confidence_head=use_confidence_head,
+    )
+
+    hf_config = speculative_config.draft_model_config.hf_config
+    assert getattr(hf_config, "enable_confidence_head", "unset") == expected
+
+
+@pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("target_ep", [False, True], ids=["ep-off", "ep-on"])
 @pytest.mark.parametrize("pass_none", [False, True], ids=["omitted", "explicit-none"])
 def test_draft_parallel_config_preserves_ep_without_model(
@@ -4569,17 +4589,18 @@ def test_get_and_verify_max_len_without_length_key(max_model_len, expected_max_l
         # sarvam-105b: declares factor 40 but only serves 131072 of it
         ("deepseek_yarn", 40.0, 32768),
         ("deepseek_llama_scaling", 40.0, 32768),
-        # Non-YaRN scaling still multiplies
+        # Gemma 4 conversions with `factor` declare the extended window
+        ("proportional", 8.0, 32768),
+        # Other scaling still multiplies
         ("linear", 4.0, 131072),
     ],
 )
-def test_get_and_verify_max_len_yarn_is_already_scaled(
-    rope_type, factor, expected_max_len
-):
-    """YaRN variants must not re-apply `factor` to max_position_embeddings.
+def test_get_and_verify_max_len_already_scaled(rope_type, factor, expected_max_len):
+    """YaRN variants and proportional RoPE must not re-apply `factor` to
+    max_position_embeddings.
 
     Transformers treats max_position_embeddings as the final context length
-    for every YaRN variant, so scaling it again overstates the limit and lets
+    for these types, so scaling it again overstates the limit and lets
     requests past the end of the cos/sin cache.
     """
     from transformers import PreTrainedConfig
@@ -5941,24 +5962,60 @@ def test_dual_key_gumbel_alpha_warning_is_not_emitted(
     assert "is not used" not in caplog_vllm.text
 
 
-def test_dual_key_gumbel_requires_probabilistic_drafting():
+@pytest.mark.parametrize("algorithm", ["gumbel", "dual_key_gumbel"])
+def test_watermarking_allows_greedy_drafting(caplog_vllm, disable_log_dedup, algorithm):
     config = _watermarked_vllm_config()
-    config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
+    config.watermark_config = WatermarkConfig(algorithm=algorithm, key=42)
     config.speculative_config = fake_speculative_config(
         method="mtp",
         draft_sample_method="greedy",
         rejection_sample_method="standard",
     )
 
-    with pytest.raises(ValueError, match="draft_sample_method='probabilistic'"):
+    with caplog_vllm.at_level(logging.WARNING):
         config._check_supports_watermarking()
 
+    assert "Target-only watermarking" not in caplog_vllm.text
 
-@pytest.mark.parametrize("method", ["eagle", "eagle3", "mtp", "dspark", "dflash"])
-def test_dual_key_gumbel_supports_probabilistic_speculative_decoding(method):
+
+def test_dual_key_gumbel_alpha_applies_with_greedy_drafts(
+    caplog_vllm, disable_log_dedup
+):
+    config = _watermarked_vllm_config()
+    config.watermark_config = WatermarkConfig(
+        algorithm="dual_key_gumbel", key=42, alpha=0.25
+    )
+    config.speculative_config = fake_speculative_config(
+        method="mtp",
+        draft_sample_method="greedy",
+        rejection_sample_method="standard",
+        parallel_drafting=False,
+    )
+
+    with caplog_vllm.at_level(logging.WARNING):
+        config._check_supports_watermarking()
+
+    assert "is not used" not in caplog_vllm.text
+
+
+@pytest.mark.parametrize(
+    ("method", "speculator_config_cls"),
+    [
+        ("eagle", None),
+        ("eagle3", None),
+        ("mtp", None),
+        ("dspark", None),
+        ("dflash", None),
+        ("dflash", DFlash2SpeculatorConfig),
+    ],
+)
+def test_dual_key_gumbel_supports_probabilistic_speculative_decoding(
+    method, speculator_config_cls
+):
     config = _watermarked_vllm_config()
     config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
     config.speculative_config = fake_speculative_config(
+        speculator_config_cls,
         method=method,
         draft_sample_method="probabilistic",
         rejection_sample_method="standard",
@@ -5967,25 +6024,23 @@ def test_dual_key_gumbel_supports_probabilistic_speculative_decoding(method):
     config._check_supports_watermarking()
 
 
-_DFLASH_CANDIDATE_SPECULATOR_CONFIGS = {
-    "DFlash2DraftModel": DFlash2SpeculatorConfig,
-    "LiLiCorrDraftModel": LiLiCorrSpeculatorConfig,
-}
-
-
-@pytest.mark.parametrize("architecture", ["DFlash2DraftModel", "LiLiCorrDraftModel"])
-def test_dual_key_gumbel_rejects_dflash_candidate_drafts(architecture):
+@pytest.mark.parametrize(
+    ("speculator_config_cls", "architecture"),
+    [(DSpineSpeculatorConfig, "DSpineDraftModel")],
+)
+def test_dual_key_gumbel_rejects_unvalidated_candidate_drafts(
+    speculator_config_cls, architecture
+):
     config = _watermarked_vllm_config()
     config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
     config.speculative_config = fake_speculative_config(
-        _DFLASH_CANDIDATE_SPECULATOR_CONFIGS[architecture],
+        speculator_config_cls,
         method="dflash",
         draft_sample_method="probabilistic",
         rejection_sample_method="standard",
         draft_model_config=SimpleNamespace(architectures=[architecture]),
     )
-
-    with pytest.raises(ValueError, match="candidate-head drafters"):
+    with pytest.raises(ValueError, match="not LiLiCorr or DSpine drafters"):
         config._check_supports_watermarking()
 
 
@@ -6046,7 +6101,7 @@ def test_unwatermarked_beam_does_not_bypass_engine_incompatibilities():
         num_speculative_tokens=1,
     )
 
-    with pytest.raises(ValueError, match="Speculative decoding with watermarking"):
+    with pytest.raises(ValueError, match="Watermarking supports only"):
         config._check_supports_watermarking(
             BeamSearchParams(beam_width=2, max_tokens=1, watermarking=False)
         )

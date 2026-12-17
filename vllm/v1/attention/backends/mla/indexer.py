@@ -101,10 +101,12 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
                 "aiter with VLLM_ROCM_USE_AITER=1."
             )
         return True
-    if use_fp4 and not current_platform.is_device_capability_family(100):
+    if use_fp4 and not (
+        current_platform.is_device_capability_family(100) or current_platform.is_xpu()
+    ):
         raise ValueError(
             "indexer_kv_dtype='mxfp4' requires Blackwell datacenter GPUs "
-            "(sm_10x, e.g. B200/GB200); sm_120 (consumer Blackwell) and "
+            "(sm_10x, e.g. B200/GB200) or XPU; sm_120 (consumer Blackwell) and "
             "earlier architectures are not supported."
         )
     return use_fp4
@@ -972,6 +974,8 @@ def _supports_native_decode(next_n: int) -> bool:
     the KV tile once per row.
     """
     if not (current_platform.is_cuda() and has_deep_gemm()):
+        if current_platform.is_xpu():
+            return next_n == 1
         return next_n in (1, 2)
     if current_platform.is_device_capability_family(100):
         return True
