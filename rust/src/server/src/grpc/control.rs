@@ -442,12 +442,13 @@ impl pb::control_server::Control for ControlServiceImpl {
 
     async fn start_weight_update(
         &self,
-        _request: Request<pb::StartWeightUpdateRequest>,
+        request: Request<pb::StartWeightUpdateRequest>,
     ) -> Result<Response<pb::StartWeightUpdateResponse>, Status> {
         self.require_weight_transfer()?;
+        let version = request.into_inner().weight_version.map(weight_version).transpose()?;
         let _guard = self.rl_lock.lock().await;
         self.client()
-            .start_weight_update()
+            .start_weight_update(version.as_deref())
             .await
             .map_err(|error| utility_status("start_weight_update", error))?;
         Ok(Response::new(pb::StartWeightUpdateResponse {}))
@@ -455,7 +456,7 @@ impl pb::control_server::Control for ControlServiceImpl {
 
     async fn start_draft_weight_update(
         &self,
-        _request: Request<pb::StartDraftWeightUpdateRequest>,
+        request: Request<pb::StartDraftWeightUpdateRequest>,
     ) -> Result<Response<pb::StartDraftWeightUpdateResponse>, Status> {
         self.require_weight_transfer()?;
         if !self.draft_weight_updates_enabled() {
@@ -463,9 +464,10 @@ impl pb::control_server::Control for ControlServiceImpl {
                 "draft weight updates require a configured speculative draft model",
             ));
         }
+        let version = request.into_inner().weight_version.map(weight_version).transpose()?;
         let _guard = self.rl_lock.lock().await;
         self.client()
-            .start_draft_weight_update()
+            .start_draft_weight_update(version.as_deref())
             .await
             .map_err(|error| utility_status("start_draft_weight_update", error))?;
         Ok(Response::new(pb::StartDraftWeightUpdateResponse {}))
@@ -493,15 +495,9 @@ impl pb::control_server::Control for ControlServiceImpl {
         let version = request.into_inner().weight_version.map(weight_version).transpose()?;
         let _guard = self.rl_lock.lock().await;
         self.client()
-            .finish_weight_update()
+            .finish_weight_update(version.as_deref())
             .await
             .map_err(|error| utility_status("finish_weight_update", error))?;
-        if let Some(version) = version {
-            self.client()
-                .set_weight_version(&version)
-                .await
-                .map_err(|error| utility_status("update_weight_version", error))?;
-        }
         Ok(Response::new(pb::FinishWeightUpdateResponse {}))
     }
 

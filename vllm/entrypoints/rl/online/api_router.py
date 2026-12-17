@@ -181,16 +181,22 @@ async def shutdown_weight_transfer_engine(raw_request: Request):
 
 
 @router.post("/start_weight_update")
-async def start_weight_update(raw_request: Request):
+async def start_weight_update(
+    raw_request: Request,
+    weight_version: Annotated[str | None, Body(embed=True)] = None,
+):
     with weight_operation_metrics().record("start"):
-        await engine_client(raw_request).start_weight_update()
+        await engine_client(raw_request).start_weight_update(weight_version)
     return JSONResponse(content={"message": "Weight update started"})
 
 
 @router.post("/start_draft_weight_update")
-async def start_draft_weight_update(raw_request: Request):
+async def start_draft_weight_update(
+    raw_request: Request,
+    weight_version: Annotated[str | None, Body(embed=True)] = None,
+):
     with weight_operation_metrics().record("start_draft"):
-        await engine_client(raw_request).start_draft_weight_update()
+        await engine_client(raw_request).start_draft_weight_update(weight_version)
     return JSONResponse(content={"message": "Draft weight update started"})
 
 
@@ -233,8 +239,8 @@ async def update_weight_version(
 
 @router.get("/weight_info")
 async def weight_info(raw_request: Request):
-    weight_version = await engine_client(raw_request).get_weight_version()
-    return JSONResponse(content={"weight_version": weight_version})
+    weight_version, state = await engine_client(raw_request).get_weight_info()
+    return JSONResponse(content={"weight_version": weight_version, "state": state})
 
 
 @router.post("/weight_checker")
