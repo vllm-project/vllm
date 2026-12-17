@@ -79,7 +79,7 @@ def test_read_mode_does_not_gate_the_manager(tmp_path):
     key = make_offload_key(b"block-hash", 0)
 
     output = manager.prepare_store(
-        [key], ReqContext(req_id="r1"), trigger=StoreTrigger.ON_COMPUTE
+        [key], None, ReqContext(req_id="r1"), trigger=StoreTrigger.ON_COMPUTE
     )
 
     assert output is not None

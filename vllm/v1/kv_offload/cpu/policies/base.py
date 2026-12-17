@@ -2,24 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
-
-
-def order_request_keys(
-    key_groups: Sequence[Sequence[OffloadKey]], req_context: ReqContext
-) -> list[OffloadKey]:
-    """Return one head-to-tail order across all KV cache groups."""
-    keys = [key for group in key_groups for key in group]
-    positions = {
-        key: position
-        for key in keys
-        if (position := req_context.get_offload_key_position(key)) is not None
-    }
-    if len(positions) == len(keys):
-        keys.sort(key=positions.__getitem__)
-    return keys
 
 
 class ChunkStatus(ctypes.Structure):
@@ -81,9 +66,15 @@ class CachePolicy(ABC):
 
     @abstractmethod
     def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
+        self,
+        key: OffloadKey,
+        chunk: ChunkStatus,
+        position: int | None,
+        req_context: ReqContext,
     ) -> None:
         """Add a newly allocated chunk with the storing request's context.
+
+        `position` is the key's end-token position in that request, if known.
 
         For ARC: also removes from ghost lists.
         """
@@ -105,28 +96,30 @@ class CachePolicy(ABC):
     def on_request_access(
         self,
         keys: Iterable[OffloadKey],
+        positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
     ) -> None:
         """Observe first accesses without allocating new chunks.
 
         Keys first observed here may not yet be resident. This hook can
         maintain prefix order during a request without committing the
-        frequency access handled by `on_request_finished`.
+        frequency access handled by `on_request_finished`. `positions` holds
+        the end-token positions the request has for these keys.
         """
         return
 
     @abstractmethod
     def on_request_finished(
         self,
-        key_groups: Sequence[Sequence[OffloadKey]],
+        keys: Sequence[OffloadKey],
         insertion_only_keys: set[OffloadKey],
         reused_keys: set[OffloadKey],
         req_context: ReqContext,
     ) -> None:
         """Apply one request-scoped cache access in prefix order.
 
-        `key_groups` contains keys observed for each KV cache group in
-        head-to-tail order. `insertion_only_keys` and `reused_keys`
+        `keys` contains the keys the request observed, in head-to-tail order
+        across all KV cache groups. `insertion_only_keys` and `reused_keys`
         distinguish chunks only created by this request from ready chunks it
         actually reused, which matters for policies such as ARC where reuse
         changes frequency but insertion and pending observations do not.
