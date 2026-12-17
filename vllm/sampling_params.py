@@ -1350,7 +1350,7 @@ class SamplingParams(
             validate_structured_output_request_outlines,
         )
         from vllm.v1.structured_output.backend_xgrammar import (
-            LarkGrammarSizeError,
+            LarkGrammarLimitError,
             validate_xgrammar_grammar,
         )
         from vllm.v1.structured_output.utils import grammar_is_likely_lark
@@ -1410,11 +1410,10 @@ class SamplingParams(
             try:
                 validate_xgrammar_grammar(self)
                 self.structured_outputs._backend = "xgrammar"
-            except VLLMValidationError as exc:
-                # When auto tries xgrammar, keep its size rejection instead of
-                # sending the oversized grammar to a fallback backend.
-                if isinstance(exc.__cause__, LarkGrammarSizeError):
-                    raise
+            except LarkGrammarLimitError:
+                # A configured limit is independent of backend support.
+                raise
+            except VLLMValidationError:
                 # The request either failed validation
                 # or includes some jsonschema feature(s) that
                 # are not supported in xgrammar.
