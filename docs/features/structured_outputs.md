@@ -149,8 +149,9 @@ The Python xgrammar backend limits Lark grammar input to 64 KiB by default.
 Set `VLLM_XGRAMMAR_MAX_LARK_GRAMMAR_BYTES` to a larger byte limit if your
 deployment uses larger grammars, such as those generated from many strict
 Mistral tool schemas. The `VLLM_REGEX_COMPILATION_TIMEOUT_S` setting also
-applies to Lark parsing and compilation and defaults to 5 seconds.
-When `auto` tries xgrammar, size-limit errors stop validation. With Tekken
+limits the wait for each Lark parse or compilation to 5 seconds by default.
+A timed-out request fails while native work already in progress may continue.
+When `auto` tries xgrammar, either limit stops validation. With Tekken
 Mistral tokenizers, `auto` routes Lark grammars directly to guidance.
 
 ??? code

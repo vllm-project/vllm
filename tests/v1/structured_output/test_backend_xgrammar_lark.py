@@ -8,8 +8,7 @@ the request's grammar is never rewritten and frontends that skip Python
 request validation get the same behavior.
 """
 
-import time
-from unittest.mock import patch
+from threading import Event
 
 import pytest
 from mistral_common.protocol.instruct.tool_calls import Function, Tool, ToolChoiceEnum
@@ -23,6 +22,7 @@ from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 from vllm.v1.structured_output.backend_xgrammar import (
     XgrammarBackend,
+    compile_lark_with_timeout,
     validate_xgrammar_grammar,
 )
 
@@ -214,9 +214,11 @@ def test_validation_rejects_lark_grammar_over_configured_byte_limit(
     assert "VLLM_XGRAMMAR_MAX_LARK_GRAMMAR_BYTES" in message
 
 
+@pytest.mark.parametrize("timeout", ["0", "5"])
 def test_compile_lark_honors_configured_byte_limit(
-    backend: XgrammarBackend, monkeypatch: pytest.MonkeyPatch
+    backend: XgrammarBackend, monkeypatch: pytest.MonkeyPatch, timeout: str
 ):
+    monkeypatch.setenv("VLLM_REGEX_COMPILATION_TIMEOUT_S", timeout)
     grammar = 'start: "a"'
     monkeypatch.setenv("VLLM_XGRAMMAR_MAX_LARK_GRAMMAR_BYTES", str(len(grammar)))
     compiled = backend.compile_grammar(StructuredOutputOptions.GRAMMAR, grammar)
@@ -224,19 +226,21 @@ def test_compile_lark_honors_configured_byte_limit(
     assert compiled.accept_tokens("req", token_ids)
 
     monkeypatch.setenv("VLLM_XGRAMMAR_MAX_LARK_GRAMMAR_BYTES", str(len(grammar) - 1))
-    with pytest.raises(ValueError, match="maximum size"):
+    with pytest.raises(VLLMValidationError, match="maximum size"):
         backend.compile_grammar(StructuredOutputOptions.GRAMMAR, grammar)
 
 
-def test_compile_lark_uses_compilation_timeout(backend: XgrammarBackend):
-    def slow_compile(_: str):
-        time.sleep(10)
+def test_lark_timeout_omits_grammar(monkeypatch: pytest.MonkeyPatch):
+    release = Event()
 
-    with (
-        patch("vllm.envs.VLLM_REGEX_COMPILATION_TIMEOUT_S", 1),
-        patch.object(
-            backend.full_vocab_compiler, "compile_lark", side_effect=slow_compile
-        ),
-        pytest.raises(ValueError, match="timed out"),
-    ):
-        backend.compile_grammar(StructuredOutputOptions.GRAMMAR, LARK_GRAMMAR)
+    def wait_for_release(_: str) -> None:
+        release.wait(timeout=10)
+
+    monkeypatch.setenv("VLLM_REGEX_COMPILATION_TIMEOUT_S", "1")
+    try:
+        with pytest.raises(VLLMValidationError, match="Lark.*timed out") as exc:
+            compile_lark_with_timeout(wait_for_release, LARK_GRAMMAR)
+    finally:
+        release.set()
+    assert "VLLM_REGEX_COMPILATION_TIMEOUT_S" in str(exc.value)
+    assert LARK_GRAMMAR not in str(exc.value)

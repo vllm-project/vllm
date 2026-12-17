@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import torch
 
@@ -34,17 +36,37 @@ else:
 logger = init_logger(__name__)
 
 
-class LarkGrammarSizeError(ValueError):
-    """The xgrammar Lark input exceeds the configured byte limit."""
+_T = TypeVar("_T")
 
 
-def _validate_lark_grammar_size(grammar: str) -> None:
+class LarkGrammarLimitError(VLLMValidationError):
+    """A Lark size or time limit applies even when selecting a backend automatically."""
+
+
+def compile_lark_with_timeout(fn: Callable[[str], _T], grammar: str) -> _T:
+    """Bound the input size and wait for an in-process xgrammar operation."""
     max_bytes = vllm.envs.VLLM_XGRAMMAR_MAX_LARK_GRAMMAR_BYTES
     if len(grammar) > max_bytes or len(grammar.encode("utf-8")) > max_bytes:
-        raise LarkGrammarSizeError(
+        raise LarkGrammarLimitError(
             f"Lark grammar exceeds the maximum size of {max_bytes} bytes. "
             "Set VLLM_XGRAMMAR_MAX_LARK_GRAMMAR_BYTES to adjust this limit."
         )
+
+    timeout = vllm.envs.VLLM_REGEX_COMPILATION_TIMEOUT_S
+    if timeout <= 0:
+        return fn(grammar)
+
+    # Keep the full-vocabulary compiler and its cache in the calling process.
+    executor = ThreadPoolExecutor(max_workers=1)
+    try:
+        return executor.submit(fn, grammar).result(timeout=timeout)
+    except TimeoutError:
+        raise LarkGrammarLimitError(
+            f"Lark grammar processing timed out after {timeout}s. "
+            "Set VLLM_REGEX_COMPILATION_TIMEOUT_S to adjust this limit."
+        ) from None
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 @dataclass
@@ -164,10 +186,8 @@ class XgrammarBackend(StructuredOutputBackend):
             )
         elif request_type == StructuredOutputOptions.GRAMMAR:
             if grammar_is_likely_lark(grammar_spec):
-                _validate_lark_grammar_size(grammar_spec)
-                ctx = compile_regex_with_timeout(
-                    lambda grammar: self.full_vocab_compiler.compile_lark(grammar),
-                    grammar_spec,
+                ctx = compile_lark_with_timeout(
+                    self.full_vocab_compiler.compile_lark, grammar_spec
                 )
             else:
                 ctx = self.compiler.compile_grammar(grammar_spec)
@@ -560,12 +580,11 @@ def validate_xgrammar_grammar(sampling_params: SamplingParams) -> None:
         # but don't compile it. The grammar is passed on unchanged.
         try:
             if grammar_is_likely_lark(so_params.grammar):
-                _validate_lark_grammar_size(so_params.grammar)
-                compile_regex_with_timeout(xgr.Grammar.from_lark, so_params.grammar)
+                compile_lark_with_timeout(xgr.Grammar.from_lark, so_params.grammar)
             else:
                 xgr.Grammar.from_ebnf(so_params.grammar)
-        except LarkGrammarSizeError as e:
-            raise VLLMValidationError(str(e)) from e
+        except LarkGrammarLimitError:
+            raise
         except Exception as e:
             raise VLLMValidationError("Invalid grammar specification.") from e
         return
