@@ -59,7 +59,9 @@ class Sampler:
         self.use_fp64_gumbel = use_fp64_gumbel
 
         self.req_states = req_states
-        self.sampling_states = SamplingStates(max_num_reqs, vocab_size)
+        self.sampling_states = SamplingStates(
+            max_num_reqs, vocab_size, vllm_config.speculative_config
+        )
 
         lp_req_state = LogitsProcRequestState.from_request_state(req_states)
         self.penalties_state = PenaltiesState(vllm_config, lp_req_state)
@@ -188,11 +190,12 @@ class Sampler:
         # (seq_len < prefill_len) which aren't done prefilling and produce no
         # output token. num_rejected is always 0 here (one logit per request).
         num_sampled, num_rejected = get_num_sampled_and_rejected(
-            input_batch.seq_lens.new_ones(input_batch.num_reqs),
+            input_batch.seq_lens.new_empty(input_batch.num_reqs),
             input_batch.seq_lens,
             input_batch.cu_num_logits,
             input_batch.idx_mapping,
             self.req_states.prefill_len.gpu,
+            single_token=True,
         )
 
         sampling_mask_tensors = None
@@ -235,8 +238,11 @@ class Sampler:
         if not np.any(self.needs_logits_processing[idx_mapping_np]):
             return logits
 
-        # Copy logits to a new FP32 tensor.
-        logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+        # Copy logits to a new FP32 tensor. It must be contiguous even for one
+        # row: Triton specializes the sampling kernels on the row stride.
+        logits = torch.empty_like(
+            logits, dtype=torch.float32, memory_format=torch.contiguous_format
+        ).copy_(logits)
 
         ctx = LogitsContext(
             expanded_idx_mapping=expanded_idx_mapping,

@@ -88,7 +88,7 @@ DEFAULT_CONDA_PATTERNS = {
     "zmq",
     "nvidia",
     "pynvml",
-    "flashinfer-python",
+    "flashinfer",
     "helion",
 }
 
@@ -105,7 +105,7 @@ DEFAULT_PIP_PATTERNS = {
     "zmq",
     "nvidia",
     "pynvml",
-    "flashinfer-python",
+    "flashinfer",
     "helion",
 }
 
@@ -460,7 +460,7 @@ def get_gpu_topo(run_lambda):
     if get_platform() == "linux":
         output = run_and_read_all(run_lambda, "nvidia-smi topo -m")
         if output is None:
-            output = run_and_read_all(run_lambda, "rocm-smi --showtopo")
+            output = run_and_read_all(run_lambda, "amd-smi topology")
 
     return output
 
