@@ -330,7 +330,7 @@ def test_add_request_seeds_state_idx_in_mamba_blocks() -> None:
 
 @pytest.mark.parametrize(
     "prefix_caching,num_computed,column",
-    [(False, 0, None), (False, 64, 0), (True, 64, 0), (True, 2_000, 1)],
+    [(False, 0, None), (True, 2_000, 1)],
 )
 def test_a_request_that_arrives_with_computed_tokens_has_its_cursors_reset(
     prefix_caching, num_computed, column

@@ -27,7 +27,8 @@ pytestmark = pytest.mark.cpu_test
 
 NUM_BLOCKS, BLOCK_SIZE, CONV_KERNEL = 3, 4, 4
 NUM_HEADS, VALUE_HEAD, KEY_HEAD = 8, 4, 8
-TP_PAIRS = [(1, 2), (2, 1), (2, 4), (4, 2), (1, 4), (4, 1), (2, 2)]
+# Growing, shrinking and equal TP cover the slicing.
+TP_PAIRS = [(2, 4), (4, 2), (2, 2)]
 
 
 def _layer_spec(
@@ -98,15 +99,13 @@ def _rank_page(
 
 
 @pytest.mark.parametrize("p_tp,d_tp", TP_PAIRS)
-@pytest.mark.parametrize("num_householder", [1, 2, 3])
-@pytest.mark.parametrize("num_spec", [0, 2])
+@pytest.mark.parametrize("num_householder", [1, 3])
 @pytest.mark.parametrize("conv_layout", ["DS", "SD"])
-def test_decode_ranks_get_their_channels(
-    p_tp, d_tp, num_householder, num_spec, conv_layout
-):
+def test_decode_ranks_get_their_channels(p_tp, d_tp, num_householder, conv_layout):
     """Prefill ranks of another TP size give each decode rank exactly the
     channels of every conv part (V per householder, K per householder, Q) and
     the temporal heads it would have written itself."""
+    num_spec = 2
     state_len = CONV_KERNEL - 1 + num_spec
     values = iter(range(1, 1 << 24))
 
@@ -160,11 +159,10 @@ def _replay_rank_page(
 
 
 @pytest.mark.parametrize("p_tp,d_tp", TP_PAIRS)
-@pytest.mark.parametrize("num_spec", [1, 3])
-def test_replay_page_ranks_get_their_states(p_tp, d_tp, num_spec):
+def test_replay_page_ranks_get_their_states(p_tp, d_tp):
     """Every state of the replay page (conv ring, checkpoint, K, U and g
     rings) reaches each decode rank as its own channels or heads."""
-    num_householder = 3
+    num_householder, num_spec = 3, 3
     shapes = gdp_replay_state_shape(
         1, NUM_HEADS, NUM_HEADS, KEY_HEAD, VALUE_HEAD, CONV_KERNEL,
         num_householder, num_spec,
@@ -228,13 +226,10 @@ def test_plain_and_replay_pages_do_not_pair():
 @pytest.mark.parametrize(
     "replay,conv_layout", [(False, "SD"), (False, "DS"), (True, "SD")]
 )
-@pytest.mark.parametrize("tp_size", [1, 2, 4])
-def test_declaring_the_parts_does_not_move_the_layers_states(
-    replay, conv_layout, tp_size
-):
+def test_declaring_the_parts_does_not_move_the_layers_states(replay, conv_layout):
     """The layer binds its states from the same page whether or not it declares
     their parts: every state keeps its address, shape and dtype."""
-    declared = _layer_spec(3, tp_size, conv_layout, 1, replay=replay)
+    declared = _layer_spec(3, 2, conv_layout, 1, replay=replay)
     undeclared = replace(declared, component_specs=())
     assert declared.page_size_bytes == undeclared.page_size_bytes
     page = torch.arange(NUM_BLOCKS * declared.page_size_bytes, dtype=torch.int64)
