@@ -1097,6 +1097,7 @@ def test_ml5_blackwell_vit_defaults_to_torch_sdpa(monkeypatch: pytest.MonkeyPatc
         lambda _cfg: None,
     )
 
+    monkeypatch.setattr(models_config.current_platform, "is_rocm", lambda: False)
     monkeypatch.setattr(models_config.current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(
         models_config.current_platform,

@@ -2088,19 +2088,19 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        from vllm.models.mistral.mistral_large5.nvidia.fp8_scales import (
-            exclude_ml5_modules_without_fp8_scales,
-        )
+        from vllm.models.mistral.mistral_large5 import configure_checkpoint
 
         HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
-        exclude_ml5_modules_without_fp8_scales(vllm_config)
+        configure_checkpoint(vllm_config)
 
         # FlashInfer's autotuner picks MoE tactics with every SM, but the routed
         # experts can run in a green context holding fewer SMs (see
         # routed_moe_overlap.py), where such tactics deadlock. Use the pinned
         # tactic tables unless the user asked for autotuning.
         kernel_config = vllm_config.kernel_config
-        if config_utils.is_runtime_default(kernel_config.enable_flashinfer_autotune):
+        if current_platform.is_cuda() and config_utils.is_runtime_default(
+            kernel_config.enable_flashinfer_autotune
+        ):
             kernel_config.enable_flashinfer_autotune = False
             logger.info_once(
                 "MistralLarge5: FlashInfer autotuning disabled (pinned MoE tactics)."
