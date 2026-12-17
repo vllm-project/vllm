@@ -1066,6 +1066,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       HIP_STANDARD_REQUIRED ON
       HIP_ARCHITECTURES "${VLLM_OCTAVE_RDNA4_ARCHES}"
       POSITION_INDEPENDENT_CODE ON)
+    # Compressed like the rest of _C_stable_libtorch: llvm-objdump --offloading (the release
+    # arch check in Dockerfile.rocm) reads only the bundles of the first one's kind.
+    target_compile_options(octave_rdna4 PRIVATE --offload-compress)
     target_link_libraries(_C_stable_libtorch PRIVATE octave_rdna4)
     message(STATUS
       "Building RDNA4 Octave ops for ${VLLM_OCTAVE_RDNA4_ARCHES}")

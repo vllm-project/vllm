@@ -1537,6 +1537,20 @@ steps:
   commands:
   - pytest -v -s tests/kernels/mamba
 
+- label: ":amd: (MI300) FLA CDNA3 GDN Prefill Configs"
+  timeout_in_minutes: 20
+  mirror_hardwares: [amdexperimental, amdproduction, amdgfx942nightly, amdmi300]
+  dind: false
+  agent_pool: mi300_1
+  optional: true
+  working_dir: "/vllm-workspace/tests"
+  source_file_dependencies:
+  - vllm/third_party/flash_linear_attention/
+  - vllm/platforms/rocm.py
+  - tests/kernels/fla/test_gdn_cdna3_configs.py
+  commands:
+  - pytest -v -s kernels/fla/test_gdn_cdna3_configs.py
+
 - label: ":amd: (MI300) DeepEP FP8 MoE Kernels" # TBD
   timeout_in_minutes: 55
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx942nightly, amdmi300]
@@ -2870,6 +2884,8 @@ steps:
   - tests/model_executor/model_loader/test_load_plan.py
   - tests/distributed/test_sharded_rdt_producer.py
   - tests/distributed/test_sharded_rdt_trainer.py
+  - tests/distributed/test_sharded_nixl_engine.py
+  - tests/distributed/test_sharded_nixl_trainer.py
   - vllm/platforms/rocm.py
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -2877,6 +2893,8 @@ steps:
   - pytest -v -s tests/distributed/test_sharded_rdt_engine.py
   - pytest -v -s tests/distributed/test_sharded_rdt_producer.py
   - pytest -v -s tests/distributed/test_sharded_rdt_trainer.py
+  - pytest -v -s tests/distributed/test_sharded_nixl_engine.py
+  - pytest -v -s tests/distributed/test_sharded_nixl_trainer.py
 
 - label: ":amd: (MI355) GEMM-RS-AR"
   timeout_in_minutes: 20
