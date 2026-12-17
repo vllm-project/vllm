@@ -2419,10 +2419,11 @@ def _flat_sigmoid_bias_topk_is_profitable(
     topk_ids: "torch.Tensor",
     num_expert_group: int,
     topk_group: int,
+    masked: bool = False,
 ) -> bool:
     """Replace the grouped kernel with a register-resident Triton top-k when
     the grouping eliminates nothing and the call is being captured into a
-    CUDA graph.
+    CUDA graph; `masked` (a padding mask) admits larger batches.
 
     The Triton kernel wins on device time under graph replay but loses eagerly,
     where it is a Triton launch from Python against a single C++ dispatch --
@@ -2443,6 +2444,7 @@ def _flat_sigmoid_bias_topk_is_profitable(
         topk_ids,
         num_expert_group,
         topk_group,
+        masked,
     )
 
 
@@ -4498,6 +4500,7 @@ class rocm_aiter_ops:
             topk_ids,
             num_expert_group,
             topk_group,
+            masked=is_padding is not None,
         ):
             from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk import (  # noqa: E501
                 sigmoid_bias_flat_topk,

@@ -503,6 +503,7 @@ def test_rocm_aiter_topk_gating_torch_compile_compatibility():
 # ---------------------------------------------------------------------------
 
 from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk import (  # noqa: E402, E501
+    _MAX_MASKED_TOKENS,
     sigmoid_bias_flat_topk,
 )
 
@@ -648,12 +649,18 @@ def test_flat_topk_honours_routed_scaling(scale_factor):
     )
 
 
-@pytest.mark.parametrize("path", ["aiter", "flat"])
-@pytest.mark.parametrize("token", [1, 7, 14, 28, 56, 112, 224, 448])
+@pytest.mark.parametrize("path", ["aiter", "graph", "flat"])
+@pytest.mark.parametrize(
+    "token",
+    sorted(
+        {1, 7, 14, 28, 56, 112, 224, 448, _MAX_MASKED_TOKENS, _MAX_MASKED_TOKENS + 1}
+    ),
+)
 def test_biased_topk_padding_routes_only_live_rows(path, token):
     """Padded rows get expert id -1 (the flat kernel also zeroes their weight);
     live rows are the unmasked call's, which selects the fp32 reference's
-    experts with its renormalized, scaled weights."""
+    experts with its renormalized, scaled weights. "graph" routes under CUDA
+    graph capture, where the dispatch depends on the mask and the row count."""
     gating, bias, weights, ids = _routing_inputs(
         token, 256, 8, torch.bfloat16, torch.float32, seed=token
     )
@@ -664,12 +671,26 @@ def test_biased_topk_padding_routes_only_live_rows(path, token):
 
     def route(is_padding):
         w, i = torch.empty_like(weights), torch.empty_like(ids)
-        if path == "aiter":
+        if path == "flat":
+            sigmoid_bias_flat_topk(gating, bias, w, i, True, 2.827, is_padding)
+            return w, i
+
+        def call():
             rocm_aiter_ops.biased_grouped_topk(
                 gating, bias, w, i, 8, 8, True, 2.827, is_padding
             )
-        else:
+
+        if path == "graph":
+            # Compile both kernels outside the graph.
             sigmoid_bias_flat_topk(gating, bias, w, i, True, 2.827, is_padding)
+            call()
+            torch.accelerator.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                call()
+            graph.replay()
+        else:
+            call()
         return w, i
 
     w, i = route(padding)

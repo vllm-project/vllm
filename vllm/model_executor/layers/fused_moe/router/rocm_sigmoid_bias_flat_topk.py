@@ -37,6 +37,10 @@ from vllm.triton_utils import tl, triton
 # (512, 896 and 1024 experts), and from 896 experts tie-free launches gain at
 # most 1.09x, so those routers keep AITER.
 _MAX_TOKENS = 1
+# With a padding mask AITER needs a second launch to mask the padded rows' ids,
+# while this kernel writes them in its single launch, so masked calls take it
+# up to this many rows.
+_MAX_MASKED_TOKENS = 6144
 _MAX_EXPERTS = 512
 _MAX_TOPK = 8
 # One wave per token: every round's max is a pure in-wave reduction (no LDS
@@ -175,6 +179,7 @@ def can_use_sigmoid_bias_flat_topk(
     topk_ids: torch.Tensor,
     num_expert_group: int,
     topk_group: int,
+    masked: bool = False,
 ) -> bool:
     if correction_bias is None:
         return False
@@ -190,7 +195,7 @@ def can_use_sigmoid_bias_flat_topk(
     num_tokens, num_experts = gating_output.shape
     topk = topk_ids.shape[-1]
     return (
-        num_tokens <= _MAX_TOKENS
+        num_tokens <= (_MAX_MASKED_TOKENS if masked else _MAX_TOKENS)
         and num_experts <= _MAX_EXPERTS
         and topk <= min(_MAX_TOPK, num_experts)
         and correction_bias.numel() == num_experts
