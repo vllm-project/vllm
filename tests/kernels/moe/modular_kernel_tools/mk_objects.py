@@ -301,10 +301,6 @@ if has_flashinfer_cutlass_fused_moe() and current_platform.has_device_capability
         blocked_quantization_support=True,
         # Note: this is a hack to get it to run for now
     )
-else:
-    # None sentinels stand in for the class names when the backend is unavailable.
-    FlashInferCutlassMoEPrepareAndFinalize = None
-    FlashInferExperts = None  # type: ignore[misc]
 
 if (
     has_flashinfer_nvlink_one_sided()
