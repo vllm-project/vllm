@@ -14,7 +14,10 @@ per token)::
       -> qkv | index_q | index_k GEMV on the preshuffled ptpc-FP8 weight
       -> per-head gemma norm + partial NeoX RoPE
       -> q, index_q out (bf16); K / V -> page-16 SHUFFLE cache with per-token
-         scales; index_k -> index cache (E4M3, unit scale)
+         scales; index_k -> index cache (E4M3, unit scale). Under
+         `mono_config.NVFP4` K / V and index_k go to NVFP4 pages instead
+         (`nvfp4`; `k_cache` the K/V pool, `k_scale` / `v_scale` the layer's
+         global scales)
 
 It reads exactly what the original path leaves in memory (the `ar` / `res`
 pair of the custom all-reduce, the loaded weights, the bound caches) and writes
@@ -23,12 +26,11 @@ layer. The numerical contracts (reduction orders, where values round to bf16)
 follow the aiter kernels the original path uses; see each stage.
 """
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
-from flydsl.expr.typing import Int32, Int64, T
+from flydsl.expr.typing import T
 
 from vllm.models.minimax_m3.amd.mono import config as mono_config
 from vllm.models.minimax_m3.amd.mono.config import (
@@ -38,7 +40,6 @@ from vllm.models.minimax_m3.amd.mono.config import (
     LOCAL_Q_HEADS,
     MAX_QKV_ROWS,
     MAX_TOKENS,
-    ONE_INDEX_HEAD,
     PAGE16,
     ROTARY_DIM,
     THREADS,
@@ -58,8 +59,6 @@ from vllm.models.minimax_m3.amd.mono.kernels.common import (
     div_rn,
     fp8_pack4,
     hw_rsq,
-    kernel_symbol,
-    memrealtime,
     rsrc,
     traced,
     uniform,
@@ -67,8 +66,12 @@ from vllm.models.minimax_m3.amd.mono.kernels.common import (
 )
 from vllm.models.minimax_m3.amd.mono.kernels.index_score import (
     emit_index_scores,
-    index_scale_log2e,
     step_rows,
+)
+from vllm.models.minimax_m3.amd.mono.kernels.nvfp4 import (
+    index_row_store,
+    k_store,
+    v_store,
 )
 
 FP8_MAX = 448.0
@@ -499,6 +502,12 @@ def emit_pre_attn(
             # gamma and this position's cos / sin go out before the wait
             gw = is_q.select(g_q, is_k.select(g_k, is_iq.select(g_iq, g_ik)))
             gw4, cs, sn = head_rope_inputs(tk, gw, d0, cos_sin, positions)
+            if const_expr(mono_config.NVFP4):
+                gs_kv = fx.Float32(
+                    bo.buffer_load(
+                        rsrc(is_v.select(v_scale, k_scale)), 0, vec_width=1, dtype=T.f32
+                    )
+                )
             got = mb_poll([(qkv_mb, base + d0, 2), (qkv_mb, base + d0 + 2, 2)])
             stamp(4)
             e = [
@@ -508,31 +517,35 @@ def emit_pre_attn(
                 got[1][1].bitcast(fx.Float32),
             ]
             if is_v:
-                # raw V: per-token amax over the head, scale = amax / FP8_MAX
-                if const_expr(mono_config.STATIC_KV_SCALE):
-                    vs = fx.Float32(1.0)
+                if const_expr(mono_config.NVFP4):
+                    if slot >= 0:
+                        v_store(v_cache, slot, e, l32, gs_kv, cm_out)
                 else:
-                    am = fx.Float32(0.0)
-                    for j in range_constexpr(ELEMS):
-                        am = fx.max(am, fmath.absf(e[j]))
-                    am = butterfly(am, (16, 8, 4, 2, 1), fx.max)
-                    vs = (am > 0.0).select(am / FP8_MAX, fx.Float32(1.0))
-                if slot >= 0:
-                    b = page16_of(slot)
-                    t = slot % PAGE16
-                    if l32 == 0:
-                        bo.buffer_store(
-                            vs, rsrc(v_scale), b * PAGE16 + t, cache_modifier=cm_out
-                        )
-                    r_v = rsrc(v_cache)
-                    for j in range_constexpr(ELEMS):
-                        q8 = fp8_pack4(e[j] / vs, 0.0, 0.0, 0.0) & 0xFF
-                        bo.buffer_store(
-                            fx.Int8(q8),
-                            r_v,
-                            b * PAGE_BYTES + (d0 + j) * PAGE16 + t,
-                            cache_modifier=cm_out,
-                        )
+                    # raw V: per-token amax over the head, scale = amax / FP8_MAX
+                    if const_expr(mono_config.STATIC_KV_SCALE):
+                        vs = fx.Float32(1.0)
+                    else:
+                        am = fx.Float32(0.0)
+                        for j in range_constexpr(ELEMS):
+                            am = fx.max(am, fmath.absf(e[j]))
+                        am = butterfly(am, (16, 8, 4, 2, 1), fx.max)
+                        vs = (am > 0.0).select(am / FP8_MAX, fx.Float32(1.0))
+                    if slot >= 0:
+                        b = page16_of(slot)
+                        t = slot % PAGE16
+                        if l32 == 0:
+                            bo.buffer_store(
+                                vs, rsrc(v_scale), b * PAGE16 + t, cache_modifier=cm_out
+                            )
+                        r_v = rsrc(v_cache)
+                        for j in range_constexpr(ELEMS):
+                            q8 = fp8_pack4(e[j] / vs, 0.0, 0.0, 0.0) & 0xFF
+                            bo.buffer_store(
+                                fx.Int8(q8),
+                                r_v,
+                                b * PAGE_BYTES + (d0 + j) * PAGE16 + t,
+                                cache_modifier=cm_out,
+                            )
             else:
                 out = head_norm_rope(e, lane, gw4, cs, sn, eps)
                 if is_q:
@@ -549,46 +562,55 @@ def emit_pre_attn(
                         tk * HEAD_DIM + d0,
                     )
                 if is_k:
-                    if const_expr(mono_config.STATIC_KV_SCALE):
-                        ksc = fx.Float32(1.0)
+                    if const_expr(mono_config.NVFP4):
+                        if slot >= 0:
+                            k_store(
+                                k_cache, slot, [bf16_round(x) for x in out], l32,
+                                gs_kv, cm_out,
+                            )  # fmt: skip
                     else:
-                        am = fx.Float32(0.0)
-                        for j in range_constexpr(ELEMS):
-                            am = fx.max(am, fmath.absf(out[j]))
-                        am = butterfly(am, (16, 8, 4, 2, 1), fx.max)
-                        ksc = (am > 0.0).select(am / FP8_MAX, fx.Float32(1.0))
-                    if slot >= 0:
-                        b = page16_of(slot)
-                        t = slot % PAGE16
-                        if l32 == 0:
+                        if const_expr(mono_config.STATIC_KV_SCALE):
+                            ksc = fx.Float32(1.0)
+                        else:
+                            am = fx.Float32(0.0)
+                            for j in range_constexpr(ELEMS):
+                                am = fx.max(am, fmath.absf(out[j]))
+                            am = butterfly(am, (16, 8, 4, 2, 1), fx.max)
+                            ksc = (am > 0.0).select(am / FP8_MAX, fx.Float32(1.0))
+                        if slot >= 0:
+                            b = page16_of(slot)
+                            t = slot % PAGE16
+                            if l32 == 0:
+                                bo.buffer_store(
+                                    ksc,
+                                    rsrc(k_scale),
+                                    b * PAGE16 + t,
+                                    cache_modifier=cm_out,
+                                )
+                            qk = [bf16_round(out[j]) / ksc for j in range(ELEMS)]
                             bo.buffer_store(
-                                ksc,
-                                rsrc(k_scale),
-                                b * PAGE16 + t,
+                                fp8_pack4(qk[0], qk[1], qk[2], qk[3]),
+                                rsrc(k_cache),
+                                (
+                                    b * PAGE_BYTES
+                                    + (d0 // 16) * (PAGE16 * 16)
+                                    + t * 16
+                                    + d0 % 16
+                                )
+                                // 4,
                                 cache_modifier=cm_out,
                             )
-                        qk = [bf16_round(out[j]) / ksc for j in range(ELEMS)]
-                        bo.buffer_store(
-                            fp8_pack4(qk[0], qk[1], qk[2], qk[3]),
-                            rsrc(k_cache),
-                            (
-                                b * PAGE_BYTES
-                                + (d0 // 16) * (PAGE16 * 16)
-                                + t * 16
-                                + d0 % 16
-                            )
-                            // 4,
-                            cache_modifier=cm_out,
-                        )
                 if (ht == IK_TASK) & (slot >= 0):
                     qi = [bf16_round(out[j]) for j in range(ELEMS)]
-                    bo.buffer_store(
-                        fp8_pack4(qi[0], qi[1], qi[2], qi[3]),
-                        rsrc(index_cache),
-                        (slot * HEAD_DIM + d0) // 4,
-                        cache_modifier=cm_out,
-                    )
-
+                    if const_expr(mono_config.NVFP4):
+                        index_row_store(index_cache, slot, qi, l32, cm_out)
+                    else:
+                        bo.buffer_store(
+                            fp8_pack4(qi[0], qi[1], qi[2], qi[3]),
+                            rsrc(index_cache),
+                            (slot * HEAD_DIM + d0) // 4,
+                            cache_modifier=cm_out,
+                        )
         if const_expr(signal is not None):
             # every token's flag once the whole CTA's stores are out
             publish_done(signal[0], tid * N_HEAD_TASKS + ht, tid < tokens)
@@ -662,11 +684,16 @@ def emit_k1(
 
     def q_frag_head(tk, s, head):
         """This lane's MFMA B operand of token tk's index q of head `head`,
-        k-chunk s."""
+        k-chunk s: dims 32 s + 8 (lane / 16) .. + 7, or under NVFP4 index pages
+        32 (lane / 16) + 8 s .. + 7 (the dims of the lane's key operand)."""
         row = (tk * heads.count + head) * (HEAD_DIM // 2)
+        if const_expr(mono_config.NVFP4):
+            d0 = 32 * (lane // 16) + 8 * s
+        else:
+            d0 = 32 * s + 8 * (lane // 16)
         return fx.Vector(
             fx.ptr_load(
-                qs + (row + (32 * s + 8 * (lane // 16)) // 2),
+                qs + (row + d0 // 2),
                 result_type=fx.Vector.make_type(4, fx.Float32),
             )
         ).bitcast(fx.BFloat16)
@@ -716,187 +743,3 @@ def emit_k1(
 
 
 TL_POINTS = 8  # timeline stamps per CTA
-
-
-def build_pre_attn_kernel(
-    eps: float,
-    sm_scale: float,
-    init_blocks: int,
-    local_blocks: int,
-    tokens: int = 1,
-    timeline: bool = False,
-    heads: IndexHeads = ONE_INDEX_HEAD,
-):
-    """`@flyc.jit` launcher of K1 for this model's RMSNorm epsilon, attention
-    scale and sparse pinned blocks, a decode batch of `tokens` (<= MAX_TOKENS)
-    rows and the fused projection's index q `heads`."""
-    assert 1 <= tokens <= MAX_TOKENS
-    index_scale = index_scale_log2e(sm_scale)
-
-    @fx.struct
-    class Smem:
-        # FP8 activations, natural k order, one row per token
-        x8: fx.Array[fx.Int32, tokens * HIDDEN // 4, 16]
-        red: fx.Array[fx.Float32, WAVES * 64 * 4, 16]
-        tls: fx.Array[fx.Int64, TL_POINTS if timeline else 1, 16]  # timeline stamps
-        # every token's index q for the scorers, bf16 pairs
-        qs: fx.Array[fx.Float32, HEAD_DIM // 2 * tokens * heads.count, 16]
-
-    kernel_name = kernel_symbol(
-        "minimax_m3_pre_attn",
-        s=tokens,
-        ib=init_blocks,
-        lb=local_blocks,
-        ih=heads.count,
-        io=heads.own,
-        tl=timeline,
-        kps=mono_config.KV_PAGE_STRIDE,
-        sks=mono_config.STATIC_KV_SCALE,
-    )
-
-    # the JIT cache key holds the kernel's scalar closure values, not objects: the
-    # index heads go in as ints (a shared cache otherwise serves one rank's build
-    # to every rank)
-    ih_count, ih_own = heads.count, heads.own
-
-    @flyc.kernel(name=kernel_name, known_block_size=[THREADS, 1, 1])
-    def pre_attn_kernel(
-        ar: Int64,
-        res: Int64,
-        h_out: Int64,
-        g_in: Int64,
-        w_qkv: Int64,
-        s_qkv: Int64,
-        g_q: Int64,
-        g_k: Int64,
-        g_iq: Int64,
-        g_ik: Int64,
-        cos_sin: Int64,
-        positions: Int64,
-        slot_mapping: Int64,
-        k_cache: Int64,
-        v_cache: Int64,
-        k_scale: Int64,
-        v_scale: Int64,
-        index_cache: Int64,
-        q_out: Int64,
-        iq_out: Int64,
-        block_table: Int64,
-        seq_lens: Int64,
-        bt_width: Int32,
-        q_len: Int32,
-        iscore: Int64,
-        scratch: Int64,
-        step: Int64,
-        layer: Int32,
-        tl: Int64,
-    ):
-        tid = fx.thread_idx.x
-        bid = fx.block_idx.x
-        lane = tid % 64
-        wave = tid // 64
-        lds = fx.SharedAllocator().allocate(Smem).peek()
-        x8 = lds.x8.ptr
-        red = lds.red.ptr
-        tls = lds.tls.ptr
-        qs = lds.qs.ptr
-
-        def stamp(k):
-            """`timeline`: s_memrealtime (100 MHz) of this CTA passing point k, kept
-            in LDS until the kernel ends."""
-            # The compile-time and traced conditions cannot share one ``and``.
-            if const_expr(timeline):  # noqa: SIM102
-                if tid == 0:
-                    fx.ptr_store(memrealtime(), tls + k)
-
-        if const_expr(timeline):  # noqa: SIM102
-            if tid < TL_POINTS:  # same wave as the stamping thread: ordered
-                fx.ptr_store(fx.Int64(0), tls + tid)
-        stamp(0)
-        emit_k1(
-            tid, bid, lane, wave, x8, red, qs, stamp, step, layer, eps, index_scale,
-            tokens, q_len, init_blocks, local_blocks, IndexHeads(ih_count, ih_own),
-            (
-                ar, res, h_out, g_in, w_qkv, s_qkv, g_q, g_k, g_iq, g_ik,
-                cos_sin, positions, slot_mapping, k_cache, v_cache, k_scale,
-                v_scale, index_cache, q_out,
-                iq_out, block_table, seq_lens, iscore, scratch,
-            ),
-            bt_width,
-        )  # fmt: skip
-        if const_expr(timeline):  # noqa: SIM102
-            if tid < TL_POINTS:
-                fx.generic_store(
-                    fx.inttoptr(
-                        fx.PointerType.get(fx.Int64.ir_type, fx.AddressSpace.Global, 8),
-                        tl + fx.Int64((bid * TL_POINTS + tid) * 8),
-                    ),
-                    fx.ptr_load(tls + tid),
-                )
-
-    @flyc.jit
-    def launch_pre_attn(
-        ar: Int64,
-        res: Int64,
-        h_out: Int64,
-        g_in: Int64,
-        w_qkv: Int64,
-        s_qkv: Int64,
-        g_q: Int64,
-        g_k: Int64,
-        g_iq: Int64,
-        g_ik: Int64,
-        cos_sin: Int64,
-        positions: Int64,
-        slot_mapping: Int64,
-        k_cache: Int64,
-        v_cache: Int64,
-        k_scale: Int64,
-        v_scale: Int64,
-        index_cache: Int64,
-        q_out: Int64,
-        iq_out: Int64,
-        block_table: Int64,
-        seq_lens: Int64,
-        bt_width: Int32,
-        q_len: Int32,
-        iscore: Int64,
-        scratch: Int64,
-        step: Int64,
-        layer: Int32,
-        tl: Int64,
-        stream: fx.Stream = _CURRENT_STREAM,
-    ):
-        pre_attn_kernel(
-            ar,
-            res,
-            h_out,
-            g_in,
-            w_qkv,
-            s_qkv,
-            g_q,
-            g_k,
-            g_iq,
-            g_ik,
-            cos_sin,
-            positions,
-            slot_mapping,
-            k_cache,
-            v_cache,
-            k_scale,
-            v_scale,
-            index_cache,
-            q_out,
-            iq_out,
-            block_table,
-            seq_lens,
-            bt_width,
-            q_len,
-            iscore,
-            scratch,
-            step,
-            layer,
-            tl,
-        ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
-
-    return launch_pre_attn

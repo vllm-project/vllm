@@ -189,3 +189,23 @@ def test_build_draft_attn_metadata_recomputes_dcp_local_seq_lens(draft_dcp_size)
     assert isinstance(local, torch.Tensor)
     assert local.data_ptr() == fake.input_buffers.dcp_local_seq_lens.data_ptr()
     assert local.tolist() == [1, 4, 8, 0]
+
+
+@pytest.mark.parametrize(
+    ("cg_mode", "expected"),
+    [(CUDAGraphMode.FULL, 1024), (CUDAGraphMode.PIECEWISE, 300)],
+)
+def test_build_draft_attn_metadata_full_replay_uses_capture_max_seq_len(
+    cg_mode, expected
+):
+    """A FULL replay runs kernels captured with max_model_len; metadata built
+    for a shorter max_seq_len can disagree with them (e.g. FA3's non-causal
+    window clamp changes its scheduler-metadata layout)."""
+    fake = _make_fake_speculator(max_model_len=1024, draft_max_seq_len=300)
+    base = torch.tensor([100, 200], dtype=torch.int32)
+
+    captured = _run_build(
+        fake, num_reqs=2, num_reqs_padded=2, base=base, step=1, cg_mode=cg_mode
+    )
+
+    assert captured["max_seq_len"] == expected
