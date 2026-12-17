@@ -68,9 +68,6 @@ MIN_ROWS = 1
 # Above it, releases without `sort` run the routing's sorting prefill pair,
 # whose sort the experts repeat.
 ROUTER_MAX_ROWS = 1024
-# Smallest per-rank row count where fused EP dispatch/combine beats all-gather
-# + local experts + reduce-scatter on token-sharded prefill steps.
-FUSED_EP_MIN_ROWS_PER_RANK = 64
 # Largest step of the decode ReLU² MLP routes, by intermediate size: where the
 # layer beats the stock linears (the shared expert beside the experts on the
 # aux stream), measured on TP8 + EP8 MI355X with CUDA graphs.
@@ -597,9 +594,6 @@ class AkrFusedEp:
                 max_tokens,
             )
         return cls(rt, weights, norm_scale, max_tokens)
-
-    def serves(self, num_rows: int) -> bool:
-        return num_rows >= FUSED_EP_MIN_ROWS_PER_RANK
 
     def __call__(
         self,
