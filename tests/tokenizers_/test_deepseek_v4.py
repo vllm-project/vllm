@@ -659,3 +659,30 @@ def test_deepseek_v4_request_tools_do_not_mutate_caller_messages():
     _tokenizer().apply_chat_template(messages, tools=_request_tools(), tokenize=False)
 
     assert messages == snapshot
+
+
+def test_deepseek_v4_merge_tool_messages_avoids_deepcopy():
+    """merge_tool_messages must shallow-copy without deep-copying nested values."""
+    from vllm.tokenizers.deepseek_v4_encoding import merge_tool_messages
+
+    class _NoDeepCopy:
+        def __deepcopy__(self, memo):
+            raise AssertionError("merge_tool_messages must not deepcopy payload")
+
+    sentinel = _NoDeepCopy()
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image", "image": sentinel},
+                {"type": "text", "text": "hi"},
+            ],
+        },
+        {"role": "assistant", "content": "calling", "meta": sentinel},
+        {"role": "tool", "tool_call_id": "t1", "content": "res"},
+    ]
+    merged = merge_tool_messages(messages)
+    assert len(merged) == 3
+    assert merged[1] is not messages[1]
+    assert merged[1]["meta"] is sentinel
+    assert merged[2]["content_blocks"][0]["type"] == "tool_result"

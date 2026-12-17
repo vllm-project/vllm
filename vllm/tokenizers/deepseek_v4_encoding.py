@@ -457,16 +457,15 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     merged: List[Dict[str, Any]] = []
 
-    for msg in messages:
-        msg = copy.deepcopy(msg)
-        role = msg.get("role")
+    for raw_msg in messages:
+        role = raw_msg.get("role")
 
         if role == "tool":
             # Convert tool message to a user message with tool_result block
             tool_block = {
                 "type": "tool_result",
-                "tool_use_id": msg.get("tool_call_id", ""),
-                "content": msg.get("content", ""),
+                "tool_use_id": raw_msg.get("tool_call_id", ""),
+                "content": raw_msg.get("content", ""),
             }
             # Merge into previous message if it's already a user (merged tool)
             if merged and merged[-1].get("role") == "user" and "content_blocks" in merged[-1]:
@@ -478,7 +477,7 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 })
         elif role == "user":
             # Flatten OpenAI-style content blocks (images become placeholders)
-            text_content = flatten_content_blocks(msg.get("content", ""))
+            text_content = flatten_content_blocks(raw_msg.get("content", ""))
             text_block = {"type": "text", "text": text_content}
             if merged and merged[-1].get("role") == "user" and "content_blocks" in merged[-1] and merged[-1].get("task") is None:
                 merged[-1]["content_blocks"].append(text_block)
@@ -490,11 +489,11 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 }
                 # Preserve extra fields (task, wo_eos, mask, etc.)
                 for key in ("task", "wo_eos", "mask"):
-                    if key in msg:
-                        new_msg[key] = msg[key]
+                    if key in raw_msg:
+                        new_msg[key] = raw_msg[key]
                 merged.append(new_msg)
         else:
-            merged.append(msg)
+            merged.append(dict(raw_msg))
 
     return merged
 
