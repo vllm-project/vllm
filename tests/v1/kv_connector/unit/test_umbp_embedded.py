@@ -987,13 +987,15 @@ def test_synchronous_load_blocks_skip_zeroing(monkeypatch, socket_dir, load_fail
     (group,) = kv_cache_config.kv_cache_groups
     spec = group.kv_cache_specs["layer2"]
     assert isinstance(spec, AttentionSpec)
-    # Mixed precision makes core zero new blocks.
+    # Mixed precision makes planning require zeroing new blocks.
     mixed_specs = {
         "layer1": group.kv_cache_specs["layer1"],
         "layer2": replace(spec, dtype=torch.bfloat16),
     }
     kv_cache_config = replace(
-        kv_cache_config, kv_cache_groups=[replace(group, kv_cache_specs=mixed_specs)]
+        kv_cache_config,
+        kv_cache_groups=[replace(group, kv_cache_specs=mixed_specs)],
+        needs_kv_cache_zeroing=True,
     )
     vllm_config = create_vllm_config(
         kv_connector="UMBPStoreConnector",

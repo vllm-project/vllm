@@ -8,13 +8,11 @@ import pytest
 from tests.utils import RemoteOpenAIServer
 from vllm.tokenizers import get_tokenizer
 
-pytestmark = pytest.mark.skip_rust_frontend(
-    "unsets a null chat_template_kwargs value on every route"
-)
-
 
 @pytest.mark.asyncio
-async def test_null_enable_thinking_with_custom_template(tmp_path):
+async def test_null_enable_thinking_uses_template_default(tmp_path):
+    """A null kwarg counts as unset: the prompt opens the template's default
+    thinking block, and the parser reads the output as reasoning."""
     model = "Qwen/Qwen3-1.7B"
     template = tmp_path / "chat_template.jinja"
     template.write_text(
@@ -54,15 +52,16 @@ async def test_null_enable_thinking_with_custom_template(tmp_path):
                 },
             )
             response = await client.responses.create(**request)
-            assert response.output_text == "Hello"
-            assert [item.type for item in response.output] == ["message"]
+            (item,) = response.output
+            assert item.type == "reasoning"
+            assert item.content[0].text == "Hello"
 
             stream = await client.responses.create(**request, stream=True)
             events = [event async for event in stream]
             assert [
                 event.delta
                 for event in events
-                if event.type == "response.output_text.delta"
+                if event.type == "response.reasoning_text.delta"
             ] == ["Hello"]
 
             completion = await client.chat.completions.create(
@@ -71,9 +70,6 @@ async def test_null_enable_thinking_with_custom_template(tmp_path):
                 max_completion_tokens=1,
                 temperature=0.0,
                 logit_bias={str(token_id): 100},
-                extra_body={
-                    "chat_template_kwargs": {"enable_thinking": None},
-                    "include_reasoning": False,
-                },
+                extra_body={"chat_template_kwargs": {"enable_thinking": None}},
             )
-            assert completion.choices[0].message.content == "Hello"
+            assert completion.choices[0].message.reasoning == "Hello"
