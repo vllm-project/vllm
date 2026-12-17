@@ -305,7 +305,7 @@ def parsed_derenderer(tokenizer):
 
 
 def test_non_streaming_derender_initializes_parser_prefix(
-    derenderer, tokenizer, monkeypatch
+    parsed_derenderer, tokenizer, monkeypatch
 ):
     from unittest.mock import MagicMock
 
@@ -318,8 +318,7 @@ def test_non_streaming_derender_initializes_parser_prefix(
         None,
         [FunctionCall(name="tool", arguments="{}")],
     )
-    monkeypatch.setattr(derenderer, "parser", MagicMock(return_value=parser))
-    monkeypatch.setattr(derenderer, "enable_auto_tools", True)
+    monkeypatch.setattr(parsed_derenderer, "parser", MagicMock(return_value=parser))
     generated_ids = tokenizer.encode("answer", add_special_tokens=False)
     response = GenerateTokensResponse(
         request_id="test",
@@ -338,7 +337,7 @@ def test_non_streaming_derender_initializes_parser_prefix(
         tools=_WEATHER_TOOLS,
     )
 
-    choices, _, _ = derenderer._derender_chat(response, request)
+    choices, _, _ = parsed_derenderer._derender_chat(response, request)
 
     parser.set_prompt_token_ids.assert_called_once_with([11, 12])
     assert choices[0].message.tool_calls[0].function.name == "tool"
@@ -436,7 +435,7 @@ _WEATHER_TOOLS = [
     ["auto", "required", {"type": "function", "function": {"name": "get_weather"}}],
 )
 def test_derender_text_choices_builds_request_from_parse_context(
-    derenderer, monkeypatch, tool_choice
+    parsed_derenderer, monkeypatch, tool_choice
 ):
     """Every tool_choice survives the synthetic request validators, the
     history count is seeded and parallel_tool_calls=false keeps one call."""
@@ -449,8 +448,7 @@ def test_derender_text_choices_builds_request_from_parse_context(
             FunctionCall(name="get_weather", arguments="{}"),
         ],
     )
-    monkeypatch.setattr(derenderer, "parser", MagicMock(return_value=parser))
-    monkeypatch.setattr(derenderer, "enable_auto_tools", True)
+    monkeypatch.setattr(parsed_derenderer, "parser", MagicMock(return_value=parser))
     parse_context = ParseContext.model_validate(
         {
             "tools": _WEATHER_TOOLS,
@@ -461,7 +459,7 @@ def test_derender_text_choices_builds_request_from_parse_context(
     )
     output = MagicMock(text="raw", token_ids=[1, 2], finish_reason="stop")
 
-    ((message, finish_reason),), _ = derenderer._derender_text_choices(
+    ((message, finish_reason),), _ = parsed_derenderer._derender_text_choices(
         [output], parse_context.to_chat_request(), 3, [11]
     )
 
@@ -476,7 +474,7 @@ def test_derender_text_choices_builds_request_from_parse_context(
 
 @pytest.mark.parametrize("tool_choice", ["none", None])
 def test_derender_text_choices_drops_tool_calls_without_tool_choice(
-    derenderer, monkeypatch, tool_choice
+    parsed_derenderer, monkeypatch, tool_choice
 ):
     """Generate output_mode="derender" drops tool calls a parser returned
     for tool_choice "none" (Harmony ignores it) or null, like coupled chat."""
@@ -486,14 +484,13 @@ def test_derender_text_choices_drops_tool_calls_without_tool_choice(
         None,
         [FunctionCall(name="get_weather", arguments="{}")],
     )
-    monkeypatch.setattr(derenderer, "parser", MagicMock(return_value=parser))
-    monkeypatch.setattr(derenderer, "enable_auto_tools", True)
+    monkeypatch.setattr(parsed_derenderer, "parser", MagicMock(return_value=parser))
     parse_context = ParseContext.model_validate(
         {"tools": _WEATHER_TOOLS, "tool_choice": tool_choice}
     )
     output = MagicMock(text="raw", token_ids=[1, 2], finish_reason="stop")
 
-    ((message, finish_reason),), _ = derenderer._derender_text_choices(
+    ((message, finish_reason),), _ = parsed_derenderer._derender_text_choices(
         [output], parse_context.to_chat_request(), 0, None
     )
 
