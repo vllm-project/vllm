@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from humming.config import WeightScale2Type as WeightScale2Type
     from humming.config import WeightScaleType as WeightScaleType
     from humming.dtypes import DataType as DataType
+    from humming.dtypes import IntegerType as IntegerType
     from humming.forward import humming_forward as humming_forward
     from humming.forward import may_process_input as may_process_input
     from humming.forward import may_quant_input as may_quant_input
@@ -55,12 +56,16 @@ if TYPE_CHECKING:
     from humming.transform import (
         prepare_and_transform_humming_tensors as prepare_and_transform_humming_tensors,
     )
+    from humming.transform import (
+        prepare_layer_config as prepare_layer_config,
+    )
     from humming.tune import get_heuristics_config as get_heuristics_config
     from humming.utils.weight import quantize_weight as quantize_weight
 
 _EXPORTS: dict[str, str] = {
     "dtypes": "humming.dtypes",
     "DataType": "humming.dtypes:DataType",
+    "IntegerType": "humming.dtypes:IntegerType",
     "GemmType": "humming.config:GemmType",
     "LayerConfig": "humming.config:LayerConfig",
     "WeightScaleType": "humming.config:WeightScaleType",
@@ -74,6 +79,7 @@ _EXPORTS: dict[str, str] = {
     "prepare_and_transform_humming_tensors": (
         "humming.transform:prepare_and_transform_humming_tensors"
     ),
+    "prepare_layer_config": "humming.transform:prepare_layer_config",
     "get_heuristics_config": "humming.tune:get_heuristics_config",
     "BaseInputSchema": "humming.schema:BaseInputSchema",
     "BaseWeightSchema": "humming.schema:BaseWeightSchema",

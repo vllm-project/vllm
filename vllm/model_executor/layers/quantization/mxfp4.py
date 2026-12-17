@@ -524,10 +524,30 @@ def _use_k3_situ_aiter(moe: FusedMoEConfig) -> bool:
     )
 
 
+_PRE_PROCESSED_MXFP4_MOE_BACKENDS = frozenset(
+    {
+        Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
+        Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
+        Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM,
+        Mxfp4MoeBackend.HUMMING,
+        Mxfp4MoeBackend.MARLIN,
+        Mxfp4MoeBackend.BATCHED_MARLIN,
+        Mxfp4MoeBackend.DEEPGEMM_MXFP4,
+        Mxfp4MoeBackend.B12X_MXFP4_MXFP8,
+        Mxfp4MoeBackend.B12X_MXFP4_BF16,
+        Mxfp4MoeBackend.EMULATION,
+        Mxfp4MoeBackend.CPU,
+    }
+)
+
+
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     """MXFP4 MoE quantization method."""
 
-    supports_pre_processed_weights = True
+    _allow_pre_processed_weights = True
 
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe)
@@ -536,6 +556,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.activation_key = _resolve_activation_key(activation_key)
         self.is_k3_situ_aiter = False
         self.mxfp4_backend, self.experts_cls = self._select_backend()
+        self.supports_pre_processed_weights = (
+            self._allow_pre_processed_weights
+            and self.mxfp4_backend in _PRE_PROCESSED_MXFP4_MOE_BACKENDS
+        )
         if self.mxfp4_backend == Mxfp4MoeBackend.HUMMING:
             # Experts trained against quantized activations run on them when
             # the checkpoint declares none.
@@ -890,10 +914,22 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return
 
         if is_weights_pre_processed():
-            if self.mxfp4_backend != Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8:
+            if not self.supports_pre_processed_weights:
                 raise RuntimeError(
-                    "pre-processed weights require FLASHINFER_TRTLLM_MXFP4_MXFP8 "
-                    f"moe backend, got {self.mxfp4_backend}"
+                    "pre-processed weights are not supported for "
+                    f"moe backend {self.mxfp4_backend}"
+                )
+            if self.mxfp4_backend == Mxfp4MoeBackend.HUMMING:
+                from vllm.model_executor.layers.quantization.utils.humming import (
+                    humming_moe_input_schema,
+                    restore_humming_moe_kernel_format,
+                )
+
+                restore_humming_moe_kernel_format(
+                    layer,
+                    quant_config={"quant_method": "mxfp4"},
+                    input_schema=humming_moe_input_schema(self.activation_key),
+                    allow_input_schema_fallback=False,
                 )
             self._build_moe_kernel(layer)
             return
@@ -1007,7 +1043,7 @@ class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE checkpoints using `weight_packed` parameter names."""
 
     # Processed weights no longer match the registered checkpoint names.
-    supports_pre_processed_weights = False
+    _allow_pre_processed_weights = False
 
     @property
     def supports_expert_substitution(self) -> bool:

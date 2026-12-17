@@ -166,6 +166,10 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
         """Convert the loaded weights on `layer` in place to the kernel's format."""
         raise NotImplementedError
 
+    def restore_pre_processed_weights(self, layer: torch.nn.Module) -> None:
+        """Rebuild process-local runtime state for already post-processed weights."""
+        return None
+
     @abstractmethod
     def apply_weights(
         self,

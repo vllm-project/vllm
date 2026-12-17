@@ -526,10 +526,10 @@ def build_model_from_processed_weights(
         for name, value in attrs.items():
             setattr(model, name, value)
         with weights_already_processed():
+            _materialize_remaining_meta_tensors(
+                model, torch.device(target_device.type, device_index)
+            )
             process_weights_after_loading(model, model_config, target_device)
-        _materialize_remaining_meta_tensors(
-            model, torch.device(target_device.type, device_index)
-        )
     return model.eval()
 
 
@@ -582,7 +582,10 @@ def _register_processed_tensors(
         registered[name] = obj
 
     for name, tensor in tensors.items():
-        _register(name, tensor, manifest["tensors"][name]["is_param"])
+        meta = manifest["tensors"][name]
+        _register(name, tensor, meta["is_param"])
+        if meta.get("retired"):
+            registered[name].retired = True
 
     for alias_name, canonical_name in aliases.items():
         obj = registered.get(canonical_name)
@@ -596,8 +599,106 @@ def _register_processed_tensors(
         _register(alias_name, obj, isinstance(obj, nn.Parameter))
 
 
+_MODULE_INTERNAL_DICT_KEYS = frozenset(
+    {
+        "_parameters",
+        "_buffers",
+        "_non_persistent_buffers_set",
+        "_backward_pre_hooks",
+        "_backward_hooks",
+        "_is_full_backward_hook",
+        "_forward_hooks",
+        "_forward_hooks_with_kwargs",
+        "_forward_hooks_always_called",
+        "_forward_pre_hooks",
+        "_forward_pre_hooks_with_kwargs",
+        "_state_dict_hooks",
+        "_state_dict_pre_hooks",
+        "_load_state_dict_pre_hooks",
+        "_load_state_dict_post_hooks",
+        "_modules",
+    }
+)
+
+
+def _materialize_meta_tensor(
+    tensor: torch.Tensor,
+    device: torch.device,
+    memo: dict[int, torch.Tensor],
+    keep_alive: list[object],
+) -> torch.Tensor:
+    key = id(tensor)
+    materialized = memo.get(key)
+    if materialized is None:
+        keep_alive.append(tensor)
+        materialized = torch.empty_like(tensor, device=device)
+        memo[key] = materialized
+    return materialized
+
+
+def _materialize_attr_meta_tensors(
+    value: Any,
+    device: torch.device,
+    memo: dict[int, torch.Tensor],
+    keep_alive: list[object],
+    visited_objs: set[int],
+    depth: int = 0,
+) -> tuple[Any, bool]:
+    if isinstance(value, torch.Tensor):
+        if not isinstance(value, nn.Parameter) and value.device.type == "meta":
+            return _materialize_meta_tensor(value, device, memo, keep_alive), True
+        return value, False
+    if isinstance(value, (nn.Module, type, str, bytes, bytearray, int, float, bool)):
+        return value, False
+    if depth >= 3:
+        return value, False
+    if isinstance(value, list):
+        obj_id = id(value)
+        if obj_id in visited_objs:
+            return value, False
+        visited_objs.add(obj_id)
+        keep_alive.append(value)
+        changed = False
+        for idx, item in enumerate(value):
+            new_item, item_changed = _materialize_attr_meta_tensors(
+                item, device, memo, keep_alive, visited_objs, depth + 1
+            )
+            if item_changed:
+                value[idx] = new_item
+                changed = True
+        return value, changed
+    if isinstance(value, tuple):
+        items = []
+        changed = False
+        for item in value:
+            new_item, item_changed = _materialize_attr_meta_tensors(
+                item, device, memo, keep_alive, visited_objs, depth + 1
+            )
+            items.append(new_item)
+            changed = changed or item_changed
+        return (tuple(items) if changed else value), changed
+    if hasattr(value, "__dict__"):
+        obj_id = id(value)
+        if obj_id in visited_objs:
+            return value, False
+        visited_objs.add(obj_id)
+        keep_alive.append(value)
+        for attr, sub_val in list(vars(value).items()):
+            new_sub, sub_changed = _materialize_attr_meta_tensors(
+                sub_val, device, memo, keep_alive, visited_objs, depth + 1
+            )
+            if sub_changed:
+                setattr(value, attr, new_sub)
+    return value, False
+
+
 def _materialize_remaining_meta_tensors(model: nn.Module, device: torch.device) -> None:
-    """Allocate tensors the daemon did not provide (left uninitialized)."""
+    """Allocate tensors the daemon did not provide (left uninitialized),
+    including non-registered module/helper workspace tensors created while
+    initializing the model under `torch.device("meta")`."""
+    memo: dict[int, torch.Tensor] = {}
+    keep_alive: list[object] = []
+    visited_objs: set[int] = set()
     for module_name, module in model.named_modules():
         for leaf, param in list(module._parameters.items()):
             if param is not None and param.device.type == "meta":
@@ -607,8 +708,19 @@ def _materialize_remaining_meta_tensors(model: nn.Module, device: torch.device) 
                     leaf,
                 )
                 module._parameters[leaf] = nn.Parameter(
-                    torch.empty_like(param, device=device), requires_grad=False
+                    _materialize_meta_tensor(param.data, device, memo, keep_alive),
+                    requires_grad=False,
                 )
         for leaf, buffer in list(module._buffers.items()):
             if buffer is not None and buffer.device.type == "meta":
-                module._buffers[leaf] = torch.empty_like(buffer, device=device)
+                module._buffers[leaf] = _materialize_meta_tensor(
+                    buffer, device, memo, keep_alive
+                )
+        for attr, val in list(module.__dict__.items()):
+            if attr in _MODULE_INTERNAL_DICT_KEYS:
+                continue
+            new_val, changed = _materialize_attr_meta_tensors(
+                val, device, memo, keep_alive, visited_objs
+            )
+            if changed:
+                module.__dict__[attr] = new_val

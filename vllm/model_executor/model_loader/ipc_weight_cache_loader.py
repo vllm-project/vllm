@@ -14,18 +14,30 @@ from typing import TypeVar
 import torch
 import torch.nn as nn
 
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.config.load import LoadConfig
 from vllm.distributed import get_pp_group
 from vllm.logger import init_logger
-from vllm.model_executor.model_loader.base_loader import BaseModelLoader
+from vllm.model_executor.model_loader.base_loader import (
+    BaseModelLoader,
+    bind_model_loader,
+)
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.utils import (
     build_model_from_processed_weights,
     get_draft_load_config,
 )
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+from vllm.model_executor.utils import weights_already_processed
+from vllm.platforms import current_platform
 from vllm.preload.ipc_backends import IPC_BACKENDS
-from vllm.preload.ipc_backends.base import rebuild_entries, record_bytes
+from vllm.preload.ipc_backends.base import (
+    StorageEntry,
+    rebuild_entries,
+    record_bytes,
+    storage_bytes,
+)
+from vllm.preload.ipc_backends.host_shm import HostShmGpuStorageEntry
 from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
 from vllm.preload.protocol import (
     CacheConfigMismatchError,
@@ -101,11 +113,20 @@ class IpcWeightCacheLoader(BaseModelLoader):
         self.state_timeout_s: float = float(
             extra_config.pop("state_timeout_s", _STATE_TIMEOUT_S)
         )
+        self.mode: str = str(extra_config.pop("mode", "auto"))
+        if self.mode not in ("auto", "zero_copy", "host_shm"):
+            raise ValueError(
+                f"Unsupported ipc_cache mode {self.mode!r}; expected one of "
+                "['auto', 'zero_copy', 'host_shm']"
+            )
         if extra_config:
             raise ValueError(
                 f"Unexpected extra config keys for load format "
                 f"{load_config.load_format}: {sorted(extra_config)}"
             )
+        self._backend_name: str | None = None
+        self._cache_key: WeightCacheKey | None = None
+        self._loaded_model_path: str | None = None
 
     def get_external_weight_memory(self, vllm_config: VllmConfig) -> int:
         total = self._daemon_memory()
@@ -158,8 +179,144 @@ class IpcWeightCacheLoader(BaseModelLoader):
         DefaultModelLoader(self._fallback_load_config()).download_model(model_config)
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
+        if self._backend_name == "host_shm":
+            self.reload_model(
+                get_current_vllm_config(),
+                model_config,
+                model,
+                is_checkpoint_format=False,
+            )
+            return
         raise NotImplementedError(
-            "Standalone weight reload is not supported for load format 'ipc_cache'"
+            "Standalone weight reload is only supported for load format "
+            "'ipc_cache' when connected to a 'host_shm' weight cache daemon"
+        )
+
+    def on_sleep(self, level: int) -> None:
+        if self._backend_name != "host_shm":
+            raise RuntimeError(
+                f"Sleep mode (level={level}) is not supported with ipc_cache "
+                f"backend {self._backend_name!r}, whose GPU weights live in "
+                "external daemon allocations. Start `vllm preload` with "
+                "`--weight-cache-backend host_shm` to combine `ipc_cache` "
+                "with `--enable-sleep-mode`."
+            )
+
+    def reload_model(
+        self,
+        vllm_config: VllmConfig,
+        model_config: ModelConfig,
+        model: nn.Module,
+        *,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        if self._backend_name is not None and self._backend_name != "host_shm":
+            raise RuntimeError(
+                f"In-place weight reload is only supported for ipc_cache "
+                f"backend 'host_shm' (current backend: {self._backend_name!r})"
+            )
+        if (
+            self._cache_key is not None
+            and self._loaded_model_path == model_config.model
+        ):
+            cache_key = self._cache_key
+        else:
+            cache_key = build_weight_cache_key(
+                vllm_config, model_config, is_draft=self.is_draft
+            )
+        response = self._request_raw_state(cache_key, is_reload=True)
+        backend = response.get("backend")
+        if backend != "host_shm":
+            raise RuntimeError(
+                f"Expected 'host_shm' daemon backend for reload_model, got {backend!r}"
+            )
+        self._reload_from_host_shm_entries(
+            model,
+            response["manifest"],
+            response["storages"],
+            response["aliases"],
+        )
+        target_device = torch.device(
+            current_platform.device_type, torch.accelerator.current_device_index()
+        )
+        with weights_already_processed():
+            finalize_model_weights(model, target_device)
+
+    def _reload_from_host_shm_entries(
+        self,
+        model: nn.Module,
+        manifest: dict,
+        entries: list[StorageEntry],
+        aliases: dict[str, str],
+    ) -> None:
+        """Stream `/dev/shm` GPU weight packs directly into `model`'s existing
+        `CuMemAllocator` storages in place without temporary GPU allocations."""
+        device_index = torch.accelerator.current_device_index()
+        live_tensors: dict[str, torch.Tensor] = {}
+        for name, param in model.named_parameters(remove_duplicate=False):
+            live_tensors[name] = param.data
+        for name, buf in model.named_buffers(remove_duplicate=False):
+            live_tensors.setdefault(name, buf)
+
+        tensors_by_storage: dict[int, list[str]] = {}
+        for name, meta in manifest["tensors"].items():
+            tensors_by_storage.setdefault(meta["storage"], []).append(name)
+
+        cleanups: list[Callable[[], None]] = []
+        cache: dict[object, object] = {"__cleanups__": cleanups}
+        copied_storages = 0
+        try:
+            for storage_idx, entry in enumerate(entries):
+                if not isinstance(entry, HostShmGpuStorageEntry):
+                    continue
+                names = tensors_by_storage.get(storage_idx, ())
+                if not names:
+                    continue
+                pack, must_close = entry.open_pack(device_index, cache)
+                try:
+                    assert pack.host_view is not None
+                    src = pack.host_view[
+                        entry.byte_offset : entry.byte_offset + entry.nbytes
+                    ]
+                    first_live = live_tensors.get(names[0])
+                    if (
+                        first_live is not None
+                        and first_live.device.type != "cpu"
+                        and first_live.untyped_storage().nbytes() == entry.nbytes
+                    ):
+                        dst_bytes = storage_bytes(first_live.untyped_storage())
+                        dst_bytes.copy_(src, non_blocking=pack.registered)
+                        copied_storages += 1
+                    else:
+                        # Fallback for any tensor whose storage was reallocated
+                        # independently after load.
+                        rebuilt = rebuild_tensors(
+                            {
+                                "storages": [manifest["storages"][storage_idx]],
+                                "tensors": {
+                                    n: {**manifest["tensors"][n], "storage": 0}
+                                    for n in names
+                                },
+                            },
+                            [src],
+                        )
+                        for n, host_t in rebuilt.items():
+                            dst_t = live_tensors.get(n)
+                            if dst_t is not None and dst_t.device.type != "cpu":
+                                dst_t.copy_(host_t, non_blocking=pack.registered)
+                        copied_storages += 1
+                finally:
+                    if must_close:
+                        pack.close()
+        finally:
+            for fn in reversed(cleanups):
+                with contextlib.suppress(BaseException):
+                    fn()
+        torch.accelerator.synchronize(device_index)
+        logger.info(
+            "Reloaded %d GPU weight storages (+%d aliases) in place from host_shm",
+            copied_storages,
+            len(aliases),
         )
 
     @instrument(span_name="Load model")
@@ -172,8 +329,11 @@ class IpcWeightCacheLoader(BaseModelLoader):
         check_weight_cache_loader_support(
             vllm_config, model_config, is_draft=self.is_draft
         )
+        cache_key = build_weight_cache_key(
+            vllm_config, model_config, is_draft=self.is_draft
+        )
         try:
-            state = self._fetch_state(vllm_config, model_config)
+            state = self._request_state(cache_key)
         except (WeightCacheUnavailableError, CacheConfigMismatchError) as e:
             if not self.fallback:
                 raise
@@ -183,11 +343,26 @@ class IpcWeightCacheLoader(BaseModelLoader):
             model = self._fallback_load(vllm_config, model_config, prefix)
             record_external_weight_fallback(self._resolve_socket_path())
             return model
+        if (
+            self._backend_name != "host_shm"
+            and vllm_config.model_config.enable_sleep_mode
+        ):
+            raise ValueError(
+                f"--enable-sleep-mode cannot be combined with ipc_cache backend "
+                f"{self._backend_name!r}. Start `vllm preload` with "
+                "`--weight-cache-backend host_shm` so weights are loaded into "
+                "the engine's own CuMemAllocator pool."
+            )
+        self._cache_key = cache_key
+        self._loaded_model_path = model_config.model
         model = self._build_model(vllm_config, model_config, prefix, state)
-        self._watch_daemon()
+        bind_model_loader(model, self)
+        if self._backend_name != "host_shm":
+            self._watch_daemon()
         logger.info(
-            "Mapped %d tensors from the weight cache daemon via zero-copy sharing",
+            "Loaded %d tensors from the weight cache daemon (backend=%s)",
             len(state.manifest["tensors"]),
+            self._backend_name,
         )
         return model
 
@@ -254,30 +429,55 @@ class IpcWeightCacheLoader(BaseModelLoader):
                     )
                 )
 
-    def _request_state(self, cache_key: WeightCacheKey) -> WeightCacheState:
-        if self.fallback:
-            return self._request_state_once(cache_key)
-        return self._with_startup_wait(lambda: self._request_state_once(cache_key))
+    def _request_raw_state(
+        self, cache_key: WeightCacheKey, *, is_reload: bool = False
+    ) -> dict:
+        def _once() -> dict:
+            with self._connect(self.state_timeout_s) as conn:
+                send_msg(
+                    conn,
+                    {
+                        "cmd": "get_state",
+                        "cache_key": cache_key,
+                        "is_reload": is_reload,
+                    },
+                )
+                response = recv_msg(conn)
+            status = response.get("status")
+            if status == "mismatch":
+                raise CacheConfigMismatchError(
+                    f"WeightCacheKey mismatch on fields: {response['fields']}"
+                )
+            if status != "ok":
+                raise WeightCacheUnavailableError(
+                    f"Weight cache daemon error: {response['message']}"
+                )
+            backend = response.get("backend")
+            if not (backend == "host_shm" and self.socket_path is not None):
+                self._check_gpu_uuid(response["gpu_uuid"])
+            if backend not in IPC_BACKENDS:
+                raise CacheConfigMismatchError(
+                    f"weight_cache_backend mismatch: unsupported backend {backend!r}"
+                )
+            if self.mode == "host_shm" and backend != "host_shm":
+                raise CacheConfigMismatchError(
+                    f"ipc_cache mode='host_shm' requires a 'host_shm' daemon, "
+                    f"got {backend!r}"
+                )
+            if self.mode == "zero_copy" and backend == "host_shm":
+                raise CacheConfigMismatchError(
+                    "ipc_cache mode='zero_copy' requires a GPU-resident daemon "
+                    "('torch_ipc' or 'vmm_ipc'), got 'host_shm'"
+                )
+            return response
 
-    def _request_state_once(self, cache_key: WeightCacheKey) -> WeightCacheState:
-        with self._connect(self.state_timeout_s) as conn:
-            send_msg(conn, {"cmd": "get_state", "cache_key": cache_key})
-            response = recv_msg(conn)
-        status = response.get("status")
-        if status == "mismatch":
-            raise CacheConfigMismatchError(
-                f"WeightCacheKey mismatch on fields: {response['fields']}"
-            )
-        if status != "ok":
-            raise WeightCacheUnavailableError(
-                f"Weight cache daemon error: {response['message']}"
-            )
-        self._check_gpu_uuid(response["gpu_uuid"])
-        backend = response.get("backend")
-        if backend not in IPC_BACKENDS:
-            raise CacheConfigMismatchError(
-                f"weight_cache_backend mismatch: unsupported backend {backend!r}"
-            )
+        if self.fallback:
+            return _once()
+        return self._with_startup_wait(_once)
+
+    def _request_state(self, cache_key: WeightCacheKey) -> WeightCacheState:
+        response = self._request_raw_state(cache_key)
+        self._backend_name = response.get("backend")
         device_index = torch.accelerator.current_device_index()
         try:
             records = rebuild_entries(response["storages"], device_index)

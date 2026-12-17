@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Configure, prepare weights for, and assemble Humming MoE kernels."""
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -28,6 +29,7 @@ from vllm.model_executor.layers.quantization.utils.humming.linear import (
     get_live_param,
     kernel_parameters,
     replace_layer_parameters,
+    serialize_humming_dataclass,
 )
 from vllm.model_executor.layers.quantization.utils.humming.schema import (
     humming_is_layer_skipped,
@@ -655,6 +657,72 @@ def convert_to_humming_moe_kernel_format(
         layer.weight_schemas[sublayer_name] = final_weight_schema
         layer.input_schemas[sublayer_name] = final_input_schema
         humming_configs[sublayer_name] = humming_config
+
+    layer.humming_configs = humming_configs
+    _save_humming_moe_meta(layer)
+    return humming_configs
+
+
+def _save_humming_moe_meta(layer: "RoutedExperts") -> None:
+    meta: dict[str, Any] = {}
+    for sublayer_name, cfg in layer.humming_configs.items():
+        w_schema = layer.weight_schemas[sublayer_name]
+        in_schema = layer.input_schemas[sublayer_name]
+        meta[sublayer_name] = {
+            "layer_config": serialize_humming_dataclass(cfg),
+            "weight_schema": serialize_humming_dataclass(w_schema),
+            "input_schema": serialize_humming_dataclass(in_schema),
+            "b_dtype_is_int": bool(cfg.b_dtype.is_integer_type),
+        }
+    raw = bytearray(json.dumps(meta, sort_keys=True).encode("utf-8"))
+    layer._buffers.pop("_humming_moe_meta", None)
+    layer.register_buffer(
+        "_humming_moe_meta",
+        torch.frombuffer(raw, dtype=torch.uint8),
+        persistent=False,
+    )
+
+
+def restore_humming_moe_kernel_format(
+    layer: "RoutedExperts",
+    quant_config: dict | None = None,
+    sublayer_configs: dict[str, Any] | None = None,
+    weight_schema: Any | None = None,
+    input_schema: Any | None = None,
+    force_weight_schema: Any | None = None,
+    allow_input_schema_fallback: bool = True,
+) -> dict[str, "LayerConfig"]:
+    """Rebuild `layer.weight_schemas`, `layer.input_schemas`, and
+    `layer.humming_configs` for pre-processed Humming MoE weights."""
+    del quant_config, sublayer_configs, weight_schema, input_schema
+    del force_weight_schema, allow_input_schema_fallback
+    from vllm.utils.humming import (
+        HummingInputSchema,
+        HummingWeightSchema,
+        IntegerType,
+        LayerConfig,
+    )
+
+    meta_buf = getattr(layer, "_humming_moe_meta", None)
+    if not isinstance(meta_buf, torch.Tensor) or meta_buf.numel() == 0:
+        raise RuntimeError(
+            "Missing `_humming_moe_meta` buffer on pre-processed Humming MoE layer"
+        )
+    all_meta: dict[str, Any] = json.loads(bytes(meta_buf.cpu().numpy()).decode("utf-8"))
+
+    layer.weight_schemas = {}
+    layer.input_schemas = {}
+    humming_configs: dict[str, LayerConfig] = {}
+
+    for sublayer_name, sub_meta in all_meta.items():
+        w_schema = HummingWeightSchema(**sub_meta["weight_schema"])
+        in_schema = HummingInputSchema(**sub_meta["input_schema"])
+        cfg = LayerConfig(**sub_meta["layer_config"])
+        if sub_meta.get("b_dtype_is_int") and not cfg.b_dtype.is_integer_type:
+            cfg = replace(cfg, b_dtype=IntegerType(num_bits=cfg.b_dtype.num_bits))
+        layer.weight_schemas[sublayer_name] = w_schema
+        layer.input_schemas[sublayer_name] = in_schema
+        humming_configs[sublayer_name] = cfg
 
     layer.humming_configs = humming_configs
     return humming_configs

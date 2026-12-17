@@ -59,12 +59,20 @@ exports GPU weights:
 | --- | --- | --- |
 | `torch_ipc` (default) | PyTorch CUDA IPC handles over the local Unix socket | CUDA and ROCm |
 | `vmm_ipc` | CUDA/HIP VMM allocations exported as POSIX file descriptors | CUDA and ROCm on Linux |
+| `host_shm` | Post-processed GPU weights packed into POSIX `/dev/shm` FDs (`0 MiB` resident daemon GPU VRAM); supports `--enable-sleep-mode` (`level=1` and `level=2` + `reload_weights`) | CUDA and ROCm on Linux |
 
 For example:
 
 ```bash
 vllm preload --model /path/to/model --weight-cache-backend vmm_ipc
 vllm serve /path/to/model --load-format ipc_cache
+```
+
+Or with zero resident daemon GPU VRAM and RL sleep/wake support:
+
+```bash
+vllm preload --model /path/to/model --weight-cache-backend host_shm
+vllm serve /path/to/model --load-format ipc_cache --enable-sleep-mode
 ```
 
 The `ipc_cache` loader does not configure the backend again through
@@ -93,9 +101,23 @@ strides. Each `StorageRecord` holds `owner`, `storage` and `byte_offset`. The
 manifest records each logical storage's `nbytes`, while
 `record.storage.nbytes()` reports the physical size of its potentially shared
 allocation. Granularity padding counts once per unique owner in the
-external-weight memory budget. Each non-empty pinned CPU storage is copied to a
-Linux memfd. Pageable CPU tensors and empty storages use the existing by-value
-transfer path.
+external-weight memory budget. Each non-empty pinned CPU storage and any
+pageable CPU storage at or above 1 MiB is placed in an owner-only unlinked
+POSIX `/dev/shm` descriptor (with 2 MiB THP hints and `SCM_RIGHTS` FD passing),
+so multi-tens-of-GiB CPU tables (such as DeepSeek Engram or PLE tables) map
+zero-copy without hitting the 16 GiB Unix-socket message size cap. Small
+pageable CPU tensors and empty storages use the existing by-value transfer path.
+
+With `host_shm`, when no remote D2D listener is configured, the daemon forks a
+short-lived GPU builder child before initializing CUDA. The child loads, shards,
+post-processes and warms up the model, packs GPU weight storages into 1 GiB
+`/dev/shm` descriptors, transfers the descriptors to the pure-CPU parent process
+over `SCM_RIGHTS`, and exits — leaving the serving daemon with `0 MiB` of
+resident GPU VRAM. Connecting engines allocate logical GPU storages directly
+inside their active allocator pool (including `CuMemAllocator` `weights` pools)
+via pinned H2D copies, and `IpcWeightCacheLoader.reload_model` streams weights
+back in place from `/dev/shm` after `sleep(level=2)` and `wake_up` without
+allocating temporary GPU buffers.
 
 `WeightCacheState` carries `manifest`, `storages`, `aliases` and `attrs` on both
 sides; the producer and consumer differ only in where they use the same state
@@ -559,12 +581,12 @@ after startup.
 
 ## Loader configuration
 
-The `ipc_cache` loader supports only zero-copy loading of new model instances;
-standalone in-place weight reload is not supported. The engine maps the
-daemon's shared allocations directly through the selected backend, so each GPU
-carries only one copy of the weights. Already-mapped engines keep serving if
-the daemon exits, but a restarted daemon holds a second copy and new engines
-cannot attach until it is ready.
+With `torch_ipc` or `vmm_ipc`, the `ipc_cache` loader maps the daemon's shared
+GPU allocations directly, so each GPU carries only one copy of the weights.
+Already-mapped engines keep serving if the daemon exits, while new engines wait
+for a restarted daemon. With `host_shm`, the daemon holds `0 MiB` of GPU VRAM
+and engines copy weights from `/dev/shm` into their own GPU allocator pool
+(supporting in-place reload after `sleep(level=2)`).
 
 The loader accepts extra keys via `--model-loader-extra-config`:
 
@@ -576,8 +598,9 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 
 | Key | Default | Description |
 | --- | ------- | ----------- |
-| `socket_path` | per-GPU path derived from the GPU UUID | Explicit daemon socket path. |
+| `socket_path` | per-GPU path derived from the GPU UUID | Explicit daemon socket path (can also be shared across co-located single-GPU replicas on the same host when using `host_shm`). |
 | `socket_dir` | per-user private dir under the temp dir | Directory containing the daemon sockets. |
+| `mode` | `"auto"` | `"auto"`, `"zero_copy"` (require `torch_ipc`/`vmm_ipc`), or `"host_shm"` (require `host_shm`). |
 | `fallback` | `true` | Fall back to disk loading when the daemon is unavailable or the fingerprints mismatch. |
 | `connect_timeout_s` | `5.0` | Socket connect timeout in seconds. |
 | `state_timeout_s` | `300.0` | Timeout for the weight-transfer request in seconds. |
@@ -588,9 +611,11 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
 `CUDA_VISIBLE_DEVICES` index remapping.
 
 !!! warning
-    The weights live in externally held backend allocations, so
-    [sleep mode](sleep_mode.md) (CuMemAllocator weight offloading) must not be
-    used with this loader.
+    With `torch_ipc` and `vmm_ipc`, weights live in externally held backend
+    allocations, so [sleep mode](sleep_mode.md) (`CuMemAllocator` weight
+    offloading) must not be used. To combine `vllm preload` with
+    `--enable-sleep-mode` (including `level=2` weight discard + `reload_weights`),
+    start the daemon with `--weight-cache-backend host_shm`.
 
 ## Limitations
 
@@ -635,9 +660,13 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   linear layers support CUDA IPC with the CUTLASS linear backend. Set
   `--kernel-config '{"linear_backend": "cutlass"}'` on both the daemon and
   engine; the block variant additionally requires a GPU supported by the
-  CUTLASS block-FP8 kernel. Online `mxfp8` linear layers can reuse weights
-  with an MXFP8 kernel that supports pre-processed weights, including
-  FlashInfer CUTLASS on Blackwell.
+  CUTLASS block-FP8 kernel. Online `mxfp8` and serialized ModelOpt `MXFP8`
+  linear layers can reuse pre-processed weights with
+  `FlashInferCutlassMxfp8LinearKernel`, `HummingMxfp8LinearKernel`,
+  `MarlinMxfp8LinearKernel`, and `DeepGemmMxfp8BmmLinearKernel` (3D BMM
+  weights). `Mxfp4MoEMethod` (including `HUMMING`, `MARLIN`, `BATCHED_MARLIN`,
+  `FLASHINFER_*`, and `DEEPGEMM_MXFP4` backends) also supports pre-processed
+  weight restoration.
   Serialized AutoRound MXFP8 dense linear layers can also reuse weights with
   an MXFP8 kernel that supports pre-processed weights. Select matching kernels
   for the daemon and engine.
