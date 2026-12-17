@@ -235,7 +235,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.speculative_config is not None
             and self.speculative_config.uses_separate_workspace_lane
         )
-        self.observability_config = vllm_config.observability_config
         self.jit_warmup_registry = JitWarmupRegistry(vllm_config)
 
         self.device = device
@@ -2062,10 +2061,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_req_state = batch_req_state._replace(num_tokens=num_toks)
             # Common case.
             # Prepare all the inputs and copy to the input buffers.
-            if self.observability_config.cudagraph_metrics:
-                cudagraph_stats = make_cudagraph_stats(
-                    batch_desc, num_toks, batch_req_state.decode_graph_eligible
-                )
+            cudagraph_stats = make_cudagraph_stats(
+                batch_desc, num_toks, batch_req_state.decode_graph_eligible
+            )
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
@@ -2651,6 +2649,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         hidden_states = self.execute_model_state.hidden_states
         finished_req_ids = self.execute_model_state.finished_req_ids
         ec_connector_output = self.execute_model_state.ec_connector_output
+        cudagraph_stats = self.execute_model_state.cudagraph_stats
         self.execute_model_state = None
 
         # Post-step KV connector related operations.
@@ -2672,6 +2671,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             req_ids=input_batch.req_ids,
             kv_connector_output=kv_connector_output,
             ec_connector_output=ec_connector_output,
+            cudagraph_stats=cudagraph_stats,
         )
         async_output = AsyncPoolingOutput(
             model_runner_output=model_runner_output,
