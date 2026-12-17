@@ -160,8 +160,9 @@ class OnlineLinearBase(OnlineRequantizationMixin, LinearMethodBase):
 
     def tie_weights(self, layer: torch.nn.Module, embed_tokens: torch.nn.Module):
         raise ValueError(
-            "Online quantization of a tied lm_head is not supported; remove "
-            "the lm_head from quantization_config.targets."
+            "Online quantization of a tied lm_head is not supported with "
+            f"{type(self).__name__}; use int4_per_group_32_asym, "
+            "int8_per_channel_static or int8_per_group_32."
         )
 
     def get_weight_for_quantization(self, layer: torch.nn.Module) -> torch.Tensor:
