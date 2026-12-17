@@ -226,7 +226,6 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
             config.max_num_tokens,
             self._tactics,
             boundaries=(1024,) if self._use_unfused_finalize else (),
-            clc_off_max_tokens=128,
         )
 
     def _run(

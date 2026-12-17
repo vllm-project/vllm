@@ -81,10 +81,6 @@ from vllm.models.mistral.mistral_large5.nvidia.indexer import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
-from vllm.models.mistral.mistral_large5.nvidia.routed_moe_overlap import (
-    RoutedMoEOverlap,
-    make_routed_moe_stream,
-)
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
     LocalPrologue,
     SPResidual,
@@ -107,7 +103,6 @@ from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
-from vllm.utils.torch_utils import _encode_layer_name
 
 _SUBLAYER_WEIGHT = re.compile(r"^layers\.(\d+)\.(.+)$")
 _CONNECTION_LOGIT = re.compile(
@@ -279,15 +274,12 @@ class MistralLarge5DecoderLayer(nn.Module):
         layer_idx: int,
         topk_indices_buffer: torch.Tensor | None,
         fuse_wide_ar: bool,
-        moe_side_stream: torch.cuda.Stream | None,
         prefix: str,
     ) -> None:
         super().__init__()
         self.spec = spec
         self.layer_idx = layer_idx
-        self.hidden_size = config.hidden_size
         self.fuse_wide_ar = fuse_wide_ar
-        self.routed_moe_overlap: RoutedMoEOverlap | None = None
         num_streams = config.num_residual_streams
         max_forget = config.wide_residual_max_forget
 
@@ -309,18 +301,6 @@ class MistralLarge5DecoderLayer(nn.Module):
                     prefix=f"{prefix}.mlp",
                     reduce_results=not self.fuse_wide_ar,
                 )
-                if moe_side_stream is not None:
-                    self.routed_moe_overlap = RoutedMoEOverlap.register(
-                        self.mlp.experts,
-                        moe_side_stream,
-                        prefix,
-                        vllm_config.compilation_config,
-                        self.mlp.routed_prologue,
-                        self.mlp.routed_epilogue,
-                        self.mlp.latent_size,
-                    )
-                    if self.routed_moe_overlap is not None:
-                        self.mlp.shared_experts.w2.reduce_results = False
             else:
                 self.mlp = ClampedReLU2FeedForward(
                     hidden_size=config.hidden_size,
@@ -331,13 +311,12 @@ class MistralLarge5DecoderLayer(nn.Module):
                     reduce_results=not self.fuse_wide_ar,
                 )
 
-        mixer_reduce = self.routed_moe_overlap is None and not self.fuse_wide_ar
         self.self_attn: MistralGDPAttention | MistralSparseMQAAttention
         if spec.is_linear_attention:
             self.self_attn = MistralGDPAttention(
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.self_attn",
-                reduce_results=mixer_reduce,
+                reduce_results=not self.fuse_wide_ar,
             )
         else:
             assert topk_indices_buffer is not None, (
@@ -349,7 +328,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                 topk_indices_buffer=topk_indices_buffer,
                 has_indexer=spec.has_indexer,
                 prefix=f"{prefix}.self_attn",
-                reduce_results=mixer_reduce,
+                reduce_results=not self.fuse_wide_ar,
             )
 
         # Populated by MistralLarge5Model to fuse this block's final write with
@@ -423,7 +402,6 @@ class MistralLarge5DecoderLayer(nn.Module):
             if local is not None and num_tokens < local.min_tokens:
                 local = None
         reduce_update = self.fuse_wide_ar and not sp_residual
-        overlap = self.routed_moe_overlap
 
         def reads_for(reads: tuple[WideRead, ...]) -> tuple[WideRead, ...]:
             if gather is None:
@@ -451,37 +429,6 @@ class MistralLarge5DecoderLayer(nn.Module):
         else:
             normed, linear_input = block_input[0]
 
-        quant_data: torch.Tensor | None = None
-        quant_scale: torch.Tensor | None = None
-        if overlap is not None and gather is not None:
-            assert isinstance(self.mlp, MistralLatentMoE)
-            layer_name = _encode_layer_name(overlap.name)
-            overlap_shortcut, router_logits = self.mlp.sp_routed_prologue(
-                stored_normed(block_input[1]),
-                gather,
-                local is not None and local.local_moe,
-            )
-            token = torch.ops.vllm.mistral_large5_routed_moe_fork_routed(
-                overlap_shortcut, router_logits, layer_name
-            )
-        elif overlap is not None:
-            layer_name = _encode_layer_name(overlap.name)
-            normed_shortcut, overlap_down_proj_input = block_input[1]
-            assert normed_shortcut is not None, "The router reads the normed shortcut"
-            overlap_shortcut = normed_shortcut
-            if isinstance(overlap_down_proj_input, QuantizedActivation):
-                quant_data = overlap_down_proj_input.data
-                quant_scale = overlap_down_proj_input.scale
-            token = torch.ops.vllm.mistral_large5_routed_moe_fork(
-                overlap_shortcut,
-                linear_input.data
-                if isinstance(linear_input, QuantizedActivation)
-                else linear_input,
-                quant_data,
-                quant_scale,
-                layer_name,
-            )
-
         if isinstance(self.self_attn, MistralGDPAttention):
             assert normed is not None
             mixer_output = self.self_attn(
@@ -496,17 +443,6 @@ class MistralLarge5DecoderLayer(nn.Module):
             if scatter is not None
             else mixer_output
         )
-        if overlap is not None:
-            torch.ops.vllm.mistral_large5_routed_moe_late_fork(
-                overlap_shortcut, mixer_output, layer_name, 1
-            )
-            if not reduce_update and scatter is None:
-                update = tensor_model_parallel_all_reduce(update)
-                if overlap.runs_side_all_reduce:
-                    torch.ops.vllm.mistral_large5_routed_moe_late_fork(
-                        overlap_shortcut, update, layer_name, 2
-                    )
-
         extra_update: torch.Tensor | None = None
         if self.mlp is not None:
             assert self.ffn_wide_residual is not None
@@ -534,10 +470,6 @@ class MistralLarge5DecoderLayer(nn.Module):
                 (ffn_read,),
                 reduce_update=reduce_update,
             )
-            if overlap is not None and reduce_update and overlap.runs_side_all_reduce:
-                torch.ops.vllm.mistral_large5_routed_moe_late_fork(
-                    overlap_shortcut, residual_streams, layer_name, 2
-                )
             if gather is not None:
                 normed_ffn = stored_normed(ffn_result)
                 ffn_input: torch.Tensor | QuantizedActivation = (
@@ -549,79 +481,29 @@ class MistralLarge5DecoderLayer(nn.Module):
                 ffn_input = ffn_result[1]
             connection = self.ffn_wide_residual
             if isinstance(self.mlp, MistralLatentMoE):
-                if overlap is not None:
-                    shared_output = self.mlp.shared_experts(ffn_input)
-                    if scatter is not None:
-                        shared_output = maybe_scatter_sublayer(
-                            self.mlp.shared_experts, shared_output, scatter
-                        )
-                        routed_output = torch.ops.vllm.mistral_large5_routed_moe_join(
-                            token,
-                            overlap_shortcut,
-                            None,
-                            None,
-                            shared_output,
-                            layer_name,
-                            overlap.latent_size,
-                        )
-                        routed_output = self.mlp.routed_expert_norm(
-                            scatter(routed_output)
-                        )
-                        routed_output, _ = self.mlp.routed_expert_up_proj(routed_output)
-                    elif overlap.runs_side_all_reduce:
-                        routed_output, shared_output = (
-                            torch.ops.vllm.mistral_large5_routed_moe_join_ordered(
-                                token,
-                                overlap_shortcut,
-                                quant_data,
-                                quant_scale,
-                                shared_output,
-                                layer_name,
-                                self.hidden_size,
-                                not reduce_update,
-                            )
-                        )
-                    else:
-                        if not reduce_update:
-                            shared_output = tensor_model_parallel_all_reduce(
-                                shared_output
-                            )
-                        routed_output = torch.ops.vllm.mistral_large5_routed_moe_join(
-                            token,
-                            overlap_shortcut,
-                            quant_data,
-                            quant_scale,
-                            shared_output,
-                            layer_name,
-                            overlap.latent_size,
-                        )
-                        routed_output = self.mlp.routed_epilogue(
-                            routed_output, reduced=False
-                        )
+                use_local_moe = (
+                    gather is not None and local is not None and local.local_moe
+                )
+                if gather is not None:
+                    shortcut = stored_normed(block_input[1])
+                    if not use_local_moe:
+                        shortcut = gather(shortcut)
+                    down_proj_input: torch.Tensor | QuantizedActivation = shortcut
                 else:
-                    use_local_moe = (
-                        gather is not None and local is not None and local.local_moe
+                    shortcut_opt, down_proj_input = block_input[1]
+                    assert shortcut_opt is not None
+                    shortcut = shortcut_opt
+                routed_output, shared_output = self.mlp(
+                    ffn_input,
+                    shortcut,
+                    down_proj_input,
+                    scatter=scatter,
+                    gather_routed=gather if use_local_moe else None,
+                )
+                if scatter is not None:
+                    shared_output = maybe_scatter_sublayer(
+                        self.mlp.shared_experts, shared_output, scatter
                     )
-                    if gather is not None:
-                        shortcut = stored_normed(block_input[1])
-                        if not use_local_moe:
-                            shortcut = gather(shortcut)
-                        down_proj_input: torch.Tensor | QuantizedActivation = shortcut
-                    else:
-                        shortcut_opt, down_proj_input = block_input[1]
-                        assert shortcut_opt is not None
-                        shortcut = shortcut_opt
-                    routed_output, shared_output = self.mlp(
-                        ffn_input,
-                        shortcut,
-                        down_proj_input,
-                        scatter=scatter,
-                        gather_routed=gather if use_local_moe else None,
-                    )
-                    if scatter is not None:
-                        shared_output = maybe_scatter_sublayer(
-                            self.mlp.shared_experts, shared_output, scatter
-                        )
                 if reduce_update:
                     update, extra_update = shared_output, routed_output
                 else:
@@ -691,7 +573,6 @@ class MistralLarge5Model(nn.Module):
                 num_streams=self.num_residual_streams,
                 has_mxfp8=vllm_config.quant_config is not None,
             )
-        moe_side_stream = make_routed_moe_stream(vllm_config)
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             len(self.layer_specs),
@@ -702,7 +583,6 @@ class MistralLarge5Model(nn.Module):
                 layer_idx=int(prefix.rsplit(".", 1)[-1]),
                 topk_indices_buffer=self.topk_indices_buffer,
                 fuse_wide_ar=fuse_wide_ar,
-                moe_side_stream=moe_side_stream,
                 prefix=prefix,
             ),
             prefix=maybe_prefix(prefix, "layers"),

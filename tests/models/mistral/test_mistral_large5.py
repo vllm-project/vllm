@@ -761,42 +761,6 @@ def test_ml5_moe_tactics_are_shared_by_board_variants(
         assert (tactics.load_tactics(name) is not None) == ("B300" in device_name)
 
 
-def test_ml5_routed_moe_overlap_is_opt_in(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
-):
-    """Without VLLM_MISTRAL_ROUTED_MOE_OVERLAP=1 the routed experts stay on the
-    main stream, even when a policy file exists for their shape."""
-    import json
-
-    from vllm.models.mistral.mistral_large5.nvidia import routed_moe_overlap as rmo
-
-    experts_cls = rmo._SUPPORTED_EXPERTS[0]
-    moe_config = SimpleNamespace(
-        num_experts=512,
-        experts_per_token=10,
-        hidden_dim=1536,
-        intermediate_size_per_partition=1792,
-    )
-    monkeypatch.setattr(rmo, "tuned_device_name", lambda: "NVIDIA_B300")
-    name = rmo.policy_file_name(experts_cls, 512, 10, 1536, 1792)
-    (tmp_path / name).write_text(
-        json.dumps(
-            {
-                "side_all_reduce_max_tokens": 0,
-                "green_min_tokens": 128,
-                "clc_min_tokens": 128,
-                "green_sm_count": 104,
-            }
-        )
-    )
-    monkeypatch.setenv("VLLM_MISTRAL_ROUTED_MOE_OVERLAP_CONFIG_DIR", str(tmp_path))
-    monkeypatch.delenv("VLLM_MISTRAL_ROUTED_MOE_OVERLAP", raising=False)
-    assert rmo._policy_for(experts_cls, moe_config) is None
-    monkeypatch.setenv("VLLM_MISTRAL_ROUTED_MOE_OVERLAP", "1")
-    policy = rmo._policy_for(experts_cls, moe_config)
-    assert policy is not None and policy.green_sm_count == 104
-
-
 @pytest.mark.parametrize("max_seq_len", [335872, 1048576])
 def test_ml5_max_position_embeddings_from_max_seq_len(max_seq_len: int):
     """Real ML5 params.json has `max_seq_len` but no `max_position_embeddings`;

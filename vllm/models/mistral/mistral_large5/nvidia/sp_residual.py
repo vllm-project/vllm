@@ -3,8 +3,8 @@
 """Sequence-parallel wide-residual execution with fused SM100 GEMM+ReduceScatter (ML5).
 
 On SM100-family GPUs with TP in {2, 4, 8, 16}, steps of at least
-`VLLM_MISTRAL_SP_RESIDUAL_MIN_TOKENS` tokens keep ML5's wide residual streams
-sharded across TP ranks (`ceil(T / tp)` rows per rank):
+`SP_RESIDUAL_MIN_TOKENS` tokens keep ML5's wide residual streams sharded across
+TP ranks (`ceil(T / tp)` rows per rank):
 - wide-residual read, RMSNorm, and write run on local rows only;
 - each sublayer input (mixer, FFN, MoE shortcut, final readout) is all-gathered
   in BF16 (`sp_all_gather`);
@@ -14,13 +14,10 @@ sharded across TP ranks (`ceil(T / tp)` rows per rank):
 - latent routed MoE outputs (and any row-parallel projection incompatible with
   `Sm100GemmRsAr`) skip their TP all-reduce and call `sp_reduce_scatter`.
 
-Enabled by default for wide-residual (ML5) models on supported deployments
-(`VLLM_MISTRAL_SP_RESIDUAL=0` disables it). Smaller steps (decode) run the
-replicated wide-residual path unchanged.
+Smaller steps (decode) run the replicated wide-residual path.
 """
 
 import contextlib
-import os
 from collections.abc import Callable, Generator, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -67,6 +64,12 @@ if TYPE_CHECKING:
     from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import GemmRsAr
 
 logger = init_logger(__name__)
+
+# Fewest tokens in a step that runs SP residual.
+SP_RESIDUAL_MIN_TOKENS = 1024
+# Fewest tokens in an SP-residual step that also runs the local prologue: MXFP8
+# gathers and MoE routing on local rows.
+LOCAL_PROLOGUE_MIN_TOKENS = 2048
 
 __all__ = [
     "ROUTER_MIN_ROWS",
@@ -291,10 +294,7 @@ def _partial_sum_switches(
                 if layer.spec.is_moe
                 else ("mlp", layer.mlp)
             )
-        # The routed overlap's blocks all-reduce their mixer and shared experts
-        # themselves, and its routed experts return partial sums.
-        overlap = getattr(layer, "routed_moe_overlap", None) is not None
-        deferred_ar = getattr(layer, "fuse_wide_ar", False) or overlap
+        deferred_ar = getattr(layer, "fuse_wide_ar", False)
         for what, module in sublayers:
             linear = _reducing_linear(
                 module,
@@ -304,7 +304,7 @@ def _partial_sum_switches(
             if isinstance(linear, str):
                 return linear
             linears.append((module, linear))
-        if layer.spec.is_moe and not overlap:
+        if layer.spec.is_moe:
             moe_config = layer.mlp.experts.moe_config
             if moe_config.skip_final_all_reduce or moe_config.is_sequence_parallel:
                 return f"layer {layer.layer_idx} experts do not all-reduce at the end"
@@ -400,20 +400,16 @@ class SPResidual:
 
 def make_sp_residual(vllm_config: VllmConfig, model: Any) -> SPResidual | None:
     """Build SP residual for a wide-residual `MistralModel`, or None when
-    disabled or unsupported on this deployment."""
-    if getattr(model.config, "num_residual_streams", 1) <= 1 or not bool(
-        int(os.getenv("VLLM_MISTRAL_SP_RESIDUAL", "1"))
-    ):
+    unsupported on this deployment."""
+    if getattr(model.config, "num_residual_streams", 1) <= 1:
         return None
 
     name = type(model).__name__
-    min_tokens = int(os.getenv("VLLM_MISTRAL_SP_RESIDUAL_MIN_TOKENS", "1024"))
     reason = unsupported_reason(vllm_config, model)
     max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-    if reason is None and max_tokens < min_tokens:
+    if reason is None and max_tokens < SP_RESIDUAL_MIN_TOKENS:
         reason = (
-            f"max_num_batched_tokens ({max_tokens}) is below "
-            f"VLLM_MISTRAL_SP_RESIDUAL_MIN_TOKENS ({min_tokens})"
+            f"max_num_batched_tokens ({max_tokens}) is below {SP_RESIDUAL_MIN_TOKENS}"
         )
     switches = ([], []) if reason is not None else _partial_sum_switches(model)
     if isinstance(switches, str):
@@ -458,30 +454,17 @@ def make_sp_residual(vllm_config: VllmConfig, model: Any) -> SPResidual | None:
         "SP residual (gemm_rs) on for %s: steps of >= %d tokens (%d/%d "
         "row-parallel projections fused GEMM+RS)",
         name,
-        min_tokens,
+        SP_RESIDUAL_MIN_TOKENS,
         len(fused_linears),
         total_linears,
     )
     local_moe_layers: list[Any] = []
-    if bool(int(os.getenv("VLLM_MISTRAL_SP_RESIDUAL_LOCAL_PROLOGUE", "1"))):
-        local_prologue_min_tokens = int(
-            os.getenv("VLLM_MISTRAL_SP_RESIDUAL_LOCAL_PROLOGUE_MIN_TOKENS", "2048")
+    if max_tokens >= LOCAL_PROLOGUE_MIN_TOKENS:
+        local_moe_layers = _enable_local_prologue(
+            model, name, min_tokens=LOCAL_PROLOGUE_MIN_TOKENS
         )
-        if max_tokens < local_prologue_min_tokens:
-            logger.info_once(
-                "SP residual (gemm_rs) local prologue off for %s: "
-                "max_num_batched_tokens (%d) is below "
-                "VLLM_MISTRAL_SP_RESIDUAL_LOCAL_PROLOGUE_MIN_TOKENS (%d)",
-                name,
-                max_tokens,
-                local_prologue_min_tokens,
-            )
-        else:
-            local_moe_layers = _enable_local_prologue(
-                model, name, min_tokens=local_prologue_min_tokens
-            )
     return SPResidual(
-        min_tokens=min_tokens,
+        min_tokens=SP_RESIDUAL_MIN_TOKENS,
         fused_linears=fused_linears,
         unfused_linears=unfused_linears,
         runners=runners,

@@ -12,18 +12,12 @@ token count in one of three ways:
   shape and GPU. A call takes the smallest bucket holding its token
   count, or the largest.
 - Off, with no table for the shape: FlashInfer's default tactic (`-1`).
-
-Under `override_clc(True)` (routed MoE overlap while experts share the GPU
-with the main stream), a table's tactic runs with the CLC scheduler on.
 """
 
-import contextlib
-import contextvars
 import functools
 import json
-import os
 import time
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -47,10 +41,6 @@ DEFAULT_TACTIC = -1
 
 # Warmed-up problems: CuTe-DSL kernels are cached per process.
 _WARMED: set[tuple] = set()
-
-_CLC_OVERRIDE: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
-    "flashinfer_cutedsl_clc_override", default=None
-)
 
 
 def autotune_enabled() -> bool:
@@ -110,17 +100,6 @@ def select_tactics(
     return tactics
 
 
-@contextlib.contextmanager
-def override_clc(mode: bool | None) -> Generator[None]:
-    """Override the table's CLC scheduler flag: `True` forces CLC on, `False`
-    forces CLC off, and `None` keeps the table's own pick."""
-    token = _CLC_OVERRIDE.set(mode)
-    try:
-        yield
-    finally:
-        _CLC_OVERRIDE.reset(token)
-
-
 def pick_tactic(tactics: dict[int, tuple] | None, num_tokens: int) -> Any:
     """The tactic for `num_tokens` (None: the autotuner picks)."""
     if tactics is None:
@@ -128,12 +107,7 @@ def pick_tactic(tactics: dict[int, tuple] | None, num_tokens: int) -> Any:
     if not tactics:
         return DEFAULT_TACTIC
     bucket = min((b for b in tactics if b >= num_tokens), default=max(tactics))
-    tactic = tactics[bucket]
-    clc = _CLC_OVERRIDE.get()
-    if clc is not None:
-        # (tile, gemm1, gemm2, cluster, use_clc)
-        return (*tactic[:-1], clc)
-    return tactic
+    return tactics[bucket]
 
 
 def warm_up_cute_moe(
@@ -144,7 +118,6 @@ def warm_up_cute_moe(
     tactics: dict[int, tuple] | None,
     min_tokens: int = 1,
     boundaries: Iterable[int] = (),
-    clc_off_max_tokens: int = 0,
 ) -> None:
     """Compile every kernel served in [min, max] tokens, tuning first (or
     loading the picks) when `tactics` is None."""
@@ -167,20 +140,10 @@ def warm_up_cute_moe(
         buckets = sorted({*tactics, *boundaries, max_tokens})
         source = "pinned" if tactics else "default-tactic"
     buckets = [bucket for bucket in buckets if min_tokens <= bucket <= max_tokens]
-    warm_all_clc_off = bool(
-        os.environ.get("VLLM_MISTRAL_ROUTED_MOE_OVERLAP_CONFIG_DIR")
-    )
     previous = min_tokens - 1
     for bucket in buckets:
         for num_tokens in (previous + 1, bucket):
-            with override_clc(None):
-                run(num_tokens)
-                tactic = pick_tactic(tactics, num_tokens)
-            if isinstance(tactic, tuple) and (
-                not tactic[-1] or warm_all_clc_off or num_tokens <= clc_off_max_tokens
-            ):
-                with override_clc(not tactic[-1]):
-                    run(num_tokens)
+            run(num_tokens)
         previous = bucket
     torch.accelerator.synchronize()
     logger.info(

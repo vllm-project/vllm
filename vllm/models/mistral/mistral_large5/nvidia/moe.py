@@ -11,7 +11,6 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -23,7 +22,6 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_logits
 from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
@@ -272,8 +270,6 @@ class MistralLatentMoE(nn.Module):
             router_logits_dtype=torch.float32,
             reduce_results=True,
         )
-        self.latent_size = latent_size
-        self.hidden_size = hidden_size
         self.shared_experts = ClampedReLU2FeedForward(
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size * num_shared,
@@ -282,54 +278,6 @@ class MistralLatentMoE(nn.Module):
             prefix=f"{prefix}.shared_experts",
             reduce_results=reduce_results,
         )
-
-    def routed_prologue(
-        self,
-        shortcut: torch.Tensor,
-        quantized: tuple[torch.Tensor, torch.Tensor] | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute `(routed_input, router_logits)` from the normed shortcut."""
-        router_logits, _ = self.gate(shortcut)
-        down_in: torch.Tensor | QuantizedActivation
-        if quantized is not None:
-            data, scale = quantized
-            down_in = QuantizedActivation(
-                data=data,
-                scale=scale,
-                orig_dtype=shortcut.dtype,
-                orig_shape=shortcut.shape,
-                quant_key=kMxfp8Dynamic,
-            )
-        else:
-            down_in = shortcut
-        routed_input, _ = self.routed_expert_down_proj(down_in)
-        return routed_input, router_logits
-
-    def sp_routed_prologue(
-        self,
-        local_shortcut: torch.Tensor,
-        gather: Callable[[torch.Tensor], torch.Tensor],
-        local_moe: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute `(routed_input, router_logits)` on an SP-residual step."""
-        if local_moe:
-            router_logits = local_router_logits(self.gate, local_shortcut)
-            routed_input, _ = self.routed_expert_down_proj(local_shortcut)
-            return gather(routed_input), router_logits
-        shortcut = gather(local_shortcut)
-        router_logits, _ = self.gate(shortcut)
-        routed_input, _ = self.routed_expert_down_proj(shortcut)
-        return routed_input, router_logits
-
-    def routed_epilogue(
-        self, routed_output: torch.Tensor, reduced: bool
-    ) -> torch.Tensor:
-        """All-reduce if needed, apply latent norm, and project back to hidden_size."""
-        if not reduced:
-            routed_output = tensor_model_parallel_all_reduce(routed_output)
-        routed_output = self.routed_expert_norm(routed_output)
-        routed_output, _ = self.routed_expert_up_proj(routed_output)
-        return routed_output
 
     def forward(
         self,

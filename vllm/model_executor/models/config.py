@@ -2090,10 +2090,7 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
 
-        # FlashInfer's autotuner picks MoE tactics with every SM, but the routed
-        # experts can run in a green context holding fewer SMs (see
-        # routed_moe_overlap.py), where such tactics deadlock. Use the pinned
-        # tactic tables unless the user asked for autotuning.
+        # Use the checked-in MoE tactic tables unless the user asked for autotuning.
         kernel_config = vllm_config.kernel_config
         if config_utils.is_runtime_default(kernel_config.enable_flashinfer_autotune):
             kernel_config.enable_flashinfer_autotune = False
