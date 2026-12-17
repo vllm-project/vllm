@@ -13,19 +13,19 @@ MODELS = [
         "ATH-MaaS/Ovis2-1B",
         image_token_id=151655,
         image_placeholder="<image>",
-        hf_ppl=16.24249630962241,
+        hf_ppl=13.644001754494811,
     ),
     GenerateModelInfo(
         "ATH-MaaS/Ovis2.5-2B",
         trust_remote_code=True,
         image_token_id=151655,
-        hf_ppl=13.45498232523465,
+        hf_ppl=11.093679068140611,
     ),
     GenerateModelInfo(
         "ATH-MaaS/OvisOCR",
         trust_remote_code=True,
         image_token_id=151655,
-        hf_ppl=26.301612767859204,
+        hf_ppl=19.973475569175864,
     ),
 ]
 
