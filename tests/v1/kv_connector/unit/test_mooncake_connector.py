@@ -71,6 +71,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheLayout,
+    KVCacheTensor,
     MLAAttentionSpec,
 )
 from vllm.v1.request import RequestStatus
@@ -80,6 +81,7 @@ from .utils import (
     create_request,
     create_scheduler,
     create_vllm_config,
+    kv_cache_views,
     maybe_update_block_size,
 )
 
@@ -219,6 +221,29 @@ def _make_worker_vllm_config(
     )
 
 
+def _make_two_attention_group_kv_cache_config() -> KVCacheConfig:
+    spec = AttentionSpec(
+        block_size=maybe_update_block_size(16),
+        num_kv_heads=4,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    layer_groups = [["model.layers.0.self_attn"], ["model.layers.1.self_attn"]]
+    return KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=spec.page_size_bytes * 4,
+                layers=layers,
+                layer_stride=spec.page_size_bytes * 4,
+                block_stride=spec.page_size_bytes,
+            )
+            for layers in layer_groups
+        ],
+        kv_cache_groups=[make_kv_cache_group(layers, spec) for layers in layer_groups],
+    )
+
+
 def _make_compressed_kv_cache_config() -> KVCacheConfig:
     spec = MLAAttentionSpec(
         block_size=384,
@@ -227,7 +252,7 @@ def _make_compressed_kv_cache_config() -> KVCacheConfig:
         dtype=torch.uint8,
         tokens_per_state=8,
     )
-    return KVCacheConfig(2, [], [make_kv_cache_group(["summary"], spec)])
+    return KVCacheConfig(2, [], [make_kv_cache_group(["model.layers.0.summary"], spec)])
 
 
 def _make_packed_mla_kv_cache_config(
@@ -395,7 +420,7 @@ async def test_build_transfer_params_separates_prefill_pp_layers():
     worker.tp_size = 1
     worker.use_mla = False
     worker.kv_cache_config = _make_test_kv_cache_config()
-    worker._physical_blocks_per_logical_kv_block = 1
+    worker._physical_blocks_per_logical_kv_block = [1]
     worker.transfer_topo = SimpleNamespace(
         local_replicates_kv_cache=False,
         total_num_kv_heads=4,
@@ -924,6 +949,7 @@ async def test_bootstrap_server(bootstrap_server: MooncakeBootstrapServer):
 
 def _make_bootstrap_vllm_config(
     *,
+    pcp_size: int = 1,
     local_engines_only: bool = False,
     data_parallel_rank_local: int = 0,
     data_parallel_index: int = 0,
@@ -939,6 +965,7 @@ def _make_bootstrap_vllm_config(
             },
         ),
         parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=pcp_size,
             local_engines_only=local_engines_only,
             data_parallel_rank_local=data_parallel_rank_local,
             data_parallel_index=data_parallel_index,
@@ -1109,6 +1136,7 @@ async def test_sender_listener_failure_propagates_to_caller(monkeypatch):
         "internal_lb_nonzero_dp_engine",
     ],
 )
+@pytest.mark.parametrize("pcp_size,pcp_rank", [(1, 0), (2, 0), (2, 1)])
 def test_should_launch_bootstrap_server_selects_single_owner(
     tp_rank: int,
     pp_rank: int,
@@ -1116,8 +1144,11 @@ def test_should_launch_bootstrap_server_selects_single_owner(
     data_parallel_rank_local: int,
     data_parallel_index: int,
     expected: bool,
+    pcp_size: int,
+    pcp_rank: int,
 ):
     vllm_config = _make_bootstrap_vllm_config(
+        pcp_size=pcp_size,
         local_engines_only=local_engines_only,
         data_parallel_rank_local=data_parallel_rank_local,
         data_parallel_index=data_parallel_index,
@@ -1132,9 +1163,13 @@ def test_should_launch_bootstrap_server_selects_single_owner(
             "vllm.distributed.kv_transfer.kv_connector.v1.mooncake."
             "mooncake_connector.get_pp_group"
         ) as mock_pp_group,
+        patch.object(mooncake_connector, "get_pcp_group") as mock_pcp_group,
     ):
         mock_pp_group.return_value.rank_in_group = pp_rank
-        assert should_launch_bootstrap_server(vllm_config) is expected
+        mock_pcp_group.return_value.rank_in_group = pcp_rank
+        assert should_launch_bootstrap_server(vllm_config) is (
+            expected and pcp_rank == 0
+        )
 
 
 @pytest.mark.parametrize(
@@ -1359,11 +1394,24 @@ def _xfer_meta(
     **overrides,
 ) -> MooncakeXferMetadata:
     """Handshake metadata derived from the regions under test."""
+    max_group = max(
+        (
+            gid
+            for region in regions
+            for gid in (
+                region.shared_group_ids
+                if region.group_index < 0
+                else (region.group_index,)
+            )
+        ),
+        default=-1,
+    )
     fields = dict(
         remote_hostname="consumer-host",
         remote_port=54321,
         remote_tp_size=1,
         remote_tp_rank=0,
+        physical_blocks_per_group=[1] * (max_group + 1),
         req_blocks=req_blocks,
         kv_caches_base_addr=[region.base_addr for region in regions],
         block_lens=[region.block_len for region in regions],
@@ -1623,45 +1671,73 @@ def test_resolve_need_send_accounts_for_remote_tp_fanout():
     assert send_meta.need_send == 2
 
 
-@pytest.mark.parametrize("kernel_block_size,raises", [(384, False), (64, True)])
-def test_mooncake_compressed_kernel_split(kernel_block_size, raises):
+@pytest.mark.parametrize("ratio,raises", [(1, False), (2, True)])
+def test_mooncake_compressed_kernel_split(ratio, raises):
     """Mooncake keeps compressed pages whole or rejects a layer-outer split."""
     config = _make_worker_vllm_config("kv_both")
     config.cache_config.block_size = 384
     config.cache_config.kv_cache_layout = "LBHNC"
+    kv_cache_config = _make_compressed_kv_cache_config()
+    layer_name = kv_cache_config.transfer_groups[0].layer_names[0]
+    spec = kv_cache_config.transfer_groups[0].kv_cache_specs[layer_name]
     ctx = pytest.raises(NotImplementedError) if raises else contextlib.nullcontext()
-    with (
-        set_current_vllm_config(config),
-        patch_worker_dependencies(),
-        patch.object(
-            mooncake_connector,
-            "select_common_block_size",
-            return_value=kernel_block_size,
-        ),
-        ctx,
-    ):
-        worker = MooncakeConnector(
-            config, KVConnectorRole.WORKER, _make_compressed_kv_cache_config()
-        ).connector_worker
-        assert worker is not None
-        worker.shutdown()
+    with mooncake_register_worker(kv_cache_config, vllm_config=config) as (worker, _):
+        cache = torch.zeros(
+            kv_cache_config.num_blocks * ratio,
+            spec.page_size_bytes // ratio,
+            dtype=torch.uint8,
+        )
+        with ctx:
+            worker.register_kv_caches(
+                kv_cache_views(
+                    kv_cache_config,
+                    {layer_name: cache},
+                    (spec.block_size // ratio,),
+                )
+            )
+            assert worker._physical_blocks_per_logical_kv_block == [ratio]
+
+
+def test_register_kv_caches_resolves_kernel_split_per_group():
+    """Each group's split comes off the kernel block size core selected."""
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    kv_cache_config = _make_two_attention_group_kv_cache_config()
+    spec = next(iter(kv_cache_config.transfer_groups[0].kv_cache_specs.values()))
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        [spec.block_size // 2, spec.block_size],
+    )
+    with mooncake_register_worker(kv_cache_config) as (worker, _reg):
+        worker.register_kv_caches(kv_caches)
+
+        assert worker._physical_blocks_per_logical_kv_block == [2, 1]
+        assert worker.kv_block_len_per_layer == [
+            spec.page_size_bytes // 2,
+            spec.page_size_bytes,
+        ]
+        assert worker._logical_to_kernel_block_ids([[2], [2]]) == [[4, 5], [2]]
 
 
 @pytest.mark.asyncio
-async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers():
-    """P4/D2 must retain KV until both D stages finish, including a no-op pull."""
+@pytest.mark.parametrize("remote_pcp_size", [1, 2])
+@pytest.mark.parametrize("local_pp_size,remote_pp_size", [(4, 2), (1, 1)])
+async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers(
+    remote_pcp_size,
+    local_pp_size,
+    remote_pp_size,
+):
+    """Retain KV until every D PP/PCP worker finishes, including no-op pulls."""
     config = _make_worker_vllm_config("kv_producer")
-    with (
-        set_current_vllm_config(config),
-        patch_worker_dependencies(),
-        patch.object(MooncakeConnectorWorker, "_sync_block_size_with_kernel"),
-    ):
+    with set_current_vllm_config(config), patch_worker_dependencies():
         worker = MooncakeConnector(
             config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
         ).connector_worker
         assert worker is not None
         try:
-            worker.pp_size = 4
+            worker.pp_size = local_pp_size
             worker.kv_caches_base_addr = [0x1000]
             worker.block_len_per_layer = [256]
             worker.kv_block_len_per_layer = [256]
@@ -1680,7 +1756,8 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers():
                 patch.object(worker, "sender_loop", asyncio.get_running_loop()),
                 patch.object(worker, "_send_blocks", return_value=None) as send,
             ):
-                for pp_rank in range(2):
+                for peer in range(remote_pp_size * remote_pcp_size):
+                    pcp_rank, pp_rank = divmod(peer, remote_pp_size)
                     metadata = _xfer_meta(
                         [
                             _region(
@@ -1692,8 +1769,10 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers():
                         ],
                         {"d-req": ("transfer", [[2]])},
                         remote_hostname="consumer",
-                        remote_port=1234 + pp_rank,
-                        remote_pp_size=2,
+                        remote_port=1234 + peer,
+                        remote_pp_size=remote_pp_size,
+                        remote_pcp_rank=pcp_rank,
+                        remote_pcp_size=remote_pcp_size,
                     )
                     await worker.send_kv_to_decode(b"consumer", sock, metadata)
                     response = worker._xfer_resp_decoder.decode(
@@ -1701,14 +1780,93 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers():
                     )
                     assert response.status == MooncakeXferResponseStatus.FINISH
                     assert response.ok_reqs == ["d-req"]
-                    assert ("transfer" in worker.reqs_need_send) == (pp_rank == 0)
+                    complete = peer == remote_pp_size * remote_pcp_size - 1
+                    assert ("transfer" in worker.reqs_need_send) == (not complete)
                     assert worker.finished_sending_reqs == (
-                        set() if pp_rank == 0 else {"p-req"}
+                        {"p-req"} if complete else set()
                     )
-                send.assert_called_once_with("consumer:1234", [0x1100], [0x2200], [256])
+                assert [call.args for call in send.call_args_list] == [
+                    (
+                        f"consumer:{1234 + remote_pp_size * rank}",
+                        [0x1100],
+                        [0x2200],
+                        [256],
+                    )
+                    for rank in range(remote_pcp_size)
+                ]
         finally:
             worker.shutdown()
             worker.is_kv_consumer = True
+
+
+@pytest.mark.cpu_test
+def test_request_pcp_replica_reports_completion_without_pending_sends():
+    """Non-sending replicas finish only after P publishes its handoff blocks."""
+    config = _make_worker_vllm_config("kv_producer")
+    config.parallel_config.prefill_context_parallel_size = 2
+    kv_cache_config = _make_test_kv_cache_config()
+    with (
+        set_current_vllm_config(config),
+        patch_worker_dependencies(),
+        patch.object(mooncake_connector, "get_pcp_group") as pcp,
+    ):
+        pcp.return_value.rank_in_group = 1
+        pcp.return_value.broadcast_object.return_value = "pcp-engine"
+        worker = MooncakeConnector(
+            config, KVConnectorRole.WORKER, kv_cache_config
+        ).connector_worker
+        assert worker is not None
+        try:
+            assert worker.engine_id == "pcp-engine"
+            name = "model.layers.0.self_attn"
+            spec = kv_cache_config.kv_cache_groups[0].kv_cache_specs[name]
+            raw = torch.zeros(2 * spec.page_size_bytes, dtype=torch.int8)
+            (cache,) = dense_kv_cache_views(raw, spec, 2, 1, KVCacheLayout.LBHNC)
+            worker.register_kv_caches(
+                kv_cache_views(worker.kv_cache_config, {name: cache})
+            )
+            assert worker.registered_layer_names == [name]
+            assert worker.side_channel_port == 0
+            for blocks, finished in (([], None), ([[1]], {"p-req"})):
+                metadata = MooncakeConnectorMetadata()
+                metadata.reqs_to_send = {"p-req": ("transfer", blocks)}
+                worker.start_load_kv(metadata)
+                assert worker.get_finished() == (finished, None)
+                assert not worker.reqs_need_send
+            assert worker.get_finished() == (None, None)
+        finally:
+            worker.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer", "kv_both"])
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+def test_request_pcp_rejects_dcp_sharded_cache(kv_role, role):
+    config = _make_worker_vllm_config(kv_role)
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.parallel_config.decode_context_parallel_size = 2
+    with pytest.raises(ValueError, match="complete KV replicas"):
+        MooncakeConnector(config, role, _make_test_kv_cache_config())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size,rank", [(0, 0), (-1, 0), (2, -1), (2, 2)])
+async def test_request_rejects_invalid_pcp_before_recording_transfer(size, rank):
+    with mooncake_register_worker(
+        _make_test_kv_cache_config(), kv_role="kv_producer"
+    ) as (worker, _):
+        try:
+            meta = _xfer_meta(
+                [],
+                {"d-req": ("transfer", [[1]])},
+                remote_pcp_size=size,
+                remote_pcp_rank=rank,
+            )
+            with pytest.raises(ValueError, match="Invalid remote PCP topology"):
+                await worker.send_kv_to_decode(b"consumer", AsyncMock(), meta)
+            assert not worker.reqs_need_send
+        finally:
+            worker.shutdown()
 
 
 @pytest.mark.asyncio
@@ -2074,14 +2232,22 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
 
 
 @pytest.mark.asyncio
-async def test_kv_consumuer(monkeypatch):
+@pytest.mark.parametrize("pcp_size,pcp_rank", [(1, 0), (2, 0), (2, 1)])
+async def test_kv_consumuer(monkeypatch, pcp_size, pcp_rank):
     """Simulates a Consumer Worker (Decoder) initiating a pull from a Producer.
 
     Verifies that MooncakeXferMetadata is correctly serialized and sent via ZMQ.
     """
     vllm_config = _make_worker_vllm_config("kv_consumer")
+    vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
 
-    with set_current_vllm_config(vllm_config), patch_worker_dependencies() as mocks:
+    with (
+        set_current_vllm_config(vllm_config),
+        patch_worker_dependencies() as mocks,
+        patch.object(mooncake_connector, "get_pcp_group") as pcp,
+    ):
+        pcp.return_value.rank_in_group = pcp_rank
+        pcp.return_value.broadcast_object.return_value = "pcp-engine"
         decode_connector = MooncakeConnector(
             vllm_config,
             KVConnectorRole.WORKER,
@@ -2138,6 +2304,8 @@ async def test_kv_consumuer(monkeypatch):
 
         assert sent_meta.remote_hostname == "127.0.0.1"
         assert sent_meta.remote_port == 54321
+        assert sent_meta.remote_pcp_rank == pcp_rank
+        assert sent_meta.remote_pcp_size == pcp_size
         assert sent_meta.req_blocks["d-req-1"] == ("xfer-req-1", [[100, 101]])
         assert sent_meta.kv_caches_base_addr == [0x1000]
         assert sent_meta.block_lens == [4096]
@@ -2777,7 +2945,7 @@ def test_register_kv_caches(layout: KVCacheLayout, separate_kv_head_groups: bool
         raw = torch.zeros(2 * 2 * spec.page_size_bytes, dtype=torch.int8)
         tensor1, tensor2 = dense_kv_cache_views(raw, spec, 2, 2, layout)
         kv_caches = dict(zip(layer_names, (tensor1, tensor2)))
-        worker.register_kv_caches(kv_caches)
+        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, kv_caches))
 
         reg.assert_called_once()
         registered_ptrs, registered_lens = reg.call_args[0]
@@ -2854,7 +3022,11 @@ def test_register_noncontiguous_packed_allows_matching_pp():
         raw = torch.zeros(2 * 2 * spec.page_size_bytes, dtype=torch.int8)
         tensor1, tensor2 = dense_kv_cache_views(raw, spec, 2, 2, KVCacheLayout.BHLNC)
         assert not tensor1[0].is_contiguous()
-        worker.register_kv_caches(dict(zip(layer_names, (tensor1, tensor2))))
+        worker.register_kv_caches(
+            kv_cache_views(
+                worker.kv_cache_config, dict(zip(layer_names, (tensor1, tensor2)))
+            )
+        )
         assert worker.kv_caches_base_addr == [raw.data_ptr()]
         assert worker.region_row_offsets == [0]
 
@@ -2871,7 +3043,7 @@ def test_register_kv_caches_supports_mixed_mla_and_eagle_shapes():
             "model.layers.0.mla_attn": mla_cache,
             "model.layers.1.eagle_attn": eagle_cache,
         }
-        worker.register_kv_caches(kv_caches)
+        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, kv_caches))
 
     reg.assert_called_once()
     registered_ptrs, registered_lens = reg.call_args[0]
@@ -2952,9 +3124,11 @@ def test_register_kv_caches_shared_mla_storage(
         )
         if transfer_mode == "layerwise" and num_groups == 1:
             with pytest.raises(ValueError, match="aliased cache writers"):
-                worker.register_kv_caches(caches)
+                worker.register_kv_caches(
+                    kv_cache_views(worker.kv_cache_config, caches)
+                )
             return
-        worker.register_kv_caches(caches)
+        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, caches))
 
     reg.assert_called_once()
     registered_ptrs, registered_lens = reg.call_args[0]
@@ -3009,7 +3183,9 @@ async def test_build_transfer_params_sends_packed_region_once(
     worker.kv_cache_config = _make_packed_mla_kv_cache_config(
         num_blocks=4, num_groups=len(local_ids)
     )
-    worker._physical_blocks_per_logical_kv_block = 1
+    worker._physical_blocks_per_logical_kv_block = [1] * len(
+        worker.kv_cache_config.transfer_groups
+    )
     worker.transfer_topo = SimpleNamespace(
         local_replicates_kv_cache=False,
         total_num_kv_heads=1,
@@ -3095,7 +3271,7 @@ async def test_build_transfer_params_fragmented_block_ids(kv_block_len):
     worker.tp_size = 1
     worker.use_mla = False
     worker.kv_cache_config = _make_test_kv_cache_config()
-    worker._physical_blocks_per_logical_kv_block = 1
+    worker._physical_blocks_per_logical_kv_block = [1]
     worker.transfer_topo = SimpleNamespace(
         local_replicates_kv_cache=False,
         total_num_kv_heads=4,
@@ -3374,10 +3550,81 @@ def test_prepare_transfer_regions_reuses_success_and_error():
     # The first register built a producer. Its thread patch is already gone,
     # so stay on the consumer path and return before the sender thread starts.
     with patch.object(FakeMooncakeWrapper, "batch_register_memory", return_value=0):
-        worker.register_kv_caches(kv_caches)
+        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, kv_caches))
     assert worker._prepared_transfer_regions == {}
     worker._prepare_transfer_regions(meta)
     assert calls == 6
+
+
+def test_prepare_transfer_regions_validates_kernel_splits():
+    """Peer splits are checked per aligned region for push, pull, and region maps."""
+    worker, _, _, _ = _register_sliced_packed_mla([0, 1])
+    regions = worker._get_transfer_regions(
+        worker.kv_caches_base_addr,
+        worker.block_len_per_layer,
+        worker.kv_block_len_per_layer,
+        worker.registered_layer_names,
+        worker.registered_layer_indices,
+        worker.registered_group_indices,
+        [tuple(groups) for groups in worker.region_shared_groups],
+        worker.region_row_offsets,
+    )
+    base_meta = _xfer_meta(
+        regions,
+        {},
+        remote_hostname="peer",
+        remote_port=1,
+        remote_tp_size=worker.tp_size,
+        remote_pp_size=worker.pp_size,
+    )
+    for bad_splits in ([2], []):
+        bad_meta = msgspec.structs.replace(
+            base_meta, physical_blocks_per_group=bad_splits
+        )
+        local, remote, err = worker._prepare_transfer_regions(bad_meta)
+        assert not local and not remote and err is not None
+
+    # Region-mapped pull: producer has 1 group ([1]), decoder has 2 ([1, 1]).
+    decoder_cfg = _make_packed_mla_kv_cache_config(4, num_groups=2)
+    mla_vllm_cfg = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_consumer",
+        hf_overrides={"model_type": "deepseek_v2", "kv_lora_rank": 16},
+    )
+    with mooncake_register_worker(decoder_cfg, vllm_config=mla_vllm_cfg) as (
+        decoder,
+        _,
+    ):
+        page = (
+            decoder_cfg.kv_cache_groups[0]
+            .kv_cache_specs[decoder_cfg.kv_cache_groups[0].layer_names[0]]
+            .page_size_bytes
+        )
+        caches = {
+            layer_name: torch.zeros((4, page), dtype=torch.uint8)
+            for group in decoder_cfg.kv_cache_groups
+            for layer_name in group.layer_names
+        }
+        decoder.register_kv_caches(kv_cache_views(decoder_cfg, caches))
+        producer_regions = [
+            _region(
+                0x1000 + i * page,
+                block_len=page,
+                kv_block_len=page,
+                row_offset=0,
+                layer_name=layer_name,
+                layer_index=i,
+                group_index=0,
+            )
+            for i, layer_name in enumerate(caches)
+        ]
+        ok_meta = _xfer_meta(producer_regions, {}, physical_blocks_per_group=[1])
+        local, remote, err = decoder._prepare_transfer_regions(ok_meta, is_pull=True)
+        assert err is None and len(local) == len(remote) == 2
+
+        split_meta = msgspec.structs.replace(ok_meta, physical_blocks_per_group=[2])
+        local, remote, err = decoder._prepare_transfer_regions(split_meta, is_pull=True)
+        assert not local and not remote and err is not None
 
 
 @pytest.mark.cpu_test
@@ -3494,6 +3741,7 @@ def _short_xfer_meta(worker, layout_id: int, req_blocks: dict) -> MooncakeXferMe
         remote_tp_size=worker.tp_size,
         remote_tp_rank=0,
         remote_pp_size=worker.pp_size,
+        physical_blocks_per_group=list(worker._physical_blocks_per_logical_kv_block),
         layout_id=layout_id,
         req_blocks=req_blocks,
         kv_caches_base_addr=[],
@@ -3774,7 +4022,7 @@ def _register_sliced_packed_mla(
         worker,
         _,
     ):
-        worker.register_kv_caches(kv_caches)
+        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, kv_caches))
     regions = worker._get_transfer_regions(
         worker.kv_caches_base_addr,
         worker.block_len_per_layer,
@@ -3811,10 +4059,13 @@ def test_sliced_packed_mla_registers_each_layer_view():
     ) as (worker, reg):
         backing = torch.zeros((4, page * len(layer_idxs)), dtype=torch.uint8)
         worker.register_kv_caches(
-            {
-                _layer_name(idx): backing[:, i * page : (i + 1) * page]
-                for i, idx in enumerate(layer_idxs)
-            }
+            kv_cache_views(
+                worker.kv_cache_config,
+                {
+                    _layer_name(idx): backing[:, i * page : (i + 1) * page]
+                    for i, idx in enumerate(layer_idxs)
+                },
+            )
         )
     reg.assert_called_once()
     assert reg.call_args[0][0] == [backing.data_ptr()]
@@ -4101,7 +4352,9 @@ def test_sleep_unregisters_and_restores_kv_caches():
             worker._layer_specs[layer_name] = spec
         raw = torch.zeros(2 * 2 * spec.page_size_bytes, dtype=torch.int8)
         views = dense_kv_cache_views(raw, spec, 2, 2, KVCacheLayout.LBHNC)
-        worker.register_kv_caches(dict(zip(layer_names, views)))
+        worker.register_kv_caches(
+            kv_cache_views(worker.kv_cache_config, dict(zip(layer_names, views)))
+        )
         reg.reset_mock()
         with patch.object(
             FakeMooncakeWrapper, "batch_unregister_memory", return_value=0
@@ -4139,6 +4392,7 @@ async def test_send_kv_to_decode_releases_sending_on_transfer_error():
     )
     worker.sender_loop = asyncio.get_running_loop()
     worker._sender_executor = None
+    worker._sender_transfer_semaphore = asyncio.Semaphore(1)
     worker._send_blocks = MagicMock(side_effect=RuntimeError("engine error"))
 
     ready_meta = SendBlockMeta(
@@ -4174,3 +4428,178 @@ async def test_send_kv_to_decode_releases_sending_on_transfer_error():
     await asyncio.sleep(0)
     other_tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
     assert other_tasks == []
+
+
+@pytest.mark.asyncio
+async def test_sender_listener_does_not_hol_block_ready_pulls(monkeypatch):
+    """Blocked pulls awaiting prefill readiness must not stall ready pulls."""
+    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "30")
+    vllm_config = _make_worker_vllm_config(
+        "kv_producer", kv_connector_extra_config={"num_workers": 2}
+    )
+    with (
+        set_current_vllm_config(vllm_config),
+        patch_worker_dependencies(),
+        patch.object(mooncake_connector.httpx, "AsyncClient", _BootstrapClientStub),
+    ):
+        producer = MooncakeConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert producer is not None
+
+        producer.kv_caches_base_addr = [0x1000]
+        producer.block_len_per_layer = [4096]
+        producer.kv_block_len_per_layer = [4096]
+        producer.registered_layer_names = ["model.layers.0.self_attn"]
+        producer.registered_layer_indices = [0]
+
+        origin_sender_loop = producer.sender_loop
+        producer.sender_loop = asyncio.get_running_loop()
+
+        # Mark only the late-arriving transfer ready; the first 6 stay blocked.
+        ready_meta = SendBlockMeta(
+            p_req_id="p-ready",
+            transfer_id="xfer-ready",
+            local_block_ids=[[1]],
+            ready=asyncio.Event(),
+        )
+        ready_meta.ready.set()
+        producer.reqs_need_send["xfer-ready"] = ready_meta
+
+        listener_ready = threading.Event()
+        listener = asyncio.create_task(
+            producer._mooncake_sender_listener(listener_ready)
+        )
+        ctx = zmq.asyncio.Context()
+        dealers: list[zmq.asyncio.Socket] = []
+        try:
+            while not listener_ready.is_set():
+                await asyncio.sleep(0.01)
+
+            endpoint = f"tcp://127.0.0.1:{producer.side_channel_port}"
+            remote_regions = [
+                _region(
+                    0x2000,
+                    block_len=4096,
+                    row_offset=-1,
+                    layer_name="model.layers.0.self_attn",
+                    layer_index=0,
+                )
+            ]
+
+            with patch.object(producer, "_send_blocks", return_value=None) as mock_send:
+                # Saturate more than 2 * num_workers with unready pulls.
+                for i in range(6):
+                    dealer = ctx.socket(zmq.DEALER)
+                    dealer.connect(endpoint)
+                    dealers.append(dealer)
+                    pull = _xfer_meta(
+                        remote_regions, {f"d-slow-{i}": (f"xfer-slow-{i}", [[1]])}
+                    )
+                    await dealer.send(msgspec.msgpack.encode(pull))
+
+                # Yield so the listener drains the incoming slow pulls before
+                # the ready pull arrives.
+                for _ in range(50):
+                    if len(producer.reqs_need_send) >= 7:
+                        break
+                    await asyncio.sleep(0.01)
+
+                # Now send a ready pull; it must complete immediately without
+                # waiting behind the 6 unready pulls.
+                fast_dealer = ctx.socket(zmq.DEALER)
+                fast_dealer.connect(endpoint)
+                dealers.append(fast_dealer)
+                fast_pull = _xfer_meta(
+                    remote_regions, {"d-ready": ("xfer-ready", [[1]])}
+                )
+                await fast_dealer.send(msgspec.msgpack.encode(fast_pull))
+
+                reply = await asyncio.wait_for(fast_dealer.recv(), timeout=2.0)
+                response = msgspec.msgpack.decode(reply, type=MooncakeXferResponse)
+                assert response.status == MooncakeXferResponseStatus.FINISH
+                assert response.ok_reqs == ["d-ready"]
+                assert len(producer.reqs_need_send) == 6
+                mock_send.assert_called_once()
+
+            listener.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await listener
+            other_tasks = [
+                t for t in asyncio.all_tasks() if t is not asyncio.current_task()
+            ]
+            assert other_tasks == []
+        finally:
+            if not listener.done():
+                listener.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await listener
+            for dealer in dealers:
+                dealer.close(linger=0)
+            ctx.term()
+            producer.sender_loop = origin_sender_loop
+            producer.shutdown()
+            _stub_worker_shutdown(producer, lambda: None)
+
+
+@pytest.mark.asyncio
+async def test_send_kv_to_decode_bounds_admission_and_rechecks_expiry():
+    """Queued ready pulls keep sending==0 under congestion and skip if expired."""
+    vllm_config = _make_worker_vllm_config(
+        "kv_producer", kv_connector_extra_config={"num_workers": 1}
+    )
+    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
+        producer = MooncakeConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert producer is not None
+        producer.kv_caches_base_addr = [0x1000]
+        producer.block_len_per_layer = [4096]
+        producer.kv_block_len_per_layer = [4096]
+        producer.registered_layer_names = ["model.layers.0.self_attn"]
+        producer.registered_layer_indices = [0]
+        origin_loop = producer.sender_loop
+        producer.sender_loop = asyncio.get_running_loop()
+
+        meta = SendBlockMeta(
+            "p-q", "xfer-q", [[1]], asyncio.Event(), expire_time=time.perf_counter() - 1
+        )
+        meta.ready.set()
+        producer.reqs_need_send["xfer-q"] = meta
+        regions = [
+            _region(
+                0x2000,
+                block_len=4096,
+                row_offset=-1,
+                layer_name="model.layers.0.self_attn",
+                layer_index=0,
+            )
+        ]
+        sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+        try:
+            with patch.object(producer, "_send_blocks") as mock_send:
+                async with producer._sender_transfer_semaphore:
+                    task = asyncio.create_task(
+                        producer.send_kv_to_decode(
+                            b"c", sock, _xfer_meta(regions, {"d-q": ("xfer-q", [[1]])})
+                        )
+                    )
+                    for _ in range(10):
+                        if producer._sender_transfer_semaphore._waiters:
+                            break
+                        await asyncio.sleep(0)
+                    assert producer._sender_transfer_semaphore._waiters
+                    assert meta.sending == 0
+                    producer._expire_sends()
+                    assert "xfer-q" not in producer.reqs_need_send
+                await task
+                mock_send.assert_not_called()
+            resp = producer._xfer_resp_decoder.decode(
+                sock.send_multipart.call_args.args[0][1]
+            )
+            assert resp.status == MooncakeXferResponseStatus.FINISH
+            assert not resp.ok_reqs
+        finally:
+            producer.sender_loop = origin_loop
+            producer.shutdown()
+            _stub_worker_shutdown(producer, lambda: None)

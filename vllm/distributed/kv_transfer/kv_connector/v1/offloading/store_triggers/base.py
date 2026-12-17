@@ -50,6 +50,12 @@ class StoreJobSink(Protocol):
         """
         ...
 
+    @property
+    def transfers_completed(self) -> bool:
+        """Whether a transfer completed since the previous pass while a drain
+        was pending, so the tier may have room the previous pass did not."""
+        ...
+
     def record_allocation_failure(self) -> None:
         """Count a store attempt whose keys are not offered again."""
         ...
