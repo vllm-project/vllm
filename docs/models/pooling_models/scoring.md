@@ -324,6 +324,8 @@ The total number of pairs is `len(documents)`.
 
 You can pass multi-modal inputs to scoring models by passing `content` including a list of multi-modal input (image, etc.) in the request. Refer to the examples below for illustration.
 
+For cross-encoder models, `max_tokens_per_query` and `max_tokens_per_doc` count and truncate only the text of multi-modal content; images are always kept.
+
 === "JinaVL-Reranker"
 
     To serve the model:
