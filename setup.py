@@ -1632,13 +1632,9 @@ if _is_cpu():
         ext_modules.append(CMakeExtension(name="vllm._C_SVE256"))
         ext_modules.append(CMakeExtension(name="vllm._C_SVE128"))
 
-if _build_custom_ops():
-    if _is_hip():
-        # Only built when an Octave KV cache arch is targeted.
-        ext_modules.append(CMakeExtension(name="vllm._C", optional=True))
-    if _is_cuda() or _is_hip():
-        ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
-        ext_modules.append(CMakeExtension(name="vllm._moe_C_stable_libtorch"))
+if _build_custom_ops() and (_is_cuda() or _is_hip()):
+    ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
+    ext_modules.append(CMakeExtension(name="vllm._moe_C_stable_libtorch"))
 
 package_data = {
     "vllm": [
@@ -1749,7 +1745,7 @@ setup(
     install_requires=get_requirements(),
     extras_require={
         # AMD Zen CPU optimizations via zentorch
-        "zen": ["zentorch==2.14.0.3"],
+        "zen": ["zentorch==2.14.0.4"],
         "bench": ["pandas", "matplotlib", "seaborn", "datasets", "scipy", "plotly"],
         "tensorizer": ["tensorizer==2.12.1"],
         "fastsafetensors": ["fastsafetensors >= 0.3.3"],
