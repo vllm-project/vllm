@@ -18,7 +18,6 @@ import subprocess
 import sys
 import time
 
-import ray
 import requests
 
 
@@ -29,7 +28,7 @@ def launch_vllm_serve(
     data_parallel_size: int = 1,
     enable_expert_parallel: bool = False,
     port: int = 8000,
-    # Leave headroom for the RDT receive buffers, which vLLM doesn't reserve.
+    # Leave headroom for the RDT receive arena, which vLLM doesn't reserve.
     gpu_memory_utilization: float = 0.7,
     extra_args: list[str] | None = None,
 ) -> subprocess.Popen:
@@ -40,6 +39,8 @@ def launch_vllm_serve(
     child inherits our env, so it joins the same Ray cluster (RAY_ADDRESS below)
     and picks up the editable vLLM install via the venv interpreter.
     """
+    import ray  # here only: the other helpers also serve examples without Ray
+
     vllm_bin = os.path.join(os.path.dirname(sys.executable), "vllm")
     if not os.path.exists(vllm_bin):
         vllm_bin = shutil.which("vllm") or "vllm"
@@ -77,6 +78,8 @@ def launch_vllm_serve(
     env = dict(
         os.environ,
         VLLM_SERVER_DEV_MODE="1",
+        # sharded RDT writes through the load plan, which needs direct reload
+        VLLM_RELOAD_MODE="direct",
     )
     # Pin the child to THIS Ray cluster. vLLM's ray DP backend reaches Ray
     # through a bare ``ray.init()``, which STARTS a cluster rather than
@@ -133,14 +136,6 @@ def http_generate(
         r.raise_for_status()
         outs.append(r.json()["choices"][0]["text"])
     return outs
-
-
-def pause_generation(endpoint: str, mode: str = "abort") -> None:
-    requests.post(f"{endpoint}/pause", params={"mode": mode}, timeout=60)
-
-
-def resume_generation(endpoint: str) -> None:
-    requests.post(f"{endpoint}/resume", timeout=60)
 
 
 def shutdown_server(proc: subprocess.Popen) -> None:

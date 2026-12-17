@@ -446,7 +446,6 @@ class Moondream3TextMoE(nn.Module):
     ):
         super().__init__()
         self.hidden_size = hidden_size
-        self.expert_inner_dim = expert_inner_dim
         self.num_experts = num_experts
         self.experts_per_token = experts_per_token
 
@@ -881,7 +880,7 @@ class Moondream3TextModel(nn.Module):
         return hidden_states
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Moondream3ImageInput:
     """Container holding per-image inputs for embedding."""
 

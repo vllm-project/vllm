@@ -129,17 +129,18 @@ def has_flashinfer_jit_cache_wheels() -> bool:
 
 
 def warn_if_flashinfer_kernels_missing() -> None:
-    """Warn on Hopper and newer GPUs when FlashInfer's precompiled kernels are
+    """Warn on Ampere and newer GPUs when FlashInfer's precompiled kernels are
     missing or were installed for another FlashInfer version."""
     if not (
         current_platform.is_cuda()
-        and current_platform.has_device_capability(90)
+        and current_platform.has_device_capability(80)
         and has_flashinfer()
     ):
         return
     flashinfer_version = _installed_version("flashinfer-python")
     packages = []
-    if not envs.VLLM_HAS_FLASHINFER_CUBIN:
+    cubin_supports_gpu = current_platform.has_device_capability(90)
+    if cubin_supports_gpu and not envs.VLLM_HAS_FLASHINFER_CUBIN:
         packages.append("flashinfer-cubin")
     if has_flashinfer_jit_cache_wheels():
         packages.append("flashinfer-jit-cache")
@@ -322,11 +323,18 @@ silu_and_mul_scaled_nvfp4_experts_quantize = _lazy_import_wrapper(
 scaled_fp4_grouped_quantize = _lazy_import_wrapper(
     "flashinfer", "scaled_fp4_grouped_quantize"
 )
+mxfp8_grouped_quantize = _lazy_import_wrapper("flashinfer", "mxfp8_grouped_quantize")
+silu_and_mul_mxfp8_experts_quantize = _lazy_import_wrapper(
+    "flashinfer", "silu_and_mul_mxfp8_experts_quantize"
+)
 nvfp4_block_scale_interleave = _lazy_import_wrapper(
     "flashinfer.fp4_quantization", "block_scale_interleave"
 )
 flashinfer_cute_dsl_fused_moe_nvfp4 = _lazy_import_wrapper(
     "flashinfer", "cute_dsl_fused_moe_nvfp4"
+)
+flashinfer_cute_dsl_fused_moe_bf16 = _lazy_import_wrapper(
+    "flashinfer", "cute_dsl_fused_moe_bf16"
 )
 flashinfer_convert_sf_to_mma_layout = _lazy_import_wrapper(
     "flashinfer.cute_dsl.utils", "convert_sf_to_mma_layout"
@@ -392,6 +400,26 @@ def has_flashinfer_autotune_v2() -> bool:
 def has_flashinfer_comm() -> bool:
     """Return `True` if FlashInfer comm module is available."""
     return has_flashinfer() and importlib.util.find_spec("flashinfer.comm") is not None
+
+
+@functools.cache
+def has_flashinfer_dcp_a2a_lse_reduce() -> bool:
+    """Return whether FlashInfer has the fused DCP A2A + LSE reduce with the
+    token mask and the `layout` argument (FlashInfer >= 0.7.6).
+
+    FlashInfer 0.7.1-0.7.5 export `decode_cp_a2a_lse_reduce` with a head-major
+    layout and no mask. Probe the signature rather than the version so dev
+    builds carry the gate.
+    """
+    if not has_flashinfer_comm():
+        return False
+    mod = _get_submodule("flashinfer.comm.dcp_lse_reduce")
+    reduce = getattr(mod, "decode_cp_a2a_lse_reduce", None)
+    return (
+        callable(reduce)
+        and callable(getattr(mod, "decode_cp_a2a_lse_reduce_create_workspace", None))
+        and {"mask", "layout"} <= inspect.signature(reduce).parameters.keys()
+    )
 
 
 @functools.cache
@@ -565,6 +593,34 @@ def has_flashinfer_sparse_mla_sm120_config(num_q_heads: int, top_k: int) -> bool
     mod = _get_submodule("flashinfer.mla._sparse_mla_sm120")
     dispatch = getattr(mod, "_DECODE_DSV4_DISPATCH", None) if mod else None
     return dispatch is not None and (int(num_q_heads), int(top_k)) in dispatch
+
+
+@functools.cache
+def has_flashinfer_topk_varlen_gvr2() -> bool:
+    """Return `True` if FlashInfer ships the `gvr_2` varlen top-k backend
+    (self-sampling GVR V2, `flashinfer.top_k_varlen(backend="gvr_2")`).
+
+    Feature-detected on the production entry `run_varlen` (FlashInfer >=
+    0.7.2: per-row `kv_lens`, a capture-stable `max_seq_len` and the
+    hint-free `top_k`) and the band-aware `warmup_varlen` (`row_stride`)
+    that the dispatcher calls.
+    """
+    if not has_flashinfer():
+        return False
+    try:
+        import inspect
+
+        from flashinfer.topk_varlen.kernels import gvr2_topk_host
+
+        run_params = inspect.signature(gvr2_topk_host.run_varlen).parameters
+        warmup_params = inspect.signature(gvr2_topk_host.warmup_varlen).parameters
+    except Exception:
+        # The module imports the CuTe DSL; anything it raises means unusable.
+        return False
+    return {"kv_lens", "max_seq_len", "top_k"} <= set(run_params) and {
+        "num_rows_list",
+        "row_stride",
+    } <= set(warmup_params)
 
 
 @functools.cache
@@ -773,6 +829,16 @@ def has_flashinfer_localized_moe() -> bool:
         "localized_allow_nonlocalized",
     }
     return required <= params.keys()
+
+
+@functools.cache
+def has_flashinfer_cutedsl_moe_bf16() -> bool:
+    """Return `True` if FlashInfer's SM90 CuTe-DSL unquantized fused MoE
+    (`cute_dsl_fused_moe_bf16`) is available."""
+    if not has_flashinfer_cutedsl():
+        return False
+    mod = _get_submodule("flashinfer")
+    return mod is not None and hasattr(mod, "cute_dsl_fused_moe_bf16")
 
 
 @functools.cache
@@ -1367,6 +1433,11 @@ def has_flashinfer_fp8_blockscale_gemm() -> bool:
     )
 
 
+flashinfer_gemm_fp8_nt_groupwise = _lazy_import_wrapper(
+    "flashinfer.gemm", "gemm_fp8_nt_groupwise"
+)
+
+
 @functools.cache
 def is_flashinfer_fp8_blockscale_gemm_supported() -> bool:
     """Return `True` if FlashInfer block-scale FP8 GEMM is supported."""
@@ -1410,8 +1481,8 @@ _MIN_CUDNN_FP8 = 91701  # cuDNN >= 9.17.1 required for FP8 ViT attention
 def is_flashinfer_cudnn_fp8_prefill_attn_supported() -> bool:
     """Check if FP8 ViT attention is supported on this platform.
 
-    Requires Blackwell (SM 100) or newer, the FlashInfer cuDNN backend,
-    and cuDNN >= 9.17.1.
+    Requires data-center Blackwell (SM 100/103), the FlashInfer cuDNN
+    backend, and cuDNN >= 9.17.1.
 
     cuDNN's FP8 SDPA forward path with bf16/fp16 output (used by
     `MMEncoderAttention._forward_flashinfer`) gates internally on
@@ -1424,6 +1495,10 @@ def is_flashinfer_cudnn_fp8_prefill_attn_supported() -> bool:
 
     # cuDNN SDPA FP8 with bf16/fp16 output requires Blackwell (SM 100) or newer.
     if not current_platform.has_device_capability(100):
+        return False
+
+    # cuDNN has no FP8 SDPA engine for SM 12x (e.g. GB10).
+    if current_platform.is_device_capability_family(120):
         return False
 
     try:
@@ -1459,9 +1534,12 @@ __all__ = [
     "flashinfer_fp4_quantize",
     "silu_and_mul_scaled_nvfp4_experts_quantize",
     "scaled_fp4_grouped_quantize",
+    "mxfp8_grouped_quantize",
+    "silu_and_mul_mxfp8_experts_quantize",
     "nvfp4_block_scale_interleave",
     "flashinfer_cute_dsl_fused_moe_nvfp4",
     "has_flashinfer_localized_moe",
+    "flashinfer_cute_dsl_fused_moe_bf16",
     "flashinfer_b12x_fused_moe",
     "flashinfer_get_hybrid_num_tokens_buckets",
     "flashinfer_convert_sf_to_mma_layout",
@@ -1482,6 +1560,7 @@ __all__ = [
     "has_flashinfer_recurrent_kda",
     "has_flashinfer_fused_kda_decode",
     "has_flashinfer_cutedsl_moe_nvfp4",
+    "has_flashinfer_cutedsl_moe_bf16",
     "has_flashinfer_bf16_fp4",
     "has_flashinfer_b12x_moe",
     "has_flashinfer_b12x_gemm",
@@ -1495,6 +1574,7 @@ __all__ = [
     "flashinfer_scaled_fp8_mm",
     "flashinfer_quant_nvfp4_8x4_sf_layout",
     "flashinfer_fp8_blockscale_gemm",
+    "flashinfer_gemm_fp8_nt_groupwise",
     "should_use_flashinfer_for_blockscale_fp8_gemm",
     "is_flashinfer_fp8_blockscale_gemm_supported",
     "is_flashinfer_cudnn_fp8_prefill_attn_supported",

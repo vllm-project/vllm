@@ -16,9 +16,12 @@ from vllm.distributed import parallel_state
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.worker.gpu.async_utils import StepTimingSample
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification as adaptive_module
+from vllm.v1.worker.gpu.spec_decode import draft_early_exit as early_exit_module
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
+    UndraftedConfidence,
     assign_draft_token_budget,
+    fill_undrafted,
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
@@ -33,13 +36,14 @@ def make_manager(
     manager._stale_confidences = [SimpleNamespace(np=confidences)]  # type: ignore[list-item]  # CPU-only confidence buffer.
     manager._stale_idx = 0
     manager.req_states = SimpleNamespace(
-        req_id_to_index={"low": 0, "high": 1},
         num_computed_tokens_np=np.ones(num_reqs, dtype=np.int32),
         prefill_len=SimpleNamespace(np=np.ones(num_reqs, dtype=np.int32)),
     )
     manager.cost_tables = (np.zeros(num_reqs + 1), verify_cost_ms)
     manager._max_total_logits = 1 << 30
     manager.num_bonus_tokens = 1
+    manager._undrafted = None
+    manager._early_exit = None
     return manager
 
 
@@ -90,11 +94,13 @@ def tp_consensus_worker(rank: int, world_size: int, store: str) -> None:
         manager.query_start_loc = torch.empty(3, dtype=torch.int32)
         manager._draft_survival = None
         manager._copy_admitted_drafts_to_host = False
+        # Batch rows use slots [1, 0] and have different non-draft counts.
+        slots = np.array([1, 0], dtype=np.int32)
         num_tokens = manager.get_num_tokens(
-            {"low": 2, "high": 2}, {"low": [0], "high": [0]}
+            np.array([3, 2], dtype=np.int32), np.ones(2, dtype=np.int32), slots
         )
         cu_num_logits, query_start_loc, *_ = manager.reallocate_drafts(
-            ["low", "high"], torch.arange(2)
+            torch.from_numpy(slots)
         )
         layouts: list = [None] * world_size
         dist.all_gather_object(
@@ -107,17 +113,17 @@ def tp_consensus_worker(rank: int, world_size: int, store: str) -> None:
     down = np.nextafter(np.float32(0.5), np.float32(0))
     # Budget: accepted/cost of 0 and 1 drafts tie at exactly 0.5.
     stale = np.array([[up if rank == 0 else down], [0.1]], dtype=np.float32)
-    budget_layouts = layout(stale, stale, [1, 1, 1, 1.25, 100])
+    budget_layouts = layout(stale, stale, [1, 1, 1, 1, 1.25, 100])
     # Boundaries: same budget (1 of 2 drafts), but the requests' current
     # confidences swap order, so each rank would admit a different draft.
     stale = np.full((2, 1), 0.5, dtype=np.float32)
     current = np.array([[up], [down]] if rank == 0 else [[down], [up]])
-    boundary_layouts = layout(stale, current, [1, 1, 1, 1, 100])
+    boundary_layouts = layout(stale, current, [1, 1, 1, 1, 1, 100])
 
     parallel_state._TP.destroy()
     dist.destroy_process_group()
     for layouts in (budget_layouts, boundary_layouts):
-        assert all(layout == layouts[0] for layout in layouts), layouts
+        assert layouts == [(4, [0, 1, 3], [0, 2, 4])] * world_size
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
@@ -224,6 +230,7 @@ def test_manager_checks_target_varlen_cudagraph_bound(
             layer_names=[layer_name],
             backend=backend,
             kv_cache_spec=None,
+            metadata_builders=[builder],
             get_metadata_builder=lambda _index: builder,
         )
 
@@ -250,31 +257,211 @@ def test_manager_checks_target_varlen_cudagraph_bound(
             query_start_loc=object(),
             num_bonus_tokens=1,
             max_total_logits=1,
-            vllm_config=None,
+            vllm_config=SimpleNamespace(max_concurrent_batches=2),
             target_layer_names={"target"},
             additional_attn_cg_support=additional,
         )
         assert manager is created
 
 
+@pytest.mark.skipif(
+    not torch.accelerator.is_available(), reason="needs an accelerator device"
+)
+def test_manager_uses_accelerator_generic_events_and_stream() -> None:
+    """The manager must not call CUDA-only APIs; NPU/XPU builds use torch.Event
+    and torch.accelerator streams."""
+    accelerator = torch.accelerator.current_accelerator()
+    assert accelerator is not None
+    device = torch.device(accelerator.type, torch.accelerator.current_device_index())
+    req_states = SimpleNamespace(
+        device=device,
+        num_speculative_steps=2,
+        max_num_reqs=2,
+    )
+    manager = AdaptiveVerificationManager(
+        req_states,
+        torch.zeros(3, dtype=torch.int32, device=device),
+        num_bonus_tokens=1,
+        max_total_logits=16,
+        copy_admitted_drafts_to_host=True,
+    )
+
+    manager._copy_events[0].record()
+    manager._copy_events[0].synchronize()
+    assert manager._admitted_drafts_event is not None
+    manager._admitted_drafts_event.record()
+    manager._admitted_drafts_event.synchronize()
+
+
+@pytest.mark.skipif(
+    not torch.accelerator.is_available(), reason="needs an accelerator device"
+)
+def test_budgets_read_confidences_of_oldest_in_flight_step() -> None:
+    """With 3 batches in flight, budgets read the confidences recorded 2 steps
+    earlier, and a request added since then reads as fully confident."""
+    accelerator = torch.accelerator.current_accelerator()
+    assert accelerator is not None
+    device = torch.device(accelerator.type, torch.accelerator.current_device_index())
+    req_states = SimpleNamespace(device=device, num_speculative_steps=1, max_num_reqs=2)
+    manager = AdaptiveVerificationManager(
+        req_states,
+        torch.zeros(3, dtype=torch.int32, device=device),
+        num_bonus_tokens=1,
+        max_total_logits=16,
+        max_concurrent_batches=3,
+    )
+    batch = SimpleNamespace(num_reqs=2, idx_mapping=torch.arange(2, device=device))
+
+    def record_and_read(step: int) -> list[float]:
+        probs = torch.full((2, 1), step / 10, dtype=torch.float32, device=device)
+        manager.record_confidences(probs, batch)
+        return manager._stale_confidences[manager._stale_idx].np[:, 0].tolist()
+
+    assert record_and_read(1) == [1.0, 1.0]
+    assert record_and_read(2) == [1.0, 1.0]
+    assert record_and_read(3) == pytest.approx([0.1, 0.1])
+    assert record_and_read(4) == pytest.approx([0.2, 0.2])
+    # Slots copied before the add hold the previous request's row.
+    manager.add_request(1)
+    assert record_and_read(5) == pytest.approx([0.3, 1.0])
+    assert record_and_read(6) == pytest.approx([0.4, 1.0])
+    # Copied after the add: the new request's own confidences.
+    assert record_and_read(7) == pytest.approx([0.5, 0.5])
+
+
 def test_budget_stops_where_marginal_drafts_stop_paying_for_themselves():
-    # Verification is cheap up to two extra tokens, then jumps 100x; only the
-    # highest-confidence draft is worth the cheap slot.
+    # Only the high-confidence request has drafts. Its confidence lives in
+    # slot 1 even though it is first in batch order.
     manager = make_manager(
         np.array([[0.1, 0.1], [0.9, 0.9]], dtype=np.float32),
-        np.array([1.0, 1.0, 1.0, 1.0, 100.0, 100.0, 100.0]),
+        np.array([1.0, 1.0, 1.0, 1.25, 100.0]),
     )
 
-    manager.get_num_tokens(
-        {"low": 3, "high": 3},
-        {"low": [1, 2], "high": [3, 4]},
+    num_tokens = manager.get_num_tokens(
+        np.array([3, 1]), np.array([2, 0]), np.array([1, 0])
     )
+    assert num_tokens == 3  # Two non-draft tokens and one admitted draft.
+
+
+def test_draft_stop_params_price_one_draft_position(monkeypatch):
+    """With draft early exit, each step hands the drafter the tokens one more draft
+    position must add (the drafter's cost over k, at the step's best tokens per ms)
+    and the draft budget."""
+    verify_cost_ms = np.array([1.0, 1.0, 1.0, 1.0, 100.0, 100.0, 100.0])
+    manager = make_manager(
+        np.array([[0.1, 0.1], [0.9, 0.9]], dtype=np.float32), verify_cost_ms
+    )
+    manager.cost_tables = (np.array([0.0, 0.3, 0.6]), verify_cost_ms)
+    manager._confidence_probs = torch.tensor([[0.1, 0.1], [0.9, 0.9]])
+    manager._batch_draft_capacity = torch.empty(2, dtype=torch.int32)
+    manager._num_non_draft_tokens = torch.empty(2, dtype=torch.int32)
+    manager._cu_num_logits = torch.empty(3, dtype=torch.int32)
+    manager.query_start_loc = torch.empty(3, dtype=torch.int32)
+    manager._draft_survival = None
+    manager._copy_admitted_drafts_to_host = False
+    early_exit = early_exit_module.DraftEarlyExit(
+        max_num_reqs=2, num_speculative_steps=2, device=torch.device("cpu")
+    )
+    manager._early_exit = early_exit
+    for module in (adaptive_module, early_exit_module):
+        monkeypatch.setattr(
+            module,
+            "async_tensor_h2d",
+            lambda array, *, out: out.copy_(torch.from_numpy(array)),
+        )
+    monkeypatch.setattr(
+        adaptive_module,
+        "assign_draft_token_budget",
+        lambda probs, idx_mapping, capacities, budget, survival: capacities.copy_(
+            global_topk_budget(probs, idx_mapping, capacities, budget)
+        ),
+    )
+
+    manager.get_num_tokens(np.array([3, 3]), np.array([2, 2]), np.arange(2))
+    manager.reallocate_drafts(torch.arange(2))
+
+    # One draft (survival 0.9) is verified: 2.9 tokens in 0.6 + 1.0 ms.
+    tokens_per_ms = 2.9 / 1.6
+    assert early_exit.stop_params.tolist() == pytest.approx(
+        [0.6 / 2 * tokens_per_ms, 1.0]
+    )
+
+
+def test_budget_estimates_positions_a_stopped_drafter_skipped():
+    """Positions a drafter that stopped early did not draft hold confidence 0, which
+    would never be verified; with draft early exit, budgets read estimates there."""
+    manager = make_manager(
+        np.array([[0.9, 0.0], [0.9, 0.0]], dtype=np.float32), np.ones(8)
+    )
+    scheduled, drafts, slots = np.array([3, 3]), np.array([2, 2]), np.arange(2)
+    manager.get_num_tokens(scheduled, drafts, slots)
     assert manager._batch_budget is not None
-    valid_drafts, num_non_draft_tokens, draft_budget = manager._batch_budget
+    assert manager._batch_budget[2] == 2
 
-    assert draft_budget == 1
-    assert valid_drafts == {"low": 2, "high": 2}
-    assert num_non_draft_tokens == {"low": 1, "high": 1}
+    manager._undrafted = UndraftedConfidence(max_num_reqs=2, num_steps=2)
+    num_drafted = SimpleNamespace(np=np.array([1, 1], dtype=np.int32))
+    manager._stale_num_drafted = [num_drafted]  # type: ignore[list-item]
+    manager.get_num_tokens(scheduled, drafts, slots)
+    assert manager._batch_budget is not None
+    assert manager._batch_budget[2] == 4
+
+
+def test_undrafted_confidence_averages_drafted_positions():
+    """Per slot and position, the mean confidence over the proposals that drafted the
+    position, shrunk towards the mean over all slots; a reset forgets the slot."""
+    estimates = UndraftedConfidence(max_num_reqs=2, num_steps=3)
+    confidences = np.array([[0.8, 0.6, 0.4], [0.2, 0.9, 0.7]])
+    estimates.update(confidences, np.array([2, 3], dtype=np.int32), np.arange(2))
+
+    # Each position's population mean starts from one pseudo-observation of 0.5.
+    population = np.array([1.5 / 3, 2.0 / 3, 1.2 / 2])
+    prior = estimates.PRIOR_COUNT * population
+    expected = (np.array([0.8, 0.6, 0.0]) + prior) / (np.array([1, 1, 0]) + 20.0)
+    assert estimates.mean(np.array([0]))[0] == pytest.approx(expected)
+    estimates.reset(0)
+    assert estimates.mean(np.array([0]))[0] == pytest.approx(population)
+
+
+def test_fill_undrafted_replaces_positions_past_each_draft_count():
+    confidences = np.array([[0.9, 0.8, 0.7], [0.6, 0.5, 0.4]])
+    filled = fill_undrafted(confidences, np.array([1, 3]), np.full((2, 3), 0.1))
+    assert filled.tolist() == [[0.9, 0.1, 0.1], [0.6, 0.5, 0.4]]
+
+
+@pytest.mark.skipif(
+    not torch.accelerator.is_available(), reason="needs an accelerator device"
+)
+def test_undrafted_estimates_fold_the_oldest_step_drafted_positions() -> None:
+    """With 3 batches in flight, a step's confidences enter the estimates when
+    budgets start reading them, at the positions each slot drafted."""
+    accelerator = torch.accelerator.current_accelerator()
+    assert accelerator is not None
+    device = torch.device(accelerator.type, torch.accelerator.current_device_index())
+    req_states = SimpleNamespace(device=device, num_speculative_steps=2, max_num_reqs=2)
+    manager = AdaptiveVerificationManager(
+        req_states,
+        torch.zeros(3, dtype=torch.int32, device=device),
+        num_bonus_tokens=1,
+        max_total_logits=16,
+        max_concurrent_batches=3,
+    )
+    early_exit = early_exit_module.DraftEarlyExit(
+        max_num_reqs=2, num_speculative_steps=2, device=device
+    )
+    early_exit.num_drafted_per_req.copy_(torch.tensor([1, 2], dtype=torch.int32))
+    manager.enable_draft_early_exit(early_exit)
+    batch = SimpleNamespace(
+        num_reqs=2,
+        idx_mapping=torch.arange(2, device=device),
+        idx_mapping_np=np.arange(2),
+    )
+    probs = torch.tensor([[0.8, 0.0], [0.6, 0.4]], device=device)
+    for _ in range(3):
+        manager.record_confidences(probs, batch)  # type: ignore[arg-type]
+
+    assert manager._undrafted is not None
+    assert manager._undrafted.counts.tolist() == [[1, 0], [1, 1]]
+    assert manager._stale_num_drafted[manager._stale_idx].np.tolist() == [1, 2]
 
 
 def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
@@ -324,15 +511,11 @@ def test_compact_batch_preserves_totals_and_bounds():
         np.array([[0.9, 0.9], [0.9, 0.9], [1.0, 1.0]], dtype=np.float32),
         np.array([1.0] * 44 + [100.0] * 3),
     )
-    manager.req_states.req_id_to_index["prefill"] = 2
     manager.req_states.num_computed_tokens_np = np.zeros(3, dtype=np.int32)
     manager.req_states.prefill_len.np = np.array([0, 0, 60], dtype=np.int32)
-    num_tokens = manager.get_num_tokens(
-        {"low": 3, "high": 3, "prefill": 40},
-        {"low": [1, 2], "high": [3, 4]},
-    )
     scheduled = np.array([3, 3, 40], dtype=np.int32)
     drafts = np.array([2, 2, 0], dtype=np.int32)
+    num_tokens = manager.get_num_tokens(scheduled, drafts, np.arange(3))
     cu_num_logits_np = np.array([0, 3, 6, 7], dtype=np.int32)
     compacted, _ = manager.compact_batch(drafts, scheduled, cu_num_logits_np)
 
@@ -350,13 +533,38 @@ def test_budget_caps_at_one_rejection_sampler_chunk():
         np.ones(7),
     )
     manager._max_total_logits = 3  # 2 bonus logits + at most 1 draft
-    manager.get_num_tokens(
-        {"low": 3, "high": 3},
-        {"low": [1, 2], "high": [3, 4]},
-    )
+    manager.get_num_tokens(np.array([3, 3]), np.array([2, 2]), np.arange(2))
     assert manager._batch_budget is not None
     _, _, draft_budget = manager._batch_budget
     assert draft_budget <= 1
+
+
+@pytest.mark.parametrize(
+    ("graph_tokens", "max_total_logits", "expected_budget"),
+    [(5, 16, 3), (8, 16, 4), (8, 3, 1)],
+    ids=["graph", "scheduled-drafts", "logits"],
+)
+def test_refill_draft_budget_limits(graph_tokens, max_total_logits, expected_budget):
+    """Refilling a DP-synced graph stops at the tightest of its three limits."""
+    # Any draft is too expensive, so the initial budget is zero.
+    manager = make_manager(
+        np.full((2, 2), 0.9, dtype=np.float32), np.array([1.0] * 3 + [100.0] * 4)
+    )
+    manager._max_total_logits = max_total_logits
+    num_tokens = manager.get_num_tokens(
+        np.array([3, 3]), np.array([2, 2]), np.arange(2)
+    )
+    assert num_tokens == 2
+
+    batch_desc = SimpleNamespace(
+        cg_mode=CUDAGraphMode.FULL, max_query_len=3, num_tokens=graph_tokens
+    )
+    num_tokens = manager.refill_draft_budget(
+        batch_desc, SimpleNamespace(), num_tokens, decode_graph_eligible=True
+    )
+    assert num_tokens == 2 + expected_budget
+    assert manager._batch_budget is not None
+    assert manager._batch_budget[2] == expected_budget
 
 
 def test_zero_budget_rebuilds_cpu_cu_num_logits():
@@ -373,21 +581,17 @@ def test_zero_budget_rebuilds_cpu_cu_num_logits():
         np.array([[0.9, 0.9], [0.9, 0.9], [1.0, 1.0]], dtype=np.float32),
         np.ones(64),
     )
-    manager.req_states.req_id_to_index["prefill"] = 2
     manager.req_states.num_computed_tokens_np = np.zeros(3, dtype=np.int32)
     manager.req_states.prefill_len.np = np.array([0, 0, 60], dtype=np.int32)
     manager._max_total_logits = 2  # < 3 requests * 1 bonus token
 
-    manager.get_num_tokens(
-        {"low": 3, "high": 3, "prefill": 40},
-        {"low": [1, 2], "high": [3, 4]},
-    )
+    scheduled = np.array([3, 3, 40], dtype=np.int32)
+    drafts = np.array([2, 2, 0], dtype=np.int32)
+    manager.get_num_tokens(scheduled, drafts, np.arange(3))
     assert manager._batch_budget is not None
     _, _, draft_budget = manager._batch_budget
     assert draft_budget == 0
 
-    scheduled = np.array([3, 3, 40], dtype=np.int32)
-    drafts = np.array([2, 2, 0], dtype=np.int32)
     scheduled_cu_num_logits = np.array([0, 3, 6, 7], dtype=np.int32)
     compacted, cu_num_logits_np = manager.compact_batch(
         drafts, scheduled, scheduled_cu_num_logits

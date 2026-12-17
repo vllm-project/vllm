@@ -9,16 +9,20 @@ sees the layout direct mode actually restored (the NCCL engine does it at its
 first target update), and reduces each traced `copy_` to a box of the
 checkpoint tensor and a strided region of the target's storage
 (`geometry.py`). A name is
-direct only if every byte it writes is a copy of one incoming byte; anything
-else is a fallback, which the engine sends in full through `load_weights`.
+direct only if every element it writes is a copy of one incoming element,
+as bytes or through the loader's own `copy_` cast; anything else is a
+fallback, which the engine sends in full through `load_weights`.
 The plan holds for every later update of the same model.
 
 `load_planned` loads full checkpoint tensors through `get_dest`; the NCCL
-engine uses it. `get_boxes` (with `get_dest`) is for engines that send or
-read only the slices a rank needs (sharded RDT, NCCL M2N follow-ups).
+engine uses it. `SparsePlan` scatters sparse patches into the same
+destinations (sparse NCCL). `get_boxes` (with `get_dest`) is for engines
+that send or read only the slices a rank needs (sharded RDT, NCCL M2N).
 """
 
+import functools
 import heapq
+import operator
 import time
 from collections import defaultdict
 from collections.abc import Iterable
@@ -29,10 +33,19 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.model_loader.checkpoint_weight_patch import (
+    CheckpointWeightPatch,
+    load_checkpoint_weight_patches,
+)
 from vllm.model_executor.utils import storage_view
 
 from .bake import Copy, Targets, Traced, trace_loads
-from .direct import direct_reload_active, direct_reload_enabled
+from .direct import (
+    check_checkpoint_layout_kept,
+    direct_reload_active,
+    mark_loaded,
+    reloads_directly,
+)
 from .geometry import (
     Box,
     Fallback,
@@ -40,6 +53,7 @@ from .geometry import (
     Write,
     box_and_region,
     byte_runs,
+    byte_span,
     merge_writes,
 )
 
@@ -48,12 +62,20 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-__all__ = ["Box", "LoadPlan", "check_plannable", "load_planned", "plan_loads"]
+__all__ = [
+    "Box",
+    "LoadPlan",
+    "SparsePlan",
+    "check_plannable",
+    "check_sparse_plannable",
+    "load_planned",
+    "plan_loads",
+]
 
 Dest = tuple[tuple[Box, torch.Tensor], ...]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Entry:
     name: str
     shape: tuple[int, ...]  # from the metadata
@@ -63,7 +85,7 @@ class Entry:
     reason: str | None = None  # why it is a fallback
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LoadPlan:
     entries: dict[str, Entry]  # per declared name, in metadata order
     dests: dict[str, Dest]  # live tensors built at plan_loads; not data
@@ -81,7 +103,9 @@ class LoadPlan:
         its tensor's shape, into that tensor is exactly what the loader would
         have written. `None`: fallback, send the full tensor through
         `load_weights`. Write only between `start_reload` and
-        `finish_reload`; never read.
+        `finish_reload`, or anytime with an `in_place` plan; never read. A
+        tensor may be in another dtype than the checkpoint tensor, so write
+        it with `copy_`, not as raw bytes.
 
         `load_planned` copies full tensors through it; an engine that sends
         only `get_boxes` copies its slices the same way."""
@@ -90,17 +114,24 @@ class LoadPlan:
         return list(self.dests[name])
 
 
-def plan_loads(model: torch.nn.Module, metadata: "Iterable[ParamMeta]") -> LoadPlan:
+def plan_loads(
+    model: torch.nn.Module,
+    metadata: "Iterable[ParamMeta]",
+    *,
+    in_place: bool = False,
+) -> LoadPlan:
     """Trace `model.load_weights` over the declared checkpoint tensors once
     and return where each lands on this rank.
 
-    Call between `start_reload` and `finish_reload`: the plan traces
-    the real tensors in the layout `begin_direct_reload` applied. Incoming
-    tensors are data-free traces, so nothing is loaded. Loaders' constant
-    writes land, as on the `load_weights` path; so do writes into
-    non-checkpoint GPU tensors fed by a read of a checkpoint tensor (a
-    mirror), which are not restored: that name falls back and the update
-    rewrites them. Module, parameter and buffer state a loader sets stays,
+    Call between `start_reload` and `finish_reload`: the plan traces the
+    real tensors in the layout `begin_direct_reload` applied. With
+    `in_place=True` (sparse updates), trace the live tensors instead, which
+    `check_sparse_plannable` requires to hold checkpoint bytes. Incoming
+    tensors are data-free traces, so nothing is loaded, and loaders' writes
+    into checkpoint tensors (padding fills, `copy_(fn(param))`) are skipped.
+    Writes into non-checkpoint tensors fed by a read of a checkpoint tensor
+    (a mirror) land and are not restored: that name falls back and the
+    update rewrites them. Module, parameter and buffer state a loader sets stays,
     as it would after `load_weights`.
 
     Raises:
@@ -108,12 +139,15 @@ def plan_loads(model: torch.nn.Module, metadata: "Iterable[ParamMeta]") -> LoadP
         RuntimeError: the model cannot be planned.
 
     """
-    check_plannable(model)
-    if not direct_reload_active(model):
-        raise RuntimeError(
-            "load plan: call plan_loads between start_reload and finish_reload; "
-            "the plan takes its layout from what the direct reload restored"
-        )
+    if in_place:
+        check_sparse_plannable(model)
+    else:
+        check_plannable(model)
+        if not direct_reload_active(model):
+            raise RuntimeError(
+                "load plan: call plan_loads between start_reload and finish_reload; "
+                "the plan takes its layout from what the direct reload restored"
+            )
     metas: dict[str, ParamMeta] = {}
     for meta in metadata:
         if meta.name in metas:
@@ -125,7 +159,13 @@ def plan_loads(model: torch.nn.Module, metadata: "Iterable[ParamMeta]") -> LoadP
 
     t0 = time.perf_counter()
     targets = Targets(model)
-    traced = trace_loads(model, metas, targets)
+    # the trace loads nothing: keep it out of the update's completeness record
+    loaded = model.__dict__.pop("_loaded_params", None)
+    try:
+        traced = trace_loads(model, metas, targets)
+    finally:
+        if loaded is not None:
+            model._loaded_params = loaded
     if traced.lonely:
         lonely = traced.lonely
         raise RuntimeError(
@@ -154,22 +194,208 @@ def load_planned(
     """Load full checkpoint tensors as `plan` says: copy each direct name's
     boxes into its destinations, skip names this rank needs nothing of, and
     pass fallbacks to `model.load_weights`. Call between `start_reload`
-    and `finish_reload`."""
+    and `finish_reload`.
+
+    Copies are batched, so each tensor `weights` yields must stay unchanged
+    until this call returns: do not reuse one buffer across items."""
     fallbacks = []
+    # (name, k) -> (dst, src); a name sent again replaces its copies.
+    batch: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]] = {}
+    held = 0
     for name, full in weights:
         dest = plan.get_dest(name)
         if dest is None:
             fallbacks.append((name, full))
-        for box, tensor in dest or ():
+            continue
+        for k, (box, tensor) in enumerate(dest):
             part = full[tuple(slice(start, stop) for start, stop in box)]
-            tensor.copy_(part.reshape(tensor.shape))
+            batch[name, k] = (tensor, part.reshape(tensor.shape))
+        if dest:
+            held += full.nbytes
+        for w in plan.entries[name].writes or ():  # loaded without load_weights
+            mark_loaded(model, f"{w.module}.{w.tensor}" if w.module else w.tensor)
+        # Bounds how many source tensors a streaming caller keeps alive.
+        if held > _FLUSH_BYTES:
+            _copy_all(batch)
+            batch.clear()
+            held = 0
+    if batch:
+        _copy_all(batch)
     if fallbacks:
         model.load_weights(fallbacks)
 
 
+_FLUSH_BYTES = 2 << 30
+
+
+def _copy_all(batch: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]]) -> None:
+    """One `_foreach_copy_` over the batch; on failure, copy pair by pair to
+    finish it or name the checkpoint tensor that failed."""
+    try:
+        torch._foreach_copy_(*map(list, zip(*batch.values())))
+    except Exception as batched:
+        logger.debug("load_planned: _foreach_copy_ failed (%s); copying each", batched)
+        for (name, _), (dst, src) in batch.items():
+            try:
+                dst.copy_(src)
+            except Exception as e:
+                raise RuntimeError(
+                    f"load_planned: copying {name!r} into its destination failed: {e}"
+                ) from e
+
+
+_SCATTER_CHUNK = 1 << 22  # patch elements mapped at once
+
+
+class SparsePlan:
+    """Writes sparse checkpoint patches (flat indices) into a plan's live
+    destinations. Writes that share a storage and geometry (the experts of one
+    fused parameter) differ only in offset, so each such group is one
+    `index_copy_`."""
+
+    def __init__(self, plan: LoadPlan):
+        self._flat: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+        # None: fallback; []: not needed on this rank; non-empty: (geometry, offset)
+        self._writes: dict[str, list[tuple[tuple, int]] | None] = {}
+        for name, entry in plan.entries.items():
+            dest = plan.get_dest(name)
+            if dest is None:
+                self._writes[name] = None
+                continue
+            writes: list[tuple[tuple, int]] = []
+            for box, dst in dest:
+                storage = dst.untyped_storage()
+                key = (storage.data_ptr(), dst.dtype)
+                if key not in self._flat:
+                    numel = storage.nbytes() // dst.itemsize
+                    self._flat[key] = storage_view(
+                        storage, 0, (numel,), (1,), dst.dtype
+                    )
+                geometry = (key, *_merge_box(entry.shape, box))
+                geometry += _merge_strided(tuple(dst.shape), dst.stride())
+                writes.append((geometry, dst.storage_offset()))
+            self._writes[name] = writes
+
+    @torch.no_grad()
+    def apply(
+        self, model: torch.nn.Module, patches: Iterable[CheckpointWeightPatch]
+    ) -> None:
+        """Apply validated sparse patches in order: direct names by scatter,
+        fallbacks through `load_checkpoint_weight_patches`, unneeded skipped."""
+        groups: dict[tuple, list] = {}
+        fallbacks: list[CheckpointWeightPatch] = []
+        names: set[str] = set()
+        for patch in patches:
+            writes = self._writes[patch.name]
+            if writes == [] or not patch.values.numel():
+                continue  # not needed on this rank
+            if patch.name in names:  # applied after the earlier patch of the name
+                self._flush(model, groups, fallbacks)
+                names.clear()
+            names.add(patch.name)
+            if writes is None:
+                fallbacks.append(patch)
+                continue
+            for geometry, offset in writes:
+                groups.setdefault(geometry, []).append(
+                    (offset, patch.indices, patch.values)
+                )
+        self._flush(model, groups, fallbacks)
+
+    def _flush(self, model, groups, fallbacks) -> None:
+        for geometry, writes in groups.items():
+            chunk: list = []
+            size = 0
+            n = _SCATTER_CHUNK
+            for offset, indices, values in writes:
+                for part in zip(indices.split(n), values.split(n)):
+                    if chunk and size + len(part[0]) > n:
+                        self._scatter(geometry, chunk)
+                        chunk, size = [], 0
+                    chunk.append((offset, *part))
+                    size += len(part[0])
+            self._scatter(geometry, chunk)
+        groups.clear()
+        if fallbacks:
+            load_checkpoint_weight_patches(
+                model, fallbacks, validate_unique_indices=False
+            )
+            fallbacks.clear()
+
+    def _scatter(self, geometry: tuple, writes: list) -> None:
+        key, shape, box, dst_shape, dst_stride = geometry
+        if len(writes) == 1:
+            offset: int | torch.Tensor = writes[0][0]
+            index = writes[0][1].long()  # bounds may pass 2**31
+            values = writes[0][2]
+        else:
+            index = torch.cat([i for _, i, _ in writes]).long()
+            values = torch.cat([v for _, _, v in writes])
+            offset = torch.repeat_interleave(
+                torch.tensor([o for o, _, _ in writes], device=index.device),
+                torch.tensor([len(i) for _, i, _ in writes], device=index.device),
+                output_size=len(index),
+            )
+        if box != tuple((0, n) for n in shape):  # keep what lands in the box
+            coords = _unravel(index, shape)
+            inside = [
+                (c >= a) & (c < b)
+                for c, (a, b), n in zip(coords, box, shape)
+                if (a, b) != (0, n)
+            ]
+            keep = functools.reduce(operator.and_, inside).nonzero().squeeze(1)
+            index = None  # row-major position in the box
+            for c, (a, b) in zip(coords, box):
+                c = c[keep] - a if a else c[keep]
+                index = c if index is None else index * (b - a) + c
+            values = values[keep]
+            if isinstance(offset, torch.Tensor):
+                offset = offset[keep]
+        for c, s in zip(_unravel(index, dst_shape), dst_stride):
+            offset = (c * s if s != 1 else c) + offset
+        flat = self._flat[key]
+        flat.index_copy_(0, offset, values.to(flat.dtype))
+
+
+def _unravel(index: torch.Tensor, shape: tuple[int, ...]) -> list[torch.Tensor]:
+    """Row-major coordinates of flat `index` in `shape`."""
+    coords = []
+    for n in reversed(shape[1:]):
+        coords.append(index % n)
+        index = index // n
+    return [index, *reversed(coords)]
+
+
+def _merge_box(shape: tuple[int, ...], box: Box) -> tuple[tuple, Box]:
+    """Fold each dim the box spans whole into the dim outside it: a row slice
+    becomes one flat range, a whole tensor one whole dim."""
+    dims: list[tuple[int, tuple[int, int]]] = []
+    for n, (a, b) in zip(shape, box):
+        if dims and (a, b) == (0, n):
+            m, (pa, pb) = dims[-1]
+            dims[-1] = (m * n, (pa * n, pb * n))
+        else:
+            dims.append((n, (a, b)))
+    return tuple(n for n, _ in dims), tuple(r for _, r in dims)
+
+
+def _merge_strided(shape: tuple[int, ...], stride: tuple[int, ...]) -> tuple:
+    """Drop size-1 dims and merge dims contiguous with each other."""
+    dims: list[tuple[int, int]] = []
+    for n, s in zip(shape, stride):
+        if n == 1:
+            continue
+        if dims and dims[-1][1] == s * n:
+            dims[-1] = (dims[-1][0] * n, s)
+        else:
+            dims.append((n, s))
+    return tuple(n for n, _ in dims) or (1,), tuple(s for _, s in dims) or (1,)
+
+
 def check_plannable(model: torch.nn.Module) -> None:
     """Refuse a configuration no load plan supports: a reload mode other than
-    direct, and EPLB. Reads only configuration, so an engine can call it
+    direct, EPLB, and online quantization (its loaders quantize what they
+    load). Reads only configuration, so an engine can call it
     before `start_reload` changes the model. Direct reload's own refusals
     run in `begin_direct_reload`.
 
@@ -177,13 +403,70 @@ def check_plannable(model: torch.nn.Module) -> None:
         RuntimeError: the configuration cannot be planned.
 
     """
-    if not direct_reload_enabled():
-        raise RuntimeError("load plan: requires VLLM_RELOAD_MODE=direct")
+    if not reloads_directly(model):
+        raise RuntimeError(
+            "load plan: requires direct reload; this rank reloads layerwise "
+            "(see its startup log)"
+        )
     for name, module in model.named_modules():
         moe_config = getattr(module, "moe_config", None)
         parallel = getattr(moe_config, "moe_parallel_config", None)
         if getattr(parallel, "enable_eplb", False):
             raise RuntimeError(f"load plan: EPLB is not supported ({name})")
+        if getattr(module, "quantizes_on_load", False):
+            raise RuntimeError(f"load plan: online quantization ({name})")
+
+
+def check_sparse_plannable(model: torch.nn.Module) -> None:
+    """Refuse a model whose live tensors are not its checkpoint bytes, beyond
+    `check_plannable`: post-load processing changed a layout or loader
+    attribute, quantized, or repacked MoE weights, so sparse writes would land
+    wrong.
+
+    Raises:
+        RuntimeError: the model cannot take sparse in-place writes.
+
+    """
+    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
+        UnquantizedMoeBackend,
+    )
+    from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+        UnquantizedFusedMoEMethod,
+    )
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+
+    check_plannable(model)
+    check_checkpoint_layout_kept(model)
+    # These repack, reorder or pad expert weights after loading.
+    repacked = {
+        UnquantizedMoeBackend.FLASHINFER_TRTLLM,
+        UnquantizedMoeBackend.FLASHINFER_CUTLASS,
+        UnquantizedMoeBackend.FLASHINFER_CUTEDSL,
+        UnquantizedMoeBackend.AITER,
+        UnquantizedMoeBackend.MOONEP,
+        UnquantizedMoeBackend.CPU,
+        UnquantizedMoeBackend.XPU,
+        UnquantizedMoeBackend.OOT,
+    }
+    for name, module in model.named_modules():
+        method = getattr(module, "quant_method", None)
+        if getattr(module, "allow_rocm_bf16x3_router_gemm", False):
+            reason = "ROCm BF16x3 router GEMM keeps derived weights"
+        elif not isinstance(method, QuantizeMethodBase) or isinstance(
+            method, (UnquantizedLinearMethod, UnquantizedEmbeddingMethod)
+        ):
+            continue
+        elif isinstance(method, UnquantizedFusedMoEMethod):
+            if method.unquantized_backend not in repacked:
+                continue
+            reason = f"MoE backend {method.unquantized_backend} repacks weights"
+        else:
+            reason = f"quant method {type(method).__name__}"
+        raise RuntimeError(f"sparse load plan: {reason} ({name})")
 
 
 def _entry(meta: "ParamMeta", traced: Traced, targets: Targets) -> Entry:
@@ -210,21 +493,27 @@ def _write(
     """`copy` as a box and region; `None` if it copies nothing.
 
     Raises:
-        Fallback: it is not a plain copy of checkpoint bytes.
+        Fallback: it is not a copy of checkpoint elements.
 
     """
     src = copy.src
     if src._geom is None:
         raise Fallback(src._lost or "not a view of the checkpoint tensor")
-    if src.dtype != copy.dtype:
+    # A cast is replayed from the checkpoint dtype, so a cast of a view in
+    # another dtype cannot be.
+    if src.dtype == copy.dtype or _same_bits(src.dtype, copy.dtype):
+        cast = None
+    elif src.dtype == dtype:
+        cast = copy.dtype
+    else:
         raise Fallback(
-            f"casts {src.dtype} to {copy.dtype} at copy_ "
-            f"(send it as {copy.dtype} to make it direct)"
+            f"casts {src.dtype} (a view of the {dtype} checkpoint tensor) "
+            f"to {copy.dtype} at copy_"
         )
     target = targets.by_storage.get(copy.storage)
     if target is None:
         raise Fallback("copies into a tensor that is not a checkpoint tensor")
-    size = dtype.itemsize
+    size = (cast or dtype).itemsize
     rel = copy.byte_offset - target.byte_offset
     if rel % size or target.byte_offset % size:
         raise Fallback("copies into a destination viewed with another element size")
@@ -241,12 +530,24 @@ def _write(
     dims = list(zip(copy.shape, geom.stride(), copy.stride))
     box, dst_shape, dst_stride = box_and_region(shape, geom.storage_offset(), dims)
     return Write(
-        box, target.module, target.tensor, Region(rel // size, dst_shape, dst_stride)
+        box,
+        target.module,
+        target.tensor,
+        Region(rel // size, dst_shape, dst_stride),
+        cast,
+    )
+
+
+def _same_bits(a: torch.dtype, b: torch.dtype) -> bool:
+    """Integer casts between equal widths keep every bit."""
+    return a.itemsize == b.itemsize and not any(
+        d.is_floating_point or d.is_complex or d == torch.bool for d in (a, b)
     )
 
 
 def _dest(targets: Targets, write: Write, dtype: torch.dtype) -> torch.Tensor:
-    """The live tensor of `write`, in the checkpoint dtype."""
+    """The live tensor of `write`, in `write.dtype` or else `dtype`."""
+    dtype = write.dtype or dtype
     target = targets.by_name[(write.module, write.tensor)]
     r = write.dst
     offset = target.byte_offset // dtype.itemsize + r.offset
@@ -257,24 +558,53 @@ def _dest(targets: Targets, write: Write, dtype: torch.dtype) -> torch.Tensor:
 def _overlaps(traced: Traced, targets: Targets) -> dict[str, str]:
     """Names whose writes share a byte with another write: direct writes land
     in any order, so these go through `load_weights` in arrival order."""
-    runs: dict[int, list[tuple[int, int, str]]] = defaultdict(list)
+    # Sweep byte spans; expand into runs only copies whose spans intersect.
+    spans: dict[int, list[tuple[int, int, int, str, Copy]]] = defaultdict(list)
     for name, copies in traced.copies.items():
         for c in copies:
             if c.storage in targets.by_storage and 0 not in c.shape:
-                spans = byte_runs(c.byte_offset, c.shape, c.stride, c.dtype.itemsize)
-                runs[c.storage] += [(a, b, name) for a, b in spans]
+                start, stop = byte_span(
+                    c.byte_offset, c.shape, c.stride, c.dtype.itemsize
+                )
+                spans[c.storage].append((start, stop, len(spans[c.storage]), name, c))
     reasons: dict[str, str] = {}
-    for named in runs.values():
-        named.sort()
-        active: list[tuple[int, str]] = []  # heap of (stop, name)
-        for start, stop, name in named:
+    for items in spans.values():
+        items.sort()
+        runs: dict[int, list[tuple[int, int]]] = {}  # sorted runs, by item id
+        active: list[tuple[int, int, str, Copy]] = []  # heap of (stop, id, name, copy)
+        for start, stop, i, name, c in items:
             while active and active[0][0] <= start:
-                heapq.heappop(active)
-            for _, other in active:
-                reasons.setdefault(name, f"writes overlap with {other!r}")
-                reasons.setdefault(other, f"writes overlap with {name!r}")
-            heapq.heappush(active, (stop, name))
+                runs.pop(heapq.heappop(active)[1], None)
+            for _, j, other, oc in active:
+                if (name not in reasons or other not in reasons) and _runs_intersect(
+                    _sorted_runs(runs, i, c), _sorted_runs(runs, j, oc)
+                ):
+                    reasons.setdefault(name, f"writes overlap with {other!r}")
+                    reasons.setdefault(other, f"writes overlap with {name!r}")
+            heapq.heappush(active, (stop, i, name, c))
     return reasons
+
+
+def _sorted_runs(
+    cache: dict[int, list[tuple[int, int]]], i: int, c: Copy
+) -> list[tuple[int, int]]:
+    """The sorted byte runs of copy `c` (item `i`), computed once."""
+    if i not in cache:
+        cache[i] = sorted(byte_runs(c.byte_offset, c.shape, c.stride, c.dtype.itemsize))
+    return cache[i]
+
+
+def _runs_intersect(ra: list[tuple[int, int]], rb: list[tuple[int, int]]) -> bool:
+    """Whether two sorted lists of [start, stop) runs share a byte."""
+    i = j = 0
+    while i < len(ra) and j < len(rb):
+        if ra[i][0] < rb[j][1] and rb[j][0] < ra[i][1]:
+            return True
+        if ra[i][1] <= rb[j][1]:
+            i += 1
+        else:
+            j += 1
+    return False
 
 
 def _nbytes(entry: Entry) -> int:

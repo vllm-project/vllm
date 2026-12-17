@@ -7,19 +7,17 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.worker.gpu import warmup
 from vllm.v1.worker.gpu.warmup import run_mixed_prefill_decode_warmup
 
 
-def _kv_cache_spec():
-    return FullAttentionSpec(
-        block_size=16,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float16,
-        dcp_sharded=False,
+def _kv_cache_group():
+    return new_kv_cache_group(
+        ["layer"],
+        AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16),
     )
 
 
@@ -51,9 +49,8 @@ def test_mixed_warmup_disables_watermarking():
         max_num_reqs=2,
         max_num_tokens=32,
         speculative_config=None,
-        kv_cache_config=SimpleNamespace(
-            kv_cache_groups=[SimpleNamespace(kv_cache_spec=_kv_cache_spec())],
-            num_blocks=128,
+        kv_cache_config=KVCacheConfig(
+            num_blocks=128, kv_cache_tensors=[], kv_cache_groups=[_kv_cache_group()]
         ),
         vllm_config=SimpleNamespace(
             num_lookahead_tokens=0,
@@ -93,9 +90,8 @@ def test_mixed_warmup_reserves_drafting_slots():
         max_num_reqs=2,
         max_num_tokens=32,
         speculative_config=SimpleNamespace(max_num_new_slots_for_drafting=1),
-        kv_cache_config=SimpleNamespace(
-            kv_cache_groups=[SimpleNamespace(kv_cache_spec=_kv_cache_spec())],
-            num_blocks=128,
+        kv_cache_config=KVCacheConfig(
+            num_blocks=128, kv_cache_tensors=[], kv_cache_groups=[_kv_cache_group()]
         ),
         vllm_config=SimpleNamespace(
             num_lookahead_tokens=0,
@@ -126,6 +122,7 @@ def test_mixed_warmup_skips_when_drafting_slots_exhaust_budget():
         max_num_tokens=4,
         max_model_len=128,
         speculative_config=SimpleNamespace(max_num_new_slots_for_drafting=1),
+        vllm_config=SimpleNamespace(num_scheduled_spec_tokens=0),
     )
 
     assert not run_mixed_prefill_decode_warmup(
