@@ -373,14 +373,14 @@ def test_trtllm_fp4_moe_no_graph(
                 expected_ids = logits.topk(topk).indices
                 moe_config.routing_method = RoutingMethodType.Renormalize
                 mono = TrtLlmNvFp4ExpertsMonolithic(moe_config, quant_config)
-                mono.post_gemm2_hook = normalize_routes
                 assert quant_config.a1_gscale is not None
                 packed, sf = ops.scaled_fp4_quant(
                     a, quant_config.a1_gscale[0], is_sf_swizzled_layout=False
                 )
                 replay = torch.full((m, topk), -1, device=a.device, dtype=torch.int16)
-                for buffer in (None, replay):
-                    result = mono.apply(
+
+                def run_mono(buffer):
+                    return mono.apply(
                         hidden_states=packed,
                         w1=w1_q,
                         w2=w2_q,
@@ -392,6 +392,21 @@ def test_trtllm_fp4_moe_no_graph(
                         apply_router_weight_on_input=False,
                         routing_replay_out=buffer,
                     )
+
+                # Without opt-in the hook gets no ids, while caller-requested
+                # replay still records them.
+                seen: list[torch.Tensor | None] = []
+                mono.post_gemm2_hook = lambda routes, _: seen.append(routes.topk_ids)
+                for buffer in (None, replay):
+                    run_mono(buffer)
+                assert seen == [None, None]
+                torch.testing.assert_close(replay.long(), expected_ids)
+
+                replay.fill_(-1)
+                mono.include_topk_ids = True
+                mono.post_gemm2_hook = normalize_routes
+                for buffer in (None, replay):
+                    result = run_mono(buffer)
                     torch.testing.assert_close(result, reference, atol=0.002, rtol=0.02)
                 torch.testing.assert_close(replay.long(), expected_ids)
 

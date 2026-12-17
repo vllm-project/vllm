@@ -505,6 +505,9 @@ class TrtLlmNvFp4ExpertsMonolithic(
 ):
     """Monolithic version of the kernel (router + experts)."""
 
+    # Whether `post_gemm2_hook` reads each route's expert id.
+    include_topk_ids: bool = False
+
     @staticmethod
     def supports_partial_expert_execution(moe_config: FusedMoEConfig) -> bool:
         return True
@@ -589,8 +592,8 @@ class TrtLlmNvFp4ExpertsMonolithic(
 
         num_tokens = hidden_states.shape[0]
         hooked = self._uses_post_gemm2_hook(num_tokens)
-        if hooked and routing_replay_out is None:
-            # The hook may read each route's expert id.
+        include_topk_ids = hooked and self.include_topk_ids
+        if include_topk_ids and routing_replay_out is None:
             routing_replay_out = torch.empty(
                 (num_tokens, self.topk), dtype=torch.int16, device=hidden_states.device
             )
@@ -641,9 +644,10 @@ class TrtLlmNvFp4ExpertsMonolithic(
             num_tokens=num_tokens,
             top_k=self.topk,
         )
-        if hooked:
+        if include_topk_ids:
             assert isinstance(routed_output, UnfinalizedMoEOutput)
             assert routing_replay_out is not None
             routed_output.topk_ids = routing_replay_out[:num_tokens]
+        if hooked:
             return self._run_post_gemm2_hook(routed_output)
         return routed_output

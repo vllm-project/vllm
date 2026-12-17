@@ -36,6 +36,7 @@ from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
 )
 from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
     TrtLlmNvFp4ExpertsBase,
+    TrtLlmNvFp4ExpertsMonolithic,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
@@ -359,6 +360,8 @@ class ErgoMoE(nn.Module):
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
         experts.post_gemm2_hook = self._finalize_routes
+        if isinstance(experts, TrtLlmNvFp4ExpertsMonolithic):
+            experts.include_topk_ids = True
 
     def _finalize_routes(
         self, unfinalized: UnfinalizedMoEOutput, output: torch.Tensor
