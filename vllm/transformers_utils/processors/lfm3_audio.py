@@ -7,6 +7,8 @@ from transformers.audio_utils import mel_filter_bank
 from transformers.feature_extraction_sequence_utils import SequenceFeatureExtractor
 from transformers.processing_utils import ProcessorMixin
 
+from vllm.transformers_utils.tokenizer import validate_tokenizer_config
+
 
 class Lfm3AudioFeatureExtractor(SequenceFeatureExtractor):
     """Log-mel spectrogram without centering, right-padded to whole frames;
@@ -114,6 +116,7 @@ class Lfm3AudioFeatureExtractor(SequenceFeatureExtractor):
 
 class Lfm3AudioProcessor(ProcessorMixin):
     @classmethod
+    @validate_tokenizer_config()
     def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
         # The hub processor also loads the speech codec, which only speech
         # output needs.

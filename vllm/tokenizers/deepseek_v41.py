@@ -13,6 +13,7 @@ import tokenizers
 from transformers import TokenizersBackend
 
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
+from vllm.transformers_utils.tokenizer import validate_tokenizer_config
 
 from .deepseek_v41_encoding import (
     IMAGE_PLACEHOLDER,
@@ -378,6 +379,7 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
 
 class DeepseekV41Tokenizer(TokenizerLike):
     @classmethod
+    @validate_tokenizer_config()
     def from_pretrained(cls, *args, **kwargs) -> HfTokenizer:  # type: ignore[override]
         tokenizer = TokenizersBackend.from_pretrained(*args, **kwargs)
         return get_cached_tokenizer(get_deepseek_v41_tokenizer(tokenizer))

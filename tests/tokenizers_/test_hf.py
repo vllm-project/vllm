@@ -19,6 +19,7 @@ from vllm.tokenizers.hf import (
 )
 from vllm.transformers_utils.processor import get_processor
 from vllm.transformers_utils.processors.lfm3_vl import Lfm3VlProcessor
+from vllm.transformers_utils.processors.moondream3 import Moondream3Processor
 from vllm.transformers_utils.tokenizer import InvalidTokenizerConfig
 
 
@@ -51,42 +52,65 @@ def test_tokenizer_config_rejects_file_arguments(local_tokenizer_dir, override):
     config = local_tokenizer_dir / "tokenizer_config.json"
     config.write_text(json.dumps(json.loads(config.read_text()) | override))
 
-    with pytest.raises(ValueError, match="tokenizer_config.json"):
+    with pytest.raises(InvalidTokenizerConfig, match="tokenizer_config.json"):
         get_tokenizer(local_tokenizer_dir, tokenizer_mode="hf")
 
 
-def test_tokenizer_config_allows_inline_data(local_tokenizer_dir):
-    config = local_tokenizer_dir / "tokenizer_config.json"
-    data = json.loads(config.read_text())
-    data.update(init_inputs=[], vocab={"[UNK]": 0}, merges=[], tokenizer_file=None)
-    config.write_text(json.dumps(data))
+def test_tokenizer_config_allows_inline_data(tmp_path):
+    config = {
+        "tokenizer_class": "GPT2Tokenizer",
+        "init_inputs": [],
+        "vocab": {"x": 0, "y": 1},
+        "merges": [],
+        "tokenizer_file": None,
+    }
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(config))
 
-    tokenizer = CachedHfTokenizer.from_pretrained(local_tokenizer_dir)
-    assert tokenizer.decode([0]) == "[UNK]"
+    tokenizer = CachedHfTokenizer.from_pretrained(tmp_path)
+    assert tokenizer.encode("yx") == [1, 0]
 
 
 def test_tokenizer_config_backend_override(local_tokenizer_dir):
-    (local_tokenizer_dir / "config.json").write_text(
-        '{"model_type": "step5", "architectures": ["Step5ForConditionalGeneration"]}'
-    )
-    assert isinstance(
-        get_tokenizer(local_tokenizer_dir, tokenizer_mode="hf"), TokenizersBackend
-    )
-    (local_tokenizer_dir / "tokenizer_config.json").write_text(
-        '{"vocab": "unused.txt"}'
-    )
-
-    with pytest.raises(ValueError, match="tokenizer_config.json"):
-        get_tokenizer(local_tokenizer_dir, tokenizer_mode="hf")
-
-
-def test_processor_rejects_tokenizer_config_file_argument(local_tokenizer_dir):
     (local_tokenizer_dir / "tokenizer_config.json").write_text(
         '{"vocab": "unused.txt"}'
     )
 
     with pytest.raises(InvalidTokenizerConfig, match="tokenizer_config.json"):
-        get_processor(str(local_tokenizer_dir), processor_cls=Lfm3VlProcessor)
+        get_tokenizer(local_tokenizer_dir, tokenizer_cls=TokenizersBackend)
+
+
+def test_tokenizer_config_validation_is_scoped_to_vllm(local_tokenizer_dir):
+    config = local_tokenizer_dir / "tokenizer_config.json"
+    data = json.loads(config.read_text())
+    data["tokenizer_file"] = str(local_tokenizer_dir / "tokenizer.json")
+    config.write_text(json.dumps(data))
+
+    with pytest.raises(InvalidTokenizerConfig, match="tokenizer_file"):
+        CachedHfTokenizer.from_pretrained(local_tokenizer_dir)
+
+    tokenizer = AutoTokenizer.from_pretrained(local_tokenizer_dir)
+    assert tokenizer.decode([0]) == "[UNK]"
+
+
+@pytest.mark.parametrize(
+    "load_processor",
+    [
+        get_processor,
+        Lfm3VlProcessor.from_pretrained,
+        Moondream3Processor.from_pretrained,
+    ],
+    ids=["auto", "lfm3_vl", "moondream3"],
+)
+def test_processor_rejects_tokenizer_config_file_argument(
+    local_tokenizer_dir, load_processor
+):
+    (local_tokenizer_dir / "config.json").write_text('{"model_type": "llama"}')
+    (local_tokenizer_dir / "tokenizer_config.json").write_text(
+        '{"vocab": "unused.txt"}'
+    )
+
+    with pytest.raises(InvalidTokenizerConfig, match="tokenizer_config.json"):
+        load_processor(str(local_tokenizer_dir), local_files_only=True)
 
 
 def test_tokenizer_config_separate_tokenizer(local_tokenizer_dir, vllm_runner):

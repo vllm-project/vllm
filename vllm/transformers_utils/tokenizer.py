@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import wraps
 
 from transformers import PreTrainedTokenizerBase
@@ -8,6 +11,29 @@ from transformers import PreTrainedTokenizerBase
 
 class InvalidTokenizerConfig(ValueError):
     pass
+
+
+_validation_errors: ContextVar[list[InvalidTokenizerConfig] | None] = ContextVar(
+    "tokenizer_validation_errors", default=None
+)
+
+
+@contextmanager
+def validate_tokenizer_config() -> Generator[None]:
+    """Apply vLLM's tokenizer policy only within this load, including nested loaders."""
+    if _validation_errors.get() is not None:
+        yield
+        return
+
+    errors: list[InvalidTokenizerConfig] = []
+    token = _validation_errors.set(errors)
+    try:
+        yield
+    finally:
+        _validation_errors.reset(token)
+        # AutoProcessor can swallow a tokenizer error and try another processor.
+        if errors:
+            raise errors[0] from None
 
 
 def _read_tokenizer_config(path: str) -> dict:
@@ -35,8 +61,10 @@ def _read_tokenizer_config(path: str) -> dict:
     return config
 
 
-def patch_tokenizer_loading() -> None:
+def _patch_tokenizer_loading() -> None:
     """Validate the config resolved by Transformers before constructing a tokenizer."""
+    if hasattr(PreTrainedTokenizerBase, "_mock_name"):  # Docs builds
+        return
     original = PreTrainedTokenizerBase._from_pretrained.__func__
     if getattr(original, "_vllm_checked", False):
         return
@@ -50,9 +78,15 @@ def patch_tokenizer_loading() -> None:
         *args,
         **kwargs,
     ):
-        path = resolved_vocab_files.pop("tokenizer_config_file", None)
-        if path is not None:
-            init_configuration = _read_tokenizer_config(path)
+        errors = _validation_errors.get()
+        if errors is not None:
+            path = resolved_vocab_files.pop("tokenizer_config_file", None)
+            if path is not None:
+                try:
+                    init_configuration = _read_tokenizer_config(path)
+                except InvalidTokenizerConfig as exc:
+                    errors.append(exc)
+                    raise
         return original(
             cls,
             resolved_vocab_files,
@@ -64,3 +98,6 @@ def patch_tokenizer_loading() -> None:
 
     vars(checked)["_vllm_checked"] = True
     PreTrainedTokenizerBase._from_pretrained = classmethod(checked)
+
+
+_patch_tokenizer_loading()

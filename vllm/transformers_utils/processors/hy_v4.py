@@ -30,6 +30,7 @@ from transformers.video_processing_utils import BaseVideoProcessor
 from transformers.video_utils import VideoMetadata, make_batched_videos
 
 from vllm.transformers_utils.configs.hy_v4 import HYV4VLConfig
+from vllm.transformers_utils.tokenizer import validate_tokenizer_config
 
 
 def smart_resize(height, width, factor=32, min_pixels=4096, max_pixels=4194304):
@@ -469,6 +470,7 @@ class HYV4VLProcessor(ProcessorMixin):
                     )
 
     @classmethod
+    @validate_tokenizer_config()
     def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
         tokenizer = kwargs.pop("tokenizer", None)
         config = kwargs.pop("config", None)
