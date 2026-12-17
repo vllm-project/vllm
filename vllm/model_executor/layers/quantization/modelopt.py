@@ -2328,6 +2328,14 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         *None* if the prefix is not found."""
         return self._resolve_layer_field(prefix, "quant_algo")
 
+    def _routed_projection_keys(self, prefix: str) -> Iterator[str]:
+        if prefix.endswith(".experts"):
+            parent = prefix.removesuffix(".experts")
+            names = ("gate_proj", "up_proj", "down_proj", "gate_up_proj")
+            for candidate in self._quantized_layer_prefix_candidates(parent):
+                for name in (*names, "w1", "w2", "w3"):
+                    yield f"{candidate}.{name}"
+
     def _resolve_layer_field(self, prefix: str, field: str) -> Any:
         """Look up a `quantized_layers` field for a vLLM-side layer prefix.
 
@@ -2414,14 +2422,6 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
 
         return None
 
-    def _routed_projection_keys(self, prefix: str) -> Iterator[str]:
-        if prefix.endswith(".experts"):
-            parent = prefix.removesuffix(".experts")
-            names = ("gate_proj", "up_proj", "down_proj", "gate_up_proj")
-            for candidate in self._quantized_layer_prefix_candidates(parent):
-                for name in (*names, "w1", "w2", "w3"):
-                    yield f"{candidate}.{name}"
-
     def _int8_pb_wo_experts_group_size(
         self, prefix: str, quant_algo: str | None
     ) -> int | None:
@@ -2498,15 +2498,16 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 candidates = self._quantized_layer_prefix_candidates(prefix)
                 direct = {*candidates, *self._routed_projection_keys(prefix)}
                 children = tuple(c + "." for c in candidates)
-                entries = (
-                    info
+                formats = {
+                    info.get("input_quant_algo")
                     for key, info in self.quantized_layers.items()
                     if key in direct or key.startswith(children)
-                )
-                if any(e.get("input_quant_algo") is not None for e in entries):
+                }
+                if len(formats) > 1:
                     raise ValueError(
                         f"{prefix}: experts do not support disaggregated quantization"
                     )
+                input_algo = next(iter(formats), None)
             elif isinstance(layer, (LinearBase, ParallelLMHead)):
                 input_algo = self._resolve_layer_field(prefix, "input_quant_algo")
         if input_algo is not None and (

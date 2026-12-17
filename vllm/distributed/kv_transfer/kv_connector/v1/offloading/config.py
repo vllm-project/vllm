@@ -73,13 +73,7 @@ def get_sliding_window_size_in_chunks(
     config = kv_cache_group.manager_config
     if isinstance(config.params, SlidingWindowManager.Params):
         assert config.params.sliding_window > 0
-        return max(
-            cdiv(config.params.sliding_window, tokens_per_chunk),
-            cdiv(
-                config.params.sliding_window - 1 + config.params.extra_retained_tokens,
-                tokens_per_chunk,
-            ),
-        )
+        return max(1, cdiv(kv_cache_group.sliding_window_reach, tokens_per_chunk))
 
     if isinstance(config.params, ChunkedLocalAttentionManager.Params):
         # Attention never reaches back past one chunk

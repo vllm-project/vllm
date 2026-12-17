@@ -230,6 +230,9 @@ ROCM_PORTABLE_TESTS = {
     "test_split_indexer_prefill_chunks",
     "test_split_indexer_prefill_chunks_single_request_overflow",
     "test_sparse_mla_common_impl_resolves_buffer_lazily",
+    "test_rocm_aiter_mla_sparse_fp8_row_layout",
+    "test_rocm_aiter_mla_sparse_refuses_fp8_rope_free",
+    "test_rocm_aiter_mla_sparse_fp8_remedy_matches_arch",
 }
 
 # HiSparse runtime and kernels, which ROCm builds too. HiSparse on ROCm needs
@@ -1810,10 +1813,19 @@ def test_triton_convert_rejects_req_id_longer_than_token_indices():
     not current_platform.is_device_capability_family(90),
     reason="Native small-head FlashMLA kernels require SM90",
 )
-@pytest.mark.parametrize("query_waves", [1, 3])
+@pytest.mark.parametrize(
+    "query_batch, padded_query, use_cuda_graph",
+    # Graph replay is checked on the single-query padded path that decode
+    # graphs capture; the eager cases cover every batch size.
+    [("single", True, True)]
+    + [
+        (query_batch, padded_query, False)
+        for query_batch in ("single", "one_wave", "three_waves")
+        for padded_query in (False, True)
+    ],
+)
 @pytest.mark.parametrize("actual_num_heads", [4, 8, 16, 32, 64, 128])
 @pytest.mark.parametrize("head_size", [512, 576])
-@pytest.mark.parametrize("padded_query", [False, True])
 @pytest.mark.parametrize("with_sinks", [False, True])
 def test_flashmla_bf16_preserves_unused_output_heads(
     default_vllm_config,
@@ -1821,18 +1833,20 @@ def test_flashmla_bf16_preserves_unused_output_heads(
     workspace_init,
     actual_num_heads,
     head_size,
+    query_batch,
     padded_query,
-    query_waves,
     with_sinks,
+    use_cuda_graph,
 ):
     """Native heads preserve attention, sinks, and unused output lanes."""
     supported, reason = flashmla.is_flashmla_sparse_supported()
     if not supported:
         pytest.skip(reason)
     device = torch.device("cuda")
-    num_tokens = query_waves * num_compute_units(
-        torch.accelerator.current_device_index()
-    )
+    sm_count = num_compute_units(torch.accelerator.current_device_index())
+    num_tokens = {"single": 1, "one_wave": sm_count, "three_waves": 3 * sm_count}[
+        query_batch
+    ]
     impl_cls = FlashMLASparseImpl
     local_heads = 8
     sinks = None
@@ -1889,19 +1903,40 @@ def test_flashmla_bf16_preserves_unused_output_heads(
         attn_sink=padded_sinks,
         topk_length=lengths,
     )
+    reference_q = q
     if not padded_query:
         q = q[:, :actual_num_heads].contiguous()
     out = torch.full(
         (num_tokens, padded_heads, 512), 123.0, dtype=torch.bfloat16, device=device
     )
-    output, lse = impl._bf16_flash_mla_kernel(
-        q,
-        kv,
-        indices,
-        lengths,
-        actual_num_heads=actual_num_heads if padded_query else None,
-        out=out if padded_query else None,
-    )
+
+    def run():
+        return impl._bf16_flash_mla_kernel(
+            q,
+            kv,
+            indices,
+            lengths,
+            actual_num_heads=actual_num_heads if padded_query else None,
+            out=out if padded_query else None,
+        )
+
+    output, lse = run()
+    if use_cuda_graph:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output, lse = run()
+        kv.mul_(0.5)
+        reference, _, reference_lse = flashmla.flash_mla_sparse_fwd(
+            reference_q,
+            kv,
+            indices,
+            impl.softmax_scale,
+            attn_sink=padded_sinks,
+            topk_length=lengths,
+        )
+        out.fill_(123.0)
+        for _ in range(2):
+            graph.replay()
     torch.testing.assert_close(
         output, reference[:, :actual_num_heads], atol=2e-3, rtol=2e-2
     )
@@ -1909,11 +1944,7 @@ def test_flashmla_bf16_preserves_unused_output_heads(
         lse, reference_lse[:, :actual_num_heads], atol=2e-4, rtol=2e-4
     )
     if padded_query:
-        if (
-            query_waves == 3
-            and current_platform.is_device_capability_family(90)
-            and actual_num_heads in (8, 16, 32)
-        ):
+        if impl._should_use_bf16_small_head_kernel(actual_num_heads):
             assert torch.all(out[:, actual_num_heads:] == 123)
         else:
             torch.testing.assert_close(out, reference, atol=0, rtol=0)
@@ -5708,7 +5739,7 @@ def test_flashmla_fp8_metadata_excludes_zero_token_decode_padding(monkeypatch):
 
 @pytest.mark.parametrize("hy_v4_sinks", [False, True])
 def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
-    workspace_init, hy_v4_sinks
+    workspace_init, monkeypatch, hy_v4_sinks
 ):
     """A non-ShardQ HiSparse call pads to its own width even when the q
     workspace is sized for every TP rank's heads. Run the same 16-head call
@@ -5739,7 +5770,10 @@ def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
         impl = object.__new__(FlashMLASparseImpl)
     impl.prefill_padding = 64
     impl.softmax_scale = 0.1
-    impl._sm_count = 128  # 16 tokens <= 128 forces the padding branch
+    # This case covers the padded kernel; SM90 would otherwise pick native.
+    monkeypatch.setattr(
+        impl, "_should_use_bf16_small_head_kernel", lambda actual_num_heads: False
+    )
 
     gen = torch.Generator(device=device).manual_seed(0)
     q = torch.randn(
@@ -5798,8 +5832,7 @@ def test_bf16_flash_mla_kernel_small_head_out_keeps_workspace_layout(workspace_i
     impl = object.__new__(FlashMLASparseImpl)
     impl.prefill_padding = 64
     impl.softmax_scale = 0.1
-    impl._sm_count = 1  # 16 tokens > 2 * 1 selects the small-head kernel
-    assert impl._should_use_bf16_small_head_kernel(num_tokens, heads)
+    assert impl._should_use_bf16_small_head_kernel(heads)
 
     gen = torch.Generator(device=device).manual_seed(0)
     q = torch.randn(
@@ -6944,3 +6977,126 @@ def test_rocm_aiter_mla_sparse_hisparse_limits(
         assert reason is None
     else:
         assert reason is not None and rejected in reason
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend")
+@pytest.mark.parametrize(
+    "head_size,kv_cache_dtype,triton_sparse_mla,rejected",
+    [
+        # A rope-free model (512-element rows) cannot use AITER's decode kernel
+        # with a per-tensor fp8 cache unless the Triton lane is enabled.
+        (512, "fp8", False, "512 + 64"),
+        (512, "fp8_e4m3", False, "512 + 64"),
+        # The Triton lane handles it once the env var selected it.
+        (512, "fp8", True, None),
+        # Models with a rope half keep AITER's layout.
+        (576, "fp8", False, None),
+        # Neither 512 nor 576: refused, so only the 512 + 64 layout passes.
+        (320, "fp8", False, "320-element"),
+        # Only per-tensor fp8 is affected.
+        (512, "bfloat16", False, None),
+        (512, "auto", False, None),
+        (512, "fp8_ds_mla", False, None),
+        (512, "mxfp4_mla", False, None),
+    ],
+)
+def test_rocm_aiter_mla_sparse_fp8_row_layout(
+    head_size: int,
+    kv_cache_dtype: str,
+    triton_sparse_mla: bool,
+    rejected: str | None,
+):
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseBackend,
+    )
+
+    reason = ROCMAiterMLASparseBackend.fp8_row_layout_unsupported_reason(
+        head_size, kv_cache_dtype, triton_sparse_mla
+    )
+    if rejected is None:
+        assert reason is None
+    else:
+        assert reason is not None and rejected in reason
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend")
+@pytest.mark.parametrize("triton_sparse_mla", [False, True])
+def test_rocm_aiter_mla_sparse_refuses_fp8_rope_free(
+    dist_init, workspace_init, triton_sparse_mla, monkeypatch
+):
+    """A rope-free model cannot combine AITER's decode kernel with fp8 KV."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseBackend,
+    )
+
+    device = torch.device(DEVICE_TYPE)
+    vllm_config = create_vllm_config(dtype="bfloat16")
+    vllm_config.cache_config.cache_dtype = "fp8"
+    topk_indices = torch.zeros((16, 8), dtype=torch.int32, device=device)
+
+    monkeypatch.setattr(
+        rocm_aiter_ops, "is_triton_sparse_mla_enabled", lambda: triton_sparse_mla
+    )
+
+    kv_lora_rank, num_heads = 512, 16
+    qk_nope_head_dim, qk_rope_head_dim, v_head_dim = 128, 0, 128
+    kv_b_proj = ColumnParallelLinear(
+        input_size=kv_lora_rank,
+        output_size=num_heads * (qk_nope_head_dim + v_head_dim),
+        bias=False,
+    ).to(device=device, dtype=torch.bfloat16)
+
+    impl_cls = ROCMAiterMLASparseBackend.get_impl_cls()
+    kwargs = dict(
+        num_heads=num_heads,
+        head_size=kv_lora_rank,
+        scale=kv_lora_rank**-0.5,
+        num_kv_heads=1,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="fp8",
+        logits_soft_cap=None,
+        attn_type="decoder",
+        kv_sharing_target_layer_name=None,
+        q_lora_rank=None,
+        kv_lora_rank=kv_lora_rank,
+        qk_nope_head_dim=qk_nope_head_dim,
+        qk_rope_head_dim=qk_rope_head_dim,
+        qk_head_dim=qk_nope_head_dim + qk_rope_head_dim,
+        v_head_dim=v_head_dim,
+        kv_b_proj=kv_b_proj,
+        indexer=SimpleNamespace(topk_indices_buffer=topk_indices),
+    )
+
+    with set_current_vllm_config(vllm_config):
+        if triton_sparse_mla:
+            # The Triton lane serves this configuration, so construction works.
+            impl = impl_cls(**kwargs)
+            assert impl.use_aiter_sparse_mla
+        else:
+            with pytest.raises(ValueError, match=r"512 \+ 64"):
+                impl_cls(**kwargs)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend")
+@pytest.mark.parametrize("cdna_version,offers_triton", [(4, True), (3, False)])
+def test_rocm_aiter_mla_sparse_fp8_remedy_matches_arch(
+    cdna_version: int, offers_triton: bool, monkeypatch
+):
+    """The Triton lane is CDNA4 only, so gfx942 must not be told to enable it."""
+    import vllm.platforms.rocm as rocm_platform
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseBackend,
+    )
+
+    monkeypatch.setattr(rocm_platform, "get_cdna_version", lambda: cdna_version)
+
+    reason = ROCMAiterMLASparseBackend.fp8_row_layout_unsupported_reason(
+        512, "fp8", False
+    )
+    assert reason is not None
+    assert ("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1" in reason) == offers_triton
+    # The flag is inert unless AITER itself is on, so name both.
+    assert ("VLLM_ROCM_USE_AITER=1" in reason) == offers_triton
+    assert "bfloat16" in reason
