@@ -71,11 +71,15 @@ logger = init_logger(__name__)
 # while their encoder or sampler transients are not. Measured on GB200: the
 # first prefill of an 8B model needed over 25% beyond its allocated peak before
 # the allocator could serve it, and adversarial workloads reached up to 45%.
-# Part of the floor is kept for allocations outside torch (below; ROCr also maps
-# kernel scratch outside the allocator, so ROCm keeps more). The rest absorbs
-# fragmentation: on A100, a video encoder fed mixed frame counts needed 0.6 GiB
-# of fragmentation headroom beyond a 1.5 GiB measured transient.
-KV_CACHE_MARGIN_FLOOR_BYTES = 2 << 30
+# ROCr also maps kernel scratch outside the allocator when a kernel first needs
+# it, so ROCm keeps a larger floor.
+KV_CACHE_MARGIN_FLOOR_BYTES = (2 if current_platform.is_rocm() else 1) << 30
+# Models with a multimodal encoder keep at least 2 GiB: an encoder fed inputs
+# of mixed sizes (video frame counts, image resolutions) fragments torch's
+# cached blocks beyond what one profiled dummy batch shows. On A100, a video
+# encoder with a 1.5 GiB measured transient needed 0.6 GiB of fragmentation
+# headroom on top of it, which the 1 GiB floor, less its non-torch share, lacks.
+KV_CACHE_MULTIMODAL_MARGIN_FLOOR_BYTES = 2 << 30
 KV_CACHE_MARGIN_FRACTION = 0.75
 # Part of the margin kept for allocations outside torch's caching allocator
 # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
@@ -106,6 +110,7 @@ class ExtensibleKVCache:
         device: torch.device,
         layout: KVCacheLayout,
         export_handle_types: int = 0,
+        multimodal: bool = False,
     ):
         tensors = [
             tensor
@@ -126,6 +131,10 @@ class ExtensibleKVCache:
         # Memory to keep free while committing before the final sizing, e.g.
         # the profiled activation peak the warmup steps are about to hit.
         self.reserved_headroom_bytes = 0
+        self.margin_floor_bytes = max(
+            KV_CACHE_MARGIN_FLOOR_BYTES,
+            KV_CACHE_MULTIMODAL_MARGIN_FLOOR_BYTES if multimodal else 0,
+        )
         # Largest growth of torch's reservation over a sizing step, which
         # includes fragmentation the allocated peak does not show.
         self.torch_reserve_growth_bytes = 0
@@ -309,9 +318,7 @@ class ExtensibleKVCache:
             self.reserved_headroom_bytes,
             int(headroom * KV_CACHE_WARMUP_RESERVE_FRACTION),
         )
-        margin = max(
-            KV_CACHE_MARGIN_FLOOR_BYTES, int(reserve * KV_CACHE_MARGIN_FRACTION)
-        )
+        margin = max(self.margin_floor_bytes, int(reserve * KV_CACHE_MARGIN_FRACTION))
         budget = headroom - margin - reserve
         return max(self.blocks_within(budget), self.num_committed_blocks)
 
@@ -696,6 +703,7 @@ def measure_kv_cache_blocks(
         committed_bytes=kv_cache.physical_bytes,
         transient_peak_bytes=transient_peak,
         torch_reserve_growth_bytes=kv_cache.torch_reserve_growth_bytes,
+        margin_floor_bytes=kv_cache.margin_floor_bytes,
     )
     available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
     utilization = vllm_config.cache_config.gpu_memory_utilization
