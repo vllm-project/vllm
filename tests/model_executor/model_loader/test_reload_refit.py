@@ -13,7 +13,8 @@ on every rank:
 - no allocator block appeared or disappeared, and the peak stays bounded;
 - reloaded A decodes exactly as cold A, reloaded B close to fresh B.
 
-Unless a case names B, B is A perturbed by `_perturb`.
+Unless a case names B, B is A perturbed by `_perturb`. EPLB cases reload into
+experts EPLB moved, then move them back to compare.
 """
 
 import asyncio
@@ -222,6 +223,30 @@ def _stream_reload(worker, folder: str) -> dict:
     }
 
 
+def _eplb_placement(worker, placement: list | None = None) -> list:
+    """EPLB's physical-to-logical map, after first moving the experts to
+    `placement` if given, as a rebalance does."""
+    from vllm.distributed.eplb.rebalance_execute import (
+        rearrange_expert_weights_inplace,
+    )
+    from vllm.distributed.parallel_state import get_ep_group
+
+    (state,) = worker.model_runner.eplb_state.model_states.values()
+    if placement is not None:
+        new = torch.tensor(placement, dtype=state.physical_to_logical_map.dtype)
+        rearrange_expert_weights_inplace(
+            state.physical_to_logical_map,
+            new,
+            state.model.expert_weights,
+            state.expert_buffer,
+            get_ep_group().device_group,
+            state.communicator,
+        )
+        state._commit_eplb_maps(new)
+        torch.accelerator.synchronize()
+    return state.physical_to_logical_map.tolist()
+
+
 def _diff(before: dict, after: dict) -> dict:
     """Entries that differ, as (before, after); None where one side lacks it."""
     return {
@@ -420,7 +445,6 @@ class RefitCase:
 
 TP2 = dict(tensor_parallel_size=2)
 TP2_EP = dict(TP2, enable_expert_parallel=True)
-# replicas, but no rebalance runs
 TP2_EP_EPLB = dict(TP2_EP, enable_eplb=True, eplb_config={"num_redundant_experts": 2})
 DP2_EP = dict(data_parallel_size=2, enable_expert_parallel=True)
 
@@ -526,6 +550,12 @@ async def test_refit_equals_fresh(
         cold_a_tokens = await _generate(engine, case)
         cold_a, ptrs, walked = zip(*await _rpc(engine, _inspect, True))
         result["walk_found_off_registry"] = list(walked)
+        if eplb := case.parallel.get("enable_eplb", False):
+            initial = (await _rpc(engine, _eplb_placement))[0]
+            # experts and replicas change slots and ranks
+            moved_experts = [
+                row[len(row) // 2 + 1 :] + row[: len(row) // 2 + 1] for row in initial
+            ]
         # each reload changes every tensor that differs between A and B, and
         # the second runs on what the first left behind
         tokens: dict[str, list] = {}
@@ -536,7 +566,11 @@ async def test_refit_equals_fresh(
                 await asyncio.wait_for(engine.sleep(level=2), TIMEOUT_S)
                 result[f"reload_{name}_slept"] = await engine.is_sleeping()
                 await asyncio.wait_for(engine.wake_up(tags=["weights"]), TIMEOUT_S)
+            if eplb:
+                await _rpc(engine, _eplb_placement, moved_experts)
             result[f"reload_{name}"] = await _rpc(engine, _stream_reload, folder)
+            if eplb:
+                await _rpc(engine, _eplb_placement, initial)
             if case.sleep:
                 result[f"reload_{name}_woke"] = await asyncio.wait_for(
                     engine.wake_up(tags=["kv_cache"]), TIMEOUT_S

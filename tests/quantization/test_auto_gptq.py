@@ -392,6 +392,9 @@ def test_routed_experts_loads_per_expert_biases():
         )
         _load_w13 = RoutedExperts._load_w13
         _loaded_expert_biases = set()
+        eplb_state = None
+        _eplb_slots = RoutedExperts._eplb_slots
+        _load_expert_weight = RoutedExperts._load_expert_weight
 
         @staticmethod
         def _map_global_expert_id_to_local_expert_id(expert_id):

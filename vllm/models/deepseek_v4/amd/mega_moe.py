@@ -177,6 +177,9 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
     _runtime_cache: dict[tuple, Any] = {}
     # DeepSeek-V4.1 amd_kernels route `fused_ep8` (akr_experts), set at load
     akr: Any = None
+    # The loader fills EPLB's initial placement: weight updates refuse EPLB.
+    loads_initial_eplb_placement = True
+
     # Distinct large-input protocol slot per layer sharing one runtime. Layers
     # with the same runtime shape (num_experts, top_k, hidden, inter, swiglu)
     # share a `MegaMoEV2`, so slots are counted per shape, not globally: an

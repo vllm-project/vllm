@@ -27,6 +27,11 @@ import pytest
 import torch
 
 from vllm.config import VllmConfig
+from vllm.distributed.eplb.eplb_state import EplbLayerState
+from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+    DeepGemmMegaMoEExperts,
+)
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.online.fp8 import (
@@ -494,6 +499,34 @@ def test_start_and_finish_reload_run_direct_reload():
     model.load_weights(_checkpoint().items())
     finish_reload(model, _MODEL_CONFIG, _DEVICE)
     _assert_same(_state(model), before, addresses=True)
+
+
+@pytest.mark.parametrize(
+    "cls,eplb,refused",
+    [
+        (DeepGemmMegaMoEExperts, True, True),
+        (DeepGemmMegaMoEExperts, False, False),
+        (RoutedExperts, True, False),
+    ],
+)
+def test_eplb_refused_for_experts_loading_initial_placement(cls, eplb, refused):
+    # MegaMoE loads into the cold-start slots, which EPLB may have moved
+    model = _cold_start(_checkpoint())
+    experts = cls.__new__(cls)  # its constructor needs DeepGEMM and EP
+    torch.nn.Module.__init__(experts)
+    experts.eplb_state = EplbLayerState()
+    if eplb:
+        experts.eplb_state.set_layer_state(0, *torch.zeros(3, 1, 2, dtype=torch.long))
+    model.add_module("experts", experts)
+    if refused:
+        with pytest.raises(RuntimeError, match=rf"EPLB for {cls.__name__} \(experts\)"):
+            start_reload(model)
+        assert "_direct_reload_begun" not in model.__dict__
+        return
+    start_reload(model)
+    del model.experts  # a bare stand-in: its post-load processing cannot run
+    model.load_weights(_checkpoint().items())
+    finish_reload(model, _MODEL_CONFIG, _DEVICE)
 
 
 def test_finish_keeps_guards_of_modules_without_quant_method():

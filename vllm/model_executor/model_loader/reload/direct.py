@@ -186,7 +186,9 @@ def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) ->
     """Raise unless the update loaded every parameter cold start loaded, except
     tensors owned by another model and those level 2 sleep preserves.
     `load_weights` reports parameter names, whatever checkpoint names fed
-    them (fused or per-expert); a tied parameter counts under either name."""
+    them (fused or per-expert); a tied parameter counts under either name.
+    Names of no parameter or buffer (e.g. experts another EP rank holds)
+    are not checked."""
     loaded = model.__dict__.pop("_loaded_params", None)
     required = model.__dict__.get("_required_params")
     if loaded is None or required is None:  # the model does not report loads
@@ -195,20 +197,22 @@ def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) ->
         model._required_params = loaded
         return
     preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
-    params = dict(model.named_parameters(remove_duplicate=False))
-    covered = {params.get(n, n) for n in loaded}
+    tensors = dict(model.named_parameters(remove_duplicate=False))
+    tensors.update(model.named_buffers(remove_duplicate=False))
+    covered = {tensors.get(n, n) for n in loaded}
     # A drafter can adopt the target's embeddings and head after cold start.
     # Only a checkpoint tensor with a known, different owner is exempt.
     covered.update(
         p
-        for p in params.values()
+        for p in tensors.values()
         if (ckpt := getattr(p, "_ckpt", None)) is not None
         and ckpt[0] is not model._ckpt_owner
     )
     missing = sorted(
         n
         for n in required
-        if params.get(n, n) not in covered
+        if n in tensors
+        and tensors[n] not in covered
         and not any(fnmatchcase(n, p) for p in preserved)
     )
     if missing:
