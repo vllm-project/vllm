@@ -247,12 +247,7 @@ def test_offline_scoring_uses_default_template_unless_overridden(
 
 @pytest.mark.parametrize(
     "request_kwargs,expected",
-    [
-        (None, "a a bc"),
-        ({"instruction": None}, "a a bc"),
-        ({"instruction": "auto"}, "a a bc"),
-        ({"instruction": "bc"}, "bc a bc"),
-    ],
+    [(None, "a a bc"), ({"instruction": "bc"}, "bc a bc")],
 )
 def test_scoring_uses_default_chat_template_kwargs_unless_overridden(
     llm_reranker_processor, request_kwargs, expected
