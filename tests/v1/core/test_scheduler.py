@@ -11444,3 +11444,28 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+@pytest.mark.parametrize("use_kv_connector", [False, True])
+def test_scheduler_sorts_allocated_blocks_only_with_kv_connector(
+    use_kv_connector: bool,
+):
+    """Scheduler sorts recycled multi-block allocations iff a KV connector is active."""
+    scheduler = create_scheduler(
+        enable_prefix_caching=False,
+        num_blocks=16,
+        use_kv_connector=(
+            mock_kv(matched_tokens=0, is_async=False) if use_kv_connector else False
+        ),
+    )
+    req1, req2 = create_requests(2, num_tokens=64, max_tokens=1)
+
+    scheduler.add_request(req1)
+    out1 = scheduler.schedule()
+    assert out1.scheduled_new_reqs[0].block_ids[0] == [1, 2, 3, 4]
+    scheduler.finish_requests([req1.request_id], RequestStatus.FINISHED_STOPPED)
+
+    scheduler.add_request(req2)
+    out2 = scheduler.schedule()
+    expected = [1, 2, 3, 4] if use_kv_connector else [4, 3, 2, 1]
+    assert out2.scheduled_new_reqs[0].block_ids[0] == expected

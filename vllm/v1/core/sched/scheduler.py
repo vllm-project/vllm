@@ -420,6 +420,9 @@ class Scheduler(SchedulerInterface):
         )
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
+            # Return multi-block allocations in ascending block_id order so
+            # KV connectors can coalesce (+1, +1) transfer ranges across peers.
+            self.kv_cache_manager.block_pool.sort_allocated_blocks = True
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
