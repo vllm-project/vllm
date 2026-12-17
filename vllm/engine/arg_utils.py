@@ -784,6 +784,9 @@ class EngineArgs:
     enable_flashinfer_autotune: bool | None = get_field(
         KernelConfig, "enable_flashinfer_autotune"
     )
+    enable_triton_autotune: bool | None = get_field(
+        KernelConfig, "enable_triton_autotune"
+    )
     monokernel: bool = get_field(KernelConfig, "monokernel")
     worker_cls: str = ParallelConfig.worker_cls
     worker_extension_cls: str = ParallelConfig.worker_extension_cls
@@ -1928,6 +1931,10 @@ class EngineArgs:
             "--enable-flashinfer-autotune",
             **kernel_kwargs["enable_flashinfer_autotune"],
         )
+        kernel_group.add_argument(
+            "--enable-triton-autotune",
+            **kernel_kwargs["enable_triton_autotune"],
+        )
         kernel_group.add_argument("--monokernel", **kernel_kwargs["monokernel"])
         moe_backend_kwargs = kernel_kwargs["moe_backend"]
         moe_backend_kwargs["type"] = lambda s: s.lower().replace("-", "_")
@@ -2034,7 +2041,8 @@ class EngineArgs:
             "--shutdown-timeout",
             type=int,
             default=0,
-            help="Shutdown timeout in seconds. 0 = abort, >0 = wait.",
+            help="Shutdown timeout in seconds. 0 = abort in-flight requests, "
+            ">0 = wait up to this long for them, then abort the rest.",
         )
 
         parser.add_argument(
@@ -2073,6 +2081,19 @@ class EngineArgs:
         return engine_args
 
     def create_model_config(self) -> ModelConfig:
+        from vllm.config.quantization import QuantizationConfigArgs
+
+        quantization_config = self.quantization_config
+        if (
+            isinstance(quantization_config, QuantizationConfigArgs)
+            and quantization_config.draft_lm_head is not None
+        ):
+            # A drafter setting: `create_speculative_config` passes it on.
+            quantization_config = dataclasses.replace(
+                quantization_config, draft_lm_head=None
+            )
+            if quantization_config == QuantizationConfigArgs():
+                quantization_config = None
         if not envs.VLLM_ENABLE_V1_MULTIPROCESSING:
             logger.warning(
                 "The global random seed is set to %d. Since "
@@ -2103,7 +2124,7 @@ class EngineArgs:
             tokenizer_revision=self.tokenizer_revision,
             max_model_len=self.max_model_len,
             quantization=self.quantization,
-            quantization_config=self.quantization_config,
+            quantization_config=quantization_config,
             allow_deprecated_quantization=self.allow_deprecated_quantization,
             enforce_eager=self.enforce_eager,
             return_sampling_mask=self.return_sampling_mask,
@@ -2219,12 +2240,25 @@ class EngineArgs:
                 )
             self.speculative_config[key] = value
 
+        draft_lm_head = getattr(self.quantization_config, "draft_lm_head", None)
         if self.speculative_config is None:
+            if draft_lm_head is not None:
+                raise ValueError(
+                    "quantization_config.draft_lm_head requires --speculative-config"
+                )
             return None
 
         self.speculative_config = {
             k.replace("-", "_"): v for k, v in self.speculative_config.items()
         }
+        if draft_lm_head is not None:
+            key = "draft_lm_head_quantization"
+            if self.speculative_config.get(key) not in (None, draft_lm_head):
+                raise ValueError(
+                    "quantization_config.draft_lm_head and "
+                    f"--speculative-config['{key}'] are mutually exclusive"
+                )
+            self.speculative_config[key] = draft_lm_head
 
         # Note(Shangming): These parameters are not obtained from the cli arg
         # '--speculative-config' and must be passed in when creating the engine
@@ -2907,6 +2941,14 @@ class EngineArgs:
                     "are mutually exclusive"
                 )
             kernel_config.enable_flashinfer_autotune = self.enable_flashinfer_autotune
+        if self.enable_triton_autotune is not None:
+            if not is_runtime_default(kernel_config.enable_triton_autotune):
+                raise ValueError(
+                    "enable_triton_autotune and "
+                    "kernel_config.enable_triton_autotune "
+                    "are mutually exclusive"
+                )
+            kernel_config.enable_triton_autotune = self.enable_triton_autotune
         if self.monokernel:
             kernel_config.monokernel = True
         if self.moe_backend != "auto":
