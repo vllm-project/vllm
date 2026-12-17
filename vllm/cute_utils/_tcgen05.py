@@ -245,6 +245,30 @@ def ld(row, col, shape: str, num: int, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def ld_red_max(row, col, num: int, *, loc=None, ip=None):
+    """32x32b load of `num` f32 columns plus their max in one op (tcgen05.ld.red,
+    SM103 only; no NVVM op for it). Returns (list of Float32, Float32)."""
+    tmem = (Int32(row) << Int32(16)) | Int32(col)
+    f32 = Float32.mlir_type
+    regs = ", ".join(f"${i}" for i in range(num))
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([f32] * (num + 1)),
+        [tmem.ir_value(loc=loc, ip=ip)],
+        f"tcgen05.ld.red.sync.aligned.32x32b.x{num}.max.f32 "
+        f"{{{regs}}}, ${num}, [${num + 1}];",
+        ",".join(["=f"] * (num + 1)) + ",r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+    vals = [
+        Float32(llvm.extractvalue(f32, out, [i], loc=loc, ip=ip))
+        for i in range(num + 1)
+    ]
+    return vals[:num], vals[num]
+
+
+@dsl_user_op
 def st(row, col, shape: str, num: int, vals, *, loc=None, ip=None) -> None:
     # if input is TensorSSA, convert to Tensor so we can bitcast
     if isinstance(vals, cute.TensorSSA):

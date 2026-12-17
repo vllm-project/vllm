@@ -92,6 +92,13 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
     def supports_eplb(self) -> bool:
         return self.nvfp4_backend in _EPLB_SUPPORTED_NVFP4_BACKENDS
 
+    @property
+    def supports_expert_substitution(self) -> bool:
+        # Every NVFP4 tensor (packed weights, group scales, global scales)
+        # is stored per expert row, so compact physical rows load through
+        # the expert-ID mapping like unquantized weights.
+        return True
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -210,7 +217,7 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
     def dequantize_weight(
         self, layer: torch.nn.Module
     ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
-        """Yield ``(experts, w13, w2)`` dequantized NVFP4 experts."""
+        """Yield `(experts, w13, w2)` dequantized NVFP4 experts."""
         return dequantize_nvfp4_moe_weights(
             layer.w13_weight_packed,
             layer.w13_weight_scale,
