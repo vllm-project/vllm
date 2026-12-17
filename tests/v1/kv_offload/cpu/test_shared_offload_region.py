@@ -1502,6 +1502,25 @@ def test_barrier_failure_unlinks_local_owner_and_raises(iid, populate_shard):
     assert not os.path.exists(path)
 
 
+def test_join_only_refuses_to_create(iid):
+    """A join-only opener removes the empty file it won with O_EXCL."""
+    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    with pytest.raises(RuntimeError, match="must already exist"):
+        _make_region(iid, join_only=True, unlink_owner=True, populate=False)
+    assert not os.path.exists(path)
+
+
+def test_join_only_maps_an_existing_file(iid, tmp_path, monkeypatch):
+    """A join-only opener maps a file someone else already created."""
+    monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    path = tmp_path / f"vllm_offload_{iid}.mmap"
+    with path.open("xb") as existing:
+        existing.truncate(4 * PAGE_SIZE)
+
+    with _region(iid, unlink_owner=False, join_only=True, populate=False):
+        assert path.exists()
+
+
 @pytest.mark.parametrize("barrier", [None, lambda: None], ids=["no-barrier", "barrier"])
 def test_joiner_owner_unlinks_ready_file(iid, tmp_path, monkeypatch, barrier):
     """The designated owner must unlink even if the creator has already exited."""

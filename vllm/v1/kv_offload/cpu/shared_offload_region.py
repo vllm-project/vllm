@@ -171,6 +171,8 @@ class SharedOffloadRegion:
 
     `private=True` declares that no peer maps this file: it takes no barrier
     or shard population, and its unlink owner removes the path after mapping.
+    `join_only=True` refuses to create the file. The opener must find one
+    that workers already mapped.
     """
 
     BLOCK_SIZE_ALIGNMENT: int = mmap.PAGESIZE
@@ -188,6 +190,7 @@ class SharedOffloadRegion:
         populate_shard: tuple[int, int] | None = None,
         num_segments: int = 1,
         unlink_owner: bool,
+        join_only: bool = False,
         private: bool = False,
         populate: bool = True,
         mmap_path: str | None = None,
@@ -196,6 +199,7 @@ class SharedOffloadRegion:
         assert not private or (
             unlink_owner and barrier is None and populate_shard is None
         )
+        assert not (private and join_only)
         self.page_size = mmap.PAGESIZE
         assert kv_bytes_per_chunk % self.page_size == 0
         # The runtime that registered pinned ranges is also the one that
@@ -266,6 +270,11 @@ class SharedOffloadRegion:
                 created_path = True
                 stat = os.fstat(self.fd)
                 self._mmap_identities[self.mmap_path] = (stat.st_dev, stat.st_ino)
+                if join_only:
+                    raise RuntimeError(
+                        f"{self.mmap_path} must already exist; "
+                        "the scheduler only joins a region workers mapped"
+                    )
                 if not mmap_path:
                     # Reclaim orphaned engine files before checking capacity.
                     # Unlinking keeps any surviving workers' mappings intact.

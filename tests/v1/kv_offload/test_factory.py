@@ -652,6 +652,7 @@ def test_tiering_spec_scheduler_region_uses_startup_barrier(monkeypatch):
 
     assert region_calls[0]["barrier"] is barrier
     assert region_calls[0]["unlink_owner"] is True
+    assert region_calls[0]["join_only"] is True
     barrier.assert_called_once_with()
     region._unlink.assert_not_called()
 

@@ -468,6 +468,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                             else None
                         ),
                         unlink_owner=True,
+                        join_only=True,
                         num_segments=REGION_SEGMENTS,
                         populate=False,
                     )
