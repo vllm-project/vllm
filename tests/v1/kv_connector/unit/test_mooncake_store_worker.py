@@ -5474,6 +5474,319 @@ def test_register_kv_caches_records_registered_regions_on_store_service(piece_st
     assert w.store_service._region_ends == [storage.data_ptr() + storage.nbytes()]
 
 
+def _install_probe_store_io(piece_store) -> None:
+    import ctypes
+
+    piece_store.setup.return_value = 0
+    piece_store.register_buffer.return_value = 0
+    piece_store.unregister_buffer.return_value = 0
+    piece_store.remove.return_value = 0
+    piece_store.batch_is_exist.return_value = [1]
+    written: dict[tuple[str, int], int] = {}
+
+    def fake_piece_put(items, _cfg):
+        for item in items:
+            written[(item.key, item.target.offset)] = (ctypes.c_ubyte * 1).from_address(
+                item.ptrs[0]
+            )[0]
+        return [0] * len(items)
+
+    def fake_get_ranges(_snap, buffers, range_keys, dst_offs, src_offs, lengths):
+        out = []
+        for base, ks, d_grp, s_grp, l_grp in zip(
+            buffers, range_keys, dst_offs, src_offs, lengths, strict=True
+        ):
+            rows = []
+            for key, ds, ss, ls in zip(ks, d_grp, s_grp, l_grp, strict=True):
+                row = []
+                for d, s, ln in zip(ds, ss, ls, strict=True):
+                    (ctypes.c_ubyte * 1).from_address(base + d)[0] = written[(key, s)]
+                    row.append(ln)
+                rows.append(row)
+            out.append(rows)
+        return out
+
+    piece_store.batch_piece_put.side_effect = fake_piece_put
+    piece_store.get_into_ranges_from_snapshot.side_effect = fake_get_ranges
+
+
+def _setup_piece_put_dist(
+    tmp_path,
+    monkeypatch,
+    *,
+    tp_size: int = 2,
+    tp_rank: int = 0,
+    pp_size: int = 1,
+    pcp_size: int = 1,
+    extra_config: dict[str, object] | None = None,
+    instance_id: str = "inst",
+    all_gather=None,
+):
+    tp_grp, pp_grp, pcp_grp = object(), object(), object()
+    monkeypatch.setattr(_FakeModelConfig, "get_total_num_kv_heads", lambda _self: 8)
+    _patch_worker_runtime(
+        monkeypatch, tp_size=tp_size, tp_rank=tp_rank, pcp_size=pcp_size
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_world_size",
+        lambda g: tp_size if g is tp_grp else (pp_size if g is pp_grp else pcp_size),
+    )
+    monkeypatch.setattr(
+        worker, "get_tp_group", lambda: SimpleNamespace(cpu_group=tp_grp)
+    )
+    monkeypatch.setattr(
+        worker,
+        "get_pp_group",
+        lambda: SimpleNamespace(
+            world_size=pp_size,
+            rank_in_group=0,
+            is_first_rank=True,
+            is_last_rank=pp_size == 1,
+            cpu_group=pp_grp,
+        ),
+    )
+    monkeypatch.setattr(
+        worker,
+        "get_pcp_group",
+        lambda: SimpleNamespace(
+            world_size=pcp_size, rank_in_group=0, cpu_group=pcp_grp
+        ),
+    )
+
+    def default_all_gather(output_list, obj, group=None):
+        if isinstance(obj, tuple) and len(obj) == 4:
+            output_list[:] = [obj, (1, obj[1], obj[2], None)]
+        else:
+            output_list[:] = [obj, True if isinstance(obj, bool) else obj]
+
+    monkeypatch.setattr(
+        torch.distributed, "all_gather_object", all_gather or default_all_gather
+    )
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", _write_mooncake_config(tmp_path, {}))
+    config = _make_vllm_config(
+        tensor_parallel_size=tp_size, extra_config=extra_config or {}
+    )
+    config.instance_id = instance_id
+    config.parallel_config.pipeline_parallel_size = pp_size
+    config.parallel_config.prefill_context_parallel_size = pcp_size
+    return config, (tp_grp, pp_grp, pcp_grp)
+
+
+def test_piece_put_auto_negotiates_and_probes_live_store(
+    tmp_path, monkeypatch, piece_store
+):
+    _install_probe_store_io(piece_store)
+    config, _ = _setup_piece_put_dist(tmp_path, monkeypatch)
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    assert w.enable_piece_put is True
+    assert w.store_service.pieces == {0: Piece(0, 2)}
+    assert w.store_service.write_id_prefix.startswith("inst:0:")
+    piece_store.remove.assert_called_once()
+    piece_store.unregister_buffer.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["auto", True])
+def test_piece_put_headless_syncs_write_id_prefix_from_tp_rank0(
+    tmp_path, monkeypatch, piece_store, mode
+):
+    _install_probe_store_io(piece_store)
+
+    def fake_all_gather(output_list, obj, group=None):
+        if isinstance(obj, tuple) and len(obj) == 4:
+            output_list[:] = [(0, obj[1], obj[2], "node0:0:agreed-epoch"), obj]
+        else:
+            output_list[:] = [True, obj]
+
+    extra = {} if mode == "auto" else {"enable_piece_put": True}
+    config, _ = _setup_piece_put_dist(
+        tmp_path,
+        monkeypatch,
+        tp_rank=1,
+        extra_config=extra,
+        instance_id="node1-local-id",
+        all_gather=fake_all_gather,
+    )
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    assert w.enable_piece_put is True
+    assert w.store_service.write_id_prefix == "node0:0:agreed-epoch"
+
+
+@pytest.mark.parametrize("mismatch_axis", ["tp", "pp", "pcp"])
+@pytest.mark.parametrize(
+    ("local_mode", "peer_mode"),
+    [("auto", True), ("auto", False), (True, False)],
+)
+def test_piece_put_mode_mismatch_raises_across_ranks(
+    tmp_path, monkeypatch, piece_store, mismatch_axis, local_mode, peer_mode
+):
+    piece_store.setup.return_value = 0
+    pp_size = 2 if mismatch_axis == "pp" else 1
+    pcp_size = 2 if mismatch_axis == "pcp" else 1
+    extra = {} if local_mode == "auto" else {"enable_piece_put": local_mode}
+    config, (tp_grp, pp_grp, pcp_grp) = _setup_piece_put_dist(
+        tmp_path, monkeypatch, pp_size=pp_size, pcp_size=pcp_size, extra_config=extra
+    )
+
+    def fake_all_gather(output_list, obj, group=None):
+        if group is tp_grp:
+            mode = peer_mode if mismatch_axis == "tp" else obj[1]
+            output_list[:] = [obj, (1, mode, obj[2], None)]
+        elif group is pp_grp:
+            output_list[:] = [obj, peer_mode if mismatch_axis == "pp" else obj]
+        elif group is pcp_grp:
+            output_list[:] = [obj, peer_mode if mismatch_axis == "pcp" else obj]
+        else:
+            raise AssertionError(f"Unexpected group: {group!r}")
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather)
+    with pytest.raises(ValueError, match="Inconsistent enable_piece_put modes"):
+        worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    piece_store.batch_piece_put.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", [True, "auto"])
+def test_piece_put_tp_over_128_syncs_explicit_and_falls_back_auto(
+    tmp_path, monkeypatch, piece_store, mode
+):
+    piece_store.setup.return_value = 0
+    tp_size = 256
+
+    def fake_all_gather(output_list, obj, group=None):
+        if isinstance(obj, tuple) and len(obj) == 4:
+            output_list[:] = [
+                (r, obj[1], obj[2], "node0:0:ep256" if r == 0 else None)
+                for r in range(tp_size)
+            ]
+        else:
+            output_list[:] = [obj] * tp_size
+
+    extra = {} if mode == "auto" else {"enable_piece_put": True}
+    config, _ = _setup_piece_put_dist(
+        tmp_path,
+        monkeypatch,
+        tp_size=tp_size,
+        tp_rank=32,
+        extra_config=extra,
+        instance_id="node-rank32",
+        all_gather=fake_all_gather,
+    )
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    if mode is True:
+        assert w.enable_piece_put is True
+        assert w.store_service.write_id_prefix == "node0:0:ep256"
+        assert w.store_service.pieces == {0: Piece(1, 8)}
+    else:
+        assert w.enable_piece_put is False
+        assert not w.store_service.pieces
+        piece_store.batch_piece_put.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["rank_disagree", "mmap_enomem", "write_fail", "read_bad", "unreg_rc", "unreg_exc"],
+)
+def test_piece_put_auto_falls_back_to_native_on_probe_or_agreement_failure(
+    tmp_path, monkeypatch, piece_store, failure_mode
+):
+    import errno
+    import mmap as mmap_mod
+
+    _install_probe_store_io(piece_store)
+    if failure_mode == "write_fail":
+        piece_store.batch_piece_put.side_effect = None
+        piece_store.batch_piece_put.return_value = [-1]
+    elif failure_mode == "read_bad":
+        piece_store.get_into_ranges_from_snapshot.side_effect = None
+        piece_store.get_into_ranges_from_snapshot.return_value = [[[1]]]
+    elif failure_mode == "mmap_enomem":
+        monkeypatch.setattr(
+            mmap_mod,
+            "mmap",
+            MagicMock(side_effect=OSError(errno.ENOMEM, "Out of memory")),
+        )
+    elif failure_mode == "unreg_rc":
+        piece_store.unregister_buffer.return_value = -1
+    elif failure_mode == "unreg_exc":
+        piece_store.unregister_buffer.side_effect = RuntimeError("unreg boom")
+
+    votes: list[bool] = []
+
+    def fake_all_gather(output_list, obj, group=None):
+        if isinstance(obj, bool):
+            votes.append(obj)
+        if isinstance(obj, tuple) and len(obj) == 4:
+            peer_layout = ("different",) if failure_mode == "rank_disagree" else obj[2]
+            output_list[:] = [obj, (1, obj[1], peer_layout, None)]
+        else:
+            output_list[:] = [obj, True]
+
+    config, _ = _setup_piece_put_dist(tmp_path, monkeypatch, all_gather=fake_all_gather)
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    assert w.enable_piece_put is False
+    assert not w.store_service.pieces
+    if failure_mode == "rank_disagree":
+        piece_store.batch_piece_put.assert_not_called()
+    elif failure_mode == "mmap_enomem":
+        assert votes == [False, True]
+        piece_store.unregister_buffer.assert_not_called()
+    elif failure_mode in ("unreg_rc", "unreg_exc"):
+        assert votes == [True, True, False]
+        assert len(w._pinned_probe_buffers) == 1
+        assert not w._pinned_probe_buffers[0].closed
+        w._pinned_probe_buffers[0].close()
+    else:
+        piece_store.unregister_buffer.assert_called_once()
+        assert not w._pinned_probe_buffers
+
+
+def test_piece_put_explicit_false_skips_auto_probe(tmp_path, monkeypatch, piece_store):
+    piece_store.setup.return_value = 0
+    config, _ = _setup_piece_put_dist(
+        tmp_path, monkeypatch, extra_config={"enable_piece_put": False}
+    )
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    assert w.enable_piece_put is False
+    assert not w.store_service.pieces
+    piece_store.batch_piece_put.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("pp_size", "pcp_size", "peer_vote", "expected"),
+    [
+        (2, 1, True, True),
+        (2, 1, False, False),
+        (1, 2, True, True),
+        (1, 2, False, False),
+    ],
+    ids=["pp-agree", "pp-disagree", "pcp-agree", "pcp-disagree"],
+)
+def test_piece_put_auto_agrees_across_pp_and_pcp_groups(
+    tmp_path, monkeypatch, piece_store, pp_size, pcp_size, peer_vote, expected
+):
+    _install_probe_store_io(piece_store)
+    config, (tp_grp, pp_grp, pcp_grp) = _setup_piece_put_dist(
+        tmp_path, monkeypatch, pp_size=pp_size, pcp_size=pcp_size
+    )
+
+    def fake_all_gather(output_list, obj, group=None):
+        if group is tp_grp:
+            if isinstance(obj, tuple) and len(obj) == 4:
+                output_list[:] = [obj, (1, obj[1], obj[2], None)]
+            else:
+                output_list[:] = [obj, True]
+        elif group in (pp_grp, pcp_grp):
+            output_list[:] = [obj, peer_vote if isinstance(obj, bool) else obj]
+        else:
+            raise AssertionError(f"Unexpected group: {group!r}")
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather)
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    assert w.enable_piece_put is expected
+    assert bool(w.store_service.pieces) is expected
+
+
 def test_group_tp_replication_factors_mixed_mla_gqa_mamba():
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
