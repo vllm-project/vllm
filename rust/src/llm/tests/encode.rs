@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::BTreeSet;
+use std::error::Error as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -164,6 +165,11 @@ async fn encode_returns_engine_validation_error() {
     let model_name = unique_model_name("encode-rejected");
     let llm = connect_llm(handshake_address, &model_name, &ipc).await;
     let error = llm.encode(sample_request()).await.unwrap_err();
+    // The engine's message is the error's source, so a report carries it.
+    assert_eq!(
+        error.source().map(ToString::to_string).as_deref(),
+        Some("Unsupported task: 'embed'")
+    );
     assert!(matches!(
         error,
         Error::EngineRequestFailed { request_id, error: Some(error) }

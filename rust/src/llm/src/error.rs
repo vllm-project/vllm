@@ -11,10 +11,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("request `{request_id}` has an empty prompt_token_ids")]
     EmptyPromptTokenIds { request_id: String },
-    /// Engine-core finished the request with an error.
+    /// Engine-core finished the request with an error. The engine's error,
+    /// when it sent one, is the source, so a report of this error carries it.
     #[error("request `{request_id}` failed in engine-core")]
     EngineRequestFailed {
         request_id: String,
+        #[source]
         error: Option<Box<RequestError>>,
     },
     /// Engine-core finished a pooling request without one valid pooling output.

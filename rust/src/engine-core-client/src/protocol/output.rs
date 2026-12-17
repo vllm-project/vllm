@@ -180,7 +180,8 @@ pub struct AuxObject {
 /// as a map (named fields).
 ///
 /// Original Python definition: `RequestError` in `vllm/outputs.py`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{message}")]
 pub struct RequestError {
     pub code: String,
     pub message: String,
