@@ -126,6 +126,7 @@ vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter
 vllm/distributed/kv_transfer/kv_connector/v1/metrics.py:unused-attribute:KVConnectorPromMetrics._kv_transfer_config
 vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py:unused-function:get_mooncake_side_channel_port
 vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/data.py:unused-attribute:MooncakeStoreConnectorMetadata.unfinished_request_ids
+vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py:unused-attribute:MooncakeStoreWorker.lookup_server
 vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_common.py:unused-attribute:MoRIIOConstants.COMPLETION_PREFIX
 vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_common.py:unused-attribute:MoRIIOConstants.OVER
 vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_common.py:unused-variable:Transfer
@@ -154,6 +155,7 @@ vllm/distributed/weight_transfer/inproc_engine.py:unused-attribute:InprocTrainer
 vllm/distributed/weight_transfer/ipc_engine.py:unused-attribute:IPCTrainerWeightTransferEngine.init_info_cls
 vllm/distributed/weight_transfer/m2n_trainer.py:unused-attribute:M2NTrainerWeightTransferEngine.init_info_cls
 vllm/distributed/weight_transfer/nccl_engine.py:unused-attribute:NCCLTrainerWeightTransferEngine.init_info_cls
+vllm/distributed/weight_transfer/sharded_nixl_trainer.py:unused-attribute:ShardedNIXLTrainerWeightTransferEngine.init_info_cls
 vllm/distributed/weight_transfer/sharded_rdt_trainer.py:unused-attribute:ShardedRDTTrainerWeightTransferEngine.init_info_cls
 vllm/distributed/weight_transfer/sparse_disk_engine.py:unused-attribute:SparseDiskTrainerWeightTransferEngine.init_info_cls
 vllm/distributed/weight_transfer/sparse_nccl_engine.py:unused-attribute:SparseNCCLTrainerWeightTransferEngine.init_info_cls
