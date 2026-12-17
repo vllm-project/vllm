@@ -15,6 +15,9 @@ from vllm.config import KVTransferConfig
 
 pytest.importorskip("flydsl")
 
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (  # noqa: E402
+    Mxfp4MoeBackend,
+)
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (  # noqa: E402
     MXFP8_VALUE_DTYPE,
 )
@@ -170,11 +173,20 @@ def _vllm_config(**overrides):
     return cfg
 
 
-def _model(fse: bool = True, shared_mlp: bool = True, aux=(), **attn):
+def _model(
+    fse: bool = True,
+    shared_mlp: bool = True,
+    aux=(),
+    mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP4,
+    **attn,
+):
     moe = _layer(True, True, **attn)
     moe.block_sparse_moe = SimpleNamespace(
         is_fused_shared_expert_enabled=fse,
         shared_experts=object() if shared_mlp else None,
+        experts=SimpleNamespace(
+            quant_method=SimpleNamespace(mxfp4_backend=mxfp4_backend)
+        ),
     )
     return SimpleNamespace(
         aux_hidden_state_layers=aux,
@@ -286,6 +298,11 @@ def test_whole_layer_decode_requires_canonical_kv(
         (_vllm_config(), _model(scale_cols=1), "not MXFP8"),  # per-channel FP8
         (_vllm_config(), _model(sparse_pa=False), "SHUFFLE_KV_CACHE_LAYOUT"),
         (_vllm_config(weight_transfer_config=object()), _model(), "weight transfer"),
+        (
+            _vllm_config(),
+            _model(mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4),
+            "fixed MXFP4",
+        ),
     ],
 )
 def test_config_refusal_names_the_unmet_condition(cfg, model, why):

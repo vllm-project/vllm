@@ -161,6 +161,7 @@ def _megakernel_moe(moe_backend: str, **overrides) -> SimpleNamespace:
         ),
         is_act_and_mul=True,
         activation=MoEActivation.SILU,
+        use_mxfp4_w4a4_dsv4=False,
         has_hash_routing=False,
         require_decomposed_backend=False,
         require_partial_expert_execution=False,

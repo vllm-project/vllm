@@ -230,6 +230,8 @@ class Config:
             enable_sleep_mode=False,
             sleep_mode_backend="cumem",
             sleep_mode_offload_cudagraph=False,
+            # No --quantization-config: MXFP4 quant configs read the override.
+            quantization_config=None,
         )
         vllm_config.parallel_config.data_parallel_size = self.world_size
         vllm_config.parallel_config.enable_expert_parallel = True
@@ -294,7 +296,7 @@ class Config:
         assert self.weight_dtype == "mxfp4"
         return (
             Mxfp4MoeBackend.AITER
-            if self.is_w4a16_mxfp4
+            if self.is_w4a16_mxfp4 and not self.use_mxfp4_w4a4_dsv4
             else Mxfp4MoeBackend.AITER_MXFP4_MXFP4
         )
 
@@ -848,8 +850,11 @@ def make_modular_kernel(
     config: Config,
     vllm_config: VllmConfig,
     quant_config: FusedMoEQuantConfig,
+    moe: FusedMoEConfig | None = None,
 ) -> mk.FusedMoEKernel:
-    moe = make_moe_config(config, vllm_config)
+    if moe is None:
+        moe = make_moe_config(config, vllm_config)
+
     prepare_finalize = maybe_make_prepare_finalize(
         moe=moe,
         quant_config=quant_config,
@@ -1030,15 +1035,18 @@ def run_modular_kernel(
     else:
         gscale = None
 
+    moe = make_moe_config(config, vllm_config)
     if config.weight_dtype == "mxfp4":
         from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
             make_mxfp4_moe_quant_config,
         )
 
+        # moe_config gives the DSV4 A4W4 case production's W4A16 config.
         quant_config = make_mxfp4_moe_quant_config(
             config.mxfp4_backend,
             w1_scale=rank_weights.w1_scale,
             w2_scale=rank_weights.w2_scale,
+            moe_config=moe,
         )
     else:
         quant_config = FusedMoEQuantConfig.make(
@@ -1059,7 +1067,7 @@ def run_modular_kernel(
             per_out_ch_quant=config.is_per_out_ch_quant,
         )
 
-    mk = make_modular_kernel(config, vllm_config, quant_config)
+    mk = make_modular_kernel(config, vllm_config, quant_config, moe)
 
     # impls might update the tensor in place
     hidden_states = rank_tensors.hidden_states.clone()

@@ -39,11 +39,11 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+    aiter_mxfp4_extra_kwargs,
+    aiter_mxfp4_q_dtype_a,
     derive_aiter_quant_type,
-    mxfp4_w4a16_extra_kwargs,
     rocm_aiter_fused_experts,
 )
-from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
 )
@@ -575,8 +575,11 @@ class DeepseekV4HeterogeneousSharedRoutedExperts(RoutedExperts):
 
         quant_method = self.quant_method
         assert isinstance(quant_method, DeepseekV4HeterogeneousMxfp4MoEMethod)
-        use_mxfp8 = quant_method.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8
-        if _use_heterogeneous_fhmoe(x.shape[0]):
+        # These two calls reach AITER without an experts object, so pass the dtype
+        # the selected backend pins here. AITER's FHMoE shared-expert dispatch
+        # rejects BF16, so BF16 takes the separate shared-expert path.
+        q_dtype_a = aiter_mxfp4_q_dtype_a(self.moe_config, quant_method.mxfp4_backend)
+        if q_dtype_a != torch.bfloat16 and _use_heterogeneous_fhmoe(x.shape[0]):
             self._ensure_moe_quant_config_init()
             quant_config = quant_method.moe_quant_config
             if quant_config is None:
@@ -599,8 +602,8 @@ class DeepseekV4HeterogeneousSharedRoutedExperts(RoutedExperts):
                 shared_w1_scale=self.shared_w1_scale,
                 shared_w2_scale=self.shared_w2_scale,
                 shared_expert_id=self.shared_expert_id,
-                **mxfp4_w4a16_extra_kwargs(
-                    quant_config, self.moe_config, use_mxfp8=use_mxfp8
+                **aiter_mxfp4_extra_kwargs(
+                    quant_config, self.moe_config, q_dtype_a=q_dtype_a
                 ),
             )
 
@@ -625,8 +628,8 @@ class DeepseekV4HeterogeneousSharedRoutedExperts(RoutedExperts):
             quant_type=derive_aiter_quant_type(self._routed_quant_config),
             output_dtype=x.dtype,
             moe_sorting_dispatch_policy=rocm_aiter_ops.get_moe_dispatch_policy(),
-            **mxfp4_w4a16_extra_kwargs(
-                self._routed_quant_config, self.moe_config, use_mxfp8=use_mxfp8
+            **aiter_mxfp4_extra_kwargs(
+                self._routed_quant_config, self.moe_config, q_dtype_a=q_dtype_a
             ),
         )
         return routed + shared_out
