@@ -4,14 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::error::{ApiError, invalid_request};
 use crate::state::AppState;
+use crate::utils::Json;
 use crate::utils::utility_call_error;
 use vllm_engine_core_client::EngineCoreClient;
 
@@ -49,9 +48,8 @@ pub(crate) enum WeightCheckerResponse {
 /// Checksum, reset, or compare model weights against a baseline.
 pub async fn weight_checker(
     State(state): State<Arc<AppState>>,
-    body: Result<Json<WeightCheckerRequest>, JsonRejection>,
+    Json(body): Json<WeightCheckerRequest>,
 ) -> Result<Json<WeightCheckerResponse>, ApiError> {
-    let Json(body) = body?;
     let client = state.engine_core_client();
     if body.action == WeightCheckerAction::Reset {
         client
