@@ -11,8 +11,6 @@ fi
 
 case "${test_suite}" in
   example)
-    pip install tblib==3.1.0
-
     python3 examples/basic/offline_inference/generate.py --model facebook/opt-125m --block-size 64 --enforce-eager
     python3 examples/basic/offline_inference/generate.py --model facebook/opt-125m --block-size 64 -O3 -cc.cudagraph_mode=NONE
     python3 examples/basic/offline_inference/generate.py --model facebook/opt-125m --block-size 64 --enforce-eager -tp 2 --distributed-executor-backend mp
@@ -75,7 +73,6 @@ case "${test_suite}" in
       --deselect=tests/v1/kv_connector/unit/test_nixl_connector.py::test_abort_timeout_on_prefiller[ray]
     ;;
   server)
-    pip install av
     pytest -v -s tests/entrypoints/e2e/multimodal/openai/chat_completion/test_audio_in_video.py
     pytest -v -s tests/benchmarks/test_serve_cli.py
     ;;
