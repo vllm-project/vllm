@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+
 from vllm.platforms import current_platform
 
 from ..utils import create_new_process_for_each_test
@@ -423,7 +424,7 @@ def test_cuda_driver_api_usable_subprocess_handling(monkeypatch):
     assert _cuda_driver_api_usable() is True
     assert len(seen) == 1
     cmd, env = seen[0]
-    assert cmd[:3] == [sys.executable, "-S", "-c"]
+    assert cmd[:4] == [sys.executable, "-S", "-P", "-c"]
     assert "CUDA_VISIBLE_DEVICES" not in env
 
     monkeypatch.setattr(
