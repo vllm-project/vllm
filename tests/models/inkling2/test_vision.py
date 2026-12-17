@@ -31,7 +31,7 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.cuda.get_device_capability()[0] not in (9, 10, 12)
     or (current_platform.is_rocm() and not is_supported_rocm_arch()),
-    reason="needs a Hopper or Blackwell GPU, or gfx942 or gfx950",
+    reason="needs a Hopper or Blackwell GPU, or gfx942, gfx950 or RDNA4",
 )
 
 CONFIG = {

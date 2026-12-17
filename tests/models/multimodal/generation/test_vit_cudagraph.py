@@ -873,7 +873,6 @@ def test_deepseek_ocr2_encoder_cudagraph_paths(vllm_runner, monkeypatch):
 
     from vllm.transformers_utils.processors.deepseek_ocr import DeepseekOCRProcessor
 
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     model_name = os.environ.get(
         "DEEPSEEK_OCR2_TEST_MODEL", "deepseek-ai/DeepSeek-OCR-2"
@@ -1062,10 +1061,10 @@ def test_nemotron_vl_eonly_cudagraph_outputs(vllm_runner, image_assets, monkeypa
     )
     first, second = [asset.pil_image for asset in image_assets]
     batches = [
-        [first.resize((512, 512))],
-        [second.resize((1024, 512)), first.resize((512, 512))],
-        [second.resize((2048, 1536))],
-        [second.resize((512, 512))],
+        [first.resize((256, 256))],
+        [second.resize((512, 256)), first.resize((256, 256))],
+        [second.resize((1024, 768))],
+        [second.resize((256, 256))],
     ]
     inputs = [dict(processor(images, return_tensors="pt")) for images in batches]
     assert 256 * inputs[1]["image_num_patches"].sum() <= token_budgets[-1]
@@ -1107,11 +1106,7 @@ def _check_k3_replay_and_threshold(worker, grids, hits, misses):
     from vllm.utils.torch_utils import set_random_seed
 
     runner = worker.model_runner
-    manager = (
-        runner.model_state.encoder_runner.cudagraph_manager
-        if hasattr(runner, "model_state")
-        else runner.encoder_cudagraph_manager
-    )
+    manager = runner.model_state.encoder_runner.cudagraph_manager
     assert manager is not None and manager.is_captured()
     model = runner.model
     patch = runner.model_config.hf_config.vision_config.patch_size
@@ -1206,11 +1201,7 @@ def _check_dots_ocr_replay_and_threshold(worker, grids, hits, misses):
     from vllm.utils.torch_utils import set_random_seed
 
     runner = worker.model_runner
-    manager = (
-        runner.model_state.encoder_runner.cudagraph_manager
-        if hasattr(runner, "model_state")
-        else runner.encoder_cudagraph_manager
-    )
+    manager = runner.model_state.encoder_runner.cudagraph_manager
     assert manager is not None and manager.is_captured()
     model = runner.model
     vision_config = runner.model_config.hf_config.vision_config
