@@ -802,28 +802,71 @@ class TestLiteralParameterEndTag:
         assert collect_function_name(results) == "write_file"
         assert json.loads(collect_tool_arguments(results)) == args
 
+    @pytest.mark.parametrize(
+        "parser_name, want",
+        [
+            ("qwen3", "abc\n</parameter>\noops"),
+            ("mimo", "\nabc\n</parameter>\noops\n"),
+        ],
+    )
     def test_stray_text_after_last_end_tag_stays_in_value(
-        self, mock_tokenizer, mock_request
+        self, mock_tokenizer, mock_request, parser_name, want
     ):
         """A `</parameter>` followed by other text did not close the value; both
         paths keep that text (streaming has already sent it)."""
+        from vllm.parser.mimo import MiMoParser
+        from vllm.parser.qwen3 import Qwen3Parser
+
         text = (
             "<tool_call>\n<function=write_file>\n"
             "<parameter=content>\nabc\n</parameter>\noops\n"
             "</function>\n</tool_call>"
         )
-        want = {"content": "abc\n</parameter>\noops"}
+        cls = MiMoParser if parser_name == "mimo" else Qwen3Parser
+        kwargs = {"chat_template_kwargs": {"enable_thinking": False}}
+        result = cls(mock_tokenizer, **kwargs).extract_tool_calls(text, mock_request)
+        assert json.loads(result.tool_calls[0].function.arguments) == {"content": want}
+
+        results = simulate_tool_streaming(
+            cls(mock_tokenizer, **kwargs), mock_request, list(text)
+        )
+        assert json.loads(collect_tool_arguments(results)) == {"content": want}
+
+    @pytest.mark.parametrize("opener", ["<parameter =b>", "< parameter=b>"])
+    @pytest.mark.parametrize("chunk_size", [1, 2, 3, 5])
+    def test_spaced_opener_after_end_tag_streams_like_final(
+        self, mock_tokenizer, mock_request, opener, chunk_size
+    ):
+        body = f"<parameter=a>\nx\n</parameter>\n{opener}\ny\n</parameter>\n"
+        text = f"<tool_call>\n<function=f>\n{body}</function>\n</tool_call>"
         parser = ParserEngine(
             mock_tokenizer, parser_engine_config=qwen3_config(thinking=False)
+        )
+        chunks = [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
+        results = simulate_tool_streaming(parser, mock_request, chunks)
+        assert json.loads(collect_tool_arguments(results)) == {"a": "x", "b": "y"}
+
+    @pytest.mark.parametrize(
+        "tool_end", ["</tool_call>", "</seed:tool_call>", "</zyphra_tool_call>"]
+    )
+    def test_tool_call_end_without_function_end_is_structural(self, tool_end):
+        from vllm.parser.qwen3 import _qwen3_arg_converter
+
+        raw = f"<parameter=path>\na.py\n</parameter>\n{tool_end}"
+        assert json.loads(_qwen3_arg_converter(raw, False)) == {"path": "a.py"}
+
+    def test_value_cut_mid_way_is_kept(self, parser, mock_request):
+        """At max_tokens the final parse keeps the open value, as streamed; the
+        client sees finish_reason "length"."""
+        text = (
+            "<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n"
+            "<parameter=b>\ndef f():\n    retu"
         )
         result = parser.extract_tool_calls(text, mock_request)
-        assert json.loads(result.tool_calls[0].function.arguments) == want
-
-        parser = ParserEngine(
-            mock_tokenizer, parser_engine_config=qwen3_config(thinking=False)
-        )
-        results = simulate_tool_streaming(parser, mock_request, list(text))
-        assert json.loads(collect_tool_arguments(results)) == want
+        assert json.loads(result.tool_calls[0].function.arguments) == {
+            "a": "1",
+            "b": "def f():\n    retu",
+        }
 
 
 class TestArgConverter:
@@ -1107,10 +1150,29 @@ class TestArgValueExtender:
         assert extend is not None
         assert [extend(d) for d in ["< para", "meter ="]] == ["< para", None]
 
+    def test_extender_settles_end_tags_itself(self):
+        """A literal `</parameter>` does not stop the extender; an undecided one
+        is held back until the text after it decides."""
+        from vllm.parser.qwen3 import _qwen3_arg_value_extender
+
+        extend = _qwen3_arg_value_extender("<parameter=k>\nx")
+        assert extend is not None
+        deltas = ["</parameter>", "\n  ", "<para", "m", ">1", "</parameter>", "\n"]
+        expected = ["", "", "", "", "</parameter>\\n  <param>1", "", ""]
+        assert [extend(d) for d in deltas] == expected
+        assert extend("</function>") is None
+
+        extend = _qwen3_arg_value_extender("<parameter=k>\nx\n</parameter>\n")
+        assert extend is not None
+        assert [extend(d) for d in ["y", "<parameter="]] == [
+            "\\n</parameter>\\ny",
+            None,
+        ]
+
     @pytest.mark.parametrize(
         "raw_args",
         [
-            "<parameter=k>x</parameter>",
+            "<parameter=k>x</parameter>\n</function>",
             "<parameter=k",
             "<parameter=k>1</parameter><parameter=j>2</parameter><parameter=k>3",
         ],

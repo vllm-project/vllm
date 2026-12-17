@@ -53,12 +53,13 @@ PARAM_END = "</parameter>"
 # literal `</parameter>` (an XML file with `<parameter name="x">1</parameter>`
 # elements, code that prints the tag). Such a `</parameter>` must not end the
 # value. A `</parameter>` closes a value only when it is structural: followed,
-# after whitespace, by the next `<parameter=`, by `</function>`, by
-# `</tool_call>`, or (in the final parse) by the end of the arguments. While
-# streaming, a trailing `</parameter>` cannot be classified yet; it is held back
-# until the text after it decides.
+# after whitespace, by the next `<parameter=`, by `</function>`, by the
+# tool-call end tag (`</tool_call>`, or a variant such as `</seed:tool_call>`),
+# or (in the final parse) by the end of the arguments. While streaming, a
+# trailing `</parameter>` cannot be classified yet; it is held back until the
+# text after it decides.
 _PARAM_OPEN = r"<\s*parameter\s*=\s*([^>]*)>"
-_STRUCTURAL_NEXT = r"<\s*parameter\s*=|<\s*/\s*function\s*>|<\s*/\s*tool_call\s*>"
+_STRUCTURAL_NEXT = r"<\s*parameter\s*=|<\s*/\s*function\s*>|<\s*/\s*[\w:]*tool_call\s*>"
 _PARAM_RE = re.compile(
     _PARAM_OPEN
     + r"(.*?)"
@@ -79,7 +80,6 @@ _PARAM_STREAMING_RE = re.compile(
 )
 # What keeps a closed parameter closed: the structural text after its end.
 _STRUCTURAL_FOLLOW_RE = re.compile(r"\s*(?:" + _STRUCTURAL_NEXT + r")")
-_STRUCTURAL_TAGS = (PARAM_START, FUNC_END, TOOL_CALL_END)
 _PARTIAL_PARAM_RE = re.compile(r"<\s*parameter\s*=\s*([^>]+)>(.*)$", re.DOTALL)
 _PARAM_OPENER_RE = re.compile(r"<\s*parameter\s*=")
 
@@ -87,10 +87,8 @@ _PARAM_OPENER_RE = re.compile(r"<\s*parameter\s*=")
 def _withhold_undecided_tail(value: str) -> str:
     """Cut what cannot yet be attributed to a value that is still growing."""
     i = value.rfind(PARAM_END)
-    if i != -1:
-        rest = value[i + len(PARAM_END) :].lstrip()
-        if not rest or any(tag.startswith(rest) for tag in _STRUCTURAL_TAGS):
-            return value[:i]
+    if i != -1 and _STRUCTURAL_FOLLOW_RE.match(value, i + len(PARAM_END), partial=True):
+        return value[:i]
     for n in range(min(len(PARAM_END) - 1, len(value)), 0, -1):
         if value.endswith(PARAM_END[:n]):
             return value[:-n]
@@ -203,30 +201,52 @@ def _param_value_extender(
     # A repeated key keeps its first position, so its value is not last.
     if name in closed_params:
         return None
-    # While the value ends in an undecided `</parameter>`, the converter holds
-    # it back; the next deltas must go through the converter, which decides.
-    if _withhold_undecided_tail(value) != value:
-        return None
 
-    window = _param_value_end_window(value)
-    started = bool(value)
-    held = "\n" if trim_newlines and value.endswith("\n") and value != "\n" else ""
+    sent = _withhold_undecided_tail(value)
+    # The tail of the value that a later delta may turn into a value end; its
+    # last `unsent` characters are held back like the converter holds them.
+    tail = value[len(sent) :] or _param_value_end_window(value)
+    unsent = len(value) - len(sent)
+    started = bool(sent)
+    held = "\n" if trim_newlines and sent.endswith("\n") and sent != "\n" else ""
 
     def extend(delta: str) -> str | None:
-        nonlocal window, started, held
-        text = window + delta
-        if _PARAM_VALUE_END_RE.search(text):
-            return None
-        window = _param_value_end_window(text)
+        nonlocal tail, unsent, started, held
+        text = tail + delta
+        unsent += len(delta)
+        stop = pos = 0
+        # Settle each `</parameter>` as the converter would: a structural one
+        # (or the next opener) ends the value, an undecided one is held back,
+        # a literal one is part of the value.
+        while (end := _PARAM_VALUE_END_RE.search(text, pos)) is not None:
+            if _PARAM_OPENER_RE.match(end.group()):
+                return None
+            follow = _STRUCTURAL_FOLLOW_RE.match(text, end.end(), partial=True)
+            if follow and not follow.partial:
+                return None
+            if follow:
+                # Only an exact `</parameter>` that has not streamed can be held.
+                if end.group() != PARAM_END or end.start() < len(text) - unsent:
+                    return None
+                stop = end.start()
+                break
+            pos = end.end()
+        else:
+            stop = len(text)
+        new = text[len(text) - unsent : stop]
+        if stop < len(text):
+            tail, unsent = text[stop:], len(text) - stop
+        else:
+            tail, unsent = _param_value_end_window(text[pos:]), 0
         if trim_newlines:
-            text = held + delta
+            text = held + new
             if not started and text:
                 started = True
                 text = text.removeprefix("\n")
             held = "\n" if text.endswith("\n") else ""
             text = text[: len(text) - len(held)]
         else:
-            text = delta
+            text = new
         return json.dumps(text, ensure_ascii=False)[1:-1]
 
     return extend
