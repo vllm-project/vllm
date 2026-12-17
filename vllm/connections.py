@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Coroutine, Mapping, MutableMapping
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
 
@@ -31,6 +32,15 @@ _T = TypeVar("_T")
 # per-attempt timeout and sleeps _RETRY_BACKOFF_FACTOR ** N seconds.
 _RETRY_BACKOFF_FACTOR = 4
 _RESPONSE_READ_CHUNK_SIZE = 64 * KiB_bytes
+media_fetch_cancel_event: ContextVar[threading.Event | None] = ContextVar(
+    "media_fetch_cancel_event", default=None
+)
+
+
+def check_media_fetch_cancelled() -> None:
+    event = media_fetch_cancel_event.get()
+    if event is not None and event.is_set():
+        raise asyncio.CancelledError
 
 
 class HTTPResponseSizeExceededError(VLLMValidationError):
@@ -223,6 +233,7 @@ def _read_response_bytes(
     request_budget: MediaRequestDownloadBudget | None = None,
     deadline: float | None = None,
 ) -> bytes:
+    check_media_fetch_cancelled()
     max_bytes, media_download_limit = _get_response_size_limit(max_bytes)
     if max_bytes is None and request_budget is None and deadline is None:
         return response.content
@@ -247,6 +258,7 @@ def _read_response_bytes(
             media_download_limit,
             request_budget,
         )
+        check_media_fetch_cancelled()
     if deadline is not None:
         _remaining_media_timeout(deadline)
     return b"".join(chunks)
@@ -274,6 +286,15 @@ async def _async_read_response_bytes(
             request_budget,
         )
     return b"".join(chunks)
+
+
+def extract_http_status_code(exc: Exception) -> int | None:
+    """Return the HTTP status code from a requests or aiohttp response error."""
+    if isinstance(exc, aiohttp.ClientResponseError):
+        return exc.status
+    if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
+        return exc.response.status_code
+    return None
 
 
 def _is_retryable(exc: Exception) -> bool:
@@ -318,15 +339,9 @@ def _is_retryable(exc: Exception) -> bool:
     # aiohttp server-side disconnects
     if isinstance(exc, aiohttp.ServerDisconnectedError):
         return True
-    # requests 5xx -- raise_for_status() throws HTTPError
-    if (
-        isinstance(exc, requests.exceptions.HTTPError)
-        and exc.response is not None
-        and exc.response.status_code >= 500
-    ):
-        return True
-    # aiohttp 5xx -- raise_for_status() throws ClientResponseError
-    return isinstance(exc, aiohttp.ClientResponseError) and exc.status >= 500
+    # HTTP 5xx -- raise_for_status() throws HTTPError / ClientResponseError
+    status_code = extract_http_status_code(exc)
+    return status_code is not None and status_code >= 500
 
 
 def _log_retry(
@@ -379,6 +394,7 @@ def _sync_retry(
         max_retries = max(envs.VLLM_MEDIA_FETCH_MAX_RETRIES, 1)
 
         for attempt in range(max_retries):
+            check_media_fetch_cancelled()
             attempt_timeout = (
                 base_timeout * (_RETRY_BACKOFF_FACTOR**attempt)
                 if base_timeout is not None
@@ -397,6 +413,7 @@ def _sync_retry(
                     ) from e
                 if not _is_retryable(e) or attempt + 1 >= max_retries:
                     raise
+                check_media_fetch_cancelled()
                 backoff = _RETRY_BACKOFF_FACTOR**attempt
                 _log_retry(
                     args,
@@ -408,11 +425,16 @@ def _sync_retry(
                     backoff,
                     base_timeout,
                 )
-                time.sleep(
+                delay = (
                     max(0, min(backoff, deadline - time.monotonic()))
                     if deadline is not None
                     else backoff
                 )
+                cancelled = media_fetch_cancel_event.get()
+                if cancelled is None:
+                    time.sleep(delay)
+                elif cancelled.wait(delay):
+                    raise asyncio.CancelledError from e
 
         raise AssertionError("unreachable")
 
@@ -521,19 +543,42 @@ class HTTPConnection:
         allow_redirects: bool = True,
         deadline: float | None = None,
     ):
+        return self._get_response(
+            url,
+            stream=stream,
+            timeout=timeout,
+            extra_headers=extra_headers,
+            allow_redirects=allow_redirects,
+            deadline=deadline,
+        )
+
+    def _get_response(
+        self,
+        url: str,
+        *,
+        stream: bool,
+        timeout: float | None,
+        allow_redirects: bool,
+        deadline: float | None,
+        extra_headers: Mapping[str, str] | None = None,
+        response_hook: Callable[..., None] | None = None,
+    ):
         self._validate_http_url(url)
 
         client = self.get_sync_client()
         extra_headers = extra_headers or {}
-        # Requests can consume redirect bodies before returning the response.
-        hooks = None
+        response_hooks: list[Callable[..., None]] = []
         if deadline is not None:
-            hooks = {
-                "response": [
-                    functools.partial(_set_body_read_deadline, deadline=deadline),
-                    *client.hooks.get("response", ()),
-                ]
-            }
+            response_hooks.append(
+                functools.partial(_set_body_read_deadline, deadline=deadline)
+            )
+        if response_hook is not None:
+            response_hooks.append(response_hook)
+        hooks = (
+            {"response": [*response_hooks, *client.hooks.get("response", ())]}
+            if response_hooks
+            else None
+        )
 
         return client.get(
             url,
@@ -575,15 +620,37 @@ class HTTPConnection:
         request_budget: MediaRequestDownloadBudget | None = None,
         deadline: float | None = None,
     ) -> bytes:
-        with self.get_response(
+        redirect_body: bytes | None = None
+
+        def handle_redirect(response: requests.Response, **_: Any) -> None:
+            nonlocal redirect_body
+            if not response.is_redirect or not response.headers.get("Location"):
+                return
+
+            # Requests accesses .content when following redirects and when
+            # preparing Response.next. Provide it before either path can read.
+            with response:
+                check_media_fetch_cancelled()
+                body = b""
+                if not allow_redirects:
+                    body = _read_response_bytes(
+                        response, max_bytes, request_budget, deadline
+                    )
+                    redirect_body = body
+            response._content = body
+
+        with self._get_response(
             url,
             stream=True,
             timeout=timeout,
             allow_redirects=allow_redirects,
             deadline=deadline,
+            response_hook=handle_redirect,
         ) as r:
             r.raise_for_status()
 
+            if redirect_body is not None:
+                return redirect_body
             return _read_response_bytes(r, max_bytes, request_budget, deadline)
 
     @_async_retry

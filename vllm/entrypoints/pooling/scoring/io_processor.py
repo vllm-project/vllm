@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections.abc import Sequence
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Any, TypeAlias, cast
 
 import torch.nn.functional as F
@@ -31,7 +31,7 @@ from vllm.transformers_utils.config import (
     get_sentence_transformers_chat_template_kwargs,
 )
 
-from ..base.io_processor import PoolingIOProcessor
+from ..base.io_processor import PoolingIOProcessor, PreparedRequests
 from ..pooling.protocol import PoolingCompletionRequest
 from ..types import (
     AnyOfflineInputsContext,
@@ -267,9 +267,7 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
     #######################################
     # online APIs
 
-    async def prepare_requests(
-        self, ctx: PoolingServeContext
-    ) -> Sequence[AnyRenderParam]:
+    def prepare_requests(self, ctx: PoolingServeContext) -> PreparedRequests:
         request = ctx.request
         scoring_data = self.valid_inputs_online(request)
 
@@ -281,6 +279,12 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
                 scoring_data, max_tokens_per_query, max_tokens_per_doc
             )
 
+        return partial(self._resolve_requests, ctx, scoring_data)
+
+    async def _resolve_requests(
+        self, ctx: PoolingServeContext, scoring_data: ScoringData
+    ) -> Sequence[AnyRenderParam]:
+        request = ctx.request
         media_io_kwargs = merge_media_io_kwargs(
             getattr(self.model_config.multimodal_config, "media_io_kwargs", None),
             (ctx.prompt_extras or {}).get("media_io_kwargs"),
@@ -811,21 +815,21 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         model_config = self.model_config
         tokenizer = self.tokenizer
 
-        chat_template_kwargs = self.renderer.resolve_chat_params(
-            ChatParams(),
+        chat_params = self.renderer.resolve_chat_params(
+            ChatParams(
+                chat_template_content_format=chat_template_content_format or "auto",
+                chat_template_kwargs=chat_template_kwargs or {},
+            ),
             template_config=self.chat_template_config,
-            template_kwargs=chat_template_kwargs,
-        ).chat_template_kwargs
+        )
+        chat_template_kwargs = chat_params.chat_template_kwargs
         if chat_template is None and self.saved_chat_template is not None:
             chat_template = self.saved_chat_template
             chat_template_kwargs = merge_kwargs(
                 self.saved_chat_template_kwargs, chat_template_kwargs
             )
 
-        given_format = (
-            chat_template_content_format
-            or self.chat_template_config.chat_template_content_format
-        )
+        given_format = chat_params.chat_template_content_format
         content_format: ChatTemplateContentFormat = "string"
         if chat_template is not None:
             content_format = (
@@ -1062,9 +1066,7 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
     name = "jina-reranking-scoring"
     pooling_task: PoolingTask = "token_embed"
 
-    async def prepare_requests(
-        self, ctx: PoolingServeContext
-    ) -> Sequence[AnyRenderParam]:
+    def prepare_requests(self, ctx: PoolingServeContext) -> Sequence[AnyRenderParam]:
         request = ctx.request
         ctx.n_queries = 1
 
@@ -1082,10 +1084,15 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
         queries = self.ensure_str(scoring_data.data_1)
         docs = self.ensure_str(scoring_data.data_2)
 
-        chat_template_kwargs = request.chat_template_kwargs
-        instruction = (
-            chat_template_kwargs.get("instruction") if chat_template_kwargs else None
-        )
+        # `instruction` is free text, so a literal "auto" from the request must
+        # not fall back to the server default as `merge_kwargs` would do.
+        request_kwargs = request.chat_template_kwargs or {}
+        if "instruction" in request_kwargs:
+            instruction = request_kwargs["instruction"]
+        else:
+            instruction = self.renderer.resolve_chat_params(
+                ChatParams(), template_config=self.chat_template_config
+            ).chat_template_kwargs.get("instruction")
 
         if len(queries) == 1:
             prompts = [

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Executor
-from typing import cast
+from typing import TypeAlias, cast
 
 from vllm import PoolingParams, PoolingRequestOutput
 from vllm.config import VllmConfig
@@ -20,6 +20,7 @@ from vllm.renderers.hf import resolve_chat_template
 from vllm.renderers.inputs.preprocess import (
     DictPrompt,
     EncoderDecoderDictPrompt,
+    lora_request_to_seq,
     parse_model_prompt,
     prompt_to_seq,
 )
@@ -42,6 +43,10 @@ from ..types import (
 )
 
 logger = init_logger(__name__)
+
+PreparedRequests: TypeAlias = (
+    Sequence[AnyRenderParam] | Callable[[], Awaitable[Sequence[AnyRenderParam]]]
+)
 
 
 class PoolingIOProcessor:
@@ -76,9 +81,8 @@ class PoolingIOProcessor:
     def create_pooling_params(self, request):
         return request.to_pooling_params()
 
-    async def prepare_requests(
-        self, ctx: PoolingServeContext
-    ) -> Sequence[AnyRenderParam]:
+    def prepare_requests(self, ctx: PoolingServeContext) -> PreparedRequests:
+        """Return render inputs or defer async media resolution to the event loop."""
         return self.get_request_factory_online(ctx)
 
     def get_request_factory_online(
@@ -315,11 +319,7 @@ class PoolingIOProcessor:
             template_config=config,
         )
         renderer.validate_request_chat_template_kwargs(chat_params.chat_template_kwargs)
-        return renderer.resolve_chat_params(
-            chat_params,
-            template_config=config,
-            template_kwargs={"tokenize": renderer.is_mistral_tokenizer},
-        )
+        return renderer.resolve_chat_params(chat_params, template_config=config)
 
     @staticmethod
     def _copy_prompt_for_render(prompt: DictPrompt) -> DictPrompt:
@@ -356,16 +356,7 @@ class PoolingIOProcessor:
         lora_request: LoRARequest | None | Sequence[LoRARequest | None],
         num_requests: int,
     ) -> Sequence[LoRARequest | None]:
-        if isinstance(lora_request, Sequence):
-            if len(lora_request) != num_requests:
-                raise VLLMValidationError(
-                    f"The lengths of prompts ({num_requests}) "
-                    f"and lora_request ({len(lora_request)}) must be the same."
-                )
-
-            return lora_request
-
-        return [lora_request] * num_requests
+        return lora_request_to_seq(lora_request, num_requests)
 
     def _priority_to_seq(
         self,

@@ -21,7 +21,11 @@ MODEL_NAME = "vidore/colpali-v1.3-hf"
 
 @pytest.fixture(scope="module")
 def server():
-    with RemoteOpenAIServer(MODEL_NAME, []) as remote_server:
+    with RemoteOpenAIServer(
+        MODEL_NAME,
+        [],
+        env_dict={"VLLM_MEDIA_LOADING_THREAD_COUNT": "2", "VLLM_MEDIA_CACHE": ""},
+    ) as remote_server:
         yield remote_server
 
 
@@ -31,15 +35,14 @@ async def test_health_during_scoring_image_fetch(
     server: RemoteOpenAIServer, route: str
 ):
     image = pybase64.b64decode(make_base64_image().split(",", 1)[1])
-    health_status = None
+    health_statuses: list[int] = []
     both_fetches = asyncio.Barrier(2)
 
     async def serve_image(request: web.Request) -> web.Response:
-        nonlocal health_status
         # Both fetches must start before either can finish.
         await asyncio.wait_for(both_fetches.wait(), timeout=3)
         async with client.get(server.url_for("health")) as health:
-            health_status = health.status
+            health_statuses.append(health.status)
         return web.Response(body=image, content_type="image/png")
 
     app = web.Application()
@@ -57,7 +60,7 @@ async def test_health_during_scoring_image_fetch(
         ) as response:
             response.raise_for_status()
             body = await response.json()
-    assert health_status == 200
+    assert health_statuses == [200, 200]
     assert len(body["data" if route == "score" else "results"]) == len(
         inputs["documents"]
     )

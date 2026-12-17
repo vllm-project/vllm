@@ -30,6 +30,8 @@ from vllm.connections import (
     MediaRequestDownloadBudget,
     MediaRequestDownloadSizeExceededError,
     _is_retryable,
+    check_media_fetch_cancelled,
+    extract_http_status_code,
     global_http_connection,
 )
 from vllm.exceptions import VLLMUnprocessableEntityError, VLLMValidationError
@@ -88,10 +90,6 @@ def _is_local_resource_error(exc: BaseException) -> bool:
 
 def _unreachable_reason(exc: Exception) -> str:
     """Describe an unreachable media host without echoing hosts or addresses."""
-    if isinstance(exc, aiohttp.ClientResponseError):
-        return f"HTTP {exc.status} error"
-    if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
-        return f"HTTP {exc.response.status_code} error"
     if isinstance(
         exc,
         (
@@ -110,8 +108,8 @@ def _wrap_media_fetch_error(
 ) -> VLLMUnprocessableEntityError | Exception:
     """Convert media fetch exceptions to VLLMUnprocessableEntityError.
 
-    Invalid media URLs (4xx responses except 408/429 and malformed URLs) and
-    exceeded media fetch deadlines produce a 422 Unprocessable Entity error.
+    HTTP error responses (4xx/5xx), malformed URLs, and exceeded media fetch
+    deadlines or size limits produce a 422 Unprocessable Entity error.
 
     Transient errors (5xx, DNS failures, connection errors, socket timeouts)
     are retried inside `HTTPConnection.get_bytes`/`async_get_bytes`. When
@@ -120,14 +118,21 @@ def _wrap_media_fetch_error(
     reached. Local resource exhaustion (e.g. EMFILE) is returned as-is.
 
     Returns:
-        VLLMUnprocessableEntityError for invalid URLs, exceeded deadlines and
-            transient errors whose retries are exhausted
-        Original exception for 408/429, local resource exhaustion, or other
-            exceptions
+        VLLMUnprocessableEntityError for HTTP error responses, invalid URLs,
+            exceeded deadlines/size limits, and transient errors whose retries
+            are exhausted
+        Original exception for local resource exhaustion or other exceptions
 
     """
     if isinstance(exc, VLLMValidationError):
         return exc
+
+    if (status_code := extract_http_status_code(exc)) is not None:
+        return VLLMUnprocessableEntityError(
+            f"Failed to fetch media from URL: HTTP {status_code} error",
+            parameter=request_field,
+            value=url,
+        )
 
     if _is_retryable(exc) and not _is_local_resource_error(exc):
         return VLLMUnprocessableEntityError(
@@ -135,30 +140,6 @@ def _wrap_media_fetch_error(
             parameter=request_field,
             value=url,
         )
-
-    if isinstance(exc, aiohttp.ClientResponseError):
-        if exc.status in (408, 429):
-            return exc
-        if exc.status < 500:
-            return VLLMUnprocessableEntityError(
-                f"Failed to fetch media from URL: HTTP {exc.status} error",
-                parameter="image_url",
-                value=url,
-            )
-        return exc
-
-    if isinstance(exc, requests.exceptions.HTTPError):
-        if exc.response is not None:
-            status_code = exc.response.status_code
-            if status_code in (408, 429):
-                return exc
-            if status_code < 500:
-                return VLLMUnprocessableEntityError(
-                    f"Failed to fetch media from URL: HTTP {status_code} error",
-                    parameter="image_url",
-                    value=url,
-                )
-        return exc
 
     if isinstance(exc, requests.exceptions.InvalidURL):
         return VLLMUnprocessableEntityError(
@@ -459,6 +440,7 @@ class MediaConnector:
 
             cached = self._get_cached_bytes(url)
             if cached is not None:
+                check_media_fetch_cancelled()
                 return media_io.load_bytes(cached)
 
             connection = self.connection
@@ -494,7 +476,9 @@ class MediaConnector:
                     raise wrapped from e
                 raise
 
+            check_media_fetch_cancelled()
             self._put_cached_bytes(url, data)
+            check_media_fetch_cancelled()
             return media_io.load_bytes(data)
 
         if url_spec.scheme == "file":
