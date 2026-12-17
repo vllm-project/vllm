@@ -8113,6 +8113,51 @@ def test_mamba_newer_prompt_checkpoint_replaces_retained_hit(detached):
     assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
 
 
+@pytest.mark.parametrize("detached", [False, True])
+def test_mamba_admission_reserves_retained_checkpoint(detached):
+    """A request admitted with `full_sequence_must_fit` finishes its prefill in
+    the pool it was admitted to, although its retained checkpoint stays pinned
+    after its table slot is retired, until a newer one is cached."""
+    prompt0 = [i for i in range(3) for _ in range(_CKPT_BLOCK)] + [3] * 4  # 52
+    prompt1 = prompt0 + [i for i in range(4, 7) for _ in range(_CKPT_BLOCK)]  # 100
+
+    def admit(num_blocks: int) -> tuple[KVCacheManager, Request] | None:
+        manager = _make_checkpoint_manager(detached, num_blocks=num_blocks)
+        req0 = make_request("0", prompt0, _CKPT_BLOCK, sha256)
+        for end in (52,) if detached else (48, 52):
+            manager.new_step_starts()
+            num_new = end - req0.num_computed_tokens
+            if manager.allocate_slots(req0, num_new) is None:
+                return None
+            _, retained = manager.take_mamba_prefill_checkpoints()
+            manager.block_pool.free_blocks(retained)
+            req0.num_computed_tokens = end
+        req0.status = RequestStatus.FINISHED_STOPPED
+        manager.free(req0)
+        req1 = make_request("1", prompt1, _CKPT_BLOCK, sha256)
+        computed, num_hit, _ = manager.get_computed_blocks(req1)
+        assert num_hit == 48
+        manager.new_step_starts()
+        if (
+            manager.allocate_slots(
+                req1, 64 - num_hit, num_hit, computed, full_sequence_must_fit=True
+            )
+            is None
+        ):
+            return None
+        _, retained = manager.take_mamba_prefill_checkpoints()
+        manager.block_pool.free_blocks(retained)
+        req1.num_computed_tokens = 64
+        return manager, req1
+
+    # The smallest pool that admits the request.
+    admitted = next(a for a in (admit(n) for n in range(8, 64)) if a is not None)
+    manager, req1 = admitted
+    assert all(block is not None for block in _retained(manager, "1"))
+    for end in (80, 100):
+        _ckpt_step(manager, req1, end)
+
+
 def test_mamba_external_restored_checkpoint_is_retained_once_cached():
     """A block-aligned recurrent state restored from an external KV cache is
     retained once its cache entry becomes valid (the load has finished), not

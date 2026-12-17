@@ -2441,10 +2441,23 @@ class MambaManager(SingleTypeKVCacheManager):
                 num_prompt_tokens,
                 retention_interval,
             )
+            # A retained prompt checkpoint keeps its block after its table slot
+            # is retired, until a newer checkpoint is allocated and drained. Over
+            # the rest of the prefill one block more than the table and the
+            # pending checkpoint can be held, so admission reserves it, as
+            # max_allocated_blocks_per_request does.
+            retained_checkpoint_hold = int(
+                apply_admission_cap
+                and self.enable_caching
+                and self._is_prefill_chunk(
+                    total_computed_tokens, num_tokens, prefill_end, num_prompt_tokens
+                )
+            )
             num_new_blocks = (
                 num_table_new_blocks
                 + int(has_partial_hit)
                 + int(checkpoint_position > 0)
+                + retained_checkpoint_hold
             )
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
                 new_computed_blocks
