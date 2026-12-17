@@ -55,6 +55,7 @@ from vllm.config import (
     LoRAConfig,
     MambaConfig,
     ModelConfig,
+    ModelShareConfig,
     MultiModalConfig,
     ObservabilityConfig,
     OffloadConfig,
@@ -875,6 +876,11 @@ class EngineArgs:
 
     watchdog_config: WatchdogConfig = get_field(VllmConfig, "watchdog_config")
 
+    model_share_config: ModelShareConfig | None = get_field(
+        VllmConfig,
+        "model_share_config",
+    )
+
     weight_transfer_config: WeightTransferConfig | None = get_field(
         VllmConfig,
         "weight_transfer_config",
@@ -922,6 +928,8 @@ class EngineArgs:
             self.weight_transfer_config = WeightTransferConfig(
                 **self.weight_transfer_config
             )
+        if isinstance(self.model_share_config, dict):
+            self.model_share_config = ModelShareConfig(**self.model_share_config)
         if isinstance(self.fault_tolerance_config, dict):
             if not self.enable_fault_tolerance:
                 logger.warning(
@@ -1994,6 +2002,9 @@ class EngineArgs:
         )
         vllm_group.add_argument("--performance-mode", **vllm_kwargs["performance_mode"])
         vllm_group.add_argument(
+            "--model-share-config", **vllm_kwargs["model_share_config"]
+        )
+        vllm_group.add_argument(
             "--weight-transfer-config", **vllm_kwargs["weight_transfer_config"]
         )
 
@@ -2062,6 +2073,19 @@ class EngineArgs:
         return engine_args
 
     def create_model_config(self) -> ModelConfig:
+        from vllm.config.quantization import QuantizationConfigArgs
+
+        quantization_config = self.quantization_config
+        if (
+            isinstance(quantization_config, QuantizationConfigArgs)
+            and quantization_config.draft_lm_head is not None
+        ):
+            # A drafter setting: `create_speculative_config` passes it on.
+            quantization_config = dataclasses.replace(
+                quantization_config, draft_lm_head=None
+            )
+            if quantization_config == QuantizationConfigArgs():
+                quantization_config = None
         if not envs.VLLM_ENABLE_V1_MULTIPROCESSING:
             logger.warning(
                 "The global random seed is set to %d. Since "
@@ -2092,7 +2116,7 @@ class EngineArgs:
             tokenizer_revision=self.tokenizer_revision,
             max_model_len=self.max_model_len,
             quantization=self.quantization,
-            quantization_config=self.quantization_config,
+            quantization_config=quantization_config,
             allow_deprecated_quantization=self.allow_deprecated_quantization,
             enforce_eager=self.enforce_eager,
             return_sampling_mask=self.return_sampling_mask,
@@ -2208,12 +2232,25 @@ class EngineArgs:
                 )
             self.speculative_config[key] = value
 
+        draft_lm_head = getattr(self.quantization_config, "draft_lm_head", None)
         if self.speculative_config is None:
+            if draft_lm_head is not None:
+                raise ValueError(
+                    "quantization_config.draft_lm_head requires --speculative-config"
+                )
             return None
 
         self.speculative_config = {
             k.replace("-", "_"): v for k, v in self.speculative_config.items()
         }
+        if draft_lm_head is not None:
+            key = "draft_lm_head_quantization"
+            if self.speculative_config.get(key) not in (None, draft_lm_head):
+                raise ValueError(
+                    "quantization_config.draft_lm_head and "
+                    f"--speculative-config['{key}'] are mutually exclusive"
+                )
+            self.speculative_config[key] = draft_lm_head
 
         # Note(Shangming): These parameters are not obtained from the cli arg
         # '--speculative-config' and must be passed in when creating the engine
@@ -3012,6 +3049,7 @@ class EngineArgs:
             additional_config=self.additional_config,
             optimization_level=self.optimization_level,
             performance_mode=self.performance_mode,
+            model_share_config=self.model_share_config,
             weight_transfer_config=self.weight_transfer_config,
             watchdog_config=self.watchdog_config,
             shutdown_timeout=self.shutdown_timeout,

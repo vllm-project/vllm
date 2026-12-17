@@ -522,6 +522,9 @@ class LoRAModelManager:
             existing_wrapper = wrapped_by_id.get(id(module))
             if existing_wrapper is not None and "lm_head" not in module_name:
                 parent = self.model.get_submodule(_parent_module(module_name))
+                # The alias's holder may be wrapped itself, e.g. a MoERunner.
+                if isinstance(parent, BaseLayerWithLoRA):
+                    parent = parent.base_layer
                 setattr(parent, module_name.rpartition(".")[-1], existing_wrapper)
                 continue
 
@@ -690,19 +693,14 @@ class LoRAModelManager:
     ) -> LoRAModel:
         """Create zero-initialized LoRAModel for warmup."""
         model = LoRAModel(lora_id, rank, {})
-        for module_name, module in self.model.named_modules():
-            if (
-                not is_supported_lora_module(
-                    module_name,
-                    module,
-                    self.supported_lora_modules,
-                )
-                or not isinstance(module, BaseLayerWithLoRA)
-                or (
-                    not isinstance(module, FusedMoEWithLoRA)
-                    and not self._match_target_modules(module_name)
-                )
-                or self._get_punica_wrapper(module_name) is None
+        # Not named_modules(): the lm_head wrapper is registered as `lm_head`
+        # but mounted at `logits_processor`.
+        for module_name, module in self.modules.items():
+            if not is_supported_lora_module(
+                module_name, module, self.supported_lora_modules
+            ) or (
+                not isinstance(module, FusedMoEWithLoRA)
+                and not self._match_target_modules(module_name)
             ):
                 continue
             parts = module_name.split(".")
