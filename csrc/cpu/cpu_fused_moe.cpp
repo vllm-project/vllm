@@ -88,13 +88,20 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
   using scalar_vec_t = typename cpu_utils::VecTypeTrait<scalar_t>::vec_t;
   constexpr int32_t gemm_n_tile_size = gemm_t::NSize;
   constexpr int32_t gemm_m_tile_size = gemm_t::MaxMSize;
-  constexpr int32_t min_w13_n_tile_size = 2 * gemm_n_tile_size;
   constexpr bool pack_a = gemm_t::PackA;
   static_assert(gemm_n_tile_size % 16 == 0);
 
+  // Gated acts read [gate | up] halves of each w13 tile; non-gated acts read
+  // the whole tile.
+  const bool is_gated = cpu_fused_moe_utils::is_gated_act(act_type);
+  const int32_t min_w13_n_tile_size =
+      is_gated ? 2 * gemm_n_tile_size : gemm_n_tile_size;
+  const int32_t act_output_size =
+      is_gated ? output_size_13 / 2 : output_size_13;
+
   TORCH_CHECK_EQ(output_size_13 % min_w13_n_tile_size, 0);
   TORCH_CHECK_EQ(output_size_2 % gemm_n_tile_size, 0);
-  TORCH_CHECK_EQ(output_size_13 / 2, input_size_2);
+  TORCH_CHECK_EQ(act_output_size, input_size_2);
 
   const int32_t thread_num = cpu_utils::get_max_threads();
 
@@ -109,8 +116,8 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
         (gemm_m_tile_size * sizeof(float) + input_size_13 * sizeof(scalar_t));
     const int32_t n_size_thread_limit =
         output_size_13 / std::max(1, thread_num / topk_num);
-    const int32_t n_size = cpu_utils::round_down<min_w13_n_tile_size>(
-        std::min(n_size_cache_limit, n_size_thread_limit));
+    const int32_t n_size = std::min(n_size_cache_limit, n_size_thread_limit) /
+                           min_w13_n_tile_size * min_w13_n_tile_size;
     return std::max(n_size, min_w13_n_tile_size);
   }();
 
@@ -168,7 +175,7 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
 
   const int64_t w13_gemm_output_buffer_size =
       cpu_utils::round_up<64>(static_cast<int64_t>(token_num) * topk_num *
-                              (output_size_13 / 2) * sizeof(scalar_t));
+                              act_output_size * sizeof(scalar_t));
   const int64_t w13_gemm_output_buffer_offset = common_buffer_offset;
   common_buffer_offset += w13_gemm_output_buffer_size;
 
@@ -295,25 +302,29 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
             cu_token_num_per_group_buffer[curr_expert_id];
         scalar_t* __restrict__ curr_w13_gemm_output_buffer =
             w13_gemm_output_buffer +
-            cu_token_num_per_group_buffer[curr_expert_id] *
-                (output_size_13 / 2) +
-            curr_output_group_id * w13_n_tile_size / 2;
+            cu_token_num_per_group_buffer[curr_expert_id] * act_output_size +
+            curr_output_group_id * w13_n_tile_size / (is_gated ? 2 : 1);
 
         w_t* __restrict__ w13_weight_ptr_0 = nullptr;
         w_t* __restrict__ w13_weight_ptr_1 = nullptr;
         w_t* __restrict__ w13_bias_ptr_0 = nullptr;
         w_t* __restrict__ w13_bias_ptr_1 = nullptr;
-        if (act_type == FusedMOEAct::SwigluOAIAndMul) {
-          // For SwigluOAIAndMul, up and down weights are interleaved
+        if (act_type == FusedMOEAct::SwigluOAIAndMul || !is_gated) {
+          // A tile covers contiguous w13 rows: interleaved gate/up for
+          // SwigluOAIAndMul, plain up rows for non-gated acts
           w13_weight_ptr_0 =
               w13 + curr_expert_id * input_size_13 * output_size_13 +
               curr_output_group_id * w13_n_tile_size * input_size_13;
-          w13_weight_ptr_1 =
-              w13_weight_ptr_0 + actual_n_tile_size / 2 * input_size_13;
           if (w13_bias != nullptr) {
             w13_bias_ptr_0 = w13_bias + curr_expert_id * output_size_13 +
                              curr_output_group_id * w13_n_tile_size;
-            w13_bias_ptr_1 = w13_bias_ptr_0 + actual_n_tile_size / 2;
+          }
+          if (is_gated) {
+            w13_weight_ptr_1 =
+                w13_weight_ptr_0 + actual_n_tile_size / 2 * input_size_13;
+            if (w13_bias != nullptr) {
+              w13_bias_ptr_1 = w13_bias_ptr_0 + actual_n_tile_size / 2;
+            }
           }
         } else {
           w13_weight_ptr_0 =
@@ -399,34 +410,36 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
                 w13_bias_ptr_0_iter += gemm_n_tile_size;
               }
 
-              gemm.gemm(curr_w13_gemm_input_buffer, w13_weight_ptr_1_iter,
-                        w13_output_buffer_1_iter, actual_token_num,
-                        input_size_13, input_size_13, w13_n_group_stride,
-                        actual_n_tile_size, false);
+              if (is_gated) {
+                gemm.gemm(curr_w13_gemm_input_buffer, w13_weight_ptr_1_iter,
+                          w13_output_buffer_1_iter, actual_token_num,
+                          input_size_13, input_size_13, w13_n_group_stride,
+                          actual_n_tile_size, false);
 
-              if (w13_bias != nullptr) {
-                cpu_micro_gemm::add_bias_epilogue<gemm_n_tile_size>(
-                    w13_output_buffer_1_iter, w13_output_buffer_1_iter,
-                    w13_bias_ptr_1_iter, actual_token_num, actual_n_tile_size,
-                    actual_n_tile_size);
-                w13_bias_ptr_1_iter += gemm_n_tile_size;
+                if (w13_bias != nullptr) {
+                  cpu_micro_gemm::add_bias_epilogue<gemm_n_tile_size>(
+                      w13_output_buffer_1_iter, w13_output_buffer_1_iter,
+                      w13_bias_ptr_1_iter, actual_token_num, actual_n_tile_size,
+                      actual_n_tile_size);
+                  w13_bias_ptr_1_iter += gemm_n_tile_size;
+                }
+
+                w13_weight_ptr_1_iter += w13_n_tile_stride;
+                w13_output_buffer_1_iter += gemm_n_tile_size;
               }
 
               // update
               w13_weight_ptr_0_iter += w13_n_tile_stride;
-              w13_weight_ptr_1_iter += w13_n_tile_stride;
               w13_output_buffer_0_iter += gemm_n_tile_size;
-              w13_output_buffer_1_iter += gemm_n_tile_size;
             }
 
             apply_gated_act(act_type, w13_output_buffer,
                             curr_w13_gemm_output_buffer, actual_token_num,
                             actual_n_tile_size, actual_n_tile_size,
-                            output_size_13 / 2);
+                            act_output_size);
 
             // update
-            curr_w13_gemm_output_buffer +=
-                gemm_m_tile_size * (output_size_13 / 2);
+            curr_w13_gemm_output_buffer += gemm_m_tile_size * act_output_size;
           }
         }
       }

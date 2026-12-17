@@ -522,6 +522,9 @@ class RequestOffloadState:
     group_states: tuple[RequestGroupState, ...] = field(init=False)
     # upper bound on tokens to load for this request; None means no cap
     max_load_tokens: int | None = None
+    # Scheduler cap from the last get_num_new_matched_tokens() call. The
+    # off-step re-run reuses it so it scans the same range as the poll.
+    last_max_num_new_tokens: int | None = None
     # upper bound on tokens to offload for this request; None means no cap
     max_offload_tokens: int | None = None
     # number of hits in the GPU cache
@@ -610,27 +613,31 @@ class RequestOffloadState:
     def freeze_context(self) -> None:
         self.finished_context = self.make_req_context()
 
-    def load_plan_inputs(
-        self, num_computed_tokens: int, max_num_new_tokens: int | None
-    ) -> LoadPlanInputs:
+    def load_plan_inputs(self, max_num_new_tokens: int | None) -> LoadPlanInputs:
         hashes = self.req.block_hashes
         return LoadPlanInputs(
-            num_computed_tokens=num_computed_tokens,
+            num_computed_tokens=self.num_locally_computed_tokens,
             max_num_new_tokens=max_num_new_tokens,
             max_load_tokens=self.max_load_tokens,
             num_block_hashes=len(hashes),
             last_block_hash=hashes[-1] if hashes else None,
         )
 
-    def make_req_context(self) -> ReqContext:
+    def make_req_context(
+        self, load_tier_filter: TierFilter | None = None
+    ) -> ReqContext:
+        """Build the request's context; `load_tier_filter`, if given, replaces
+        the request's own for this call."""
         if self.finished_context is not None:
             return self.finished_context
+        if load_tier_filter is None:
+            load_tier_filter = self.load_tier_filter
         return _VllmReqContext(
             req_id=self.req.request_id,
             kv_transfer_params=self.req.kv_transfer_params,
             kv_hints=self.req.kv_hints,
             session_id=self.req.session_id,
-            load_tier_filter=self.load_tier_filter,
+            load_tier_filter=load_tier_filter,
             num_computed_tokens=self.req.num_computed_tokens,
             num_in_flight_tokens=self.req.num_in_flight_tokens,
             num_prompt_tokens=self.req.num_prompt_tokens,
