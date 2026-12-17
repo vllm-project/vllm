@@ -43,6 +43,7 @@ from .ec_events import ECEventsConfig
 from .ec_manager_config import EncoderCacheManagerConfig
 from .ec_transfer import ECTransferConfig
 from .engram import EngramConfig, model_has_engram_layers
+from .fault_tolerance import warn_ft_config_conflicts
 from .kernel import NATIVE_MEGA_MOE_BACKENDS, PASSTHROUGH_ALL2ALL_BACKEND, KernelConfig
 from .kv_events import KVEventsConfig
 from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
@@ -1451,12 +1452,13 @@ class VllmConfig:
     def _verify_direct_reload_compat(self) -> None:
         """Reject configurations that direct weight reload cannot support."""
         transfer = self.weight_transfer_config
-        needs_direct = transfer is not None and transfer.backend == "sharded_rdt"
+        backend = transfer.backend if transfer is not None else None
+        needs_direct = backend in ("sharded_rdt", "sharded_nixl")
         mode = envs.VLLM_RELOAD_MODE
         if needs_direct and mode == "layerwise":
             raise ValueError(
-                "The sharded_rdt weight-transfer backend requires direct reload "
-                "(VLLM_RELOAD_MODE=auto or direct)."
+                f"The {backend} weight-transfer backend requires direct "
+                "reload (VLLM_RELOAD_MODE=auto or direct)."
             )
         # imported only when needed: it loads the model loaders
         if mode != "direct" and not needs_direct:
@@ -1470,7 +1472,7 @@ class VllmConfig:
             reason = "LoRA"  # `auto` reloads LoRA models layerwise
         if reason and needs_direct:
             raise ValueError(
-                "The sharded_rdt weight-transfer backend requires direct "
+                f"The {backend} weight-transfer backend requires direct "
                 f"reload, which does not support {reason}."
             )
         if reason:
@@ -2054,6 +2056,8 @@ class VllmConfig:
                 "fault tolerance is enabled.",
             )
             self.parallel_config.disable_nccl_for_dp_synchronization = True
+
+        warn_ft_config_conflicts(self.parallel_config)
 
         if (
             self.observability_config.per_request_spec_decode_metrics != "none"

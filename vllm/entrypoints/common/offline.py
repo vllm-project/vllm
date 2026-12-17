@@ -28,6 +28,7 @@ from vllm.renderers.chat_utils import (
 )
 from vllm.renderers.inputs.preprocess import (
     conversation_to_seq,
+    lora_request_to_seq,
     parse_model_prompt,
     prompt_to_seq,
 )
@@ -281,16 +282,7 @@ class OfflineInferenceMixin:
         lora_request: LoRARequest | None | Sequence[LoRARequest | None],
         num_requests: int,
     ) -> Sequence[LoRARequest | None]:
-        if isinstance(lora_request, Sequence):
-            if len(lora_request) != num_requests:
-                raise VLLMValidationError(
-                    f"The lengths of prompts ({num_requests}) "
-                    f"and lora_request ({len(lora_request)}) must be the same."
-                )
-
-            return lora_request
-
-        return [lora_request] * num_requests
+        return lora_request_to_seq(lora_request, num_requests)
 
     def _priority_to_seq(
         self,
