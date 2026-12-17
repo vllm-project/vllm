@@ -292,9 +292,22 @@ def test_hisparse_submits_layer_mirror_at_replayed_attention_boundary(
     monkeypatch.setattr(
         hisparse_runtime_module, "dbo_current_ubatch_context", lambda: ubatch
     )
-    handle = object.__new__(hisparse_runtime_module.HiSparseCacheHandle)
-    handle._forward = hisparse_runtime_module._UBatchLocal(
-        HiSparseForwardState.for_caller
+    handle = hisparse_runtime_module.HiSparseCacheHandle(
+        SimpleNamespace(
+            is_group_leader=True,
+            eager_host_mirror=False,
+            begin_forward=MagicMock(),
+            max_swap_rows=4,
+        )
+    )
+    handle.prepare_group_for_batch(
+        SimpleNamespace(
+            num_actual_tokens=4,
+            num_decode_tokens=4,
+            num_reqs=2,
+            max_query_len=2,
+            req_id_per_token=torch.arange(4) // 2,
+        )
     )
     handle.submit_layer_mirror = MagicMock()
     monkeypatch.setattr(

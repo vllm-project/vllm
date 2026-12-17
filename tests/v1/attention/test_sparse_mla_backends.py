@@ -2045,8 +2045,7 @@ class _StubHiSparseCacheHandle(HiSparseCacheHandle):
             name: attrs.pop(name)
             for name in HiSparseForwardState.__dataclass_fields__.keys() & attrs.keys()
         }
-        self._forward = hisparse_runtime._UBatchLocal(HiSparseForwardState)
-        self._forward.set(HiSparseForwardState(**forward))
+        self._forwards = {None: HiSparseForwardState(**forward)}
         for name, value in attrs.items():
             setattr(self, name, value)
 
@@ -3373,7 +3372,15 @@ def test_hisparse_microbatches_resolve_their_own_requests(monkeypatch):
         monkeypatch.setitem(
             ubatching._THREAD_ID_TO_CONTEXT, threading.get_ident(), ubatch_id
         )
-        runtime.begin_forward()
+        cache.prepare_group_for_batch(
+            SimpleNamespace(
+                num_actual_tokens=1,
+                num_decode_tokens=1,
+                num_reqs=1,
+                max_query_len=1,
+                req_id_per_token=torch.zeros(1, dtype=torch.int32, device=device),
+            )
+        )
         result = cache.resolve_residency(
             req_id_per_token=torch.zeros(1, dtype=torch.int32, device=device),
             block_table=block_table,
@@ -3919,10 +3926,10 @@ def test_hisparse_speculative_prefetch_preserves_current_device_kv(use_graph):
             block_size=block_size,
             num_valid_rows=valid_rows,
         )
-        assert follower.runtime._swap.get().staged
+        assert follower.runtime._swap_staged[None]
         assert (
-            follower.runtime._ready_events.get()
-            is not leader.runtime._ready_events.get()
+            follower.runtime._layer_ready_events[None]
+            is not leader.runtime._layer_ready_events[None]
         )
         # The follower produces its current KV after the leader starts prefetch.
         assert follower.view is not None
@@ -3956,7 +3963,7 @@ def test_hisparse_speculative_prefetch_preserves_current_device_kv(use_graph):
         )
         torch.testing.assert_close(selected[physical[:, 2].to(torch.long)], current)
         assert torch.all(physical[:, 3] == -1)
-    assert not follower.runtime._swap.get().staged
+    assert not follower.runtime._swap_staged[None]
     metadata.num_decode_tokens = 2
     leader.prepare_group_for_batch(metadata)
     assert all(not cache.forward.prefetch_decode_group for cache in caches)
@@ -4156,7 +4163,7 @@ def test_hisparse_kv_update_writes_device_cache():
     slots = torch.tensor([3, 7, -1], dtype=torch.int64, device=device)
     kv_c = torch.randn(8, row_width - 2, device=device)
     k_pe = torch.randn(8, 1, 2, device=device)
-    cache_handle._forward.set(HiSparseForwardState(num_actual_tokens=slots.numel()))
+    cache_handle._forwards[None] = HiSparseForwardState(num_actual_tokens=slots.numel())
     attention_cache = torch.zeros_like(cache_handle.view.cache)
     impl = object.__new__(FlashMLASparseImpl)
     layer = SimpleNamespace(
@@ -4370,8 +4377,8 @@ def test_hisparse_newest_write_and_recycled_slot_invalidation():
     kv_c = torch.randn(3, row_width - 2, device=device)
     k_pe = torch.randn(3, 1, 2, device=device)
     cache_handle.runtime.bind_host_cache(kv_pool)
-    cache_handle._forward.set(
-        HiSparseForwardState(num_actual_tokens=slot_mapping.numel())
+    cache_handle._forwards[None] = HiSparseForwardState(
+        num_actual_tokens=slot_mapping.numel()
     )
     ops.concat_and_cache_mla(
         kv_c[:1],
@@ -5468,7 +5475,7 @@ def test_hisparse_mixed_single_token_batch_is_not_decode_only():
             eager_host_mirror=True,
             max_swap_rows=4,
         ),
-        _forward=hisparse_runtime._UBatchLocal(HiSparseForwardState),
+        _forwards={},
     )
     metadata = SimpleNamespace(
         num_decode_tokens=1,
@@ -5480,7 +5487,7 @@ def test_hisparse_mixed_single_token_batch_is_not_decode_only():
 
     HiSparseCacheHandle._prepare_for_batch(cache, metadata)
 
-    assert not cache._forward.get().decode_batch
+    assert not cache._forwards[None].decode_batch
 
 
 def _fa4_impl(topk_indices_buffer, **fields):

@@ -29,7 +29,6 @@ from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.binding import get_kv_sharing_readers
 from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
 from vllm.v1.hisparse.runtime import (
-    HiSparseBatchShape,
     HiSparseCacheHandle,
     HiSparseHostPool,
     HiSparseSlotInvalidator,
@@ -158,10 +157,21 @@ def _select_written_row_mirrors(
     )
 
 
+@dataclass(frozen=True)
+class _StepShape:
+    """The attention-metadata fields a HiSparse forward is prepared from."""
+
+    num_actual_tokens: int
+    num_decode_tokens: int
+    max_query_len: int
+    num_reqs: int
+    req_id_per_token: torch.Tensor
+
+
 @functools.cache
 def _uniform_decode_step_shape(
     num_tokens: int, num_reqs: int, device: torch.device
-) -> HiSparseBatchShape:
+) -> _StepShape:
     """The shape of a whole DBO step, which has no step-wide metadata.
 
     HiSparse microbatches only uniform decode steps, so every request holds the
@@ -170,7 +180,7 @@ def _uniform_decode_step_shape(
     query_len, remainder = divmod(num_tokens, num_reqs)
     assert remainder == 0, "HiSparse microbatches only uniform decode steps."
     rows = torch.arange(num_tokens, dtype=torch.int32, device=device)
-    return HiSparseBatchShape(
+    return _StepShape(
         num_actual_tokens=num_tokens,
         num_decode_tokens=num_tokens,
         max_query_len=query_len,
