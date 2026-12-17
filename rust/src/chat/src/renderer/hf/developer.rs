@@ -131,6 +131,10 @@ impl DeveloperRole {
         let mut pending: Option<ChatContent> = None;
         for message in rest {
             match message {
+                // Its tools, if any, are listed up front. An empty turn could pass
+                // for a new user query, for which templates drop the earlier
+                // reasoning.
+                ChatMessage::Developer { content, .. } if content.is_empty() => {}
                 ChatMessage::Developer { content, .. } => match self {
                     Self::LeadingSystem => match &mut pending {
                         Some(pending) => pending.append(content.clone()),
