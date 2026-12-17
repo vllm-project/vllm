@@ -58,10 +58,10 @@ class HiSparseBackend:
     def import_event(self, device: torch.device, handle: Any) -> Any:
         raise NotImplementedError
 
-    def gather_resident_rows(
+    def gather_device_rows(
         self, source: torch.Tensor, destination: torch.Tensor, row_ids: torch.Tensor
     ) -> None:
-        """Copy resident rows into staging without changing their payload format."""
+        """Copy device rows into staging without changing their payload format."""
         rows = row_ids.to(torch.long).clamp_min(0)
         block_size = source.shape[1]
         payload = source[rows // block_size, rows % block_size]

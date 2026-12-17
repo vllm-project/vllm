@@ -62,8 +62,12 @@ from vllm.models.deepseek_v41.common.ops.query_quant import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.cpu_resource_utils import get_available_memory
+from vllm.utils.host_memory import (
+    host_error_text,
+    register_host_range,
+    unregister_host_range,
+)
 from vllm.utils.platform_utils import is_uva_available
-from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 logger = init_logger(__name__)
 
@@ -883,9 +887,10 @@ class DPSharedEngramStorage:
                 pointer = owner.ctypes.data
                 _allow_any_numa_node(pointer, num_bytes)
                 tensor = torch.from_numpy(owner)
-                result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
-                if result.value != 0:
-                    raise RuntimeError(f"cudaHostRegister failed: {result}")
+                if (err := register_host_range(pointer, num_bytes)) != 0:
+                    raise RuntimeError(
+                        f"cudaHostRegister failed: {host_error_text(err)}"
+                    )
                 finalizer = weakref.finalize(
                     owner, DPSharedEngramStorage._unregister, mapping, pointer
                 )
@@ -905,7 +910,7 @@ class DPSharedEngramStorage:
                     "Engram shared-memory initialization failed: " + failures
                 )
             assert tensor is not None
-            gpu_view = get_accelerator_view_from_cpu_tensor(tensor)
+            gpu_view = current_platform.get_accelerator_view_from_cpu_tensor(tensor)
             stack.pop_all()
             return tensor, gpu_view, file
 
@@ -926,9 +931,8 @@ class DPSharedEngramStorage:
     def _unregister(mapping: mmap.mmap, pointer: int) -> None:
         # Torch storage retains the numpy owner, including through cached UVA views.
         # Keep its mmap alive until CUDA has released the registration.
-        result = torch.cuda.cudart().cudaHostUnregister(pointer)
-        if result.value != 0:
-            logger.warning("Engram cudaHostUnregister failed: %s", result)
+        if (err := unregister_host_range(pointer)) != 0:
+            logger.warning("Engram cudaHostUnregister failed: %s", host_error_text(err))
 
     def load_weight(
         self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
@@ -992,10 +996,10 @@ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
     owner[:: mmap.PAGESIZE] = 0
     tensor = torch.from_numpy(owner)
     pointer = tensor.data_ptr()
-    result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
-    if result.value != 0:
+    if (err := register_host_range(pointer, num_bytes)) != 0:
         logger.warning(
-            "Engram cudaHostRegister failed (%s); using pinned memory.", result
+            "Engram cudaHostRegister failed: %s; using pinned memory.",
+            host_error_text(err),
         )
         return None
     # Tensor views retain owner; its finalizer retains mapping until unregister.
@@ -1270,8 +1274,10 @@ class ParallelEngramEmbedding(nn.Module):
         src = (self.weight.data_ptr(), self.weight_scale_inv.data_ptr())
         if self._view_src != src:
             self._views = (
-                get_accelerator_view_from_cpu_tensor(self.weight.data),
-                get_accelerator_view_from_cpu_tensor(self.weight_scale_inv.data),
+                current_platform.get_accelerator_view_from_cpu_tensor(self.weight.data),
+                current_platform.get_accelerator_view_from_cpu_tensor(
+                    self.weight_scale_inv.data
+                ),
             )
             self._view_src = src
         assert self._views is not None
