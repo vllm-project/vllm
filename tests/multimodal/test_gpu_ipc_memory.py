@@ -211,7 +211,7 @@ def test_reserve_mm_ipc_gpu_memory_includes_pynvvideocodec_decoder_budget(
         mm_ipc_gpu_memory_gb=0.25,
         video_backend=PYNVVIDEOCODEC_VIDEO_BACKEND,
     )
-    available_bytes = 4 * GiB_bytes
+    available_bytes = 64 * GiB_bytes
 
     assert reserve_mm_ipc_gpu_memory(available_bytes, mm_config) == (
         available_bytes - int(0.25 * GiB_bytes) - _pynvvideocodec_decoder_budget()
@@ -222,7 +222,7 @@ def test_reserve_mm_ipc_gpu_memory_uses_env_video_backend(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", PYNVVIDEOCODEC_VIDEO_BACKEND)
-    available_bytes = 4 * GiB_bytes
+    available_bytes = 64 * GiB_bytes
 
     assert reserve_mm_ipc_gpu_memory(available_bytes, _mm_config()) == (
         available_bytes - _pynvvideocodec_decoder_budget()
@@ -233,7 +233,7 @@ def test_reserve_mm_ipc_gpu_memory_scales_decoder_budget_by_api_servers(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", PYNVVIDEOCODEC_VIDEO_BACKEND)
-    available_bytes = 8 * GiB_bytes
+    available_bytes = 64 * GiB_bytes
 
     assert reserve_mm_ipc_gpu_memory(
         available_bytes,
@@ -246,7 +246,7 @@ def test_reserve_mm_ipc_gpu_memory_uses_configured_hw_decoders(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
-    available_bytes = 4 * GiB_bytes
+    available_bytes = 64 * GiB_bytes
     mm_config = _mm_config(
         video_backend=PYNVVIDEOCODEC_VIDEO_BACKEND,
         hw_decoders=3,
@@ -261,7 +261,7 @@ def test_reserve_mm_ipc_gpu_memory_scales_for_configured_decoder_dimensions(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
-    available_bytes = 8 * GiB_bytes
+    available_bytes = 64 * GiB_bytes
     max_width = 7680
     max_height = 4320
     mm_config = _mm_config(

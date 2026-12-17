@@ -85,13 +85,19 @@ except ImportError:
     BACKENDS_TO_TEST.remove(AttentionBackendEnum.FLASHINFER)
 
 if current_platform.is_rocm():
-    from vllm._aiter_ops import is_aiter_found_and_supported
+    from vllm._aiter_ops import (
+        is_aiter_found_and_supported,
+        is_aiter_found_and_supported_on_rdna,
+    )
 
     if is_aiter_found_and_supported():
         BACKENDS_TO_TEST += [
             AttentionBackendEnum.ROCM_AITER_FA,
             AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
         ]
+    elif is_aiter_found_and_supported_on_rdna():
+        # RDNA has aiter's Triton kernels but no CK build, so no ROCM_AITER_FA.
+        BACKENDS_TO_TEST.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
 
 
 def _convert_dtype_to_torch(dtype):
@@ -282,6 +288,7 @@ class MockAttentionLayer:
         self._q_scale_float = q_scale
         self._k_scale_float = k_scale
         self._v_scale_float = v_scale
+        self.use_mm_prefix = True
 
 
 def _clone_kv_cache_in_layout(
@@ -417,7 +424,7 @@ def run_attention_backend(
     if not try_backend_includes_kv_cache_update(backend):
         # only impls whose backend sets forward_includes_kv_cache_update=False define it
         impl.do_kv_cache_update(  # type: ignore[attr-defined]
-            mock_layer, key, value, kv_cache, attn_metadata.slot_mapping
+            mock_layer, key, value, kv_cache, common_attn_metadata.slot_mapping
         )
     if use_cuda_graph:
         impl.forward(
@@ -469,6 +476,7 @@ def _test_backend_correctness(
     layer_v_scale: float = 1.0,
     layer_q_scale: float = 1.0,
     attention_config: AttentionConfig | None = None,
+    head_layout: tuple[int, int, int] | None = None,
 ):
     """Test that all backends produce similar outputs to a reference implementation
     using FlexAttention or an explicit attention-sink reference.
@@ -517,6 +525,16 @@ def _test_backend_correctness(
         num_gpu_blocks=8192,
         hf_config_override=hf_config_override,
     )
+    if head_layout is not None:
+        # (query heads, KV heads, head size). The backends read these from
+        # model_arch_config, which is resolved when ModelConfig is built, so
+        # an hf_config override would not reach them.
+        vllm_config.model_config.model_arch_config = replace(
+            vllm_config.model_config.model_arch_config,
+            total_num_attention_heads=head_layout[0],
+            total_num_kv_heads=head_layout[1],
+            head_size=head_layout[2],
+        )
     if max_num_seqs is not None:
         vllm_config.scheduler_config.max_num_seqs = max_num_seqs
     if max_num_batched_tokens is not None:
@@ -548,6 +566,8 @@ def _test_backend_correctness(
         else None
     )
     head_size = vllm_config.model_config.get_head_size()
+    if head_layout is not None:
+        assert (num_q_heads, num_kv_heads, head_size) == head_layout
     sliding_window = vllm_config.model_config.get_sliding_window()
     dtype = _convert_dtype_to_torch(vllm_config.model_config.dtype)
     block_size = vllm_config.cache_config.block_size
@@ -983,8 +1003,8 @@ def test_flash_attn_fa4_unit_fp8_descale_is_exact(default_vllm_config):
     AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
     reason="FlashInfer is not available.",
 )
-def test_flashinfer_xqa_bmm1_scale_matches_decode_q_dtype():
-    """XQA decode should only apply q_scale when decode Q is FP8."""
+def test_flashinfer_bmm1_scale_matches_decode_q_dtype():
+    """Apply q_scale only when decode Q is FP8."""
     from vllm.v1.attention.backends import flashinfer as flashinfer_backend
 
     class MockLayer:
@@ -995,8 +1015,8 @@ def test_flashinfer_xqa_bmm1_scale_matches_decode_q_dtype():
     impl.scale = 0.5
     impl.kv_cache_dtype = "fp8"
 
-    assert impl.get_xqa_bmm1_scale(MockLayer, torch.bfloat16) == 1.5
-    assert impl.get_xqa_bmm1_scale(MockLayer, torch.float8_e4m3fn) == 3.0
+    assert impl.get_bmm1_scale(MockLayer, torch.bfloat16) == 1.5
+    assert impl.get_bmm1_scale(MockLayer, torch.float8_e4m3fn) == 3.0
 
 
 @pytest.mark.skipif(
@@ -1090,7 +1110,6 @@ def test_flashinfer_sink_prefill_and_dcp_decode_q_scale(
     attn_metadata = flashinfer_backend.FlashInferMetadata(
         kv_cache_layout=KVCacheLayout.LBHNC,
         num_actual_tokens=2,
-        slot_mapping=torch.empty(0, dtype=torch.int64),
         q_data_type_prefill=q_dtype,
         q_data_type_decode=q_dtype,
         num_decodes=num_decodes,
@@ -1238,7 +1257,6 @@ def test_flashinfer_xqa_single_token_decode_preserves_cudagraph_padding(monkeypa
     attn_metadata = flashinfer_backend.FlashInferMetadata(
         kv_cache_layout=KVCacheLayout.LBHNC,
         num_actual_tokens=2,
-        slot_mapping=torch.empty(0, dtype=torch.int64),
         q_data_type_prefill=torch.bfloat16,
         q_data_type_decode=torch.bfloat16,
         num_decodes=4,
@@ -2450,6 +2468,41 @@ def test_flashinfer_fa2_spec_decode_correctness(default_vllm_config, use_cuda_gr
     assert plan.call_args.kwargs["q_len_per_req"] == 4
 
 
+@pytest.mark.skipif(
+    AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN not in BACKENDS_TO_TEST,
+    reason="aiter unified attention is not available.",
+)
+@pytest.mark.parametrize("use_sinks", [False, True])
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+@pytest.mark.parametrize("use_cuda_graph", [False, True])
+@pytest.mark.parametrize("q_len", [1, 4])
+def test_rocm_aiter_unified_decode_correctness(
+    default_vllm_config, q_len, use_cuda_graph, kv_cache_dtype, use_sinks
+):
+    """The ROCm counterpart of the FlashInfer XQA and NVFP4 decode tests.
+    Single-token and spec-decode queries at GQA 6 and head_dim 256 decode
+    through aiter's unified attention, eager and replayed, with and without
+    attention sinks, and match SDPA."""
+    if kv_cache_dtype == "fp8" and not current_platform.supports_fp8():
+        pytest.skip("FP8 is not supported on this hardware.")
+
+    def causal_mask_mod(b, h, q_idx, kv_idx, *, context_len):
+        return (q_idx + context_len) >= kv_idx
+
+    _test_backend_correctness(
+        BatchSpec(seq_lens=[40, 300, 1027], query_lens=[q_len] * 3),
+        "Qwen/Qwen3-0.6B",
+        [AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN],
+        causal_mask_mod,
+        # GQA 6 at head_dim 256, as in the FlashInfer NVFP4 decode test.
+        head_layout=(24, 4, 256),
+        kv_cache_dtype=kv_cache_dtype,
+        use_sinks=use_sinks,
+        use_cuda_graph=use_cuda_graph,
+        num_speculative_tokens=q_len - 1,
+    )
+
+
 if current_platform.is_rocm():
     # FLASH_ATTN is not supported on ROCm
     SLIDING_WINDOW_BACKENDS_TO_TEST = [
@@ -2457,7 +2510,7 @@ if current_platform.is_rocm():
         AttentionBackendEnum.TRITON_ATTN,
         "FLEX_ATTENTION_SLOW",
     ]
-    if is_aiter_found_and_supported():
+    if AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN in BACKENDS_TO_TEST:
         SLIDING_WINDOW_BACKENDS_TO_TEST.append(
             AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN
         )

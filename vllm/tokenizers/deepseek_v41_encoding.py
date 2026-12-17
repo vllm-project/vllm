@@ -18,6 +18,8 @@ import copy
 import json
 from typing import Any, Dict, List, Optional, Union
 
+from vllm.tokenizers.deepseek_v4_encoding import sort_tool_results_by_call_order
+
 bos_token: str = "<｜begin▁of▁sentence｜>"
 eos_token: str = "<｜end▁of▁sentence｜>"
 thinking_start_token: str = "<think>"
@@ -138,46 +140,6 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             merged.append(msg)
 
     return merged
-
-
-def sort_tool_results_by_call_order(
-    messages: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    """
-    Sort tool_result blocks within user messages by the order of tool_calls
-    in the preceding assistant message.
-    """
-    last_tool_call_order: Dict[str, int] = {}
-
-    for msg in messages:
-        role = msg.get("role")
-        if role == "assistant" and msg.get("tool_calls"):
-            last_tool_call_order = {}
-            for idx, tc in enumerate(msg["tool_calls"]):
-                tc_id = tc.get("id") or tc.get("function", {}).get("id", "")
-                if tc_id:
-                    last_tool_call_order[tc_id] = idx
-
-        elif role == "user" and msg.get("content_blocks"):
-            tool_blocks = [
-                b for b in msg["content_blocks"] if b.get("type") == "tool_result"
-            ]
-            if len(tool_blocks) > 1 and last_tool_call_order:
-                sorted_blocks = sorted(
-                    tool_blocks,
-                    key=lambda b: last_tool_call_order.get(b.get("tool_use_id", ""), 0),
-                )
-                sorted_idx = 0
-                new_blocks = []
-                for block in msg["content_blocks"]:
-                    if block.get("type") == "tool_result":
-                        new_blocks.append(sorted_blocks[sorted_idx])
-                        sorted_idx += 1
-                    else:
-                        new_blocks.append(block)
-                msg["content_blocks"] = new_blocks
-
-    return messages
 
 
 SYSTEM_SP_TOKEN = "<｜System｜>"

@@ -19,6 +19,8 @@ Invariant: a reload equals a cold start on the new weights, at the startup
 addresses.
 """
 
+import gc
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -333,6 +335,23 @@ class TestReloadEqualsColdStart:
 
 
 class TestUnsent:
+    def test_draft_update_only_requires_its_own_parameters(self):
+        target = _cold_start(_checkpoint())
+        draft = _cold_start(_checkpoint())
+        # Sharing happens after both cold starts. This weight keeps its layout.
+        draft.attn.kv_b = target.attn.kv_b
+        before = _state(target)
+        updated = _checkpoint(1.01)
+        del updated["attn.kv_b.weight"]
+        _reload(draft, updated)
+        _assert_same(_state(target), before, addresses=True)
+        _assert_same(
+            _state(draft), _state(_cold_start(_checkpoint(1.01))), names=["proj.weight"]
+        )
+        del updated["proj.weight"]
+        with pytest.raises(RuntimeError, match=r"did not load 1 .*proj\.weight"):
+            _reload(draft, updated)
+
     def test_missing_parameter_raises_before_post_processing(self):
         model = _cold_start(_checkpoint())
         before = _state(model)
@@ -542,6 +561,17 @@ def test_shared_tensor_with_changed_layout_refused():
     _assert_same(_state(target), before, addresses=True)
 
 
+def test_modules_dropped_after_cold_start_are_freed():
+    # a drafter drops its own embed_tokens for the target's after cold start
+    draft = _cold_start(_checkpoint())
+    dropped = weakref.ref(draft.attn.kv_b)
+    draft.attn.kv_b = _cold_start(_checkpoint()).attn.kv_b
+    gc.collect()
+    assert dropped() is None
+    _reload(draft, _checkpoint(1.01))
+    assert set(_runs(draft).values()) == {2}
+
+
 @pytest.mark.parametrize(
     "fn",
     [
@@ -747,6 +777,19 @@ def _config(**overrides) -> SimpleNamespace:
             },
             "sharded_rdt.*LoRA",
         ),
+        (
+            "layerwise",
+            {"weight_transfer_config": SimpleNamespace(backend="sharded_nixl")},
+            "sharded_nixl",
+        ),
+        (
+            "auto",
+            {
+                "weight_transfer_config": SimpleNamespace(backend="sharded_nixl"),
+                "lora_config": object(),
+            },
+            "sharded_nixl.*LoRA",
+        ),
     ],
     ids=[
         "defaults",
@@ -759,6 +802,8 @@ def _config(**overrides) -> SimpleNamespace:
         "sharded-rdt",
         "layerwise-sharded-rdt",
         "auto-lora-sharded-rdt",
+        "layerwise-sharded-nixl",
+        "auto-lora-sharded-nixl",
     ],
 )
 def test_verify_direct_reload_compat(monkeypatch, mode, overrides, match):

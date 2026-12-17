@@ -134,8 +134,8 @@ impl UpdateOutput {
 ///
 /// Each update is held until the next one ends or the stream finishes, so the
 /// last delta line carries the finish reason: `vllm-chat` emits `Done` after
-/// the last update's `LogprobsDelta`, and a parser may release held-back output
-/// in between, which belongs to that last update.
+/// the last update's `LogprobsDelta`, which follows that update's deltas,
+/// output a parser releases at finish included.
 #[derive(Debug)]
 pub(crate) struct StreamDeltaLog {
     /// Where the deltas are logged.
@@ -158,11 +158,7 @@ impl StreamDeltaLog {
     /// End the update in progress, whose output token IDs are `token_ids`,
     /// and log the update before it.
     pub(crate) fn end_update(&mut self, token_ids: &[u32]) {
-        if let Some((output, token_ids)) = self.ended.take()
-            && let Some(delta) = output.describe()
-        {
-            self.log_outputs.log(LoggedOutput::StreamDelta, &delta, Some(&token_ids), None);
-        }
+        self.log_ended();
         self.ended = Some((std::mem::take(&mut self.current), token_ids.to_vec()));
     }
 
@@ -173,22 +169,38 @@ impl StreamDeltaLog {
             None => (UpdateOutput::default(), None),
         };
         output.append(std::mem::take(&mut self.current));
+        self.log_update(&output, token_ids.as_deref(), finish_reason);
+    }
+
+    /// Log the held ended update, if any, without a finish reason.
+    fn log_ended(&mut self) {
+        if let Some((output, token_ids)) = self.ended.take() {
+            self.log_update(&output, Some(&token_ids), None);
+        }
+    }
+
+    /// Log one update as a delta line when it has visible output.
+    fn log_update(
+        &self,
+        output: &UpdateOutput,
+        token_ids: Option<&[u32]>,
+        finish_reason: Option<&str>,
+    ) {
         if let Some(delta) = output.describe() {
-            self.log_outputs.log(
-                LoggedOutput::StreamDelta,
-                &delta,
-                token_ids.as_deref(),
-                finish_reason,
-            );
+            self.log_outputs
+                .log(LoggedOutput::StreamDelta, &delta, token_ids, finish_reason);
         }
     }
 }
 
 impl Drop for StreamDeltaLog {
-    /// A stream that fails or is dropped before `Done` still logs the output
-    /// already sent to the client.
+    /// A stream that fails or is dropped before `Done` still logs its output:
+    /// the held update with its token IDs, and the output of an update that
+    /// never ended on its own, without them.
     fn drop(&mut self) {
-        self.finish(None);
+        self.log_ended();
+        let current = std::mem::take(&mut self.current);
+        self.log_update(&current, None, None);
     }
 }
 

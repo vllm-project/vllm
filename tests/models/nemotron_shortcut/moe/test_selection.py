@@ -22,6 +22,9 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.models.nemotron_shortcut.nvidia.moe import experts as moe_experts
 from vllm.models.nemotron_shortcut.nvidia.moe import flashinfer as moe_flashinfer
+from vllm.models.nemotron_shortcut.nvidia.moe.clamped_experts import (
+    NemotronShortcutFusedTritonExperts,
+)
 from vllm.models.nemotron_shortcut.nvidia.moe.config import NemotronShortcutMoEConfig
 
 from ..utils import make_config, save_checkpoint_config
@@ -166,6 +169,29 @@ def test_unquantized_experts_prefer_flashinfer(monkeypatch, flashinfer):
     )
     assert method.moe_kernel is not None
     assert type(method.moe_kernel.fused_experts) is expected
+
+
+def test_lora_unquantized_experts_use_fused_triton(monkeypatch):
+    """MoE LoRA runs on vLLM's fused Triton experts, even where FlashInfer is
+    supported."""
+    _supported(monkeypatch, moe_flashinfer.NemotronShortcutFlashInferExperts)
+    config = _moe_config(moe_backend="auto", is_lora_enabled=True)
+    method = moe_experts.NemotronShortcutMoEMethod(config)
+    assert method.moe_kernel is not None
+    assert type(method.moe_kernel.fused_experts) is NemotronShortcutFusedTritonExperts
+
+
+@pytest.mark.parametrize("clamp", [None, 4.0])
+def test_fused_triton_experts_apply_the_clamp(clamp):
+    experts = NemotronShortcutFusedTritonExperts(
+        _moe_config(activation_clamp_value=clamp), FusedMoEQuantConfig.make()
+    )
+    x = torch.randn(64, 32, dtype=torch.bfloat16) * 8
+    out = torch.empty_like(x)
+    experts.activation(MoEActivation.RELU2_NO_MUL, out, x)
+    expected = x.float() if clamp is None else clamp * torch.tanh(x.float() / clamp)
+    expected = torch.relu(expected.to(x.dtype).float()).square().to(x.dtype)
+    torch.testing.assert_close(out, expected)
 
 
 @pytest.mark.parametrize(

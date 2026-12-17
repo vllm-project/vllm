@@ -6,12 +6,14 @@
 
 use std::sync::Arc;
 
+use expect_test::expect;
 use serde_json::json;
 
 use super::super::InklingChatRenderer;
 use super::super::tests::{FixtureTokenizer, render_symbolic_tokens};
 use super::tml_float;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
+use crate::renderer::test_utils::tool_search_request;
 use crate::request::{
     AllowedToolsMode, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
     GenerationPromptMode, ResolvedToolContext,
@@ -407,4 +409,16 @@ fn formats_floats_like_the_reference() {
         assert_eq!(tml_float(value, true), legacy);
         assert_eq!(tml_float(value, false), modern);
     }
+}
+
+/// Inkling2 has no form of a tool reference: a tool search result is one
+/// text block of the referenced tools' schema lines.
+#[test]
+fn tool_references_render_as_schema_lines() {
+    let prompt = render(&tool_search_request(&["get_weather", "get_time"]));
+    let result = prompt.split_once("<|message_tool|>").unwrap().1;
+    let result = result.split_once("<|end_message|>").unwrap().0;
+    expect![[r#"
+        tool_search<|content_text|>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+        {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}"#]].assert_eq(result);
 }

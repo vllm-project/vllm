@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Blackwell (sm_100/sm_103) fp8 path for QSA sparse attention.
+"""Blackwell (sm_100/sm_103 and sm_121) fp8 path for QSA sparse attention.
 
 A slot pass translates each row's logical tokens through the page table once
 for all KV heads (or fuses the lookup directly at tiny batches to avoid the
@@ -9,6 +9,8 @@ split-K and gated PDL overlap. Q, K and V are gathered as int16 pairs of e4m3
 codes, which avoids byte-wise shared-memory loads, and unpacked exactly to fp16.
 qsa.py's qsa_sparse_paged_attention dispatches here via use_fp8_decode_kernel.
 """
+
+from functools import lru_cache
 
 import torch
 
@@ -28,6 +30,12 @@ from vllm.triton_utils import tl, triton
 def _is_sm100_family() -> bool:
     """True on sm_100/sm_103 (B200/B300): enables the fp8 decode kernel."""
     return current_platform.is_device_capability_family(100)
+
+
+@lru_cache(maxsize=1)
+def _is_sm121() -> bool:
+    """True on sm_121 (DGX Spark GB10): enables the 48-SM fp8 decode table."""
+    return current_platform.get_device_capability() == (12, 1)
 
 
 # positions/token_to_req are one scalar load per row and arrive as row slices
@@ -375,7 +383,9 @@ def _qsa_sparse_paged_decode_kernel(
 def use_fp8_decode_kernel(base_programs: int, cache_dtype: torch.dtype) -> bool:
     """All Blackwell fp8 logical-index batches take qsa_sparse_paged_decode."""
     return (
-        base_programs > 0 and cache_dtype == torch.float8_e4m3fn and _is_sm100_family()
+        base_programs > 0
+        and cache_dtype == torch.float8_e4m3fn
+        and (_is_sm100_family() or _is_sm121())
     )
 
 
@@ -397,14 +407,32 @@ _DECODE_CONFIG_TABLE: tuple[tuple[int, int, int, int, bool], ...] = (
 )
 _DECODE_DEFAULT_CONFIG = (64, 1, 5, False)
 
+# (max_base_programs, block_n, target_splits, num_stages, fused_slots)
+# Tuned on DGX Spark GB10 (sm_121, 48 SMs, LPDDR5x): size split-K to 1-2 waves
+# (48-96 CTAs) with fused page-table lookups up to bp=48 to avoid LPDDR5x
+# partial-workspace traffic, then switch to the shared slot pass and 32-token
+# single-pass tiles across multi-wave decode and prefill grids.
+_SM121_DECODE_CONFIG_TABLE: tuple[tuple[int, int, int, int, bool], ...] = (
+    (2, 64, 64, 3, True),
+    (8, 64, 8, 5, True),
+    (16, 64, 4, 5, True),
+    (48, 64, 2, 5, True),
+    (192, 32, 1, 3, False),
+)
+_SM121_DECODE_DEFAULT_CONFIG = (32, 1, 1, False)
+
 
 def _select_decode_config(
     base_programs: int, selection_width: int
 ) -> tuple[int, int, int, int, int, bool, bool]:
     """Select (block_n, num_tiles, num_splits, num_warps, num_stages,
     fused_slots, use_pdl) for Blackwell fp8 sparse attention."""
-    block_n, target_splits, num_stages, fused_slots = _DECODE_DEFAULT_CONFIG
-    for max_bp, bn, splits, stages, fused in _DECODE_CONFIG_TABLE:
+    table, (block_n, target_splits, num_stages, fused_slots) = (
+        (_SM121_DECODE_CONFIG_TABLE, _SM121_DECODE_DEFAULT_CONFIG)
+        if _is_sm121()
+        else (_DECODE_CONFIG_TABLE, _DECODE_DEFAULT_CONFIG)
+    )
+    for max_bp, bn, splits, stages, fused in table:
         if base_programs <= max_bp:
             block_n, target_splits, num_stages, fused_slots = bn, splits, stages, fused
             break

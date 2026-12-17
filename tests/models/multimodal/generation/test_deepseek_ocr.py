@@ -17,6 +17,7 @@ import pytest
 import torch
 from transformers import CLIPVisionConfig
 
+from vllm.model_executor.layers.interp_pos_embed import InterpolatedPosEmbed
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     finalize_model_weights,
@@ -29,10 +30,7 @@ from vllm.model_executor.models.deepseek_ocr import DeepseekOCRForCausalLM
 from vllm.model_executor.models.deepseek_ocr2 import DeepseekOCR2ForCausalLM
 from vllm.model_executor.models.step3_vl import Step3VisionEmbeddings
 from vllm.model_executor.models.step3_vl import get_abs_pos as step3_get_abs_pos
-from vllm.model_executor.models.vision import (
-    InterpolatedPosEmbedCache,
-    interpolate_cls_abs_pos,
-)
+from vllm.model_executor.models.vision import interpolate_cls_abs_pos
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.step3_vl import Step3VisionEncoderConfig
 
@@ -167,13 +165,13 @@ class TestAbsPosEmbedCache:
         # Size 4 has 4*4*16*4 = 1024 bytes; cap buffer at 3000 bytes so size 4
         # and size 5 (1600 bytes) fit in the pre-allocated buffer while larger
         # entries are skipped without evicting live slots.
-        sam._abs_pos_cache = InterpolatedPosEmbedCache(max_bytes=3000)
-        buf = sam._abs_pos_cache._buffer
+        sam._abs_pos_embed = InterpolatedPosEmbed(max_bytes=3000)
+        buf = sam._abs_pos_embed._buffer
         buf_start = buf.data_ptr()
         buf_end = buf_start + buf.numel()
 
         # Pre-allocated buffer must be non-persistent (absent from state_dict).
-        assert "_abs_pos_cache._buffer" not in sam.state_dict()
+        assert "_abs_pos_embed._buffer" not in sam.state_dict()
 
         with torch.inference_mode():
             pinned = sam.get_abs_pos(sam.pos_embed, 4)
@@ -187,7 +185,7 @@ class TestAbsPosEmbedCache:
             again = sam.get_abs_pos(sam.pos_embed, 4)
 
         assert buf_start <= pinned.data_ptr() < buf_end
-        assert sam._abs_pos_cache._offset <= buf.numel()
+        assert sam._abs_pos_embed._offset <= buf.numel()
         assert again is pinned
 
     def test_deepclip_and_step3_embeddings_cache_and_reload(self):
@@ -274,6 +272,7 @@ class TestAbsPosEmbedCache:
     def test_cold_cache_capture_does_not_populate_cache(self, monkeypatch):
         sam = _make_small_sam()
         assert sam.pos_embed is not None
+        assert sam._abs_pos_embed is not None
         expected = ImageEncoderViT._interpolate_abs_pos(sam.pos_embed, 6)
 
         monkeypatch.setattr(
@@ -283,16 +282,31 @@ class TestAbsPosEmbedCache:
             out = sam.get_abs_pos(sam.pos_embed, 6)
 
         assert torch.equal(out, expected)
-        assert len(sam._abs_pos_cache._entries) == 0
-        assert sam._abs_pos_cache._offset == 0
+        assert len(sam._abs_pos_embed._entries) == 0
+        assert sam._abs_pos_embed._offset == 0
 
     def test_torch_compile_bypasses_cache(self):
         sam = _make_small_sam()
         assert sam.pos_embed is not None
+        assert sam._abs_pos_embed is not None
 
         compiled = torch.compile(sam.get_abs_pos, backend="eager")
         with torch.inference_mode():
             out = compiled(sam.pos_embed, 6)
 
-        assert len(sam._abs_pos_cache._entries) == 0
+        assert len(sam._abs_pos_embed._entries) == 0
         assert torch.equal(out, ImageEncoderViT._interpolate_abs_pos(sam.pos_embed, 6))
+
+    def test_cache_reclaims_offset_on_invalidation(self):
+        layer = InterpolatedPosEmbed(num_prefix_tokens=1, max_bytes=4096)
+        weight = torch.randn(1, 17, 16, dtype=torch.float32)
+        with torch.inference_mode():
+            _ = layer(weight, 3)
+        assert layer._offset > 0
+        layer.refresh(weight.to(torch.bfloat16))
+        assert len(layer._entries) == 0 and layer._offset == 0
+        if torch.cuda.is_available():
+            with torch.inference_mode():
+                _ = layer(weight, 3)
+            layer.to("cuda")
+            assert len(layer._entries) == 0 and layer._offset == 0

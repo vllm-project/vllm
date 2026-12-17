@@ -20,17 +20,32 @@ logger = init_logger(__name__)
 
 
 @triton.jit
-def _store_qat_row(dst, x, HEAD_DIM: tl.constexpr):
+def _store_qat_row(dst, x, HEAD_DIM: tl.constexpr, NATIVE_E4M3: tl.constexpr):
     groups = tl.reshape(x, (HEAD_DIM // 16, 16))
     abs_x = tl.abs(groups)
     amax = tl.max(tl.where(abs_x == abs_x, abs_x, float("inf")), axis=1)
-    scale = tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0).to(tl.float8e4nv)
-    scale_bytes = tl.where(
-        amax < float("inf"), scale.to(tl.uint8, bitcast=True), 0x7F
-    ).to(tl.uint8)
+    scale = tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0)
+    if NATIVE_E4M3:
+        fp8 = scale.to(tl.float8e4nv)
+        bits = fp8.to(tl.uint8, bitcast=True)
+        s = fp8.to(tl.float32)
+    else:
+        # No fp8e4nv cvt below SM89: round to E4M3 (RNE) with integer ops.
+        a = scale.to(tl.uint32, bitcast=True)
+        q = (a + 0x7FFFF + ((a >> 20) & 1)) >> 20  # normal: exponent, 3 mantissa bits
+        # Subnormal: adding 2^14 rounds to the 2^-9 step.
+        sub = (scale + 16384.0).to(tl.uint32, bitcast=True) - 0x46800000
+        is_sub = scale < 2.0**-6
+        bits = tl.where(is_sub, sub, q - (120 << 3))
+        s = tl.where(
+            is_sub,
+            sub.to(tl.float32) * (1.0 / 512.0),
+            (q << 20).to(tl.float32, bitcast=True),
+        )
+    scale_bytes = tl.where(amax < float("inf"), bits, 0x7F).to(tl.uint8)
     # Scaled midpoints and alternating comparisons give round-to-nearest-even
     # without division rounding a value to the wrong side of a tie.
-    s = scale.to(tl.float32)[:, None]
+    s = s[:, None]
     code = (
         (abs_x > 0.25 * s).to(tl.int32)
         + (abs_x >= 0.75 * s).to(tl.int32)
@@ -60,6 +75,7 @@ def _store_nvfp4_kernel(
     num_blocks,
     PAGE_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    NATIVE_E4M3: tl.constexpr,
 ):
     row = tl.program_id(0)
     head = tl.program_id(1)
@@ -81,7 +97,7 @@ def _store_nvfp4_kernel(
         + (slot % PAGE_SIZE) * stride_token
         + head * stride_head
     )
-    _store_qat_row(dst, x, HEAD_DIM)
+    _store_qat_row(dst, x, HEAD_DIM, NATIVE_E4M3)
 
 
 def qsa_store_nvfp4_cache(
@@ -99,6 +115,7 @@ def qsa_store_nvfp4_cache(
         cache.shape[0],
         PAGE_SIZE=cache.shape[1],
         HEAD_DIM=rows.shape[2],
+        NATIVE_E4M3=current_platform.supports_fp8(),
         num_warps=4,
     )
 
@@ -187,8 +204,8 @@ def qsa_nvfp4_max_workspace_size(
     device: torch.device,
 ) -> int:
     """Upper-bound PrimTS workspace size across decode and prefill shapes."""
-    from flashinfer.attention.prims_ts import (
-        q_token_kv_block_sparse_metadata as primts_metadata,
+    from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata import (  # noqa: E501
+        metadata as primts_metadata,
     )
 
     def _ws(rows: int, routes: int, group: int, split_kv: bool) -> int:
@@ -219,7 +236,7 @@ def qsa_nvfp4_max_workspace_size(
         return (
             compress_ratio <= 16
             and 0
-            <= primts_metadata._wide_metadata_smem_bytes(g, max_seq_len, compress_ratio)
+            <= primts_metadata.wide_metadata_smem_bytes(g, max_seq_len, compress_ratio)
             <= max_smem
         )
 
@@ -271,8 +288,8 @@ def build_qsa_nvfp4_primts_metadata(
     from flashinfer.attention.prims_ts import (
         decode as primts_decode,
     )
-    from flashinfer.attention.prims_ts import (
-        q_token_kv_block_sparse_metadata as primts_metadata,
+    from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata import (  # noqa: E501
+        metadata as primts_metadata,
     )
 
     rows = query_offsets[-1] if num_tokens is None else num_tokens
@@ -296,7 +313,7 @@ def build_qsa_nvfp4_primts_metadata(
         packed_query=True,
     )
     if group > 8:
-        needed = primts_metadata._wide_metadata_smem_bytes(
+        needed = primts_metadata.wide_metadata_smem_bytes(
             group, max_seq_len, compress_ratio
         )
         max_smem = torch.cuda.get_device_properties(
@@ -369,7 +386,7 @@ def qsa_nvfp4_paged_attention(
     out: torch.Tensor,
     gate: torch.Tensor,
 ) -> None:
-    """NVFP4 QSA paged attention via FlashInfer's default backend (SM89-90)."""
+    """NVFP4 QSA paged attention via FlashInfer's default backend (SM80-90)."""
     from flashinfer.sparse import qsa_sparse_paged_attention
 
     from ..qsa_hisparse import expand_qsa_block_indices

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -50,7 +50,7 @@ _profiling_media: ContextVar[bool] = ContextVar("_profiling_media", default=Fals
 
 
 @contextmanager
-def profiling_media() -> Iterator[None]:
+def profiling_media() -> Generator[None]:
     """Exclude internally generated profiling inputs from request limits."""
     token = _profiling_media.set(True)
     try:
@@ -524,7 +524,7 @@ class InputProcessingContext:
 
         if isinstance(output, BatchFeature):
             output_ = self._postprocess_output(output.data)
-            return BatchFeature(output_)  # type: ignore
+            return BatchFeature(output_)
 
         logger.warning_once(
             "%s did not return `BatchFeature`. "
@@ -533,7 +533,7 @@ class InputProcessingContext:
             type(hf_processor).__name__,
         )
 
-        return self._postprocess_output(output)  # type: ignore
+        return self._postprocess_output(output)
 
 
 class BaseProcessingInfo:
@@ -618,6 +618,44 @@ class BaseProcessingInfo:
             supported_mm_processor_kwargs=self.supported_mm_processor_kwargs,
         )
 
+    def get_mm_processor_defaults(self) -> dict[str, dict[str, Any]]:
+        processor = self.get_hf_processor()
+        sub_processors: dict[str, Any] = {
+            "images_kwargs": getattr(processor, "image_processor", None),
+            "videos_kwargs": getattr(processor, "video_processor", None),
+        }
+        processor_defaults = getattr(
+            getattr(processor, "valid_processor_kwargs", None), "_defaults", {}
+        )
+
+        return {
+            scope: {
+                key: getattr(sub_processor, key, None)
+                for key in sub_processor.valid_kwargs.__annotations__
+            }
+            | getattr(processor, scope, {})
+            | processor_defaults.get(scope, {})
+            | processor_defaults.get("common_kwargs", {})
+            for scope, sub_processor in sub_processors.items()
+            if hasattr(sub_processor, "valid_kwargs")
+        }
+
+    @cached_property
+    def mm_processor_defaults(self) -> dict[str, dict[str, Any]]:
+        return self.get_mm_processor_defaults()
+
+    def _get_effective_mm_processor_kwargs(
+        self,
+        mm_kwargs: Mapping[str, object],
+    ) -> dict[str, Any]:
+        merged: dict[str, Any] = _resolve_mm_processor_kwargs(
+            self.ctx.get_merged_mm_kwargs(mm_kwargs),
+            supported_mm_processor_kwargs=self.supported_mm_processor_kwargs,
+        )
+        for scope, defaults in self.mm_processor_defaults.items():
+            merged[scope] = {**defaults, **merged.get(scope, {})}
+        return merged
+
     def get_default_tok_params(self) -> TokenizeParams:
         """Construct the default parameters for tokenization."""
         from vllm.renderers import TokenizeParams
@@ -627,6 +665,7 @@ class BaseProcessingInfo:
 
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
+            max_output_tokens=None if model_config.runner_type == "generate" else 0,
             do_lower_case=encoder_config.get("do_lower_case", False),
             add_special_tokens=True,
         )

@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 use vllm_chat::{
     AssistantBlockKind, AssistantContentBlock, AssistantToolCall, ChatEvent, FinishReason,
@@ -22,7 +22,7 @@ use vllm_chat::{
 use super::tools::{ResponsesToolNames, ToolIdentity};
 use super::types::{
     AssistantRole, ResponseItemStatus, ResponseOutputContentPart, ResponseOutputItem,
-    ResponsesResponse, TextPart,
+    ResponsesResponse, TextPart, ToolSearchExecution,
 };
 
 /// One Responses API SSE event payload.
@@ -203,6 +203,11 @@ enum OpenItem {
         called_name: String,
         arguments: String,
     },
+    ToolSearchCall {
+        item_id: String,
+        call_id: String,
+        arguments: String,
+    },
 }
 
 impl OutputItemStreamer {
@@ -254,14 +259,18 @@ impl OutputItemStreamer {
             },
             ChatEvent::ToolCallStart { id, name, .. } => {
                 let mut events = self.close_current(None);
-                events.push(self.open_function_call(id, name));
+                events.push(if self.tool_names.is_tool_search(name) {
+                    self.open_tool_search_call(id)
+                } else {
+                    self.open_function_call(id, name)
+                });
                 events
             }
             ChatEvent::ToolCallArgumentsDelta { delta, .. } => {
                 if delta.is_empty() {
                     return vec![];
                 }
-                vec![self.function_call_delta(delta.clone())]
+                self.tool_call_delta(delta.clone()).into_iter().collect()
             }
             ChatEvent::ToolCallEnd { call, .. } => self.close_current(Some(call)),
         };
@@ -275,16 +284,25 @@ impl OutputItemStreamer {
         events
     }
 
-    /// Close any still-open item, returning the close events. Defensive: the
-    /// chat event contract closes blocks and tool calls explicitly.
+    /// Close any still-open item, returning the close events.
+    ///
+    /// `finish_reason` is `None` when the stream failed before its terminal
+    /// event. The item generation stopped in is marked incomplete when it was
+    /// cut: by the token limit (the chat layer closes open blocks before the
+    /// terminal event, so it is the last item), or by a stream failure (only
+    /// an item still open was cut).
     pub(crate) fn on_stream_end(
         &mut self,
         finish_reason: Option<&FinishReason>,
     ) -> Vec<ResponseStreamEvent> {
+        let interrupted = self.current.is_some();
         let mut events = self.close_current(None);
-        if matches!(finish_reason, Some(FinishReason::Length))
-            && let Some(last) = self.completed_items.last_mut()
-        {
+        let cut = match finish_reason {
+            Some(FinishReason::Length) => true,
+            Some(_) => false,
+            None => interrupted,
+        };
+        if cut && let Some(last) = self.completed_items.last_mut() {
             last.mark_incomplete();
         }
         events.extend(self.take_last_item_done());
@@ -393,6 +411,26 @@ impl OutputItemStreamer {
         ResponseStreamEvent::OutputItemAdded { output_index, item }
     }
 
+    /// Open a tool search call item. Its arguments are sent whole when it
+    /// closes: the API has no argument delta event for it.
+    fn open_tool_search_call(&mut self, id: &str) -> ResponseStreamEvent {
+        let item_id = format!("tsc_{}", Uuid::new_v4().simple());
+        let output_index = self.output_index();
+        self.current = Some(OpenItem::ToolSearchCall {
+            item_id: item_id.clone(),
+            call_id: id.to_string(),
+            arguments: String::new(),
+        });
+        let item = ResponseOutputItem::ToolSearchCall {
+            id: item_id,
+            arguments: tool_search_arguments(""),
+            call_id: id.to_string(),
+            execution: ToolSearchExecution::Client,
+            status: ResponseItemStatus::InProgress,
+        };
+        ResponseStreamEvent::OutputItemAdded { output_index, item }
+    }
+
     fn reasoning_delta(&mut self, delta: String) -> ResponseStreamEvent {
         let Some(OpenItem::Reasoning { item_id, text }) = self.current.as_mut() else {
             unreachable!("reasoning delta requires an open reasoning item");
@@ -420,18 +458,25 @@ impl OutputItemStreamer {
         }
     }
 
-    fn function_call_delta(&mut self, delta: String) -> ResponseStreamEvent {
-        let Some(OpenItem::FunctionCall {
-            item_id, arguments, ..
-        }) = self.current.as_mut()
-        else {
-            unreachable!("function call delta requires an open function call item");
-        };
-        arguments.push_str(&delta);
-        ResponseStreamEvent::FunctionCallArgumentsDelta {
-            item_id: item_id.clone(),
-            output_index: self.output_index(),
-            delta,
+    /// Append a tool call's argument delta, returning the delta event of a
+    /// function call.
+    fn tool_call_delta(&mut self, delta: String) -> Option<ResponseStreamEvent> {
+        match self.current.as_mut() {
+            Some(OpenItem::FunctionCall {
+                item_id, arguments, ..
+            }) => {
+                arguments.push_str(&delta);
+                Some(ResponseStreamEvent::FunctionCallArgumentsDelta {
+                    item_id: item_id.clone(),
+                    output_index: self.output_index(),
+                    delta,
+                })
+            }
+            Some(OpenItem::ToolSearchCall { arguments, .. }) => {
+                arguments.push_str(&delta);
+                None
+            }
+            _ => unreachable!("tool call delta requires an open tool call item"),
         }
     }
 
@@ -532,6 +577,24 @@ impl OutputItemStreamer {
                 };
                 (events, item)
             }
+            OpenItem::ToolSearchCall {
+                item_id,
+                call_id,
+                arguments,
+            } => {
+                let (call_id, arguments) = match final_call {
+                    Some(call) => (call.id.clone(), call.arguments.as_str()),
+                    None => (call_id, arguments.as_str()),
+                };
+                let item = ResponseOutputItem::ToolSearchCall {
+                    id: item_id,
+                    arguments: tool_search_arguments(arguments),
+                    call_id,
+                    execution: ToolSearchExecution::Client,
+                    status: ResponseItemStatus::Completed,
+                };
+                (vec![], item)
+            }
         };
         self.completed_items.push(item);
         self.last_item_done_pending = true;
@@ -569,6 +632,16 @@ impl OutputItemStreamer {
     }
 }
 
+/// The arguments of a tool search call item: the call's JSON, or its text
+/// when it is not JSON, and an empty object when there are none, as Python
+/// reports them.
+fn tool_search_arguments(arguments: &str) -> Value {
+    if arguments.is_empty() {
+        return Value::Object(Map::new());
+    }
+    serde_json::from_str(arguments).unwrap_or_else(|_| Value::String(arguments.to_string()))
+}
+
 /// Extract the text of one text/reasoning block.
 fn block_text(block: &AssistantContentBlock) -> Option<&str> {
     match block {
@@ -584,6 +657,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::routes::openai::responses::types::ResponsesTool;
 
     #[test]
     fn empty_function_call_emits_arguments_done() {
@@ -611,6 +685,81 @@ mod tests {
         assert_eq!(payloads[0]["type"], "response.function_call_arguments.done");
         assert_eq!(payloads[0]["arguments"], "");
         assert_eq!(payloads[1]["type"], "response.output_item.done");
+    }
+
+    /// The item generation stopped in is `incomplete` when the token limit or
+    /// a stream failure cut it; items that finished before stay `completed`.
+    #[test]
+    fn item_cut_by_the_stream_end_is_incomplete() {
+        let text_delta = |index, kind, delta: &str| ChatEvent::BlockDelta {
+            index,
+            kind,
+            delta: delta.to_string(),
+            token_count: None,
+        };
+        let reasoning_then_open_text = vec![
+            text_delta(0, AssistantBlockKind::Reasoning, "think"),
+            ChatEvent::BlockEnd {
+                index: 0,
+                block: AssistantContentBlock::Reasoning {
+                    text: "think".to_string(),
+                },
+            },
+            text_delta(1, AssistantBlockKind::Text, "hel"),
+        ];
+        // The chat layer closes open blocks before its terminal event.
+        let mut reasoning_then_closed_text = reasoning_then_open_text.clone();
+        reasoning_then_closed_text.push(ChatEvent::BlockEnd {
+            index: 1,
+            block: AssistantContentBlock::Text {
+                text: "hel".to_string(),
+            },
+        });
+        let cases = [
+            ("stream failure, item open", &reasoning_then_open_text, None),
+            (
+                "stream failure, items closed",
+                &reasoning_then_closed_text,
+                None,
+            ),
+            (
+                "length",
+                &reasoning_then_closed_text,
+                Some(FinishReason::Length),
+            ),
+            (
+                "stop",
+                &reasoning_then_closed_text,
+                Some(FinishReason::stop_eos()),
+            ),
+        ];
+
+        let mut lines = Vec::new();
+        for (name, events, finish_reason) in cases {
+            let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default());
+            let mut stream_events = Vec::new();
+            for event in events {
+                stream_events.extend(streamer.on_event(event));
+            }
+            stream_events.extend(streamer.on_stream_end(finish_reason.as_ref()));
+            let status = |item: &ResponseOutputItem| {
+                serde_json::to_value(item).unwrap()["status"].as_str().unwrap().to_string()
+            };
+            let done: Vec<String> = stream_events
+                .iter()
+                .filter_map(|event| match event {
+                    ResponseStreamEvent::OutputItemDone { item, .. } => Some(status(item)),
+                    _ => None,
+                })
+                .collect();
+            let output: Vec<String> = streamer.into_output_items().iter().map(status).collect();
+            lines.push(format!("{name}: done {done:?}, output {output:?}"));
+        }
+        expect_test::expect![[r#"
+            stream failure, item open: done ["completed", "incomplete"], output ["completed", "incomplete"]
+            stream failure, items closed: done ["completed", "completed"], output ["completed", "completed"]
+            length: done ["completed", "incomplete"], output ["completed", "incomplete"]
+            stop: done ["completed", "completed"], output ["completed", "completed"]"#]].assert_eq(&lines.join("\n"));
     }
 
     #[test]
@@ -651,6 +800,128 @@ mod tests {
         assert!(
             matches!(&items[..], [ResponseOutputItem::Message { .. }]),
             "{items:?}"
+        );
+    }
+
+    /// Stream the tool calls `(name, argument chunks)` with tool search, a
+    /// namespace with a `tool_search` function, and `finish_reason`, returning
+    /// the events as JSON.
+    fn tool_call_events(calls: &[(&str, &[&str])], finish_reason: FinishReason) -> Vec<Value> {
+        let tools = serde_json::from_value::<Vec<ResponsesTool>>(serde_json::json!([
+            {"type": "tool_search", "execution": "client"},
+            {
+                "type": "namespace",
+                "name": "catalog",
+                "description": "Catalog",
+                "tools": [{"type": "function", "name": "tool_search"}]
+            }
+        ]))
+        .unwrap();
+        let (_, tool_names) = ResponsesToolNames::convert(&tools);
+        let mut streamer = OutputItemStreamer::new(true, tool_names);
+        let mut events = Vec::new();
+        for (index, (name, chunks)) in calls.iter().enumerate() {
+            let id = format!("call_{index}");
+            events.extend(streamer.on_event(&ChatEvent::ToolCallStart {
+                index,
+                id: id.clone(),
+                name: name.to_string(),
+            }));
+            for chunk in *chunks {
+                events.extend(streamer.on_event(&ChatEvent::ToolCallArgumentsDelta {
+                    index,
+                    delta: chunk.to_string(),
+                }));
+            }
+            events.extend(streamer.on_event(&ChatEvent::ToolCallEnd {
+                index,
+                call: AssistantToolCall {
+                    id,
+                    name: name.to_string(),
+                    arguments: chunks.concat(),
+                },
+            }));
+        }
+        events.extend(streamer.on_stream_end(Some(&finish_reason)));
+        events
+            .iter()
+            .map(|event| serde_json::to_value(SequencedEvent::new(event, 0)).unwrap())
+            .collect()
+    }
+
+    /// A call of the `tool_search` function is a `tool_search_call` item,
+    /// added and done with no argument events, which the API does not define
+    /// for it; a call cut by the token limit is incomplete.
+    #[test]
+    fn tool_search_calls_stream_as_added_and_done_items() {
+        let mut events = tool_call_events(
+            &[("tool_search", &["{\"qu", "ery\": \"jira\"}"])],
+            FinishReason::stop_eos(),
+        );
+        let id = events[0]["item"]["id"].as_str().unwrap().to_string();
+        assert!(id.starts_with("tsc_"), "{id}");
+        for event in &mut events {
+            event["item"]["id"] = Value::from("<id>");
+        }
+        expect_test::expect![[r#"
+            [
+              {
+                "type": "response.output_item.added",
+                "sequence_number": 0,
+                "output_index": 0,
+                "item": {
+                  "type": "tool_search_call",
+                  "id": "<id>",
+                  "arguments": {},
+                  "call_id": "call_0",
+                  "execution": "client",
+                  "status": "in_progress"
+                }
+              },
+              {
+                "type": "response.output_item.done",
+                "sequence_number": 0,
+                "output_index": 0,
+                "item": {
+                  "type": "tool_search_call",
+                  "id": "<id>",
+                  "arguments": {
+                    "query": "jira"
+                  },
+                  "call_id": "call_0",
+                  "execution": "client",
+                  "status": "completed"
+                }
+              }
+            ]"#]]
+        .assert_eq(&serde_json::to_string_pretty(&events).unwrap());
+
+        let events = tool_call_events(&[("tool_search", &["not json"])], FinishReason::Length);
+        assert_eq!(events[1]["item"]["status"], "incomplete");
+        assert_eq!(events[1]["item"]["arguments"], "not json");
+    }
+
+    /// A namespace function named `tool_search` stays a function call.
+    #[test]
+    fn namespace_function_named_tool_search_stays_a_function_call() {
+        let events = tool_call_events(
+            &[("catalog__tool_search", &["{}"]), ("tool_search", &["{}"])],
+            FinishReason::stop_eos(),
+        );
+        let done = events
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.done")
+            .map(|event| {
+                let item = &event["item"];
+                format!("{} {} {}", item["type"], item["namespace"], item["name"])
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            done,
+            [
+                r#""function_call" "catalog" "tool_search""#,
+                r#""tool_search_call" null null"#,
+            ]
         );
     }
 }

@@ -12,16 +12,21 @@
 mod tests;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use thiserror_ext::AsReport as _;
 use vllm_text::Prompt;
 use vllm_text::tokenizer::{AddedTokens, DynTokenizer, Tokenizer};
 
-use super::{ChatRenderer, RenderedPrompt, tool_call_arguments_or_empty};
+use super::{
+    ChatRenderer, DynChatRenderer, RenderedPrompt, RendererContext, tool_call_arguments_or_empty,
+};
 use crate::error::{Error, Result, bail_chat_template_render, chat_template_render};
 use crate::reasoning::ReasoningControl;
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool};
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantToolCall};
 
 const INTERACTION_START: &str = "<ctrl0>";
@@ -112,7 +117,7 @@ impl ErgoChatRenderer {
         let continuing = request.chat_options.continue_final_message();
 
         let tool_definitions =
-            request.tools().iter().map(tool_definition).collect::<Result<Vec<_>>>()?;
+            request.listed_tools().iter().map(tool_definition).collect::<Result<Vec<_>>>()?;
         let mut tool_block = if tool_definitions.is_empty() {
             None
         } else {
@@ -152,7 +157,7 @@ impl ErgoChatRenderer {
                     }
                 }
                 ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
-                    let mut text = content_text(content)?;
+                    let mut text = content_text(&request.tool_context, content)?;
                     if let Some(block) = tool_block.take() {
                         // One string, so a system prompt ending in "\n" merges with
                         // the block's leading "\n" as in training.
@@ -161,7 +166,7 @@ impl ErgoChatRenderer {
                     out.text(&text)?;
                 }
                 ChatMessage::User { content } | ChatMessage::ToolResponse { content, .. } => {
-                    out.text(&content_text(content)?)?;
+                    out.text(&content_text(&request.tool_context, content)?)?;
                 }
                 ChatMessage::Custom { .. } => unreachable!("`label` rejects custom roles"),
             }
@@ -180,6 +185,13 @@ impl ErgoChatRenderer {
             out.control(control.reasoning_end);
         }
         Ok(out.ids)
+    }
+
+    pub fn create(ctx: RendererContext<'_>) -> Result<DynChatRenderer> {
+        Ok(Arc::new(Self::new(
+            ctx.tokenizer,
+            ctx.default_chat_template_kwargs,
+        )?))
     }
 }
 
@@ -237,9 +249,10 @@ fn label(message: &ChatMessage) -> Result<&'static str> {
 
 /// The text of a message; Ergo messages accept only text content. The
 /// Responses `input_text`, `output_text`, and `refusal` parts arrive here as
-/// text parts, lowered by `vllm-server`.
-fn content_text(content: &ChatContent) -> Result<String> {
-    match content {
+/// text parts, lowered by `vllm-server`, and a tool reference as the tool's
+/// schema line.
+fn content_text(tool_context: &ResolvedToolContext, content: &ChatContent) -> Result<String> {
+    match content.tool_references_as_schema_lines(tool_context).as_ref() {
         ChatContent::Text(text) => Ok(text.clone()),
         ChatContent::Parts(parts) => parts.iter().map(ChatContentPart::as_text).collect(),
     }

@@ -93,8 +93,45 @@ def test_reasoning_content_and_tool_call(tokenizer, streaming):
         calls = [{"name": c.name, "arguments": c.arguments} for c in tool_calls or []]
     assert reasoning == "the quick"
     assert content == "now"
-    # Arguments are re-serialized with JSON's default separators.
-    assert calls == [{"name": "f", "arguments": json.dumps({"x": 1})}]
+    assert calls == [{"name": "f", "arguments": '{"x":1}'}]
+
+
+@pytest.mark.parametrize("content", ["x = 1\\n", "x = 1\\n" * 2000])
+def test_tool_call_arguments_stream_as_generated(tokenizer, content):
+    args = f'{{"path": "a.py","content":"{content}"}}'
+    ids = _output_ids(tokenizer, 2, 3, f'{{"name":"f","arguments":{args}}}', 4)
+    request = _request(tools=TOOLS)
+    parser = ErgoParser(tokenizer, request.tools)
+    deltas = []
+    for i, token_id in enumerate(ids):
+        delta = parser.parse_delta(
+            tokenizer.decode([token_id]),
+            [token_id],
+            request,
+            None,
+            finished=i == len(ids) - 1,
+        )
+        for call in (delta and delta.tool_calls) or []:
+            if call.function and call.function.arguments:
+                deltas.append(call.function.arguments)
+    assert len(deltas) > 1
+    assert "".join(deltas) == args
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ('{"x":"5","path":"a.py"}', '{"x":"5","path":"a.py"}'),
+        ('{"path":"a.py","x":"5"}', '{"path":"a.py","x":"5"}'),
+        ('{"x":"5"}', '{"x": 5}'),
+    ],
+)
+def test_schema_coercion_keeps_streamed_arguments_complete(tokenizer, args, expected):
+    ids = _output_ids(tokenizer, 2, 3, f'{{"name":"f","arguments":{args}}}', 4)
+    request = _request(tools=TOOLS)
+    parser = ErgoParser(tokenizer, request.tools)
+    _, _, calls = _stream(parser, tokenizer, ids, request)
+    assert calls == [{"name": "f", "arguments": expected}]
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -195,9 +232,7 @@ def test_forced_tool_call_is_constrained_to_the_native_format(tokenizer, tool_ch
         enable_auto_tools=True,
         model_output_token_ids=output,
     )
-    assert [(c.name, c.arguments) for c in tool_calls or []] == [
-        ("f", json.dumps({"x": 1}))
-    ]
+    assert [(c.name, c.arguments) for c in tool_calls or []] == [("f", '{"x":1}')]
     assert not content
 
     for rejected in (
@@ -252,3 +287,51 @@ def test_text_between_calls_rejects_other_control_ids(tokenizer):
     assert grammar is not None
     for n in (0, 1, 2, 4):
         assert not _accepts(grammar, _output_ids(tokenizer, "now", n))
+
+
+@pytest.mark.parametrize("shape", ["member_before_arguments", "many_members"])
+def test_tool_call_argument_scan_grows_linearly(tokenizer, monkeypatch, shape):
+    import vllm.parser.ergo as ergo_module
+    from vllm.parser.engine.parser_engine import ParserEngine
+    from vllm.parser.utils import JsonMemberScan
+
+    work = 0
+    extract = ergo_module.extract_json_member_object
+    safe_prefix = ParserEngine._safe_arg_prefix
+    feed = JsonMemberScan.feed
+
+    def counting_extract(raw, key):
+        nonlocal work
+        work += len(raw)
+        return extract(raw, key)
+
+    def counting_safe_prefix(json_str, string_keys=None):
+        nonlocal work
+        work += len(json_str)
+        return safe_prefix(json_str, string_keys)
+
+    def counting_feed(scan, text):
+        nonlocal work
+        work += len(text)
+        return feed(scan, text)
+
+    monkeypatch.setattr(ergo_module, "extract_json_member_object", counting_extract)
+    monkeypatch.setattr(
+        ParserEngine, "_safe_arg_prefix", staticmethod(counting_safe_prefix)
+    )
+    monkeypatch.setattr(JsonMemberScan, "feed", counting_feed)
+
+    def scan_work(n: int) -> int:
+        nonlocal work
+        if shape == "many_members":
+            body = {"name": "f", "arguments": {f"k{i}": i for i in range(n // 10)}}
+        else:
+            body = {"name": "f", "note": "x = 1\n" * (n // 6), "arguments": {"x": 1}}
+        ids = _output_ids(tokenizer, 2, 3, json.dumps(body), 4)
+        request = _request(tools=TOOLS)
+        work = 0
+        _stream(ErgoParser(tokenizer, request.tools), tokenizer, ids, request)
+        return work
+
+    # 4x the length: about 4x the work when linear, 16x when quadratic.
+    assert scan_work(8000) < 6 * scan_work(2000)

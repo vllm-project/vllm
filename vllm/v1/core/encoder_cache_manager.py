@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -312,7 +312,7 @@ class EncoderCacheManager:
         return num_embeds
 
     @contextmanager
-    def plan_evictions(self) -> Iterator[list[tuple[str, int]]]:
+    def plan_evictions(self) -> Generator[list[tuple[str, int]]]:
         """Temporarily hide eviction candidates during encoder input planning."""
         evictions: list[tuple[str, int]] = []
         try:

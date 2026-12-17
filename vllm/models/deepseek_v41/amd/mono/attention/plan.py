@@ -34,6 +34,12 @@ MAX_TOKENS = 48
 # KV record (V4 fp8_ds_mla): 576 B data rows (448 e4m3 | 64 bf16), then 8 B of
 # scales a token (7 UE8M0 + pad) after the block's rows
 DATA = 576
+# A plain fp8 KV row (--kv-cache-dtype fp8_e4m3): all 512 dims e4m3, RoPE
+# dims included, under one per-tensor scale; the block's rows back to back
+PLAIN_ROW = 512
+# log2(448): softmax p is scaled by 2^P_SHIFT before its e4m3 quant, so a
+# chunk's largest p lands on e4m3's largest value
+P_SHIFT = 8.807354922057604
 
 # attention: a split is 16 keys; a token has at most TOPK + WINDOW keys
 BK = 16
@@ -48,8 +54,9 @@ PAIR = 8  # a mailbox (value, tag) pair
 COPIES = 8
 # Tuned, from this many rows at widths ending in a partial token tile: wo_a's
 # ready flags a (task, token tile), wo_b taking a tile once every task
-# published it (18 / 24 rows measured a loss).
+# published it (TP2: 18 / 24 rows measured a loss; TP4: 24 a gain, 18 a loss).
 ARDY_MIN_S = 30
+ARDY_MIN_S_TP4 = 20
 
 
 def flag_stride(n: int) -> int:
@@ -67,10 +74,11 @@ def on_copy(copy, i):
     return i if isinstance(copy, int) and copy == 0 else copy + i
 
 
-def ardy_tiles(s: int, tuned: bool = False) -> int:
+def ardy_tiles(s: int, tuned: bool = False, tp: int = 2) -> int:
     """Token tiles wo_a publishes ready flags for (1: one flag a task)."""
     nt = len(token_tiles(s))
-    return nt if tuned and nt > 1 and s >= ARDY_MIN_S and s % TILE != 0 else 1
+    min_s = ARDY_MIN_S_TP4 if tp == 4 else ARDY_MIN_S
+    return nt if tuned and nt > 1 and s >= min_s and s % TILE != 0 else 1
 
 
 def cdiv(a, b):
@@ -184,6 +192,12 @@ def front_scratch(s: int, d: Dims, tuned: bool = False) -> dict:
     )
 
 
+def index_qx_bytes(s: int) -> int:
+    """The bytes of an index source's QX8B region: QX8's E8M0 group codes,
+    row-major [s, Q_RANK / 32]."""
+    return s * Q_RANK // 32
+
+
 def back_scratch(s: int, d: Dims, start: int = 0, tuned: bool = False) -> dict:
     """K2's scratch regions, laid out past `start`: published data (plain)
     and flag pairs (`tuned`: the polled flags' copies)."""
@@ -192,7 +206,7 @@ def back_scratch(s: int, d: Dims, start: int = 0, tuned: bool = False) -> dict:
     )  # back.chunk_keys
     nchunk = cdiv(KEYS, ck)
     crdy = s * d.heads // 8
-    ardy = (COPIES * ardy_tiles(s, True) if tuned else 1) * d.woa_tasks
+    ardy = (COPIES * ardy_tiles(s, True, d.tp) if tuned else 1) * d.woa_tasks
     return byte_layout(
         [
             ("part", s * nchunk * d.heads * HEAD_DIM * 2),  # bf16 partials

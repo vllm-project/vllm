@@ -124,7 +124,9 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
         return self.norm(self.hc_head(hidden))
 
 
-class HYV4FlashForCausalLM(HYV4FlashForCausalLMMixin, HYV4ForCausalLM):
+class HYV4FlashForCausalLM(  # unref: ignore[unused-class]
+    HYV4FlashForCausalLMMixin, HYV4ForCausalLM
+):
     model_cls = HYV4FlashModel
     supports_lora = False  # type: ignore[assignment]
     supports_pp = False  # type: ignore[assignment]

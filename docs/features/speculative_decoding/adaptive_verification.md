@@ -14,7 +14,7 @@ The practical effect is that one configuration holds up across the whole load ra
 
 Adaptive verification is supported for model-based drafters (EAGLE, MTP, DFlash, DSpark, etc.) and for [suffix decoding](suffix.md#adaptive-verification). The per-position acceptance estimates come from one of three sources:
 
-- **Confidence head**: DSpark checkpoints that ship a trained confidence head use its predictions directly.
+- **Confidence head**: DSpark checkpoints that ship a trained confidence head use its predictions directly. Set `use_confidence_head: false` to use the online acceptance estimator instead.
 - **Online acceptance estimator**: every other model-based drafter predicts acceptance from its draft logits with a small logistic model, recalibrated during serving against the target's verification results.
 - **Suffix acceptance statistics**: suffix decoding has no draft logits, so it estimates acceptance from the observed acceptance rate of past drafts with the same source (own history or corpus), match length and position.
 

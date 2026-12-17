@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from array import array
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
     )
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
     from vllm.distributed.ec_transfer.ec_events import ECCacheEvent
+    from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumScheduled
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
     from vllm.lora.request import LoRARequest
     from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
@@ -30,6 +32,7 @@ if TYPE_CHECKING:
 else:
     AuxOutputConnectorMetadata = object
     ECConnectorMetadata = object
+    KVChecksumScheduled = object
     KVConnectorMetadata = object
     KVCacheBlockCopy = object
     LoRARequest = object
@@ -46,13 +49,16 @@ class NewRequestData:
     mm_features: list[MultiModalFeatureSpec]
     sampling_params: SamplingParams | None
     pooling_params: PoolingParams | None
-    block_ids: tuple[list[int], ...]
+    # One int32 array per KV cache group.
+    packed_block_ids: "tuple[array[int], ...]"
     num_computed_tokens: int
     lora_request: LoRARequest | None
     # All the tokens to prefill: the prompt, plus any generated tokens on resume.
     prefill_token_ids: list[int]
+    # Only rows (and flags) from prompt position `prompt_embeds_offset` on.
     prompt_embeds: "torch.Tensor | None" = None
     prompt_is_token_ids: list[bool] | None = None
+    prompt_embeds_offset: int = 0
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
 
@@ -60,10 +66,18 @@ class NewRequestData:
     def from_request(
         cls,
         request: Request,
-        block_ids: tuple[list[int], ...],
+        packed_block_ids: "tuple[array[int], ...]",
         prefill_token_ids: list[int],
         uses_mrope: bool = False,
+        strip_computed_prompt_embeds: bool = False,
     ) -> "NewRequestData":
+        prompt_embeds = request.prompt_embeds
+        is_token_ids = request.prompt_is_token_ids
+        offset = 0
+        if strip_computed_prompt_embeds and prompt_embeds is not None:
+            offset = min(request.num_computed_tokens, len(prompt_embeds))
+            prompt_embeds = prompt_embeds[offset:]
+            is_token_ids = is_token_ids and is_token_ids[offset:]
         return cls(
             req_id=request.request_id,
             prompt_token_ids=request.prompt_token_ids,
@@ -74,26 +88,43 @@ class NewRequestData:
             ),
             sampling_params=request.sampling_params,
             pooling_params=request.pooling_params,
-            block_ids=block_ids,
+            packed_block_ids=packed_block_ids,
             num_computed_tokens=request.num_computed_tokens,
             lora_request=request.lora_request,
-            prompt_embeds=request.prompt_embeds,
-            prompt_is_token_ids=request.prompt_is_token_ids,
+            prompt_embeds=prompt_embeds,
+            prompt_is_token_ids=is_token_ids,
+            prompt_embeds_offset=offset,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
         )
 
+    @property
+    def block_ids(self) -> tuple[list[int], ...]:
+        """Read-only view of `packed_block_ids` as lists, converted on first access."""
+        return self._block_id_lists
+
+    @cached_property
+    def _block_id_lists(self) -> tuple[list[int], ...]:
+        block_ids = tuple(list(group) for group in self.packed_block_ids)
+        untrack_long_lists(block_ids)
+        return block_ids
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state.pop("_block_id_lists", None)
+        return state
+
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
         # Workers receive these by pickle and keep them only for this step.
-        untrack_long_lists((self.prompt_is_token_ids, *self.block_ids))
+        untrack_long_lists((self.prompt_is_token_ids,))
 
     @property
     def prompt_len(self) -> int:
         if self.prompt_token_ids is not None:
             return len(self.prompt_token_ids)
         if self.prompt_embeds is not None:
-            return self.prompt_embeds.shape[0]
+            return self.prompt_embeds_offset + self.prompt_embeds.shape[0]
         return 0
 
     def __repr__(self) -> str:
@@ -107,10 +138,11 @@ class NewRequestData:
             f"prefill_token_ids={self.prefill_token_ids},"
             f"mm_features={self.mm_features},"
             f"sampling_params={self.sampling_params},"
-            f"block_ids={self.block_ids},"
+            f"packed_block_ids={self.packed_block_ids},"
             f"num_computed_tokens={self.num_computed_tokens},"
             f"lora_request={self.lora_request},"
-            f"prompt_embeds_shape={prompt_embeds_shape}"
+            f"prompt_embeds_shape={prompt_embeds_shape},"
+            f"prompt_embeds_offset={self.prompt_embeds_offset}"
             ")"
         )
 
@@ -129,10 +161,11 @@ class NewRequestData:
             f"prefill_token_ids_len={len(self.prefill_token_ids)},"
             f"mm_features={self.mm_features},"
             f"sampling_params={self.sampling_params},"
-            f"block_ids={self.block_ids},"
+            f"packed_block_ids={self.packed_block_ids},"
             f"num_computed_tokens={self.num_computed_tokens},"
             f"lora_request={self.lora_request},"
-            f"prompt_embeds_shape={prompt_embeds_shape}"
+            f"prompt_embeds_shape={prompt_embeds_shape},"
+            f"prompt_embeds_offset={self.prompt_embeds_offset}"
             ")"
         )
 
@@ -243,7 +276,9 @@ class KVConnectorBlockState:
 
 @dataclass
 class SchedulerOutput:
-    # list of the requests that are scheduled for the first time.
+    # list of requests installed or reinstalled on workers for this step (initial
+    # admission, preempted requests resumed after re-admission, or streaming
+    # requests receiving a new turn).
     # We cache the request's data in each worker process, so that we don't
     # need to re-send it every scheduling step.
     scheduled_new_reqs: list[NewRequestData]
@@ -275,9 +310,9 @@ class SchedulerOutput:
     # freed from the encoder cache.
     free_encoder_mm_hashes: list[str]
 
-    # Request-local CPU payload updates: None releases a consumed input; a
-    # payload restores it for re-encoding after KV-load rollback. GPU embeddings
-    # and the feature's identifier/placeholder metadata are unaffected.
+    # Request-local CPU payload updates: None releases a consumed input.
+    # GPU embeddings and the feature's identifier/placeholder metadata are
+    # unaffected.
     encoder_input_updates: dict[str, dict[int, "MultiModalKwargsItem | None"]] = field(
         default_factory=dict
     )
@@ -312,6 +347,9 @@ class SchedulerOutput:
     # the connector for finished transfers between steps.
     has_pending_kv_transfers: bool = False
 
+    # KV blocks the workers checksum this step, when KV checksums are enabled.
+    kv_checksum_scheduled: KVChecksumScheduled | None = None
+
     # Execution-auxiliary output control metadata consumed by the worker connector.
     aux_output_connector_metadata: AuxOutputConnectorMetadata | None = None
 
@@ -332,6 +370,10 @@ class SchedulerOutput:
 
     # Scheduler-local; always None by the time this reaches a worker.
     kv_connector_block_state: KVConnectorBlockState | None = None
+
+    # KV checksums of producer requests finished since the last step, for
+    # connectors that send them in their own messages. Scheduler-local.
+    kv_checksums_to_send: dict[str, bytes] | None = None
 
     # Dynamic speculative decoding: optimal K chosen by scheduler.
     # Number of spec tokens to schedule for the next step.

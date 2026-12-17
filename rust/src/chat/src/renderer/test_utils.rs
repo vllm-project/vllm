@@ -366,3 +366,69 @@ pub(crate) fn tool_search_request(references: &[&str]) -> ChatRequest {
         .insert("thinking".into(), Value::Bool(false));
     request
 }
+
+/// A tool search turn whose result loads a tool the request does not declare,
+/// as a Responses `tool_search_output` does, with thinking off: `tool_search`
+/// is the only declared tool. With `searched`, the user turn is followed by a
+/// search call, a result that references `get_weather` and carries its
+/// definition, and user text.
+pub(crate) fn loaded_tool_search_request(searched: bool) -> ChatRequest {
+    let mut messages = vec![ChatMessage::user("weather in Paris?")];
+    if searched {
+        let get_weather = tool(
+            "get_weather",
+            "Weather",
+            json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+            false,
+        );
+        messages.extend([
+            ChatMessage::assistant_blocks(vec![AssistantContentBlock::ToolCall(
+                AssistantToolCall {
+                    id: "call_1".to_string(),
+                    name: "tool_search".to_string(),
+                    arguments: r#"{"query": "weather"}"#.to_string(),
+                },
+            )]),
+            ChatMessage::ToolResponse {
+                content: vec![ChatContentPart::tool_reference("get_weather")].into(),
+                tool_call_id: "call_1".to_string(),
+                tools: Some(vec![get_weather]),
+            },
+            ChatMessage::user("go on"),
+        ]);
+    }
+    let tools = vec![tool(
+        "tool_search",
+        "Search tools",
+        json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+        false,
+    )];
+    let tool_context = ResolvedToolContext::new(&messages, tools, None, true).unwrap();
+    let mut request = ChatRequest {
+        messages,
+        tool_context,
+        ..ChatRequest::for_test()
+    };
+    request
+        .chat_options
+        .template_kwargs
+        .insert("thinking".into(), Value::Bool(false));
+    request
+}
+
+/// Render [`loaded_tool_search_request`] before and after the search, check
+/// that the prompt up to the end of the first user turn is the same, so the
+/// loaded tool is not listed up front, and return the prompt after the search.
+pub(crate) fn assert_tool_search_keeps_prompt_prefix(
+    render: impl Fn(&ChatRequest) -> String,
+) -> String {
+    let mut before = loaded_tool_search_request(false);
+    before.chat_options.generation_prompt_mode = GenerationPromptMode::NoGenerationPrompt;
+    let before = render(&before);
+    let after = render(&loaded_tool_search_request(true));
+    assert!(
+        after.starts_with(&before),
+        "prompt before the search:\n{before}\nafter:\n{after}"
+    );
+    after
+}

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use vllm_tokenizer::{DecodedText, DynTokenizer};
+use vllm_tokenizer::DecodedText;
 use winnow::ascii::{digit1, multispace0 as ws0};
 use winnow::combinator::{alt, eof, opt, seq};
 use winnow::prelude::*;
@@ -11,7 +11,9 @@ use winnow::stream::Partial;
 use winnow::token::{literal, rest, take_until, take_while};
 
 use super::utils::{JsonObjectScanState, parse_buffered_event, safe_text_len, take_json_object};
-use super::{Result, ToolCallDelta, ToolParser, ToolParserError, ToolParserOutput};
+use super::{
+    Result, ToolCallDelta, ToolParser, ToolParserContext, ToolParserError, ToolParserOutput,
+};
 use crate::tool::{StructuralTagBuilder, Tool};
 
 const TOOL_CALLS_START: &str = "<|tool_calls_section_begin|>";
@@ -137,16 +139,13 @@ impl KimiK2ToolParser {
         self.call_ids.clear();
         std::mem::take(&mut self.buffer)
     }
+
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self::new(ctx.tools)))
+    }
 }
 
 impl ToolParser for KimiK2ToolParser {
-    fn create(tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tools)))
-    }
-
     fn preserve_special_tokens(&self) -> bool {
         true
     }

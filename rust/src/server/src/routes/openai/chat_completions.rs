@@ -9,16 +9,13 @@ use std::result::Result;
 use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::{StreamExt as _, future};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
-use tracing::{debug, error, info};
-use tracing_futures::Instrument as _;
+use tracing::{Instrument as _, debug, error, info};
 use vllm_chat::{
     AssistantBlockKind, AssistantMessageExt as _, ChatEvent, ChatEventStream, ChatEventStreamTrait,
     ChatRequest, CollectedAssistantMessage, FinishReason,
@@ -30,7 +27,9 @@ use vllm_text::DecodedLogprobs;
 use self::convert::{ResponseOptions, prepare_chat_request};
 pub(crate) use self::types::ChatCompletionRequest;
 use crate::config::ApiServerOptions;
-use crate::error::{ApiError, bail_server_error, chat_request_error, engine_error};
+use crate::error::{
+    ApiError, bail_invalid_request, bail_server_error, chat_request_error, engine_error,
+};
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::chat_completions::types::{
     AssistantRole, ChatCompletionChoice, ChatCompletionMessage, ChatCompletionResponse,
@@ -56,16 +55,26 @@ use crate::routes::output_log::{
 use crate::state::AppState;
 use crate::utils::npy_base64;
 use crate::utils::{
-    ResolvedRequestContext, openai_sse_stream, resolve_request_context, sse_response,
-    unix_timestamp,
+    InstrumentStreamExt as _, Json, ResolvedRequestContext, openai_sse_stream,
+    resolve_request_context, sse_response, unix_timestamp,
 };
 
+/// Lower a chat completion request for `/v1/chat/completions/render`.
+///
+/// Render-only: rejects beam search, which a `GenerateRequest` cannot carry.
 pub(crate) fn lower_chat_request(
     request: ChatCompletionRequest,
     lora_resolution: &LoraModelResolution,
     ctx: ResolvedRequestContext,
 ) -> Result<ChatRequest, ApiError> {
-    prepare_chat_request(request, lora_resolution, ctx).map(|prepared| prepared.chat_request)
+    let prepared = prepare_chat_request(request, lora_resolution, ctx)?;
+    if prepared.beam_search.is_some() {
+        bail_invalid_request!(
+            param = "use_beam_search",
+            "Beam search is not supported by the render endpoint"
+        );
+    }
+    Ok(prepared.chat_request)
 }
 
 /// Validate one chat completion request and proxy it into the shared
@@ -73,9 +82,8 @@ pub(crate) fn lower_chat_request(
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<ChatCompletionRequest>, JsonRejection>,
+    Json(body): Json<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body?;
     let stream = body.stream;
     let request_context =
         resolve_request_context(&headers, "chatcmpl-", body.request_id.as_deref())?;
@@ -102,14 +110,20 @@ pub async fn chat_completions(
     // Like Python, report reasoning-token details only when a reasoning parser
     // is configured to count them.
     let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
-
-    let n = prepared.n;
-    let chat_streams = state
-        .chat
-        .chat_n(prepared.chat_request, n)
-        .instrument(request_span.clone())
-        .await
-        .map_err(|error| chat_request_error("failed to submit chat request", error))?;
+    let chat_streams = match prepared.beam_search {
+        // The search finishes before the response starts, so a stream sends
+        // each beam whole, as Python's does.
+        Some(params) => (state.chat.beam_search(prepared.chat_request, params))
+            .instrument(request_span.clone())
+            .await
+            .map_err(|error| chat_request_error("failed to run beam search", error))?,
+        None => state
+            .chat
+            .chat_n(prepared.chat_request, prepared.n)
+            .instrument(request_span.clone())
+            .await
+            .map_err(|error| chat_request_error("failed to submit chat request", error))?,
+    };
 
     if stream {
         let chunk_streams = chat_streams
@@ -129,8 +143,8 @@ pub async fn chat_completions(
                 )
             })
             .collect();
-        let sse_stream =
-            openai_sse_stream(merge_choice_chunk_streams(chunk_streams)).instrument(request_span);
+        let sse_stream = openai_sse_stream(merge_choice_chunk_streams(chunk_streams))
+            .instrument_stream(request_span);
 
         Ok(sse_response(
             sse_stream,
@@ -1122,12 +1136,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "hi".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "hi", -0.1, 1)],
                     }],
                 }),
                 token_ids: vec![],
@@ -1234,12 +1243,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "think".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "think", -0.1, 1)],
                     }],
                 }),
                 token_ids: vec![],
@@ -1431,12 +1435,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 11,
-                            token: "think".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(11, "think", -0.1, 1)],
                     }],
                 }),
                 token_ids: vec![11],
@@ -1450,12 +1449,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 22,
-                            token: "answer".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(22, "answer", -0.2, 1)],
                     }],
                 }),
                 token_ids: vec![22],
@@ -1530,12 +1524,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 11,
-                            token: "<think>".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(11, "<think>", -0.1, 1)],
                     }],
                 }),
                 token_ids: vec![11],
@@ -1549,12 +1538,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 12,
-                            token: "think".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(12, "think", -0.2, 1)],
                     }],
                 }),
                 token_ids: vec![12],
@@ -1568,12 +1552,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 13,
-                            token: "</think>".to_string(),
-                            logprob: -0.3,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(13, "</think>", -0.3, 1)],
                     }],
                 }),
                 token_ids: vec![13],
@@ -1591,12 +1570,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 22,
-                            token: "answer".to_string(),
-                            logprob: -0.4,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(22, "answer", -0.4, 1)],
                     }],
                 }),
                 token_ids: vec![22],

@@ -64,6 +64,8 @@ In the response, `usage.prompt_tokens_details` is copied from `generate_response
     --8<-- "vllm/entrypoints/scale_out/token_in_token_out/protocol.py:derender-completion-request"
     ```
 
+Both non-streaming endpoints preserve `kv_transfer_params` and `ec_transfer_params` from generate. For multiple completion prompts, derender checks each field independently and returns `null` for any field that differs across responses.
+
 Streaming requests set `stream: true` and carry one generate chunk (`generate_chunk`) plus `stream_state` instead of a complete response.
 
 `/v1/chat/completions/derender` with `stream: true`:

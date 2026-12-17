@@ -45,7 +45,10 @@ use winnow::prelude::*;
 use winnow::stream::{Partial, Stream};
 use winnow::token::{literal, rest};
 
-use super::{Result, UnifiedParser, UnifiedParserError, UnifiedParserOutput, marker_token};
+use super::{
+    Result, UnifiedParser, UnifiedParserContext, UnifiedParserError, UnifiedParserOutput,
+    marker_token,
+};
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext, ToolStrictLevel};
 use crate::tool::{Tool, ToolCallDelta};
 use crate::utils::{
@@ -250,16 +253,13 @@ impl ErgoUnifiedParser {
         self.call_count = 0;
         self.buffer.take().text
     }
+
+    pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
+    }
 }
 
 impl UnifiedParser for ErgoUnifiedParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Self::new(tools, tokenizer).map(|parser| Box::new(parser) as Box<dyn UnifiedParser>)
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.reset_state();
         // Only the thinking generation prompt ends with an open reasoning block.

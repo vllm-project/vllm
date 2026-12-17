@@ -83,6 +83,21 @@ else:
 
 logger = init_logger(__name__)
 
+
+def _quantizes_weights(args: QuantizationConfigArgs | None) -> bool:
+    """Whether `args` quantizes any weights (not only activations)."""
+    return args is not None and (
+        any(
+            spec is not None and spec.weight is not None
+            for spec in (args.linear, args.moe, args.lm_head)
+        )
+        or any(
+            isinstance(target, str) or target.weight is not None
+            for target in (args.targets or {}).values()
+        )
+    )
+
+
 # Default size of the renderer thread pool when --renderer-num-workers is not set.
 DEFAULT_RENDERER_NUM_WORKERS = 4
 
@@ -106,6 +121,7 @@ TokenizerMode = Literal[
     "deepseek_v4",
     "ergo",
     "inkling",
+    "intellect4",
     "kimi_k3",
     "cohere",
 ]
@@ -121,15 +137,7 @@ HfOverrides = dict[str, Any] | Callable[[PreTrainedConfig], PreTrainedConfig]
 ModelImpl = Literal["auto", "vllm", "transformers", "terratorch"]
 LayerBlockType = Literal["attention", "linear_attention", "mamba"]
 
-_ATTENTION_LAYER_TYPES = frozenset(
-    {
-        "full_attention",
-        "indexed_attention",
-        # TODO: Delete below once Transformers 5.18.0 is the minimum required version.
-        "deepseek_sparse_attention",
-        "qwen_sparse_attention",
-    }
-)
+_ATTENTION_LAYER_TYPES = frozenset({"full_attention", "indexed_attention"})
 """`layer_types` spellings that consume a full attention KV cache. Sparse
 attention still caches every token, so it counts as attention here."""
 
@@ -207,6 +215,11 @@ class ModelConfig:
       (GLM-5.3-Flash). GLM-5.3-Flash multimodal inputs require the Rust
       frontend; Python supports text-only inference with image and video
       limits set to zero.
+    - "intellect4" will always use the "hf" tokenizer but render chat
+      prompts with the INTELLECT-4 encoding instead of a Jinja template.
+      INTELLECT-4 checkpoints are `DeepseekV4ForCausalLM`, so "auto" does
+      not select it; pair it with `--reasoning-parser intellect4` and
+      `--tool-call-parser intellect4`.
     - "cohere" uses the standard HF tokenizer but renders the chat template
       via the `cohere_melody` library (cmd3 / cmd4 templates) instead of
       Jinja, and surfaces grounded-citation metadata on responses.
@@ -483,6 +496,7 @@ class ModelConfig:
     mm_encoder_fp8_scale_path: InitVar[str | None] = None
     mm_encoder_fp8_scale_save_path: InitVar[str | None] = None
     mm_encoder_fp8_scale_save_margin: InitVar[float | None] = None
+    mm_encoder_fp8_scale_save_every_wrap: InitVar[bool | None] = None
     interleave_mm_strings: InitVar[bool | None] = None
     skip_mm_profiling: InitVar[bool | None] = None
     video_pruning_rate: InitVar[float | None] = None
@@ -629,6 +643,7 @@ class ModelConfig:
         mm_encoder_fp8_scale_path: str | None,
         mm_encoder_fp8_scale_save_path: str | None,
         mm_encoder_fp8_scale_save_margin: float | None,
+        mm_encoder_fp8_scale_save_every_wrap: bool | None,
         interleave_mm_strings: bool | None,
         skip_mm_profiling: bool | None,
         video_pruning_rate: float | None,
@@ -927,7 +942,7 @@ class ModelConfig:
                 mm_processor_kwargs, mm_processor_device
             )
 
-            mm_config_kwargs = dict(
+            mm_config_kwargs: dict[str, Any] = dict(
                 language_model_only=language_model_only,
                 limit_per_prompt=limit_mm_per_prompt,
                 enable_mm_embeds=enable_mm_embeds,
@@ -945,6 +960,9 @@ class ModelConfig:
                 mm_encoder_fp8_scale_path=mm_encoder_fp8_scale_path,
                 mm_encoder_fp8_scale_save_path=mm_encoder_fp8_scale_save_path,
                 mm_encoder_fp8_scale_save_margin=mm_encoder_fp8_scale_save_margin,
+                mm_encoder_fp8_scale_save_every_wrap=(
+                    mm_encoder_fp8_scale_save_every_wrap
+                ),
                 interleave_mm_strings=interleave_mm_strings,
                 skip_mm_profiling=skip_mm_profiling,
                 video_pruning_rate=video_pruning_rate,
@@ -960,19 +978,15 @@ class ModelConfig:
                 k: v for k, v in mm_config_kwargs.items() if v is not None
             }
 
-            self.multimodal_config = MultiModalConfig(**mm_config_kwargs)  # type: ignore[arg-type]
+            self.multimodal_config = MultiModalConfig(**mm_config_kwargs)
 
             pruning_spec = self.multimodal_config.get_video_pruning_spec()
             supported_pruning = self._model_info.supported_video_pruning_methods
-            if (
-                pruning_spec is not None
-                and supported_pruning
-                and pruning_spec[0] not in supported_pruning
-            ):
+            if pruning_spec is not None and pruning_spec[0] not in supported_pruning:
                 raise ValueError(
                     f"Video pruning method '{pruning_spec[0]}' is not "
                     f"supported by {self._model_info.architecture} "
-                    f"(supported methods: {supported_pruning})."
+                    f"(supported methods: {supported_pruning or 'none'})."
                 )
 
             if (
@@ -992,6 +1006,11 @@ class ModelConfig:
             # Rebuild after multimodal_config exists so text-only mm_prefix
             # clearing is applied (and cached for later with_hf_config calls).
             self.model_arch_config = self.get_model_arch_config()
+        elif video_pruning_rate:
+            raise ValueError(
+                "Video pruning is not supported by text-only model "
+                f"{self._model_info.architecture}."
+            )
 
         if self.disable_sliding_window:
             # Set after get_and_verify_max_len to ensure that max_model_len
@@ -1497,7 +1516,6 @@ class ModelConfig:
             # `override_quantization_method` method) must be checked in order
             # of preference (this is particularly important for GPTQ).
             overrides = [
-                "inkling2",
                 "auto_gptq",
                 "gptq",
                 "gptq_marlin",
@@ -1583,6 +1601,26 @@ class ModelConfig:
                 )
             self.quantization_config = online_args
 
+        if (
+            self.quantization is None
+            and quant_cfg is None
+            and self.quantization_config is not None
+        ):
+            # An unquantized checkpoint has no quant method to compose with, so
+            # quantization_config only takes effect as online quantization.
+            online_args = resolve_quantization_config(
+                "online", self.quantization_config
+            )
+            if not _quantizes_weights(online_args):
+                raise ValueError(
+                    "quantization_config quantizes no weights and the checkpoint "
+                    "is not quantized, so it would have no effect. Give a weight "
+                    "spec in `linear`, `moe`, `lm_head` or `targets`, or set "
+                    "`quantization`."
+                )
+            self.quantization = "online"
+            self.quantization_config = online_args
+
         if self.quantization is not None:
             if self.quantization not in supported_quantization:
                 raise ValueError(
@@ -1593,16 +1631,7 @@ class ModelConfig:
                 self.quantization, self.quantization_config
             )
             # Activation-only overrides do not replace checkpoint weights.
-            has_online_weights = online_args is not None and (
-                any(
-                    spec is not None and spec.weight is not None
-                    for spec in (online_args.linear, online_args.moe)
-                )
-                or any(
-                    isinstance(target, str) or target.weight is not None
-                    for target in (online_args.targets or {}).values()
-                )
-            )
+            has_online_weights = _quantizes_weights(online_args)
             quant_cls = me_quant.get_quantization_config(self.quantization)
             # Without checkpoint metadata, mxfp4/mxfp8 may still be online
             # shorthands; keep their existing model-level validation.
@@ -1730,7 +1759,25 @@ class ModelConfig:
                 dcp_over_tp = (
                     decode_context_parallel_size // prefill_context_parallel_size
                 )
-                if tensor_parallel_size <= total_num_kv_heads:
+                replicas_per_head = tensor_parallel_size // total_num_kv_heads
+                spans_kv_heads = (
+                    replicas_per_head >= 1
+                    and dcp_over_tp > replicas_per_head
+                    and self._model_info.supports_multi_kv_head_dcp
+                )
+                if spans_kv_heads:
+                    if (
+                        tensor_parallel_size % total_num_kv_heads
+                        or dcp_over_tp % replicas_per_head
+                    ):
+                        raise ValueError(
+                            "DCP groups spanning KV heads require equal TP replication "
+                            "per KV head, with dcp_size // pcp_size a multiple of "
+                            f"the replicas per KV head ({replicas_per_head})."
+                        )
+                    # Each KV head partitions its queries among its own replicas.
+                    dcp_over_tp = replicas_per_head
+                elif tensor_parallel_size <= total_num_kv_heads:
                     raise ValueError(
                         "Decode context parallelism for GQA/MQA requires "
                         f"`--tensor-parallel-size` ({tensor_parallel_size}) to be "
@@ -1744,10 +1791,8 @@ class ModelConfig:
                         "`--decode-context-parallel-size`."
                     )
 
-                max_dcp_size = (
-                    tensor_parallel_size // total_num_kv_heads
-                ) * prefill_context_parallel_size
-                if decode_context_parallel_size > max_dcp_size:
+                max_dcp_size = replicas_per_head * prefill_context_parallel_size
+                if dcp_over_tp > replicas_per_head:
                     raise ValueError(
                         "`--decode-context-parallel-size` "
                         f"({decode_context_parallel_size}) exceeds the maximum "
@@ -2248,12 +2293,13 @@ class ModelConfig:
         return mrope_num_dims(self.hf_config)
 
     @property
-    def is_multimodal_model(self) -> bool:
-        return self.multimodal_config is not None
+    def hf_config_revision(self) -> str | None:
+        """Revision of the repo the HF config is loaded from."""
+        return self._hf_config_revision or self.revision
 
     @property
-    def is_multimodal_raw_input_only_model(self) -> bool:
-        return self._model_info.supports_multimodal_raw_input_only
+    def is_multimodal_model(self) -> bool:
+        return self.multimodal_config is not None
 
     @property
     def supports_multimodal_inputs(self) -> bool:
@@ -2321,12 +2367,6 @@ class ModelConfig:
         """For a speculative decoding draft model, the config class of the
         speculator it's for, if it declares one (see `SpeculativeDraftModel`)."""
         return self._model_info.speculator_config_class
-
-    @property
-    def may_use_target_embed(self) -> bool:
-        """For a speculative decoding draft model, whether it may reuse the
-        target's input embedding under pipeline parallelism."""
-        return self._model_info.may_use_target_embed
 
     @property
     def supports_replayssm(self) -> bool:
@@ -2882,9 +2922,9 @@ def _get_and_verify_max_len(
             # loading HF config
             rope_type = rp["rope_type"]
 
-            # YaRN variants leave max_position_embeddings already scaled, as
-            # Transformers' _compute_yarn_parameters assumes, so `factor` must
-            # not be applied to it again.
+            # YaRN variants and proportional RoPE leave max_position_embeddings
+            # already scaled, as Transformers assumes, so `factor` must not be
+            # applied to it again.
             if rope_type not in (
                 "su",
                 "longrope",
@@ -2892,6 +2932,7 @@ def _get_and_verify_max_len(
                 "yarn",
                 "deepseek_yarn",
                 "deepseek_llama_scaling",
+                "proportional",
             ):
                 # NOTE: rope_type == "default" does not define factor https://github.com/huggingface/transformers/blob/v4.45.2/src/transformers/modeling_rope_utils.py
                 # NOTE: This assumes all layer types have the same scaling factor.

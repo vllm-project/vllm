@@ -176,7 +176,7 @@ mod tests {
     #[test]
     fn hisparse_stats_are_recorded_into_hisparse_metrics() {
         let metrics = Metrics::new();
-        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
         let hisparse_series = || {
             metrics
                 .render()

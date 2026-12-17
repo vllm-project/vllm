@@ -19,7 +19,7 @@ else()
   FetchContent_Declare(
         flashmla
         GIT_REPOSITORY https://github.com/vllm-project/FlashMLA
-        GIT_TAG b18ed7442d7da2fdc38eac11436e28acc04cb1e6
+        GIT_TAG 2afdac42fdd8418d86e410768efed2930250a7e7
         GIT_PROGRESS TRUE
         CONFIGURE_COMMAND ""
         BUILD_COMMAND ""
@@ -48,11 +48,7 @@ install(FILES "${FLASHMLA_VENDOR_DIR}/flash_mla_interface.py"
         DESTINATION vllm/third_party/flashmla/
         COMPONENT _flashmla_C)
 
-# The FlashMLA kernels only work on hopper and require CUDA 12.3 or later.
-# Only build FlashMLA kernels if we are building for something compatible with 
-# sm90a
-
-# CUDA 12.9 introduced the family-specific targets (10.0f).
+# CUDA 12.9 introduced the SM100 family target.
 cuda_archs_for_compiler(FLASH_MLA_ARCHS "${CUDA_ARCHS}"
     12.3: 9.0a
     12.8: 10.0a
@@ -80,7 +76,6 @@ if(FLASH_MLA_ARCHS)
 
         # sm100 sparse prefill
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd/head64/instantiations/phase1_h64_k512.cu
-        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd/head128/instantiations/phase1_k512.cu
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/instantiations/phase1_k512.cu
 
         # sm100 sparse decode

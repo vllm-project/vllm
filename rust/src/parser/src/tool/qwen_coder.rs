@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
+use vllm_tokenizer::{DecodedText, Tokenizer};
 use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, delimited, eof, repeat, seq, terminated};
 use winnow::prelude::*;
@@ -14,7 +14,10 @@ use super::utils::{
     Attributed, AttributedExt as _, Marker, MarkerScanState, MarkerToken,
     parse_buffered_event_attributed, safe_text_len_mul, take_until_marker,
 };
-use super::{JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserError, ToolParserOutput};
+use super::{
+    JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserContext, ToolParserError,
+    ToolParserOutput,
+};
 use crate::output_grammar::{self, OutputGrammarContext};
 use crate::tool::{StructuralTagBuilder, Tool};
 
@@ -219,16 +222,13 @@ impl Qwen3CoderToolParser {
         self.emitted_tool_count = 0;
         std::mem::take(&mut self.buffer).text
     }
+
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer.as_ref())))
+    }
 }
 
 impl ToolParser for Qwen3CoderToolParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tools, tokenizer.as_ref())))
-    }
-
     fn preserve_special_tokens(&self) -> bool {
         self.preserve_special_tokens
     }
@@ -413,12 +413,16 @@ mod tests {
         collect_attributed_stream, decode_ids, split_by_chars, test_tools,
     };
     use crate::tool::tests::assert_tool_framing_preserves_body_whitespace_with;
-    use crate::tool::{Result, ToolParserOutput};
+    use crate::tool::{Result, ToolParserContext, ToolParserOutput};
 
     #[test]
     fn preserves_special_tokens_only_for_special_wrappers() {
         let create = |tokenizer: TestTokenizer| {
-            Qwen3CoderToolParser::create(&test_tools(), std::sync::Arc::new(tokenizer)).unwrap()
+            Qwen3CoderToolParser::create(ToolParserContext {
+                tools: &test_tools(),
+                tokenizer: std::sync::Arc::new(tokenizer),
+            })
+            .unwrap()
         };
         let special = TestTokenizer::new()
             .with_special_token(TOOL_CALL_START, 300)
@@ -512,7 +516,6 @@ mod tests {
         use crate::output_grammar::{OutputGrammarContext, ToolStrictLevel};
         use crate::tool::{MiMoToolParser, Step5ToolParser};
 
-        type Create = fn(&[Tool], vllm_tokenizer::DynTokenizer) -> Result<Box<dyn ToolParser>>;
         let tools = test_tools();
         let ctx = OutputGrammarContext {
             tools: &tools[..1],
@@ -525,13 +528,19 @@ mod tests {
             .with_regular_token("<think>", 258)
             .with_regular_token("</think>", 259);
 
-        for (name, create) in [
-            ("qwen3_coder", Qwen3CoderToolParser::create as Create),
+        type Create = fn(ToolParserContext<'_>) -> Result<Box<dyn ToolParser>>;
+        let creators: [(&str, Create); 3] = [
+            ("qwen3_coder", Qwen3CoderToolParser::create),
             ("mimo", MiMoToolParser::create),
             ("step5", Step5ToolParser::create),
-        ] {
+        ];
+        for (name, create) in creators {
             let grammar = |tokenizer: TestTokenizer| {
-                let parser = create(&tools, Arc::new(tokenizer)).unwrap();
+                let parser = create(ToolParserContext {
+                    tools: &tools,
+                    tokenizer: Arc::new(tokenizer),
+                })
+                .unwrap();
                 serde_json::to_value(parser.build_call_format(&ctx).unwrap().unwrap()).unwrap()
             };
             let tag = &grammar(with_think.clone())["tags"][0];
@@ -1140,7 +1149,8 @@ mod tests {
 
     #[test]
     fn tool_framing_preserves_body_whitespace_across_chunk_boundaries() {
-        assert_tool_framing_preserves_body_whitespace_with::<Qwen3CoderToolParser>(
+        assert_tool_framing_preserves_body_whitespace_with(
+            Qwen3CoderToolParser::create,
             tokenizer(),
             "\n\n",
             "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",

@@ -264,6 +264,13 @@ impl Tokenizer for TestTokenizer {
         Ok(output)
     }
 
+    fn token_bytes(&self, token_id: u32) -> Option<Vec<u8>> {
+        match self.id_to_token.get(&token_id) {
+            Some(token) => Some(token.text.clone().into_bytes()),
+            None => u8::try_from(token_id).ok().map(|byte| vec![byte]),
+        }
+    }
+
     fn token_to_id(&self, token: &str) -> Option<u32> {
         self.token_to_id.get(token).copied().or_else(|| {
             let bytes = token.as_bytes();

@@ -81,8 +81,7 @@ class LongCatMultiTokenPredictor(nn.Module):
     ):
         super().__init__()
         config = vllm_config.model_config.hf_config
-        # TODO: Use `num_hidden_layers` once Transformers 5.18.0 is the minimum
-        self.mtp_start_layer_idx = config.num_layers * 2
+        self.mtp_start_layer_idx = config.num_hidden_layers
         self.num_mtp_layers = 1
         self.layers = torch.nn.ModuleDict(
             {

@@ -12,8 +12,10 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.utils import (
+    MAMBA_LAYERS,
     gdn_spec,
     mamba2_spec,
+    mamba_rank_pages,
     transfer_kv,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import pair_shards
@@ -209,6 +211,29 @@ def test_hetero_tp_transfer_assembles_decode_mamba_state(p_tp, d_tp, spec_cls):
             p_spec, [block for _, block in p_pages], p_tp, d_spec, d_page, d_tp, d_rank
         )
         assert torch.equal(d_page[0], expected)
+
+
+@pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1), (4, 2), (2, 4)])
+@pytest.mark.parametrize("name", list(MAMBA_LAYERS))
+def test_hetero_tp_transfer_assembles_real_layer_states(p_tp, d_tp, name):
+    """The components that real layers declare let a decode rank assemble its
+    state from prefill ranks of another TP size, including Mamba2's B and C,
+    which ranks hold whole when there is one group."""
+
+    def pages(tp_size: int, tp_rank: int):
+        spec, page = mamba_rank_pages(name, tp_size, tp_rank, NUM_BLOCKS)
+        raw = page.flatten()
+        return spec, (raw, raw.view(torch.int8).view(NUM_BLOCKS, 1, 1, -1))
+
+    p_pages = [pages(p_tp, rank) for rank in range(p_tp)]
+    for d_rank in range(d_tp):
+        d_spec, d_cache = pages(d_tp, d_rank)
+        expected = d_cache[0].clone()
+        d_cache[0].zero_()
+        transfer_kv(
+            p_pages[0][0], [c for _, c in p_pages], p_tp, d_spec, d_cache, d_tp, d_rank
+        )
+        assert torch.equal(d_cache[0], expected)
 
 
 def test_mamba_spec_without_tp_layout_transfers_only_whole_pages():

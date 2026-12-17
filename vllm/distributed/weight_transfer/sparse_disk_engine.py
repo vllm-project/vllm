@@ -550,6 +550,7 @@ class SparseDiskTrainerWeightTransferEngine(
             source=source,
             is_sender=init_info.is_sender,
         )
+        engine._apply_pause_config(init_info)
         if engine.is_sender:
             client.init_weight_transfer_engine(
                 {"patch_dir": engine.patch_dir, "base_version": engine.version}
@@ -566,6 +567,7 @@ class SparseDiskTrainerWeightTransferEngine(
         """Update the inference side to the last published version."""
         if not self.is_sender:
             return
-        self.client.start_weight_update()
-        self.client.update_weights({"version": self.version})
-        self.client.finish_weight_update()
+        with self._pause_for_update():
+            self.client.start_weight_update()
+            self.client.update_weights({"version": self.version})
+            self.client.finish_weight_update()

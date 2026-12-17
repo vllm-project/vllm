@@ -711,6 +711,11 @@ _FIELDS = {
     ),
     "arguments": lambda v: (_tool_turn(tool_call("f", json.dumps({"x": v}))), None),
     "arguments_key": lambda v: (_tool_turn(tool_call("f", json.dumps({v: 1}))), None),
+    # A non-string value is rendered as JSON, with its strings inside.
+    "arguments_json": lambda v: (
+        _tool_turn(tool_call("f", json.dumps({"x": [v]}))),
+        None,
+    ),
     "double_encoded": lambda v: (
         _tool_turn(tool_call("f", json.dumps(json.dumps({"x": v})))),
         None,
@@ -734,8 +739,17 @@ _FIELDS = {
 @pytest.mark.parametrize("token", [IMAGE_PLACEHOLDER, "</think>", REF])
 def test_reserved_tokens_in_text_are_plain_text(field, token):
     """As in deepseek-recipe, a reserved token in any client text is plain text;
-    only the grounding tokens in assistant content and reasoning stay special."""
-    special = token == REF and field in ("assistant", "reasoning_content")
+    only the grounding tokens in assistant content, reasoning, and (as in V4.1's
+    reference encoding, unlike deepseek-recipe) tool call arguments stay
+    special."""
+    special = token == REF and field in (
+        "assistant",
+        "reasoning_content",
+        "arguments",
+        "arguments_key",
+        "arguments_json",
+        "double_encoded",
+    )
 
     def render(value, tokenize):
         messages, tools = _FIELDS[field](value)

@@ -142,7 +142,16 @@ def _embed_dummy_video(worker) -> torch.Tensor:
 
 
 @pytest.mark.core_model
-def test_encoder_only_matches_full_model_for_pruned_video(vllm_runner, monkeypatch):
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        pytest.param(MODEL, id="qwen3-vl"),
+        pytest.param("Qwen/Qwen3.5-0.8B", id="qwen3-5"),
+    ],
+)
+def test_encoder_only_matches_full_model_for_pruned_video(
+    vllm_runner, monkeypatch, model_id
+):
     """Pruned video outputs include the embeddings of timestamp and vision
     marker tokens, so an encoder-only instance must still produce them."""
     # collective_rpc sends a function, which needs the pickle fallback.
@@ -151,7 +160,7 @@ def test_encoder_only_matches_full_model_for_pruned_video(vllm_runner, monkeypat
     embeddings = []
     for mm_encoder_only in (False, True):
         with vllm_runner(
-            MODEL,
+            model_id,
             mm_encoder_only=mm_encoder_only,
             video_pruning_rate=0.5,
             max_model_len=4096,

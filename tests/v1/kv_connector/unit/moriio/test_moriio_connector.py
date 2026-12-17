@@ -1201,20 +1201,20 @@ def _spec_vllm_config() -> VllmConfig:
     return vllm_config
 
 
-def test_spec_decode_rejected_with_sliding_window_groups():
-    """MoRIIO + speculative decoding fails closed on sliding-window models,
-    since the prompt-block clamp only covers full-attention groups. The only
-    reachable path is a uniform SWA model with HMA disabled."""
+def test_spec_decode_allowed_with_sliding_window_groups_without_mamba():
+    """Without Mamba, the WRITE-mode prompt-block clamp cuts sliding-window
+    groups to the same span on both peers, so MoRIIO + speculative decoding
+    no longer fails closed on sliding-window models (uniform SWA model with
+    HMA disabled here). The Mamba hybrid case still fails closed:
+    test_moriio_write_spec_swa.py::test_write_spec_swa_still_rejected_with_mamba."""
     vllm_config = _spec_vllm_config()
-    with (
-        set_current_vllm_config(vllm_config),
-        pytest.raises(NotImplementedError, match="speculative decoding"),
-    ):
-        MoRIIOConnector(
+    with set_current_vllm_config(vllm_config):
+        connector = MoRIIOConnector(
             vllm_config,
             KVConnectorRole.SCHEDULER,
             _make_sliding_window_only_kv_cache_config(),
         )
+    assert connector.connector_scheduler is not None
 
 
 def test_spec_decode_allowed_with_full_attention_only():

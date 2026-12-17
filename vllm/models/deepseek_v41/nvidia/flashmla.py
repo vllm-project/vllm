@@ -158,7 +158,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         )
         assert swa_metadata is not None
 
-        if self.use_pcp:
+        if swa_metadata.pcp_partitioned:
             num_tokens = (
                 swa_metadata.num_decode_tokens + swa_metadata.num_prefill_tokens
             )

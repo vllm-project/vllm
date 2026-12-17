@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Softcapped SwiGLU of the Inkling2 experts, fused with the down-projection
-input quantization (MXFP8)."""
+input quantization (NVFP4 or MXFP8)."""
 
 import torch
 
 from vllm.triton_utils import tl, tldevice, triton
 
 from .mxfp8 import _mxfp8_block, _store_mxfp8_block
-
-FP32_MAX = tl.constexpr(3.4028234663852886e38)
+from .nvfp4 import FP32_MAX, _quantize_block, _store_block
 
 
 @triton.jit
@@ -65,20 +64,41 @@ def _quantize_part(
     Scales,
     row,
     start,
+    encoder_scale,
+    decoder_scale,
+    outer_scale,
     N: tl.constexpr,
     BLOCK: tl.constexpr,
     TILE: tl.constexpr,
+    NVFP4: tl.constexpr,
+    BF16: tl.constexpr,
 ):
-    values, exponent = _mxfp8_block(tl.reshape(y, (BLOCK // 32, 32)))
-    _store_mxfp8_block(Values, Scales, row, start, values, exponent, N, BLOCK, TILE)
+    if BF16:
+        tl.store(Values + row * N + start + tl.arange(0, BLOCK), y.to(tl.bfloat16))
+    elif NVFP4:
+        # NVFP4 block scales are row-major (`nvfp4_bmm.bmm`).
+        packed, scales = _quantize_block(
+            y, encoder_scale, decoder_scale, outer_scale, BLOCK
+        )
+        _store_block(Values, Scales, row, start, packed, scales, N, BLOCK, 0)
+    else:
+        values, exponent = _mxfp8_block(tl.reshape(y, (BLOCK // 32, 32)))
+        _store_mxfp8_block(Values, Scales, row, start, values, exponent, N, BLOCK, TILE)
 
 
 @triton.jit
-def _row_inputs(Rows, Gammas, r, num_rows):
-    """Row and routing weight of routed row `r`."""
+def _row_inputs(
+    Rows, Gammas, CtaExpert, WAmax, r, num_rows, TILE: tl.constexpr, NVFP4: tl.constexpr
+):
+    """Row, routing weight and (NVFP4) weight amax of routed row `r`."""
     valid = r < num_rows
     row = tl.load(Rows + r, mask=valid, other=0).to(tl.int64)
-    return row, tl.load(Gammas + row, mask=valid)
+    gamma = tl.load(Gammas + row, mask=valid)
+    w_amax = 0.0
+    if NVFP4:
+        expert = tl.load(CtaExpert + row // TILE, mask=valid, other=0)
+        w_amax = tl.load(WAmax + expert, mask=valid)
+    return row, gamma, w_amax
 
 
 @triton.jit(do_not_specialize=["NumRows"])
@@ -87,28 +107,84 @@ def _situ_quantize_kernel(
     Gammas,
     Values,
     Scales,
+    RowScales,
     Rows,
     NumRows,
+    CtaExpert,
+    WAmax,
+    WDenominator,
     N: tl.constexpr,
     GATE_CAP: tl.constexpr,
     UP_CAP: tl.constexpr,
     HEAD: tl.constexpr,
     TAIL: tl.constexpr,
     TILE: tl.constexpr,
+    NVFP4: tl.constexpr,
+    BF16: tl.constexpr,
 ):
-    # Each program quantizes columns [start, start + HEAD + TAIL) of its rows.
+    # Each program quantizes columns [start, start + HEAD + TAIL) of its rows
+    # (NVFP4: whole rows, for the row amax).
     num_rows = tl.load(NumRows)
     r = tl.program_id(0)
-    row, gamma = _row_inputs(Rows, Gammas, r, num_rows)
+    row, gamma, w_amax = _row_inputs(
+        Rows, Gammas, CtaExpert, WAmax, r, num_rows, TILE, NVFP4
+    )
+    denominator = 0.0
+    if NVFP4:
+        denominator = 1536.0 * tl.load(WDenominator)
     start = tl.program_id(1) * (HEAD + TAIL)
     while r < num_rows:
         head = _situ(X, row, start, gamma, N, HEAD, GATE_CAP, UP_CAP)
-        _quantize_part(head, Values, Scales, row, start, N, HEAD, TILE)
+        tail = head
         if TAIL > 0:
             tail = _situ(X, row, start + HEAD, gamma, N, TAIL, GATE_CAP, UP_CAP)
-            _quantize_part(tail, Values, Scales, row, start + HEAD, N, TAIL, TILE)
+        encoder_scale = 0.0
+        decoder_scale = 0.0
+        outer_scale = 0.0
+        if NVFP4:
+            amax = tl.max(tl.abs(head), 0)
+            if TAIL > 0:
+                amax = tl.maximum(amax, tl.max(tl.abs(tail), 0))
+            # div_rn(1, d) is the correctly rounded reciprocal (rcp_rn).
+            tl.store(RowScales + row, (amax * w_amax) * tl.div_rn(1.0, denominator))
+            encoder_scale = tl.minimum(tl.div_rn(1536.0, amax), FP32_MAX)
+            decoder_scale = tl.div_rn(1.0, encoder_scale)
+            outer_scale = amax * (1.0 / 1536.0)
+        _quantize_part(
+            head,
+            Values,
+            Scales,
+            row,
+            start,
+            encoder_scale,
+            decoder_scale,
+            outer_scale,
+            N,
+            HEAD,
+            TILE,
+            NVFP4,
+            BF16,
+        )
+        if TAIL > 0:
+            _quantize_part(
+                tail,
+                Values,
+                Scales,
+                row,
+                start + HEAD,
+                encoder_scale,
+                decoder_scale,
+                outer_scale,
+                N,
+                TAIL,
+                TILE,
+                NVFP4,
+                BF16,
+            )
         r += tl.num_programs(0)
-        row, gamma = _row_inputs(Rows, Gammas, r, num_rows)
+        row, gamma, w_amax = _row_inputs(
+            Rows, Gammas, CtaExpert, WAmax, r, num_rows, TILE, NVFP4
+        )
 
 
 def swiglu_quantize(
@@ -116,45 +192,68 @@ def swiglu_quantize(
     gammas: torch.Tensor,
     gate_cap: float,
     up_cap: float,
-    rows: tuple[torch.Tensor, torch.Tensor],
+    rows: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     tile: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """MXFP8-quantized bf16
-    `softcap(gate) * sigmoid(gate) * softcap(up) * gamma`, computed in fp32.
+    weight_amax: torch.Tensor | None = None,
+    weight_denominator: torch.Tensor | None = None,
+    bf16: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Quantized (NVFP4 with `weight_amax`, else MXFP8; with `bf16`, not
+    quantized) bf16 `softcap(gate) * sigmoid(gate) * softcap(up) * gamma`,
+    computed in fp32.
 
     `x` is [M, 2N] with interleaved (gate, up) columns in the expert layout
     of `tile`-row GEMM tiles. `rows` holds the routed rows (the others are
-    left uninitialized) and their number. Returns the values and block
-    scales.
+    left uninitialized), their number and the expert of each tile. Returns the
+    values, block scales (NVFP4: row-major) and, for NVFP4, each row's
+    down-projection output scale `(amax * w_amax) / (1536 * denominator)`.
     """
     num_rows, n = x.shape[0], x.shape[1] // 2
-    routed, num_routed = rows
+    routed, num_routed, cta_expert = rows
+    nvfp4 = weight_amax is not None and not bf16
     max_rows = routed.numel()
-    if max_rows <= 512:
-        # Few rows: a program per 256 columns.
-        assert n % 256 == 0
-        head, tail = 256, 0
+    if not nvfp4 and max_rows <= 512:
+        # Few rows: a program per 256 (or 128) columns.
+        head, tail = 256 if n % 256 == 0 else 128, 0
+        assert n % head == 0
     else:
         # Whole rows, as a power-of-two head and tail.
         head = 1 << (n.bit_length() - 1)
         tail = n - head
         assert tail & (tail - 1) == 0 and (tail == 0 or tail >= 32)
-    values = torch.empty((num_rows, n), dtype=torch.float8_e4m3fn, device=x.device)
-    scales = torch.empty((num_rows, n // 32), dtype=torch.uint8, device=x.device)
+    if bf16:
+        values = torch.empty((num_rows, n), dtype=torch.bfloat16, device=x.device)
+        scales = row_scales = None
+    elif nvfp4:
+        values = torch.empty((num_rows, n // 2), dtype=torch.uint8, device=x.device)
+        scales = torch.empty(
+            (num_rows, n // 16), dtype=torch.float8_e4m3fn, device=x.device
+        )
+        row_scales = torch.empty(num_rows, dtype=torch.float32, device=x.device)
+    else:
+        values = torch.empty((num_rows, n), dtype=torch.float8_e4m3fn, device=x.device)
+        scales = torch.empty((num_rows, n // 32), dtype=torch.uint8, device=x.device)
+        row_scales = None
     _situ_quantize_kernel[(min(max_rows, 16384), n // (head + tail))](
         x,
         gammas,
         values,
         scales,
+        row_scales,
         routed,
         num_routed,
+        cta_expert,
+        weight_amax,
+        weight_denominator,
         N=n,
         GATE_CAP=gate_cap,
         UP_CAP=up_cap,
         HEAD=head,
         TAIL=tail,
         TILE=tile,
+        NVFP4=nvfp4,
+        BF16=bf16,
         num_warps=2,
         enable_fp_fusion=False,
     )
-    return values, scales
+    return values, scales, row_scales

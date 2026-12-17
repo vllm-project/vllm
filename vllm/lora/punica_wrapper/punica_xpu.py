@@ -107,7 +107,7 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         **kwargs,
     ):
         self.is_prefill = mapping.is_prefill
-        self._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
+        self._update_base_metadata(mapping, lora_index_to_id, max_loras)
 
         # Use the per-token mapping: a chunked-prefill step need not sample, so
         # the prompt mapping can miss a request's adapter.
@@ -655,6 +655,8 @@ class PunicaWrapperXPU(PunicaWrapperBase):
                 top_k=top_k,
                 dtype=config_dtype,
                 M=num_tokens,
+                num_slices=num_slices,
+                max_loras=max_loras,
             )
             shrink_config = get_config(op_type="fused_moe_lora_w13_shrink")
             expand_config = get_config(op_type="fused_moe_lora_w13_expand")
@@ -788,6 +790,7 @@ class PunicaWrapperXPU(PunicaWrapperBase):
                 top_k=top_k,
                 dtype=config_dtype,
                 M=num_tokens,
+                max_loras=max_loras,
             )
             shrink_config = get_config(op_type="fused_moe_lora_w2_shrink")
             expand_config = get_config(op_type="fused_moe_lora_w2_expand")

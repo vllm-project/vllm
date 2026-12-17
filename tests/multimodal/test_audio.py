@@ -969,6 +969,40 @@ class TestAudioChunking:
         # Must return start_idx (the safe fallback), not 0
         assert split_idx == start_idx
 
+    @pytest.mark.parametrize("seed", range(4))
+    def test_find_split_point_matches_window_loop(self, seed):
+        """find_split_point picks the same window as the per-window loop it
+        replaced: the first one with the lowest RMS energy, skipping NaN."""
+        from vllm.multimodal.audio import find_split_point
+
+        def loop_find_split_point(wav, start_idx, end_idx, min_energy_window):
+            segment = wav[start_idx:end_idx]
+            min_energy = math.inf
+            quietest_idx = start_idx
+            for i in range(0, len(segment) - min_energy_window, min_energy_window):
+                window = segment[i : i + min_energy_window]
+                energy = (window**2).mean() ** 0.5
+                if not math.isnan(energy) and energy < min_energy:
+                    quietest_idx = i + start_idx
+                    min_energy = energy
+            return quietest_idx
+
+        rng = np.random.default_rng(seed)
+        wav = rng.standard_normal(96000).astype(np.float32)
+        wav *= rng.uniform(0.01, 1.0, size=120).astype(np.float32).repeat(800)
+        wav[8000:9600] = wav[24000:25600] = 0.0  # equal quietest windows
+        wav[rng.integers(0, wav.size, size=3)] = np.nan
+        for start, end, window in [
+            (0, wav.size, 1600),
+            (100, 80000, 1600),
+            (5, 1605, 1600),  # no full window before the end: start_idx
+            (5, 1606, 1600),
+            (1000, 50000, 160),
+        ]:
+            assert find_split_point(wav, start, end, window) == (
+                loop_find_split_point(wav, start, end, window)
+            )
+
     def test_split_audio_nan_input_terminates(self):
         """split_audio must terminate on all-NaN audio (no infinite loop)."""
         # 31 seconds of NaN at 16kHz — longer than max_clip_duration_s

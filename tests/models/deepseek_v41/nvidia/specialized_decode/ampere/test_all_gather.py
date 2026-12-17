@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The SM80 Lamport all-gathers (`AmpereAllGather`) at TP8: the indexer's
 decode top-k shares (rank-major) and the logits and Engram columns (side by
-side, `columns.py`, which SM90 runs too).
+side, `columns.py`).
 
 Each check runs one rank late, so a missing wait reads a peer's stale data:
 
@@ -25,13 +25,12 @@ Each check runs one rank late, so a missing wait reads a peer's stale data:
   three calls of the three sizes replayed with new inputs; 129 rows through
   the TP group's all-gather; and `AmpereLogitsProcessor`'s gather.
 
-Needs eight SM80 GPUs with peer access; about a minute. On eight SM90 GPUs
-`test_hopper_column_gathers` runs the side-by-side checks.
+Needs eight SM80 GPUs with peer access; about a minute.
 
 For a stress run, run this file with `python -m` as the module
 `tests.models.deepseek_v41.nvidia.specialized_decode.ampere.test_all_gather`, with
 `--replays 2000000`: CUDA graphs of three rank-major and three
-side-by-side gathers of different sizes each (side-by-side only on SM90), some
+side-by-side gathers of different sizes each, some
 with the ranks skewed, replayed in one seeded random order with new contents
 every replay; a device-side count of the words that differ from the expected
 gather must stay 0. A gather that read an earlier call's data would show up as
@@ -431,14 +430,6 @@ def _spawn(columns_only: bool, replays: int = 0) -> str | None:
 @pytest.mark.skipif(not current_platform.is_device_capability(80), reason="needs SM80")
 def test_ampere_all_gather():
     skipped = _spawn(columns_only=False)
-    if skipped:
-        pytest.skip(skipped)
-
-
-@pytest.mark.distributed(num_gpus=8)
-@pytest.mark.skipif(not current_platform.is_device_capability(90), reason="needs SM90")
-def test_hopper_column_gathers():
-    skipped = _spawn(columns_only=True)
     if skipped:
         pytest.skip(skipped)
 

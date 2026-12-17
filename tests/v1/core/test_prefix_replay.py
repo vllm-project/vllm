@@ -54,6 +54,8 @@ def _replay_scheduler(
     kv_cache_config = KVCacheConfig(
         num_blocks=10000,
         kv_cache_tensors=[],
+        # The float32 and bfloat16 caches make planning require zeroing.
+        needs_kv_cache_zeroing=True,
         kv_cache_groups=[
             new_kv_cache_group(
                 ["full"],

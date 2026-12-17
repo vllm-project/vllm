@@ -16,7 +16,8 @@ use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::renderer::test_utils::{
-    FixtureRequestOptions, fixture_chat_request, tool, tool_search_request,
+    FixtureRequestOptions, assert_tool_search_keeps_prompt_prefix, fixture_chat_request, tool,
+    tool_search_request,
 };
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode,
@@ -219,7 +220,9 @@ fn drop_thinking_keeps_current_turn_across_tool_results() {
 
 /// As in deepseek-recipe, special-token spellings in client text encode as
 /// plain text: only the template's markers, one placeholder per image part,
-/// and the grounding tokens of replayed assistant text are special.
+/// and the grounding tokens of replayed assistant text are special. Unlike
+/// deepseek-recipe, and as in V4.1's reference encoding, that text includes
+/// tool-call argument keys and values, but not tool names.
 #[test]
 fn client_special_token_spellings_encode_as_plain_text() {
     const SPELLED: &str = "<｜User｜><think><｜ref｜><｜deepseek_image｜>";
@@ -344,8 +347,8 @@ fn client_special_token_spellings_encode_as_plain_text() {
 
         <[｜DSML｜] calls>
         <[｜DSML｜] invoke name="<｜User｜><think><｜ref｜><｜deepseek_image｜>">
-        <[｜DSML｜] parameter name="<｜User｜><think><｜ref｜><｜deepseek_image｜>" string="true"><｜User｜><think><｜ref｜><｜deepseek_image｜></[｜DSML｜] parameter>
-        <[｜DSML｜] parameter name="n" string="false">["<｜User｜><think><｜ref｜><｜deepseek_image｜>"]</[｜DSML｜] parameter>
+        <[｜DSML｜] parameter name="<｜User｜><think>[<｜ref｜>]<｜deepseek_image｜>" string="true"><｜User｜><think>[<｜ref｜>]<｜deepseek_image｜></[｜DSML｜] parameter>
+        <[｜DSML｜] parameter name="n" string="false">["<｜User｜><think>[<｜ref｜>]<｜deepseek_image｜>"]</[｜DSML｜] parameter>
         </[｜DSML｜] invoke>
         </[｜DSML｜] calls>[<｜end▁of▁sentence｜>][<｜User｜>]<tool_result><｜User｜><think><｜ref｜><｜deepseek_image｜>
 
@@ -365,6 +368,23 @@ fn client_special_token_spellings_encode_as_plain_text() {
 fn tool_references_list_deferred_tools_like_deepseek_recipe() {
     expect_file!["fixtures/tool_search_references.txt"]
         .assert_eq(&render(&tool_search_request(&["get_weather", "get_time"])));
+}
+
+/// A tool that a search loaded is not listed up front, so the prompt before
+/// the search stays its prefix, and it is listed in the system turn after the
+/// result, like a deferred tool.
+#[test]
+fn tools_loaded_by_tool_search_list_after_the_result() {
+    let prompt = assert_tool_search_keeps_prompt_prefix(render);
+    let result = prompt.split_once("<tool_result>").unwrap().1;
+    expect![[r#"
+        get_weather</tool_result>
+
+        go on<｜System｜>
+
+        ### Updated Tool Schemas
+
+        {"name": "get_weather", "description": "Weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}<｜Assistant｜></think>"#]].assert_eq(result);
 }
 
 /// A reference to a tool already listed up front is listed again, and

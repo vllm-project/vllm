@@ -3,9 +3,7 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use serde::Deserialize;
 use thiserror_ext::AsReport;
 
@@ -13,6 +11,7 @@ use crate::config::LoraModulePath;
 use crate::error::ApiError;
 use crate::lora::{LoadLoraError, LoraPathAccessError, UnloadLoraError};
 use crate::state::AppState;
+use crate::utils::Json;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct LoadLoraAdapterRequest {
@@ -75,9 +74,8 @@ fn unload_lora_api_error(error: UnloadLoraError) -> ApiError {
 /// Dynamically load one LoRA adapter and expose it as an OpenAI model id.
 pub async fn load_lora_adapter(
     State(state): State<Arc<AppState>>,
-    request: Result<Json<LoadLoraAdapterRequest>, JsonRejection>,
+    Json(request): Json<LoadLoraAdapterRequest>,
 ) -> Result<String, ApiError> {
-    let Json(request) = request?;
     let lora_name = request.lora_name;
     let module = LoraModulePath {
         name: lora_name.clone(),
@@ -98,9 +96,8 @@ pub async fn load_lora_adapter(
 /// Remove one LoRA adapter from the engine and frontend registry.
 pub async fn unload_lora_adapter(
     State(state): State<Arc<AppState>>,
-    request: Result<Json<UnloadLoraAdapterRequest>, JsonRejection>,
+    Json(request): Json<UnloadLoraAdapterRequest>,
 ) -> Result<String, ApiError> {
-    let Json(request) = request?;
     if request.lora_name.is_empty() {
         return Err(ApiError::invalid_request(
             "'lora_name' needs to be provided to unload a LoRA adapter.".to_string(),

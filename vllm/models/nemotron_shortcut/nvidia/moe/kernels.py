@@ -58,27 +58,29 @@ def _expert_mm(
     # int64: with DP, every rank sees all ranks' tokens, so offsets such as
     # assignment * OUT can pass 2**31.
     assignment, tile = tl.program_id(0).to(tl.int64), tl.program_id(1)
-    token = assignment // TOP
     expert = tl.load(ids + assignment)
+    if (expert < BEGIN) | (expert >= END):
+        # Both projections skip this row, and _expert_sum masks it out.
+        return
+
     # int64: the weight offset local * OUT * IN passes 2**31 when one GPU holds
     # many experts (few EP ranks).
     local = (expert - BEGIN).to(tl.int64)
-    valid = (expert >= BEGIN) & (expert < END)
     rows = tl.arange(0, BM)
     cols = tile * BN + tl.arange(0, BN)
     reduction = tl.arange(0, BK)
     acc = tl.zeros((BM, BN), tl.float32)
-    row = token if FIRST else assignment
+    row = assignment // TOP if FIRST else assignment
     for block in range(tl.cdiv(IN, BK)):
         k = block * BK + reduction
         a = tl.load(
             x + row * IN + k[None, :],
-            (rows[:, None] == 0) & (k[None, :] < IN) & valid,
+            (rows[:, None] == 0) & (k[None, :] < IN),
             other=0,
         )
         b = tl.load(
             weight + (local * OUT + cols[None, :]) * IN + k[:, None],
-            (cols[None, :] < OUT) & (k[:, None] < IN) & valid,
+            (cols[None, :] < OUT) & (k[:, None] < IN),
             other=0.0,
         )
         if MXFP8:
@@ -91,7 +93,7 @@ def _expert_mm(
                 weight_scale
                 + (local * OUT + cols[:, None]) * (IN // MX_BLOCK_SIZE)
                 + ks[None, :],
-                (cols[:, None] < OUT) & (ks[None, :] < IN // MX_BLOCK_SIZE) & valid,
+                (cols[:, None] < OUT) & (ks[None, :] < IN // MX_BLOCK_SIZE),
                 other=0,
             )
             acc = tl.dot_scaled(

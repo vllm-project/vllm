@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Which attention layer DeepSeek-V4.1 picks on SM90, and what the SM90 layer
-changes in the FlashMLA layer: query padding and the decode tile scheduler."""
+"""DeepSeek-V4.1 keeps the FlashMLA layer on SM90, and what this package's
+SM90 layer changes in it: query padding and the decode tile scheduler."""
 
 from types import SimpleNamespace
 
@@ -16,6 +16,7 @@ from vllm.models.deepseek_v41.nvidia.specialized_decode.hopper.attention import 
     DeepseekV41HopperAttention,
     HopperSWAMetadataBuilder,
 )
+from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 
@@ -23,23 +24,29 @@ def _config(backend=None, pcp=1):
     return SimpleNamespace(
         attention_config=SimpleNamespace(backend=backend),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp),
+        lora_config=None,
     )
 
 
 @pytest.fixture
 def sm90(monkeypatch):
     monkeypatch.setattr(model, "is_ampere", lambda: False)
-    monkeypatch.setattr(model, "is_hopper", lambda: True)
-
-
-def test_sm90_takes_the_hopper_layer(sm90):
-    assert model._select_dsv4_attn_cls(_config()) is DeepseekV41HopperAttention
+    monkeypatch.setattr(
+        model.current_platform,
+        "get_device_capability",
+        lambda *args, **kwargs: DeviceCapability(9, 0),
+    )
+    monkeypatch.setattr(
+        model.DeepseekV4MegaAttnAttention,
+        "is_available_for",
+        classmethod(lambda cls, vllm_config: False),
+    )
 
 
 @pytest.mark.parametrize(
     "config",
     [
-        # An explicit FlashMLA backend keeps the stock decode.
+        _config(),
         _config(backend=AttentionBackendEnum.FLASHMLA_SPARSE_DSV41),
         # Prefill context parallelism keeps the stock layer.
         _config(pcp=2),

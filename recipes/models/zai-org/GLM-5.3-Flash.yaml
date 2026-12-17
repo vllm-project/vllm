@@ -74,8 +74,26 @@ features:
           - "--speculative-config"
           - '{"method":"dflash","model":"incoai/GLM-5.3-Flash-DFlash2","num_speculative_tokens":7}'
 
+  hisparse:
+    label: "HiSparse"
+    description: "Keep the sparse-attention KV cache in host memory, with a host pool per data-parallel replica sized to serve the full 1,048,576-token context on each GPU."
+    args:
+      - "--max-model-len"
+      - "1048576"
+    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both }
+    hardware: { default: unsupported, h100: supported, h200: supported, b200: supported, gb200: supported, b300: supported, gb300: supported }
+    strategies: [single_node_tp, single_node_tep, multi_node_tp, multi_node_tep]
+    hardware_overrides:
+      h100: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 341 } } }
+      h200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 1529 } } }
+      b200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 1177 } } }
+      gb200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 1298 } } }
+      b300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 2266 } } }
+      gb300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 2266 } } }
+
 opt_in_features:
   - spec_decoding
+  - hisparse
 
 variants:
   default:

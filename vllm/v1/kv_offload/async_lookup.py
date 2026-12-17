@@ -112,11 +112,11 @@ class AsyncLookupManager(ABC):
         ] = queue.SimpleQueue()
 
         # Worker → scheduler: completed request-group result batches.
-        # Each item is a list of (key, generation, found) triples.
+        # Each item is a list of (key, generation) pairs and the parallel hits.
         # SimpleQueue is explicitly thread-safe for one writer / one reader.
-        self._pending_results: queue.SimpleQueue[list[tuple[OffloadKey, int, bool]]] = (
-            queue.SimpleQueue()
-        )
+        self._pending_results: queue.SimpleQueue[
+            tuple[list[tuple[OffloadKey, int]], list[bool]]
+        ] = queue.SimpleQueue()
         self._need_to_drain: bool = False
 
         self._thread = threading.Thread(
@@ -136,6 +136,7 @@ class AsyncLookupManager(ABC):
         touch the primary tier or scheduler state.
 
         Returns a list parallel to keys: True if present, False if not.
+        Any other length is a tier bug and fails the engine.
         """
         ...
 
@@ -197,10 +198,16 @@ class AsyncLookupManager(ABC):
         """
         while True:
             try:
-                batch = self._pending_results.get_nowait()
+                entries, hits = self._pending_results.get_nowait()
             except queue.Empty:
                 break
-            for key, generation, result in batch:
+            # Checked here because an assertion in the worker thread would only
+            # kill that thread and leave its lookups in flight forever.
+            assert len(hits) == len(entries), (
+                f"batch_lookup on tier {self._tier_type} returned {len(hits)} "
+                f"results for {len(entries)} keys"
+            )
+            for (key, generation), result in zip(entries, hits):
                 state = self._lookup_state.get(key)
                 if state is None or state.generation != generation:
                     continue
@@ -301,7 +308,7 @@ class AsyncLookupManager(ABC):
             for req_context, entries in batches.values():
                 keys = [key for key, _ in entries]
                 try:
-                    hits: Iterable[bool] = list(self.batch_lookup(keys, req_context))
+                    hits = list(self.batch_lookup(keys, req_context))
                 except Exception as exc:
                     logger.warning(
                         "batch_lookup failed on tier %s for %d keys: %s",
@@ -309,13 +316,8 @@ class AsyncLookupManager(ABC):
                         len(keys),
                         exc,
                     )
-                    hits = (False for _ in keys)
-
-                group_results: list[tuple[OffloadKey, int, bool]] = []
-                for (key, generation), hit in zip(entries, hits):
-                    group_results.append((key, generation, hit))
+                    hits = [False] * len(keys)
 
                 # Post each completed request group before processing the next
-                # group. The list is not modified after it is enqueued.
-                if group_results:
-                    self._pending_results.put(group_results)
+                # group. The lists are not modified after they are enqueued.
+                self._pending_results.put((entries, hits))

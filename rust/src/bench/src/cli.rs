@@ -300,6 +300,9 @@ pub struct BenchServeArgs {
     #[arg(long, default_value = "{(256,256,1): 0.5, (720,1280,1): 0.5}")]
     pub random_mm_bucket_config: String,
 
+    #[command(flatten)]
+    pub random_mm_share: crate::datasets::random_mm::RandomMmShareArgs,
+
     /// Enable multimodal chat transformation for datasets that support it.
     /// The dataset pre-builds the OpenAI chat `messages` array (text part +
     /// multimodal items) at generation time, and the request sends it verbatim.

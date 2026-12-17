@@ -18,7 +18,13 @@ if TYPE_CHECKING:
 
 
 class ECTieringConnector(ECCPUConnector):
-    """CPU-primary connector with optional asynchronous secondary tiers."""
+    """CPU-primary connector with optional asynchronous secondary tiers.
+
+    After an encoder cache reset, the engine uses its own filesystem keys
+    until shutdown. A restart uses the original shared namespace.
+    Use a different root_dir when restarting with different weights under
+    the same model identity.
+    """
 
     _encoder_cache_query: Callable[[Request, int], int | None]
 

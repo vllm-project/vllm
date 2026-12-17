@@ -20,6 +20,7 @@ from vllm.renderers.hf import resolve_chat_template
 from vllm.renderers.inputs.preprocess import (
     DictPrompt,
     EncoderDecoderDictPrompt,
+    lora_request_to_seq,
     parse_model_prompt,
     prompt_to_seq,
 )
@@ -310,11 +311,7 @@ class PoolingIOProcessor:
             template_config=config,
         )
         renderer.validate_request_chat_template_kwargs(chat_params.chat_template_kwargs)
-        return renderer.resolve_chat_params(
-            chat_params,
-            template_config=config,
-            template_kwargs={"tokenize": renderer.is_mistral_tokenizer},
-        )
+        return renderer.resolve_chat_params(chat_params, template_config=config)
 
     @staticmethod
     def _copy_prompt_for_render(prompt: DictPrompt) -> DictPrompt:
@@ -351,16 +348,7 @@ class PoolingIOProcessor:
         lora_request: LoRARequest | None | Sequence[LoRARequest | None],
         num_requests: int,
     ) -> Sequence[LoRARequest | None]:
-        if isinstance(lora_request, Sequence):
-            if len(lora_request) != num_requests:
-                raise VLLMValidationError(
-                    f"The lengths of prompts ({num_requests}) "
-                    f"and lora_request ({len(lora_request)}) must be the same."
-                )
-
-            return lora_request
-
-        return [lora_request] * num_requests
+        return lora_request_to_seq(lora_request, num_requests)
 
     def _priority_to_seq(
         self,
