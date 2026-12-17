@@ -21,6 +21,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.multimodal.parse import ImageSize
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from .interfaces import MultiModalEmbeddings
 from .lfm2_siglip2 import Siglip2VisionTransformer
@@ -142,7 +143,7 @@ class Siglip2EmbeddingModel(SiglipEmbeddingModel):
         hidden_states = self.vision_model(
             packed.unsqueeze(0),
             spatial_shapes,
-            cu_seqlens.to(packed.device, non_blocking=True),
+            async_tensor_h2d(cu_seqlens, packed.device),
             lengths_cpu.max().reshape(1),
         )[0]
         head = self.vision_model.head
