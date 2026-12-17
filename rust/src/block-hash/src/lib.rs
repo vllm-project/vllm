@@ -60,6 +60,52 @@ pub struct HashRequest<'a> {
     pub lora: Option<LoraKey<'a>>,
 }
 
+/// How the engine serializes `(parent_hash, tuple(block_tokens), extra_keys)`
+/// before hashing it with SHA-256.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyEncoding {
+    /// `sha256`: `pickle.dumps(key, protocol=5)`.
+    Pickle,
+    /// `sha256_cbor`: `cbor2.dumps(key, canonical=True)`.
+    Cbor,
+}
+
+/// A Python value in a block's extra keys, limited to the kinds this frontend
+/// encodes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExtraKey<'a> {
+    None,
+    Int(u32),
+    Str(&'a str),
+    Tuple(Vec<ExtraKey<'a>>),
+}
+
+/// The request-level inputs to `generate_block_hash_extra_keys` that this
+/// frontend encodes.
+struct RequestExtraKeys<'a> {
+    /// `("lora", lora_name, lora_path)`, on every block.
+    lora: Option<ExtraKey<'a>>,
+    /// A non-empty cache salt, keyed on the first block only.
+    cache_salt: Option<&'a str>,
+}
+
+impl<'a> RequestExtraKeys<'a> {
+    /// The extra keys of the block starting at `start`: a tuple of the LoRA
+    /// and cache-salt keys, or `None` without either.
+    fn for_block(&self, start: usize) -> ExtraKey<'a> {
+        let cache_salt = self
+            .cache_salt
+            .filter(|_| start == 0)
+            .map(|salt| ExtraKey::Tuple(vec![ExtraKey::Str("cache_salt"), ExtraKey::Str(salt)]));
+        let keys: Vec<_> = self.lora.iter().cloned().chain(cache_salt).collect();
+        if keys.is_empty() {
+            ExtraKey::None
+        } else {
+            ExtraKey::Tuple(keys)
+        }
+    }
+}
+
 /// Computes the hashes of a prompt's full blocks the way the engine would.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptBlockHasher {
@@ -152,52 +198,6 @@ impl PromptBlockHasher {
                 Some(BlockHash(parent.clone()))
             })
             .collect()
-    }
-}
-
-/// How the engine serializes `(parent_hash, tuple(block_tokens), extra_keys)`
-/// before hashing it with SHA-256.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KeyEncoding {
-    /// `sha256`: `pickle.dumps(key, protocol=5)`.
-    Pickle,
-    /// `sha256_cbor`: `cbor2.dumps(key, canonical=True)`.
-    Cbor,
-}
-
-/// A Python value in a block's extra keys, limited to the kinds this frontend
-/// encodes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ExtraKey<'a> {
-    None,
-    Int(u32),
-    Str(&'a str),
-    Tuple(Vec<ExtraKey<'a>>),
-}
-
-/// The request-level inputs to `generate_block_hash_extra_keys` that this
-/// frontend encodes.
-struct RequestExtraKeys<'a> {
-    /// `("lora", lora_name, lora_path)`, on every block.
-    lora: Option<ExtraKey<'a>>,
-    /// A non-empty cache salt, keyed on the first block only.
-    cache_salt: Option<&'a str>,
-}
-
-impl<'a> RequestExtraKeys<'a> {
-    /// The extra keys of the block starting at `start`: a tuple of the LoRA
-    /// and cache-salt keys, or `None` without either.
-    fn for_block(&self, start: usize) -> ExtraKey<'a> {
-        let cache_salt = self
-            .cache_salt
-            .filter(|_| start == 0)
-            .map(|salt| ExtraKey::Tuple(vec![ExtraKey::Str("cache_salt"), ExtraKey::Str(salt)]));
-        let keys: Vec<_> = self.lora.iter().cloned().chain(cache_salt).collect();
-        if keys.is_empty() {
-            ExtraKey::None
-        } else {
-            ExtraKey::Tuple(keys)
-        }
     }
 }
 
