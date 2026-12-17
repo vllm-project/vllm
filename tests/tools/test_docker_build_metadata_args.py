@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import regex as re
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HELPER = REPO_ROOT / ".buildkite" / "scripts" / "docker-build-metadata-args.sh"
@@ -173,6 +174,30 @@ def test_vllm_openai_image_embeds_metadata_contract() -> None:
         assert expected in dockerfile
 
 
+def dockerfile_stage(dockerfile: str, name: str) -> str:
+    """Returns the instructions of the stage called `name`."""
+    stage = re.search(
+        rf"^FROM \S+ AS {name}\n(.*?)(?=^FROM |\Z)",
+        dockerfile,
+        re.DOTALL | re.MULTILINE,
+    )
+    assert stage is not None, f"No stage {name}"
+    return stage[1]
+
+
+def test_cuda_dockerfile_stages_are_defined_before_use() -> None:
+    """BuildKit reports this only for stages the built target reaches, and no PR
+    job builds the `build` stage that packages the PyPI wheel."""
+    defined = {"scratch"}
+    for line in (REPO_ROOT / "docker" / "Dockerfile").read_text().splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        for name in re.findall(r"(?:--|,)from=([\w-]+)", line):
+            assert name in defined, f"{name} is used before it is defined: {line}"
+        if stage := re.match(r"FROM (\S+) AS (\S+)", line):
+            defined.add(stage[2])
+
+
 def test_rust_build_cache_excludes_git_metadata() -> None:
     import torch
 
@@ -186,14 +211,14 @@ def test_rust_build_cache_excludes_git_metadata() -> None:
         dockerfile_names.append("Dockerfile.xpu")
     for name in dockerfile_names:
         dockerfile = (REPO_ROOT / "docker" / name).read_text()
-        cached_stage, exact_version_stage = dockerfile.split(
-            "FROM rust-build-cache AS rust-build", maxsplit=1
-        )
-        exact_version_stage = exact_version_stage.split("\nFROM ", maxsplit=1)[0]
+        cached_stage = dockerfile_stage(dockerfile, "rust-build-cache")
+        exact_version_stage = dockerfile_stage(dockerfile, "rust-build")
         cached_run = cached_stage.rsplit("RUN ", maxsplit=1)[1]
 
         assert 'SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0+docker.cache"' in cached_run
         assert "source=.git,target=.git" not in cached_run
         assert "source=.git,target=.git" in exact_version_stage
         assert 'SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}"' in exact_version_stage
-        assert "bash tools/build_rust.sh" in exact_version_stage
+        # Stamping keeps the cached binary; rebuilding it would relink per commit.
+        assert "tools/build_rust.py --stamp vllm/vllm-rs" in exact_version_stage
+        assert "build_rust.sh" not in exact_version_stage

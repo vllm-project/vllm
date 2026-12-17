@@ -13,6 +13,33 @@ steps:
         - exit_status: -10  # Agent was lost
           limit: 2
 
+  # Packages the full PyPI wheel and checks its size, from the cached stages of
+  # the test image above. The images themselves never build the full wheel.
+  - label: ":docker: :package: Build the PyPI wheel"
+    key: pypi-wheel-build
+    depends_on:
+      - image-build
+    timeout_in_minutes: 60
+    source_file_dependencies:
+      - setup.py
+      - pyproject.toml
+      - CMakeLists.txt
+      - cmake/
+      - csrc/
+      - rust/
+      - docker/Dockerfile
+      - requirements/build/
+      - .buildkite/check-wheel-size.py
+      - .buildkite/image_build/
+    commands:
+    - PYPI_WHEEL=1 .buildkite/image_build/image_build.sh $REGISTRY $REPO $BUILDKITE_COMMIT $BRANCH $IMAGE_TAG
+    retry:
+      automatic:
+        - exit_status: -1  # Agent was lost
+          limit: 2
+        - exit_status: -10  # Agent was lost
+          limit: 2
+
   - label: ":docker: :smoking: Non-root smoke tests"
     key: image-build-smoke-test
     depends_on:
@@ -56,6 +83,10 @@ steps:
         fi
         if ! test -w /etc/group; then
           echo FAIL: /etc/group not group-writable
+          exit 1
+        fi
+        if test -e /vllm-workspace/.git; then
+          echo FAIL: test image contains Git history
           exit 1
         fi
         echo non-root invariants OK
