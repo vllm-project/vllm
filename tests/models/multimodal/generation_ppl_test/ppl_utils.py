@@ -89,7 +89,7 @@ def vqa_ppl_test(
         revision=model_info.revision,
         gpu_memory_utilization=0.7,
         max_num_seqs=1,
-        max_model_len=4096,
+        max_model_len=model_info.max_model_len or 4096,
         mm_processor_kwargs=mm_processor_kwargs,
         **vllm_extra_kwargs,
     ) as vllm_model:
@@ -158,6 +158,7 @@ def vqa_ppl_test(
                     padding=True,
                     return_tensors="pt",
                     **mm_processor_kwargs,
+                    **(model_info.hf_processor_kwargs or {}),
                 )
                 inputs.pop("labels", None)
                 inputs = inputs.to("cuda")
