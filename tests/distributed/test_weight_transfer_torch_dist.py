@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Accelerator-free tests for the `torch_dist` weight-transfer backend.
+"""Tests for the `torch_dist` weight-transfer backend.
 
-Real transfers are covered by `test_nccl_weight_transfer_from_multiple_sources`.
+All but `test_broadcast_reaches_the_other_process` run without an accelerator;
+that one needs 2.
 """
 
 import atexit
