@@ -1242,9 +1242,12 @@ def requires_cu_seqlens(module: torch.nn.Module) -> bool:
 
 
 def is_packed_attention(module: Any) -> bool:
-    """Is `module` an encoder attention which requires `cu_seqlens`?"""
+    """Is `module` an in-tree encoder attention which requires `cu_seqlens`?
+
+    Remote code may not follow the in-tree pattern, so it is left as it is."""
+    in_tree = type(module).__module__.startswith("transformers.")
     has_heads = hasattr(module, "num_heads") and hasattr(module, "head_dim")
-    return has_heads and requires_cu_seqlens(module)
+    return in_tree and has_heads and requires_cu_seqlens(module)
 
 
 class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):

@@ -991,6 +991,20 @@ def test_attention_requiring_cu_seqlens_compiles_its_layer():
     }
 
 
+def test_remote_code_attention_is_left_as_is():
+    """Remote code attention which requires `cu_seqlens` may not follow the in-tree
+    pattern (e.g. have no `config`), so it keeps its own implementation."""
+    from vllm.model_executor.models.transformers.multimodal import is_packed_attention
+
+    class RemoteAttention(nn.Module):
+        num_heads, head_dim = 2, 8
+
+        def forward(self, hidden_states, cu_seqlens):
+            return hidden_states
+
+    assert not is_packed_attention(RemoteAttention())
+
+
 NUM_LAYERS = 4
 
 
