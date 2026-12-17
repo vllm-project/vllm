@@ -3,7 +3,6 @@
 import asyncio
 import contextlib
 import itertools
-import logging
 import os
 import queue
 import resource
@@ -86,7 +85,6 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
-from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -101,6 +99,7 @@ from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
+    KVCacheViews,
     MambaSpec,
     MLAAttentionSpec,
 )
@@ -668,13 +667,6 @@ def _pp_mismatch_hides_packed_layers(
     return local_has_opaque_row or _has_opaque_packed_row(
         remote_row_offsets, remote_kv_block_lens, remote_block_lens
     )
-
-
-def _get_tensor_dense_flag(tensor: torch.Tensor) -> bool | None:
-    is_dense = getattr(tensor, "is_non_overlapping_and_dense", None)
-    if callable(is_dense):
-        return bool(is_dense())
-    return None
 
 
 @dataclass(frozen=True)
@@ -1779,7 +1771,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         extra_config = kv_transfer_config.kv_connector_extra_config
         return extra_config.get("mooncake_protocol", "rdma") == "rdma"
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: KVCacheViews):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 
@@ -3605,7 +3597,7 @@ class MooncakeConnectorWorker:
             for base_addr, length in zip(base_addrs, lengths, strict=True)
         ]
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: KVCacheViews):
         """Register the KV Cache data in mooncake."""
         if self._layerwise and self._kv_layout_id:
             raise RuntimeError(
@@ -3613,10 +3605,11 @@ class MooncakeConnectorWorker:
             )
         logger.info("Registering KV_Caches. use_mla: %s", self.use_mla)
 
-        kv_data_ptrs: list[int] = []
-        kv_data_lens: list[int] = []
+        config = self.kv_cache_config
+        memory = kv_caches.memory
+        # Registration tensors to register, each once, by address.
+        registered: dict[int, torch.Tensor] = {}
         region_base_addresses: list[int] = []
-        seen_storage_ptrs: set[int] = set()
         self.block_len_per_layer = []
         self.kv_block_len_per_layer = []
         self.registered_layer_names = []
@@ -3631,15 +3624,25 @@ class MooncakeConnectorWorker:
         # Odd, so never 0 (the "layout on every pull" marker).
         self._kv_layout_id = secrets.randbits(63) | 1
 
-        packed_storage_to_region: dict[int, int] = {}
+        packed_storages: set[int] = set()
         packed_view_to_region: dict[tuple[int, int, int, str], int] = {}
         collapsed_views = 0
-        num_blocks = (
-            self.kv_cache_config.num_blocks * self._physical_blocks_per_logical_kv_block
-        )
-        skip_host = self.kv_cache_config.hisparse_shared_host_pool and (
+        skip_host = config.hisparse_shared_host_pool and (
             self.tp_rank != get_hisparse_host_leader_rank(self.vllm_config)
         )
+        # Kernel blocks per block of each transfer group, as the views split them.
+        self._kernel_block_ratios = tuple(
+            config.kv_cache_groups[group_id].block_size
+            // kv_caches.kernel_block_sizes[group_id]
+            for group_id in config.transfer_group_ids
+        )
+        # Rows are addressed from their registration tensor, so a segment's
+        # block rows are rows only when each segment is a registration tensor.
+        row_pools = {
+            pool
+            for pool, tensors in enumerate(memory.registration_tensors)
+            if len(tensors) == sum(segment.pool == pool for segment in memory.segments)
+        }
 
         for layer_name, cache in kv_caches.items():
             layer_index = extract_layer_index(layer_name)
@@ -3650,75 +3653,45 @@ class MooncakeConnectorWorker:
                     layer_name,
                 )
                 continue
-            # One raw page tensor per layer; for Mamba that page holds all the
-            # recurrent states, unpacked only when binding the cache for execution.
-            self._log_debug_cache_registration(layer_name, cache)
-            group_index = self.kv_cache_config.transfer_group_index_by_layer[layer_name]
-            storage = cache.untyped_storage()
-            storage_addr = storage.data_ptr()
-            host_group = self.kv_cache_config.transfer_groups[group_index].host_resident
-            if not (skip_host and host_group) and storage_addr not in seen_storage_ptrs:
-                seen_storage_ptrs.add(storage_addr)
-                kv_data_ptrs.append(storage_addr)
-                kv_data_lens.append(storage.nbytes())
-
+            group_index = config.transfer_group_index_by_layer[layer_name]
+            group = config.transfer_groups[group_index]
+            page_spans = memory.layer_spans[layer_name]
+            pool = page_spans[0].pool
+            page_addr = memory.address(page_spans[0])
+            backing = next(
+                tensor
+                for tensor in memory.registration_tensors[pool]
+                if 0 <= page_addr - tensor.data_ptr() < tensor.nbytes
+            )
+            storage_addr = backing.data_ptr()
+            if not (skip_host and group.host_resident):
+                registered.setdefault(storage_addr, backing)
+            kernel_blocks = self._kernel_block_ratios[group_index]
+            block_stride = page_spans[0].block_stride // kernel_blocks
             is_mla_region = isinstance(layer_spec, MLAAttentionSpec)
-            tensor_blocks = cache.shape[0] if cache.ndim > 1 else num_blocks
-            if cache.ndim == 1:
-                # A flat buffer is block-major only when it is an integral run
-                # of this layer's pages. NIXL uses the same remainder check.
-                hnc_contiguous = False
-                page = (
-                    layer_spec.page_size_bytes
-                    if isinstance(layer_spec, AttentionSpec)
-                    else 0
-                )
-                remainder = (
-                    storage.nbytes() - tensor_blocks * page
-                    if tensor_blocks > 0 and page > 0
-                    else -1
-                )
-                if 0 <= remainder < page:
-                    block_stride = page
-                    storage_is_block_major = True
-                else:
-                    block_stride = 0
-                    storage_is_block_major = False
-            else:
-                block_stride = cache.stride(0) * cache.element_size()
-                # Like NIXL, tolerate a sub-block tail: ROCm pads the shared
-                # allocation to a page boundary.
-                tail = storage.nbytes() - tensor_blocks * block_stride
-                storage_is_block_major = tensor_blocks > 0 and 0 <= tail < block_stride
-                hnc_contiguous = (
-                    cache.ndim == 4
-                    and cache.stride(2) == cache.shape[3]
-                    and cache.stride(1) == cache.shape[2] * cache.shape[3]
-                )
-            # Follow NIXL packed pages. Page-contiguous slices stay per layer so
-            # hetero PP can align by name (#56033). A non-contiguous row cannot
-            # name a sub-span, so it is one region anchored at the allocation.
+            hnc_contiguous = (
+                cache.ndim == 4
+                and cache.stride(2) == cache.shape[3]
+                and cache.stride(1) == cache.shape[2] * cache.shape[3]
+            )
+            # A page in a block row stays its own region if contiguous, so hetero
+            # PP can align by name (#56033). A non-contiguous page cannot name a
+            # sub-span, so its row is one region from the registration tensor.
             use_packed_row = (
                 not isinstance(layer_spec, MambaSpec)
-                and not issubclass(
-                    self.kv_cache_config.transfer_groups[group_index].manager_cls,
-                    CircularBufferManager,
-                )
-                and storage_is_block_major
-                and block_stride > 0
+                and not issubclass(group.manager_cls, CircularBufferManager)
+                and pool in row_pools
                 and (is_mla_region or not hnc_contiguous)
             )
             if use_packed_row:
                 page_contiguous = (
-                    cache.ndim > 1
-                    and cache[0].is_contiguous()
-                    and 0 < cache[0].nbytes <= block_stride
+                    cache[0].is_contiguous() and 0 < cache[0].nbytes <= block_stride
                 )
                 if page_contiguous:
-                    view_addr = cache.data_ptr()
+                    view_addr = page_addr
                     kv_block_len = cache[0].nbytes
                 else:
-                    # NIXL branch B: length is the row, base is the allocation.
+                    # An opaque row: the whole row, from its registration tensor.
                     view_addr = storage_addr
                     kv_block_len = block_stride
                     self.opaque_packed_storages.add(storage_addr)
@@ -3744,10 +3717,7 @@ class MooncakeConnectorWorker:
                             _SHARED_REGION_GROUP_ID
                         )
                     continue
-                if not page_contiguous:
-                    self.opaque_packed_storages.add(storage_addr)
-                if storage_addr not in packed_storage_to_region:
-                    packed_storage_to_region[storage_addr] = len(region_base_addresses)
+                packed_storages.add(storage_addr)
                 packed_view_to_region[dedupe_key] = len(region_base_addresses)
                 region_base_addresses.append(view_addr)
                 self.block_len_per_layer.append(block_stride)
@@ -3759,27 +3729,16 @@ class MooncakeConnectorWorker:
                 self.region_row_offsets.append(view_addr - storage_addr)
                 continue
 
-            block_is_contiguous = is_non_overlapping_and_dense(cache[0])
-            if not block_is_contiguous:
-                # Non-block-compact layouts scatter a block across per-head
-                # regions; each region's blocks are contiguous.
-                region_caches = [cache[:, head] for head in range(cache.shape[1])]
-                assert all(
-                    is_non_overlapping_and_dense(region[0]) for region in region_caches
-                )
-            else:
-                region_caches = [cache]
-
-            for region_cache in region_caches:
-                base_addr = region_cache.data_ptr()
-                block_len = region_cache.stride(0) * region_cache.element_size()
+            # One region per span: per head when the layout puts heads apart.
+            block_is_contiguous = len(page_spans) == 1
+            for span in page_spans:
+                base_addr = memory.address(span)
+                block_len = span.block_stride // kernel_blocks
                 region_base_addresses.append(base_addr)
 
                 if isinstance(layer_spec, AttentionSpec) and block_is_contiguous:
                     ratio = (
-                        self._physical_blocks_for_group(
-                            self.kv_cache_config.transfer_groups[group_index]
-                        )
+                        kernel_blocks
                         if self._layerwise
                         else self._physical_blocks_per_logical_kv_block
                     )
@@ -3805,28 +3764,27 @@ class MooncakeConnectorWorker:
                 self.region_row_offsets.append(-1)
 
         self.kv_caches_base_addr = region_base_addresses
-        self.seen_base_addresses = kv_data_ptrs
-        self._kv_data_lens = kv_data_lens
+        self.seen_base_addresses = list(registered)
+        self._kv_data_lens = [tensor.nbytes for tensor in registered.values()]
 
-        if not kv_data_ptrs:
+        if not registered:
             raise RuntimeError("No KV cache tensors were registered with Mooncake.")
 
-        if packed_storage_to_region and (
-            collapsed_views
-            or len(packed_view_to_region) != len(packed_storage_to_region)
+        if packed_storages and (
+            collapsed_views or len(packed_view_to_region) != len(packed_storages)
         ):
             logger.info(
                 "Mooncake packed KV xfer: %s layer regions over %s storage "
                 "regions (%s duplicate views collapsed).",
                 len(packed_view_to_region),
-                len(packed_storage_to_region),
+                len(packed_storages),
                 collapsed_views,
             )
 
         if self._layerwise:
             self._init_layerwise_layout()
         self.transfer_backend.register_regions(
-            self._memory_regions(kv_data_ptrs, kv_data_lens)
+            self._memory_regions(self.seen_base_addresses, self._kv_data_lens)
         )
 
         self.device_kv_caches = kv_caches
@@ -4840,23 +4798,6 @@ class MooncakeConnectorWorker:
             total_num_kv_heads=self._total_num_kv_heads(),
         )
 
-    def _log_debug_cache_registration(
-        self, layer_name: str, cache: torch.Tensor
-    ) -> None:
-        if not logger.isEnabledFor(logging.DEBUG):
-            return
-        logger.debug(
-            "Mooncake register view layer=%s shape=%s stride=%s "
-            "storage_offset=%d contiguous=%s dense=%s data_ptr=%d",
-            layer_name,
-            tuple(cache.shape),
-            tuple(cache.stride()),
-            cache.storage_offset(),
-            cache.is_contiguous(),
-            _get_tensor_dense_flag(cache),
-            cache.data_ptr(),
-        )
-
     def _init_layerwise_state(self) -> None:
         assert self.vllm_config.kv_transfer_config is not None
         self._layerwise_transfer_interval = _get_layerwise_transfer_interval(
@@ -5142,10 +5083,6 @@ class MooncakeConnectorWorker:
         self._cache_specs = {
             name: self._spec_signature(name) for name in self._layer_specs
         }
-        self._kernel_block_ratios = tuple(
-            self._physical_blocks_for_group(group)
-            for group in self.kv_cache_config.transfer_groups
-        )
         self._local_transfer_regions = [
             replace(region, shared_group_ids=(region.group_index,))
             for region in self._get_transfer_regions(
@@ -5239,20 +5176,6 @@ class MooncakeConnectorWorker:
                 getattr(spec, "model_version", None),
             )
         )
-
-    def _physical_blocks_for_group(self, group: "KVCacheGroup") -> int:
-        if issubclass(group.manager_cls, (MambaManager, CircularBufferManager)):
-            return 1
-        # Block-outer cache views keep the manager's pages intact, even when
-        # another group has a different block size.
-        if (
-            current_platform.is_cuda()
-            and self.cache_config.get_resolved_kv_cache_layout().is_block_outermost
-        ):
-            return 1
-        if group.block_size % self.block_size:
-            raise ValueError("Group block size must divide into kernel blocks")
-        return group.block_size // self.block_size
 
     def _build_layer_transfer_params(
         self, task: SendTask, block_runs: BlockRuns | None = None

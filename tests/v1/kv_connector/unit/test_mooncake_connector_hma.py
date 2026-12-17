@@ -26,14 +26,20 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     SendBlockMeta,
     TransferRegion,
 )
+from vllm.v1.hisparse import runtime as hisparse_runtime
+from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheLayout,
+    KVCacheTensor,
+    KVCacheViews,
 )
 
 from .offloading_connector.utils import make_kv_cache_group
 from .test_mooncake_connector import (
     FakeMooncakeWrapper,
+    _allocate_kv_caches,
     _make_packed_mla_kv_cache_config,
     _xfer_meta,
     mooncake_register_worker,
@@ -624,16 +630,76 @@ def _hisparse_decoder_config(tp_size: int, nnodes: int = 1):
     return config
 
 
+def _layer_pages(kv_caches: KVCacheViews, name: str, num_blocks: int) -> torch.Tensor:
+    """`name`'s pages as `[num_blocks, page bytes]`."""
+    (span,) = kv_caches.memory.layer_spans[name]
+    return kv_caches.memory.span_view(span, num_blocks).view(torch.uint8)
+
+
+def _hisparse_decoder_caches(
+    page: int, shared: bool, gpu_pad: int = 0
+) -> tuple[KVCacheConfig, KVCacheViews, torch.Tensor, torch.Tensor]:
+    """A decoder's two MLA groups: the first in the HiSparse host pool, the
+    second on the device, each page `gpu_pad // 2` bytes into a block
+    `gpu_pad` bytes longer. Returns the host and device pools as
+    `[8, block bytes]` too."""
+    config = _make_packed_mla_kv_cache_config(8, num_groups=2)
+    config.kv_cache_groups[0].host_resident = True
+    config.hisparse_host_num_blocks = 8
+    (source,), (indexer,) = (g.layer_names for g in config.kv_cache_groups)
+    block = page + gpu_pad
+    config.kv_cache_tensors = [
+        KVCacheTensor(
+            size=8 * page,
+            layers=[source],
+            layer_stride=8 * page,
+            block_stride=page,
+            host_resident=True,
+        ),
+        KVCacheTensor(
+            size=8 * block,
+            layers=[indexer],
+            layer_stride=8 * block,
+            block_stride=block,
+            offset=gpu_pad // 2,
+        ),
+    ]
+    host_pool = hisparse_runtime.HiSparseHostPool(create_vllm_config(), config)
+    with patch.object(hisparse_runtime, "pin_tensor"):
+        kv_caches = allocate_hisparse_kv_caches(
+            config,
+            torch.device("cpu"),
+            KVCacheLayout.LBNHC,
+            [g.block_size for g in config.kv_cache_groups],
+            host_pool,
+        )
+    config.hisparse_shared_host_pool = shared
+    device, host = kv_caches.memory.base_tensors
+    return (
+        config,
+        kv_caches,
+        host.view(torch.uint8).view(8, page),
+        device.view(torch.uint8).view(8, block),
+    )
+
+
 @pytest.fixture
 def hisparse_producer(request):
     packed, tp, rank = request.param
-    cache_config = _make_packed_mla_kv_cache_config(8)
-    names = cache_config.kv_cache_groups[0].layer_names
-    page = cache_config.kv_cache_groups[0].kv_cache_specs[names[0]].page_size_bytes
-    backing = torch.arange(16, dtype=torch.uint8).repeat_interleave(page).view(8, -1)
-    caches = dict(zip(names, backing.split(page, dim=1)))
-    if not packed:
-        caches = {name: cache.contiguous() for name, cache in caches.items()}
+    cache_config, kv_caches = _allocate_kv_caches(
+        _make_packed_mla_kv_cache_config(8).kv_cache_groups,
+        8,
+        layout=KVCacheLayout.BLNHC if packed else KVCacheLayout.LBNHC,
+    )
+    # Layer i's page of block b holds 2 * b + i.
+    caches = {}
+    for i, name in enumerate(kv_caches):
+        pages = _layer_pages(kv_caches, name, 8)
+        pages.copy_(
+            (torch.arange(8, dtype=torch.uint8) * 2 + i)[:, None].expand_as(pages)
+        )
+        caches[name] = pages
+    page = pages.shape[1]
     config = create_vllm_config(
         kv_connector="MooncakeConnector",
         kv_role="kv_producer",
@@ -642,7 +708,7 @@ def hisparse_producer(request):
     with mooncake_register_worker(
         cache_config, vllm_config=config, tp_size=tp, tp_rank=rank
     ) as (worker, _):
-        worker.register_kv_caches(caches)
+        worker.register_kv_caches(kv_caches)
         yield worker, caches, page
 
 
@@ -662,14 +728,11 @@ def test_hisparse_import_copies_uncached_pages(
     producer, caches, page = hisparse_producer
     decoder_config = _hisparse_decoder_config(decoder_tp, decoder_nnodes)
     ranks_per_node = decoder_tp // decoder_nnodes
-    config = _make_packed_mla_kv_cache_config(8, num_groups=2)
-    config.kv_cache_groups[0].host_resident = True
-    config.hisparse_host_num_blocks = 8
-    config.hisparse_shared_host_pool = shared
+    config, kv_caches, host, gpu = _hisparse_decoder_caches(page, shared, gpu_pad=64)
     source, indexer = caches.values()
     for rank in producer.transfer_topo.handshake_target_ranks(decoder_tp):
-        host = torch.full((8, page), 0xCC, dtype=torch.uint8)
-        gpu = torch.full((8, page + 64), 0xCC, dtype=torch.uint8)
+        host.fill_(0xCC)
+        gpu.fill_(0xCC)
         host_owner = rank % ranks_per_node == 0 or not shared
         sends_bytes = producer.tp_rank == rank * producer.tp_size // decoder_tp
         expected_host, expected_gpu = host.clone(), gpu.clone()
@@ -685,9 +748,7 @@ def test_hisparse_import_copies_uncached_pages(
             assert producer.tp_rank in decoder.transfer_topo.handshake_target_ranks(
                 producer.tp_size
             )
-            decoder.register_kv_caches(
-                dict(zip(caches, (host, gpu[:, 32 : 32 + page])))
-            )
+            decoder.register_kv_caches(kv_caches)
             meta = decoder._build_pull_metadata({"d": pull}, include_layout=True)
             assert (host.data_ptr() in reg.call_args.args[0]) == host_owner
         assert pull.local_block_ids == [[6, 5], [7, 2, 6]]
@@ -716,10 +777,7 @@ async def test_hisparse_full_prefix_hit_completes_without_writes(
 ):
     """Empty suffixes acknowledge every peer and release P without touching D."""
     producer, caches, page = hisparse_producer
-    config = _make_packed_mla_kv_cache_config(8, num_groups=2)
-    config.kv_cache_groups[0].host_resident = True
-    config.hisparse_host_num_blocks = 8
-    config.hisparse_shared_host_pool = shared
+    config, kv_caches, host, gpu = _hisparse_decoder_caches(page, shared)
     announcement = MooncakeConnectorMetadata()
     announcement.add_new_req("p", [], {"transfer_id": "tx-1"}, False)
     await producer.record_send_reqs(announcement)
@@ -730,8 +788,8 @@ async def test_hisparse_full_prefix_hit_completes_without_writes(
     sock = AsyncMock()
     with patch.object(producer.transfer_backend, "transfer_sync_arrays") as write:
         for index, rank in enumerate(ranks):
-            host = torch.full((8, page), 0xCC, dtype=torch.uint8)
-            gpu = torch.full((8, page), 0xDD, dtype=torch.uint8)
+            host.fill_(0xCC)
+            gpu.fill_(0xDD)
             pull = _make_pull_meta("d", [[], []])
             pull.pull_tasks_count = 1
             with mooncake_register_worker(
@@ -740,7 +798,7 @@ async def test_hisparse_full_prefix_hit_completes_without_writes(
                 tp_size=4,
                 tp_rank=rank,
             ) as (decoder, reg):
-                decoder.register_kv_caches(dict(zip(caches, (host, gpu))))
+                decoder.register_kv_caches(kv_caches)
                 assert (host.data_ptr() in reg.call_args.args[0]) == (
                     rank == 0 or not shared
                 )

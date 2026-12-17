@@ -35,13 +35,15 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    KVCacheConfig,
+    KVCacheLayout,
+    KVCacheViews,
     MambaSpec,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
 from .test_mooncake_connector import (
+    _allocate_kv_caches,
     _BootstrapClientStub,
     _make_test_kv_cache_config,
     _make_worker_vllm_config,
@@ -66,6 +68,8 @@ def _layerwise_copy_worker(
     array_api=False,
     before_copy=None,
     block_outer=False,
+    groups=None,
+    layout=None,
 ):
     config = _make_worker_vllm_config(
         kv_role, {"transfer_mode": "layerwise", **(extra or {})}
@@ -73,6 +77,8 @@ def _layerwise_copy_worker(
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     if block_outer:
         config.cache_config.kv_cache_layout = "BLHNC"
+    elif layout is not None:
+        config.cache_config.kv_cache_layout = layout
     spec = spec or AttentionSpec(
         block_size=config.cache_config.block_size // 2
         if block_outer
@@ -81,8 +87,13 @@ def _layerwise_copy_worker(
         head_size=8,
         dtype=torch.float16,
     )
-    cache = KVCacheConfig(
-        64, [], [make_kv_cache_group(list(names), spec, manager_config=manager_config)]
+    groups = groups or [
+        make_kv_cache_group(list(names), spec, manager_config=manager_config)
+    ]
+    cache, kv_caches = _allocate_kv_caches(
+        groups,
+        64,
+        KVCacheLayout[config.cache_config.kv_cache_layout],
     )
 
     def write(_session, sources, destinations, lengths):
@@ -97,13 +108,6 @@ def _layerwise_copy_worker(
     with (
         set_current_vllm_config(config),
         patch_worker_dependencies(),
-        (
-            patch.object(
-                mooncake_connector.current_platform, "is_cuda", return_value=True
-            )
-            if block_outer
-            else contextlib.nullcontext()
-        ),
         patch.object(mooncake_connector.httpx, "AsyncClient", _BootstrapClientStub),
         patch.object(torch.accelerator, "current_stream", return_value=None),
         patch.object(torch, "Event", return_value=MagicMock()),
@@ -124,12 +128,7 @@ def _layerwise_copy_worker(
         assert worker is not None
         try:
             if register:
-                worker.register_kv_caches(
-                    {
-                        name: torch.zeros((64, spec.page_size_bytes), dtype=torch.uint8)
-                        for name in names
-                    }
-                )
+                worker.register_kv_caches(kv_caches)
             assert isinstance(
                 worker.transfer_backend, mooncake_connector.TransferEngineBackend
             )
@@ -139,6 +138,17 @@ def _layerwise_copy_worker(
                 yield worker
         finally:
             worker.shutdown()
+
+
+def _allocate_like(worker) -> KVCacheViews:
+    """KV caches placed as `worker`'s are, in an allocation of their own."""
+    config = worker.kv_cache_config
+    _, kv_caches = _allocate_kv_caches(
+        list(config.kv_cache_groups),
+        config.num_blocks,
+        KVCacheLayout[worker.cache_config.kv_cache_layout],
+    )
+    return kv_caches
 
 
 def _copy_destination_metadata(worker, destinations, requests):
@@ -231,7 +241,8 @@ async def test_layerwise_batch_copies_each_request_and_layer(
     names = ("model.layers.0.self_attn", "model.layers.1.self_attn")
     with _layerwise_copy_worker(names=names, block_outer=block_outer) as worker:
         sources = [worker.device_kv_caches[name] for name in names]
-        destinations = [torch.zeros_like(source) for source in sources]
+        # Placed as the sources are: a block-outer row holds every layer.
+        destinations = list(_allocate_like(worker).values())
         for layer, source in enumerate(sources):
             for block in range(1, 5):
                 source[block].fill_(10 * layer + block)
@@ -262,6 +273,30 @@ async def test_layerwise_batch_copies_each_request_and_layer(
             assert torch.equal(destination[7:9], source[3:5])
             assert not torch.any(destination[:5])
             assert not torch.any(destination[9:])
+
+
+def test_layerwise_sends_whole_pages_of_a_group_with_larger_blocks():
+    """A group whose blocks are larger than the cache's block size, as hybrid
+    models give the group with fewer KV heads to equalize pages, keeps its
+    pages whole in its views when the kernel takes its block size. Layerwise
+    then sends each block's page whole, as one kernel block."""
+    block_size = _make_worker_vllm_config("kv_producer").cache_config.block_size
+    names = ("model.layers.0.self_attn", "model.layers.1.self_attn")
+    larger = AttentionSpec(
+        block_size=2 * block_size, num_kv_heads=1, head_size=8, dtype=torch.float16
+    )
+    smaller = AttentionSpec(
+        block_size=block_size, num_kv_heads=2, head_size=8, dtype=torch.float16
+    )
+    assert larger.page_size_bytes == smaller.page_size_bytes
+    groups = [
+        make_kv_cache_group([names[0]], larger),
+        make_kv_cache_group([names[1]], smaller),
+    ]
+    # The layout MooncakeConnector requires for non-MLA models.
+    with _layerwise_copy_worker(groups=groups, layout="LBHNC") as worker:
+        assert worker.kv_block_len_per_layer == [larger.page_size_bytes] * 2
+        assert worker._logical_to_kernel_block_ids([[3], [3]]) == [[3], [3]]
 
 
 @pytest.mark.asyncio
@@ -315,7 +350,7 @@ async def test_layerwise_interval_batches_layers_and_flushes_each_chunk(
             for source, destination in zip(sources, destinations):
                 assert torch.equal(destination[5 : 5 + chunk], source[1 : 1 + chunk])
                 assert torch.equal(destination[7 : 7 + chunk], source[3 : 3 + chunk])
-            assert sum(map(sum, writes)) == 2 * len(names) * sources[0][0].numel()
+            assert sum(map(sum, writes)) == 2 * len(names) * sources[0][0].nbytes
 
 
 @pytest.mark.parametrize("interval", [0, -1, True, 1.5, "4"])
@@ -490,11 +525,9 @@ async def test_layerwise_reuses_slices_across_hooks_and_refreshes_next_forward()
 @pytest.mark.asyncio
 async def test_layerwise_ready_at_bootstrap_publication_copies_registered_cache():
     with _layerwise_copy_worker(register=False) as worker:
-        group = worker.kv_cache_config.transfer_groups[0]
-        name = group.layer_names[0]
-        source = torch.full(
-            (64, group.kv_cache_specs[name].page_size_bytes), 7, dtype=torch.uint8
-        )
+        kv_caches = _allocate_like(worker)
+        ((name, source),) = kv_caches.items()
+        source.fill_(7)
         destination = torch.zeros_like(source)
         replies: queue.Queue[tuple[bytes, bytes]] = queue.Queue()
         socket = AsyncMock(send_multipart=AsyncMock(side_effect=replies.put))
@@ -505,7 +538,7 @@ async def test_layerwise_ready_at_bootstrap_publication_copies_registered_cache(
             return httpx.Response(200, request=httpx.Request("POST", url))
 
         with patch.object(_BootstrapClientStub, "post", side_effect=publish):
-            worker.register_kv_caches({name: source})
+            worker.register_kv_caches(kv_caches)
         count = worker.logical_block_size
         metadata = MooncakeConnectorMetadata()
         metadata.requests = (
