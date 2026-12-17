@@ -975,8 +975,9 @@ def test_failure_stops_the_cycle_until_a_reset(
     cycle = [(m, layer) for m in range(2) for layer in range(2)]
     with monkeypatch.context() as m:
         if fails == "event":
-            events = [torch.Event() for _ in range(num_applied + 1)]
-            events.append(RuntimeError("injected event failure"))
+            failing = MagicMock()
+            failing.record.side_effect = RuntimeError("injected event failure")
+            events = [torch.Event() for _ in range(num_applied + 1)] + [failing]
             m.setattr(torch, "Event", MagicMock(side_effect=events))
         else:
             getattr(run, f"fail_{fails}").add(cycle[num_applied])
