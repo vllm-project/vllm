@@ -71,6 +71,23 @@ def test_parse_audio_tensor_detaches_before_numpy(requires_grad):
     np.testing.assert_array_equal(items.get(0), audio.detach().numpy())
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("use_torch", [False, True])
+def test_parse_2d_audio_is_one_item(use_torch):
+    """A 2-D waveform is one multi-channel clip, not a batch of mono clips.
+
+    `normalize_audio` documents (channels, time) and (time, channels) as a
+    single clip. Iterating the array instead produced one item per row, which
+    later failed the item-count check against the single audio placeholder.
+    """
+    audio = torch.zeros(16, 2) if use_torch else np.zeros((16, 2))
+
+    items = MultiModalDataParser().parse_mm_data({"audio": audio})["audio"]
+
+    assert len(items) == 1
+    assert items.get(0).shape == (16, 2)
+
+
 @pytest.mark.parametrize(
     "modality,shape",
     [
