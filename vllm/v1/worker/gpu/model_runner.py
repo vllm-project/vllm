@@ -47,6 +47,9 @@ from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
     get_aux_output_connector,
 )
+from vllm.distributed.device_communicators.quick_all_reduce import (
+    skip_quick_reduce,
+)
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
@@ -655,7 +658,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def draft_context(self) -> Generator[None]:
         """Build and run the draft model in its own workspace lane and as the
         only pipeline stage: it runs whole on the last PP rank."""
-        with use_workspace_lane(self._draft_workspace_lane), single_pp_stage():
+        with (
+            use_workspace_lane(self._draft_workspace_lane),
+            single_pp_stage(),
+            skip_quick_reduce()
+            if envs.VLLM_ROCM_QUICK_REDUCE_DRAFT_FULL_PRECISION
+            else nullcontext(),
+        ):
             yield
 
     def on_target_weights_replaced(self) -> None:

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from typing import Any
 
@@ -41,6 +44,20 @@ class QuickReduceRegime(Enum):
 
 KB = 1024
 MB = 1024 * KB
+
+_skip_quick_reduce: ContextVar[bool] = ContextVar(
+    "vllm_skip_quick_reduce", default=False
+)
+
+
+@contextmanager
+def skip_quick_reduce() -> Generator[None]:
+    """Route all-reduces issued in this context away from QuickReduce."""
+    token = _skip_quick_reduce.set(True)
+    try:
+        yield
+    finally:
+        _skip_quick_reduce.reset(token)
 
 
 class QuickAllReduce:
@@ -435,7 +452,7 @@ class QuickAllReduce:
 
     def should_quick_allreduce(self, inp: torch.Tensor):
         """Check if quickreduce is available."""
-        if self.disabled:
+        if self.disabled or _skip_quick_reduce.get():
             return False
         if self._use_flydsl_pcie:
             nbytes = inp.numel() * inp.element_size()
