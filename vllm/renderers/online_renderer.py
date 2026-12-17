@@ -52,7 +52,7 @@ from vllm.inputs import (
 )
 from vllm.logger import init_logger
 from vllm.parser import Parser, ParserManager
-from vllm.renderers import BaseRenderer, TokenizeParams
+from vllm.renderers import BaseRenderer, MMParams, TokenizeParams
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
@@ -812,10 +812,8 @@ class OnlineRenderer:
         """Copied from GenerateBaseServing._preprocess_cmpl."""
         renderer = self.renderer
         model_config = self.model_config
-        renderer.validate_request_mm_kwargs(
-            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
-            media_io_kwargs=getattr(request, "media_io_kwargs", None),
-        )
+        mm_params = MMParams.from_request(request)
+        renderer.validate_request_mm_kwargs(mm_params)
 
         parsed_prompts = [
             (
@@ -828,14 +826,14 @@ class OnlineRenderer:
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)
 
+        cache_salt = getattr(request, "cache_salt", None)
         return await renderer.render_cmpl_async(
             parsed_prompts,
             tok_params,
-            prompt_extras={
-                k: v
-                for k in ("mm_processor_kwargs", "media_io_kwargs", "cache_salt")
-                if (v := getattr(request, k, None)) is not None
-            },
+            mm_params,
+            prompt_extras=(
+                {"cache_salt": cache_salt} if cache_salt is not None else None
+            ),
             skip_mm_cache=skip_mm_cache,
         )
 
@@ -854,14 +852,13 @@ class OnlineRenderer:
         renderer.validate_request_chat_template_kwargs(
             getattr(request, "chat_template_kwargs", None)
         )
-        renderer.validate_request_mm_kwargs(
-            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
-            media_io_kwargs=getattr(request, "media_io_kwargs", None),
-        )
+        mm_params = MMParams.from_request(request)
+        renderer.validate_request_mm_kwargs(mm_params)
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)
         chat_params = renderer.resolve_chat_params(
             request.build_chat_params(),
+            mm_params,
             template_kwargs={
                 "tools": tool_dicts,
                 "tokenize": (
@@ -869,7 +866,6 @@ class OnlineRenderer:
                     or self.model_config.enable_prompt_embeds
                 ),
             },
-            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
 
         reuse_ids = _reused_prompt_token_ids(
@@ -878,25 +874,23 @@ class OnlineRenderer:
             messages,
             enable_prompt_token_ids=self.enable_prompt_token_ids,
         )
+        cache_salt = getattr(request, "cache_salt", None)
         if reuse_ids:
             # Decode-side token reuse: feed the forwarded ids straight to the
             # engine, skipping templating and tokenization. ``messages`` are not
             # tokenized, so conversation is empty. The adjust_request tail below
             # still runs.
             conversation: list[ConversationMessage] = []
-            engine_input = tokens_input(
-                reuse_ids, cache_salt=getattr(request, "cache_salt", None)
-            )
+            engine_input = tokens_input(reuse_ids, cache_salt=cache_salt)
         else:
             (conversation,), (engine_input,) = await renderer.render_chat_async(
                 [messages],
                 chat_params,
                 tok_params,
-                prompt_extras={
-                    k: v
-                    for k in ("mm_processor_kwargs", "cache_salt")
-                    if (v := getattr(request, k, None)) is not None
-                },
+                mm_params,
+                prompt_extras=(
+                    {"cache_salt": cache_salt} if cache_salt is not None else None
+                ),
                 skip_mm_cache=skip_mm_cache,
             )
 

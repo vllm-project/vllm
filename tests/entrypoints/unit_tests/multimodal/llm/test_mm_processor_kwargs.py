@@ -9,6 +9,7 @@ import pytest
 from vllm import LLM, SamplingParams
 from vllm.inputs import TextPrompt
 from vllm.outputs import RequestOutput
+from vllm.renderers import MMParams
 from vllm.renderers.chat_utils import ChatCompletionMessageParam, ChatTemplateConfig
 
 
@@ -225,7 +226,7 @@ def test_preprocess_cmpl_applies_mm_processor_kwargs_to_renderer(
     renderer.render_cmpl.assert_called_once_with(
         [prompt],
         "tok-params",
-        prompt_extras={"mm_processor_kwargs": mm_processor_kwargs},
+        MMParams(mm_processor_kwargs=mm_processor_kwargs),
     )
 
 
@@ -256,7 +257,7 @@ def test_preprocess_cmpl_keeps_prompt_mm_processor_kwargs_when_no_override(
     renderer.render_cmpl.assert_called_once_with(
         [prompt],
         "tok-params",
-        prompt_extras=None,
+        MMParams(),
     )
 
 
@@ -282,11 +283,9 @@ def test_preprocess_chat_applies_mm_processor_kwargs_to_renderer() -> None:
     assert outputs == ["engine-input"]
     call_args = renderer.render_chat.call_args
     assert call_args.args[0] == messages
-    assert call_args.args[1].mm_processor_kwargs == mm_processor_kwargs
+    assert call_args.args[1].mm_processor_kwargs is None
     assert call_args.args[2] == "tok-params"
-    assert call_args.kwargs["prompt_extras"] == {
-        "mm_processor_kwargs": mm_processor_kwargs
-    }
+    assert call_args.args[3] == MMParams(mm_processor_kwargs=mm_processor_kwargs)
 
 
 def test_preprocess_chat_omits_mm_processor_kwargs_when_no_override() -> None:
@@ -309,7 +308,7 @@ def test_preprocess_chat_omits_mm_processor_kwargs_when_no_override() -> None:
     assert call_args.args[0] == messages
     assert call_args.args[1].mm_processor_kwargs is None
     assert call_args.args[2] == "tok-params"
-    assert call_args.kwargs["prompt_extras"] is None
+    assert call_args.args[3] == MMParams()
 
 
 def test_preprocess_chat_defaults_add_special_tokens_to_false() -> None:

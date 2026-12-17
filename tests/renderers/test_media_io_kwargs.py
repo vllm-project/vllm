@@ -20,7 +20,7 @@ from vllm.renderers.base import BaseRenderer
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.renderers.params import ChatParams
+from vllm.renderers.params import ChatParams, MMParams
 from vllm.renderers.types import MultiModalPreprocessingConfig
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 
@@ -40,7 +40,8 @@ def test_media_io_overrides_are_request_local(make_renderer):
     defaults = MultiModalConfig(media_io_kwargs=MODEL_DEFAULT_KW)
     config = MultiModalPreprocessingConfig(defaults, trust_request_mm_kwargs=True)
     renderer.set_mm_preprocessing_config(config)
-    assert renderer.resolve_media_io_kwargs(MODEL_REQUEST_KW) == MODEL_MERGED_KW
+    params = MMParams(media_io_kwargs=MODEL_REQUEST_KW)
+    assert renderer.resolve_media_io_kwargs(params) == MODEL_MERGED_KW
     assert renderer.resolve_media_io_kwargs() == MODEL_DEFAULT_KW
 
 
@@ -109,7 +110,7 @@ class _StubRenderer(BaseRenderer):
         self._eng_prompts.append(prompt)
         return prompt
 
-    def _apply_prompt_extras(self, prompts, prompt_extras):
+    def _apply_prompt_extras(self, prompts, prompt_extras, mm_params):
         self._applied_extras.append(dict(prompt_extras or {}))
 
 
@@ -127,10 +128,10 @@ def _make_chat_params(media_io_kwargs=None) -> ChatParams:
     return ChatParams(**kwargs)
 
 
-def _make_extras(media_io_kwargs):
+def _make_mm_params(media_io_kwargs):
     if media_io_kwargs is _UNSET:
-        return {}
-    return {"media_io_kwargs": media_io_kwargs}
+        return None
+    return MMParams(media_io_kwargs=media_io_kwargs)
 
 
 def _install_merge_spy(monkeypatch):
@@ -165,14 +166,12 @@ class TestCmplPath:
     @staticmethod
     def _run(prompts, media_io_kwargs=_UNSET, is_async=False):
         renderer = _StubRenderer()
-        extras = _make_extras(media_io_kwargs)
+        mm_params = _make_mm_params(media_io_kwargs)
         tok_params = object()  # never inspected: all stages are stubbed
         if is_async:
-            asyncio.run(
-                renderer.render_cmpl_async(prompts, tok_params, prompt_extras=extras)
-            )
+            asyncio.run(renderer.render_cmpl_async(prompts, tok_params, mm_params))
         else:
-            renderer.render_cmpl(prompts, tok_params, prompt_extras=extras)
+            renderer.render_cmpl(prompts, tok_params, mm_params)
         return renderer
 
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
@@ -411,14 +410,12 @@ class TestPromptDictIsolation:
     @staticmethod
     def _run(prompts, media_io_kwargs=_UNSET, is_async=False):
         renderer = _StubRenderer()
-        extras = _make_extras(media_io_kwargs)
+        mm_params = _make_mm_params(media_io_kwargs)
         tok_params = object()
         if is_async:
-            asyncio.run(
-                renderer.render_cmpl_async(prompts, tok_params, prompt_extras=extras)
-            )
+            asyncio.run(renderer.render_cmpl_async(prompts, tok_params, mm_params))
         else:
-            renderer.render_cmpl(prompts, tok_params, prompt_extras=extras)
+            renderer.render_cmpl(prompts, tok_params, mm_params)
         return renderer
 
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
@@ -470,7 +467,7 @@ class TestChatPath:
     def _run(media_io_kwargs=_UNSET, chat_media_io_kwargs=None, is_async=False):
         renderer = _StubRenderer()
         chat_params = _make_chat_params(chat_media_io_kwargs)
-        extras = _make_extras(media_io_kwargs)
+        mm_params = _make_mm_params(media_io_kwargs)
         conversations = [[{"role": "user", "content": "hi"}]]
         tok_params = object()
         if is_async:
@@ -479,13 +476,11 @@ class TestChatPath:
                     conversations,
                     chat_params,
                     tok_params,
-                    prompt_extras=extras,
+                    mm_params,
                 )
             )
         else:
-            renderer.render_chat(
-                conversations, chat_params, tok_params, prompt_extras=extras
-            )
+            renderer.render_chat(conversations, chat_params, tok_params, mm_params)
         return renderer
 
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])

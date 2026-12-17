@@ -10,8 +10,7 @@ import torch.nn.functional as F
 from vllm import PoolingParams, PoolingRequestOutput, TokensPrompt
 from vllm.exceptions import ChatTemplateResolutionError, VLLMValidationError
 from vllm.logger import init_logger
-from vllm.multimodal.media.connector import merge_media_io_kwargs
-from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
+from vllm.renderers import ChatParams, MMParams, TokenizeParams, merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatTemplateContentFormat,
     ChatTemplateContentFormatOption,
@@ -280,10 +279,8 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
                 scoring_data, max_tokens_per_query, max_tokens_per_doc
             )
 
-        media_io_kwargs = merge_media_io_kwargs(
-            getattr(self.model_config.multimodal_config, "media_io_kwargs", None),
-            (ctx.prompt_extras or {}).get("media_io_kwargs"),
-        )
+        mm_params, _ = MMParams.split_prompt_extras(ctx.prompt_extras)
+        media_io_kwargs = self.renderer.resolve_media_io_kwargs(mm_params)
         data_1 = score_data_to_prompts(
             scoring_data.data_1, "query", self.model_config, media_io_kwargs
         )
@@ -348,11 +345,10 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
                 scoring_data, max_tokens_per_query, max_tokens_per_doc
             )
 
-        prompt_extras = ctx.build_prompt_extras(ctx.pooling_params)
-        media_io_kwargs = merge_media_io_kwargs(
-            getattr(self.model_config.multimodal_config, "media_io_kwargs", None),
-            prompt_extras.get("media_io_kwargs"),
+        mm_params, _ = MMParams.split_prompt_extras(
+            ctx.build_prompt_extras(ctx.pooling_params)
         )
+        media_io_kwargs = self.renderer.resolve_media_io_kwargs(mm_params)
         data_1 = score_data_to_prompts(
             scoring_data.data_1, "query", self.model_config, media_io_kwargs
         )
@@ -733,7 +729,9 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
 
         tok_params = render_params["tok_params"]
         params = render_params["params"]
-        prompt_extras = render_params["prompt_extras"] or {}
+        mm_params, prompt_extras = MMParams.split_prompt_extras(
+            render_params["prompt_extras"]
+        )
 
         # Leave room for the tokens that post_process_tokens appends after
         # truncation (e.g. the JinaVL score token), so the limits count them.
@@ -742,13 +740,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
 
         # Scoring parses media before calling process_for_engine directly,
         # bypassing the renderer's media-kwargs default merge.
-        default_media_io_kwargs = getattr(
-            self.model_config.multimodal_config, "media_io_kwargs", None
-        )
-        merged_media_io_kwargs = merge_media_io_kwargs(
-            default_media_io_kwargs,
-            prompt_extras.get("media_io_kwargs"),
-        )
+        merged_media_io_kwargs = self.renderer.resolve_media_io_kwargs(mm_params)
 
         _, engine_prompt = self.get_score_prompt(
             data_1=render_params["data_1"],
@@ -779,18 +771,18 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 "compressed_token_type_ids": compressed,
             }
 
-        engine_prompt_extras: dict[str, Any] = {}
-        for k in ("mm_processor_kwargs", "cache_salt"):
-            if (v := prompt_extras.get(k)) is not None:
-                engine_prompt_extras[k] = v
-        if merged_media_io_kwargs is not None:
-            engine_prompt_extras["media_io_kwargs"] = merged_media_io_kwargs
-
-        if engine_prompt_extras:
+        if (cache_salt := prompt_extras.get("cache_salt")) is not None:
             target_prompt = extract_target_prompt(self.model_config, engine_prompt)
-            target_prompt.update(engine_prompt_extras)
+            target_prompt["cache_salt"] = cache_salt
 
-        engine_input = self.renderer.process_for_engine(engine_prompt, arrival_time)
+        engine_input = self.renderer.process_for_engine(
+            engine_prompt,
+            arrival_time,
+            MMParams(
+                mm_processor_kwargs=mm_params.mm_processor_kwargs,
+                media_io_kwargs=merged_media_io_kwargs,
+            ),
+        )
 
         return PoolingEngineInput(
             prompts=engine_input,

@@ -20,7 +20,7 @@ from vllm.multimodal.processing.context import (
 )
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mm_processor_kwargs import _resolve_mm_processor_kwargs
-from vllm.renderers.params import ChatParams
+from vllm.renderers.params import ChatParams, MMParams
 from vllm.renderers.types import ChatTemplateConfig, MultiModalPreprocessingConfig
 
 pytestmark = pytest.mark.cpu_test
@@ -661,7 +661,13 @@ def test_processor_overrides_use_model_defaults_and_keep_explicit_none(make_rend
     )
     renderer.set_mm_preprocessing_config(config)
     resolved = renderer.resolve_mm_processor_kwargs(
-        {"size": 64, "images_kwargs": {"do_resize": None}, "do_normalize": True}
+        MMParams(
+            mm_processor_kwargs={
+                "size": 64,
+                "images_kwargs": {"do_resize": None},
+                "do_normalize": True,
+            }
+        )
     )
     assert resolved["images_kwargs"] == {"size": 64, "do_resize": None}
     assert resolved["do_normalize"] is False
@@ -701,7 +707,7 @@ class TestResolveChatParamsMMProcessorKwargs:
     def test_mm_processor_kwargs_forwarded_when_unset(self, make_renderer) -> None:
         renderer = make_renderer()
         resolved = renderer.resolve_chat_params(
-            ChatParams(), mm_processor_kwargs={"foo": 1}
+            ChatParams(), MMParams(mm_processor_kwargs={"foo": 1})
         )
         assert resolved.mm_processor_kwargs == {"foo": 1}
 
@@ -709,7 +715,7 @@ class TestResolveChatParamsMMProcessorKwargs:
         renderer = make_renderer()
         resolved = renderer.resolve_chat_params(
             ChatParams(mm_processor_kwargs={"bar": 2}),
-            mm_processor_kwargs={"foo": 1},
+            MMParams(mm_processor_kwargs={"foo": 1}),
         )
         assert resolved.mm_processor_kwargs is not None
         assert resolved.mm_processor_kwargs.get("bar") == 2
@@ -722,9 +728,43 @@ def _call_validate_request_mm_kwargs(
     media_io_kwargs: dict | None = None,
 ) -> None:
     renderer.validate_request_mm_kwargs(
-        mm_processor_kwargs=mm_processor_kwargs,
-        media_io_kwargs=media_io_kwargs,
+        MMParams(
+            mm_processor_kwargs=mm_processor_kwargs,
+            media_io_kwargs=media_io_kwargs,
+        )
     )
+
+
+@pytest.mark.parametrize("overrides", [None, {}, {"num_crops": 4}])
+def test_mm_params_preserve_prompt_defaults_and_cache_salt(make_renderer, overrides):
+    renderer = make_renderer()
+    prompt = {"prompt_token_ids": [1], "mm_processor_kwargs": {"num_crops": 2}}
+    extras = {"cache_salt": "tenant", "mm_processor_kwargs": overrides}
+    mm_params, remaining = MMParams.split_prompt_extras(extras)
+
+    assert mm_params.mm_processor_kwargs == overrides
+    assert remaining == {"cache_salt": "tenant"}
+    assert extras == {"cache_salt": "tenant", "mm_processor_kwargs": overrides}
+    renderer._apply_prompt_extras([prompt], remaining, mm_params)
+    assert prompt["cache_salt"] == "tenant"
+    assert prompt["mm_processor_kwargs"] == (
+        {"num_crops": 2} if overrides is None else overrides
+    )
+
+
+def test_explicit_mm_params_take_precedence_over_legacy_extras():
+    extras = {
+        "mm_processor_kwargs": {"num_crops": 2},
+        "media_io_kwargs": {"video": {"num_frames": 8}},
+        "cache_salt": "tenant",
+    }
+    params, remaining = MMParams.split_prompt_extras(
+        extras, MMParams(mm_processor_kwargs={})
+    )
+    assert params == MMParams(
+        mm_processor_kwargs={}, media_io_kwargs={"video": {"num_frames": 8}}
+    )
+    assert remaining == {"cache_salt": "tenant"}
 
 
 def test_mm_preprocessing_requires_explicit_model_config():

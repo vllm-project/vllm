@@ -750,8 +750,9 @@ async def test_joint_schema_reads_media_before_the_state(
     image_pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
     rendered: dict[str, Any] = {}
 
-    async def process_for_engine_async(prompt, arrival_time):
+    async def process_for_engine_async(prompt, arrival_time, mm_params):
         rendered.update(prompt)
+        rendered["mm_processor_kwargs"] = mm_params.mm_processor_kwargs
         # The image's placeholder expands to three tokens.
         ids = [
             token
@@ -823,9 +824,10 @@ async def test_joint_schema_video_audio_follows_model_modalities(
 
     strategy.__dict__["_connector"] = FakeConnector()
 
-    async def process_for_engine_async(prompt, arrival_time):
+    async def process_for_engine_async(prompt, arrival_time, mm_params):
         rendered.clear()
         rendered.update(prompt)
+        rendered["mm_processor_kwargs"] = mm_params.mm_processor_kwargs
         return mm_input(prompt["prompt_token_ids"], {}, {}, {})
 
     renderer = strategy.context.online_renderer.renderer

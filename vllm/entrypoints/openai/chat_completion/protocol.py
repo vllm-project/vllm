@@ -685,7 +685,6 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 self.chat_template_kwargs,
                 extra_kwargs,
             ),
-            media_io_kwargs=self.media_io_kwargs,
             reasoning_effort=self.reasoning_effort,
             # No-tools requests default to tool_choice="none" at the API
             # layer. Collapse that default before rendering, so K3 emits a

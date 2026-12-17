@@ -21,6 +21,7 @@ from vllm.entrypoints.scale_out.render.serving import ServingRender
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.renderers import MMParams
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import MultiModalPreprocessingConfig
@@ -625,8 +626,10 @@ def test_trust_request_mm_kwargs_opt_in_allows_overrides(mm_policy_renderer):
         )
     )
     mm_policy_renderer.validate_request_mm_kwargs(
-        mm_processor_kwargs={"use_audio_in_video": True},
-        media_io_kwargs={"video": {"num_frames": 4}},
+        MMParams(
+            mm_processor_kwargs={"use_audio_in_video": True},
+            media_io_kwargs={"video": {"num_frames": 4}},
+        )
     )
 
 

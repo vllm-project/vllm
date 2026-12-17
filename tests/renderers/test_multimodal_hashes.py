@@ -8,7 +8,7 @@ from vllm.config import ModelConfig, VllmConfig
 from vllm.multimodal.utils import encode_video_url
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.renderers.hf import HfRenderer
-from vllm.renderers.params import ChatParams
+from vllm.renderers.params import ChatParams, MMParams
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 
 pytestmark = pytest.mark.cpu_test
@@ -42,11 +42,12 @@ def _get_message_hash(
     mm_processor_kwargs = mm_processor_kwargs or DEFAULT_MM_PROCESSOR_KWARGS
     _, inputs = renderer.render_chat(
         [messages],
-        ChatParams(
+        ChatParams(),
+        None,
+        MMParams(
             media_io_kwargs=media_io_kwargs,
             mm_processor_kwargs=mm_processor_kwargs,
         ),
-        prompt_extras={"mm_processor_kwargs": mm_processor_kwargs},
     )
 
     return inputs[0]["mm_hashes"]["video"][0]

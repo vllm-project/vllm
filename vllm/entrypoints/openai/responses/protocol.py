@@ -757,7 +757,6 @@ class ResponsesRequest(OpenAIBaseModel):
                 self.chat_template_kwargs,
                 extra_kwargs,
             ),
-            media_io_kwargs=self.media_io_kwargs,
             reasoning_effort=reasoning.effort if reasoning is not None else None,
             tool_choice=self.tool_choice if self.tools else None,
             parallel_tool_calls=self.parallel_tool_calls is not False,

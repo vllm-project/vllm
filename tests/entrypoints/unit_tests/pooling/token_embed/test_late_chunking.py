@@ -71,7 +71,7 @@ def late_chunk_processor():
     )
     processor.renderer = Mock()
     processor.renderer.default_cmpl_tok_params = TokenizeParams(max_total_tokens=32)
-    processor.renderer.render_cmpl.side_effect = lambda **_: [
+    processor.renderer.render_cmpl.side_effect = lambda *args, **kwargs: [
         {
             "type": "token",
             "prompt_token_ids": [101, 1, 2, 102],
@@ -102,9 +102,7 @@ def test_late_chunk_render_requests_offsets_once(late_chunk_processor):
     result = processor.render(render_params)
     assert count == 1
     processor.renderer.render_cmpl.assert_called_once()
-    assert processor.renderer.render_cmpl.call_args.kwargs[
-        "tok_params"
-    ].return_token_offsets
+    assert processor.renderer.render_cmpl.call_args.args[1].return_token_offsets
     assert not render_params["tok_params"].return_token_offsets
     assert "prompt_token_offsets" not in result["prompts"]
     assert "late_chunking" not in result
@@ -304,7 +302,7 @@ def test_late_chunk_contexts_remain_isolated_when_rendering_interleaves(
     first_request, second_request = next(first_factory()), next(second_factory())
     processor.render(second_request)
     assert first.late_chunking[0].metadata is None
-    processor.renderer.render_cmpl.side_effect = lambda **_: [
+    processor.renderer.render_cmpl.side_effect = lambda *args, **kwargs: [
         {
             "type": "token",
             "prompt_token_ids": [101, 1, 2, 102],
@@ -330,9 +328,8 @@ def test_plain_token_embed_skips_chunk_metadata(late_chunk_processor):
     result = late_chunk_processor.render(request)
     assert not ctx.late_chunking
     assert result["params"].late_chunking_params is None
-    assert not late_chunk_processor.renderer.render_cmpl.call_args.kwargs[
-        "tok_params"
-    ].return_token_offsets
+    tok_params = late_chunk_processor.renderer.render_cmpl.call_args.args[1]
+    assert not tok_params.return_token_offsets
 
 
 def _online_chunk_context(texts, chunk_size=2):
@@ -464,9 +461,7 @@ def test_token_embedding_response_preserves_ndarray_and_optional_ranges(
     if chunk_size is None:
         assert "late_chunking" not in item
         assert not ctx.late_chunking
-        assert not processor.renderer.render_cmpl.call_args.kwargs[
-            "tok_params"
-        ].return_token_offsets
+        assert not processor.renderer.render_cmpl.call_args.args[1].return_token_offsets
     else:
         assert item["late_chunking"]["chunks"][0]["char_range"] is None
 
@@ -477,8 +472,8 @@ def test_online_chunk_ranges_are_per_document(
     processor = late_chunk_processor
     ctx = _online_chunk_context(["a b", "xy z"])
 
-    def render_cmpl(**kwargs):
-        text = kwargs["prompts"][0]["prompt"]
+    def render_cmpl(prompts, tok_params, mm_params, **kwargs):
+        text = prompts[0]["prompt"]
         split = text.index(" ")
         return [
             {

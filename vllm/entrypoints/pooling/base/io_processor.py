@@ -10,7 +10,7 @@ from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.renderers import BaseRenderer, ChatParams
+from vllm.renderers import BaseRenderer, ChatParams, MMParams
 from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
@@ -241,13 +241,15 @@ class PoolingIOProcessor:
         | EncodeChatRenderParams
         | ScoringRenderParams,
     ) -> PoolingEngineInput:
+        mm_params, extras = MMParams.split_prompt_extras(render_params["prompt_extras"])
         if "conversations" in render_params:
             render_params = cast(EncodeChatRenderParams, render_params)
             (_,), engine_input = self.renderer.render_chat(
-                conversations=[render_params["conversations"]],
-                chat_params=render_params["chat_params"],
-                tok_params=render_params["tok_params"],
-                prompt_extras=render_params["prompt_extras"],
+                [render_params["conversations"]],
+                render_params["chat_params"],
+                render_params["tok_params"],
+                mm_params,
+                prompt_extras=extras,
             )
         elif "prompts" in render_params:
             render_params = cast(EncodeCMPLRenderParams, render_params)
@@ -257,9 +259,7 @@ class PoolingIOProcessor:
             else:
                 prompts = [prompt]
             engine_input = self.renderer.render_cmpl(
-                prompts=prompts,
-                tok_params=render_params["tok_params"],
-                prompt_extras=render_params["prompt_extras"],
+                prompts, render_params["tok_params"], mm_params, prompt_extras=extras
             )
         else:
             raise ValueError(

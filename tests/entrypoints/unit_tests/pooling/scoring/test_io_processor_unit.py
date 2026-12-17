@@ -710,10 +710,12 @@ class TestCrossEncoderRenderExtrasAndCacheFlags:
     def test_render_attaches_mm_processor_kwargs_and_cache_salt(
         self, llm_reranker_processor: CrossEncoderIOProcessor, monkeypatch
     ):
+        def capture_prompt(prompt, arrival_time, mm_params):
+            assert mm_params.mm_processor_kwargs == {"do_rescale": False}
+            return prompt
+
         monkeypatch.setattr(
-            llm_reranker_processor.renderer,
-            "process_for_engine",
-            lambda prompt, arrival_time: prompt,
+            llm_reranker_processor.renderer, "process_for_engine", capture_prompt
         )
 
         render_params = _make_render_params_with_extras(
@@ -724,9 +726,6 @@ class TestCrossEncoderRenderExtrasAndCacheFlags:
         )
         target_prompt = llm_reranker_processor.render(render_params)["prompts"]
 
-        assert target_prompt["mm_processor_kwargs"] == {  # type: ignore[typeddict-item]
-            "do_rescale": False,
-        }
         assert target_prompt["cache_salt"] == "tenant-salt-01"  # type: ignore[typeddict-item]
 
 

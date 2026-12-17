@@ -12,6 +12,7 @@ from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.renderers.mm_processor_kwargs import _merge_mm_processor_kwargs
 from vllm.renderers.params import (
     ChatParams,
+    MMParams,
     map_reasoning_effort,
     validate_reasoning_effort_map,
 )
@@ -176,27 +177,25 @@ class MultiModalPreprocessingConfig:
     def resolve_chat_params(
         self,
         params: ChatParams,
-        overrides: dict[str, dict[str, Any]] | None,
+        mm_params: MMParams,
     ) -> ChatParams:
         media = params.media_io_kwargs
         if self.media_io_kwargs:
             media = self.resolve_media_io_kwargs(media)
-        if overrides:
-            media = merge_media_io_kwargs(media, overrides)
-        if media is params.media_io_kwargs:
+        if mm_params.media_io_kwargs:
+            media = merge_media_io_kwargs(media, mm_params.media_io_kwargs)
+        processor = params.mm_processor_kwargs
+        if processor is None:
+            processor = mm_params.mm_processor_kwargs
+        if media is params.media_io_kwargs and processor is params.mm_processor_kwargs:
             return params
-        return replace(params, media_io_kwargs=media)
+        return replace(params, media_io_kwargs=media, mm_processor_kwargs=processor)
 
-    def validate(
-        self,
-        *,
-        mm_processor_kwargs: dict[str, Any] | None,
-        media_io_kwargs: dict[str, dict[str, Any]] | None,
-    ) -> None:
+    def validate(self, mm_params: MMParams) -> None:
         if self.trust_request_mm_kwargs:
             return
 
-        if mm_processor_kwargs:
+        if mm_params.mm_processor_kwargs:
             raise VLLMValidationError(
                 "Per-request mm_processor_kwargs are disabled by default because "
                 "they can change multimodal preprocessing resource usage. Start "
@@ -204,7 +203,7 @@ class MultiModalPreprocessingConfig:
                 "are trusted.",
                 parameter="mm_processor_kwargs",
             )
-        if media_io_kwargs:
+        if mm_params.media_io_kwargs:
             raise VLLMValidationError(
                 "Per-request media_io_kwargs are disabled by default because "
                 "they can change multimodal media loading resource usage. Start "
