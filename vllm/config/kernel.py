@@ -401,10 +401,9 @@ class AmdKernelsConfig:
     (`--quantization-config` targets) always gets an MXFP8 replica of its own
     weights; this field only affects BF16 ones."""
 
-    ergo_prefill_fp8kv_max_query_len: int = Field(default=4096, gt=0)
+    ergo_prefill_fp8kv_max_query_len: int = Field(default=8192, gt=0)
     """Ergo `attn_prefill_fp8kv` route: largest `max_seqlen_q` routed to
-    `amd_kernels` `fp8kv_prefill` (default 4096; raising to 8192 covers
-    8K-token chunked-prefill extends over long FP8 global KV prefixes)."""
+    `amd_kernels` `fp8kv_prefill`."""
 
     @field_validator("disabled_routes", mode="before")
     @classmethod
