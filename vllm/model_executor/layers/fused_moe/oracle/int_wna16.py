@@ -91,6 +91,7 @@ class WNA16MoEBackend(Enum):
     # Int4 WMMA GEMM with fp16/bf16 activations from 16 tokens on gfx1151,
     # Triton WNA16 below that.
     RDNA3_INT4_BF16 = "RDNA3_INT4_BF16"
+    RDNA_HYBRID = "RDNA_HYBRID"
     # No compute backend: requantization sources only dequantize weights.
     NONE = "NONE"
 
@@ -175,6 +176,12 @@ def backend_to_kernel_cls(
         )
 
         return [Rdna3Int4Bf16Experts]
+    elif backend == WNA16MoEBackend.RDNA_HYBRID:
+        from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (  # noqa: E501
+            RDNAHybridW4A16Experts,
+        )
+
+        return [RDNAHybridW4A16Experts]
     else:
         raise ValueError(f"Unknown WNA16 MoE backend: {backend.value}")
 
@@ -195,6 +202,8 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
         WNA16MoEBackend.RDNA3_INT4_BF16,
         # Gated on gfx942 by _supports_current_device().
         *([WNA16MoEBackend.AITER] if current_platform.is_rocm() else []),
+        # HIP decode + Triton prefill, gated on gfx115x.
+        WNA16MoEBackend.RDNA_HYBRID,
         WNA16MoEBackend.FLASHINFER_TRTLLM,
         WNA16MoEBackend.MARLIN,
         WNA16MoEBackend.BATCHED_MARLIN,
@@ -342,6 +351,33 @@ def _backend_incompatibility_reason(
             or moe_config.hidden_dim != moe_config.hidden_dim_unpadded
         ):
             return "padded layers are only supported with SiTU"
+    if backend == WNA16MoEBackend.RDNA_HYBRID:
+        from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (  # noqa: E501
+            SUPPORTED_GROUP_SIZES,
+        )
+
+        if not isinstance(quant_config, QuantizationArgs):
+            return "only compressed-tensors checkpoints are supported"
+        if may_have_zp:
+            return "asymmetric checkpoints are not supported"
+        if may_have_bias:
+            return "expert bias is not supported"
+        if quant_config.actorder == "group":
+            return "group activation ordering is not supported"
+        if quant_config.strategy != QuantizationStrategy.GROUP:
+            return "only group-wise scales are supported"
+        if quant_config.group_size not in SUPPORTED_GROUP_SIZES:
+            return f"group size must be one of {SUPPORTED_GROUP_SIZES}"
+        if moe_config.in_dtype not in (torch.float16, torch.bfloat16):
+            return "only float16 and bfloat16 activations are supported"
+        if (
+            moe_config.hidden_dim % quant_config.group_size
+            or moe_config.intermediate_size_per_partition % quant_config.group_size
+        ):
+            return (
+                "the hidden size and intermediate size per partition must be "
+                "multiples of the group size"
+            )
 
     from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
     from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
@@ -434,6 +470,7 @@ def map_wna16_backend(runner_backend: MoEBackend) -> WNA16MoEBackend:
         "rdna3_int4_int8": WNA16MoEBackend.RDNA3_INT4_INT8,
         "aiter": WNA16MoEBackend.AITER,
         "rdna3_int4_bf16": WNA16MoEBackend.RDNA3_INT4_BF16,
+        "rdna_hybrid": WNA16MoEBackend.RDNA_HYBRID,
     }
     if backend := mapping.get(runner_backend):
         return backend
@@ -667,6 +704,9 @@ def make_wna16_moe_kernel(
     from vllm.model_executor.layers.fused_moe.experts.rdna3_moe import (
         Rdna3WNA16Experts,
     )
+    from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (
+        RDNAHybridW4A16Experts,
+    )
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
         AiterInt4Experts,
     )
@@ -694,6 +734,7 @@ def make_wna16_moe_kernel(
         Rdna3Int4Int8Experts,
         AiterInt4Experts,
         Rdna3Int4Bf16Experts,
+        RDNAHybridW4A16Experts,
     )
     if backend == WNA16MoEBackend.HUMMING:
         allowed_experts += tuple(backend_to_kernel_cls(WNA16MoEBackend.HUMMING))
@@ -1911,6 +1952,12 @@ def convert_to_wna16_moe_kernel_format(
         )
     elif backend == WNA16MoEBackend.AITER:
         return _process_weights_aiter(w13, w2, w13_scale, w2_scale)
+    elif backend == WNA16MoEBackend.RDNA_HYBRID:
+        from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (  # noqa: E501
+            _process_weights_rdna_hybrid,
+        )
+
+        return _process_weights_rdna_hybrid(w13, w2, w13_scale, w2_scale)
     elif backend == WNA16MoEBackend.CPU:
         return _process_weights_cpu(
             quant_config,

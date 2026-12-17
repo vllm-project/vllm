@@ -39,15 +39,23 @@
 // gfx11 WMMA fragments (wave32): lane l holds row (A) / column (B) l % 16,
 // K = 0..15; accumulator element i of lane l is row 2i + l / 16, column l % 16.
 
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/macros.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/BFloat16.h>
+#include <torch/headeronly/util/Exception.h>
+#include <torch/headeronly/util/Half.h>
 
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <type_traits>
+
+#include "torch_utils.h"
 
 #if defined(__gfx1151__)
   #define __HIP__MOE_W4A16_GFX1151__
@@ -79,7 +87,7 @@ typedef uint32_t v4u __attribute__((ext_vector_type(4)));  // 16 B native vector
 template <typename T>
 struct Traits;
 template <>
-struct Traits<at::Half> {
+struct Traits<c10::Half> {
   __device__ static inline uint16_t from_float(float f) {
     _Float16 h = (_Float16)f;
     return *reinterpret_cast<uint16_t*>(&h);
@@ -89,7 +97,7 @@ struct Traits<at::Half> {
   }
 };
 template <>
-struct Traits<at::BFloat16> {
+struct Traits<c10::BFloat16> {
   __device__ static inline uint16_t from_float(float f) {
     uint32_t u = __float_as_uint(f);
     u += 0x7FFF + ((u >> 16) & 1);  // round to nearest even (inputs are finite)
@@ -125,7 +133,7 @@ template <typename T>
 struct Dequant;
 
 template <>
-struct Dequant<at::Half> {
+struct Dequant<c10::Half> {
   half2_t neg_off;  // (-(1024 + zp), -(64 + zp))
   half2_t scale;    // (s, s)
   __device__ static inline Dequant make(uint16_t s_bits, int zp) {
@@ -157,7 +165,7 @@ struct Dequant<at::Half> {
 };
 
 template <>
-struct Dequant<at::BFloat16> {
+struct Dequant<c10::BFloat16> {
   // Nibble at bit p = 8 + 4i: mul = s*2^(15-4i), add = -(2^(15-4i)+zp)*s.
   float mul[3], add[3];
   __device__ static inline Dequant make(uint16_t s_bits, int zp) {
@@ -229,7 +237,7 @@ template <typename T>
 __device__ inline float8_t wmma_v(v4u a0, v4u a1, v4u b0, v4u b1, float8_t c) {
   const v8u a = __builtin_shufflevector(a0, a1, 0, 1, 2, 3, 4, 5, 6, 7);
   const v8u b = __builtin_shufflevector(b0, b1, 0, 1, 2, 3, 4, 5, 6, 7);
-  if constexpr (std::is_same<T, at::Half>::value)
+  if constexpr (std::is_same<T, c10::Half>::value)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
         __builtin_bit_cast(half16_t, a), __builtin_bit_cast(half16_t, b), c);
   else
@@ -606,7 +614,7 @@ void launch_moe(int fuse, bool sacc, int num_m_blocks, hipStream_t stream,
   launch_cfg<T, HAS_ZP, MUL_W, SA, MB, BN>(num_m_blocks, stream, A, B, Bs, Bz, \
                                            tw, sids, eids, ntpp, C, N, K, G,   \
                                            nv, top_k, sam)
-  constexpr bool kBf16 = std::is_same<T, at::BFloat16>::value;
+  constexpr bool kBf16 = std::is_same<T, c10::BFloat16>::value;
   if (fuse > 1) {
     if constexpr (kBf16) {
       if (fuse == 3) {
@@ -629,108 +637,120 @@ void launch_moe(int fuse, bool sacc, int num_m_blocks, hipStream_t stream,
 #undef LCFG
 }
 
-bool aligned16(const at::Tensor& t) {
-  return reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
+bool aligned16(const torch::stable::Tensor& t) {
+  return reinterpret_cast<uintptr_t>(t.const_data_ptr()) % 16 == 0;
 }
 
 }  // namespace
 
-void moe_w4a16_prefill_rdna3(at::Tensor& out, const at::Tensor& x,
-                             const at::Tensor& w, const at::Tensor& w_scale,
-                             const std::optional<at::Tensor>& w_zp,
-                             const std::optional<at::Tensor>& topk_weights,
-                             const at::Tensor& sorted_token_ids,
-                             const at::Tensor& expert_ids,
-                             const at::Tensor& num_tokens_post_padded,
-                             int64_t num_valid_tokens, int64_t top_k,
-                             bool mul_routed_weight) {
-  for (const at::Tensor* t : std::initializer_list<const at::Tensor*>{
+void moe_w4a16_prefill_rdna3(
+    torch::stable::Tensor& out, const torch::stable::Tensor& x,
+    const torch::stable::Tensor& w, const torch::stable::Tensor& w_scale,
+    const std::optional<torch::stable::Tensor>& w_zp,
+    const std::optional<torch::stable::Tensor>& topk_weights,
+    const torch::stable::Tensor& sorted_token_ids,
+    const torch::stable::Tensor& expert_ids,
+    const torch::stable::Tensor& num_tokens_post_padded,
+    int64_t num_valid_tokens, int64_t top_k, bool mul_routed_weight) {
+  using torch::headeronly::ScalarType;
+  for (const torch::stable::Tensor* t :
+       std::initializer_list<const torch::stable::Tensor*>{
            &out, &x, &w, &w_scale, &sorted_token_ids, &expert_ids,
            &num_tokens_post_padded}) {
-    TORCH_CHECK(t->is_cuda(),
-                "moe_w4a16_prefill_rdna3: all tensors must be "
-                "on the GPU");
+    STD_TORCH_CHECK(t->is_cuda(),
+                    "moe_w4a16_prefill_rdna3: all tensors must be "
+                    "on the GPU");
   }
-  TORCH_CHECK(x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16,
-              "moe_w4a16_prefill_rdna3: x must be float16 or bfloat16");
-  TORCH_CHECK(out.scalar_type() == x.scalar_type() &&
-                  w_scale.scalar_type() == x.scalar_type(),
-              "moe_w4a16_prefill_rdna3: out and w_scale must have the dtype "
-              "of x");
-  TORCH_CHECK(w.scalar_type() == at::kByte,
-              "moe_w4a16_prefill_rdna3: w must be uint8 (two codes per byte)");
-  TORCH_CHECK(x.dim() == 2 && x.stride(1) == 1 && x.stride(0) % 8 == 0,
-              "moe_w4a16_prefill_rdna3: x rows must be contiguous and 16-byte "
-              "aligned");
-  TORCH_CHECK(w.dim() == 3 && w.is_contiguous() && w_scale.dim() == 3 &&
-                  w_scale.is_contiguous() && out.is_contiguous(),
-              "moe_w4a16_prefill_rdna3: w, w_scale and out must be "
-              "contiguous");
+  STD_TORCH_CHECK(x.scalar_type() == ScalarType::Half ||
+                      x.scalar_type() == ScalarType::BFloat16,
+                  "moe_w4a16_prefill_rdna3: x must be float16 or bfloat16");
+  STD_TORCH_CHECK(
+      out.scalar_type() == x.scalar_type() &&
+          w_scale.scalar_type() == x.scalar_type(),
+      "moe_w4a16_prefill_rdna3: out and w_scale must have the dtype "
+      "of x");
+  STD_TORCH_CHECK(
+      w.scalar_type() == ScalarType::Byte,
+      "moe_w4a16_prefill_rdna3: w must be uint8 (two codes per byte)");
+  STD_TORCH_CHECK(
+      x.dim() == 2 && x.stride(1) == 1 && x.stride(0) % 8 == 0,
+      "moe_w4a16_prefill_rdna3: x rows must be contiguous and 16-byte "
+      "aligned");
+  STD_TORCH_CHECK(w.dim() == 3 && w.is_contiguous() && w_scale.dim() == 3 &&
+                      w_scale.is_contiguous() && out.is_contiguous(),
+                  "moe_w4a16_prefill_rdna3: w, w_scale and out must be "
+                  "contiguous");
   // x and w are read as 16-byte vectors; out is written per element.
-  TORCH_CHECK(aligned16(x) && aligned16(w),
-              "moe_w4a16_prefill_rdna3: x and w must be 16-byte aligned");
+  STD_TORCH_CHECK(aligned16(x) && aligned16(w),
+                  "moe_w4a16_prefill_rdna3: x and w must be 16-byte aligned");
   const int E = w.size(0), N = w.size(1), K = w.size(2) * 2;
-  TORCH_CHECK(x.size(1) == K, "moe_w4a16_prefill_rdna3: x must be [*, K]");
-  TORCH_CHECK(N % BLOCK_N == 0 && K % BLOCK_K == 0,
-              "moe_w4a16_prefill_rdna3: N must be a multiple of 64 and K of "
-              "32, got N=",
-              N, ", K=", K);
-  TORCH_CHECK(
+  STD_TORCH_CHECK(x.size(1) == K, "moe_w4a16_prefill_rdna3: x must be [*, K]");
+  STD_TORCH_CHECK(
+      N % BLOCK_N == 0 && K % BLOCK_K == 0,
+      "moe_w4a16_prefill_rdna3: N must be a multiple of 64 and K of "
+      "32, got N=",
+      N, ", K=", K);
+  STD_TORCH_CHECK(
       w_scale.size(0) == E && w_scale.size(1) == N && K % w_scale.size(2) == 0,
       "moe_w4a16_prefill_rdna3: w_scale must be [E, N, K/group]");
   const int group_size = K / w_scale.size(2);
-  TORCH_CHECK(group_size % BLOCK_K == 0 && (group_size & (group_size - 1)) == 0,
-              "moe_w4a16_prefill_rdna3: the group size must be a power-of-two "
-              "multiple of 32, got ",
-              group_size);
-  TORCH_CHECK(out.numel() >= num_valid_tokens * N && out.size(-1) == N,
-              "moe_w4a16_prefill_rdna3: out must hold num_valid_tokens rows "
-              "of N");
-  TORCH_CHECK(sorted_token_ids.scalar_type() == at::kInt &&
-                  expert_ids.scalar_type() == at::kInt &&
-                  num_tokens_post_padded.scalar_type() == at::kInt,
-              "moe_w4a16_prefill_rdna3: routing tensors must be int32");
-  TORCH_CHECK(sorted_token_ids.is_contiguous() && expert_ids.is_contiguous() &&
-                  num_tokens_post_padded.is_contiguous() &&
-                  num_tokens_post_padded.numel() >= 1,
-              "moe_w4a16_prefill_rdna3: routing tensors must be contiguous");
+  STD_TORCH_CHECK(
+      group_size % BLOCK_K == 0 && (group_size & (group_size - 1)) == 0,
+      "moe_w4a16_prefill_rdna3: the group size must be a power-of-two "
+      "multiple of 32, got ",
+      group_size);
+  STD_TORCH_CHECK(
+      out.dim() >= 1 && out.numel() >= num_valid_tokens * N &&
+          out.size(out.dim() - 1) == N,
+      "moe_w4a16_prefill_rdna3: out must hold num_valid_tokens rows "
+      "of N");
+  STD_TORCH_CHECK(sorted_token_ids.scalar_type() == ScalarType::Int &&
+                      expert_ids.scalar_type() == ScalarType::Int &&
+                      num_tokens_post_padded.scalar_type() == ScalarType::Int,
+                  "moe_w4a16_prefill_rdna3: routing tensors must be int32");
+  STD_TORCH_CHECK(
+      sorted_token_ids.is_contiguous() && expert_ids.is_contiguous() &&
+          num_tokens_post_padded.is_contiguous() &&
+          num_tokens_post_padded.numel() >= 1,
+      "moe_w4a16_prefill_rdna3: routing tensors must be contiguous");
   // Blocks at or past num_tokens_post_padded exit early, so the worst-case
   // sized moe_align_block_size buffers need not be a multiple of 64.
-  TORCH_CHECK(sorted_token_ids.numel() >= BLOCK_M,
-              "moe_w4a16_prefill_rdna3: sorted_token_ids is too short");
+  STD_TORCH_CHECK(sorted_token_ids.numel() >= BLOCK_M,
+                  "moe_w4a16_prefill_rdna3: sorted_token_ids is too short");
   const int num_m_blocks = sorted_token_ids.numel() / BLOCK_M;
   // expert_ids holds local expert ids in [0, E), or -1 for experts of other
   // ranks, as moe_align_block_size writes them. The values are not checked
   // here: that would read the tensor back and synchronize with the GPU.
-  TORCH_CHECK(expert_ids.numel() >= num_m_blocks,
-              "moe_w4a16_prefill_rdna3: expert_ids must have one entry per "
-              "64-row block of sorted_token_ids");
-  TORCH_CHECK(top_k >= 1 && num_valid_tokens >= 1 &&
-                  x.size(0) * top_k >= num_valid_tokens,
-              "moe_w4a16_prefill_rdna3: x must have a row for every "
-              "num_valid_tokens / top_k");
+  STD_TORCH_CHECK(expert_ids.numel() >= num_m_blocks,
+                  "moe_w4a16_prefill_rdna3: expert_ids must have one entry per "
+                  "64-row block of sorted_token_ids");
+  STD_TORCH_CHECK(top_k >= 1 && num_valid_tokens >= 1 &&
+                      x.size(0) * top_k >= num_valid_tokens,
+                  "moe_w4a16_prefill_rdna3: x must have a row for every "
+                  "num_valid_tokens / top_k");
   const bool has_zp = w_zp.has_value() && w_zp->numel() > 0;
   if (has_zp) {
-    TORCH_CHECK(w_zp->is_cuda() && w_zp->scalar_type() == at::kByte,
-                "moe_w4a16_prefill_rdna3: w_zp must be a uint8 GPU tensor");
-    TORCH_CHECK(w_zp->is_contiguous() && w_zp->dim() == 3 &&
-                    w_zp->size(0) == E && w_zp->size(1) == N / 2 &&
-                    w_zp->size(2) == w_scale.size(2),
-                "moe_w4a16_prefill_rdna3: w_zp must be [E, N/2, K/group]");
+    STD_TORCH_CHECK(w_zp->is_cuda() && w_zp->scalar_type() == ScalarType::Byte,
+                    "moe_w4a16_prefill_rdna3: w_zp must be a uint8 GPU tensor");
+    STD_TORCH_CHECK(w_zp->is_contiguous() && w_zp->dim() == 3 &&
+                        w_zp->size(0) == E && w_zp->size(1) == N / 2 &&
+                        w_zp->size(2) == w_scale.size(2),
+                    "moe_w4a16_prefill_rdna3: w_zp must be [E, N/2, K/group]");
   }
   const float* w_route = nullptr;
   if (mul_routed_weight) {
-    TORCH_CHECK(topk_weights.has_value(),
-                "moe_w4a16_prefill_rdna3: mul_routed_weight needs "
-                "topk_weights");
+    STD_TORCH_CHECK(topk_weights.has_value(),
+                    "moe_w4a16_prefill_rdna3: mul_routed_weight needs "
+                    "topk_weights");
     // Read in place, one weight per (token, expert) pair.
-    TORCH_CHECK(topk_weights->is_cuda() &&
-                    topk_weights->scalar_type() == at::kFloat &&
-                    topk_weights->is_contiguous() &&
-                    topk_weights->numel() >= num_valid_tokens,
-                "moe_w4a16_prefill_rdna3: topk_weights must be a contiguous "
-                "float32 GPU tensor with num_valid_tokens elements");
-    w_route = topk_weights->data_ptr<float>();
+    STD_TORCH_CHECK(
+        topk_weights->is_cuda() &&
+            topk_weights->scalar_type() == ScalarType::Float &&
+            topk_weights->is_contiguous() &&
+            topk_weights->numel() >= num_valid_tokens,
+        "moe_w4a16_prefill_rdna3: topk_weights must be a contiguous "
+        "float32 GPU tensor with num_valid_tokens elements");
+    w_route = topk_weights->const_data_ptr<float>();
   }
 
   // moe_align_block_size sizes sorted_token_ids for the worst case
@@ -742,24 +762,27 @@ void moe_w4a16_prefill_rdna3(at::Tensor& out, const at::Tensor& x,
   // (smaller batches want every workgroup). Three blocks only pay off where
   // dequant is expensive: bf16 with the unscaled-weight path, >= 2.75 blocks.
   const bool sacc =
-      x.scalar_type() == at::kBFloat16 && group_size % MAIN_BK == 0;
+      x.scalar_type() == ScalarType::BFloat16 && group_size % MAIN_BK == 0;
   int fuse = 1;
   if (N % FUSED_BN == 0 && 2 * est_m_blocks >= 3 * E) {
     fuse = sacc && 4 * est_m_blocks >= 11 * E ? 3 : 2;
   }
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
-  const hipStream_t stream = at::cuda::getCurrentCUDAStream();
-#define LAUNCH(T, ZP, MW)                                                     \
-  launch_moe<T, ZP, MW>(                                                      \
-      fuse, sacc, num_m_blocks, stream,                                       \
-      reinterpret_cast<const uint16_t*>(x.data_ptr()), w.data_ptr<uint8_t>(), \
-      reinterpret_cast<const uint16_t*>(w_scale.data_ptr()),                  \
-      has_zp ? w_zp->data_ptr<uint8_t>() : nullptr, MW ? w_route : nullptr,   \
-      sorted_token_ids.data_ptr<int>(), expert_ids.data_ptr<int>(),           \
-      num_tokens_post_padded.data_ptr<int>(),                                 \
-      reinterpret_cast<uint16_t*>(out.data_ptr()), N, K, group_size,          \
-      static_cast<int>(num_valid_tokens), static_cast<int>(top_k),            \
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      x.get_device_index());
+  const hipStream_t stream = get_current_cuda_stream(x.get_device_index());
+#define LAUNCH(T, ZP, MW)                                                    \
+  launch_moe<T, ZP, MW>(                                                     \
+      fuse, sacc, num_m_blocks, stream,                                      \
+      reinterpret_cast<const uint16_t*>(x.const_data_ptr()),                 \
+      w.const_data_ptr<uint8_t>(),                                           \
+      reinterpret_cast<const uint16_t*>(w_scale.const_data_ptr()),           \
+      has_zp ? w_zp->const_data_ptr<uint8_t>() : nullptr,                    \
+      MW ? w_route : nullptr, sorted_token_ids.const_data_ptr<int>(),        \
+      expert_ids.const_data_ptr<int>(),                                      \
+      num_tokens_post_padded.const_data_ptr<int>(),                          \
+      reinterpret_cast<uint16_t*>(out.mutable_data_ptr()), N, K, group_size, \
+      static_cast<int>(num_valid_tokens), static_cast<int>(top_k),           \
       x.stride(0))
 #define DISPATCH_MW(T, ZP) \
   if (mul_routed_weight) { \
@@ -773,13 +796,13 @@ void moe_w4a16_prefill_rdna3(at::Tensor& out, const at::Tensor& x,
   } else {                \
     DISPATCH_MW(T, false) \
   }
-  if (x.scalar_type() == at::kHalf) {
-    DISPATCH(at::Half)
+  if (x.scalar_type() == ScalarType::Half) {
+    DISPATCH(c10::Half)
   } else {
-    DISPATCH(at::BFloat16)
+    DISPATCH(c10::BFloat16)
   }
 #undef DISPATCH
 #undef DISPATCH_MW
 #undef LAUNCH
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }

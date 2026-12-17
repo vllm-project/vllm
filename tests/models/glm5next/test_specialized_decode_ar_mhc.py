@@ -273,9 +273,18 @@ def hopper_model_config(tmp_path):
 )
 @pytest.mark.parametrize(
     "mode",
-    ["auto", "stock", "eager", "unsupported_policy", "other_attention", "bf16_ssm"],
+    [
+        "auto",
+        "stock",
+        "eager",
+        "unsupported_policy",
+        "stock_moe",
+        "other_attention",
+        "bf16_ssm",
+    ],
 )
-def test_hopper_default_dispatch(hopper_model_config, mode):
+@pytest.mark.parametrize("tp", [4, 8])
+def test_hopper_default_dispatch(hopper_model_config, mode, tp):
     """Enable the Hopper stages with stock KV and retain stage-specific fallbacks."""
     from vllm.engine.arg_utils import EngineArgs
     from vllm.models.glm5next.nvidia.specialized_decode.policy import Policy
@@ -288,11 +297,13 @@ def test_hopper_default_dispatch(hopper_model_config, mode):
     if mode == "stock":
         extra["decode_backend"] = "stock"
     if mode == "unsupported_policy":
-        extra["policy"] = {"moe": "1:per_route"}
+        extra["policy"] = {"moe": "1-64:triton"}
+    if mode == "stock_moe":
+        extra["policy"] = {"moe": ""}
     config = EngineArgs(
         model=hopper_model_config,
         skip_tokenizer_init=True,
-        tensor_parallel_size=4,
+        tensor_parallel_size=tp,
         distributed_executor_backend="mp",
         dtype="bfloat16",
         max_model_len=128,
@@ -313,7 +324,9 @@ def test_hopper_default_dispatch(hopper_model_config, mode):
     policy = Policy(dict(decode.policy))
     assert policy("boundary", 1) == 1
     assert policy("boundary", 64) == 5
-    assert policy("moe", 1) == "triton"
+    moe_choice = None if mode == "stock_moe" else "grouped"
+    assert policy("moe", 1) == moe_choice
+    assert policy("moe", 64) == moe_choice
     assert policy("dense_mlp", 1) == "cute"
     assert policy("logits_gather", 1) == "nvlink"
     assert policy.enabled("kda") == (mode != "bf16_ssm")
