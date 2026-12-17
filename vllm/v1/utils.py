@@ -375,9 +375,9 @@ def rust_frontend_args(
     # Python always uses native Harmony parsing for GPT-OSS. Rust infers the
     # same parsers from `auto`, but the JSON bootstrap path defaults both
     # fields to `none` (`default_py_bootstrap_parser_selection` in
-    # rust/src/cmd/src/cli.rs), so Python names them. Both are sent because
-    # Rust resolves them to one unified parser and refuses a pair that names
-    # two different ones.
+    # rust/src/cmd/src/cli.rs), so Python names them here. Naming both is
+    # required: Rust resolves them to one unified parser and refuses a pair
+    # that names two different ones.
     if model_config is not None and model_config.hf_config.model_type == "gpt_oss":
         args_dict.setdefault("tool_call_parser", "openai")
         args_dict.setdefault("reasoning_parser", "openai_gptoss")

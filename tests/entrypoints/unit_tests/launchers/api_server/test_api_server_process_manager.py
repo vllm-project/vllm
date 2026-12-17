@@ -674,12 +674,9 @@ def test_rust_frontend_receives_decisions_read_strategy(
 @pytest.mark.parametrize(
     ("model_type", "extra_args", "expected_tool", "expected_reasoning"),
     [
-        # Python serves GPT-OSS with native Harmony parsing, so the launcher
-        # names it for Rust as well. Both halves are sent because Rust resolves
-        # them to one unified parser and rejects a tool/reasoning pair that
-        # names two different parsers.
+        # Harmony under the two names Rust resolves to its one unified parser.
         ("gpt_oss", [], "openai", "openai_gptoss"),
-        # Sent with `setdefault`, so an explicit flag still wins.
+        # The fields are sent with `setdefault`, so an explicit flag wins.
         ("gpt_oss", ["--reasoning-parser", "deepseek_r1"], "openai", "deepseek_r1"),
         # Every other model leaves both fields to the Rust frontend.
         ("qwen3", [], None, None),
@@ -688,10 +685,9 @@ def test_rust_frontend_receives_decisions_read_strategy(
 def test_rust_frontend_receives_gpt_oss_harmony_parsers(
     model_type, extra_args, expected_tool, expected_reasoning
 ):
-    """The launcher names Harmony for GPT-OSS, because the Rust frontend reads
-    its parsers from the top-level fields and defaults them to `none` on the
-    JSON bootstrap path, where Python derives the reasoning parser from the
-    model instead."""
+    """The launcher names Harmony for GPT-OSS. Rust reads its parsers from the
+    top-level fields and defaults them to `none` on the JSON bootstrap path, so
+    the parsers Python derives from the model have to be sent by name."""
     from vllm.entrypoints.common.cli_args import make_arg_parser
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
