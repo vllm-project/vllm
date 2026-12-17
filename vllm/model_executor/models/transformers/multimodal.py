@@ -616,9 +616,6 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # The placeholders are read from the chat template, which needs the tokenizer
-        if self.info.ctx.tokenizer is None:
-            return
         hf_processor = self.info.get_hf_processor()
         if hf_processor not in _PLACEHOLDERS:
             _PLACEHOLDERS[hf_processor] = {
