@@ -1863,7 +1863,7 @@ async def test_activation_scores_follow_token_ids(stream, include_reasoning):
     assert rows == (scores.tolist() if include_reasoning else [])
     if not stream and include_reasoning:
         engine = _build_mock_engine()
-        engine.vllm_config.activation_monitor_config = None
+        engine.vllm_config = MagicMock(activation_monitor_config=None)
         err = await _build_serving_chat(engine).create_chat_completion(
             req.model_copy(update={"stream": True})
         )
