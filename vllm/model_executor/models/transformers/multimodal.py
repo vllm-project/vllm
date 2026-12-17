@@ -36,6 +36,7 @@ from vllm.config.utils import getattr_iter
 from vllm.inputs import MultiModalDataBuiltins, MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import MMEncoderAttention
+from vllm.model_executor.layers.linear import QKVParallelLinear
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     SupportsMRoPE,
@@ -1540,10 +1541,16 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                 and module.config._attn_implementation == VLLM_MM_ENCODER_ATTN_IMPL
             ):
                 kv_groups = getattr(module, "num_key_value_groups", 1)
+                num_heads = module.num_heads
+                num_kv_heads = num_heads // kv_groups
+                # Per rank, if `QKVFuser` sharded the projections
+                for qkv in module.children():
+                    if isinstance(qkv, QKVParallelLinear):
+                        num_heads, num_kv_heads = qkv.num_heads, qkv.num_kv_heads
                 attn = MMEncoderAttention(
-                    num_heads=module.num_heads,
+                    num_heads=num_heads,
                     head_size=module.head_dim,
-                    num_kv_heads=module.num_heads // kv_groups,
+                    num_kv_heads=num_kv_heads,
                     prefix=f"{name}.{VLLM_ATTN_ATTR}",
                 )
                 setattr(module, VLLM_ATTN_ATTR, attn)
