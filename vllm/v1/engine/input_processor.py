@@ -712,9 +712,9 @@ class InputProcessor:
                             f"The {prompt_type} prompt contains a(n) {modality} item "
                             f"with {num_embeds} embedding tokens, which exceeds the "
                             f"per-step encoder budget of "
-                            f"{self.mm_encoder_compute_budget} "
-                            f"(sized from max_num_frames in --media-io-kwargs). Please reduce the "
-                            f"input size (e.g. fewer video frames)."
+                            f"{self.mm_encoder_compute_budget}, sized for the largest "
+                            f"item the server accepts. Please reduce the input size "
+                            f"(e.g. fewer video frames)."
                         )
 
             # Without chunked prefill, the scheduler encodes all of a prompt's
