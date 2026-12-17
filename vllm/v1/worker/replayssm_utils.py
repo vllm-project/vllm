@@ -442,7 +442,7 @@ class ReplaySSMModelContext:
         mixers = [mixer for group, _, _ in grouped for mixer in group]
         first = mixers[0]
         first_spec = grouped[0][1]
-        factory = getattr(first, "separate_ring_materializer", None)
+        factory = first.separate_ring_materializer
         # Homogeneous groups share cache-hit lookup, logical columns, and replay
         # transitions. The scheduler still assigns each group its own slots.
         assert all(spec == first_spec for _, spec, _ in grouped), (

@@ -738,7 +738,7 @@ def _get_mamba_gpu_state_copy_funcs(
     if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
         # Separate rings are bound views but only their trackers move with the page.
         num_states = (
-            3 if hasattr(layer, "separate_ring_materializer") else 6 + scale_pages
+            3 if layer.separate_ring_materializer is not None else 6 + scale_pages
         )
         if (
             len(spec.shapes) != num_states
