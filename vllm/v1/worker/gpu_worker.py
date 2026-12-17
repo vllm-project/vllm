@@ -7,6 +7,7 @@ import gc
 import os
 import time
 from collections.abc import Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from fnmatch import filter as fnmatch_filter
@@ -76,6 +77,7 @@ from vllm.model_executor.model_loader.base_loader import (
     get_bound_model_loader,
     unbind_model_loader,
 )
+from vllm.model_executor.model_loader.reload.staging import mark_staging_thread
 from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
     zero_weights,
@@ -86,7 +88,11 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
-from vllm.preload.model_share import ModelShareEngine
+from vllm.preload.model_share import (
+    ModelShareEngine,
+    abort_async_model_load,
+    wait_for_async_model_load,
+)
 from vllm.preload.utils import ExternalWeightCharges
 from vllm.profiler.wrapper import (
     create_graph_capture_profiler,
@@ -95,7 +101,7 @@ from vllm.profiler.wrapper import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
-from vllm.tracing import instrument
+from vllm.tracing import instrument, startup_timing
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.extensible_tensor import granule_size
 from vllm.utils.flashinfer import warn_if_flashinfer_kernels_missing
@@ -221,6 +227,7 @@ class Worker(WorkerBase):
         distributed_init_method: str,
         is_driver_worker: bool = False,
     ):
+        startup_timing.start(rank)
         self._validate_triton()
 
         super().__init__(
@@ -248,6 +255,9 @@ class Worker(WorkerBase):
         # Update targets (is_draft) whose weights may be incomplete.
         self._incomplete_weight_updates: set[bool] = set()
         self._weight_update_is_draft = False
+        # `stage_weights` runs on one background thread; the latest call wins.
+        self._staging_executor: ThreadPoolExecutor | None = None
+        self._staging_future: Future | None = None
         # Set by the engine while a pause has emptied the KV cache.
         self._kv_cache_reclaimable = False
         # Keeps the KV cache lent to the active weight update until it ends.
@@ -1253,7 +1263,10 @@ class Worker(WorkerBase):
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
-            with self._get_cudagraph_capture_context():
+            with (
+                startup_timing.phase("CUDA graph capture"),
+                self._get_cudagraph_capture_context(),
+            ):
                 cuda_graph_memory_bytes = self.model_runner.capture_model()
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
@@ -1371,6 +1384,9 @@ class Worker(WorkerBase):
             from vllm._aiter_ops import rocm_aiter_ops
 
             rocm_aiter_ops.log_untuned_gemm_shapes()
+
+        wait_for_async_model_load(self.model_runner.model)
+        startup_timing.dump()
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
@@ -1816,6 +1832,7 @@ class Worker(WorkerBase):
         assert self.weight_transfer_engine is not None
         # Parse dict into backend-specific typed dataclass
         typed_init_info = self.weight_transfer_engine.parse_init_info(init_info)
+        self._drop_staging()  # a new trainer session drops the old stage
         self.weight_transfer_engine.init_transfer_engine(typed_init_info)
 
     def shutdown_weight_transfer_engine(self) -> None:
@@ -1824,8 +1841,72 @@ class Worker(WorkerBase):
             raise RuntimeError(
                 "Cannot release a trainer connection during a weight update"
             )
+        self._drop_staging()
         if self.weight_transfer_engine is not None:
             self.weight_transfer_engine.shutdown()
+
+    def stage_weights(self, update_info: dict | list[dict]) -> None:
+        """Start the engine's `stage_weights` on a background thread and return.
+
+        It runs while the engine serves; `start_weight_update` waits for it. A
+        later call overwrites the earlier staged version.
+        """
+        self._check_weight_transfer_engine()
+        engine = self.weight_transfer_engine
+        assert engine is not None
+        if self._weight_update_active:
+            raise RuntimeError(
+                "stage_weights cannot be called during a weight update; call it "
+                "before start_weight_update"
+            )
+        typed_update_info = engine.parse_update_info(
+            self._local_update_info(update_info)
+        )
+        if not engine.supports_staging:
+            return
+        if self._staging_executor is None:
+            device_index = self.device.index if self.device is not None else None
+
+            def init_thread() -> None:
+                # The CUDA device is per thread.
+                if device_index is not None:
+                    torch.accelerator.set_device_index(device_index)
+                mark_staging_thread()
+
+            self._staging_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="vllm-stage-weights",
+                initializer=init_thread,
+            )
+        self._staging_future = self._staging_executor.submit(
+            engine.stage_weights, typed_update_info
+        )
+
+    def staging_status(self) -> tuple[bool, str | None]:
+        """(done, error) of the last `stage_weights`.
+
+        Returns the error instead of raising it: a per-rank RPC error would
+        leave the other ranks' replies unread.
+        """
+        future = self._staging_future
+        if future is None:
+            return True, None
+        if not future.done():
+            return False, None
+        error = future.exception()
+        return True, None if error is None else repr(error)
+
+    def _drop_staging(self) -> None:
+        """Wait for staging in flight and drop it.
+
+        Logs a failed stage instead of raising: the frontends raise it before
+        any rank starts, and a raise here would split the ranks.
+        """
+        if (future := self._staging_future) is None:
+            return
+        self._staging_future = None
+        if (error := future.exception()) is not None:
+            logger.warning("stage_weights failed; applying unstaged: %r", error)
 
     def has_incomplete_weight_update(self) -> bool:
         return bool(self._incomplete_weight_updates)
@@ -1851,6 +1932,7 @@ class Worker(WorkerBase):
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
         self._require_resident_weights("start a weight update")
+        self._drop_staging()
 
         if is_draft and not self.weight_transfer_engine.supports_draft_weight_update:
             raise RuntimeError(
@@ -1931,18 +2013,21 @@ class Worker(WorkerBase):
 
         with set_current_vllm_config(self.vllm_config):
             try:
-                if isinstance(update_info, list):
-                    parallel_config = self.vllm_config.parallel_config
-                    local_update_info = update_info[
-                        parallel_config.data_parallel_index * parallel_config.world_size
-                        + self.rank
-                    ]
-                else:
-                    local_update_info = update_info
-                self.weight_transfer_engine.update_weights(local_update_info)
+                self.weight_transfer_engine.update_weights(
+                    self._local_update_info(update_info)
+                )
             except BaseException:
                 self._abort_weight_update_session()
                 raise
+
+    def _local_update_info(self, update_info: dict | list[dict]) -> dict:
+        """This worker's entry of a list indexed by global worker rank."""
+        if not isinstance(update_info, list):
+            return update_info
+        parallel_config = self.vllm_config.parallel_config
+        return update_info[
+            parallel_config.data_parallel_index * parallel_config.world_size + self.rank
+        ]
 
     def _end_weight_update(self, refresh: bool) -> None:
         assert self.weight_transfer_engine is not None
@@ -2002,6 +2087,8 @@ class Worker(WorkerBase):
         if self.profiler is not None:
             self.profiler.shutdown()
 
+        if staging_executor := getattr(self, "_staging_executor", None):
+            staging_executor.shutdown(wait=False, cancel_futures=True)
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
 
@@ -2014,7 +2101,9 @@ class Worker(WorkerBase):
         # Release GPU resources held by the model runner so that memory
         # can be reclaimed when running in-process
         if model_runner := getattr(self, "model_runner", None):
-            unbind_model_loader(getattr(model_runner, "model", None))
+            model = getattr(model_runner, "model", None)
+            abort_async_model_load(model)
+            unbind_model_loader(model)
             model_runner.shutdown()
 
         # Finish communicator retirement before distributed shutdown. Release

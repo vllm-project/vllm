@@ -25,7 +25,9 @@ __all__ = [
     "abort_reload",
     "finish_reload",
     "LoadPlan",
+    "SparsePlan",
     "check_plannable",
+    "check_sparse_plannable",
     "load_planned",
     "plan_loads",
     "maybe_rewrap_lora",
@@ -49,4 +51,11 @@ from .lifecycle import (
     start_reload,
     weight_update_active,
 )
-from .plan import LoadPlan, check_plannable, load_planned, plan_loads
+from .plan import (
+    LoadPlan,
+    SparsePlan,
+    check_plannable,
+    check_sparse_plannable,
+    load_planned,
+    plan_loads,
+)
