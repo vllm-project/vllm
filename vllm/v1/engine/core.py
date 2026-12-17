@@ -450,9 +450,13 @@ class EngineCore:
         if cache_manager is None:
             return
         block_sizes = {
-            manager.block_size
-            for manager in cache_manager.coordinator.single_type_managers
-            if isinstance(manager, FullAttentionManager)
+            block_size
+            for group, block_size in zip(
+                cache_manager.kv_cache_config.kv_cache_groups,
+                cache_manager.group_block_sizes,
+                strict=True,
+            )
+            if issubclass(group.manager_cls, FullAttentionManager)
         }
         cache_config.effective_attention_block_size = (
             block_sizes.pop() if len(block_sizes) == 1 else None
@@ -530,20 +534,23 @@ class EngineCore:
             return []
 
         kv_cache_manager = cast(Any, self.scheduler).kv_cache_manager
-        managers = kv_cache_manager.coordinator.single_type_managers
         return [
             KVCacheGroupMetadata(
                 group_idx=group_idx,
                 kind=get_kv_cache_kind(
                     group.manager_config, group.kv_cache_specs.values()
                 ).value,
-                block_size=manager.block_size,
+                block_size=block_size,
                 sliding_window=getattr(
                     group.manager_config.params, "sliding_window", None
                 ),
             )
-            for group_idx, (group, manager) in enumerate(
-                zip(kv_cache_config.kv_cache_groups, managers, strict=True)
+            for group_idx, (group, block_size) in enumerate(
+                zip(
+                    kv_cache_config.kv_cache_groups,
+                    kv_cache_manager.group_block_sizes,
+                    strict=True,
+                )
             )
         ]
 
@@ -1095,6 +1102,10 @@ class EngineCore:
                 f"Cannot resume scheduling while the checkpoint state is "
                 f"{self._checkpoint_state}"
             )
+        if self.model_executor.is_sleeping:
+            # Memory is partly asleep; wake_up resumes once it is all resident.
+            logger.debug("Resume deferred until wake_up: the engine is asleep.")
+            return
         self._set_kv_cache_reclaimable(False)
         self.scheduler.set_pause_state(PauseState.UNPAUSED)
         if self._checkpoint_state == CheckpointState.RESTORING:
@@ -1397,6 +1408,8 @@ class EngineCoreProc(EngineCore):
         identity = self.engine_index.to_bytes(length=2, byteorder="little")
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING
+        # Monotonic time at which shutdown aborts the remaining requests.
+        self._shutdown_deadline = float("inf")
         self.reject_new_requests = False
         # Restores suffix this id, which already has the DP rank.
         kv_transfer_config = vllm_config.kv_transfer_config
@@ -1980,35 +1993,31 @@ class EngineCoreProc(EngineCore):
             mode = "abort" if shutdown_timeout == 0 else "drain"
 
             logger.info(
-                "[shutdown] EngineCore: start mode=%s timeout=%ds",
+                "[shutdown] EngineCore: start mode=%s timeout=%ds "
+                "in-flight requests count=%d",
                 mode,
                 shutdown_timeout,
+                self.scheduler.get_num_unfinished_requests(),
             )
 
-            if shutdown_timeout == 0:
-                num_requests = self.scheduler.get_num_unfinished_requests()
-                if num_requests > 0:
-                    logger.info(
-                        "[shutdown] EngineCore: aborting in-flight requests count=%d",
-                        num_requests,
-                    )
-                aborted_reqs = self.scheduler.finish_requests(
-                    None, RequestStatus.FINISHED_ABORTED
-                )
-                self._send_abort_outputs(aborted_reqs)
-            else:
-                num_requests = self.scheduler.get_num_unfinished_requests()
-                if num_requests > 0:
-                    logger.info(
-                        "[shutdown] EngineCore: draining in-flight requests "
-                        "count=%d timeout=%ds",
-                        num_requests,
-                        shutdown_timeout,
-                    )
-
+            # A repeated signal must not extend the deadline.
+            self._shutdown_deadline = min(
+                self._shutdown_deadline, time.monotonic() + shutdown_timeout
+            )
             self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
             if (ec_connector := self.scheduler.get_ec_connector()) is not None:
                 ec_connector.request_shutdown()
+
+        if time.monotonic() >= self._shutdown_deadline:
+            aborted_reqs = self.scheduler.finish_requests(
+                None, RequestStatus.FINISHED_ABORTED
+            )
+            if aborted_reqs:
+                logger.info(
+                    "[shutdown] EngineCore: aborting in-flight requests count=%d",
+                    len(aborted_reqs),
+                )
+                self._send_abort_outputs(aborted_reqs)
 
         # Exit when no work remaining
         if not self.has_work():
@@ -2836,6 +2845,10 @@ class DPEngineCoreProc(EngineCoreProc):
                 "flight. Wait for the pause future to resolve before "
                 "resuming."
             )
+        if self.model_executor.is_sleeping:
+            # Keep the wave state for the resume that wake_up makes.
+            logger.debug("Resume deferred until wake_up: the engine is asleep.")
+            return
         # Set at pause consensus, so all ranks take the same branch.
         if not self.ignore_start_dp_wave:
             logger.debug("Resume called while engines are not paused, ignoring.")
