@@ -5327,6 +5327,7 @@ dependencies = [
 name = "vllm-block-hash"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "serde",
  "serde_with",
  "sha2",

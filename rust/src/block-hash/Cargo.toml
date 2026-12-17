@@ -9,5 +9,8 @@ serde.workspace = true
 serde_with.workspace = true
 sha2.workspace = true
 
+[dev-dependencies]
+hex.workspace = true
+
 [lints]
 workspace = true

@@ -392,11 +392,20 @@ fn write_cbor_head(out: &mut Vec<u8>, major: u8, value: u64) {
 mod tests {
     use super::*;
 
+    const SHA256_NONE_HASH: &str =
+        "066b1e8987e027138e98701c46128929378935f9b6cd1549105ae6b4f0d71198";
+    const SHA256_CBOR_NONE_HASH: &str =
+        "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0";
+
     fn hasher(hash_algo: &str, block_size: u64, lookahead: u64) -> PromptBlockHasher {
+        let none_hash = match hash_algo {
+            "sha256" => SHA256_NONE_HASH,
+            _ => SHA256_CBOR_NONE_HASH,
+        };
         PromptBlockHasher::new(&PrefixHashConfig {
             hash_algo: hash_algo.to_string(),
             hash_block_size: block_size,
-            none_hash: BlockHash(vec![0; 32]),
+            none_hash: BlockHash(hex::decode(none_hash).unwrap()),
             num_lookahead_tokens: lookahead,
         })
         .unwrap()
