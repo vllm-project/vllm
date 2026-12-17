@@ -614,21 +614,13 @@ def test_hybrid_write_attention_uses_its_own_group_not_the_first_group():
 @pytest.mark.parametrize(
     ("local_block_ids", "block_notify_list", "num_skip_blocks", "group", "written"),
     [
-        # D's tail block past P's prompt gets no write.
-        ([[10, 11, 12]], [40, 41, 42, 43], 2, 0, ([12], [42])),
-        # D backs only the window's last two blocks (0 = null block).
+        # One skip count for every group.
+        ([[10, 11, 12]], [40, 41, 42, 43], 2, 0, ([12], [42, 43])),
+        # One skip count per group: group 1 skips its first three blocks.
         (
             [[10, 11], [20, 21, 22, 23, 24]],
-            [[40, 41], [0, 0, 0, 53, 54]],
-            [1, 0],
-            1,
-            ([23, 24], [53, 54]),
-        ),
-        # D also backs a margin block that P freed below its window.
-        (
-            [[10, 11], [0, 0, 0, 23, 24]],
-            [[40, 41], [0, 0, 52, 53, 54]],
-            0,
+            [[40, 41], [50, 51, 52, 53, 54]],
+            [1, 3],
             1,
             ([23, 24], [53, 54]),
         ),

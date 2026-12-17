@@ -47,7 +47,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_tp_mapping import (
     dcp_write_runs,
 )
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import (
@@ -650,21 +649,9 @@ class MoRIIOWriter:
             local_skip = skip * dcp_size if dcp_write else skip
             local_blocks = task.local_block_ids[group][local_skip:]
             remote_blocks = request_info.block_ids[group][skip:]
-            # D can reserve a tail block past P's prompt (the token it
-            # recomputes, or lookahead).
-            remote_blocks = remote_blocks[: len(local_blocks)]
-            if not dcp_write and NULL_BLOCK_ID in (*local_blocks, *remote_blocks):
-                # A sliding window backs only its last blocks. Write the slots
-                # both sides back: D's null slots need no data, and P's slots
-                # freed below its window have none.
-                keep = [
-                    i
-                    for i, b in enumerate(remote_blocks)
-                    if b != NULL_BLOCK_ID
-                    and (i >= len(local_blocks) or local_blocks[i] != NULL_BLOCK_ID)
-                ]
-                remote_blocks = [remote_blocks[i] for i in keep]
-                local_blocks = [local_blocks[i] for i in keep if i < len(local_blocks)]
+            if self.worker._has_mamba:
+                # D can reserve a tail block for the token recomputed locally.
+                remote_blocks = remote_blocks[: len(local_blocks)]
             runs = None
             if dcp_write:
                 block_size = self.worker.layer_to_spec[task.layer_name].block_size
