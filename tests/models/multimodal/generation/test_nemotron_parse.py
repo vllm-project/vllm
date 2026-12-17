@@ -141,7 +141,10 @@ def test_models(
 def test_completion_echo() -> None:
     """A text-only prompt is moved to the decoder; `echo` must return it."""
     model = "nvidia/NVIDIA-Nemotron-Parse-v1.2"
-    with RemoteOpenAIServer(model, ["--trust-remote-code"]) as server:
+    # Leave headroom for GPU memory still held by the pytest process from
+    # earlier in-process tests; the 0.92 default does not fit on 16 GB GPUs.
+    server_args = ["--trust-remote-code", "--gpu-memory-utilization", "0.8"]
+    with RemoteOpenAIServer(model, server_args) as server:
         completion = server.get_client().completions.create(
             model=model, prompt="Hello world", max_tokens=1, echo=True
         )
