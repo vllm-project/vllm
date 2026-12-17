@@ -26,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
+    KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorTransferResults,
@@ -355,6 +356,14 @@ def resolve_moriio_transfer_ack(
 
 class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
     _cache_hit_source = CacheHitSource.P2P
+
+    def set_xfer_handshake_metadata_pp_aware(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        # MoRIIO handshakes over its own side channel and reports no engine
+        # handshake metadata; under MultiConnector these come from other
+        # connectors, from every pipeline stage.
+        return None
 
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
@@ -5325,13 +5334,13 @@ class MoRIIOConnectorWorker:
         if broadcast_groups:
             if self._fanout_broadcasts is None:
                 self._fanout_broadcasts = []
-            for group_idx, (blocks, sources) in broadcast_groups.items():
+            for group_idx, (group_blocks, sources) in broadcast_groups.items():
                 layer_names = [
                     name
                     for name, index in self._read_payload_index_by_layer.items()
                     if index == group_idx
                 ]
-                self._fanout_broadcasts.append((blocks, sources, layer_names))
+                self._fanout_broadcasts.append((group_blocks, sources, layer_names))
         if layer_read_blocks is not None:
             self._log_read_bytes(request_id, read_tokens, layer_read_blocks)
 
@@ -5342,8 +5351,8 @@ class MoRIIOConnectorWorker:
         layer_read_blocks: dict[str, int],
     ) -> None:
         """One line per READ: blocks and bytes posted per KV cache group."""
-        layer_bytes = self._read_bytes_tally or {}
-        source_bytes = self._read_bytes_by_source or {}
+        layer_bytes: dict[str, int] = self._read_bytes_tally or {}
+        source_bytes: dict[int, int] = self._read_bytes_by_source or {}
         self._read_bytes_tally = None
         self._read_bytes_by_source = None
         groups: dict[int, list] = {}

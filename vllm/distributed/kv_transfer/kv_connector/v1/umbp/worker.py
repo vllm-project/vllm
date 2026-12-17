@@ -5,7 +5,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import TypeVar, cast
+from dataclasses import fields as dataclass_fields
+from typing import Any, TypeVar, cast
 
 import torch
 
@@ -32,6 +33,7 @@ from .stats import UMBPStoreConnectorStats
 logger = init_logger(__name__)
 
 _T = TypeVar("_T")
+_Plans = list[BlockTransferPlan] | BlockLoadBatch | BlockStoreBatch
 
 
 @dataclass(slots=True)
@@ -70,6 +72,38 @@ class UMBPStoreConnectorWorker:
         self._report_load_completions = False
         self._active_store_event = -1
         self._stats = UMBPStoreConnectorStats()
+
+    @property
+    def local_group_ids(self) -> tuple[int, ...] | None:
+        """KV cache groups with layers on this worker; None when not known."""
+        if self.layout is None or not self.layout.regions:
+            return None
+        return tuple(sorted({region.group_id for region in self.layout.regions}))
+
+    def _select_local(self, plans: _Plans) -> _Plans:
+        """Drop plans for groups whose layers are on another pipeline stage."""
+        local = self.local_group_ids
+        if local is None:
+            return plans
+        keep = [
+            index
+            for index, group_id in enumerate(
+                plans.group_ids
+                if isinstance(plans, (BlockLoadBatch, BlockStoreBatch))
+                else [plan.group_id for plan in plans]
+            )
+            if group_id is None or group_id in local
+        ]
+        if len(keep) == len(plans):
+            return plans
+        if isinstance(plans, (BlockLoadBatch, BlockStoreBatch)):
+            columns = {
+                f.name: [getattr(plans, f.name)[index] for index in keep]
+                for f in dataclass_fields(plans)
+                if isinstance(getattr(plans, f.name), list)
+            }
+            return replace(cast(Any, plans), **columns)
+        return [plans[index] for index in keep]
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if self.layout is not None and self.layout.regions:
@@ -121,6 +155,9 @@ class UMBPStoreConnectorWorker:
     def _submit_loads(
         self, request_id: str, plans: list[BlockTransferPlan] | BlockLoadBatch
     ) -> None:
+        plans = cast(
+            "list[BlockTransferPlan] | BlockLoadBatch", self._select_local(plans)
+        )
         load_blocks = getattr(self.runtime, "load_blocks", None)
         if load_blocks is not None:
             localized: list[BlockTransferPlan] | BlockLoadBatch
@@ -254,7 +291,9 @@ class UMBPStoreConnectorWorker:
     def _submit_store_plans(
         self, plans: list[BlockTransferPlan] | BlockStoreBatch, request_id: str
     ) -> None:
-        plans = self._owned_store_plans(plans)
+        plans = self._owned_store_plans(
+            cast("list[BlockTransferPlan] | BlockStoreBatch", self._select_local(plans))
+        )
         if not plans:
             return
         store_blocks = getattr(self.runtime, "store_blocks", None)

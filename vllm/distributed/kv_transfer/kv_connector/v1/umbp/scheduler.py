@@ -284,6 +284,8 @@ class UMBPStoreConnectorScheduler:
         )
         self.codec = codec
         self.topology = topology or RankTopology()
+        # With PP, the stages holding each group's layers (bind_group_stages).
+        self._group_topologies: dict[int, RankTopology] = {}
         transfer_config = vllm_config.kv_transfer_config
         assert transfer_config is not None
         extra = transfer_config.kv_connector_extra_config
@@ -509,6 +511,18 @@ class UMBPStoreConnectorScheduler:
             pool.get_cached_block(cast(BlockHash, block_hash), [group_id])
         )
 
+    def bind_group_stages(self, stages: dict[int, tuple[int, ...]]) -> None:
+        """Look a group up only on the pipeline stages that hold its layers."""
+        self._group_topologies = {
+            group_id: replace(self.topology, pp_ranks=ranks)
+            for group_id, ranks in stages.items()
+            if len(ranks) < self.topology.pp_size
+        }
+        _rank_keys.cache_clear()
+
+    def _topology_for(self, group_id: int) -> RankTopology:
+        return self._group_topologies.get(group_id, self.topology)
+
     def bind_namespace(
         self, runtime: UMBPSchedulerHandle, codec: BlockIdentityCodec
     ) -> None:
@@ -700,7 +714,9 @@ class UMBPStoreConnectorScheduler:
         offset = 0
         logical_hits_by_group: dict[int, list[bool]] = {}
         for group_id in group_ids:
-            per_rank = self.codec.keys_per_object(self.topology, group_id)
+            per_rank = self.codec.keys_per_object(
+                self._topology_for(group_id), group_id
+            )
             group_size = len(logical_objects_by_group[group_id]) * per_rank
             group_hits = hits[offset : offset + group_size]
             offset += group_size
@@ -757,7 +773,9 @@ class UMBPStoreConnectorScheduler:
             group_objects = []
             for token_end in range(local_tokens + unit, lookup_limit + 1, unit):
                 block_hash = self._object_hash_at_token_end(hashes, token_end)
-                rank_keys = _rank_keys(self.codec, self.topology, block_hash, group_id)
+                rank_keys = _rank_keys(
+                    self.codec, self._topology_for(group_id), block_hash, group_id
+                )
                 group_objects.append((block_hash, rank_keys))
                 keys.extend(rank_keys)
             objects[group_id] = group_objects
@@ -908,7 +926,9 @@ class UMBPStoreConnectorScheduler:
             for group_id, group_hashes in zip(group_ids, selected, strict=True)
             for block_hash in group_hashes
             if block_hash is not None
-            for key in _rank_keys(self.codec, self.topology, block_hash, group_id)
+            for key in _rank_keys(
+                self.codec, self._topology_for(group_id), block_hash, group_id
+            )
         ]
 
     @staticmethod
@@ -1333,7 +1353,9 @@ class UMBPStoreConnectorScheduler:
         keys = [
             rank_key
             for _, _, group_id, block_hash in candidates
-            for rank_key in _rank_keys(self.codec, self.topology, block_hash, group_id)
+            for rank_key in _rank_keys(
+                self.codec, self._topology_for(group_id), block_hash, group_id
+            )
         ]
         # Synchronous on purpose: this step's pins move later blocks toward
         # eviction, so a miss must be pinned now, and a lookup thread left to
@@ -1406,7 +1428,7 @@ class UMBPStoreConnectorScheduler:
     ) -> tuple[list[BlockTransferPlan], bool]:
         assert self.codec is not None
         widths = [
-            self.codec.keys_per_object(self.topology, group_id)
+            self.codec.keys_per_object(self._topology_for(group_id), group_id)
             for _, _, group_id, _ in candidates
         ]
         expected = sum(widths)
@@ -1768,7 +1790,7 @@ class UMBPStoreConnectorScheduler:
         objects = [
             _rank_keys(
                 self.codec,
-                self.topology,
+                self._topology_for(group_id),
                 self._object_hash_at_token_end(
                     request.block_hashes, (index + 1) * self.group_block_sizes[group_id]
                 ),
@@ -1787,7 +1809,7 @@ class UMBPStoreConnectorScheduler:
         offset = 0
         resident = {}
         for group_id, indices in candidates.items():
-            ranks = self.codec.keys_per_object(self.topology, group_id)
+            ranks = self.codec.keys_per_object(self._topology_for(group_id), group_id)
             resident[group_id] = {
                 index
                 for position, index in enumerate(indices)
@@ -2141,7 +2163,7 @@ class UMBPStoreConnectorScheduler:
                 return
             self._event_lookup = None
             widths = [
-                self.codec.keys_per_object(self.topology, group_id)
+                self.codec.keys_per_object(self._topology_for(group_id), group_id)
                 for (group_id, _), _ in pending.objects
             ]
             try:
@@ -2253,7 +2275,7 @@ class UMBPStoreConnectorScheduler:
         if not candidates:
             return
         objects = [
-            _rank_keys(self.codec, self.topology, block_hash, group_id)
+            _rank_keys(self.codec, self._topology_for(group_id), block_hash, group_id)
             for (group_id, block_hash), _ in candidates
         ]
         self._event_lookup = _EventLookup(
