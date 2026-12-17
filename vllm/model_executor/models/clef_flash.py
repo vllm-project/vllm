@@ -15,7 +15,9 @@ from .qwen3_5 import Qwen3_5ForConditionalGeneration, Qwen3_5ProcessingInfo
 from .qwen3_vl import Qwen3VLDummyInputsBuilder, Qwen3VLMultiModalProcessor
 
 
-@default_pooling_type(tok_pooling_type="ALL")
+@default_pooling_type(
+    tok_pooling_type="ALL", supported_pooling_tasks=("token_classify",)
+)
 @MULTIMODAL_REGISTRY.register_processor(
     Qwen3VLMultiModalProcessor,
     info=Qwen3_5ProcessingInfo,

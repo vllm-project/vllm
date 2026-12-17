@@ -15,7 +15,7 @@ import torch.nn as nn
 from typing_extensions import TypeIs, TypeVar
 
 from vllm.logger import init_logger
-from vllm.tasks import ScoreType
+from vllm.tasks import PoolingTask, ScoreType
 from vllm.utils.func_utils import supports_kw
 
 if TYPE_CHECKING:
@@ -212,6 +212,15 @@ class VllmModelForPooling(VllmModel, Protocol):
     then the Score API uses the "token_embed" task.
     """
 
+    supported_pooling_tasks: ClassVar[tuple[PoolingTask, ...] | None] = None
+    """
+    Indicates the pooling tasks supported by the model's default pooler.
+
+    This is used before the model is constructed to determine capabilities
+    such as prefix caching support. If `None`, the supported tasks are
+    determined from the pooler after the model is loaded.
+    """
+
     pooler: Pooler
     """The pooler is only called on TP rank 0."""
 
@@ -240,12 +249,15 @@ def default_pooling_type(
     *,
     seq_pooling_type: SequencePoolingType = "LAST",
     tok_pooling_type: TokenPoolingType = "ALL",
+    supported_pooling_tasks: tuple[PoolingTask, ...] | None = None,
 ):
     """Decorator to set `VllmModelForPooling.default_*_pooling_type`."""
 
     def func(model: _T) -> _T:
         model.default_seq_pooling_type = seq_pooling_type
         model.default_tok_pooling_type = tok_pooling_type
+        if supported_pooling_tasks is not None:
+            model.supported_pooling_tasks = supported_pooling_tasks
         return model
 
     return func
@@ -261,6 +273,12 @@ def get_default_tok_pooling_type(
     model: type[object] | object,
 ) -> TokenPoolingType:
     return getattr(model, "default_tok_pooling_type", "ALL")
+
+
+def get_supported_pooling_tasks(
+    model: type[object] | object,
+) -> tuple[PoolingTask, ...] | None:
+    return getattr(model, "supported_pooling_tasks", None)
 
 
 def attn_type(attn_type: AttnTypeStr):

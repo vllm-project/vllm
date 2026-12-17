@@ -92,7 +92,9 @@ class ClefOmniMultiModalProcessor(Qwen3OmniMoeThinkerMultiModalProcessor):
         return super()._call_hf_processor(hf_data, hf_kwargs)
 
 
-@default_pooling_type(tok_pooling_type="ALL")
+@default_pooling_type(
+    tok_pooling_type="ALL", supported_pooling_tasks=("token_classify",)
+)
 @MULTIMODAL_REGISTRY.register_processor(
     ClefOmniMultiModalProcessor,
     info=ClefOmniProcessingInfo,
