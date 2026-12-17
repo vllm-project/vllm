@@ -334,6 +334,19 @@ def _remote(tp: int, *checks):
     return worker
 
 
+def _package_reason(routes: tuple[str, ...]) -> str | None:
+    """Why the installed amd_kernels cannot serve `routes` (the entries each
+    route checks at load), or None."""
+    amd_kernels = pytest.importorskip("amd_kernels")
+    from vllm.models.ergo.amd import akr_glue, tp_experts
+
+    for route in routes:
+        if missing := akr_glue._missing(akr_glue._ENTRIES[route]):
+            version = getattr(amd_kernels, "__version__", "?")
+            return f"amd_kernels {version} lacks {missing}"
+    return tp_experts.tp_fused_package_reason() if "tp_fused" in routes else None
+
+
 @pytest.mark.skipif(not M.on_gfx950(), reason="AITER's MXFP4 experts on gfx950")
 @pytest.mark.parametrize(
     "routes",
@@ -352,8 +365,8 @@ def test_tp_experts_match_the_reference(
 ):
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
-    if routes:
-        pytest.importorskip("amd_kernels")
+    if routes and (reason := _package_reason(routes)):
+        pytest.skip(reason)
     layer = functools.partial(_check_layer, routes=routes)
     checks = (layer,) if routes else (_check_loader, layer)
     multi_process_parallel(monkeypatch, tp, 1, _remote(tp, *checks))

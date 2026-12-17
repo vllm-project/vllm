@@ -668,26 +668,35 @@ def _tp_fused_kw(moe) -> dict:
     )
 
 
+def tp_fused_package_reason() -> str | None:
+    """Why the installed `amd_kernels` cannot run route `tp_fused`, or None: an
+    entry it calls (`akr_glue._ENTRIES`), or a router without the expert sort."""
+    import inspect
+
+    from .akr_glue import _ENTRIES, _missing
+
+    if missing := _missing(_ENTRIES["moe_router"] + _ENTRIES["tp_fused"]):
+        return f"amd_kernels has no {missing}"
+    from amd_kernels.moe import prepare_expert_routing
+
+    if "sort" not in inspect.signature(prepare_expert_routing).parameters:
+        return "amd_kernels' expert routing cannot skip the sort"
+    return None
+
+
 def _tp_fused_reason(moe) -> str | None:
     """Why route `tp_fused` cannot serve this model, or None. Every rank decides
     alike (config and group facts only)."""
-    import inspect
-
     from vllm.distributed.parallel_state import in_the_same_node_as
 
-    try:
-        from amd_kernels.moe import (
-            prepare_expert_routing,
-            relu2_norm_tensor_parallel_blocker,
-        )
-    except ImportError as err:
-        return f"amd_kernels has no TP fused launch ({err})"
-    if "sort" not in inspect.signature(prepare_expert_routing).parameters:
-        return "amd_kernels' expert routing cannot skip the sort"
+    if reason := tp_fused_package_reason():
+        return reason
     if not moe.mxfp8_activations:
         return "the routed activations resolve to BF16, not MXFP8"
     if not all(in_the_same_node_as(get_tp_group().cpu_group, source_rank=0)):
         return "the TP group spans nodes"
+    from amd_kernels.moe import relu2_norm_tensor_parallel_blocker
+
     kw = _tp_fused_kw(moe)
     return relu2_norm_tensor_parallel_blocker(
         kw.pop("rank"), kw.pop("world"), kw.pop("group"), kw.pop("device"), **kw

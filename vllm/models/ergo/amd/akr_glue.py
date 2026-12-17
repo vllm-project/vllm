@@ -114,6 +114,8 @@ _ENTRIES: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
     ),
     "moe_router": (("moe", ("prepare_expert_routing",)),),
     "moe_fused_ep": (("moe", ("prepare_relu2_norm_expert_parallel",)),),
+    "tp_stage1": (("moe", ("relu2_gemm1_mxfp8", "relu2_gemm1_mxfp8_blocker")),),
+    "tp_stage2": (("moe", ("relu2_gemm2_mxfp8", "relu2_gemm2_mxfp8_blocker")),),
     "tp_fused": (
         (
             "moe",
