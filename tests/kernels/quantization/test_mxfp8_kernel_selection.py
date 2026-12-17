@@ -291,6 +291,16 @@ def test_init_mxfp8_linear_kernel_xpu(
     assert type(kernel) is expected_kernel_cls
 
 
+def test_init_mxfp8_linear_kernel_xpu_w8a16_strict(monkeypatch):
+    """W8A16 runs W8A8 requests unquantized, which strict mode forbids."""
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    with (
+        _patch_xpu_platform("xpu_woq"),
+        pytest.raises(ValueError, match="VLLM_STRICT_QUANT_SCHEME"),
+    ):
+        init_mxfp8_linear_kernel(weight_shape=_SUPPORTED_SHAPE)
+
+
 def test_init_mxfp8_linear_kernel_rocm_monokernel():
     """--monokernel reads the checkpoint's 32x32 block scales, so a tuned shape
     stays on the native kernel, which keeps them."""
