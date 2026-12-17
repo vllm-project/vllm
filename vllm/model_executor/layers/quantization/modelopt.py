@@ -11,7 +11,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
-from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+from vllm.config.quantization import QUANT_KEY_NAMES, QuantizationConfigArgs, QuantSpec
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MPLinearLayerConfig,
@@ -2323,6 +2323,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                     sorted(
                         (key, value.upper() if isinstance(value, str) else str(value))
                         for key, value in info.items()
+                        if key != "input_quant_algo"
+                        or self.enable_disaggregated_quantization
                     )
                 )
         return None
@@ -2331,6 +2333,14 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         """Look up the upper-cased quant_algo for a vLLM-side layer prefix, or
         *None* if the prefix is not found."""
         return self._resolve_layer_field(prefix, "quant_algo")
+
+    def _routed_projection_keys(self, prefix: str) -> Iterator[str]:
+        if prefix.endswith(".experts"):
+            parent = prefix.removesuffix(".experts")
+            names = ("gate_proj", "up_proj", "down_proj", "gate_up_proj")
+            for candidate in self._quantized_layer_prefix_candidates(parent):
+                for name in (*names, "w1", "w2", "w3"):
+                    yield f"{candidate}.{name}"
 
     def _resolve_layer_field(self, prefix: str, field: str) -> Any:
         """Look up a `quantized_layers` field for a vLLM-side layer prefix.
@@ -2378,6 +2388,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             for key, info in self.quantized_layers.items():
                 if key.startswith(prefix_dot):
                     return value(info)
+
+        if self.enable_disaggregated_quantization and prefix.endswith(".experts"):
+            for key in self._routed_projection_keys(prefix):
+                if key in self.quantized_layers:
+                    return value(self.quantized_layers[key])
+            return None
 
         # RoutedExperts expert prefix is e.g. "...moe.experts", while ModelOpt's
         # quantized_layers entries use "...moe.gate_proj" / "...moe.up_proj".
@@ -2484,6 +2500,33 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             return None
 
         quant_algo = self._resolve_quant_algo(prefix)
+        input_algo = None
+        if self.enable_disaggregated_quantization:
+            if isinstance(layer, RoutedExperts):
+                candidates = self._quantized_layer_prefix_candidates(prefix)
+                direct = {*candidates, *self._routed_projection_keys(prefix)}
+                children = tuple(c + "." for c in candidates)
+                formats = {
+                    info.get("input_quant_algo")
+                    for key, info in self.quantized_layers.items()
+                    if key in direct or key.startswith(children)
+                }
+                if len(formats) > 1:
+                    raise ValueError(
+                        f"{prefix}: experts do not support disaggregated quantization"
+                    )
+                input_algo = next(iter(formats), None)
+            elif isinstance(layer, (LinearBase, ParallelLMHead)):
+                input_algo = self._resolve_layer_field(prefix, "input_quant_algo")
+        if (
+            input_algo is not None
+            and quant_algo not in PRQ_QUANT_ALGOS
+            and (not isinstance(layer, LinearBase) or quant_algo not in LINEAR_ALGOS)
+        ):
+            raise ValueError(
+                f"{prefix}: {quant_algo} does not support disaggregated quantization"
+            )
+
         if isinstance(layer, RoutedExperts):
             _reject_w8a16_fp8_moe(quant_algo, prefix)
 
@@ -2512,10 +2555,18 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 else self.layer_group_size(prefix)
             )
             assert group_size is not None
+            key = input_quant_key(input_algo) if input_algo is not None else None
+            if key not in (None, kNvfp4Dynamic):
+                raise ValueError(
+                    f"{prefix}: unsupported PRQ input_quant_algo {input_algo!r}"
+                )
+            hybrid = key == kNvfp4Dynamic
             if isinstance(layer, RoutedExperts):
-                return ModelOptPrqMoEMethod(layer.moe_config, quant_algo, group_size)
+                return ModelOptPrqMoEMethod(
+                    layer.moe_config, quant_algo, group_size, hybrid
+                )
             if isinstance(layer, LinearBase):
-                return ModelOptPrqLinearMethod(quant_algo, group_size)
+                return ModelOptPrqLinearMethod(quant_algo, group_size, hybrid)
             raise ValueError(f"{quant_algo} requires a linear or routed experts")
 
         if (
@@ -2542,7 +2593,9 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 # Layer not in quantized_layers — leave unquantized
                 return UnquantizedLinearMethod()
             _, subcfg_attr = LINEAR_ALGOS[quant_algo]
-            return build_linear_method(getattr(self, subcfg_attr), quant_algo, prefix)
+            return build_linear_method(
+                getattr(self, subcfg_attr), quant_algo, prefix, input_algo
+            )
 
         if isinstance(layer, RoutedExperts):
             group_size = self._routed_experts_group_size(
@@ -2789,6 +2842,7 @@ class KNvfp4Dynamic(QuantKeyScheme):
             torch.float32,
             PerTensorScaleParameter,
             wl,
+            init=float("nan"),
         )
 
     def process(self, layer, role) -> None:
@@ -3179,6 +3233,7 @@ def select_linear_kernel(
     rt: RuntimeDtypes,
     weight_shape: tuple[int, int] | None = None,
     ctx: CkptCtx | None = None,
+    shared: bool = False,
 ):
     """Thin family dispatcher on the weight key: nvfp4 / mxfp8 / int8 / fp8."""
     w = spec.weight
@@ -3203,7 +3258,15 @@ def select_linear_kernel(
         # W4A16 (activation is None) → use_a16=True, auto prefers FlashInfer
         # CuTe-DSL backend on SM100/103 when available and Marlin otherwise,
         # and honors --linear-backend (#50273); W4A4 → use_a16=False.
-        return init_nvfp4_linear_kernel(use_a16=spec.activation is None)
+        if spec.activation not in (None, kNvfp4Dynamic):
+            raise ValueError(f"Unsupported NVFP4 activation: {spec.activation}")
+        if shared and ctx is not None and ctx.group_size != 16:
+            raise ValueError("Shared NVFP4 weights require group_size=16")
+        return init_nvfp4_linear_kernel(
+            use_a16=spec.activation is None,
+            act_dtype=rt.input_dtype if shared else None,
+            shared=shared,
+        )
     if w.scale.dtype == MXFP8_SCALE_DTYPE:
         return init_mxfp8_linear_kernel(
             weight_shape=weight_shape or layer.weight.shape,
@@ -3378,9 +3441,12 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.out_dtype = dtype
         self.input_dtype = dtype
         self.kernel: Any = None
+        self.dynamic_nvfp4 = False
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+        if self.dynamic_nvfp4:
+            return False
         w = self.spec.weight
         return isinstance(w, QuantKey) and (
             w.dtype == FP4_DTYPE
@@ -3428,13 +3494,17 @@ class ModelOptLinearMethod(LinearMethodBase):
             self.akey.create_weights(layer, ACT, self.ctx, shapes, weight_loader)
         self.fmt.extra_weights(layer, shapes, self.ctx, weight_loader)
 
-        rt = RuntimeDtypes(self.input_dtype, self.out_dtype)
+        rt = RuntimeDtypes(
+            params_dtype if self.dynamic_nvfp4 else self.input_dtype,
+            self.out_dtype,
+        )
         self.kernel = select_linear_kernel(
             self.spec,
             layer,
             rt,
             weight_shape=self.fmt.kernel_weight_shape(layer),
             ctx=self.ctx,
+            shared=self.dynamic_nvfp4,
         )
         if self.spec.weight == kInt8Static and isinstance(
             self.kernel, MarlinLinearKernel
@@ -3443,7 +3513,10 @@ class ModelOptLinearMethod(LinearMethodBase):
             # Register it before processed tensors are attached so the daemon's
             # runtime handle has a destination in the meta model as well.
             layer.register_parameter("w_zp", marlin_make_empty(layer.weight.device))
-        expose_input_quant_key(layer, self.kernel)
+        if self.dynamic_nvfp4:
+            layer.requires_unquantized_input = True
+        else:
+            expose_input_quant_key(layer, self.kernel)
         layer.fp8_weight_only = (
             self.spec.weight == kFp8StaticTensorSym and self.spec.activation is None
         )
@@ -3473,6 +3546,10 @@ class ModelOptLinearMethod(LinearMethodBase):
                 assert isinstance(self.kernel, MarlinLinearKernel)
                 self.kernel.w_zp_name = "w_zp"
             return
+        if self.dynamic_nvfp4:
+            scale = layer.input_scale
+            if not (torch.isfinite(scale) & (scale > 0)).all():
+                raise ValueError(f"{layer.prefix}: NVFP4 requires input_scale")
         self.fmt.pre_process(layer)
         self.wkey.process(layer, WEIGHT)
         if self.akey:
@@ -3619,7 +3696,21 @@ def resolve(algo: str, subcfg, prefix: str):
 LINEAR_METHOD_BUILDERS: dict[str, Callable[..., LinearMethodBase]] = {}
 
 
-def build_linear_method(config, algo: str, prefix: str) -> LinearMethodBase:
+def input_quant_key(name: str) -> QuantKey | None:
+    """Map ModelOpt activation aliases and vLLM activation names."""
+    if name.upper() in ("BF16", "A16"):
+        return None
+    key = {"NVFP4": kNvfp4Dynamic, "FP8": kFp8DynamicTokenSym}.get(
+        name.upper(), QUANT_KEY_NAMES.get(name.lower())
+    )
+    if key is None or key not in SCHEME_FOR:
+        raise ValueError(f"Unsupported input_quant_algo {name!r}")
+    return key
+
+
+def build_linear_method(
+    config, algo: str, prefix: str, input_algo: str | None = None
+) -> LinearMethodBase:
     """Construct the linear method for `algo`.
 
     Returns a bespoke method if one is registered in `LINEAR_METHOD_BUILDERS`,
@@ -3632,4 +3723,18 @@ def build_linear_method(config, algo: str, prefix: str) -> LinearMethodBase:
     if builder is not None:
         return builder(config, prefix)
     spec, ctx, format_scheme = resolve(algo, config, prefix)
-    return ModelOptLinearMethod(spec, ctx, format_scheme)
+    method = ModelOptLinearMethod(spec, ctx, format_scheme)
+    if input_algo is not None:
+        key = input_quant_key(input_algo)
+        if key != spec.activation:
+            if spec.weight != kNvfp4Static or {key, spec.activation} != {
+                None,
+                kNvfp4Dynamic,
+            }:
+                raise ValueError(
+                    f"{prefix}: unsupported input_quant_algo {input_algo!r} for {algo}"
+                )
+            method.dynamic_nvfp4 = True
+            method.akey = SCHEME_FOR[kNvfp4Dynamic]
+            method.fmt = FormatScheme()
+    return method

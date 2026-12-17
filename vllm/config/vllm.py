@@ -1077,6 +1077,9 @@ class VllmConfig:
                     f"method {model_config.quantization}. Supported dtypes: "
                     f"{supported_dtypes}"
                 )
+            quant_config.enable_disaggregated_quantization = (
+                model_config.enable_disaggregated_quantization
+            )
             quant_config.maybe_update_config(
                 model_config.model,
                 hf_config=model_config.hf_config,

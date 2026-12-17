@@ -26,7 +26,36 @@ from vllm.utils.flashinfer import (
     has_flashinfer_bf16_fp4,
 )
 
-from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
+from .base import NVFP4_A16_MAX_TOKENS, NvFp4LinearKernel, NvFp4LinearLayerConfig
+
+
+# Keep the row-count decision opaque to torch.compile for dynamic M.
+@torch.library.custom_op("vllm::cutedsl_dynamic_nvfp4", mutates_args=())
+def _cutedsl_dynamic_nvfp4(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    global_scale: torch.Tensor,
+    input_scale_inv: torch.Tensor,
+    alpha: torch.Tensor,
+) -> torch.Tensor:
+    if x.shape[0] <= NVFP4_A16_MAX_TOKENS:
+        from vllm.utils.flashinfer import flashinfer_mm_bf16_fp4
+
+        return flashinfer_mm_bf16_fp4(x, weight, scale, global_scale)
+
+    packed, scales = scaled_fp4_quant(x, input_scale_inv, is_sf_swizzled_layout=True)
+    # View the SM100 W4A16 descriptor as swizzled E4M3 rows.
+    cols = weight.shape[1] // 8
+    scale = scale.as_strided((scale.numel() // cols, cols), (cols, 1))
+    return flashinfer_scaled_fp4_mm(
+        packed, weight, scales, scale, alpha, x.dtype, backend="cute-dsl"
+    )
+
+
+@_cutedsl_dynamic_nvfp4.register_fake
+def _cutedsl_dynamic_nvfp4_fake(x, weight, scale, global_scale, input_scale_inv, alpha):
+    return x.new_empty((x.shape[0], weight.shape[0]))
 
 
 class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
@@ -60,6 +89,12 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 
     @classmethod
     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
+        if (
+            config is not None
+            and config.shared
+            and not current_platform.is_device_capability_family(100)
+        ):
+            return False, "SM12x repacks the weights for W4A16"
         act_dtype = config.act_dtype if config is not None else None
         if act_dtype not in (None, torch.bfloat16):
             return False, f"requires BF16 activations, got {act_dtype}"
@@ -104,12 +139,22 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 
         from vllm.utils.flashinfer import flashinfer_mm_bf16_fp4
 
-        out = flashinfer_mm_bf16_fp4(
-            x_2d,
-            layer.weight,
-            layer.weight_scale,
-            layer.weight_global_scale,
-        )
+        if self.config.shared:
+            out = _cutedsl_dynamic_nvfp4(
+                x_2d,
+                layer.weight,
+                layer.weight_scale,
+                layer.weight_global_scale,
+                layer.input_global_scale_inv,
+                layer.alpha,
+            )
+        else:
+            out = flashinfer_mm_bf16_fp4(
+                x_2d,
+                layer.weight,
+                layer.weight_scale,
+                layer.weight_global_scale,
+            )
         out = slice_nvfp4_output(out, output_size)
         if bias is not None:
             out = out + bias

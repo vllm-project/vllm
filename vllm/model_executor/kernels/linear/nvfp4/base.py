@@ -20,6 +20,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 
 from ..base import LinearKernel
 
+NVFP4_A16_MAX_TOKENS = 16
+
 
 @dataclass(slots=True)
 class NvFp4LinearLayerConfig:
@@ -32,6 +34,7 @@ class NvFp4LinearLayerConfig:
     """
 
     act_dtype: torch.dtype | None = None
+    shared: bool = False
 
 
 class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):

@@ -2442,3 +2442,74 @@ def test_modelopt_w8a16_fp8_keeps_fused_shard_scales(
     else:
         assert requantized == [[2, 4]]
         assert layer.weight_scale.item() == 2.0
+
+
+def test_routed_activation_rejection():
+    prefix = "model.layers.0.mlp.experts"
+    recipe = {"quant_algo": "W4A16_NVFP4"}
+    config = _mixed_precision_config(
+        {
+            f"{prefix}.0.up_proj": recipe,
+            f"{prefix}.0.down_proj": {**recipe, "input_quant_algo": "NVFP4"},
+        }
+    )
+    config.enable_disaggregated_quantization = True
+    with pytest.raises(ValueError, match="support disaggregated quantization"):
+        config.get_quant_method(MagicMock(spec=RoutedExperts), prefix)
+
+
+@pytest.mark.parametrize("weight_only", [True, False])
+@torch.inference_mode()
+def test_modelopt_disaggregated_quantization(weight_only, dist_init, workspace_init):
+    """The kernel selects one precision for the entire input on shared weights."""
+    from tests.kernels.quantization.nvfp4_utils import dequantize_nvfp4_to_dtype
+    from vllm._custom_ops import scaled_fp4_quant
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    if not current_platform.is_cuda() or not (
+        current_platform.is_device_capability_family(100)
+        or current_platform.is_device_capability_family(120)
+    ):
+        pytest.skip("Requires a Blackwell NVFP4 kernel")
+
+    recipe = {
+        "quant_algo": "W4A16_NVFP4" if weight_only else "NVFP4",
+        "group_size": 16,
+        "input_quant_algo": "NVFP4" if weight_only else "BF16",
+    }
+    quant = _mixed_precision_config({"proj": recipe})
+    quant.enable_disaggregated_quantization = True
+    config = VllmConfig()
+    with set_current_vllm_config(config), torch.device("cuda"):
+        layer = ReplicatedLinear(
+            512,
+            256,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            quant_config=quant,
+            prefix="proj",
+        )
+        layer.weight.random_(0, 256)
+        layer.weight_scale.copy_(torch.rand(256, 32) + 0.5)
+        layer.weight_scale_2.fill_(0.125)
+        layer.input_scale.fill_(1 / 448)
+        weight = dequantize_nvfp4_to_dtype(
+            layer.weight,
+            layer.weight_scale,
+            8,
+            torch.float32,
+            "cuda",
+            is_sf_linear_layout=True,
+        )
+        layer.quant_method.process_weights_after_loading(layer)
+        for rows in (1, 32):
+            x = torch.randn(rows, 512, dtype=torch.bfloat16)
+            result, _ = layer(x)
+            ref = x.float()
+            if rows == 32:
+                packed, scales = scaled_fp4_quant(x, torch.tensor(448.0))
+                ref = dequantize_nvfp4_to_dtype(
+                    packed, scales, 448, torch.float32, "cuda"
+                )
+            expected = ref @ weight.T
+            assert (result.float() - expected).norm() < 0.01 * expected.norm()

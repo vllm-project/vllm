@@ -310,6 +310,9 @@ class ModelConfig:
     (linear, moe) and ignore patterns; see `QuantizationConfigArgs`.
     Auto-populated from the matching online shorthand when `quantization` is
     one of the values in `ONLINE_QUANT_SHORTHAND_NAMES`."""
+    enable_disaggregated_quantization: bool = False
+    """Allow kernels to select activation precision by input size when the
+    checkpoint specifies input_quant_algo. This can reduce accuracy."""
     allow_deprecated_quantization: bool = False
     """Whether to allow deprecated quantization methods."""
     enforce_eager: bool = False
@@ -1506,6 +1509,12 @@ class ModelConfig:
         supported_quantization = me_quant.QUANTIZATION_METHODS
         if self.quantization is not None:
             self.quantization = cast(me_quant.QuantizationMethods, self.quantization)
+
+        if self.enable_disaggregated_quantization:
+            logger.warning(
+                "Disaggregated quantization can reduce accuracy. Kernels may use "
+                "the model provider's input_quant_algo depending on input size."
+            )
 
         # Parse quantization method from the HF model config, if available.
         quant_cfg = self.model_arch_config.quantization_config

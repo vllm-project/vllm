@@ -1347,12 +1347,13 @@ def init_wfp8_a16_linear_kernel(
 
 
 def init_nvfp4_linear_kernel(
-    use_a16: bool = False, act_dtype: torch.dtype | None = None
+    use_a16: bool = False, act_dtype: torch.dtype | None = None, *, shared: bool = False
 ) -> NvFp4LinearKernel:
     """Select and instantiate the best NVFP4 linear kernel for the
     current platform.
 
     Args:
+        shared: Let the kernel select A16 or A4 over one weight layout.
         use_a16: Weight-only (W4A16) instead of W4A4.
         act_dtype: Activation dtype of a W4A16 layer, so that BF16-only
             kernels are skipped for FP16 models. None if unknown.
@@ -1366,7 +1367,8 @@ def init_nvfp4_linear_kernel(
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeNvFp4LinearKernel()
 
-    config = NvFp4LinearLayerConfig(act_dtype=act_dtype)
+    use_a16 = use_a16 or shared
+    config = NvFp4LinearLayerConfig(act_dtype=act_dtype, shared=shared)
     a16_kernels = (
         B12xNvFp4W4A16LinearKernel,
         FlashInferCuteDslNvFp4W4A16LinearKernel,
@@ -1402,7 +1404,7 @@ def init_nvfp4_linear_kernel(
                 linear_backend,
                 bi_backend,
             )
-    elif linear_backend == "auto" and use_a16:
+    elif linear_backend == "auto" and use_a16 and not shared:
         _cc = current_platform.get_device_capability()
         compute_capability = _cc.to_int() if _cc is not None else None
         # Weight-only: prefer FlashInfer CuTe-DSL W4A16 on SM100/103,
@@ -1419,6 +1421,8 @@ def init_nvfp4_linear_kernel(
         elif not prefers_humming(compute_capability):
             force_kernel = MarlinNvFp4LinearKernel
 
+    if shared and force_kernel is not None:
+        raise ValueError("Batch-invariant NVFP4 kernels cannot share prepared weights")
     if force_kernel is not None:
         if use_a16 and force_kernel not in a16_kernels:
             raise ValueError(f"{force_kernel.__name__} does not support W4A16")
@@ -1436,7 +1440,14 @@ def init_nvfp4_linear_kernel(
     # Auto-select from registry (or --linear-backend filtered).
     platform = current_platform._enum
     possible = list(_POSSIBLE_NVFP4_KERNELS.get(platform, []))
-    if use_a16:
+    if shared:
+        hybrid = (B12xNvFp4W4A16LinearKernel, FlashInferCuteDslNvFp4W4A16LinearKernel)
+        possible = [kernel for kernel in possible if kernel in hybrid]
+        if linear_backend != "auto":
+            allowed = _LINEAR_BACKEND_KERNEL_MAP[linear_backend]
+            if not any(kernel in allowed for kernel in possible):
+                raise ValueError(f"No shared-weight NVFP4 kernel for {linear_backend}")
+    elif use_a16:
         possible = [kernel for kernel in possible if kernel in a16_kernels]
 
     # Apply --linear-backend filtering when set.

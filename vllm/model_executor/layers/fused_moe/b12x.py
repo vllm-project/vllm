@@ -29,12 +29,13 @@ from vllm.platforms import current_platform
 from vllm.utils.b12x import (
     B12X_BLOCK_CODECS,
     B12X_PRQ_CODECS,
+    PRQ_A16_MAX_TOKENS,
     B12xWarmupUnit,
     get_b12x_fused_moe,
     reuse_packed_weight_storage,
 )
 
-# Compact source formats that b12x prepares only for BF16 activations.
+# Compact source formats that default to BF16 activations.
 _B12X_A16_CODECS = (*B12X_BLOCK_CODECS, *B12X_PRQ_CODECS)
 
 _B12X_MOE_MODES: dict[
@@ -80,6 +81,7 @@ def _b12x_moe_execution_plan(
     topk: int,
     prepared: Any,
     quant_mode: str,
+    deterministic_output: bool | None = None,
     apply_router_weight_on_input: bool,
     swiglu_limit: float | None,
     swiglu_alpha: float | None,
@@ -93,6 +95,7 @@ def _b12x_moe_execution_plan(
         device=prepared.w1_fp4.device,
         weight_plan=prepared.plan,
         quant_mode=quant_mode,
+        deterministic_output=deterministic_output,
         apply_router_weight_on_input=apply_router_weight_on_input,
         swiglu_limit=swiglu_limit,
         swiglu_alpha=swiglu_alpha,
@@ -298,6 +301,9 @@ class B12xExperts(mk.FusedMoEExpertsModular):
             ) from exc
         # Keep NVFP4 block scales CSF-compressed; b12x expands them per call
         # and needs the FC1 halves in up/gate order.
+        self._prq_a4 = (
+            self._source_format in B12X_PRQ_CODECS and self.a1_scale is not None
+        )
         self._csf_scales = csf_scales
         if csf_scales:
             self._w13_layout = "w13"
@@ -388,9 +394,12 @@ class B12xExperts(mk.FusedMoEExpertsModular):
                 source = fused_moe.PackedSource(
                     format="prq2",
                     prq2_group_size=group_size,
+                    prq_static_input=self._prq_a4,
                     prq_codec=B12X_PRQ_CODECS[self._source_format],
                 )
                 weights = fused_moe.PRQ2Weights(
+                    w13_input_scale=self.a1_scale,
+                    w2_input_scale=self.a2_scale,
                     w13_seeds=w1,
                     w13_scales=self.w1_scale,
                     w2_seeds=w2,
@@ -402,7 +411,8 @@ class B12xExperts(mk.FusedMoEExpertsModular):
             plan = fused_moe.plan_weights(
                 source=source,
                 activation=fused_moe.ActivationSpec(
-                    mode="a16",
+                    mode="a4" if self._prq_a4 else "a16",
+                    a16_max_tokens=PRQ_A16_MAX_TOKENS if self._prq_a4 else 0,
                     nonlinearity=_b12x_activation_name(activation),
                     io_dtype=params_dtype,
                 ),
@@ -722,6 +732,12 @@ class B12xExperts(mk.FusedMoEExpertsModular):
             int(topk_ids.shape[1]),
         )
 
+    def _plan_options(self, tokens: int) -> dict[str, Any]:
+        if self._prq_a4 and tokens > PRQ_A16_MAX_TOKENS:
+            # Large PRQ calls need the staged kernels.
+            return dict(quant_mode="nvfp4", deterministic_output=True)
+        return dict(quant_mode=self._quant_mode)
+
     def _plan(
         self,
         *,
@@ -754,7 +770,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
                 weight_plan=prepared.plan,
                 core_token_counts=(key[0],),
                 route_num_experts=0,
-                quant_mode=self._quant_mode,
+                **self._plan_options(tokens),
                 apply_router_weight_on_input=key[3],
                 swiglu_limit=limit,
                 swiglu_alpha=alpha,
@@ -786,6 +802,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
                 prepared.w1_fp4.device,
                 output_dtype,
                 self._quant_mode,
+                self._prq_a4,
                 self._source_format,
                 self._w13_layout,
                 int(prepared.num_experts),
@@ -822,7 +839,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
                 tokens=tokens,
                 topk=topk,
                 prepared=prepared,
-                quant_mode=self._quant_mode,
+                **self._plan_options(tokens),
                 apply_router_weight_on_input=apply_router_weight_on_input,
                 swiglu_limit=limit,
                 swiglu_alpha=alpha,
