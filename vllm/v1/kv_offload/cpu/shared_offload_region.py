@@ -640,7 +640,12 @@ class SharedOffloadRegion:
             logger.warning("Failed to unlink path %s", self.mmap_path, exc_info=True)
 
     def cleanup(self) -> None:
-        """Release resources owned by this process during normal shutdown."""
+        """Release this process's mapping.
+
+        Also unlinks the default path when this process created it for its
+        peers. A SIGKILL before the owner's unlink still leaks that file;
+        #73343 reclaims it.
+        """
         if self._created_for_peers and self.fd is not None:
             self._unlink_for_abort()
         self._cleanup_local_resources()
