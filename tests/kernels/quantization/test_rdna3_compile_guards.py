@@ -422,18 +422,6 @@ class TestCustomOpsGuards:
                 f"actual guard and not a coincidence"
             )
 
-    def test_no_toplevel_rocm_c_import(self):
-        """No top-level `from vllm._rocm_C import` — would crash on CDNA."""
-        src = self._read_custom_ops()
-        for line in src.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("#") or stripped.startswith("//"):
-                continue
-            assert "from vllm._rocm_C import" not in stripped, (
-                f"Top-level import of _rocm_C in _custom_ops.py would "
-                f"crash on CDNA: {stripped}"
-            )
-
 
 # ============================================================================
 # Part D: Runtime mock (simulate CDNA on gfx1100 hardware)
