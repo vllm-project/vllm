@@ -582,6 +582,7 @@ class EngineArgs:
     )
     block_size: int | None = None
     enable_prefix_caching: bool | None = None
+    enable_local_prefix_caching: bool = CacheConfig.enable_local_prefix_caching
     prefix_caching_hash_algo: PrefixCachingHashAlgo = (
         CacheConfig.prefix_caching_hash_algo
     )
@@ -1458,6 +1459,10 @@ class EngineArgs:
                 **cache_kwargs["enable_prefix_caching"],
                 "default": None,
             },
+        )
+        cache_group.add_argument(
+            "--enable-local-prefix-caching",
+            **cache_kwargs["enable_local_prefix_caching"],
         )
         cache_group.add_argument(
             "--prefix-caching-hash-algo", **cache_kwargs["prefix_caching_hash_algo"]
@@ -2441,6 +2446,7 @@ class EngineArgs:
             num_gpu_blocks_override=self.num_gpu_blocks_override,
             sliding_window=sliding_window,
             enable_prefix_caching=self.enable_prefix_caching,
+            enable_local_prefix_caching=self.enable_local_prefix_caching,
             prefix_caching_hash_algo=self.prefix_caching_hash_algo,
             prefix_cache_retention_interval=self.prefix_cache_retention_interval,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
@@ -3263,6 +3269,29 @@ class EngineArgs:
                 "disabling it for V1 backend."
             )
             self.enable_prefix_caching = False
+
+        if not self.enable_prefix_caching and self.kv_transfer_config is not None:
+            from vllm.distributed.kv_transfer.kv_connector.factory import (
+                KVConnectorFactory,
+            )
+
+            if KVConnectorFactory.requires_prefix_cache_state(
+                self.kv_transfer_config
+            ):
+                # The connector keeps its own prefix pool, so the hashes, Mamba
+                # checkpoints and boundary handoffs it consumes must still be
+                # produced. Only local HBM reuse stays off.
+                logger.info_once(
+                    "Producing prefix state for %s; local HBM prefix caching "
+                    "stays disabled.",
+                    self.kv_transfer_config.kv_connector,
+                )
+                self.enable_prefix_caching = True
+                self.enable_local_prefix_caching = False
+
+        if not self.enable_prefix_caching:
+            # Local HBM caching has nothing to serve without prefix state.
+            self.enable_local_prefix_caching = False
 
     def _set_default_reasoning_config_args(self):
         if not self.reasoning_parser:

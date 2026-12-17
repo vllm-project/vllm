@@ -284,3 +284,18 @@ def test_nixl_connector_transfer_mode(mode, expected):
             KVConnectorFactory.get_connector_class(ktc)
     else:
         assert KVConnectorFactory.get_connector_class(ktc).__name__ == expected
+
+
+@pytest.mark.parametrize(
+    ("connector", "expected"),
+    [
+        ("OffloadingConnector", True),
+        ("MooncakeStoreConnector", True),
+        ("NixlConnector", False),
+        ("ExampleConnector", False),
+    ],
+)
+def test_requires_prefix_cache_state(connector: str, expected: bool):
+    """Only connectors that keep their own prefix pool ask for prefix state."""
+    ktc = KVTransferConfig(kv_connector=connector, kv_role="kv_both")
+    assert KVConnectorFactory.requires_prefix_cache_state(ktc) is expected

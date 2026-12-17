@@ -177,6 +177,18 @@ class KVConnectorFactory:
 
         return MultiConnector.all_children_support_hma(kv_transfer_config)
 
+    @classmethod
+    def requires_prefix_cache_state(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """Whether the configured connector keeps its own prefix state.
+
+        Resolved before connector instances exist, so KV cache planning knows
+        whether to produce block hashes and Mamba checkpoints for it.
+        """
+        connector_cls = cls.get_connector_class(kv_transfer_config)
+        return connector_cls.requires_prefix_cache_state(kv_transfer_config)
+
 
 # Register various connectors here.
 # The registration should not be done in each individual file, as we want to

@@ -170,6 +170,7 @@ class KVCacheManager:
         hash_block_size: int,
         max_in_flight_tokens: int | None = None,
         enable_caching: bool = True,
+        enable_local_prefix_caching: bool = True,
         num_hash_lookahead_tokens: int = 0,
         collect_stats: bool = False,
         enable_kv_cache_events: bool = False,
@@ -186,6 +187,7 @@ class KVCacheManager:
             max_in_flight_tokens = max_model_len
 
         self.enable_caching = enable_caching
+        self.enable_local_prefix_caching = enable_local_prefix_caching
         self.enable_kv_cache_events = enable_kv_cache_events
         self.collect_stats = collect_stats
         self.metrics_collector = metrics_collector
@@ -334,7 +336,11 @@ class KVCacheManager:
 
     def prefix_cache_lookup_enabled(self, request: Request) -> bool:
         """Whether a local prefix cache lookup may be run for this request."""
-        return self.enable_caching and request.prefix_cache_hit_limit != 0
+        return (
+            self.enable_caching
+            and self.enable_local_prefix_caching
+            and request.prefix_cache_hit_limit != 0
+        )
 
     def get_num_cached_tokens(self, request: Request) -> int:
         """How many of a request's tokens are already in the prefix cache.
