@@ -951,7 +951,7 @@ presets:
       - "--all2all-backend"
       - "allgather_reducescatter"
       - "--attention-backend"
-      - "ROCM_AITER_UNIFIED_ATTN"
+      - "ROCM_AITER_FA"
       - "--max-model-len"
       - "1048576"
       - "--max-num-seqs"
