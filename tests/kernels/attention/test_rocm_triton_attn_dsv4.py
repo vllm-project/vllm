@@ -863,6 +863,81 @@ def test_sparse_mla_decode_warmup_covers_split_k(
     assert warmed == [2 * len(split_counts), len(split_counts)]
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("gfx1250", "rope_head_dim", "route"),
+    [
+        (False, 0, "split-k"),
+        (True, 0, "split-k"),
+        (False, ROPE_HEAD_DIM, "aiter"),
+        (True, ROPE_HEAD_DIM, "single-pass"),
+    ],
+)
+def test_sparse_mla_decode_warmup_matches_split_k_route(
+    monkeypatch, gfx1250: bool, rope_head_dim: int, route: str
+) -> None:
+    """The warmup registers the split-K kernels only where decode launches them.
+
+    gfx1250 also routes layers with rope to the Triton path, where decode stays
+    single-pass. CPU tensors and intercepted kernels: nothing compiles.
+    """
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as sparse_mod
+    from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
+
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1250", lambda: gfx1250)
+    routes: list[str] = []
+
+    def kernel(name: str):
+        return lambda *args, **kwargs: routes.append(name)
+
+    monkeypatch.setattr(sparse_mod, "rocm_sparse_attn_decode_bf16", kernel("split-k"))
+    monkeypatch.setattr(sparse_mod, "rocm_sparse_attn_prefill", kernel("single-pass"))
+    monkeypatch.setattr(sparse_mod.rocm_aiter_ops, "mla_decode_fwd", kernel("aiter"))
+    monkeypatch.setattr(sparse_mod, "rocm_sparse_decode_bf16_num_splits", lambda *a: 4)
+
+    num_heads, num_tokens = 16, 2
+    head_size = NOPE_ONLY_HEAD_DIM + rope_head_dim
+    impl = object.__new__(sparse_mod.ROCMAiterMLASparseImpl)
+    impl.num_heads = num_heads
+    impl.kv_lora_rank = NOPE_ONLY_HEAD_DIM
+    impl.kv_cache_dtype = "auto"
+    impl.scale = head_size**-0.5
+    impl.sinks = None
+    impl.q_concat_buffer = torch.zeros(4, num_heads, head_size, dtype=torch.bfloat16)
+    impl.paged_kv_indices_bytes = 1 << 20
+    kv_cache = torch.zeros(8, 1, head_size, dtype=torch.bfloat16)
+
+    registry = JitWarmupRegistry(None)
+    with registry.activate():
+        impl.register_decode_warmup(kv_cache, impl.kv_cache_dtype)
+
+    metadata = SimpleNamespace(
+        attn_out_dtype=torch.bfloat16,
+        num_prefills=0,
+        num_decodes=num_tokens,
+        num_decode_tokens=num_tokens,
+        max_query_len=1,
+        max_seq_len=2048,
+        topk_tokens=2048,
+        work_meta_data=None,
+        qo_indptr=torch.arange(num_tokens + 1, dtype=torch.int32),
+        paged_kv_indices=torch.zeros(num_tokens, dtype=torch.int32),
+        paged_kv_indptr=torch.arange(num_tokens + 1, dtype=torch.int32),
+        paged_kv_last_page_len=torch.ones(num_tokens, dtype=torch.int32),
+    )
+    q = sparse_mod.AiterMLAHelper.get_mla_padded_q(
+        num_heads, impl.q_concat_buffer[:num_tokens]
+    )
+    kv = flat_kv_row_view(kv_cache, kv_cache.shape[1])[0].unsqueeze(1)
+    layer = SimpleNamespace(_q_scale=1.0, _k_scale=1.0)
+    impl._forward_mla(layer, q, kv, metadata)
+
+    assert routes == [route]
+    # One registration per split-K kernel, the partial and the combine.
+    assert len(registry) == (2 if route == "split-k" else 0)
+
+
 @requires_split_decode_arch
 def test_sparse_decode_bf16_split_counts_reach_heuristic_max() -> None:
     """The warmed split counts end at the largest the heuristic returns."""

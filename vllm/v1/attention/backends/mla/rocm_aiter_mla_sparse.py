@@ -293,6 +293,15 @@ def _use_rocm_sparse_triton(
     )
 
 
+def _rocm_sparse_split_k_supported(*, head_size: int, kv_lora_rank: int) -> bool:
+    """Whether a decode batch on the Triton path may take the split-K kernels.
+
+    Split-K writes the full K row as V, so it is only valid without rope. The
+    JIT warmup registers the split-K kernels under the same condition.
+    """
+    return head_size == kv_lora_rank
+
+
 def _warmup_tensor(tensor: torch.Tensor) -> TritonWarmupTensor:
     return TritonWarmupTensor(
         tensor.dtype,
@@ -1658,14 +1667,20 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         KV rows are warmed in both classes, as the KV cache can be re-bound.
         """
         q = AiterMLAHelper.get_mla_padded_q(self.num_heads, self.q_concat_buffer[:1])
-        if self.use_aiter_sparse_mla or not _use_rocm_sparse_triton(
-            kv_cache_dtype=kv_cache_dtype,
-            head_size=q.shape[-1],
-            kv_lora_rank=self.kv_lora_rank,
-            num_prefills=0,
-            num_decodes=1,
-            num_decode_tokens=1,
-            max_query_len=1,
+        if (
+            self.use_aiter_sparse_mla
+            or not _rocm_sparse_split_k_supported(
+                head_size=q.shape[-1], kv_lora_rank=self.kv_lora_rank
+            )
+            or not _use_rocm_sparse_triton(
+                kv_cache_dtype=kv_cache_dtype,
+                head_size=q.shape[-1],
+                kv_lora_rank=self.kv_lora_rank,
+                num_prefills=0,
+                num_decodes=1,
+                num_decode_tokens=1,
+                max_query_len=1,
+            )
         ):
             return
         kv, _ = flat_kv_row_view(kv_cache, kv_cache.shape[1])
@@ -1770,9 +1785,10 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     q.shape[1],
                     min(attn_metadata.max_seq_len, attn_metadata.topk_tokens),
                 )
-                # Split-K writes the full K row as V; only valid without rope.
                 if attn_metadata.num_decode_tokens == num_tokens
-                and q.shape[-1] == self.kv_lora_rank
+                and _rocm_sparse_split_k_supported(
+                    head_size=q.shape[-1], kv_lora_rank=self.kv_lora_rank
+                )
                 else 1
             )
             if decode_num_splits > 1:
