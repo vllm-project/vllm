@@ -749,6 +749,13 @@ hisparse_stats = {
     "host_block_idle_before_evict_seconds": [3.0],
     "host_block_reuse_gap_seconds": [1.0, 2.0],
 }
+hf3fs_stats = {
+    "save_duration": [0.25, 0.5],
+    "load_duration": [0.125],
+    "num_failed_save": 1,
+    "num_failed_load": 2,
+    "num_transfer_task": 5,
+}
 multi_connector_stats = {
     "NixlConnector": nixl_stats,
     "MooncakeConnector": mooncake_transfer_stats,
@@ -757,6 +764,7 @@ multi_connector_stats = {
     "SimpleCPUOffloadConnector": simple_cpu_offload_stats,
     "OffloadingConnector": kv_offload_stats,
     "HiSparseConnector": hisparse_stats,
+    "HF3FSKVConnector": hf3fs_stats,
     "UnsupportedConnector": {"sample_count": 1},
 }
 
@@ -791,6 +799,7 @@ print(msgspec.msgpack.encode(inplace_lora_request).hex())
 print(msgspec.msgpack.encode(simple_cpu_offload_stats).hex())
 print(msgspec.msgpack.encode(kv_offload_stats).hex())
 print(msgspec.msgpack.encode(hisparse_stats).hex())
+print(msgspec.msgpack.encode(hf3fs_stats).hex())
 print(
     " ".join(
         frame.hex() for frame in encode_output_frames(packed_logprobs_outputs_wire())
