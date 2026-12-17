@@ -26,6 +26,7 @@ steps:
   - pytest -v -s tests/distributed/test_pipeline_partition.py
   - pytest -v -s tests/distributed/aux_output_connector/test_object_store.py
   - pytest -v -s tests/distributed/aux_output_connector/test_store.py
+  - pytest -v -s tests/distributed/aux_output_connector/test_fields.py
   mirror:
     amd:
       automatic_shard: true
@@ -40,8 +41,10 @@ steps:
       - vllm/distributed
       - tests/distributed
       - vllm/platforms/rocm.py
+      - vllm/model_executor/models/qwen3_dflash.py
       commands:
       - pytest -v -s tests/distributed/test_comm_ops.py
+      - pytest -v -s tests/distributed/test_dspark_fc_columns.py
       - pytest -v -s tests/distributed/test_cpu_all_reduce.py
       - pytest -v -s tests/distributed/test_pipeline_partition.py
       - pytest -v -s tests/distributed/test_shm_broadcast.py
@@ -62,10 +65,14 @@ steps:
   - tests/model_executor/model_loader/test_load_plan.py
   - tests/distributed/test_sharded_rdt_producer.py
   - tests/distributed/test_sharded_rdt_trainer.py
+  - tests/distributed/test_sharded_nixl_engine.py
+  - tests/distributed/test_sharded_nixl_trainer.py
   commands:
   - pytest -v -s tests/distributed/test_sharded_rdt_engine.py
   - pytest -v -s tests/distributed/test_sharded_rdt_producer.py
   - pytest -v -s tests/distributed/test_sharded_rdt_trainer.py
+  - pytest -v -s tests/distributed/test_sharded_nixl_engine.py
+  - pytest -v -s tests/distributed/test_sharded_nixl_trainer.py
   mirror:
     amd:
       automatic_shard: true
@@ -84,6 +91,8 @@ steps:
       - tests/model_executor/model_loader/test_load_plan.py
       - tests/distributed/test_sharded_rdt_producer.py
       - tests/distributed/test_sharded_rdt_trainer.py
+      - tests/distributed/test_sharded_nixl_engine.py
+      - tests/distributed/test_sharded_nixl_trainer.py
       - vllm/platforms/rocm.py
       # The allocator policy decides whether the arena `_pin_arena` registers is
       # registrable at all: #69994 turned on expandable segments from these
@@ -97,6 +106,8 @@ steps:
       - pytest -v -s tests/distributed/test_sharded_rdt_engine.py
       - pytest -v -s tests/distributed/test_sharded_rdt_producer.py
       - pytest -v -s tests/distributed/test_sharded_rdt_trainer.py
+      - pytest -v -s tests/distributed/test_sharded_nixl_engine.py
+      - pytest -v -s tests/distributed/test_sharded_nixl_trainer.py
 
 - label: ":nvidia: (L4) Distributed DP Basic"
   key: distributed-dp-tests-2-gpus
