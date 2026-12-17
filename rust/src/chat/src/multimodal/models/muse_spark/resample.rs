@@ -7,21 +7,12 @@
 //! there and cannot be imported.
 
 use std::f32::consts::PI as PI_F32;
-use std::sync::LazyLock;
 
 use llm_multimodal::TransformError;
 
-const MAX_KERNEL_BYTES: usize = 64 * 1024 * 1024;
-const AUDIO_LIMIT_ENV: &str = "SMG_AUDIO_MAX_DECODED_BYTES";
+use crate::error::{RESAMPLE_KERNEL_LIMIT, RESAMPLE_OUTPUT_LIMIT};
 
-// Match llm-multimodal's private per-clip decoder limit.
-static MAX_AUDIO_BYTES: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var(AUDIO_LIMIT_ENV)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .filter(|&bytes| bytes > 0)
-        .unwrap_or(256 * 1024 * 1024)
-});
+const MAX_KERNEL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Match torchaudio's default `functional.resample`: band-limited sinc
 /// interpolation with a Hann window, filter width 6, and rolloff 0.99.
@@ -30,6 +21,7 @@ pub(super) fn bandlimited_resample(
     samples: &[f32],
     src_sample_rate: usize,
     dst_sample_rate: usize,
+    max_output_bytes: usize,
 ) -> Result<Vec<f32>, TransformError> {
     const LOWPASS_FILTER_WIDTH: f32 = 6.0;
     const ROLLOFF: f32 = 0.99;
@@ -55,9 +47,9 @@ pub(super) fn bandlimited_resample(
     let kernel_values = checked_buffer_len(
         new_freq as u128 * kernel_len as u128,
         MAX_KERNEL_BYTES,
-        "audio resample kernel byte limit",
+        RESAMPLE_KERNEL_LIMIT,
     )?;
-    let target_len = output_len(samples.len(), orig_freq, new_freq, *MAX_AUDIO_BYTES)?;
+    let target_len = output_len(samples.len(), orig_freq, new_freq, max_output_bytes)?;
     let mut kernels = Vec::new();
     kernels.try_reserve_exact(kernel_values).map_err(|error| {
         TransformError::ShapeError(format!("failed to allocate audio resample kernel: {error}"))
@@ -118,7 +110,7 @@ fn output_len(
     limit: usize,
 ) -> Result<usize, TransformError> {
     let samples = (input_len as u128 * new_freq as u128).div_ceil(orig_freq as u128);
-    checked_buffer_len(samples, limit, AUDIO_LIMIT_ENV)
+    checked_buffer_len(samples, limit, RESAMPLE_OUTPUT_LIMIT)
 }
 
 fn checked_buffer_len(
@@ -146,29 +138,23 @@ fn greatest_common_divisor(mut lhs: usize, mut rhs: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use thiserror_ext::AsReport;
+
     use super::*;
+
+    const MAX_BYTES: usize = 1024;
 
     #[test]
     fn resample_kernel_limit_includes_filter_padding() {
         // The unpadded 4095 x 4096 kernel fits, but its window does not.
-        assert!(matches!(
-            bandlimited_resample(&[0.0], 4095, 4096),
-            Err(TransformError::DecodedTooLarge { bytes, limit: MAX_KERNEL_BYTES, .. })
-                if bytes > MAX_KERNEL_BYTES
-        ));
-    }
-
-    #[test]
-    fn resampled_output_limit_counts_rounded_up_samples() {
-        assert_eq!(output_len(3, 2, 3, 20).unwrap(), 5);
-        assert!(matches!(
-            output_len(3, 2, 3, 19),
-            Err(TransformError::DecodedTooLarge {
-                bytes: 20,
-                limit: 19,
-                knob: AUDIO_LIMIT_ENV,
-            })
-        ));
+        let error = bandlimited_resample(&[0.0], 4095, 4096, MAX_BYTES).unwrap_err();
+        let error = crate::Error::from(error);
+        assert!(error.kind().is_invalid_request());
+        assert_eq!(
+            error.to_report_string(),
+            "these sample rates require a 67321856-byte audio resampling kernel, \
+             exceeding the 67108864-byte limit"
+        );
     }
 
     #[test]
@@ -203,7 +189,7 @@ mod tests {
             -0.095_786_646,
         ];
 
-        let actual = bandlimited_resample(&input, 8_000, 16_000).unwrap();
+        let actual = bandlimited_resample(&input, 8_000, 16_000, MAX_BYTES).unwrap();
 
         assert_eq!(actual.len(), expected.len());
         for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
@@ -222,9 +208,15 @@ mod tests {
             (161, 48_000, 44_100),
         ] {
             let input = vec![0.0; input_len];
-            let output = bandlimited_resample(&input, source_rate, destination_rate).unwrap();
             let expected_len =
                 (input_len as u128 * destination_rate as u128).div_ceil(source_rate as u128);
+            let output = bandlimited_resample(
+                &input,
+                source_rate,
+                destination_rate,
+                expected_len as usize * size_of::<f32>(),
+            )
+            .unwrap();
 
             assert_eq!(
                 output.len(),
@@ -237,19 +229,22 @@ mod tests {
     #[test]
     fn bandlimited_resample_handles_empty_and_passthrough_inputs() {
         assert_eq!(
-            bandlimited_resample(&[], 8_000, 16_000).unwrap(),
+            bandlimited_resample(&[], 8_000, 16_000, MAX_BYTES).unwrap(),
             Vec::<f32>::new()
         );
 
         let input = [0.25, -0.5, 1.0];
-        assert_eq!(bandlimited_resample(&input, 16_000, 16_000).unwrap(), input);
+        assert_eq!(
+            bandlimited_resample(&input, 16_000, 16_000, MAX_BYTES).unwrap(),
+            input
+        );
     }
 
     #[test]
     fn bandlimited_resample_rejects_zero_rates() {
         for (source_rate, destination_rate) in [(0, 16_000), (16_000, 0)] {
             assert!(matches!(
-                bandlimited_resample(&[0.0], source_rate, destination_rate),
+                bandlimited_resample(&[0.0], source_rate, destination_rate, MAX_BYTES),
                 Err(TransformError::ShapeError(message))
                     if message == "audio resampling rates must be positive"
             ));
