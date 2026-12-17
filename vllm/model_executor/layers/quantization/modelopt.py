@@ -88,6 +88,7 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     FP8_SCALE_SENTINEL,
+    dequant_block_fp8,
     process_fp8_input_tensor_strategy_moe,
     process_fp8_weight_channel_strategy,
     process_fp8_weight_tensor_strategy_moe,
@@ -2448,6 +2449,13 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             candidates.append(
                 "language_model.model." + prefix[len("model.language_model.") :]
             )
+        elif prefix.startswith("model.layers."):
+            # A text-only module (e.g. a multimodal checkpoint's MTP layer,
+            # built as a text draft) listed with the language model's layers,
+            # as stored or after the target model's hf_to_vllm_mapper.
+            rest = prefix[len("model.") :]
+            candidates.append("language_model.model." + rest)
+            candidates.append("model.language_model." + rest)
 
         return tuple(dict.fromkeys(candidates))
 
@@ -2947,9 +2955,9 @@ class KFp8Block128(QuantKeyScheme):
         )
         layer.weight_block_size = [128, 128]
 
-    def process(self, layer, role) -> None:
-        if role is not WEIGHT:
-            self.reject(role)
+    @staticmethod
+    def block_scale(layer) -> torch.Tensor:
+        """The weight scale as a 2-D [out_blk, in_blk] block grid."""
         s = layer.weight_scale.data
         if s.dim() == 4:
             s = s.squeeze(1).squeeze(-1)  # [ob,1,ib,1] -> [ob,ib]
@@ -2957,7 +2965,12 @@ class KFp8Block128(QuantKeyScheme):
             raise ValueError(
                 f"Unexpected FP8_PB_WO weight_scale shape {tuple(s.shape)}"
             )
-        replace_parameter(layer, "weight_scale", s.contiguous())
+        return s
+
+    def process(self, layer, role) -> None:
+        if role is not WEIGHT:
+            self.reject(role)
+        replace_parameter(layer, "weight_scale", self.block_scale(layer).contiguous())
 
 
 class KMxfp8Static(QuantKeyScheme):
@@ -3478,8 +3491,16 @@ class ModelOptLinearMethod(LinearMethodBase):
                 self.ctx.group_size,
                 invert_global_scales=False,
             )
+        if self.wkey.key is kFp8Static128BlockSym:
+            return dequant_block_fp8(
+                layer.weight,
+                KFp8Block128.block_scale(layer),
+                layer.weight_block_size,
+                self.out_dtype,
+            )
         raise NotImplementedError(
-            "ModelOpt weight dequantization is only supported for MXFP8 and NVFP4."
+            "ModelOpt weight dequantization is only supported for MXFP8, NVFP4 "
+            "and FP8_PB_WO."
         )
 
     def apply(self, layer, x, bias=None):
