@@ -1179,13 +1179,11 @@ def test_ml5_humming_clamped_relu2_activation():
     from vllm.model_executor.layers.fused_moe.activation import (
         ApplyMoEActivationConfig,
         MoEActivation,
-        apply_moe_activation_supported,
     )
     from vllm.model_executor.layers.quantization.utils.humming.activation import (
         get_humming_activation,
     )
 
-    assert not apply_moe_activation_supported(MoEActivation.CLAMPED_RELU2_NO_MUL)
     with pytest.raises(ValueError, match="activation_clamped_relu2_limit"):
         get_humming_activation(MoEActivation.CLAMPED_RELU2_NO_MUL)
 
@@ -1197,33 +1195,24 @@ def test_ml5_humming_clamped_relu2_activation():
     assert "__float2bfloat16_rn((16.0f) * tanhf(a / (16.0f)))" in act["activation_impl"]
 
 
-def test_ml5_humming_clamped_relu2_supported_and_guarded():
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_ml5_hopper_mxfp4_experts_select_humming(monkeypatch: pytest.MonkeyPatch):
+    from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
-        HummingIndexedExperts,
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        Mxfp4MoeBackend,
+        select_mxfp4_moe_backend,
     )
-    from vllm.model_executor.layers.fused_moe.modular_kernel import (
-        FusedMoEActivationFormat,
-    )
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kMxfp4Static,
-    )
+    from vllm.platforms import current_platform
+    from vllm.platforms.interface import DeviceCapability
 
-    assert HummingIndexedExperts._supports_activation(
-        MoEActivation.CLAMPED_RELU2_NO_MUL
+    monkeypatch.setattr(
+        type(current_platform),
+        "get_device_capability",
+        lambda *args, **kwargs: DeviceCapability(9, 0),
     )
-    auto_cfg = SimpleNamespace(
-        activation=MoEActivation.CLAMPED_RELU2_NO_MUL,
-        moe_backend="auto",
-    )
-    ok, reason = HummingIndexedExperts.is_supported_config(
-        HummingIndexedExperts,
-        auto_cfg,  # type: ignore[arg-type]
-        kMxfp4Static,
-        None,
-        FusedMoEActivationFormat.PaddedStandard,
-    )
-    assert not ok and reason is not None and "requested" in reason
+    moe_config = make_dummy_moe_config(activation=MoEActivation.CLAMPED_RELU2_NO_MUL)
+    assert select_mxfp4_moe_backend(moe_config)[0] is Mxfp4MoeBackend.HUMMING
 
 
 @pytest.mark.parametrize("packed", [False, True])
