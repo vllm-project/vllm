@@ -340,6 +340,12 @@ class KimiRoutedOutputTransform(nn.Module):
         super().__init__()
         self.norm = norm
         self.up_proj = up_proj
+        # Lets MoERunner pass the shared expert output as ``residual`` so the
+        # add rides the GEMM epilogue (see forward); a quantized up-projection
+        # cannot, and keeps the runner's separate add.
+        self.accumulates_residual = isinstance(
+            self.up_proj.quant_method, UnquantizedLinearMethod
+        )
 
     def forward(
         self,
@@ -360,6 +366,11 @@ class KimiRoutedOutputTransform(nn.Module):
         if residual is not None and isinstance(
             self.up_proj.quant_method, UnquantizedLinearMethod
         ):
+            apply_with_residual = getattr(
+                self.up_proj.quant_method, "apply_with_residual", None
+            )
+            if apply_with_residual is not None:
+                return apply_with_residual(self.up_proj, hidden_states, residual)
             return residual.addmm_(hidden_states, self.up_proj.weight.t())
         hidden_states, _ = self.up_proj(hidden_states)
         if residual is not None:

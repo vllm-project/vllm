@@ -911,8 +911,16 @@ class SimpleRoutedInputTransform(torch.nn.Module):
             torch.randn(out_features, in_features, device=device, dtype=dtype) / 10
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.nn.functional.linear(x, self.weight)
+    def forward(
+        self, x: torch.Tensor, residual: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if residual is None:
+            return torch.nn.functional.linear(x, self.weight)
+        return residual.addmm_(x, self.weight.t())
+
+    @property
+    def accumulates_residual(self) -> bool:
+        return True
 
 
 def create_shared_experts_from_config(
