@@ -105,6 +105,15 @@ _QWEN3_5_ARCHITECTURES = frozenset(
     }
 )
 
+_QWEN4_EXP_ARCHITECTURES = frozenset(
+    {
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4ExpMTP",
+    }
+)
+
 DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "AliceAIForCausalLM",
@@ -141,10 +150,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "MistralLarge4ForCausalLM",
         "MuseSparkForCausalLM",
         "MuseSparkForConditionalGeneration",
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForConditionalGeneration",
-        "Qwen4MoeForConditionalGeneration",
-        "Qwen4ExpMTP",
+        *_QWEN4_EXP_ARCHITECTURES,
         "Step5ForCausalLM",
         "Step5ForConditionalGeneration",
     }
@@ -178,10 +184,7 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
                     "HYV4MTPModel",
                     "GlmMoeDsaForCausalLM",
                     "DeepseekV32MTPModel",
-                    "Qwen4ExpForCausalLM",
-                    "Qwen4ExpForConditionalGeneration",
-                    "Qwen4MoeForConditionalGeneration",
-                    "Qwen4ExpMTP",
+                    *_QWEN4_EXP_ARCHITECTURES,
                 }
             )
             | _QWEN3_5_ARCHITECTURES
@@ -4360,7 +4363,8 @@ class VllmConfig:
             model = spec.target_model_config
         if (
             model is None
-            or model.architecture not in _QWEN3_5_ARCHITECTURES
+            or model.architecture
+            not in _QWEN3_5_ARCHITECTURES | _QWEN4_EXP_ARCHITECTURES
             or self.mamba_config.backend != MambaBackendEnum.TRITON
             or transfer.kv_connector_module_path is not None
             or transfer.kv_connector not in ("NixlConnector", "NixlPullConnector")
@@ -4370,7 +4374,7 @@ class VllmConfig:
         ):
             raise ValueError(
                 "--use-replayssm is incompatible with KV connectors except for "
-                "KDA RecoverSSM and Qwen3.5/3.6 GDN on a one-way NIXL Pull "
+                "KDA RecoverSSM and Qwen GDN on a one-way NIXL Pull "
                 "kv_consumer with the Triton backend"
             )
         if spec is not None and spec.method != "mtp":

@@ -11,7 +11,13 @@ import pytest
 import torch
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
-from vllm.config import CacheConfig, ModelConfig, ParallelConfig
+from vllm.config import (
+    CacheConfig,
+    KVTransferConfig,
+    ModelConfig,
+    ParallelConfig,
+    VllmConfig,
+)
 from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
@@ -287,6 +293,53 @@ def test_qwen4_exp_mtp_override_sets_draft_config(
     assert draft_config.architectures == ["Qwen4ExpMTP"]
     assert draft_config.hc_mult == 2
     assert draft_config.n_predict == 1
+
+
+@pytest.mark.parametrize("wrapped,depth", [(False, 3), (True, 7)])
+def test_qwen4_exp_replayssm_nixl_pull(tmp_path, wrapped, depth):
+    from vllm.models.qwen4_exp.nvidia.mtp import _make_draft_vllm_config
+
+    config = _text_config(architectures=["Qwen4ExpForCausalLM"])
+    if wrapped:
+        config = Qwen4ExpConfig(
+            architectures=["Qwen4ExpForConditionalGeneration"], text_config=config
+        )
+    config.save_pretrained(tmp_path)
+    model = ModelConfig(str(tmp_path), skip_tokenizer_init=True)
+    parallel = ParallelConfig()
+    spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=depth,
+        target_model_config=model,
+        target_parallel_config=parallel,
+    )
+    target = VllmConfig(
+        model_config=model,
+        parallel_config=parallel,
+        speculative_config=spec,
+        cache_config=CacheConfig(use_replayssm=True, enable_prefix_caching=True),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlPullConnector",
+            kv_role="kv_consumer",
+            kv_buffer_device="cuda",
+        ),
+    )
+    draft = _make_draft_vllm_config(target, model.hf_text_config.num_hidden_layers, 1)
+    assert draft.model_config.architecture == "Qwen4ExpMTP"
+    for cfg in (target, draft):
+        assert cfg.use_replayssm_trackers
+        assert cfg.num_speculative_tokens == depth
+
+    with pytest.raises(ValueError, match="NIXL Pull"):
+        VllmConfig(
+            model_config=model,
+            cache_config=CacheConfig(use_replayssm=True),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="NixlPushConnector",
+                kv_role="kv_consumer",
+                kv_buffer_device="cuda",
+            ),
+        )
 
 
 def test_qwen4_exp_model_state_prepares_ngram_context() -> None:

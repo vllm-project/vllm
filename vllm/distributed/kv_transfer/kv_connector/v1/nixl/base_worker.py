@@ -64,6 +64,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.replayssm import (
     GDNReplaySSMImport,
     gdn_checkpoint_dtypes,
+    replicated_state_layout,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
@@ -267,6 +268,12 @@ class NixlBaseConnectorWorker:
         block = torch.empty_permuted(shape, layout, dtype=torch.int8, device="meta")
         return block.as_strided(shape, (block_len, *block.stride()[1:]))
 
+    def _is_state_group(self, group: int) -> bool:
+        """These groups move whole slots even when attention blocks split."""
+        return _is_ssm_spec(self._group_spec_types[group]) or (
+            self._gdn_replay is not None and group in self._gdn_replay.circular_groups
+        )
+
     def _tp_byte_ranges(
         self,
         nixl_agent_meta: NixlAgentMetadata,
@@ -299,12 +306,16 @@ class NixlBaseConnectorWorker:
                 raise ValueError(f"The remote advertised no views of {name!r}.")
             views, contiguous = self._layer_views[name]
             remote_views = remote_views_by_layer[name]
-            if self._gdn_replay is not None and isinstance(spec, MambaSpec):
+            if self._gdn_replay is not None and name in self._gdn_replay.views:
                 views = self._gdn_replay.views[name]
-            elif self._gdn_replay is not None:
+            elif (
+                self._gdn_replay is not None
+                and isinstance(spec, AttentionSpec)
+                and group not in self._gdn_replay.circular_groups
+            ):
                 # Pair a common token interval in place, keeping each side's
                 # head stride. A split interval cannot take the whole page.
-                unit = nixl_agent_meta.block_size
+                unit = spec.get_num_kernel_states(nixl_agent_meta.block_size)
                 if views[""].size(2) != unit or remote_views[""].size(2) != unit:
                     views = {"": views[""][:, :, :unit]}
                     remote_views = {"": remote_views[""][:, :, :unit]}
@@ -1690,6 +1701,7 @@ class NixlBaseConnectorWorker:
             self._registered_descs.append(descs)
 
         # After KV Caches registered, listen for new connections.
+        checkpoint_dtypes = gdn_checkpoint_dtypes(self)
         agent_metadata = NixlAgentMetadata(
             engine_id=self.engine_id,
             agent_metadata=self.nixl_wrapper.get_agent_metadata(),
@@ -1708,7 +1720,14 @@ class NixlBaseConnectorWorker:
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
             region_members=self.region_members,
-            gdn_checkpoint_dtypes=gdn_checkpoint_dtypes(self),
+            gdn_checkpoint_dtypes=checkpoint_dtypes,
+            replicated_state_layouts={
+                name: replicated_state_layout(spec)
+                for name, spec in self._layer_specs.items()
+                if isinstance(spec, MambaSpec) and spec.tp_replicated
+            }
+            if checkpoint_dtypes
+            else {},
             layer_group_ids={
                 name: self.kv_cache_config.transfer_group_index_by_layer[name]
                 for names in self.region_members
@@ -1835,11 +1854,16 @@ class NixlBaseConnectorWorker:
         local_steps: dict[int, int] = {}
         remote_steps: dict[int, int] = {}
         for (remote, local, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
-            ssm = _is_ssm_spec(self._group_spec_types[group])
-            units = (1, 1) if ssm else (block_size_ratio, remote_split)
+            units = (
+                (1, 1)
+                if self._is_state_group(group)
+                else (block_size_ratio, remote_split)
+            )
             if self._gdn_replay is not None and units != (1, 1):
                 name = self.region_members[local][0]
-                unit = nixl_agent_meta.block_size
+                unit = self._layer_specs[name].get_num_kernel_states(
+                    nixl_agent_meta.block_size
+                )
                 local_steps[local] = self._layer_views[name][0][""].stride(2) * unit
                 _, _, strides = nixl_agent_meta.layer_meta_tensors[name][""]
                 remote_steps[remote] = strides[2] * unit
@@ -1976,9 +2000,7 @@ class NixlBaseConnectorWorker:
         if self.use_mla and any(
             block_len % split
             for block_len, names in zip(meta.block_lens, meta.region_members)
-            if not all(
-                _is_ssm_spec(self._group_spec_types[group_by_layer[n]]) for n in names
-            )
+            if not all(self._is_state_group(group_by_layer[n]) for n in names)
         ):
             logger.warning(
                 "Not pairing remote %d-token blocks with local %d-token blocks: "
@@ -1998,7 +2020,7 @@ class NixlBaseConnectorWorker:
         meta.block_size //= split
         meta.num_blocks *= split
         meta.physical_blocks_per_group = [
-            num * (1 if _is_ssm_spec(self._group_spec_types[group]) else split)
+            num * (1 if self._is_state_group(group) else split)
             for group, num in enumerate(meta.physical_blocks_per_group)
         ]
         self._remote_block_splits[meta.engine_id] = split
@@ -2554,7 +2576,7 @@ class NixlBaseConnectorWorker:
             if block_size_ratio > 1 or self.enable_permute_local_kv or hetero_ppl:
                 remote_group_ids = self.remote_group_ids[meta.remote.engine_id]
                 for g, local_group in enumerate(meta.local_physical_block_ids):
-                    if not local_group or _is_ssm_spec(self._group_spec_types[g]):
+                    if not local_group or self._is_state_group(g):
                         continue
                     # Range of remote-sized sub-blocks the transfer covered;
                     # everything outside it was clipped and must be zeroed.
@@ -3036,7 +3058,7 @@ class NixlBaseConnectorWorker:
             for i, prefill_group in enumerate(prefill_block_ids):
                 num_decode_blocks = len(decode_block_ids[i])
                 num_prefill_blocks = len(prefill_group)
-                if _is_ssm_spec(self._group_spec_types[i]):
+                if self._is_state_group(i):
                     if num_decode_blocks == num_prefill_blocks:
                         continue
                     # Only state-bearing slots reach here, normally just one

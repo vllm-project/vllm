@@ -22,6 +22,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 TransferHandle = int
+ReplicatedStateLayout = tuple[tuple[tuple[int, ...], str], ...]
 ReqId = str
 # Router-assigned id shared by the prefill and decode request of one dispatch.
 TransferId = str
@@ -112,6 +113,10 @@ class NixlAgentMetadata:
     # A plain GDN producer can supply materialized checkpoints. The byte
     # views alone cannot distinguish e.g. float16 from bfloat16.
     gdn_checkpoint_dtypes: dict[str, tuple[str, str]] | None = None
+    # A replicated state has an opaque byte view, including for SD vs DS.
+    replicated_state_layouts: dict[str, ReplicatedStateLayout] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(slots=True)
