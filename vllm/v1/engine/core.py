@@ -131,6 +131,12 @@ logger = init_logger(__name__)
 
 HANDSHAKE_TIMEOUT_MINS = 5
 
+ENGINE_SHUTTING_DOWN_ERROR = RequestError(
+    code="engine_shutting_down",
+    message="Server is shutting down. Please retry on another instance.",
+    retryable=True,
+)
+
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
@@ -2017,7 +2023,19 @@ class EngineCoreProc(EngineCore):
                     "[shutdown] EngineCore: aborting in-flight requests count=%d",
                     len(aborted_reqs),
                 )
-                self._send_abort_outputs(aborted_reqs)
+                with_output = []
+                for request in aborted_reqs:
+                    # A streaming session may have sent output for earlier inputs.
+                    if request.num_output_tokens or request.streaming_queue is not None:
+                        with_output.append(request)
+                    else:
+                        self._send_finish_outputs_to_client(
+                            [request.request_id],
+                            request.client_index,
+                            FinishReason.ERROR,
+                            ENGINE_SHUTTING_DOWN_ERROR,
+                        )
+                self._send_abort_outputs(with_output)
 
         # Exit when no work remaining
         if not self.has_work():
@@ -2110,11 +2128,7 @@ class EngineCoreProc(EngineCore):
         """Reject new requests with a retryable error while the engine is
         shutting down or paused."""
         if self.shutdown_state != EngineShutdownState.RUNNING:
-            error = RequestError(
-                code="engine_shutting_down",
-                message="Server is shutting down. Please retry on another instance.",
-                retryable=True,
-            )
+            error = ENGINE_SHUTTING_DOWN_ERROR
         elif self.reject_new_requests:
             error = RequestError(
                 code="engine_paused",
@@ -2731,20 +2745,6 @@ class EngineCoreProc(EngineCore):
             # Map client_index to list of request_ids that belong to that client.
             by_client = defaultdict[int, set[str]](set)
             for request in aborted_reqs:
-                if (request.kv_transfer_params or {}).get("do_remote_decode"):
-                    # A P/D router could take an abort for a completed prefill.
-                    error = RequestError(
-                        code="prefill_aborted",
-                        message="Prefill was aborted before completion. Please retry.",
-                        retryable=True,
-                    )
-                    self._send_finish_outputs_to_client(
-                        [request.request_id],
-                        request.client_index,
-                        FinishReason.ERROR,
-                        error,
-                    )
-                    continue
                 by_client[request.client_index].add(request.request_id)
             for client_index, req_ids in by_client.items():
                 self._send_abort_outputs_to_client(list(req_ids), client_index)
