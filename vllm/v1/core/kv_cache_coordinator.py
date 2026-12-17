@@ -420,6 +420,11 @@ class KVCacheCoordinator(ABC):
             manager.cache_blocks_on_free(request)
             manager.free(request.request_id)
 
+    def free_blocks_from(self, request_id: str, start_token: int) -> None:
+        """Free and detach blocks starting at block-aligned `start_token`."""
+        for manager in self.single_type_managers:
+            manager.free_blocks_from(request_id, start_token)
+
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         """Pop the request's bookkeeping from all single-type managers and
         return its blocks without returning them to the block pool. The
