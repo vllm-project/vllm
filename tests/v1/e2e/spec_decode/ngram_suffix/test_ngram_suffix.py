@@ -131,6 +131,52 @@ def test_suffix_cross_request_acceptance(
     assert second > 2 * first, summary
 
 
+@pytest.mark.parametrize(
+    "speculative_config",
+    [
+        {
+            "method": "ngram",
+            "prompt_lookup_max": 1,
+            "prompt_lookup_min": 1,
+            "num_speculative_tokens": 3,
+        },
+        {"method": "suffix", "num_speculative_tokens": 3},
+        {
+            "method": "draft_model",
+            "model": "meta-llama/Llama-3.2-1B-Instruct",
+            "num_speculative_tokens": 3,
+        },
+    ],
+    ids=["ngram", "suffix", "draft_model"],
+)
+@single_gpu_only
+def test_out_of_vocabulary_placeholder(
+    speculative_config: dict, vllm_runner, audio_assets
+):
+    """The output repeats the token before the audio, so lookup drafting matches
+    right before the out-of-vocabulary placeholder."""
+    with vllm_runner(
+        "fixie-ai/ultravox-v0_5-llama-3_2-1b",
+        trust_remote_code=True,
+        enforce_eager=True,
+        speculative_config=speculative_config,
+    ) as runner:
+        llm = runner.llm
+        [word] = llm.get_tokenizer().encode(" listen", add_special_tokens=False)
+        [output] = llm.generate(
+            {
+                "prompt": "Please listen<|audio|>\n",
+                "multi_modal_data": {"audio": audio_assets[0].audio_and_sample_rate},
+            },
+            SamplingParams(temperature=0, max_tokens=8, logit_bias={word: 100}),
+        )
+        vocab_size = llm.llm_engine.model_config.get_vocab_size()
+
+    prompt = output.prompt_token_ids
+    assert prompt[prompt.index(word) + 1] >= vocab_size
+    assert list(output.outputs[0].token_ids) == [word] * 8
+
+
 @single_gpu_only
 def test_ngram_verification_applies_logit_bias_and_min_p(
     model_name: str,

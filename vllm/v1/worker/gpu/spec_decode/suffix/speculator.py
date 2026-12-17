@@ -266,6 +266,7 @@ def _suffix_finalize_kernel(
     corpus_ptr,  # *int32  [corpus_len]
     corpus_len,
     table_ptr,  # *int64  [2, NUM_BUCKETS, SLOTS]
+    vocab_size,
     drafts_ptr,  # *int64  [B, K]  (output)
     num_valid_ptr,  # *int32  [B]  (output)
     stats_ptr,  # *int64  [2 * _NUM_LEN_BUCKETS, K, 2]  (accepted, observed)
@@ -331,6 +332,8 @@ def _suffix_finalize_kernel(
         source = tl.zeros((), tl.int64)
 
     draft_ok = draft_ok & (num_sampled > 0)
+    # Stop at the first out-of-vocabulary ID: the model can't generate it.
+    draft_ok &= tl.cumsum((draft >= vocab_size).to(tl.int32), axis=0) == 0
     num_valid = tl.sum(draft_ok.to(tl.int32), axis=0)
     # Invalid slots fall back to the last sampled token; they are verified as
     # ordinary (rejectable) drafts, so the fill value only affects efficiency.
@@ -756,6 +759,7 @@ class SuffixSpeculator(BaseSpeculator):
             self.corpus,
             self.corpus.shape[0],
             self.table,
+            self.req_states.vocab_size,
             self.drafts,
             self.num_valid,
             self.accept_stats,

@@ -67,6 +67,7 @@ def _make(k, depth, max_reqs, max_len, corpus_tokens, adaptive=False):
         total_len=buf(max_reqs),
         prompt_len=SimpleNamespace(np=np.zeros(max_reqs, dtype=np.int32)),
         req_id_to_index={},
+        vocab_size=1000,
     )
     return SuffixSpeculator(cfg, DEVICE, req_states), req_states
 
@@ -287,6 +288,22 @@ def test_no_draft_without_sampled_token():
     assert num_valid[0] == 0
     drafts, num_valid = _propose(spec, rs, [0])
     assert drafts[0].tolist() == [3, 1, 2]
+
+
+@pytest.mark.parametrize("from_corpus", [False, True])
+def test_draft_stops_at_out_of_vocabulary_token(from_corpus):
+    """Multimodal placeholders in the prompt may be outside the vocabulary."""
+    k, depth, max_reqs, max_len = 4, 8, 2, 64
+    spec, rs = _make(k, depth, max_reqs, max_len, corpus_tokens=1024)
+    prompt = [1, 2, rs.vocab_size - 1, rs.vocab_size, 5]
+    if from_corpus:
+        _set(rs, 0, [], prompt)
+        _finish(spec, rs, {"done": 0})
+        prompt = []
+    _set(rs, 1, prompt, [1, 2])
+    drafts, num_valid = _propose(spec, rs, [1])
+    assert num_valid[0] == 1
+    assert drafts[0].tolist() == [rs.vocab_size - 1, 2, 2, 2]
 
 
 def test_corpus_wraps_without_straddling():
