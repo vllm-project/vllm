@@ -723,8 +723,7 @@ def test_cudagraph_pool_sleep(level):
 
     allocator = _get_allocator()
     on, off = (SimpleNamespace(use_cumem_cudagraph_pool=v) for v in (True, False))
-    graph_api = torch.xpu if current_platform.is_xpu() else torch.cuda
-    handle = graph_api.graph_pool_handle()
+    handle = current_platform.graph_pool_handle()
     for cfg, ctx in ((off, nullcontext()), (on, capture_outside_cumem_pool())):
         with ctx, capture_pool(handle, cfg) as used:
             assert used == handle and allocator.current_tag != "cudagraph"
@@ -738,13 +737,14 @@ def test_cudagraph_pool_sleep(level):
     x = torch.ones_like(weight)
 
     def capture() -> list:
-        graph = (
-            graph_api.XPUGraph() if current_platform.is_xpu() else graph_api.CUDAGraph()
+        graph_cls = (
+            torch.xpu.XPUGraph if current_platform.is_xpu() else torch.cuda.CUDAGraph
         )
-        stream = graph_api.Stream()
+        graph = graph_cls()
+        stream = current_platform.Stream()
         with (
             capture_pool(handle, on) as pool,
-            graph_api.graph(graph, pool=pool, stream=stream),
+            current_platform.graph(graph, pool=pool, stream=stream),
         ):
             assert nccl_alloc._graph_pool_id == pool != handle
             const = torch.empty_like(x)  # Never written by replay: needs a backup.

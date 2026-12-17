@@ -43,7 +43,7 @@ class XPUWorker(Worker):
         assert current_platform.is_xpu()
         self._graph_wake_tags: set[str] = set()
 
-    # TODO(PYTORCHDGQ-10337): Once XPU graphs can replay across VMM remaps,
+    # Once XPU graphs can replay across VMM remaps,
     # remove this helper, _graph_wake_tags, and the sleep/discard/wake_up
     # overrides below. Remapping at the same address can still crash replay
     # even when the graph pool itself is not offloaded.

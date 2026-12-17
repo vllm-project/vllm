@@ -1080,8 +1080,6 @@ class SyncMPClient(MPClient):
             except Exception as e:
                 outputs_queue.put_nowait(e)
             finally:
-                if resources.engine_dead and not resources.stop_requested:
-                    outputs_queue.put_nowait(EngineDeadError())
                 # Close sockets.
                 shutdown_socket.close(linger=0)
                 out_socket.close(linger=0)

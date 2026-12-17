@@ -260,7 +260,6 @@ class XpuMemAllocator(CuMemAllocator):
             self.current_tag = old_tag
 
     def release_cudagraph_pool(self) -> None:
-        # TODO(PYTORCHDGQ-10337): Remove with the XPU recapture workaround.
         # Drop the old pool ID but keep allocators alive for deferred frees.
         entries = self.allocator_and_pools.pop("cudagraph", [])
         self._pending_allocators.extend(allocator for _, allocator in entries)
