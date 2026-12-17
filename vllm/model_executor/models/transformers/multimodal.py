@@ -1464,11 +1464,12 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
             logger.warning_once(
                 "Multimodal encoder compilation with the Transformers modeling backend "
                 "is an experimental feature. It relies on:\n"
-                "- The encoder being torch compilable.\n"
-                "- The encoder's non-tensor inputs being type hinted, because "
-                "unannotated inputs are assumed to be tensors.\n"
-                "- The 0-th dimension of all tensor inputs to the encoder being the "
-                "dynamic dimension (e.g. sequence length, number of patches).\n"
+                "- The encoder being torch compilable, or its blocks for encoders "
+                "which batch images by `cu_seqlens`.\n"
+                "- The non-tensor inputs of the compiled modules being type hinted, "
+                "because unannotated inputs are assumed to be tensors.\n"
+                "- The 0-th dimension of all tensor inputs to the encoder (-2 for "
+                "blocks) being the dynamic dimension (e.g. sequence length).\n"
                 "Please report any issues you encounter to help us improve it."
             )
             # One encoder can serve several modalities, and must only be decorated once
