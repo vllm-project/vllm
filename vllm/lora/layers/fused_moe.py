@@ -26,7 +26,7 @@ from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BL
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
-from .utils import _get_lora_aux_cuda_stream, _get_lora_device
+from .utils import _get_lora_aux_stream, _get_lora_device
 
 
 class FusedMoEWithLoRA(BaseLayerWithLoRA):
@@ -123,15 +123,14 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         return unpadded
 
     def _init_lora_stream_context(self) -> None:
-        self._lora_stream: torch.cuda.Stream | None = None
-        self._events: tuple[torch.cuda.Event, ...] | None = None
-        if not current_platform.is_cuda_alike():
+        self._lora_stream = _get_lora_aux_stream()
+        self._events: tuple[torch.Event, ...] | None = None
+        if self._lora_stream is None:
             return
-        self._lora_stream = _get_lora_aux_cuda_stream()
         # 4 events: 2 per (base GEMM, LoRA) pair so w13 and w2 don't reuse
         # the same event objects; reuse-within-a-pair is fine because the
         # second pair starts only after intermediate_cache1.add_() has joined.
-        self._events = tuple(torch.cuda.Event() for _ in range(4))
+        self._events = tuple(current_platform.Event() for _ in range(4))
 
     def _build_lora_context(self):
         use_dual_stream = not self.fully_sharded and self._lora_stream is not None

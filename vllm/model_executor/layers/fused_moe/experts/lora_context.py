@@ -55,8 +55,8 @@ class MoELoRAContext:
     # aux_stream, which the default stream sums in afterwards.
     # Events are paired one-per-overlap-pair: events[0,1] for w13,
     # events[2,3] for w2, so the two pairs do not race on the same event.
-    aux_stream: torch.cuda.Stream | None = None
-    events: tuple[torch.cuda.Event, ...] | None = None
+    aux_stream: torch.Stream | None = None
+    events: tuple[torch.Event, ...] | None = None
 
     # Per-rank token→LoRA mapping after EP dispatch. Set by
     # FusedMoEPrepareAndFinalizeModular.prepare() when EP+LoRA is active, read
@@ -72,7 +72,7 @@ class MoELoRAContext:
     # Set per forward pass; None until the modular kernel writes it.
     original_hidden_states: torch.Tensor | None = None
 
-    def aux_stream_for(self, num_tokens: int) -> torch.cuda.Stream | None:
+    def aux_stream_for(self, num_tokens: int) -> torch.Stream | None:
         if num_tokens > LORA_DUAL_STREAM_MAX_TOKENS:
             return None
         return self.aux_stream

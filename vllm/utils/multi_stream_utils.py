@@ -7,6 +7,8 @@ from typing import Any
 
 import torch
 
+from vllm.platforms import current_platform
+
 
 class EventType(Enum):
     Main = 0
@@ -16,9 +18,9 @@ class EventType(Enum):
 def maybe_execute_in_parallel(
     fn0: Callable[[], Any],
     fn1: Callable[[], Any],
-    event0: torch.cuda.Event,
-    event1: torch.cuda.Event,
-    aux_stream: torch.cuda.Stream | None = None,
+    event0: torch.Event,
+    event1: torch.Event,
+    aux_stream: torch.Stream | None = None,
 ) -> tuple[Any, Any]:
     """Run two functions potentially in parallel on separate CUDA streams.
 
@@ -52,7 +54,7 @@ def maybe_execute_in_parallel(
     if aux_stream is not None:
         event0.record()
         result0 = fn0()
-        with torch.cuda.stream(aux_stream):
+        with current_platform.stream(aux_stream):
             event0.wait()
             result1 = fn1()
             event1.record()
