@@ -318,6 +318,36 @@ def test_azure_reader_maps_http_errors_during_chunk_iteration(status, expected):
     assert client.stream is not None and client.stream.closed
 
 
+def test_azure_transport_sizes_the_connection_pool(monkeypatch):
+    """`max_concurrent_reads` must reach the HTTP pool, not only the read
+    semaphore: azure-core silently ignores unknown transport keywords."""
+    captured = {}
+
+    class FakeServiceClient:
+        @classmethod
+        def from_connection_string(cls, connection_string, *, transport):
+            captured["transport"] = transport
+            return object()
+
+    monkeypatch.setenv("AZURE_STORAGE_CONNECTION_STRING", "UseDevelopmentStorage=true")
+    monkeypatch.setattr(azure_transport, "BlobServiceClient", FakeServiceClient)
+
+    config = MMTensorRefsConfig(
+        azure_allowed_uri_prefix="az://tensor-container/tenant/mm",
+        max_concurrent_reads=32,
+    )
+    azure_transport._create_blob_service_client(config)
+
+    transport = captured["transport"]
+    transport.open()
+    session = transport.session
+    assert session is not None
+    for scheme in ("http://", "https://"):
+        adapter = session.get_adapter(scheme)
+        assert adapter._pool_maxsize == 32
+        assert adapter._pool_connections == 32
+
+
 @pytest.mark.parametrize("store", ["s3", "az"])
 @pytest.mark.parametrize(
     ("served", "content_length", "digest"),
