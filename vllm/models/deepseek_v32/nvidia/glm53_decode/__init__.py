@@ -123,7 +123,7 @@ def _build_mlp(mlp, tokens):
         uses_ue8m0_activation,
     )
 
-    from .fp8 import DenseMlp, block_fp8_params
+    from .fp8 import DecodeWeights, DenseMlp, block_fp8_params
 
     gate, down = mlp.gate_up_proj, mlp.down_proj
     w13 = block_fp8_params(gate)
@@ -135,7 +135,12 @@ def _build_mlp(mlp, tokens):
         return None
     stage = DenseMlp(w13[0], w13[1], w2[0], w2[1], float("inf"), ue8m0)
     stage.prepare(tokens)
-    return stage if stage.compiled else None
+    if not stage.compiled:
+        return None
+    mlp.decode_weights = DecodeWeights(
+        (w13[0], stage.w13), (w13[1], stage.s13), (w2[0], stage.w2), (w2[1], stage.s2)
+    )
+    return stage
 
 
 def _dense_forward(x, stage, mlp):
@@ -233,6 +238,8 @@ class Glm53Decode:
             elif (stage := _build_mlp(mlp, PROJECTION_TOKENS)) is not None:
                 ffn = partial(_dense_forward, stage=stage, mlp=mlp)
             attention = Glm53DsaDecode(layer.self_attn)
+            # run after the attention post-load hook has rebuilt W_UV.
+            layer.decode_weights = attention.decode_weights
             self.stages.append(
                 (attention, layer.post_attention_layernorm, ffn, next_norm)
             )

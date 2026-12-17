@@ -315,6 +315,25 @@ def _scales(weight, scale):
     return block_scales(scale, *weight.shape)
 
 
+class DecodeWeights(torch.nn.Module):
+    """Refill only derived copies, preserving the addresses captured by CUDA graphs."""
+
+    def __init__(self, *pairs):
+        super().__init__()
+        self.copies = [(src, dst) for src, dst in pairs if src is not dst]
+
+    @torch.inference_mode()
+    def process_weights_after_loading(self) -> None:
+        # called by finalize_model_weights()
+        for src, dst in self.copies:
+            if src.dtype == torch.int32:  # Packed UE8M0 block scales.
+                rows, cols = dst.shape
+                src = block_scales(src, rows * GROUP, cols * GROUP)
+            # same to self.w_uv.copy_(attention.W_UV)
+            # TODO(wentao): this should be used for GLM5.3 Flash as well
+            dst.copy_(src)
+
+
 def _compile(args, limit, ue8m0):
     w, s, x, _ = args
     rows, k = w.shape

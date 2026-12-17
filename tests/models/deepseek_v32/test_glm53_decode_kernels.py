@@ -32,11 +32,36 @@ def test_absorb_query_with_rope_stride(tokens):
     assert (actual.double() - ref).abs().max() <= (stock.double() - ref).abs().max()
 
 
+def test_value_gemv_replays_with_reloaded_weights():
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+    from vllm.models.deepseek_v32.nvidia.glm53_decode.attention import head_gemv
+    from vllm.models.deepseek_v32.nvidia.glm53_decode.fp8 import DecodeWeights
+
+    w_uv = torch.ones(8, 448, 512, device="cuda", dtype=torch.bfloat16)[:, 192:].mT
+    weight = w_uv.contiguous()
+    cache = DecodeWeights((w_uv, weight))
+    x = weight.new_ones(1, 8, 512)
+    out = weight.new_empty(1, 8, 256)
+    head_gemv(x, weight, out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        head_gemv(x, weight, out)
+    for value in (2, 3):
+        w_uv.fill_(value)
+        finalize_model_weights(cache)
+        graph.replay()
+        expected = torch.bmm(x.transpose(0, 1), w_uv).transpose(0, 1)
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
 def test_fp8_projection_with_256_input_width():
-    from vllm.models.deepseek_v32.nvidia.glm53_decode.fp8 import Fp8DecodeProjection
+    from vllm.models.deepseek_v32.nvidia.glm53_decode.fp8 import (
+        DecodeWeights,
+        Fp8DecodeProjection,
+    )
 
     x_blocks = torch.tensor([[0.5, -0.25], [0.25, 0.5]], device="cuda")
-    scales = torch.tensor([[0.5, 0.25], [2.0, 1.0]], device="cuda")
+    scales = torch.tensor([[0.5, 2.0], [0.25, 1.0]], device="cuda").T
     x = x_blocks.repeat_interleave(128, dim=1).bfloat16()
     weight = torch.ones(256, 256, device="cuda").to(torch.float8_e4m3fn)
     projection = Fp8DecodeProjection(weight, scales, ue8m0=False)
@@ -44,6 +69,9 @@ def test_fp8_projection_with_256_input_width():
 
     expected = (128 * x_blocks @ scales.T).repeat_interleave(128, dim=1)
     torch.testing.assert_close(projection(x), expected.bfloat16(), atol=0, rtol=0)
+    scales.mul_(2)
+    DecodeWeights((scales, projection.scale)).process_weights_after_loading()
+    torch.testing.assert_close(projection(x), (2 * expected).bfloat16(), atol=0, rtol=0)
 
 
 def _check_route_major_norm(rank, device):

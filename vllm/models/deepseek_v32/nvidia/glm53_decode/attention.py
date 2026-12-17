@@ -19,7 +19,7 @@ from vllm.models.glm5next.nvidia.specialized_decode.shared_expert import (
 )
 from vllm.platforms import current_platform
 
-from .fp8 import Fp8DecodeProjection, block_fp8_params
+from .fp8 import DecodeWeights, Fp8DecodeProjection, block_fp8_params
 from .gemv import absorb_query
 
 PROJECTION_TOKENS = range(1, 9)
@@ -29,6 +29,7 @@ class Glm53DsaDecode:
     def __init__(self, attention):
         self.attn = attention
         self.w_uv = attention.W_UV.contiguous()
+        copies = [(attention.W_UV, self.w_uv)]
         self.projections = {}
         modules = [attention.fused_qkv_a_proj, attention.q_b_proj, attention.o_proj]
         if attention.indexer is not None:
@@ -42,6 +43,8 @@ class Glm53DsaDecode:
                 stage = Fp8DecodeProjection(*params, uses_ue8m0_activation(module))
                 stage.prepare(PROJECTION_TOKENS)
                 self.projections[module] = stage
+                copies.extend(((params[0], stage.weight), (params[1], stage.scale)))
+        self.decode_weights = DecodeWeights(*copies)
 
     def _project(self, module, x):
         stage = self.projections.get(module)
