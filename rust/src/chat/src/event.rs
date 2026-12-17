@@ -216,6 +216,7 @@ pub enum ChatEvent {
     LogprobsDelta {
         logprobs: Option<DecodedLogprobs>,
         token_ids: Vec<u32>,
+        activation_scores: Option<WireNdArray>,
     },
     /// One assistant output block has ended.
     BlockEnd {

@@ -54,6 +54,7 @@ pub struct CollectedTextOutput {
     /// Listing of the request's auxiliary outputs in the object store, when
     /// the engine writes them there.
     pub aux_objects: Option<Vec<AuxObject>>,
+    pub activation_scores: Option<WireNdArray>,
 }
 
 #[allow(clippy::manual_async_fn, reason = "specify `Send` bound")]
@@ -69,6 +70,7 @@ impl<T: TextOutputStream> T {
             let mut prompt_token_id_logprobs = None;
             let mut prompt_token_ids: Arc<[u32]> = Arc::from([]);
             let mut collected: Option<CollectedTextOutput> = None;
+            let mut activation_scores = vllm_llm::AuxOutputRows::default();
 
             while let Some(event) = stream.next().await.transpose()? {
                 match event {
@@ -89,10 +91,14 @@ impl<T: TextOutputStream> T {
                                 token_ids: delta_token_ids,
                                 logprobs: mut delta_logprobs,
                                 sampling_mask: delta_sampling_mask,
+                                activation_scores: delta_activation_scores,
                                 ..
                             },
                         finished,
                     } => {
+                        if let Some(rows) = delta_activation_scores {
+                            activation_scores.append(rows.into());
+                        }
                         if let Some(c) = collected.as_mut() {
                             c.text.push_str(&decoded.text);
                             c.token_ids.extend(delta_token_ids);
@@ -124,6 +130,7 @@ impl<T: TextOutputStream> T {
                                 weight_versions: None,
                                 routed_experts: None,
                                 aux_objects: None,
+                                activation_scores: None,
                             })
                         };
 
@@ -140,6 +147,8 @@ impl<T: TextOutputStream> T {
                             collected.weight_versions = finished.weight_versions;
                             collected.routed_experts = finished.routed_experts.map(|rows| *rows);
                             collected.aux_objects = finished.aux_objects;
+                            collected.activation_scores =
+                                std::mem::take(&mut activation_scores).concat()?;
                             return Ok(collected);
                         }
                     }
@@ -208,6 +217,7 @@ mod tests {
                         ],
                     }),
                     sampling_mask: None,
+                    activation_scores: None,
                 },
                 finished: Some(Box::new(Finished {
                     usage: vllm_llm::TokenUsage {
@@ -304,6 +314,7 @@ mod tests {
                         ],
                     }),
                     sampling_mask: None,
+                    activation_scores: None,
                 },
                 finished: None,
             }),
@@ -341,6 +352,7 @@ mod tests {
                         ],
                     }),
                     sampling_mask: None,
+                    activation_scores: None,
                 },
                 finished: Some(Box::new(Finished {
                     usage: vllm_llm::TokenUsage {

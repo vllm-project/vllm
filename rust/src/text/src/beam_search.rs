@@ -406,6 +406,7 @@ pub fn validate_beam_search_request(
         logprob_token_ids,
         structured_outputs,
         routed_experts_prompt_start,
+        return_activation_scores,
         vllm_xargs,
     } = sampling_params;
 
@@ -466,6 +467,7 @@ pub fn validate_beam_search_request(
             "routed_experts_prompt_start",
             routed_experts_prompt_start.is_some(),
         ),
+        ("return_activation_scores", *return_activation_scores),
         (
             "vllm_xargs",
             vllm_xargs.as_ref().is_some_and(|args| !args.is_empty()),
@@ -727,6 +729,7 @@ impl TextLlm {
             weight_versions: Default::default(),
             routed_experts: Default::default(),
             aux_objects: None,
+            activation_scores: Default::default(),
             timestamps: Default::default(),
         };
         let decode_options = TextDecodeOptions {
@@ -1099,5 +1102,12 @@ mod tests {
             validate_beam_search_request(&request.sampling_params, &request.decode_options),
             Err(Error::UnsupportedWithBeamSearch { param: "stop" })
         ));
+
+        let mut request = TextRequest::for_test();
+        request.sampling_params.return_activation_scores = true;
+        let error = validate_beam_search_request(&request.sampling_params, &request.decode_options)
+            .unwrap_err();
+        expect!["`return_activation_scores` is not supported with beam search."]
+            .assert_eq(&error.to_string());
     }
 }

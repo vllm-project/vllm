@@ -86,6 +86,7 @@ pub struct CollectedGenerateOutput {
     /// Listing of the request's auxiliary outputs in the object store, from
     /// the terminal output.
     pub aux_objects: Option<Vec<AuxObject>>,
+    pub activation_scores: Option<WireNdArray>,
 }
 
 /// Prompt-scoped metadata emitted only once on the first [`GenerateOutput`] for
@@ -217,6 +218,7 @@ pub struct GenerateOutput {
     /// Listing of the request's auxiliary outputs in the object store, when
     /// the engine writes them there. Set on the terminal output only.
     pub aux_objects: Option<Vec<AuxObject>>,
+    pub activation_scores: AuxOutputRows,
     /// Snapshot of engine lifecycle timestamps after this output.
     ///
     /// Every output carries a snapshot because text decoding may finish the
@@ -279,6 +281,7 @@ impl GenerateOutput {
         self.weight_versions.append(next.weight_versions);
         self.routed_experts.append(next.routed_experts);
         self.aux_objects = next.aux_objects;
+        self.activation_scores.append(next.activation_scores);
         self.timestamps = next.timestamps;
     }
 }
@@ -312,6 +315,7 @@ impl GenerateOutput {
             weight_versions,
             routed_experts: AuxOutputRows::default(),
             aux_objects: None,
+            activation_scores: AuxOutputRows::default(),
             timestamps: RequestTimestamps::default(),
         }
     }
@@ -447,6 +451,7 @@ impl GenerateOutputStream {
             weight_versions,
             routed_experts: AuxOutputRows::from_engine(raw.routed_experts),
             aux_objects: raw.aux_objects,
+            activation_scores: AuxOutputRows::from_engine(raw.new_activation_scores),
             timestamps: self.request_metrics.timestamps(),
         };
 
@@ -511,11 +516,13 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
             let mut collected: Option<CollectedGenerateOutput> = None;
             let mut weight_versions = WeightVersions::default();
             let mut routed_experts = AuxOutputRows::default();
+            let mut activation_scores = AuxOutputRows::default();
 
             while let Some(output) = stream.next().await.transpose()? {
                 prompt_cache_usage.merge(output.prompt_cache_usage);
                 weight_versions.append(output.weight_versions);
                 routed_experts.append(output.routed_experts);
+                activation_scores.append(output.activation_scores);
                 let sampling_mask = output.sampling_mask;
                 if let Some(info) = output.prompt_info {
                     if prompt_token_ids.is_none() {
@@ -562,6 +569,7 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
                         weight_versions: None,
                         routed_experts: None,
                         aux_objects: None,
+                        activation_scores: None,
                     });
                 }
 
@@ -579,6 +587,7 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
                     collected.weight_versions = weight_versions.spans();
                     collected.routed_experts = routed_experts.concat()?;
                     collected.aux_objects = output.aux_objects;
+                    collected.activation_scores = activation_scores.concat()?;
                     if let Some(mask) = collected.sampling_mask.as_ref()
                         && mask.rows.len() != collected.token_ids.len()
                     {
