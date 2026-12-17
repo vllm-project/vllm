@@ -130,11 +130,8 @@ vllm serve <model> --dtype bfloat16 --data-parallel-size 2 \
 ```
 
 vLLM defaults to the low-latency (LL) algorithm with rank-major layout for
-both prefill and decode. Supported block FP8 models and deployments using
-dual batch overlap (DBO) default to LL with expert-major layout. On compatible
-GPUs, `--moe-backend auto` prefers FlashInfer TRT-LLM for block FP8 and for
-MXFP4 experts with BF16 `PaddedStandard` inputs. Use `--moe-backend` to
-select an expert backend explicitly.
+both prefill and decode. Use `--nccl-ep-config` to choose another algorithm
+or layout, and `--moe-backend` to select an expert backend explicitly.
 
 #### Prefill and decode
 

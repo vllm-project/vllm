@@ -128,15 +128,9 @@ class NcclEPAlgorithmLayout:
         )
 
 
-def get_default_nccl_ep_config(
-    *,
-    use_expert_major_for_ll: bool = False,
-) -> NcclEPAlgorithmLayout:
-    """Select the receive layout for the default LL algorithm."""
-    return NcclEPAlgorithmLayout(
-        algorithm="ll",
-        layout="expert_major" if use_expert_major_for_ll else "rank_major",
-    )
+def get_default_nccl_ep_config() -> NcclEPAlgorithmLayout:
+    """Return the default NCCL-EP algorithm and receive layout."""
+    return NcclEPAlgorithmLayout(algorithm="ll", layout="rank_major")
 
 
 def resolve_nccl_ep_config(

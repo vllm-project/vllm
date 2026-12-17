@@ -20,7 +20,6 @@ from vllm.config.nccl_ep import (
     Algorithm,
     Layout,
     NcclEPAlgorithmLayout,
-    get_default_nccl_ep_config,
 )
 from vllm.distributed import (
     destroy_model_parallel,
@@ -52,6 +51,9 @@ from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import (
 from vllm.model_executor.layers.fused_moe.experts.trtllm_fp8_moe import (
     TrtLlmFp8ExpertsModular,
 )
+from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
+    TrtLlmMxfp4Mxfp8ExpertsModular,
+)
 from vllm.model_executor.layers.fused_moe.modular_kernel import (
     FusedMoEActivationFormat,
     FusedMoEKernel,
@@ -59,6 +61,10 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import (
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     Fp8MoeBackend,
     select_fp8_moe_backend,
+)
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    Mxfp4MoeBackend,
+    select_deepseek_v4_mxfp4_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import select_mxfp8_moe_backend
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
@@ -84,7 +90,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.platforms import current_platform
-from vllm.utils.deep_gemm import is_deep_gemm_supported, mk_alignment_scope
+from vllm.utils.deep_gemm import is_deep_gemm_supported
 from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
 from vllm.utils.import_utils import has_nccl_ep
 from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
@@ -276,22 +282,16 @@ def _run_dispatch_combine(
             )
             assert adapter.activation_format == expected_format
             if check_deepgemm_stride:
-                with mk_alignment_scope(128):
-                    experts = BatchedDeepGemmExperts(
-                        moe_config, quant_config, capacity, pgi.world_size
-                    )
-                    if small_capacity is not None:
-                        with pytest.raises(
-                            ValueError, match="Use a single NCCL-EP Group"
-                        ):
-                            adapter.post_init_setup(experts)
-                        return
+                experts = BatchedDeepGemmExperts(
+                    moe_config, quant_config, capacity, pgi.world_size
+                )
+                if small_capacity is not None:
                     with pytest.raises(
-                        ValueError, match=r"stride \(64\).*BLOCK_M \(128\)"
+                        ValueError, match="Use a single NCCL-EP Group"
                     ):
                         adapter.post_init_setup(experts)
-                    with mk_alignment_scope(64):
-                        adapter.post_init_setup(experts)
+                    return
+                adapter.post_init_setup(experts)
             if adapter.activation_format.is_batched and small_capacity is None:
                 adapter.post_init_setup(
                     BatchedTritonExperts(
@@ -1026,18 +1026,18 @@ def test_nccl_ep_ll_capacity_buckets(layout):
 
 @multi_gpu_test(num_gpus=2)
 @pytest.mark.skipif(
-    not current_platform.is_device_capability_family(100)
+    not current_platform.is_cuda()
     or not has_nccl_ep()
     or not is_deep_gemm_supported(),
-    reason="Requires NCCL-EP and masked DeepGEMM on SM100",
+    reason="Requires NCCL-EP and masked DeepGEMM on CUDA",
 )
 @pytest.mark.parametrize(
     ("capacity", "small_capacity"),
-    [(32, None), (128, 64)],
-    ids=["single-runtime-tile", "two-aligned-groups"],
+    [(64, None), (128, 64)],
+    ids=["single-group", "two-groups"],
 )
 def test_nccl_ep_ll_em_fixed_stride(capacity, small_capacity):
-    """The chosen Group must match the expert output stride and runtime tile."""
+    """The chosen Group must match the batched expert output stride."""
     mode = NcclEPAlgorithmLayout(algorithm="ll", layout="expert_major")
     parallel_launch(
         2,
@@ -1156,13 +1156,17 @@ def _nccl_ep_fp8_config(num_experts, activation, *, batched):
         intermediate_size=1024,
         activation=activation,
     )
+    nccl_ep_config = NcclEPAlgorithmLayout(
+        algorithm="ll",
+        layout="expert_major" if batched else "rank_major",
+    )
     config.moe_parallel_config = replace(
         config.moe_parallel_config,
         use_ep=True,
         dp_size=2,
         ep_size=2,
         all2all_backend="nccl_ep",
-        nccl_ep_config=get_default_nccl_ep_config(use_expert_major_for_ll=batched),
+        nccl_ep_config=nccl_ep_config,
     )
     return config
 
@@ -1182,6 +1186,20 @@ def test_nccl_ep_trtllm_mxfp8():
 
 
 @pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability_family(100)
+    or not has_flashinfer_trtllm_fused_moe(),
+    reason="Requires FlashInfer TRTLLM fused MoE on SM100",
+)
+def test_nccl_ep_deepseek_v4_mxfp4_auto_prefers_mxfp8():
+    config = _nccl_ep_fp8_config(128, MoEActivation.SILU, batched=False)
+    selected, kernel = select_deepseek_v4_mxfp4_moe_backend(config)
+    assert selected == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8
+    assert kernel is TrtLlmMxfp4Mxfp8ExpertsModular
+
+
+@pytest.mark.usefixtures("default_vllm_config")
 def test_nccl_ep_fp8_auto_supports_large_swiglustep(monkeypatch):
     monkeypatch.delenv("VLLM_USE_DEEP_GEMM", raising=False)
     monkeypatch.delenv("VLLM_MOE_USE_DEEP_GEMM", raising=False)
@@ -1189,7 +1207,10 @@ def test_nccl_ep_fp8_auto_supports_large_swiglustep(monkeypatch):
         pytest.skip("Requires an installed DeepGEMM backend and supported GPU")
     # TRTLLM cannot run SwiGLUStep; Triton cannot align 1024 padded experts.
     config = _nccl_ep_fp8_config(1024, MoEActivation.SWIGLUSTEP, batched=False)
-    _, kernel = select_fp8_moe_backend(config, kFp8Static128BlockSym, kFp8Dynamic128Sym)
+    selected, kernel = select_fp8_moe_backend(
+        config, kFp8Static128BlockSym, kFp8Dynamic128Sym
+    )
+    assert selected == Fp8MoeBackend.DEEPGEMM
     assert kernel is not None
     supported, reason = kernel.is_supported_config(
         kernel,
@@ -1199,6 +1220,28 @@ def test_nccl_ep_fp8_auto_supports_large_swiglustep(monkeypatch):
         config.activation_format,
     )
     assert supported, reason
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.parametrize(
+    ("batched", "activation", "expected"),
+    [
+        (False, MoEActivation.SWIGLUSTEP, Fp8MoeBackend.DEEPGEMM),
+        (True, MoEActivation.SILU, Fp8MoeBackend.BATCHED_DEEPGEMM),
+    ],
+)
+def test_nccl_ep_fp8_auto_prefers_deep_gemm_over_triton(
+    monkeypatch, batched, activation, expected
+):
+    monkeypatch.delenv("VLLM_USE_DEEP_GEMM", raising=False)
+    monkeypatch.delenv("VLLM_MOE_USE_DEEP_GEMM", raising=False)
+    if not is_deep_gemm_supported():
+        pytest.skip("Requires an installed DeepGEMM backend and supported GPU")
+    config = _nccl_ep_fp8_config(128, activation, batched=batched)
+    selected, _ = select_fp8_moe_backend(
+        config, kFp8Static128BlockSym, kFp8Dynamic128Sym
+    )
+    assert selected == expected
 
 
 @pytest.mark.usefixtures("default_vllm_config")

@@ -26,10 +26,7 @@ from vllm.model_executor.layers.fused_moe.utils import (
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import MXFP8_BLOCK_SIZE
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.utils.deep_gemm import (
-    get_mk_alignment_for_contiguous_layout,
-    is_deep_gemm_e8m0_used,
-)
+from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
 from vllm.utils.torch_utils import aux_stream
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
@@ -332,10 +329,6 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def _validate_batched_output(
         self, fused_experts: mk.FusedMoEExpertsModular, capacity: int
     ) -> None:
-        from vllm.model_executor.layers.fused_moe.experts.batched_deep_gemm_moe import (
-            BatchedDeepGemmExperts,
-        )
-
         # Batched combine addresses each expert's output using this Group's stride.
         moe = fused_experts.moe_config
         _, _, output_shape = fused_experts.workspace_shapes(
@@ -354,16 +347,6 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 f"{output_shape}, but the NCCL-EP Group requires "
                 f"{capacity} rows per expert. Use a single NCCL-EP Group."
             )
-        if current_platform.is_device_capability_family(100) and isinstance(
-            fused_experts, BatchedDeepGemmExperts
-        ):
-            # SM100 masked GEMMs write full tiles into each expert's rows.
-            block_m = get_mk_alignment_for_contiguous_layout()[0]
-            if capacity % block_m:
-                raise ValueError(
-                    f"NCCL-EP LL/EM receive stride ({capacity}) must be a multiple "
-                    f"of BLOCK_M ({block_m}) for SM100 BatchedDeepGemmExperts."
-                )
 
     def _get_ubatch_handle_states(self) -> tuple[_HandleState, _HandleState | None]:
         ubatch_id = dbo_current_ubatch_id()

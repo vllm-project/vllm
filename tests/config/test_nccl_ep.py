@@ -19,16 +19,9 @@ def test_nccl_ep_defaults_to_static_rank_major():
         all2all_backend="nccl_ep",
     )
     mode = config.resolved_nccl_ep_config
-    assert mode is not None
+    assert mode == get_default_nccl_ep_config()
     assert (mode.algorithm, mode.layout) == ("ll", "rank_major")
     assert not mode.uses_batched_experts
-
-
-def test_nccl_ep_defaults_to_expert_major_when_required():
-    mode = get_default_nccl_ep_config(use_expert_major_for_ll=True)
-
-    assert (mode.algorithm, mode.layout) == ("ll", "expert_major")
-    assert mode.uses_batched_experts
 
 
 @pytest.mark.parametrize(
@@ -195,6 +188,23 @@ def test_engine_args_preserves_nccl_ep_dbo_decode_graph(tmp_path):
         },
     ).create_engine_config()
     assert config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+    mode = config.parallel_config.resolved_nccl_ep_config
+    assert mode is not None
+    assert (mode.algorithm, mode.layout) == ("ll", "rank_major")
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(89),
+    reason="Requires FP8-capable CUDA GPU",
+)
+def test_engine_args_defaults_nccl_ep_to_rank_major_for_fp8(mixtral_ep_args):
+    mixtral_ep_args.quantization = "fp8"
+    config = mixtral_ep_args.create_engine_config()
+
+    mode = config.parallel_config.resolved_nccl_ep_config
+    assert mode is not None
+    assert (mode.algorithm, mode.layout) == ("ll", "rank_major")
+    assert not mode.uses_batched_experts
 
 
 def test_draft_eplb_override_preserves_resolved_nccl_ep_capacities():
