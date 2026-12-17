@@ -60,6 +60,13 @@ steps:
         fi
         echo non-root invariants OK
       '
+    # Exercise nvcc's static runtime and device link without running on a GPU.
+    # Report failures during the first week on main before making this blocking.
+    - |
+      docker run --rm --user 2000:0 --entrypoint /bin/sh "$IMAGE_TAG" \
+        /vllm-workspace/tests/standalone_tests/cuda_device_link.sh ||
+        buildkite-agent annotate --style warning --context cuda-device-link \
+          "CUDA library check failed. Check the image smoke test log."
     retry:
       automatic:
         - exit_status: -1  # Agent was lost
