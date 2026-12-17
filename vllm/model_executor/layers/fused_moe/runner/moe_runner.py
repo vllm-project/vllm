@@ -1109,6 +1109,15 @@ class MoERunner(MoERunnerInterface):
     #
 
     @property
+    def eplb_tile_m_hint(self) -> int | None:
+        kernel = self._quant_method.moe_kernel
+        return kernel.fused_experts.eplb_tile_m_hint if kernel is not None else None
+
+    @property
+    def is_sequence_parallel(self) -> bool:
+        return self.moe_config.is_sequence_parallel
+
+    @property
     def eplb_state(self) -> EplbLayerState | None:
         return self.router.eplb_state
 

@@ -21,7 +21,7 @@ import torch.nn as nn
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
-from vllm.distributed import get_ep_group
+from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
@@ -1106,6 +1106,17 @@ class DeepGemmMegaMoEExperts(nn.Module):
         if self.weight_format.uses_nvfp4_api:
             return deep_gemm.get_block_m_for_nvfp4_mega_moe(*args)
         return deep_gemm.get_block_m_for_mega_moe(*args, self.weight_format.mma_type)
+
+    @property
+    def eplb_tile_m_hint(self) -> int:
+        # Estimate for small batches (up to 10 expected tokens per expert).
+        # The exact tile depends on the batch and querying it allocates a buffer.
+        return 16
+
+    @property
+    def is_sequence_parallel(self) -> bool:
+        # MegaMoE dispatches distinct token shards across TP ranks.
+        return get_tensor_model_parallel_world_size() > 1
 
     def set_eplb_state(
         self,

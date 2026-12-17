@@ -445,6 +445,14 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             f"{num_tokens} tokens exceeds MegaMoE capacity {self.max_num_tokens}"
         )
 
+    @property
+    def eplb_tile_m_hint(self) -> int | None:
+        return None
+
+    @property
+    def is_sequence_parallel(self) -> bool:
+        return False
+
     def set_eplb_state(
         self,
         moe_layer_idx: int,
