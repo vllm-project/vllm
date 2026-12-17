@@ -346,7 +346,8 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
             log_stats_line!("{msg}");
         }
 
-        // TODO: Decide on best way to surface CUDAGraph interval samples.
+        // `--cudagraph-metrics` summaries are not logged here; the vllm:cudagraph_*
+        // Prometheus metrics carry the same steps.
 
         if let Some(mfu_stats) = mfu_log_stats {
             log_stats_line!(
@@ -691,7 +692,6 @@ mod tests {
         let raw_log_stats = SchedulerLogStatsInterval {
             spec_draft_tokens_per_pos: vec![4, 4, 2],
             spec_accepted_tokens_per_pos: vec![4, 2, 1],
-            ..Default::default()
         };
         let prev = CounterSnapshot {
             spec_decode_num_drafts: 10,
