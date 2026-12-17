@@ -111,6 +111,37 @@ def test_kimi_k31_defaults_kv_cache_to_its_sparse_backend(
 
 
 @pytest.mark.parametrize(
+    ("shardq", "dcp", "allowed"),
+    [
+        (True, 8, True),
+        (False, 8, True),
+        # Per-tensor FP8 KV alone also runs at DCP1, e.g. a PP prefill whose KV
+        # a DCP8 ShardQ decode receives.
+        (False, 1, True),
+        (True, 1, False),
+        (False, 4, False),
+    ],
+)
+def test_rocm_fp8_mla_kv_dcp_sizes(monkeypatch, shardq, dcp, allowed):
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setenv("VLLM_ROCM_MLA_FP8_KV", "1")
+    monkeypatch.setenv("VLLM_ROCM_DCP_SHARDQ", str(int(shardq)))
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=K31_TEXT_CONFIG),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        attention_config=SimpleNamespace(backend=None),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+        speculative_config=None,
+    )
+    if not allowed:
+        with pytest.raises(ValueError, match="requires DCP8"):
+            KimiK3ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+        return
+    KimiK3ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+    assert vllm_config.cache_config.cache_dtype == "fp8_e4m3"
+
+
+@pytest.mark.parametrize(
     ("block_size", "draft_kv_heads", "draft_block_size"),
     [
         # Attention TP1 (DP): 16 KV heads need 4096 B/token, over the MLA
