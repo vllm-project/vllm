@@ -620,7 +620,10 @@ steps:
   num_devices: 1
   source_file_dependencies:
   - cmake/external_projects/flashmla.cmake
+  - cmake/q8_sparse_mla.cmake
+  - csrc/attention/mla/q8_sparse_mla/
   - vllm/v1/attention/ops/flashmla.py
+  - vllm/v1/attention/ops/mla_q8_prefill.py
   - vllm/v1/attention/backends/mla/flashmla.py
   - vllm/v1/attention/backends/mla/flashmla_sparse.py
   - vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm90.py

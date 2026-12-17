@@ -195,6 +195,76 @@ def test_sparse_flashmla_decode_matches_cache_writer_scales():
     )
 
 
+def test_q8_prefill_keeps_per_query_topk_and_masks_holes():
+    """Requantize real cache rows and attend across a hole spanning a tile."""
+    from tests.kernels.utils import opcheck
+    from vllm import _custom_ops as ops
+    from vllm.platforms import current_platform
+    from vllm.v1.attention.ops.mla_q8_prefill import (
+        Q8PrefillChunk,
+        cast_q_after_exchange,
+        load_q8_sparse_kernel,
+        prepare_q8_chunk,
+        q8_workspace_specs,
+    )
+
+    if not current_platform.is_cuda() or not current_platform.is_device_capability(90):
+        pytest.skip("Q8KV8 requires SM90")
+    load_q8_sparse_kernel()
+    with torch.device("cuda"):
+        cache = torch.zeros((2, 64, 656), dtype=torch.uint8)
+        values = torch.tensor([1, 3, 5], dtype=torch.bfloat16)
+        ops.concat_and_cache_mla(
+            values[:, None].expand(-1, 512).contiguous(),
+            torch.full((3, 64), 0.5, dtype=torch.bfloat16),
+            cache,
+            torch.tensor([64, 65, 0]),
+            "fp8_ds_mla",
+            torch.ones(1),
+        )
+        chunk = Q8PrefillChunk(
+            tokens_slice=slice(0, 3),
+            req_start=2,
+            block_table=torch.tensor([[1], [0]], dtype=torch.int32),
+            workspace_starts=torch.tensor([0, 2, 3], dtype=torch.int32),
+            num_kv_tokens=3,
+        )
+        logical = torch.full((3, 256), -1, dtype=torch.int32)
+        logical[:2, 0] = 0
+        logical[0, 128] = 1
+        logical[1, 1] = 1  # Outside this request's context.
+        q = torch.zeros((3, 64, 576), dtype=torch.bfloat16)
+        q[..., -1] = 1.125
+        q8, kv8, indices, lengths, out, maxima, lse, scale = [
+            torch.empty(shape, dtype=dtype)
+            for shape, dtype in q8_workspace_specs(3, 3, 256)
+        ]
+        kv8.view(torch.uint8).fill_(1)
+        cast_q_after_exchange(q, q8, scale)
+        prepare_q8_chunk(
+            cache,
+            logical,
+            torch.tensor([2, 3, 3], dtype=torch.int32),
+            chunk,
+            64,
+            kv8,
+            indices,
+            lengths,
+        )
+        assert lengths.tolist() == [129, 1, 1]
+        assert not kv8[3:].view(torch.uint8).any()
+        op = torch.ops._vllm_q8_sparse.prefill.default
+        args = (q8, kv8, indices, scale, scale, lengths, 1.0, out, maxima, lse)
+        opcheck(op, args)
+        op(*args)
+        # Equal RoPE scores give the mean of both selected values in row zero.
+        expected = torch.tensor([2, 5, 0], dtype=torch.bfloat16)
+        assert torch.equal(out, expected[:, None, None].expand_as(out))
+        torch.testing.assert_close(maxima[:2], torch.full((2, 64), 0.5625))
+        assert torch.isneginf(maxima[2]).all()
+        assert torch.isposinf(lse[2]).all()
+
+
 @pytest.mark.parametrize("h_q", [64, 128])
 def test_sparse_flashmla_prefill_smoke(h_q: int):
     import vllm.v1.attention.ops.flashmla as fm

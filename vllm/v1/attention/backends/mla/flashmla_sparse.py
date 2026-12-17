@@ -54,6 +54,14 @@ from vllm.v1.attention.ops.flashmla import (
     flash_mla_with_kvcache,
     get_mla_metadata,
 )
+from vllm.v1.attention.ops.mla_q8_prefill import (
+    Q8PrefillChunk,
+    build_q8_prefill_plan,
+    cast_q_after_exchange,
+    load_q8_sparse_kernel,
+    prepare_q8_chunk,
+    q8_workspace_specs,
+)
 from vllm.v1.attention.ops.shardq import shardq_rank_tokens
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -357,6 +365,9 @@ class FlashMLASparseMetadata(SparseMLACommonMetadata):
 
     fp8_extra_metadata: FP8SeparatePrefillDecode | FP8KernelMetadata | None = None
     fp8_use_mixed_batch: bool = False
+    # Present only on the post-exchange target-prefill metadata. The plan is
+    # built once per step and reused by every layer sharing this metadata.
+    q8_prefill_chunks: list[Q8PrefillChunk] | None = None
 
 
 def get_prefill_workspace_size(vllm_config: VllmConfig) -> int:
@@ -453,6 +464,9 @@ class FlashMLASparseMetadataBuilder(
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         cache_config = vllm_config.cache_config
         parallel_config = vllm_config.parallel_config
+        self.use_q8_prefill = (
+            vllm_config.attention_config.dsa_prefill_backend == "flashmla_sparse_q8"
+        )
 
         num_q_heads = self.model_config.get_num_attention_heads(parallel_config)
         if current_platform.is_device_capability_family(100):
@@ -776,6 +790,41 @@ class FlashMLASparseMetadataBuilder(
             is_shardq_local=True,
         )
 
+    def _build_q8_prefill_chunks(
+        self,
+        common: CommonAttentionMetadata,
+        metadata: FlashMLASparseMetadata,
+    ) -> list[Q8PrefillChunk]:
+        assert metadata.shardq is not None
+        shardq = metadata.shardq
+        local_ids = shardq.local_token_ids_cpu
+        assert local_ids is not None and not shardq.sequence_parallel
+        num_reqs = common.num_reqs
+        seq_lens = common.seq_lens_cpu_upper_bound
+        assert seq_lens is not None
+        plan = build_q8_prefill_plan(
+            common.query_start_loc_cpu[: num_reqs + 1].numpy(),
+            seq_lens[:num_reqs].numpy(),
+            shardq.num_decode_tokens,
+            local_ids,
+            get_prefill_workspace_size(self.vllm_config),
+        )
+        assert plan and plan[-1][3] == len(local_ids), (
+            "Q8 prefill plan must match the actual Shard-Q exchange"
+        )
+        return [
+            Q8PrefillChunk(
+                tokens_slice=slice(token_start, token_end),
+                req_start=req_start,
+                block_table=common.block_table_tensor[req_start:req_end],
+                workspace_starts=async_tensor_h2d(
+                    np.asarray(starts, dtype=np.int32), device=self.device
+                ),
+                num_kv_tokens=starts[-1],
+            )
+            for req_start, req_end, token_start, token_end, starts in plan
+        ]
+
     def build(
         self,
         common_prefix_len: int,
@@ -805,6 +854,10 @@ class FlashMLASparseMetadataBuilder(
                     common_attn_metadata, metadata
                 )
             )
+            if self.use_q8_prefill:
+                shardq_metadata.q8_prefill_chunks = self._build_q8_prefill_chunks(
+                    common_attn_metadata, metadata
+                )
 
         return metadata
 
@@ -847,6 +900,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         # MLA Specific Arguments
         topk_indices_buffer: torch.Tensor | None = None,
         indexer: "Indexer | None" = None,
+        use_q8_prefill: bool = False,
         **mla_args,
     ) -> None:
         super().__init__(
@@ -891,6 +945,33 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
 
         vllm_config = get_current_vllm_config()
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        self.use_q8_prefill = use_q8_prefill
+        if use_q8_prefill:
+            parallel = vllm_config.parallel_config
+            if not (
+                current_platform.is_device_capability(90)
+                and vllm_config.model_config.dtype == torch.bfloat16
+                and parallel.data_parallel_size == 1
+                and parallel.tensor_parallel_size == 8
+                and parallel.prefill_context_parallel_size == 1
+                and parallel.decode_context_parallel_size == 1
+                and self.use_shardq
+                and kv_cache_dtype == "fp8_ds_mla"
+                and num_heads == 8
+                and self.kv_lora_rank == 512
+                and self.qk_rope_head_dim == 64
+                and self.topk_indices_buffer is not None
+            ):
+                raise ValueError(
+                    "flashmla_sparse_q8 requires SM90, BF16, DP1/TP8/PCP1/DCP1, "
+                    "active Shard-Q, fp8_ds_mla and 64-head MLA with "
+                    "512 latent and 64 RoPE dimensions"
+                )
+            self.q8_topk = self.topk_indices_buffer.shape[1]
+            if self.q8_topk <= 0 or self.q8_topk % 128:
+                raise ValueError("flashmla_sparse_q8 requires top-k divisible by 128")
+            load_q8_sparse_kernel()
+
         q_concat_heads = num_heads
         if not is_quantized_kv_cache(kv_cache_dtype):
             q_concat_heads = (
@@ -976,13 +1057,22 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             if self.use_shardq:
                 # A ShardQ call attends this rank's token slice with all heads.
                 tp_size = vllm_config.parallel_config.tensor_parallel_size
-                self.mixed_batch_profile_bytes = max(
-                    self.mixed_batch_profile_bytes,
-                    self._mixed_batch_peak_bytes(
-                        shardq_rank_tokens(vllm_config, max_tokens),
-                        num_heads * tp_size,
-                    ),
-                )
+                if use_q8_prefill:
+                    self.q8_max_queries = shardq_rank_tokens(vllm_config, max_tokens)
+                    self.q8_max_kv_tokens = get_prefill_workspace_size(vllm_config)
+                    current_workspace_manager().get_simultaneous(
+                        *q8_workspace_specs(
+                            self.q8_max_queries, self.q8_max_kv_tokens, self.q8_topk
+                        )
+                    )
+                else:
+                    self.mixed_batch_profile_bytes = max(
+                        self.mixed_batch_profile_bytes,
+                        self._mixed_batch_peak_bytes(
+                            shardq_rank_tokens(vllm_config, max_tokens),
+                            num_heads * tp_size,
+                        ),
+                    )
 
     def _mixed_batch_peak_bytes(self, num_tokens: int, num_heads: int) -> int:
         heads = self._compute_fp8_decode_padded_heads(num_heads)
@@ -1692,6 +1782,78 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         lse = lse[:, :actual_num_heads]
         return output, lse
 
+    def _forward_q8_prefill(
+        self,
+        q: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: FlashMLASparseMetadata,
+    ) -> tuple[torch.Tensor, None]:
+        """Run Q8KV8 on this rank's complete BF16 target-prefill queries."""
+        chunks = attn_metadata.q8_prefill_chunks
+        if (
+            q.ndim != 3
+            or q.shape[1:] != (64, 576)
+            or q.dtype != torch.bfloat16
+            or not q.is_contiguous()
+            or attn_metadata.num_decode_tokens != 0
+            or not chunks
+        ):
+            raise ValueError("Q8KV8 requires post-exchange target-prefill metadata/Q")
+        num_queries = q.shape[0]
+        if (
+            num_queries <= 0
+            or num_queries > self.q8_max_queries
+            or chunks[-1].tokens_slice.stop != num_queries
+            or attn_metadata.req_id_per_token.shape[0] != num_queries
+        ):
+            raise ValueError("Q8KV8 local query rows disagree with the Shard-Q plan")
+        assert self.topk_indices_buffer is not None
+        start = attn_metadata.topk_start
+        logical_topk = self.topk_indices_buffer[start : start + num_queries]
+        if logical_topk.shape != (num_queries, self.q8_topk):
+            raise ValueError("Q8KV8 compact top-k buffer does not match exchanged Q")
+        max_kv = max(chunk.num_kv_tokens for chunk in chunks)
+        if max_kv > self.q8_max_kv_tokens:
+            raise ValueError("Q8KV8 context exceeds the reserved workspace")
+        q_fp8, kv_fp8, indices, lengths, out, max_logits, lse, identity = (
+            current_workspace_manager().get_simultaneous(
+                *q8_workspace_specs(num_queries, max_kv, self.q8_topk)
+            )
+        )
+        # The exchange, top-k buffer and mixed-batch decode output all live
+        # outside the shared workspace. unshard_out consumes out immediately.
+        cast_q_after_exchange(q, q_fp8, identity)
+        for chunk in chunks:
+            rows = chunk.tokens_slice
+            kv = kv_fp8[: chunk.num_kv_tokens + self.q8_topk]
+            prepare_q8_chunk(
+                kv_c_and_k_pe_cache,
+                logical_topk[rows],
+                attn_metadata.req_id_per_token[rows],
+                chunk,
+                attn_metadata.block_size,
+                kv,
+                indices[rows],
+                lengths[rows],
+            )
+            torch.ops._vllm_q8_sparse.prefill(
+                q_fp8[rows],
+                kv,
+                indices[rows],
+                identity,
+                identity,
+                lengths[rows],
+                self.softmax_scale,
+                out[rows],
+                max_logits[rows],
+                lse[rows],
+            )
+        logger.info_once(
+            "Q8KV8_PREFILL_EXEC scope=post_exchange_target_prefill_only "
+            "heads=64 dim=576 topk_length=always_on q_scale=1 kv_scale=1"
+        )
+        return out, None
+
     def forward_mqa(
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -1699,6 +1861,17 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         attn_metadata: FlashMLASparseMetadata,
         layer: AttentionLayer,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # Both generic MLA and DeepseekV32Attention pass the rank-local metadata
+        # only after shard_q. Decode prefixes use the original batch metadata.
+        if (
+            self.use_q8_prefill
+            and attn_metadata.q8_prefill_chunks is not None
+            and getattr(layer, "use_shardq", False)
+            and not getattr(layer, "is_draft_layer", False)
+        ):
+            assert isinstance(q, torch.Tensor)
+            return self._forward_q8_prefill(q, kv_c_and_k_pe_cache, attn_metadata)
+
         # NOTE(lucas): for the sparse FlashMLA kernels the kernels want to use
         # MQA 576/512 approach for both prefill and decode
 

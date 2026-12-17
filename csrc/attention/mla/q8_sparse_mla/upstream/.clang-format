@@ -1,0 +1,3 @@
+# Preserve the pinned upstream sources and their recorded checksums.
+DisableFormat: true
+SortIncludes: Never

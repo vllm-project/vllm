@@ -1491,6 +1491,7 @@ if (VLLM_GPU_LANG STREQUAL "CUDA")
     include(cmake/external_projects/deepselect.cmake)
     include(cmake/external_projects/fmha_sm100.cmake)
     include(cmake/external_projects/flashmla.cmake)
+    include(cmake/q8_sparse_mla.cmake)
     include(cmake/external_projects/flashkda.cmake)
     include(cmake/external_projects/tml_fa4.cmake)
 

@@ -560,12 +560,21 @@ steps:
   - vllm/v1/engine/llm_engine.py
   - vllm/v1/executor/uniproc_executor.py
   - vllm/v1/worker/gpu_worker.py
+  - cmake/q8_sparse_mla.cmake
+  - csrc/attention/mla/q8_sparse_mla/
+  - vllm/models/deepseek_v32/attention.py
+  - vllm/model_executor/layers/attention/mla_attention.py
+  - vllm/v1/attention/backends/mla/flashmla_sparse.py
+  - vllm/v1/attention/ops/mla_q8_prefill.py
+  - vllm/v1/attention/ops/shardq.py
+  - tests/models/deepseek_v32/test_shardq_sequence_parallel.py
 
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
   # test with torchrun tp=2 and dp=4 with ep
   - torchrun --nproc-per-node=8 examples/features/torchrun/torchrun_dp_example_offline.py --tp-size=2 --pp-size=1 --dp-size=4 --enable-ep
+  - pytest -v -s tests/models/deepseek_v32/test_shardq_sequence_parallel.py -k q8_prefill
   mirror:
     amd:
       automatic_shard: true

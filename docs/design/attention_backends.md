@@ -241,6 +241,49 @@ hardware and configuration.
 > v_head_dim=256) TRT-LLM Ragged is tried before FlashAttention. On other
 > GPUs, only FlashAttention is considered.
 
+### Shard-Q Q8KV8 Sparse Prefill
+
+`--dsa-prefill-backend flashmla_sparse_q8` enables Q8KV8 for eligible target
+prefills on eight SM90 GPUs. It uses a sparse MLA kernel adapted from SGLang.
+Build vLLM from source with SM90 enabled and CUDA 12.9 or newer to include
+`vllm._q8_sparse_mla`. An upstream precompiled wheel may lack this extension.
+
+Use the FlashMLA sparse backend, a BF16 model with 64 query heads, 512 latent
+dimensions, 64 RoPE dimensions, and an index top-k divisible by 128. Q8KV8
+requires TP8, DP1, PCP1, DCP1 and the default Shard-Q mode. It is incompatible
+with HiSparse and `sparse_mla_shard_q_mode=fuse_sp`, which can include decode
+tokens in the sequence shards and skip the query exchange.
+
+```bash
+vllm serve "$MODEL_PATH" \
+  --dtype bfloat16 \
+  --tensor-parallel-size 8 \
+  --prefill-context-parallel-size 1 \
+  --decode-context-parallel-size 1 \
+  --attention-backend FLASHMLA_SPARSE \
+  --kv-cache-dtype fp8_ds_mla \
+  --attention-config '{"sparse_mla_shard_q":true}' \
+  --dsa-prefill-backend flashmla_sparse_q8
+```
+
+The Shard-Q exchange assembles all 64 heads for each query in BF16. The
+prefill path casts Q to FP8 and requantizes each chunk's context into temporary
+FP8 storage. Both use E4M3 with scale 1. The persistent `fp8_ds_mla` cache
+keeps its original 656-byte rows. Each query retains its own top-k indices.
+Decode, MTP verification and MTP draft layers keep their existing paths.
+
+To verify activation, send an uncached prompt long enough for a step to
+include at least `sparse_mla_shard_q_min_tokens` prefill tokens (default 1024)
+and a context longer than the model's index top-k. The first Q8 launch logs
+`Q8KV8_PREFILL_EXEC scope=post_exchange_target_prefill_only`. Short steps
+continue to use the standard attention path.
+
+You can also set `--attention-config.dsa_prefill_backend`. Supplying both
+forms raises an error. To restore the baseline, omit the option and
+restart the engine. Compare accuracy and end-to-end
+latency with the same sampling and prefix-cache settings, including the
+cost of the Q cast and KV preparation.
+
 ### Decode Backends
 
 MLA decode backends are selected using the standard

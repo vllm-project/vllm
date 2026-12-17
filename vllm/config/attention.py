@@ -11,6 +11,7 @@ from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 IndexerKVDType = Literal["auto", "bf16", "fp8", "mxfp4", "nvfp4"]
+DSAPrefillBackend = Literal["flashmla_sparse_q8"]
 MiniMaxM3MSADecodeBackend = Literal["triton", "cutlass"]
 
 
@@ -201,6 +202,13 @@ class AttentionConfig:
     attention work to amortize the all-to-all exchanges. None skips the check.
     Defaults to 4096 on ROCm and None elsewhere."""
 
+    dsa_prefill_backend: DSAPrefillBackend | None = None
+    """Sparse MLA prefill implementation. `flashmla_sparse_q8` opts into
+    SM90 Q8KV8 attention for target prefill after a TP8 Shard-Q exchange.
+    Requires FLASHMLA_SPARSE, fp8_ds_mla, DP1/PCP1/DCP1, 64 Q heads and
+    the default Shard-Q mode. Leave unset to retain normal dispatch.
+    Decode and MTP verification retain their existing attention paths."""
+
     minimax_m3_indexer_cp: bool = False
     """MiniMax M3 on ROCm with tensor_parallel_size > 1: score the sparse
     indexer context-parallel at decode. Each rank reads 1/TP of the index
@@ -258,6 +266,16 @@ class AttentionConfig:
     for encoder-only attention."""
 
     def __post_init__(self) -> None:
+        if self.dsa_prefill_backend == "flashmla_sparse_q8" and (
+            not self.sparse_mla_shard_q
+            or self.sparse_mla_shard_q_mode != "default"
+            or self.hisparse_config is not None
+        ):
+            raise ValueError(
+                "flashmla_sparse_q8 requires sparse_mla_shard_q=True, "
+                "sparse_mla_shard_q_mode='default' and hisparse_config=None"
+            )
+
         msa_aliases: dict[AttentionBackendEnum, MiniMaxM3MSADecodeBackend] = {
             AttentionBackendEnum.CUTLASS_MSA: "cutlass",
             AttentionBackendEnum.TRITON_MSA: "triton",
