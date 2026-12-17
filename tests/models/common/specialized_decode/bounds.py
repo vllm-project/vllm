@@ -7,16 +7,16 @@ arithmetic each helper performs, not measured from the kernel they check.
 They are shared so that every model's tests are bounded the same way.
 The one exception is `_FP8_BLOCK_PRECISION`, an empirical envelope.
 
-Two things carry a bound through a formula. `RoundingModel` takes the
-gradient of an elementwise formula by autograd, and is the shorter way to
-write a primitive. `Bounded` and the propagators under it carry
-`(exact value, bound)` forward one operation at a time, with a closed form
-for each reduction, and is the way to write a whole decode: the autograd
-route differentiates `result.sum()`, which is only the per-element
-derivative when the Jacobian is diagonal, and materializing a Jacobian for
-a 640-key softmax is not affordable.
+Two things carry a bound through a formula. `RoundingModel` differentiates
+an elementwise formula by autograd: the shorter way to write a primitive.
+`Bounded` and its propagators carry `(exact value, bound)` forward one
+operation at a time with a closed form for each reduction: the way to write
+a whole decode. Autograd cannot do the second job, because it
+differentiates `result.sum()`, which equals the per-element derivative only
+for a diagonal Jacobian, and a 640-key softmax's Jacobian is too large to
+materialize.
 
-What the result means, stated plainly so nobody reads more into it:
+What the result does and does not mean:
 
 - It is a **first-order** bound. Second-order products of two error terms
   are dropped, here as in `RoundingModel`.

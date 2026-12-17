@@ -15,14 +15,14 @@ the float64 reference and the error bound together, from one expression, so
 there is no second place for them to disagree about what the kernel
 computes. This file turns that into tests, identically for every model.
 
-What the declaration is and is not. It is checked by this suite passing and
-failing: a declaration that understates the kernel's arithmetic produces a
-bound the kernel exceeds, and the test says so. It is not checked against
-the kernel's source, so a declaration that *over*states the arithmetic buys
-slack silently. `test_the_declared_bound_can_tell_the_answer_from_a_wrong_one`
-is the backstop: a bound that admits the all-zero output fails, whatever it
-was derived from. Read `bounds`'s module docstring for what the number
-means and where it is empirical.
+The declaration is only checked in one direction. Understating the kernel's
+arithmetic produces a bound the kernel exceeds, and the test says so.
+Overstating it buys slack that nothing here compares against the kernel's
+source to catch, so
+`test_the_declared_bound_can_tell_the_answer_from_a_wrong_one` is the
+backstop: a bound that admits the all-zero output fails, whatever it was
+derived from. See `bounds` for what the number means and where it is
+empirical.
 
 Routing is deliberately not covered by a tolerance. One flipped expert out
 of a top-6-of-384 moves a DeepSeek-V4.1 token's output by around 0.17,
@@ -143,7 +143,7 @@ class DecodeSpec(Protocol):
     """What a model supplies to be held to `DecodeNumerics`.
 
     Everything here is about the model's own decode. Nothing here is a
-    tolerance, and a spec that grows one has lost the argument."""
+    tolerance: the bound is derived, never tuned."""
 
     widths: tuple[int, ...]
     """The token counts the kernel merges to, its own `MERGE_WIDTHS`."""
@@ -155,21 +155,17 @@ class DecodeSpec(Protocol):
     """The fraction of rows that may route differently *and* be excused as a
     near-tie, asserted.
 
-    0.0 is the default a spec should want. A spec that raises it is saying
-    its router produces near-ties at that rate, and owes the reason beside
-    the number: this is the one place in the contract where a reviewer has
-    to take something on trust, so it is kept to one scalar in one file.
-
-    A row whose scores are a near-tie but whose experts match the reference
-    costs nothing here: it is reported, not charged."""
+    Raising it above 0.0 claims the router really does produce near-ties at
+    that rate, which is the one thing in this contract a reviewer has to
+    take on trust, so it is kept to one scalar. A near-tie whose experts
+    match the reference is reported but not charged against the cap."""
 
     max_excused: float
     """The fraction of elements the vLLM path may excuse, asserted.
 
-    Same bargain as `max_undetermined`: the excusal is still allowed, but it
-    is counted and capped rather than applied silently. 0.0 is the default,
-    which means a spec supplying `vllm()` gets a second opinion in the
-    report and no leniency at all until it declares otherwise."""
+    Like `max_undetermined`, the excusal is allowed but counted rather than
+    applied silently. At the 0.0 default a spec supplying `vllm()` gets the
+    second opinion in the report and no leniency until it raises this."""
 
     def build(self, width: int, seed: int) -> Any:
         """Weights and activations for a decode of `width` tokens."""
@@ -219,7 +215,13 @@ def _table(rows: list[tuple]) -> str:
 
 
 class DecodeNumerics:
-    """The T2 suite. Subclass it and override `spec`."""
+    """The T2 suite. Subclass it and override `spec`.
+
+    Each width is built with `seed=width`, so a run is one draw per width
+    rather than a search. That is deliberate: a bound that only holds for
+    some inputs is a wrong bound, and what establishes these bounds bite is
+    the mutation suite in `test_specialized_decode_numerics.py`, not a
+    larger sample here."""
 
     @pytest.fixture
     def spec(self) -> DecodeSpec:
@@ -232,9 +234,8 @@ class DecodeNumerics:
         vLLM's path, where the spec supplies one, may only excuse an element
         on which it is itself further from the reference. It is a second
         implementation, so it cannot be the thing that fails the kernel.
-        That excusal is capped by `max_excused` and reported either way: an
-        exclusion nobody counts is how a suite turns green without turning
-        correct."""
+        That excusal is capped by `max_excused` and reported either way, so
+        it cannot grow unnoticed."""
         rows: list[tuple] = []
         failures: list[str] = []
         for width in sweep_widths(spec.widths, spec.max_width):
@@ -282,12 +283,12 @@ class DecodeNumerics:
         self, spec: DecodeSpec
     ):
         """A bound wide enough to admit the all-zero output has decided
-        nothing, and a suite built on one is theatre.
+        nothing.
 
-        This is the check that a worst-case forward bound over a deep
-        unemulated reduction fails: at K=5120 such a bound is 2.85 relative,
-        where the all-zero output is 1. It is asserted in norm, with no
-        constant to tune: `||bound||` against `||reference||`."""
+        This is the check a worst-case forward bound over a deep unemulated
+        reduction fails: at K=5120 such a bound is 2.85 relative, where the
+        all-zero output is 1. Asserted in norm, with no constant to tune:
+        `||bound||` against `||reference||`."""
         for width in sweep_widths(spec.widths, spec.max_width):
             declared = spec.declare(spec.build(width, seed=width))
             bound = declared.error.norm().item()
@@ -305,8 +306,7 @@ class DecodeNumerics:
 
         A row is excused only where the declared score bound says the k-th
         and (k+1)-th experts were not separable, and the excused fraction is
-        asserted against the spec's own declared cap. Excluding rows without
-        counting them is how a suite turns green without turning correct."""
+        asserted against the spec's own `max_undetermined`."""
         for width in sweep_widths(spec.widths, spec.max_width):
             inputs = spec.build(width, seed=width)
             routing = spec.route(inputs)
