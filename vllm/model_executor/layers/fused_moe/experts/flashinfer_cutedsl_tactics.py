@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tactics and warm-up of ML5's CuTe-DSL routed experts.
+"""Tactics and warm-up of FlashInfer's CuTe-DSL MoE experts.
 
 Calls `flashinfer.fused_moe.cute_dsl_fused_moe`, whose tactic is picked per
 token count in one of three ways:
@@ -8,8 +8,8 @@ token count in one of three ways:
 - `--kernel-config.enable_flashinfer_autotune` on: FlashInfer's autotuner
   (`tactic=None`). The warm-up tunes every bucket a path serves, or loads this
   rank's picks from a file under the FlashInfer autotune cache.
-- Off (ML5's default): the checked-in table in `cute_dsl_moe_configs/` for the
-  problem shape and GPU. A call takes the smallest bucket holding its token
+- Off: the checked-in table in `flashinfer_cutedsl_configs/` for the problem
+  shape and GPU. A call takes the smallest bucket holding its token
   count, or the largest.
 - Off, with no table for the shape: FlashInfer's default tactic (`-1`).
 
@@ -27,6 +27,7 @@ from collections.abc import Callable, Generator, Iterable
 from pathlib import Path
 from typing import Any
 
+import regex as re
 import torch
 
 from vllm.config import get_current_vllm_config_or_none
@@ -39,7 +40,7 @@ from vllm.utils.platform_utils import get_device_name_as_file_name
 
 logger = init_logger(__name__)
 
-CONFIGS_DIR = Path(__file__).with_name("cute_dsl_moe_configs")
+CONFIGS_DIR = Path(__file__).with_name("flashinfer_cutedsl_configs")
 
 # FlashInfer's default swap-AB tactic, which its autotuner runs on a cache miss.
 DEFAULT_TACTIC = -1
@@ -48,7 +49,7 @@ DEFAULT_TACTIC = -1
 _WARMED: set[tuple] = set()
 
 _CLC_OVERRIDE: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
-    "cute_dsl_moe_clc_override", default=None
+    "flashinfer_cutedsl_clc_override", default=None
 )
 
 
@@ -58,13 +59,19 @@ def autotune_enabled() -> bool:
     return config is not None and bool(config.kernel_config.enable_flashinfer_autotune)
 
 
+def tuned_device_name() -> str:
+    """The GPU name in tuned config files, which Grace and board variants share:
+    `NVIDIA_B300` for `NVIDIA_GB300` and `NVIDIA_B300_SXM6_AC`."""
+    name = get_device_name_as_file_name()
+    return re.sub(r"^NVIDIA_G?(B[23]00)(_.*)?$", r"NVIDIA_\1", name)
+
+
 def tactics_file_name(
     quant_mode: str, num_experts: int, top_k: int, hidden: int, intermediate: int
 ) -> str:
-    device_name = get_device_name_as_file_name()
     return (
         f"E={num_experts},top_k={top_k},H={hidden},N={intermediate},"
-        f"device_name={device_name},dtype={quant_mode}.json"
+        f"device_name={tuned_device_name()},dtype={quant_mode}.json"
     )
 
 
@@ -76,7 +83,7 @@ def _as_tuple(value: Any) -> Any:
 
 @functools.cache
 def load_tactics(file_name: str) -> dict[int, tuple] | None:
-    """The tactic per token bucket in `cute_dsl_moe_configs/<file_name>`."""
+    """The tactic per token bucket in `flashinfer_cutedsl_configs/<file_name>`."""
     path = CONFIGS_DIR / file_name
     if not path.is_file():
         return None
@@ -199,7 +206,7 @@ def _tune(
     rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
     cache = (
         flashinfer_autotune_root()
-        / f"mistral_cute_moe_{quant_mode}_{flashinfer_version}"
+        / f"cutedsl_moe_{quant_mode}_{flashinfer_version}"
         / "_".join(map(str, key))
         / f"rank{rank}.json"
     )

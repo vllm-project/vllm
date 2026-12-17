@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ML5's non-gated MXFP4 x MXFP8 experts on FlashInfer CuTe-DSL."""
+"""MXFP4 x MXFP8 experts on FlashInfer CuTe-DSL."""
 
 from typing import TYPE_CHECKING
 
@@ -15,6 +15,12 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_tactics import (
+    pick_tactic,
+    select_tactics,
+    tactics_file_name,
+    warm_up_cute_moe,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -25,12 +31,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp4Static,
     kMxfp8Dynamic,
-)
-from vllm.models.mistral.mistral_large5.nvidia.cute_dsl_moe import (
-    pick_tactic,
-    select_tactics,
-    tactics_file_name,
-    warm_up_cute_moe,
 )
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_cutedsl_moe_nvfp4
@@ -64,7 +64,8 @@ def _mma_scales(scales: torch.Tensor) -> torch.Tensor:
 
 
 class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
-    """Standard routed experts; CuTe owns activation and top-k reduction."""
+    """Non-gated experts with the tanh-clamped squared ReLU. The kernel owns the
+    activation and the top-k reduction."""
 
     def __init__(
         self, moe_config: FusedMoEConfig, quant_config: FusedMoEQuantConfig
@@ -119,13 +120,15 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
             )
         limit = self.moe_config.activation_clamped_relu2_limit
         assert limit is not None and limit > 0, (
-            "ML5 MXFP4 experts require a positive ClampedRelu2 limit"
+            "CuTe MXFP4 experts need a positive ClampedRelu2 limit"
         )
         weight = layer.w13_weight
-        assert isinstance(weight, torch.Tensor), "ML5 experts require packed weights"
+        assert isinstance(weight, torch.Tensor), (
+            "CuTe MXFP4 experts require packed weights"
+        )
         down_weight = layer.w2_weight
         assert isinstance(down_weight, torch.Tensor), (
-            "ML5 experts require packed GEMM2 weights, "
+            "CuTe MXFP4 experts require packed GEMM2 weights, "
             f"got {type(down_weight).__name__}"
         )
         self.clamped_relu2_limit = torch.tensor(
@@ -142,7 +145,7 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
         self._enable_pdl = swap_ab_pdl_is_safe(_flashinfer_version())
         self._aux_stream = torch.cuda.Stream(device=weight.device)
         # Deterministic finalize above 1024 tokens avoids atomic contention
-        # (tuned on SM103 at ML5 nano TP2 and flash TP4).
+        # (tuned on SM103 with Mistral 5).
         self._use_unfused_finalize = (
             current_platform.is_device_capability(103)
             and self.moe_config.num_local_experts == self.moe_config.num_experts
@@ -345,16 +348,16 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
             "the modular kernel should return early for M == 0"
         )
         assert self._run_moe is not None and self.alpha is not None, (
-            "ML5 CuTe experts must be initialized before graph capture"
+            "CuTe MXFP4 experts must be initialized before graph capture"
         )
         assert activation == MoEActivation.CLAMPED_RELU2_NO_MUL, (
-            "ML5 CuTe experts only implement non-gated ClampedRelu2"
+            "CuTe MXFP4 experts only implement non-gated ClampedRelu2"
         )
         assert not apply_router_weight_on_input, (
-            "ML5 CuTe experts apply routing weights after GEMM2"
+            "CuTe MXFP4 experts apply routing weights after GEMM2"
         )
         assert hidden_states.dtype == torch.float8_e4m3fn, (
-            "ML5 CuTe experts require MXFP8-quantized inputs"
+            "CuTe MXFP4 experts require MXFP8-quantized inputs"
         )
         assert a1q_scale is not None, "MXFP8 input block scales are required"
         assert isinstance(self.w1_scale, torch.Tensor), "Missing GEMM1 MXFP4 scales"

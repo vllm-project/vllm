@@ -738,11 +738,27 @@ def test_ml5_clamped_relu2_flashinfer_activation_type():
     [("0.7.6.post1", False), ("0.7.7", True), ("0.8.0rc1", True)],
 )
 def test_ml5_swap_ab_moe_pdl_gated_on_flashinfer_version(version: str, safe: bool):
-    from vllm.models.mistral.mistral_large5.nvidia.flashinfer_cutedsl_mxfp4_moe import (  # noqa: E501
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_mxfp4_moe import (  # noqa: E501
         swap_ab_pdl_is_safe,
     )
 
     assert swap_ab_pdl_is_safe(version) is safe
+
+
+@pytest.mark.parametrize(
+    "device_name", ["NVIDIA_B300_SXM6_AC", "NVIDIA_GB300", "NVIDIA_H200"]
+)
+def test_ml5_moe_tactics_are_shared_by_board_variants(
+    monkeypatch: pytest.MonkeyPatch, device_name: str
+):
+    from vllm.model_executor.layers.fused_moe.experts import (
+        flashinfer_cutedsl_tactics as tactics,
+    )
+
+    monkeypatch.setattr(tactics, "get_device_name_as_file_name", lambda: device_name)
+    for hidden, intermediate in ((768, 4096), (768, 2048), (1536, 1792)):
+        name = tactics.tactics_file_name("w4a8", 512, 10, hidden, intermediate)
+        assert (tactics.load_tactics(name) is not None) == ("B300" in device_name)
 
 
 def test_ml5_routed_moe_overlap_is_opt_in(
@@ -761,7 +777,7 @@ def test_ml5_routed_moe_overlap_is_opt_in(
         hidden_dim=1536,
         intermediate_size_per_partition=1792,
     )
-    monkeypatch.setattr(rmo, "_config_device_name", lambda: "NVIDIA_B300")
+    monkeypatch.setattr(rmo, "tuned_device_name", lambda: "NVIDIA_B300")
     name = rmo.policy_file_name(experts_cls, 512, 10, 1536, 1792)
     (tmp_path / name).write_text(
         json.dumps(

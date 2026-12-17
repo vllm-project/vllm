@@ -63,12 +63,14 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import MoERunner
-from vllm.models.mistral.mistral_large5.nvidia.cute_dsl_moe import override_clc
-from vllm.models.mistral.mistral_large5.nvidia.flashinfer_cutedsl_mxfp4_moe import (
+from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_mxfp4_moe import (
     FlashInferCuteDSLMxfp4Experts,
 )
+from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_tactics import (
+    override_clc,
+    tuned_device_name,
+)
 from vllm.platforms import current_platform
-from vllm.utils.platform_utils import get_device_name_as_file_name
 from vllm.utils.torch_utils import (
     _USE_LAYERNAME,
     LayerNameType,
@@ -98,7 +100,7 @@ class _OverlapPolicy:
     stream."""
     clc_min_tokens: int
     """Experts of at least this many tokens run with FlashInfer's CLC scheduler
-    forced on, and below it forced off (`cute_dsl_moe.override_clc`), whatever
+    forced on, and below it forced off (`override_clc`), whatever
     their standalone table says."""
     green_sm_count: int | None = None
     """SM count of the green side stream's CUDA green context (required when
@@ -117,12 +119,6 @@ CONFIGS_DIR = Path(__file__).with_name("routed_moe_overlap_configs")
 _SUPPORTED_EXPERTS = (FlashInferCuteDSLMxfp4Experts,)
 
 
-def _config_device_name() -> str:
-    return (
-        get_device_name_as_file_name().replace("GB300", "B300").replace("GB200", "B200")
-    )
-
-
 def policy_file_name(
     experts_cls: type,
     num_experts: int,
@@ -132,7 +128,7 @@ def policy_file_name(
 ) -> str:
     return (
         f"E={num_experts},top_k={top_k},H={hidden},N={intermediate},"
-        f"device_name={_config_device_name()},experts={experts_cls.__name__}.json"
+        f"device_name={tuned_device_name()},experts={experts_cls.__name__}.json"
     )
 
 
