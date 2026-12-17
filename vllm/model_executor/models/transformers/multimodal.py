@@ -1379,8 +1379,15 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
             except (TypeError, ValueError):
                 continue
             if encoder is not None and type(encoder) is not type(model):
-                # Modules are visited outermost first
-                blocks = (type(m) for m in encoder.modules() if requires_cu_seqlens(m))
+                # Modules are visited outermost first. If that is the attention, its
+                # layer is compiled instead, as `QKVFuser` replaces its projections
+                blocks = (
+                    type(encoder.get_submodule(n.rpartition(".")[0]))
+                    if is_packed_attention(m)
+                    else type(m)
+                    for n, m in encoder.named_modules()
+                    if requires_cu_seqlens(m)
+                )
                 encoder_classes[modality] = EncoderClasses(
                     type(encoder), next(blocks, None)
                 )

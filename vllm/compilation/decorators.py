@@ -237,8 +237,9 @@ def support_torch_compile(
                 f"{cls}. Please provide dynamic_arg_dims explicitly."
             )
 
+        var_keyword = any(p.kind is p.VAR_KEYWORD for p in sig.parameters.values())
         for k in inferred_dynamic_arg_dims:
-            if k not in sig.parameters:
+            if k not in sig.parameters and not var_keyword:
                 raise ValueError(
                     f"Argument {k} not found in the forward method of {cls}"
                 )
@@ -464,6 +465,15 @@ def _support_torch_compile(
         sig = inspect.signature(mod.__class__.forward)  # type: ignore[attr-defined]
         bound_args = sig.bind(mod, *args, **kwargs)
         bound_args.apply_defaults()
+        # Arguments not in the signature are looked up in its `**kwargs`
+        var_kwargs = next(
+            (
+                bound_args.arguments[p.name]
+                for p in sig.parameters.values()
+                if p.kind is p.VAR_KEYWORD
+            ),
+            {},
+        )
 
         # Normalize dynamic_arg_dims to dict[str, dict[int, str | None]]
         normalized_dims: dict[str, dict[int, str | None]] = {}
@@ -476,7 +486,7 @@ def _support_torch_compile(
                 normalized_dims[k] = {d: None for d in v}
 
         for k, dim_to_shape_id in normalized_dims.items():
-            arg = bound_args.arguments.get(k)
+            arg = bound_args.arguments.get(k, var_kwargs.get(k))
 
             if arg is not None:
                 if isinstance(arg, IntermediateTensors):

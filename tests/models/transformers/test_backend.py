@@ -326,12 +326,6 @@ def save_tiny_llava_onevision_1_5(path) -> str:
         ("HuggingFaceTB/SmolVLM-256M-Instruct", 2, {}),
         # Batches images by `cu_seqlens`, so each of its 6 blocks is compiled
         ("tiny-random/qwen3-vl", 7, {}),
-        # Only the attention requires `cu_seqlens`, so its 2 layers are compiled
-        (
-            "hf-tiny-v2/tiny-random-HunYuanVLForConditionalGeneration",
-            3,
-            {"hf_overrides": {"text_config": {"max_position_embeddings": 2048}}},
-        ),
         # Its 2 blocks get `position_embeddings` through `**kwargs`
         ("llava-onevision-1.5", 3, {}),
         # Its 4 layers derive `max_seqlen` from `cu_seqlens`
@@ -980,6 +974,20 @@ def test_missing_encoders_are_skipped():
 
     assert MarkingStub()._find_encoder_classes(Model()) == {
         "image": (nn.Identity, None)
+    }
+
+
+def test_attention_requiring_cu_seqlens_compiles_its_layer():
+    """HY-V4's vision attention is the outermost module requiring `cu_seqlens`, so its
+    layer is compiled instead, as `QKVFuser` replaces the attention's projections."""
+    from transformers.models.hy_v4_vl import modeling_hy_v4_vl as modeling
+
+    with torch.device("meta"):
+        model = AutoModel.from_config(AutoConfig.from_pretrained("tiny-random/hy4"))
+
+    stub = MarkingStub()  # ty: ignore[abstract-class-instantiation]
+    assert stub._find_encoder_classes(model) == {
+        "image": (modeling.HYV4VLVisionModel, modeling.HYV4VLVisionBlock)
     }
 
 
