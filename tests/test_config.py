@@ -198,7 +198,9 @@ def test_dspark_target_lm_head_quantization_needs_tp2_on_gfx950(
         dspark_draft_topk=None,
         use_confidence_head=None,
         quantization=None,
-        draft_lm_head_quantization="fp8",
+        draft_lm_head_quantization=QuantizationConfigArgs(
+            lm_head="fp8_per_channel"
+        ).lm_head,
         target_lm_head_quantization="fp8",
         num_speculative_tokens=7,
     )

@@ -223,15 +223,15 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
         if spec.target_lm_head_quantization is not None and (
             not _on_gfx950()
             or "DSparkV41DraftModel" not in draft.architectures
-            or spec.target_lm_head_quantization != spec.draft_lm_head_quantization
+            or str(spec.draft_lm_head_quantization) != "fp8_per_channel_static"
             or spec.target_model_config.head_dtype != spec.target_model_config.dtype
             or spec.target_parallel_config.tensor_parallel_size != 2
         ):
             raise ValueError(
                 "target_lm_head_quantization needs the DeepSeek-V4.1 DSpark "
-                "drafter on ROCm gfx950, the same draft_lm_head_quantization "
-                "(the target shares that lm_head copy), an lm_head that runs "
-                "in the model dtype and a target tensor_parallel_size of 2"
+                "drafter on ROCm gfx950, draft_lm_head_quantization 'fp8' (the "
+                "target shares that lm_head copy), an lm_head that runs in the "
+                "model dtype and a target tensor_parallel_size of 2"
             )
         _validate_qwen3_omni_dspark(
             spec.target_model_config, draft, spec.num_speculative_tokens

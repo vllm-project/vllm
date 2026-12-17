@@ -547,8 +547,8 @@ class SpeculativeConfig:
     own head, so only the acceptance length can change."""
     target_lm_head_quantization: Literal["fp8"] | None = None
     """Compute the target's logits on the quantized lm_head copy that
-    `draft_lm_head_quantization`, which must be set to the same value, gives
-    the drafter, instead of on its fp16/bf16 lm_head. Only for DeepSeek-V4.1
+    `draft_lm_head_quantization`, which must be "fp8", gives the drafter,
+    instead of on its fp16/bf16 lm_head. Only for DeepSeek-V4.1
     with its DSpark drafter at a target tensor_parallel_size of 2 on ROCm
     gfx950. No weight is added. Unlike the draft option, it changes the logits
     every token is verified and sampled with."""
