@@ -671,7 +671,8 @@ def test_hybrid_write_into_dcp_splits_mla_tokens_but_not_the_state(
         )
         producer.worker.dcp_size = 1
         producer.worker.model_config.get_head_size = lambda: 8  # type: ignore[method-assign]
-        assert producer.worker._non_mla_dcp_layer() is None
+        old_peer = SimpleNamespace(dcp_replicated_layers=[])
+        assert producer.worker._non_mla_dcp_layer(old_peer) is None
         _connect(
             producer,
             consumers,

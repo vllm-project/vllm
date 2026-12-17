@@ -4367,21 +4367,20 @@ class MoRIIOConnectorWorker:
         )
 
     def _peer_shards_layer(
-        self, layer_name: str, remote_moriio_meta: MoRIIOAgentMetadata | None
+        self, layer_name: str, remote_moriio_meta: MoRIIOAgentMetadata
     ) -> bool:
         """Whether the peer shards `layer_name` over DCP. A DCP=1 worker
         cannot tell from its own spec: a decode draft that runs without DCP
         under a DCP target keeps its cache replicated."""
-        if not self.layer_to_spec[layer_name].dcp_sharded:
-            return False
-        return remote_moriio_meta is None or (
-            layer_name not in remote_moriio_meta.dcp_replicated_layers
+        return (
+            self.layer_to_spec[layer_name].dcp_sharded
+            and layer_name not in remote_moriio_meta.dcp_replicated_layers
         )
 
     def _whole_block_dcp_layer(
         self,
         interleave_size: int | None,
-        remote_moriio_meta: MoRIIOAgentMetadata | None = None,
+        remote_moriio_meta: MoRIIOAgentMetadata,
     ) -> str | None:
         """A DCP-sharded layer that cannot be written in runs of
         `interleave_size` tokens, only in whole blocks."""
@@ -4408,9 +4407,7 @@ class MoRIIOConnectorWorker:
             None,
         )
 
-    def _non_mla_dcp_layer(
-        self, remote_moriio_meta: MoRIIOAgentMetadata | None = None
-    ) -> str | None:
+    def _non_mla_dcp_layer(self, remote_moriio_meta: MoRIIOAgentMetadata) -> str | None:
         """A DCP-sharded layer that is not MLA. A draft model that the decode
         instance runs without DCP is unsharded there, so it is not one."""
         return next(
