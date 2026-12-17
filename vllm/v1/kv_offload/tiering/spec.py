@@ -54,6 +54,7 @@ Example out-of-tree tier configuration:
 
 import threading
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from typing_extensions import override
@@ -336,7 +337,15 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         )
 
         for tier_config, tier_cls in cls._get_secondary_tiers(extra_config):
-            metrics.update(tier_cls.build_metric_definitions(tier_config))
+            for name, metric in tier_cls.build_metric_definitions(tier_config).items():
+                if TIER_LABEL in metric.labelnames:
+                    raise ValueError(
+                        f"{tier_cls.__name__} must not declare the reserved label "
+                        f"{TIER_LABEL!r}"
+                    )
+                metrics[name] = replace(
+                    metric, labelnames=(TIER_LABEL, *metric.labelnames)
+                )
 
         metrics[TieringOffloadingMetrics.BACKPRESSURE_STORE_LATENCY_EMA] = (
             OffloadingGaugeMetadata(

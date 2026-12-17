@@ -2098,6 +2098,7 @@ class TieringOffloadingManager(OffloadingManager):
             tier_stats = tier.get_stats()
             if tier_stats is None or tier_stats.is_empty():
                 continue
+            self._metrics.add_tier_label(self._tier_index[tier], tier_stats)
             if stats is None:
                 stats = tier_stats
             else:
