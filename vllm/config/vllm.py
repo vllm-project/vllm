@@ -43,6 +43,7 @@ from .ec_events import ECEventsConfig
 from .ec_manager_config import EncoderCacheManagerConfig
 from .ec_transfer import ECTransferConfig
 from .engram import EngramConfig, model_has_engram_layers
+from .fault_tolerance import warn_ft_config_conflicts
 from .kernel import NATIVE_MEGA_MOE_BACKENDS, PASSTHROUGH_ALL2ALL_BACKEND, KernelConfig
 from .kv_events import KVEventsConfig
 from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
@@ -1421,7 +1422,10 @@ class VllmConfig:
             return
         if self.model_config.runner_type != "generate":
             raise ValueError("AuxOutput Connector only supports generate runners.")
-        if not self.model_config.is_moe:
+        if (
+            self.aux_output_config.enable_return_routed_experts
+            and not self.model_config.is_moe
+        ):
             raise ValueError("AuxOutput Connector only supports MoE models.")
         if not self.cache_config.enable_prefix_caching:
             raise ValueError("AuxOutput Connector requires prefix caching.")
@@ -1430,33 +1434,37 @@ class VllmConfig:
             and self.speculative_config.enable_adaptive_verification
         ):
             raise ValueError(
-                "--enable-return-routed-experts is incompatible with "
+                "AuxOutput Connector is incompatible with "
                 "adaptive speculative verification."
             )
-        if self.parallel_config.pipeline_parallel_size > 1:
+        if (
+            self.aux_output_config.enable_return_routed_experts
+            and self.parallel_config.pipeline_parallel_size > 1
+        ):
             raise ValueError(
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
         # DCP shards only the KV cache: every DCP rank routes the full batch, and
         # rows are keyed by logical token position and DCP-scaled block hashes.
-        # PCP shards the tokens themselves, which the capturer cannot restore.
+        # PCP shards the tokens themselves, which capture cannot restore.
         if self.parallel_config.prefill_context_parallel_size > 1:
             raise ValueError(
-                "--enable-return-routed-experts is incompatible with "
-                "prefill context parallelism (PCP > 1): routed-expert capture "
+                "AuxOutput Connector is incompatible with "
+                "prefill context parallelism (PCP > 1): auxiliary capture "
                 "does not gather PCP-sharded token rows."
             )
 
     def _verify_direct_reload_compat(self) -> None:
         """Reject configurations that direct weight reload cannot support."""
         transfer = self.weight_transfer_config
-        needs_direct = transfer is not None and transfer.backend == "sharded_rdt"
+        backend = transfer.backend if transfer is not None else None
+        needs_direct = backend in ("sharded_rdt", "sharded_nixl")
         mode = envs.VLLM_RELOAD_MODE
         if needs_direct and mode == "layerwise":
             raise ValueError(
-                "The sharded_rdt weight-transfer backend requires direct reload "
-                "(VLLM_RELOAD_MODE=auto or direct)."
+                f"The {backend} weight-transfer backend requires direct "
+                "reload (VLLM_RELOAD_MODE=auto or direct)."
             )
         # imported only when needed: it loads the model loaders
         if mode != "direct" and not needs_direct:
@@ -1470,7 +1478,7 @@ class VllmConfig:
             reason = "LoRA"  # `auto` reloads LoRA models layerwise
         if reason and needs_direct:
             raise ValueError(
-                "The sharded_rdt weight-transfer backend requires direct "
+                f"The {backend} weight-transfer backend requires direct "
                 f"reload, which does not support {reason}."
             )
         if reason:
@@ -2054,6 +2062,8 @@ class VllmConfig:
                 "fault tolerance is enabled.",
             )
             self.parallel_config.disable_nccl_for_dp_synchronization = True
+
+        warn_ft_config_conflicts(self.parallel_config)
 
         if (
             self.observability_config.per_request_spec_decode_metrics != "none"
@@ -3634,7 +3644,7 @@ class VllmConfig:
             unsupported.append("expert parallel load balancing")
 
         if self.aux_output_config.enabled:
-            unsupported.append("routed-expert auxiliary outputs")
+            unsupported.append("auxiliary outputs")
 
         if self.lora_config and self.lora_config.enable_tower_connector_lora:
             unsupported.append("multimodal tower and connector LoRA")
@@ -3699,9 +3709,10 @@ class VllmConfig:
             # and hsa_amd_portable_export_dmabuf accepts VMM ranges.
             platform_name = "ROCm" if current_platform.is_rocm() else "XPU"
             unsupported = (
-                f"on {platform_name}, UCX and RDMA cannot yet register "
+                f"on {platform_name}, UCX, RDMA and hipFile cannot yet register "
                 "driver-mapped memory, which connectors that register the KV "
-                "cache (e.g. NIXL, Mooncake, MoRIIO, UMBP) require"
+                "cache (e.g. NIXL, Mooncake, MoRIIO, UMBP, OffloadingConnector's "
+                "hipfile backend) require"
             )
         exports_fd = KVCacheAccess.EXPORTS_FD in kv_cache_access
         if exports_fd and (requested is False or unsupported is not None):

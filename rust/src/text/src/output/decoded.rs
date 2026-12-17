@@ -18,7 +18,7 @@ use vllm_llm::{
 use vllm_tokenizer::{DecodedText, DynTokenizer, IncrementalDecoder};
 
 use super::logprobs::{
-    DecodedLogprobs, DecodedPromptLogprobs, decode_logprobs, decode_prompt_logprobs,
+    DecodedLogprobs, DecodedPromptLogprobs, decode_position_logprobs, decode_prompt_logprobs,
 };
 use crate::error::Error;
 
@@ -192,11 +192,15 @@ pub enum DecodedTextEvent {
 
 /// Decoder for requests with detokenization disabled. Like Python's base
 /// `IncrementalDetokenizer`, it never calls the tokenizer.
-struct TokenOnlyDecoder;
+pub(super) struct TokenOnlyDecoder;
 
 impl IncrementalDecoder for TokenOnlyDecoder {
     fn push_token(&mut self, _token_id: u32) -> vllm_tokenizer::Result<usize> {
         Ok(0)
+    }
+
+    fn preview_token(&mut self, _token_id: u32) -> vllm_tokenizer::Result<String> {
+        Ok(String::new())
     }
 
     fn next_chunk(&mut self) -> Option<DecodedText> {
@@ -302,7 +306,17 @@ pub async fn decoded_text_event_stream(
         let mut decoded = DecodedText::default();
         let mut truncate_output_to = None;
         let mut truncate_tokens_to = None;
+        let raw_positions = output.logprobs.as_ref().map(|logprobs| &logprobs.positions[..]);
+        let mut positions = Vec::new();
         for (tok_idx, &token_id) in decodable_token_ids.iter().enumerate() {
+            // Candidates are previewed on the history before this token.
+            if let Some(position) = raw_positions.and_then(|positions| positions.get(tok_idx)) {
+                positions.push(decode_position_logprobs(
+                    text_tokenizer,
+                    &mut **decoder,
+                    position,
+                )?);
+            }
             let new_bytes = decoder.push_token(token_id)?;
             if output_token_count + tok_idx + 1 > decode_options.min_tokens as usize
                 && let Some(stops) = decode_options.stop_strings.as_mut()
@@ -320,6 +334,17 @@ pub async fn decoded_text_event_stream(
                 break;
             }
         }
+        // A suppressed terminal stop token adds no text: its candidates are
+        // previewed on the final history.
+        if !stop_str_matched && let Some(raw_positions) = raw_positions {
+            for position in &raw_positions[positions.len()..] {
+                positions.push(decode_position_logprobs(
+                    text_tokenizer,
+                    &mut **decoder,
+                    position,
+                )?);
+            }
+        }
 
         // Coalesce output per nonterminal engine update; terminal updates flush below.
         if intermediate
@@ -330,7 +355,9 @@ pub async fn decoded_text_event_stream(
         }
 
         let mut new_token_ids = output.token_ids;
-        let mut new_logprobs = output.logprobs;
+        // At a stop-string match, `positions` already ends at the matching token.
+        let mut decoded_logprobs =
+            output.logprobs.is_some().then_some(DecodedLogprobs { positions });
         let mut new_sampling_mask = output.sampling_mask;
         let mut new_weight_versions = output.weight_versions;
         let mut new_routed_experts = output.routed_experts;
@@ -342,9 +369,6 @@ pub async fn decoded_text_event_stream(
             new_routed_experts.drop_trailing(new_token_ids.len() - num_tokens)?;
             new_weight_versions.drop_trailing(new_token_ids.len() - num_tokens);
             new_token_ids.truncate(num_tokens);
-            if let Some(logprobs) = &mut new_logprobs {
-                logprobs.positions.truncate(num_tokens);
-            }
             if let Some(mask) = &mut new_sampling_mask {
                 mask.rows.truncate(num_tokens);
             }
@@ -356,11 +380,6 @@ pub async fn decoded_text_event_stream(
         if let Some(mask) = &new_sampling_mask {
             *sampling_mask_row_count.get_or_insert_default() += mask.rows.len();
         }
-
-        let mut decoded_logprobs = new_logprobs
-            .as_ref()
-            .map(|logprobs| decode_logprobs(text_tokenizer, logprobs))
-            .transpose()?;
 
         if !intermediate {
             sampled_token_ids.extend(&new_token_ids);
@@ -512,6 +531,8 @@ mod tests {
     use vllm_tokenizer::{TokenAnchor, TokenAttribution};
 
     use super::*;
+    use crate::backend::hf::{HfTextBackend, ResolvedModelFiles};
+    use crate::backend::{GenerationConfigMode, TextBackend as _};
     use crate::output::TextOutputStreamExt as _;
 
     /// Helper: run `decoded_text_event_stream` to completion and return the
@@ -780,11 +801,8 @@ mod tests {
         }
     }
 
-    /// Without detokenization, a request gets token IDs, logprob values, usage
-    /// and finish info without any tokenizer call.
-    #[tokio::test]
-    async fn detokenize_false_keeps_sampled_metadata_without_tokenizer() {
-        let logprobs = |token_ids: &[u32]| Logprobs {
+    fn logprobs(token_ids: &[u32]) -> Logprobs {
+        Logprobs {
             positions: token_ids
                 .iter()
                 .map(|&token_id| PositionLogprobs {
@@ -795,7 +813,13 @@ mod tests {
                     }],
                 })
                 .collect(),
-        };
+        }
+    }
+
+    /// Without detokenization, a request gets token IDs, logprob values, usage
+    /// and finish info without any tokenizer call.
+    #[tokio::test]
+    async fn detokenize_false_keeps_sampled_metadata_without_tokenizer() {
         let prompt = ascii_tokens("hi");
         let mut output = GenerateOutput::for_test(
             Some(Arc::from(prompt.clone())),
@@ -865,9 +889,128 @@ mod tests {
         ));
     }
 
-    /// `skip_special_tokens` applies to the output text only: sampled,
-    /// candidate and prompt logprob tokens keep special tokens' spelling either
-    /// way, like Python's `convert_ids_list_to_tokens`.
+    /// Run `token_ids` after `prompt` with logprobs whose positions also hold
+    /// `candidate`, returning the output text and each position's token
+    /// strings, sampled token first.
+    async fn logprob_tokens_with_candidate(
+        tokenizer: DynTokenizer,
+        prompt: &[u32],
+        token_ids: Vec<u32>,
+        candidate: u32,
+    ) -> (String, Vec<Vec<String>>) {
+        let mut output = GenerateOutput::for_test(
+            Some(Arc::from(prompt)),
+            token_ids.clone(),
+            Some(FinishReason::Length),
+        );
+        output.logprobs = Some(Logprobs {
+            positions: token_ids
+                .iter()
+                .map(|&token_id| PositionLogprobs {
+                    entries: [token_id, candidate]
+                        .map(|token_id| TokenLogprob {
+                            token_id,
+                            logprob: -0.5,
+                            rank: 1,
+                        })
+                        .into(),
+                })
+                .collect(),
+        });
+        let collected = decoded_text_event_stream(
+            "test".into(),
+            tokenizer,
+            stream::iter([Ok(output)]),
+            TextDecodeOptions::default(),
+            false,
+        )
+        .collect_output()
+        .await
+        .unwrap();
+        let tokens = collected
+            .logprobs
+            .unwrap()
+            .positions
+            .iter()
+            .map(|position| position.entries.iter().map(|entry| entry.token.clone()).collect())
+            .collect();
+        (collected.text, tokens)
+    }
+
+    /// A character split across tokens belongs to the token that completes
+    /// it, so the sampled tokens' strings concatenate to the output text, and
+    /// every candidate is previewed on the history before its position.
+    #[tokio::test]
+    async fn logprob_tokens_carry_the_text_they_release() {
+        // 你 = E4 BD A0, one byte per token.
+        let (text, tokens) = logprob_tokens_with_candidate(
+            Arc::new(TestTokenizer::new()),
+            &ascii_tokens("hi"),
+            vec![0xe4, 0xbd, 0xa0, b'!' as u32],
+            b'?' as u32,
+        )
+        .await;
+        assert_eq!(
+            tokens.iter().map(|position| position[0].as_str()).collect::<String>(),
+            text
+        );
+        expect_test::expect![[r#"[["", "?"], ["", "�?"], ["你", "�?"], ["!", "?"]]"#]]
+            .assert_eq(&format!("{tokens:?}"));
+    }
+
+    /// Qwen3 splits Korean and Khmer characters across byte-level tokens; one
+    /// token may complete a character and start the next.
+    #[tokio::test]
+    async fn logprob_tokens_follow_real_qwen3_character_splits() {
+        let model_id = "Qwen/Qwen3-0.6B";
+        let files =
+            ResolvedModelFiles::new(model_id, None).await.expect("resolve qwen model files");
+        let backend = HfTextBackend::from_resolved_model_files(
+            files,
+            model_id.to_string(),
+            GenerationConfigMode::Auto,
+            &Default::default(),
+        )
+        .expect("load qwen tokenizer");
+        let tokenizer = backend.tokenizer();
+        let prompt = tokenizer.encode("Say:", false).unwrap();
+        let exclamation = tokenizer.encode("!", false).unwrap()[0];
+
+        let mut results = Vec::new();
+        for text in ["있다!", "ធធធធធ"] {
+            let token_ids = tokenizer.encode(text, false).unwrap();
+            let (output, tokens) = logprob_tokens_with_candidate(
+                Arc::clone(&tokenizer),
+                &prompt,
+                token_ids.clone(),
+                exclamation,
+            )
+            .await;
+            assert_eq!(output, text);
+            results.push(format!("{token_ids:?} {tokens:?}"));
+        }
+        expect_test::expect![[r#"
+            [13165, 19946, 0] [["", "!"], ["있다", "�!"], ["!", "!"]]
+            [20879, 72496, 72496, 72496, 72496, 240] [["", "!"], ["ធ", "�!"], ["ធ", "�!"], ["ធ", "�!"], ["ធ", "�!"], ["ធ", "�!"]]
+        "#]]
+        .assert_eq(&(results.join("\n") + "\n"));
+
+        // The unscored first token contains the space and the first two bytes
+        // of 🐱. Scoring the next token must not release the space again.
+        let prompt = tokenizer.encode(" 🐱!", false).unwrap();
+        let decoded =
+            decode_prompt_logprobs(Some(tokenizer.as_ref()), &prompt, &logprobs(&prompt[1..]))
+                .unwrap();
+        let tokens = std::iter::once(decoded.first_token.as_str())
+            .chain(decoded.scored_positions.iter().map(|row| row.entries[0].token.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(tokens, [" ", "", "🐱", "!"]);
+    }
+
+    /// `skip_special_tokens` applies to the output text: logprob tokens of
+    /// skipped special tokens keep their spelling, like Python's
+    /// `convert_ids_list_to_tokens`, while shown ones also carry the text they
+    /// release, such as a character they cut short.
     #[tokio::test]
     async fn logprob_tokens_keep_special_token_spelling() {
         const BOS: u32 = 300;
@@ -894,7 +1037,7 @@ mod tests {
             );
             let mut output = GenerateOutput::for_test(
                 Some(Arc::from([BOS, b'h' as u32])),
-                vec![b'a' as u32, SEP, b'b' as u32, EOS],
+                vec![b'a' as u32, 0xe4, SEP, b'b' as u32, EOS],
                 Some(FinishReason::Stop(Some(StopReason::TokenId(EOS)))),
             );
             output.prompt_info.as_mut().unwrap().prompt_logprobs = Some(Logprobs {
@@ -903,6 +1046,7 @@ mod tests {
             output.logprobs = Some(Logprobs {
                 positions: vec![
                     entries(&[b'a' as u32, EOS]),
+                    entries(&[0xe4]),
                     entries(&[SEP]),
                     entries(&[b'b' as u32]),
                     entries(&[EOS]),
@@ -944,13 +1088,13 @@ mod tests {
             [
                 (
                     true,
-                    "ab",
-                    "<s> h <s> a </s> <sep> b </s>",
+                    "a�b",
+                    "<s> h <s> a </s>  <sep> �b </s>",
                 ),
                 (
                     false,
-                    "a<sep>b",
-                    "<s> h <s> a </s> <sep> b </s>",
+                    "a�<sep>b",
+                    "<s> h <s> a </s>  �<sep> b </s>",
                 ),
             ]
         "#]]
