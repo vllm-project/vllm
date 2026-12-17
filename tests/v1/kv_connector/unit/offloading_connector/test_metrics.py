@@ -238,7 +238,7 @@ def _make_stats_data(
 
     Values for unlabeled metrics may be passed flat (wrapped here under the
     empty label tuple); values for labeled metrics must already be passed as
-    a ``{labelvalues: value}`` map.
+    a `{labelvalues: value}` map.
     """
     metric_types = {}
     data = {}
@@ -772,26 +772,19 @@ def test_prom_metrics_multi_engine_routing():
     assert engine1.increments == [100]
 
 
-def test_prom_metrics_rejects_undeclared_metric():
-    """observe() asserts if a metric was never declared in metadata."""
-    prom_metrics = OffloadPromMetrics(
-        vllm_config=_FakeVllmConfig(store_threshold=0),
-        metric_types={
-            Gauge: _FakeMetric,
-            Counter: _FakeMetric,
-            Histogram: _FakeMetric,
-        },
-        labelnames=["model_name", "engine"],
-        per_engine_labelvalues={0: ["model", "0"]},
-    )
+def test_prom_metrics_skips_undeclared_metric_and_warns_once(caplog_vllm):
+    prom_metrics = _prom_metrics()
+    stats = OffloadingConnectorStats()
+    unknown = "vllm:undeclared_offload_counter"
+    stats.increase_counter(unknown, 1)
+    stats.increase_counter(LOAD_BYTES, 7)
 
-    with pytest.raises(AssertionError):
-        prom_metrics.observe(
-            {
-                _StatsKey.TYPES: {"unknown:metric": _MetricType.COUNTER},
-                _StatsKey.DATA: {"unknown:metric": {(): 1}},
-            }
-        )
+    for _ in range(2):
+        prom_metrics.observe(stats.data)
+
+    assert caplog_vllm.text.count(unknown) == 1
+    assert (0, unknown, ()) not in prom_metrics.offloading_metrics
+    assert prom_metrics.offloading_metrics[(0, LOAD_BYTES, ())].increments == [7, 7]
 
 
 def _prom_metrics(
@@ -802,7 +795,7 @@ def _prom_metrics(
     spec_cls = _spec_cls_with_metric_definitions(metric_definitions or {}, info_keys)
     with patch.object(OffloadingSpecFactory, "get_spec_cls", return_value=spec_cls):
         return OffloadPromMetrics(
-            vllm_config=_FakeVllmConfig(store_threshold=0),  # type: ignore[arg-type]
+            vllm_config=_FakeVllmConfig(store_threshold=0),
             metric_types={
                 Gauge: _FakeMetric,
                 Counter: _FakeMetric,
@@ -1053,7 +1046,7 @@ def test_aggregate_keeps_the_config_info_of_the_other_payload():
 
     worker_stats.aggregate(scheduler_stats)
 
-    assert worker_stats.data[_StatsKey.INFO] == [{"cpu_num_chunks": 512}]
+    assert worker_stats.data[_StatsKey.INFO] == [{"cpu_num_chunks": "512"}]
     assert worker_stats.data[_StatsKey.DATA][LOAD_BYTES] == {(): 100}
 
 
@@ -1067,7 +1060,7 @@ def test_aggregate_keeps_the_config_info_of_a_later_payload():
 
     stats.aggregate(later_stats)
 
-    assert stats.data[_StatsKey.INFO] == [{"cpu_num_chunks": 512}]
+    assert stats.data[_StatsKey.INFO] == [{"cpu_num_chunks": "512"}]
 
 
 def test_metric_sections_leave_out_the_config_info():

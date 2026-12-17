@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
-import tempfile
+import io
 import threading
+import warnings
 from contextlib import contextmanager, suppress
 from functools import lru_cache
 from typing import Any, ClassVar, NamedTuple
@@ -18,10 +18,17 @@ from .base import (
     PYNVVIDEOCODEC_DEFAULT_HW_DECODERS,
     VideoSourceMetadata,
     VideoTargetMetadata,
+    charge_sampled_frames,
     check_frame_pixel_limit,
 )
 
 logger = init_logger(__name__)
+
+# SimpleDecoder warns about every source buffer over 8 MiB that it copies into
+# native memory; decoding from that copy is intended here.
+warnings.filterwarnings(
+    "ignore", message="SimpleDecoder: in-memory buffer", category=UserWarning
+)
 
 
 def decode_pynvvideocodec(
@@ -33,10 +40,13 @@ def decode_pynvvideocodec(
     hw_decoders: int = PYNVVIDEOCODEC_DEFAULT_HW_DECODERS,
     max_width: int | None = None,
     max_height: int | None = None,
+    keyframe_sampling: str | None = None,
 ) -> tuple[npt.NDArray, VideoSourceMetadata, list[int], list[int]]:
     max_width, max_height = validate_pynvvideocodec_max_dimensions(
         max_width, max_height
     )
+    if keyframe_sampling not in (None, "nearest"):
+        raise ValueError("keyframe_sampling must be None or 'nearest'")
     PyNvVideoCodecVideoBackendMixin._configure_decoder_slots(hw_decoders)
     return PyNvVideoCodecVideoBackendMixin.decode_frames_pynvvideocodec(
         loader_cls,
@@ -44,6 +54,7 @@ def decode_pynvvideocodec(
         target,
         max_width=max_width,
         max_height=max_height,
+        keyframe_sampling=keyframe_sampling,
         **sampling_kwargs,
     )
 
@@ -54,6 +65,7 @@ class PyNvVideoCodecSourceMetadata(NamedTuple):
     source: VideoSourceMetadata
     width: int
     height: int
+    key_frame_indices: tuple[int, ...] = ()
 
 
 # Per-decoder baseline reserved for persistent PyNvVideoCodec surfaces.
@@ -64,6 +76,14 @@ PYNVVIDEOCODEC_DECODE_BATCH_SIZE = 32
 # Per-API-server CUDA context and driver allocation, measured with
 # PyNvVideoCodec 2.0.4 on H100.
 PYNVVIDEOCODEC_CUDA_CONTEXT_BYTES = int(1.8 * 1024 * MiB_bytes)
+# Peak GPU memory multiplier for the pool lease during PyNvVideoCodec decode.
+# Inside _decode_to_pinned_host, up to three batch-sized GPU allocations are
+# simultaneously live: (1) native decoded frames held via DLPack wrappers,
+# (2) the torch.stack result, and (3) the contiguous NHWC tensor produced by
+# permute().contiguous() when the decoder outputs NCHW. Accounting for only
+# one batch allows requests to pass admission while real transient usage
+# exceeds the pool budget.
+_PYNVVC_LEASE_MULTIPLIER = 3
 
 
 def validate_pynvvideocodec_hw_decoders(hw_decoders: object) -> int:
@@ -122,13 +142,59 @@ PYNVVIDEOCODEC_DECODER_CAPS_CACHE_SIZE = 64
 def _get_decoder_caps(
     nvc, device_index: int, codec, chroma_format, bit_depth: int
 ) -> dict[str, Any]:
-    """``nvc.GetDecoderCaps``, cached per device and stream format.
+    """`nvc.GetDecoderCaps`, cached per device and stream format.
 
     Each call takes ~180 ms and holds the GIL, which stalls every other request in
     the API process; the result only depends on these arguments. Callers must not
     mutate the returned dict.
     """
     return nvc.GetDecoderCaps(device_index, codec, chroma_format, bit_depth)
+
+
+def _sample_nearest_keyframes(
+    uniform_indices: list[int],
+    key_frame_indices: tuple[int, ...],
+    total_frames: int,
+) -> list[int]:
+    """Snap uniform sample indices to the nearest keyframes.
+
+    Keyframes decode without walking their GOP. The result stays distinct and
+    chronological; the uniform indices are returned unchanged when there are
+    fewer usable keyframes than targets.
+    """
+    keyframes = sorted(
+        {index for index in key_frame_indices if 0 <= index < total_frames}
+    )
+    count = len(uniform_indices)
+    if count == 0 or len(keyframes) < count:
+        return uniform_indices
+
+    costs: list[float] = [
+        (keyframe - uniform_indices[0]) ** 2 for keyframe in keyframes
+    ]
+    predecessors: list[list[int]] = []
+    for target in uniform_indices[1:]:
+        next_costs = [float("inf")] * len(keyframes)
+        previous = [-1] * len(keyframes)
+        best_cost = float("inf")
+        best_index = -1
+        for index, keyframe in enumerate(keyframes):
+            if index and costs[index - 1] < best_cost:
+                best_cost = costs[index - 1]
+                best_index = index - 1
+            if best_index >= 0:
+                next_costs[index] = best_cost + (keyframe - target) ** 2
+                previous[index] = best_index
+        costs = next_costs
+        predecessors.append(previous)
+
+    final_index = min(range(len(keyframes)), key=lambda index: costs[index])
+    sampled = [keyframes[final_index]]
+    for previous in reversed(predecessors):
+        final_index = previous[final_index]
+        sampled.append(keyframes[final_index])
+    sampled.reverse()
+    return sampled
 
 
 def _pynvvideocodec_exception_types(nvc) -> tuple[type[Exception], ...]:
@@ -151,27 +217,27 @@ def _pynvvc_frames_to_nhwc(frames):
 class PyNvVideoCodecDecoderSlot:
     """A retained PyNv decoder slot and its CUDA stream.
 
-    The decoder is reused across requests: ``reconfigure_decoder`` repoints the
+    The decoder is reused across requests: `reconfigure_decoder` repoints the
     existing decoder at each new source instead of paying a fresh
-    ``SimpleDecoder`` construction per request. Construction (CUVID parser +
+    `SimpleDecoder` construction per request. Construction (CUVID parser +
     decoder + surface-pool allocation) is the dominant per-request cost, so
     reconfiguring is far cheaper. Decoder dimensions are bounded at construction
     so resolution changes do not replace its native frame pool. A single decoder
-    serves both metadata (``len``/``get_stream_metadata``) and frame decode -- no
+    serves both metadata (`len`/`get_stream_metadata`) and frame decode -- no
     separate metadata decoder.
     """
 
     def __init__(self, stream) -> None:
         self.stream = stream
         self.decoder = None
-        self.source_path: str | None = None
+        self.source: bytes | None = None
         self.max_width = 0
         self.max_height = 0
 
     def invalidate(self) -> None:
         decoder = self.decoder
         self.decoder = None
-        self.source_path = None
+        self.source = None
         self.max_width = 0
         self.max_height = 0
         if decoder is not None:
@@ -197,14 +263,14 @@ class PyNvVideoCodecDecoderSlot:
 
     def _construct(
         self,
-        file_path: str,
+        source: bytes,
         nvc,
         device_index: int,
         max_width: int,
         max_height: int,
     ) -> None:
         decoder = nvc.SimpleDecoder(
-            file_path,
+            source,
             output_color_type=nvc.OutputColorType.RGB,
             use_device_memory=True,
             need_scanned_stream_metadata=True,
@@ -215,32 +281,32 @@ class PyNvVideoCodecDecoderSlot:
             max_height=max_height,
         )
         self.decoder = decoder
-        self.source_path = file_path
+        self.source = source
         self.max_width = max_width
         self.max_height = max_height
 
     def get_decoder(
         self,
-        file_path: str,
+        source: bytes,
         nvc,
         device_index: int,
         max_width: int,
         max_height: int,
     ):
         if self.decoder is None:
-            self._construct(file_path, nvc, device_index, max_width, max_height)
-        elif self.source_path != file_path:
+            self._construct(source, nvc, device_index, max_width, max_height)
+        elif self.source != source:
             if max_width > self.max_width or max_height > self.max_height:
                 self.reset()
-                self._construct(file_path, nvc, device_index, max_width, max_height)
+                self._construct(source, nvc, device_index, max_width, max_height)
             else:
                 try:
-                    self.decoder.reconfigure_decoder(file_path)
-                    self.source_path = file_path
+                    self.decoder.reconfigure_decoder(source)
+                    self.source = source
                 except Exception:
                     # reconfigure unsupported/unsafe for this source -> rebuild.
                     self.reset()
-                    self._construct(file_path, nvc, device_index, max_width, max_height)
+                    self._construct(source, nvc, device_index, max_width, max_height)
         return self.decoder
 
 
@@ -354,12 +420,12 @@ class PyNvVideoCodecVideoBackendMixin:
     @classmethod
     def _validate_decoder_caps(
         cls,
-        file_path: str,
+        data: bytes,
         nvc,
         max_width: int | None = None,
         max_height: int | None = None,
     ) -> tuple[int, int]:
-        demuxer = nvc.CreateDemuxer(file_path)
+        demuxer = nvc.CreateDemuxer(io.BytesIO(data).readinto)
         width = demuxer.Width()
         height = demuxer.Height()
         caps = _get_decoder_caps(
@@ -413,23 +479,35 @@ class PyNvVideoCodecVideoBackendMixin:
     @classmethod
     def _read_source_metadata(
         cls,
-        file_path: str,
+        data: bytes,
         nvc,
         max_width: int,
         max_height: int,
+        *,
+        include_keyframes: bool = False,
     ) -> PyNvVideoCodecSourceMetadata:
         with cls._borrow_decoder_slot() as decoder_slot:
             with cls._torch_stream_context(decoder_slot.stream):
                 decoder = decoder_slot.get_decoder(
-                    file_path,
+                    data,
                     nvc,
                     device_index=cls._DEVICE_INDEX,
                     max_width=max_width,
                     max_height=max_height,
                 )
+                key_frame_indices: tuple[int, ...] = ()
                 try:
                     metadata = decoder.get_stream_metadata()
                     total_frames_num = len(decoder)
+                    # Only scan the entire stream if finding keyframes.
+                    if include_keyframes:
+                        scanned = decoder.get_scanned_stream_metadata()
+                        key_frame_indices = tuple(
+                            int(index)
+                            for index in cls._metadata_value(
+                                scanned, "key_frame_indices", default=()
+                            )
+                        )
                 finally:
                     del decoder
             width = int(cls._metadata_value(metadata, "width", default=0))
@@ -456,12 +534,13 @@ class PyNvVideoCodecVideoBackendMixin:
                 source=VideoSourceMetadata(total_frames_num, original_fps, duration),
                 width=width,
                 height=height,
+                key_frame_indices=key_frame_indices,
             )
 
     @classmethod
     def _decode_to_pinned_host(
         cls,
-        file_path: str,
+        data: bytes,
         frame_idx: list[int],
         nvc,
         max_width: int,
@@ -476,7 +555,7 @@ class PyNvVideoCodecVideoBackendMixin:
             stream = decoder_slot.stream
             with cls._torch_stream_context(stream):
                 decoder = decoder_slot.get_decoder(
-                    file_path,
+                    data,
                     nvc,
                     device_index=cls._DEVICE_INDEX,
                     max_width=max_width,
@@ -557,69 +636,67 @@ class PyNvVideoCodecVideoBackendMixin:
         target: VideoTargetMetadata,
         max_width: int | None = None,
         max_height: int | None = None,
+        *,
+        keyframe_sampling: str | None = None,
         **kwargs,
     ) -> tuple[npt.NDArray, VideoSourceMetadata, list[int], list[int]]:
         import PyNvVideoCodec as nvc
 
         from vllm.multimodal.gpu_ipc_memory import get_mm_gpu_ipc_pool
 
-        temp_fd, temp_path = tempfile.mkstemp(suffix=".mp4")
+        invalid_video = False
         try:
-            with os.fdopen(temp_fd, "wb") as temp_file:
-                temp_file.write(data)
-
-            invalid_video = False
-            try:
-                decoder_max_width, decoder_max_height = cls._validate_decoder_caps(
-                    temp_path,
-                    nvc,
-                    max_width=max_width,
-                    max_height=max_height,
-                )
-            except Exception as exc:
-                if not isinstance(exc, _pynvvideocodec_exception_types(nvc)):
-                    raise
-                invalid_video = True
-            if invalid_video:
-                raise ValueError("Invalid or unsupported video file.")
-
-            try:
-                gpu_source = cls._read_source_metadata(
-                    temp_path, nvc, decoder_max_width, decoder_max_height
-                )
-            except Exception as exc:
-                if not isinstance(exc, _pynvvideocodec_exception_types(nvc)):
-                    raise
-                invalid_video = True
-            if invalid_video:
-                raise ValueError("Invalid or unsupported video file.")
-            check_frame_pixel_limit(gpu_source.width, gpu_source.height)
-            source = loader_cls._prepare_source(gpu_source.source)
-            frame_idx = loader_cls.compute_frames_index_to_sample(
-                source=source, target=target, **kwargs
+            decoder_max_width, decoder_max_height = cls._validate_decoder_caps(
+                data,
+                nvc,
+                max_width=max_width,
+                max_height=max_height,
             )
-            raw_frame_bytes = len(frame_idx) * gpu_source.height * gpu_source.width * 3
-            pool = get_mm_gpu_ipc_pool()
-            if pool is None or raw_frame_bytes == 0:
+            gpu_source = cls._read_source_metadata(
+                data,
+                nvc,
+                decoder_max_width,
+                decoder_max_height,
+                include_keyframes=keyframe_sampling is not None,
+            )
+        except Exception as exc:
+            if not isinstance(exc, _pynvvideocodec_exception_types(nvc)):
+                raise
+            invalid_video = True
+        if invalid_video:
+            raise ValueError("Invalid or unsupported video file.")
+        check_frame_pixel_limit(gpu_source.width, gpu_source.height)
+        source = loader_cls._prepare_source(gpu_source.source)
+        frame_idx = loader_cls.compute_frames_index_to_sample(
+            source=source, target=target, **kwargs
+        )
+        if keyframe_sampling is not None:
+            frame_idx = _sample_nearest_keyframes(
+                frame_idx,
+                gpu_source.key_frame_indices,
+                source.total_frames_num,
+            )
+        charge_sampled_frames(len(frame_idx), gpu_source.width, gpu_source.height)
+        raw_frame_bytes = len(frame_idx) * gpu_source.height * gpu_source.width * 3
+        pool = get_mm_gpu_ipc_pool()
+        if pool is None or raw_frame_bytes == 0:
+            frames = cls._decode_to_pinned_host(
+                data,
+                frame_idx,
+                nvc,
+                decoder_max_width,
+                decoder_max_height,
+            )
+        else:
+            lease_bytes = raw_frame_bytes * _PYNVVC_LEASE_MULTIPLIER
+            with pool.acquire(lease_bytes):
                 frames = cls._decode_to_pinned_host(
-                    temp_path,
+                    data,
                     frame_idx,
                     nvc,
                     decoder_max_width,
                     decoder_max_height,
                 )
-            else:
-                with pool.acquire(raw_frame_bytes):
-                    frames = cls._decode_to_pinned_host(
-                        temp_path,
-                        frame_idx,
-                        nvc,
-                        decoder_max_width,
-                        decoder_max_height,
-                    )
-        finally:
-            with suppress(FileNotFoundError):
-                os.unlink(temp_path)
 
         valid_frame_indices = frame_idx[: int(frames.shape[0])]
         return frames, source, frame_idx, valid_frame_indices

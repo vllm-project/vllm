@@ -71,6 +71,7 @@ async fn main() -> Result<()> {
         model_name: args.model.clone(),
         client_index: args.client_index,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     })
     .await
     .context("failed to connect to external vLLM engine")?;
@@ -114,7 +115,7 @@ async fn main() -> Result<()> {
         println!("sleep_wake=skipped");
     } else {
         let sleep_level = SleepLevel::try_from(args.sleep_level).map_err(anyhow::Error::msg)?;
-        client.sleep(sleep_level, args.sleep_mode).await.with_context(|| {
+        client.sleep(sleep_level, args.sleep_mode, true).await.with_context(|| {
             format!(
                 "failed to call sleep utility with level={} mode={}",
                 args.sleep_level, args.sleep_mode
