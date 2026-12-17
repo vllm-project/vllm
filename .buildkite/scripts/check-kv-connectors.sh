@@ -18,7 +18,7 @@ import sys
 import torch
 
 if torch.version.hip is not None:
-    required = ("tblib", "lm-eval")
+    required = ("tblib", "lm-eval", "mooncake-transfer-engine-rocm")
 else:
     cuda_major = torch.version.cuda.split(".", 1)[0]
     if cuda_major != "13":
