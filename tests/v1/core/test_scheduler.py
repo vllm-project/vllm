@@ -5,16 +5,19 @@ import random
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import numpy as np
 import pytest
 import torch
 from transformers import OPTConfig
 
-from tests.v1.kv_connector.unit.utils import MockKVConnectorMetadata
+from tests.distributed.conftest import MockSubscriber
+from tests.v1.kv_connector.unit.utils import MockKVConnector, MockKVConnectorMetadata
 from vllm.config import (
     CacheConfig,
     ECTransferConfig,
+    KVEventsConfig,
     KVTransferConfig,
     LoRAConfig,
     ModelConfig,
@@ -42,6 +45,13 @@ from vllm.distributed.ec_transfer.ec_connector.example_connector import (
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
 from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
 from vllm.distributed.ec_transfer.ec_events import AllECCleared, ECStored
+from vllm.distributed.kv_events import (
+    AllBlocksCleared,
+    BlockRemoved,
+    BlockStored,
+    KVCacheEvent,
+    KVEventBatch,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
     ExampleConnectorMetadata,
 )
@@ -80,8 +90,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SlidingWindowManager,
 )
-from vllm.v1.engine import CheckpointState, FinishReason
-from vllm.v1.engine.core import EngineCore
+from vllm.v1.engine import CheckpointState, FinishReason, UtilityOutput
+from vllm.v1.engine.core import EngineCore, EngineCoreProc
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
@@ -3195,6 +3205,177 @@ def test_scheduler_reset_prefix_cache():
 
     for i, request in enumerate(requests):
         assert list(scheduler.waiting)[i] == request
+
+
+class ResetEventConnector(MockKVConnector):
+    """Stand in for an external cache that may reject a reset."""
+
+    _removed: BlockRemoved | None = None
+
+    def reset_cache(self) -> bool:
+        config = self._kv_transfer_config.kv_connector_extra_config
+        if config.get("raise_on_reset"):
+            raise RuntimeError("external cache reset failed")
+        success = config["reset_success"]
+        if success:
+            self._removed = BlockRemoved(block_hashes=[1], medium="CPU")
+        return bool(success)
+
+    def take_events(self) -> list[BlockRemoved]:
+        event, self._removed = self._removed, None
+        return [event] if event is not None else []
+
+
+@pytest.fixture
+def reset_event_subscriber():
+    endpoint = f"inproc://reset-prefix-cache-{uuid4()}"
+    subscriber = MockSubscriber(endpoint, decode_type=KVEventBatch)
+    try:
+        yield KVEventsConfig(enable_kv_cache_events=True, endpoint=endpoint), subscriber
+    finally:
+        subscriber.close()
+
+
+def test_pause_with_cache_clear_publishes_kv_event(reset_event_subscriber):
+    config, subscriber = reset_event_subscriber
+    scheduler = create_scheduler(enable_prefix_caching=True, kv_events_config=config)
+    try:
+        (request,) = create_requests(num_requests=1, num_tokens=32, ignore_eos=True)
+        scheduler.add_request(request)
+        scheduler.update_from_output(
+            scheduler.schedule(),
+            ModelRunnerOutput(
+                req_ids=[request.request_id],
+                sampled_token_ids=[[1]],
+            ),
+        )
+        assert scheduler.running == [request]
+        stored = subscriber.receive_one(timeout=5000)
+        assert stored is not None, "did not receive BlockStored before pausing"
+        assert any(isinstance(event, BlockStored) for event in stored[1].events)
+
+        core = object.__new__(EngineCoreProc)
+        core._checkpoint_state = CheckpointState.RUNNING
+        core._kv_cache_reclaimable = False
+        core.scheduler = scheduler
+        core.vllm_config = scheduler.vllm_config
+        core.model_executor = Mock(is_sleeping=False, vllm_config=core.vllm_config)
+        core.batch_queue = None
+        core.engines_running = False
+
+        assert core.pause_generation(mode="keep", clear_cache=True) is None
+        assert core.is_scheduler_paused()
+        assert list(scheduler.waiting) == [request]
+        cleared = subscriber.receive_one(timeout=5000)
+        assert cleared is not None, "did not receive AllBlocksCleared while paused"
+        assert cleared[1].events == [AllBlocksCleared()]
+    finally:
+        scheduler.shutdown()
+
+
+def test_failed_reset_prefix_cache_does_not_publish(reset_event_subscriber):
+    config, subscriber = reset_event_subscriber
+    scheduler = create_scheduler(enable_prefix_caching=True, kv_events_config=config)
+    try:
+        (request,) = create_requests(num_requests=1)
+        scheduler.add_request(request)
+        assert request.request_id in scheduler.schedule().num_scheduled_tokens
+        assert not scheduler.reset_prefix_cache()
+        assert subscriber.receive_one(timeout=100) is None
+
+        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+        assert scheduler.reset_prefix_cache()
+        message = subscriber.receive_one(timeout=5000)
+        assert message is not None, "No KV cache event was published on reset"
+        seq, batch = message
+        assert seq == 0
+        assert batch.events == [AllBlocksCleared()]
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("connector_reset_success", [False, True])
+def test_reset_prefix_cache_publishes_local_and_connector_events(
+    connector_reset_success: bool,
+    reset_event_subscriber,
+):
+    config, subscriber = reset_event_subscriber
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        kv_events_config=config,
+        use_kv_connector=KVTransferConfig(
+            kv_connector="ResetEventConnector",
+            kv_connector_module_path=__name__,
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "matched_tokens": 0,
+                "is_async": False,
+                "reset_success": connector_reset_success,
+            },
+        ),
+    )
+    try:
+        assert not scheduler.has_requests()
+        reset_success = scheduler.reset_prefix_cache(reset_connector=True)
+        assert reset_success is connector_reset_success
+        message = subscriber.receive_one(timeout=5000)
+        assert message is not None, "No KV cache event was published on reset"
+        expected_events: list[KVCacheEvent] = [AllBlocksCleared()]
+        if connector_reset_success:
+            expected_events.append(BlockRemoved(block_hashes=[1], medium="CPU"))
+        assert message[1].events == expected_events
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("local_reset_success", [False, True])
+def test_reset_prefix_cache_connector_exception(
+    local_reset_success: bool,
+    reset_event_subscriber,
+):
+    config, subscriber = reset_event_subscriber
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        kv_events_config=config,
+        use_kv_connector=KVTransferConfig(
+            kv_connector="ResetEventConnector",
+            kv_connector_module_path=__name__,
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "matched_tokens": 0,
+                "is_async": False,
+                "raise_on_reset": True,
+            },
+        ),
+    )
+    try:
+        if not local_reset_success:
+            (request,) = create_requests(num_requests=1)
+            scheduler.add_request(request)
+            assert request.request_id in scheduler.schedule().num_scheduled_tokens
+
+        outputs: list[UtilityOutput] = []
+        EngineCoreProc._invoke_utility_method(
+            "reset_prefix_cache",
+            lambda: scheduler.reset_prefix_cache(reset_connector=True),
+            UtilityOutput(call_id=1),
+            outputs.append,
+        )
+        (output,) = outputs
+        assert output.result is None
+        assert output.failure_message == (
+            "Call to reset_prefix_cache method failed: external cache reset failed"
+        )
+        if local_reset_success:
+            message = subscriber.receive_one(timeout=5000)
+            assert message is not None, "No KV cache event was published on reset"
+            seq, batch = message
+            assert seq == 0
+            assert batch.events == [AllBlocksCleared()]
+        else:
+            assert subscriber.receive_one(timeout=100) is None
+    finally:
+        scheduler.shutdown()
 
 
 @pytest.mark.parametrize("reset_successful", [False, True])
