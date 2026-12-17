@@ -3451,7 +3451,6 @@ class MooncakeConnectorWorker:
             self._log_debug_cache_registration(layer_name, cache)
             group_index = self.kv_cache_config.transfer_group_index_by_layer[layer_name]
             storage = cache.untyped_storage()
-            explicit_block_len = layout.block_length(layer_spec, cache)
             storage_addr = storage.data_ptr()
             host_group = self.kv_cache_config.transfer_groups[group_index].host_resident
             if not (skip_host and host_group) and storage_addr not in seen_storage_ptrs:
@@ -3572,6 +3571,9 @@ class MooncakeConnectorWorker:
                 block_len = region_cache.stride(0) * region_cache.element_size()
                 region_base_addresses.append(base_addr)
 
+                # A per-head region is narrower than the layer's component, so
+                # size it on the region rather than the unsplit cache.
+                explicit_block_len = layout.block_length(layer_spec, region_cache)
                 if explicit_block_len is not None:
                     kv_block_len = explicit_block_len
                 elif isinstance(layer_spec, AttentionSpec) and block_is_contiguous:

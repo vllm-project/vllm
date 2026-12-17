@@ -2938,6 +2938,57 @@ def test_register_kv_caches_uses_component_payload_length():
             assert base + (num_blocks - 1) * stride + payload <= storage_end
 
 
+def test_register_kv_caches_separate_layer_tensors_per_head_payload():
+    """A per-head region is sized by its own payload, not the whole component."""
+    spec = AttentionSpec(
+        block_size=maybe_update_block_size(16),
+        num_kv_heads=4,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    layer_name = "model.layers.0.self_attn"
+    num_blocks = 2
+    head_block_elems = spec.block_size * spec.head_size
+
+    def lhbnc_component() -> torch.Tensor:
+        # [B, H, N, C] over a [H, B, N, C] storage: cache[0] is not dense, so
+        # registration splits the component into one region per head.
+        return torch.as_strided(
+            torch.zeros(
+                num_blocks * spec.num_kv_heads * head_block_elems, dtype=spec.dtype
+            ),
+            (num_blocks, spec.num_kv_heads, spec.block_size, spec.head_size),
+            (
+                head_block_elems,
+                num_blocks * head_block_elems,
+                spec.head_size,
+                1,
+            ),
+        )
+
+    k_cache = lhbnc_component()
+    v_cache = lhbnc_component()
+    head_bytes = head_block_elems * k_cache.element_size()
+
+    with mooncake_register_worker(_make_test_kv_cache_config()) as (worker, _reg):
+        worker._layer_specs[layer_name] = spec
+        with patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake."
+            "mooncake_connector.get_layer_cache_layout",
+            return_value=SeparateLayerCacheLayout(),
+        ):
+            worker.register_kv_caches({layer_name: (k_cache, v_cache)})
+
+        expected_addrs = [
+            component[:, head].data_ptr()
+            for component in (k_cache, v_cache)
+            for head in range(spec.num_kv_heads)
+        ]
+        assert worker.kv_caches_base_addr == expected_addrs
+        assert worker.block_len_per_layer == [head_bytes] * len(expected_addrs)
+        assert worker.kv_block_len_per_layer == [head_bytes] * len(expected_addrs)
+
+
 def test_register_noncontiguous_packed_allows_matching_pp():
     """Same PP on both sides can still register a non-contiguous packed row.
 
