@@ -624,6 +624,30 @@ def has_flashinfer_topk_varlen_gvr2() -> bool:
 
 
 @functools.cache
+def has_flashinfer_qsa_native() -> bool:
+    """Return `True` if FlashInfer ships the native QSA kernels.
+
+    Feature-detected on the public functions vLLM calls: sparse paged
+    attention, paged MQA indexer decode/prefill logits, and their warmup.
+    """
+    if not has_flashinfer():
+        return False
+    try:
+        flashinfer = _get_submodule("flashinfer")
+    except (OSError, RuntimeError):
+        return False
+    return flashinfer is not None and all(
+        callable(getattr(flashinfer, name, None))
+        for name in (
+            "qsa_sparse_paged_attention",
+            "qsa_paged_mqa_logits",
+            "qsa_paged_mqa_prefill_logits",
+            "warmup_qsa_native",
+        )
+    )
+
+
+@functools.cache
 def has_flashinfer_msa() -> bool:
     """Return `True` if FlashInfer MiniMax Sparse Attention (MSA) ops are
     available. Which architectures they serve depends on the build."""
