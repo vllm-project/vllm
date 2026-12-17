@@ -121,16 +121,82 @@ _GFX12X_DECODE_MAX_ROWS = 512
 _GFX12X_DECODE_TILES = {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4}
 _GFX12X_BATCH_TILES = {"block_m": 64, "block_n": 256, "block_k": 64, "num_warps": 8}
 
+# Scoped 32-expert padded 3072x3072 monolithic BF16 specialization on gfx12x:
+# block_k=128 for 1..128 tokens and a mid-batch 32x64x128 tier for 129..192
+# tokens avoid jumping straight to 64x256x64 above 128 tokens.
+_GFX12X_32E_NUM_EXPERTS = 32
+_GFX12X_32E_DIM = 3072
+_GFX12X_32E_DECODE_MAX_TOKENS = 128
+_GFX12X_32E_MID_MAX_TOKENS = 192
+_GFX12X_32E_DECODE_TILES = {
+    "block_m": 16,
+    "block_n": 64,
+    "block_k": 128,
+    "num_warps": 4,
+}
+_GFX12X_32E_MID_TILES = {
+    "block_m": 32,
+    "block_n": 64,
+    "block_k": 128,
+    "num_warps": 4,
+}
 
-def _constrain_gfx12x_tiles(num_rows: int) -> None:
+
+def _select_gfx12x_tiles(
+    num_rows: int,
+    *,
+    num_tokens: int | None = None,
+    num_experts: int | None = None,
+    hidden_dim: int | None = None,
+    inter_dim: int | None = None,
+    dtype: torch.dtype | None = None,
+    has_expert_map: bool = False,
+) -> dict[str, int]:
+    if (
+        not has_expert_map
+        and dtype == torch.bfloat16
+        and num_experts == _GFX12X_32E_NUM_EXPERTS
+        and hidden_dim == _GFX12X_32E_DIM
+        and inter_dim == _GFX12X_32E_DIM
+        and num_tokens is not None
+        and 1 <= num_tokens <= _GFX12X_32E_MID_MAX_TOKENS
+    ):
+        return (
+            _GFX12X_32E_DECODE_TILES
+            if num_tokens <= _GFX12X_32E_DECODE_MAX_TOKENS
+            else _GFX12X_32E_MID_TILES
+        )
+    return (
+        _GFX12X_DECODE_TILES
+        if num_rows <= _GFX12X_DECODE_MAX_ROWS
+        else _GFX12X_BATCH_TILES
+    )
+
+
+def _constrain_gfx12x_tiles(
+    num_rows: int,
+    *,
+    num_tokens: int | None = None,
+    num_experts: int | None = None,
+    hidden_dim: int | None = None,
+    inter_dim: int | None = None,
+    dtype: torch.dtype | None = None,
+    has_expert_map: bool = False,
+) -> None:
     """Pin the matmul tiles for the following calls on gfx12x (triton_kernels 3.8)."""
     from vllm.platforms.rocm import on_gfx12x
 
     if on_gfx12x():
         update_opt_flags_constraints(
-            _GFX12X_DECODE_TILES
-            if num_rows <= _GFX12X_DECODE_MAX_ROWS
-            else _GFX12X_BATCH_TILES
+            _select_gfx12x_tiles(
+                num_rows,
+                num_tokens=num_tokens,
+                num_experts=num_experts,
+                hidden_dim=hidden_dim,
+                inter_dim=inter_dim,
+                dtype=dtype,
+                has_expert_map=has_expert_map,
+            )
         )
 
 
@@ -796,7 +862,15 @@ def triton_kernel_fused_experts(
         assert quant_config is not None
         M, K = hidden_states.shape[-2:]
         _constrain_gfx942_tiles(M * topk)
-        _constrain_gfx12x_tiles(M * topk)
+        _constrain_gfx12x_tiles(
+            M * topk,
+            num_tokens=M,
+            num_experts=w1.shape[0],
+            hidden_dim=K,
+            inter_dim=w2.shape[1],
+            dtype=hidden_states.dtype,
+            has_expert_map=expert_map is not None,
+        )
         a_ragged = routing_data.ragged
         gather_tok = routing_data.gather_tok
         gammas = routing_data.gate_scal
@@ -1441,7 +1515,15 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
             act_out_dim = self.adjust_N_for_activation(w1.shape[2], activation)
             M, K = hidden_states.shape[-2:]
             _constrain_gfx942_tiles(M * topk)
-            _constrain_gfx12x_tiles(M * topk)
+            _constrain_gfx12x_tiles(
+                M * topk,
+                num_tokens=M,
+                num_experts=local_num_experts,
+                hidden_dim=K,
+                inter_dim=w2.shape[1],
+                dtype=hidden_states.dtype,
+                has_expert_map=expert_map is not None,
+            )
             a_ragged = routing_data.ragged
             gather_tok = routing_data.gather_tok
             gammas = routing_data.gate_scal
