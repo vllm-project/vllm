@@ -311,6 +311,10 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self.moe_intermediate_size = config.moe_intermediate_size
         self.eps = config.rms_norm_eps
         parallel_config = vllm_config.parallel_config
+        # `AmdKernelsConfig.ergo_relu2_row_skip`: w2 re-laid at load for the
+        # experts route, its only reader
+        self.relu2_row_skip = vllm_config.kernel_config.amd_kernels.ergo_relu2_row_skip
+        self.max_step_rows = vllm_config.scheduler_config.max_num_batched_tokens
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
         enable_eplb = self.enable_eplb = parallel_config.enable_eplb
         if parallel_config.enable_elastic_ep:
@@ -513,6 +517,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 )
         experts.post_gemm2_hook = self._finalize_routes
         self._prepare_amd_kernels(experts)
+        self._check_w2_rows()
 
     def _prepare_amd_kernels(self, experts) -> None:
         if self.tp_experts or self.is_sequence_parallel:
@@ -557,6 +562,22 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                     self.shared_act_fn,
                     prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
                 )
+
+    def _check_w2_rows(self) -> None:
+        """`ergo_relu2_row_skip`: the route took this layer's experts, and w2
+        is in the row layout (the startup checks cover the deployment; this
+        covers the layer)."""
+        if not self.relu2_row_skip:
+            return
+        if self.akr_experts is None:
+            raise ValueError(
+                "ergo_relu2_row_skip: the amd_kernels moe_experts route does not "
+                "serve this layer's experts (see the route's log line)"
+            )
+        logger.info_once(
+            "ergo_relu2_row_skip: the routed w2 is re-laid for the amd_kernels "
+            "experts route"
+        )
 
     @property
     def _expert_slot_map(self) -> torch.Tensor | None:
@@ -723,6 +744,13 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             return sp_reduce_scatter_fp32(routed), sp_reduce_scatter_fp32(shared)
         if self.akr_experts is not None and self.akr_experts.serves(x):
             return self._forward_amd_kernels(x)
+        if self.relu2_row_skip:
+            # unreachable: the startup checks refuse every deployment the route
+            # could decline
+            raise RuntimeError(
+                "ergo_relu2_row_skip: the amd_kernels experts route declined "
+                f"{tuple(x.shape)} {x.dtype} rows; no other path reads the re-laid w2"
+            )
         shared = self._shared_expert(x)
         # The hook swaps the partial shared row for the reduced one.
         self._tp_shared = shared if self.tp_experts else None
