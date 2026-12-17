@@ -9,7 +9,7 @@ a runtime by platform lives in `factory.py`.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -40,8 +40,14 @@ class DeviceRuntime(ABC):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        autotune: Callable[[list[int], int], int | None] | None = None,
     ) -> CopyEngine:
-        """Create the copy engine for one transfer direction."""
+        """Create the copy engine for one transfer direction.
+
+        `autotune`, given the copy sizes and the Triton kernel chunk, returns
+        the batch size from which Triton is used (None: DMA only). It replaces
+        the tuned constants and is only called where Triton can serve loads.
+        """
 
     def relax_stream_capture(self) -> None:  # noqa: B027
         """Allow host registration while another thread captures a graph."""

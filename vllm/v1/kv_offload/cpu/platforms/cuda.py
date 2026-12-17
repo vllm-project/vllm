@@ -71,6 +71,7 @@ def swap_blocks_batch(
     is_src_access_order_any: bool = False,
     *,
     bytes_per_chunk: int,
+    min_n: int = MIN_N,
 ) -> None:
     """Triton implementation of `swap_blocks_batch` for small CPU->device batches.
 
@@ -78,7 +79,7 @@ def swap_blocks_batch(
     """
     n = src_addrs.numel()
     # Too few descriptors to amortize Triton's launch cost.
-    if n < MIN_N:
+    if n < min_n:
         ops.swap_blocks_batch(
             src_addrs,
             dst_addrs,
@@ -177,6 +178,7 @@ class CudaRuntime(DeviceRuntime):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        autotune: Callable[[list[int], int], int | None] | None = None,
     ) -> Callable[..., None]:
         # device->CPU is bandwidth-bound; the dedicated copy engine beats
         # Triton. The Triton kernel dereferences CPU pointers on the GPU,
@@ -186,15 +188,19 @@ class CudaRuntime(DeviceRuntime):
         # Fall back to the C++ DMA path where Triton isn't usable.
         if not HAS_TRITON:
             return ops.swap_blocks_batch
-        # Triton wins only on small, 8-byte-aligned payloads.
-        if (
-            not page_sizes
-            or max(page_sizes) >= THRESHOLD_BYTES
-            or any(s % 8 for s in page_sizes)
-        ):
+        # The Triton kernel copies whole 8-byte words per descriptor.
+        if not page_sizes or any(s % 8 for s in page_sizes):
             return ops.swap_blocks_batch
         chunk = min(triton.next_power_of_2(max(page_sizes)), 8192)
-        return functools.partial(swap_blocks_batch, bytes_per_chunk=chunk)
+        if autotune is None:
+            # Triton wins only on small payloads.
+            if max(page_sizes) >= THRESHOLD_BYTES:
+                return ops.swap_blocks_batch
+            return functools.partial(swap_blocks_batch, bytes_per_chunk=chunk)
+        min_n = autotune(sorted(set(page_sizes)), chunk)
+        if min_n is None:
+            return ops.swap_blocks_batch
+        return functools.partial(swap_blocks_batch, bytes_per_chunk=chunk, min_n=min_n)
 
     def create_copy_engine(
         self,
@@ -202,13 +208,14 @@ class CudaRuntime(DeviceRuntime):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        autotune: Callable[[list[int], int], int | None] | None = None,
     ) -> CopyEngine:
         return CopyEngineFactory.create(
             "torch",
             config=TorchEngineConfig(
                 device_module=torch.cuda,
                 copy_fn=self._select_copy_fn(
-                    device_to_cpu, host_memory_is_pinned, page_sizes
+                    device_to_cpu, host_memory_is_pinned, page_sizes, autotune
                 ),
                 clear_error=_clear_pending_device_error,
                 # Event timing fails under NVIDIA Confidential Computing
