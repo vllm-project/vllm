@@ -48,8 +48,15 @@ The `vllm snapshot create/restore` CLI currently requires:
   a trusted host or network boundary, or external controls. See the vLLM
   [Security guide](../usage/security.md).
 - [CRIU](https://github.com/checkpoint-restore/criu), its CUDA plugin, a
-  `cuda-checkpoint`-compatible helper, and `nvidia-smi` on `PATH`.
-- Root or passwordless `sudo` for CRIU.
+  `cuda-checkpoint`-compatible helper, and `nvidia-smi` on `PATH`. Portable
+  snapshots (`--portable`) require a CRIU build including
+  [checkpoint-restore/criu#3310](https://github.com/checkpoint-restore/criu/pull/3310)
+  so CRIU resets its `pid_for_children` namespace after forking into an
+  external PID namespace.
+- Root or root-equivalent passwordless `sudo` for CRIU (and portable restore's
+  PID namespace launcher; under `sudo`, the Python interpreter, standard
+  library, and helper paths must be owned by root or the invoking user and not
+  writable by other users).
 - `io_uring` disabled before launch because CRIU cannot dump it. Use
   `kernel.io_uring_disabled=1` for an unprivileged process. A process running
   as root, including the `docker exec` flow below, bypasses `=1`, so use `=2`
@@ -91,6 +98,13 @@ The `vllm snapshot create/restore` CLI currently requires:
   directory holding it does not travel with the artifact, so restore writes
   the log back when the directory has none, and crops a log an earlier
   restore left behind.
+- Portable process trees cannot contain PID 1, and portable restore must run
+  under the same UID that created the snapshot. Containers restoring portable
+  artifacts must permit `unshare(CLONE_NEWPID | CLONE_NEWNS)`, `setns`, and
+  mounting `proc` on `/proc`. When restoring as root, the namespace PID 1 stub
+  sets `PR_SET_NO_NEW_PRIVS` and intentionally retains root capabilities; when
+  restoring as non-root via `sudo`, it drops credentials and clears
+  capabilities before connecting to the controller's private arming socket.
 
 The official CUDA 13 `vllm/vllm-openai` Linux x86-64 images include the
 snapshot runtime. CUDA 12.x and Arm64 images omit it. A compatible host
@@ -183,11 +197,22 @@ The pre-release port probe is best-effort only. It neither reserves the port
 nor authenticates the listener that appears afterward.
 
 Rollback terminates and waits for the restored tree after process identity
-verification succeeds. If verification fails, vLLM writes an abort marker for
-the snapshot server instead of signaling unverified PIDs. If that server has
-already exited, surviving engine processes can require operator cleanup.
-Verify that the previous tree has stopped before retrying; do not kill a process
-solely because its PID appears in the manifest, since PIDs can be reused.
+verification succeeds. If verification fails on an in-place restore, vLLM
+writes an abort marker for the snapshot server instead of signaling unverified
+PIDs, and surviving engine processes can require operator cleanup. Portable
+snapshots mark their PID namespace as external (`external_pid_namespace: true`
+in `manifest.json`) at capture time and restore it into a fresh PID and mount
+namespace (`--inherit-fd` and `--join-ns mnt`), so restored processes keep
+their captured inner PIDs without colliding with host PIDs while CRIU records
+the caller-visible outer root PID in `restored.pid` (legacy portable artifacts
+without `external_pid_namespace` continue to use the non-isolated restore path).
+On restore failure or controller crash before completion, closing the private
+arming channel or terminating the namespace PID 1 stub tears down the entire
+namespace directly; once complete, the controller arms the stub and it exits
+automatically after the restored tree stops. Verify that a
+previous tree has stopped before retrying; do not kill a process solely because
+its PID appears in the manifest (portable manifests record inner namespace
+PIDs, and host PIDs can be reused).
 
 The artifact is reusable after its previous restored tree stops. Only one
 snapshot or external CRIU operation may use a shared `/dev/shm` mount at a time.
