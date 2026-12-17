@@ -1054,7 +1054,7 @@ async def test_per_video_kwargs_http_validation(
     )
     stream_finished = False
     mm_preprocessing_config = MultiModalPreprocessingConfig(
-        trust_request_mm_kwargs=trust
+        mm_config=None, trust_request_mm_kwargs=trust
     )
 
     async def backend(request):

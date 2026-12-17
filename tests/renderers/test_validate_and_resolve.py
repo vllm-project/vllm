@@ -6,7 +6,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from transformers import GPT2Config
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import GPT2Config, TokenizersBackend
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.exceptions import VLLMValidationError
@@ -22,21 +24,19 @@ from vllm.renderers.types import ChatTemplateConfig, MultiModalPreprocessingConf
 
 @pytest.fixture
 def make_renderer(tmp_path: Path) -> Iterator[Callable[..., HfRenderer]]:
-    """Factory for a tokenizer-less `HfRenderer` on a synthetic GPT2 config."""
+    """Factory for an `HfRenderer` on a synthetic GPT2 config."""
     GPT2Config(architectures=["GPT2LMHeadModel"]).save_pretrained(tmp_path)
     created: list[HfRenderer] = []
 
     def _factory(
         *,
         chat_template_config: ChatTemplateConfig | None = None,
-        mm_preprocessing_config: MultiModalPreprocessingConfig | None = None,
+        tokenizer: TokenizersBackend | None = None,
     ) -> HfRenderer:
         model_config = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
-        renderer = HfRenderer(VllmConfig(model_config=model_config), tokenizer=None)
+        renderer = HfRenderer(VllmConfig(model_config=model_config), tokenizer)
         if chat_template_config is not None:
             renderer.set_chat_template_config(chat_template_config)
-        if mm_preprocessing_config is not None:
-            renderer.set_mm_preprocessing_config(mm_preprocessing_config)
         created.append(renderer)
         return renderer
 
@@ -279,16 +279,17 @@ class TestValidateChatTemplateOverrideConfig:
 # ============================================================================
 
 
-def test_fingerprint_records_configured_mm_kwargs(make_renderer):
-    from vllm.renderers.fingerprint import RenderFingerprintSettings, _flags
+def test_mm_preprocessing_requires_explicit_model_config():
+    with pytest.raises(TypeError, match="mm_config"):
+        MultiModalPreprocessingConfig()  # type: ignore[call-arg]
 
-    config = MultiModalPreprocessingConfig(
-        raw_mm_processor_kwargs={"max_pixels": 1024},
-        raw_media_io_kwargs={"video": {"num_frames": 8}},
-    )
+
+def test_fingerprint_updates_when_mm_preprocessing_config_changes(make_renderer):
+    from vllm.renderers.fingerprint import RenderFingerprintSettings
+
     renderer = make_renderer(
         chat_template_config=ChatTemplateConfig(chat_template="{{ messages }}"),
-        mm_preprocessing_config=config,
+        tokenizer=TokenizersBackend(tokenizer_object=Tokenizer(WordLevel())),
     )
     settings = RenderFingerprintSettings(
         tokenizer_mode="auto",
@@ -299,7 +300,21 @@ def test_fingerprint_records_configured_mm_kwargs(make_renderer):
         hf_overrides=None,
         anthropic_disabled_thinking_effort="none",
     )
-    flags = _flags(renderer, settings)
+    renderer.set_fingerprint_settings(settings)
+    before = renderer.fingerprint
+    assert before is not None
+
+    renderer.set_mm_preprocessing_config(
+        MultiModalPreprocessingConfig(
+            mm_config=None,
+            raw_mm_processor_kwargs={"max_pixels": 1024},
+            raw_media_io_kwargs={"video": {"num_frames": 8}},
+        )
+    )
+    after = renderer.fingerprint
+    assert after is not None
+    assert after.render_fingerprint != before.render_fingerprint
+    flags = after.manifest["flags"]
     assert flags["mm_processor_kwargs"] == {"max_pixels": 1024}
     assert flags["media_io_kwargs"] == {"video": {"num_frames": 8}}
 

@@ -619,7 +619,10 @@ async def test_online_renderer_rejects_media_io_kwargs_by_default(mm_policy_rend
 
 def test_trust_request_mm_kwargs_opt_in_allows_overrides(mm_policy_renderer):
     mm_policy_renderer.set_mm_preprocessing_config(
-        MultiModalPreprocessingConfig(trust_request_mm_kwargs=True)
+        MultiModalPreprocessingConfig(
+            mm_config=mm_policy_renderer.model_config.multimodal_config,
+            trust_request_mm_kwargs=True,
+        )
     )
     mm_policy_renderer.validate_request_mm_kwargs(
         mm_processor_kwargs={"use_audio_in_video": True},

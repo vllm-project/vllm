@@ -126,7 +126,7 @@ class ChatTemplateConfig:
 class MultiModalPreprocessingConfig:
     """Renderer trust policy and a shared source of model preprocessing defaults."""
 
-    mm_config: "MultiModalConfig | None" = None
+    mm_config: "MultiModalConfig | None"
     trust_request_mm_kwargs: bool = False
     # The render fingerprint records CLI values before model-specific defaults.
     raw_mm_processor_kwargs: dict[str, Any] | None = None

@@ -259,6 +259,7 @@ class BaseRenderer(ABC, Generic[_T]):
         self, config: MultiModalPreprocessingConfig
     ) -> None:
         self.mm_preprocessing_config = config
+        self.__dict__.pop("fingerprint", None)
 
     def set_fingerprint_settings(self, settings: "RenderFingerprintSettings") -> None:
         """Give the renderer the server settings its fingerprint records."""

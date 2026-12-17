@@ -233,7 +233,7 @@ def online_renderer(model_config: MockModelConfig, request) -> OnlineRenderer:
         tokenizer=MagicMock(),
         chat_template_config=ChatTemplateConfig(),
         mm_preprocessing_config=MultiModalPreprocessingConfig(
-            trust_request_mm_kwargs=True
+            mm_config=model_config.multimodal_config, trust_request_mm_kwargs=True
         ),
     )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
