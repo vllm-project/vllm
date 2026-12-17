@@ -167,6 +167,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: bool = False
     VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA: bool = False
     VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS: int = 160
+    VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: int = 32 * 1024
     VLLM_ROCM_USE_AITER_TRITON_ROPE: bool = False
     VLLM_ROCM_USE_AITER_FP8BMM: bool = False
     VLLM_ROCM_USE_AITER_FP4BMM: bool = False
@@ -184,7 +185,7 @@ if TYPE_CHECKING:
     VLLM_DISABLE_COMPILE_CACHE: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
-    VLLM_USE_RUST_FRONTEND: bool | None = False
+    VLLM_USE_RUST_FRONTEND: bool | None = None
     VLLM_USE_RUST_BENCH: bool = False
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
     VLLM_SERVER_DEV_MODE: bool = False
@@ -308,6 +309,7 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
+    VLLM_STARTUP_TIMING_DIR: str | None = None
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
     VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT: bool = False
     VLLM_GPT_OSS_HARMONY_SYSTEM_INSTRUCTIONS: bool = False
@@ -595,7 +597,7 @@ logger = logging.getLogger(__name__)
 
 def _use_rust_frontend() -> bool | None:
     """VLLM_USE_RUST_FRONTEND: True or False when forced, None for "auto"."""
-    value = os.getenv("VLLM_USE_RUST_FRONTEND", "0")
+    value = os.getenv("VLLM_USE_RUST_FRONTEND", "auto")
     if value.strip().lower() == "auto":
         return None
     return bool(int(value))
@@ -844,7 +846,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # used to control the visible devices in the distributed setting
     "CUDA_VISIBLE_DEVICES": lambda: os.environ.get("CUDA_VISIBLE_DEVICES", None),
     # Timeout in seconds for waiting for engine cores to become ready
-    # during startup. Default is 600 seconds (10 minutes).
+    # during startup. When unset, engine startup has no deadline, and the
+    # other waits that read it use 600 seconds.
     "VLLM_ENGINE_READY_TIMEOUT_S": lambda: int(
         os.environ.get("VLLM_ENGINE_READY_TIMEOUT_S", "600")
     ),
@@ -1490,6 +1493,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS", "160")
     ),
+    # Context-token workspace budget per iteration in ROCM_AITER_FA chunked
+    # extend attention (`extend_forward`). Raising this (e.g. 262144 on
+    # 288 GiB MI355X, ~112 MiB workspace) collapses multi-pass 32K KV-gather
+    # + merge_attn_states loops on long prefix-cached extends into 1-2 passes.
+    # The workspace is allocated when the attention metadata builder is created,
+    # after KV cache sizing, so leave room for it in --gpu-memory-utilization.
+    "VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER": lambda: int(
+        os.getenv("VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER", str(32 * 1024))
+    ),
     # Whether to use aiter rope.
     # By default is disabled.
     "VLLM_ROCM_USE_AITER_TRITON_ROPE": lambda: (
@@ -1624,9 +1636,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # parameters in custom ops.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),
     # Which frontend `vllm serve` runs: "1" the Rust frontend binary, "0" the
-    # Python API server process(es), and "auto" the Rust frontend when it can
-    # serve the configuration and the Python frontend otherwise, with the choice
-    # and its reason logged.
+    # Python API server process(es), and "auto" (the default) the Rust frontend
+    # when it can serve the configuration and the Python frontend otherwise,
+    # with the choice and its reason logged.
     "VLLM_USE_RUST_FRONTEND": _use_rust_frontend,
     # If set, use the packaged Rust client for `vllm bench serve`.
     "VLLM_USE_RUST_BENCH": lambda: bool(int(os.getenv("VLLM_USE_RUST_BENCH", "0"))),
@@ -2213,6 +2225,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENABLE_STARTUP_PLAN": lambda: bool(
         int(os.getenv("VLLM_ENABLE_STARTUP_PLAN", "0"))
     ),
+    # If set, each worker writes its startup timing (phase durations and the
+    # kernel compile/autotune time inside them) as JSON to this directory.
+    "VLLM_STARTUP_TIMING_DIR": lambda: os.getenv("VLLM_STARTUP_TIMING_DIR", None),
     # Valid values are container,code_interpreter,web_search_preview
     # ex VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS=container,code_interpreter
     # If the server_label of your mcp tool is not in this list it will
@@ -2448,6 +2463,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_CUDA_COMPATIBILITY_PATH": lambda: os.environ.get(
         "VLLM_CUDA_COMPATIBILITY_PATH", None
     ),
+    # Deprecated: use --skip-model-name-validation instead.
+    # This environment variable will be removed in v0.36.0.
     # Skip model name validation in OpenAI API requests.
     # When set to 1, any model name will be accepted in the 'model' field
     # of API requests. This is useful for proxy/gateway scenarios where
@@ -2627,6 +2644,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_DSV41_EXPERT_COUNTS",
         "VLLM_PORT",
         "VLLM_CACHE_ROOT",
+        "VLLM_STARTUP_TIMING_DIR",
         # Runtime memory-plan persistence; does not affect compiled graphs.
         "VLLM_ENABLE_STARTUP_PLAN",
         # Location-only derived paths: where a cache/config directory lives
