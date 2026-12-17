@@ -1413,12 +1413,13 @@ def _convert_moe_wna16_humming_tensors(
     }
     if has_zero_point:
         qzeros = tensors["qzeros"]
+        # With a single scale group the transposed qzeros is already contiguous
+        # on its size-1 axis, so `contiguous()` keeps a stride `view` rejects.
+        zero_point = qzeros.transpose(-1, -2).clone(
+            memory_format=torch.contiguous_format
+        )
         output["zero_point"] = (
-            qzeros.transpose(-1, -2)
-            .contiguous()
-            .view(torch.int32)
-            .transpose(-1, -2)
-            .contiguous()
+            zero_point.view(torch.int32).transpose(-1, -2).contiguous()
         )
     return output
 
