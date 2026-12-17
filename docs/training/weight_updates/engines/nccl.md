@@ -38,6 +38,13 @@ Nothing else is required: `init_weight_transfer_engine`, `start_weight_update`,
 `update_weights`, and `finish_weight_update` are all driven remotely by the
 trainer engine.
 
+A new `init_weight_transfer_engine` call, such as one from a trainer that
+restarted without calling `shutdown_weight_transfer_engine`, first destroys the
+worker's previous communicator. For recovering a crashed rollout replica from a
+live peer (`--load-format modelexpress`) and rebuilding a multi-replica NCCL
+group with disjoint `rank_offset` slices, see
+[Rollout Fault Tolerance](../../fault_tolerance.md).
+
 ## Trainer Side
 
 ```python
@@ -162,7 +169,7 @@ rank raises immediately, but the other trainer ranks and the inference workers
 can stay blocked in that update's broadcasts, so tear down the trainer job and
 restart or re-initialize the inference engine before transferring again.
 
-[`rlhf_nccl_multi_source.py`](../../../examples/rl/rlhf_nccl_multi_source.py)
+[`rlhf_nccl_multi_source.py`](../../../../examples/rl/rlhf_nccl_multi_source.py)
 shows two pipeline stages updating one tensor-parallel inference engine.
 
 ### Metadata is sent once, then reused
@@ -200,7 +207,7 @@ lists when they are equal. You only need to think about them if you build
 
 A trainer can speak the [HTTP endpoints](../README.md#api-endpoints) directly, with
 only PyTorch and an HTTP client. It mints the `ncclUniqueId` itself and is NCCL
-rank 0. Reference: [`rlhf_http_nccl_no_vllm.py`](../../../examples/rl/rlhf_http_nccl_no_vllm.py).
+rank 0. Reference: [`rlhf_http_nccl_no_vllm.py`](../../../../examples/rl/rlhf_http_nccl_no_vllm.py).
 
 `POST /init_weight_transfer_engine` body `{"init_info": {...}}`:
 
@@ -259,6 +266,14 @@ inference rank receives the same checkpoint-global patch, then the model's nativ
 Tensor parallelism is supported and does not have to match the trainer's layout.
 Pipeline-parallel behavior is not covered by the current sparse NCCL GPU test.
 
+!!! warning
+    Sparse patches are written into live weights and are only correct when each runtime weight still holds its checkpoint values at checkpoint positions. Most violations are not detected and silently corrupt weights.
+
+    - **Repacked or quantized weights.** Layers whose post-load processing reorders, pads, repacks or quantizes weights (FlashInfer, AITER, CPU and XPU MoE backends, quantized checkpoints, online quantization) are not supported; use dense NCCL.
+    - **Weight loaders.** Each patched parameter's loader must end in one same-shaped floating-point `Tensor.copy_` of the loaded values; loaders that transform the stored parameter, combine elements, or write by slice assignment corrupt unchanged elements.
+    - **Patch format.** Indices are `int32`, so elements at flat index 2**31 or above cannot be patched; values must be floating point and not NaN.
+    - **Density.** Above roughly 20% of elements changed, dense NCCL is faster.
+
 Sparse is a **delta** backend: each call supplies replacement patches rather
 than a stable stream of the model's parameters. The engine therefore takes no
 `WeightSource`; patches go straight to `send_weights(patches)`, and an empty
@@ -307,9 +322,9 @@ for patches in patch_chunks:
 client.finish_weight_update()
 ```
 
-Sparse NCCL sends only `O(nnz)` indices and values, in batches of at most 512 MiB (a larger patch travels alone). Workers validate and apply each batch before receiving the next, so an invalid batch fails after earlier ones landed. Checkpoint application still uses `O(N)` staging through the native loader, and the caller owns export/diff state and restart or reseed after a partial failure.
+Sparse NCCL sends only `O(nnz)` indices and values, in batches of at most 512 MiB (a larger patch travels alone). Workers validate and apply each batch before receiving the next, so an invalid batch fails after earlier ones landed. By default, checkpoint application uses `O(N)` NaN staging through the native loader; pass `use_load_plan=True` with checkpoint `metadata` on `SparseNCCLTrainerInitInfo` to build a `LoadPlan` once at the first update and scatter received entries directly into live rank-local storage (skipping foreign EP experts and other PP stages without staging full checkpoint tensors). It requires direct reload without EPLB and the constraints in the warning above. The caller owns export/diff state and restart or reseed after a partial failure.
 
-[`rlhf_sparse_nccl.py`](../../../examples/rl/rlhf_sparse_nccl.py) demonstrates per-expert checkpoint patches with a Qwen3 MoE TP2/EP2 engine.
+[`rlhf_sparse_nccl.py`](../../../../examples/rl/rlhf_sparse_nccl.py) demonstrates per-expert checkpoint patches with a Qwen3 MoE TP2/EP2 engine.
 
 ## Limitations
 
@@ -317,16 +332,21 @@ Sparse NCCL sends only `O(nnz)` indices and values, in batches of at most 512 Mi
   [Broadcasting ranks](#broadcasting-ranks).
 - **Full tensors on the wire.** Each broadcaster materializes its parameters in full and
   every worker receives all of it, whatever its tensor-parallel shard. For
-  large or expert-parallel models, see [sharded RDT](sharded_rdt.md) or
+  large or expert-parallel models, see the [sharded engine](sharded.md) or
   [NCCL M2N](m2n.md).
 - Sparse NCCL's pipeline-parallel behavior is untested.
+- Sparse NCCL doesn't support quantized checkpoints.
+- **Sparse updates need copy-based weight loaders.** Unchanged elements are
+  staged as NaN and kept by the loader's final `Tensor.copy_`; a loader that
+  writes another way stores the NaN markers. A loader that transforms the
+  incoming weight first (`transformed_weight_loader`) must keep NaN as NaN.
 
 ## Examples
 
-- [RLHF with NCCL weight syncing (`vllm serve`, HTTP)](../../../examples/rl/rlhf_http_nccl.py) - **Start here.** Trainer on one GPU, 2x tensor-parallel fp8 server on two others; HTTP control plane, NCCL data plane. Launches and tears down its own server
-- [Multi-source NCCL weight syncing](../../../examples/rl/rlhf_nccl_multi_source.py) - Two pipeline stages each broadcast their own parameters to one TP2 inference engine within a single lifecycle
-- [NCCL weight syncing from a trainer that does not import vLLM](../../../examples/rl/rlhf_http_nccl_no_vllm.py) - `torch` + `requests` only, `nccl_unique_id_b64` rendezvous; see [Trainer Without vLLM over HTTP](#trainer-without-vllm-over-http)
-- [RLHF with NCCL + FSDP2 and expert parallelism](../../../examples/rl/rlhf_nccl_fsdp_ep.py) - Multi-rank trainer: every FSDP rank builds an engine and joins the `full_tensor()` gather while only rank 0 touches the wire
-- [RLHF with sparse NCCL weight syncing (offline, Ray)](../../../examples/rl/rlhf_sparse_nccl.py) - Qwen3 MoE per-expert checkpoint updates with one trainer GPU and two TP2/EP2 inference GPUs
-- [RLHF with async weight syncing (offline, Ray)](../../../examples/rl/rlhf_async_new_apis.py) - Async generation with mid-flight pause, weight sync, resume, and validation against a fresh model; uses an in-process `AsyncLLMEngine` with `RayVLLMWeightSyncClient`
+- [RLHF with NCCL weight syncing (`vllm serve`, HTTP)](../../../../examples/rl/rlhf_http_nccl.py) - **Start here.** Trainer on one GPU, 2x tensor-parallel fp8 server on two others; HTTP control plane, NCCL data plane. Launches and tears down its own server
+- [Multi-source NCCL weight syncing](../../../../examples/rl/rlhf_nccl_multi_source.py) - Two pipeline stages each broadcast their own parameters to one TP2 inference engine within a single lifecycle
+- [NCCL weight syncing from a trainer that does not import vLLM](../../../../examples/rl/rlhf_http_nccl_no_vllm.py) - `torch` + `requests` only, `nccl_unique_id_b64` rendezvous; see [Trainer Without vLLM over HTTP](#trainer-without-vllm-over-http)
+- [RLHF with NCCL + FSDP2 and expert parallelism](../../../../examples/rl/rlhf_nccl_fsdp_ep.py) - Multi-rank trainer: every FSDP rank builds an engine and joins the `full_tensor()` gather while only rank 0 touches the wire
+- [RLHF with sparse NCCL weight syncing (offline, Ray)](../../../../examples/rl/rlhf_sparse_nccl.py) - Qwen3 MoE per-expert checkpoint updates with one trainer GPU and two TP2/EP2 inference GPUs
+- [RLHF with async weight syncing (offline, Ray)](../../../../examples/rl/rlhf_async_new_apis.py) - Async generation with mid-flight pause, weight sync, resume, and validation against a fresh model; uses an in-process `AsyncLLMEngine` with `RayVLLMWeightSyncClient`
 - [Checkpoint publisher and weight-update verifier](https://github.com/vllm-project/vllm/tree/vllm-state-transition-verifier/tools/state_transition_verifier) - On the `vllm-state-transition-verifier` branch. Pushes a local Hugging Face checkpoint into a running `vllm serve` over NCCL without a trainer, with fixed-token and GSM8K checks before and after the update; use it to verify weight updates for a new model before wiring up an RL framework. Get it with `git fetch origin vllm-state-transition-verifier && git checkout FETCH_HEAD -- tools/state_transition_verifier`, then start from `tools/state_transition_verifier/README.md`

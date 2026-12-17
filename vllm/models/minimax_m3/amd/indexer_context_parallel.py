@@ -95,7 +95,6 @@ class IndexerCPDecode:
             if world_size % total_heads:
                 raise ValueError("TP ranks must replicate index heads evenly")
             local_heads, replicas = 1, world_size // total_heads
-        self.total_heads = total_heads
         self.local_heads = local_heads
         self.replicas = replicas
         # Same layout as the KV-head shard/replication in the fused QKV linear.

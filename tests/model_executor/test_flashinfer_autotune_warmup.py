@@ -96,12 +96,9 @@ def encoder_autotune_config(tmp_path):
 
 
 @pytest.mark.parametrize("excluded_by", [None, "disabled", "skip_profiling"])
-def test_encoder_autotune_eligibility(
-    encoder_autotune_config, monkeypatch, excluded_by
-):
+def test_encoder_autotune_eligibility(encoder_autotune_config, excluded_by):
     config = encoder_autotune_config
     mm_config = config.model_config.get_multimodal_config()
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     if excluded_by == "disabled":
         config.kernel_config.enable_flashinfer_mm_encoder_autotune = False
     elif excluded_by == "skip_profiling":
@@ -816,6 +813,24 @@ def test_autotune_cache_key_normalizes_kv_init_fields():
     assert hash_config(_normalize_cache_config_for_hash(resolved)) != hash_config(fresh)
 
 
+def test_autotune_cache_key_keeps_sliding_window_cache_dtype():
+    """A recipe's FP8 sliding-window layers run different kernels than plain
+    NVFP4, so normalization must keep the init=False field that records it."""
+    from vllm.config.cache import CacheConfig
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        _normalize_cache_config_for_hash,
+    )
+
+    recipe = CacheConfig(cache_dtype="nvfp4_swa_fp8")
+    recipe.kv_cache_layout = "HND"
+    normalized = _normalize_cache_config_for_hash(recipe)
+    assert normalized.sliding_window_cache_dtype == "fp8"
+    assert hash_config(normalized) == hash_config(
+        CacheConfig(cache_dtype="nvfp4_swa_fp8")
+    )
+    assert hash_config(normalized) != hash_config(CacheConfig(cache_dtype="nvfp4"))
+
+
 def test_autotune_cache_key_separates_moe_routed_tuning_under_dp(monkeypatch):
     """DP runs with MoE padding skip tune the precomputed-routing TRT-LLM MoE
     ops instead of the logits ops; a cache tuned without them must not hit and
@@ -845,3 +860,51 @@ def test_autotune_cache_key_separates_moe_routed_tuning_under_dp(monkeypatch):
     assert key(2, "1", routed=False) == key(2, "0", routed=False)
     sim = "uniform_random"
     assert key(2, "1", routed=True, sim=sim) == key(2, "0", routed=True, sim=sim)
+
+
+def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
+    """EPLB runtime/logging knobs must not invalidate the autotune cache, while
+    `enable_eplb` (MoE experts class selection) and the redundant expert counts
+    (local physical expert counts) stay in the key."""
+    from vllm.config.parallel import EPLBConfig, ParallelConfig
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        _normalize_parallel_config_for_hash,
+    )
+
+    def config(enable_eplb=True, enable_elastic_ep=False, **eplb) -> ParallelConfig:
+        return ParallelConfig(
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            enable_eplb=enable_eplb,
+            enable_elastic_ep=enable_elastic_ep,
+            eplb_config=EPLBConfig(**eplb),
+        )
+
+    def key(parallel_config: ParallelConfig) -> str:
+        return hash_config(_normalize_parallel_config_for_hash(parallel_config))
+
+    static = config(enable_eplb=False)
+    eplb = config(num_redundant_experts=0)
+    eplb_knobs = config(
+        num_redundant_experts=0,
+        window_size=200,
+        step_interval=2048,
+        log_balancedness=True,
+        log_balancedness_interval=50,
+        communicator="torch_gloo",
+        enable_migration_batching=True,
+    )
+    assert _normalize_parallel_config_for_hash(static) is static
+    assert key(eplb) != key(static)
+    assert hash_config(eplb) != hash_config(eplb_knobs)
+    assert key(eplb) == key(eplb_knobs)
+
+    redundant = config(num_redundant_experts=4)
+    draft = config(num_redundant_experts=4, draft_num_redundant_experts=8)
+    assert len({key(eplb), key(redundant), key(draft)}) == 3
+
+    # Elastic EP + use_async=True requires NIXL, so it normalizes to False.
+    elastic = {"enable_elastic_ep": True, "num_redundant_experts": 0}
+    elastic_a = config(**elastic, use_async=False)
+    elastic_b = config(**elastic, use_async=False, step_interval=9999)
+    assert key(elastic_a) == key(elastic_b)
