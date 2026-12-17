@@ -3,8 +3,9 @@
 """The Ergo mono decode through the whole engine: the four-layer Ergo of
 `mono_reference` (the dense layer 0, MoE layers 1-3) on random real-shape
 weights at TP8 on CDNA4, served by `vllm_runner` without `--monokernel`, with
-it, and with it on the ring placement (`ring_expert_copies`), FULL decode CUDA
-graphs, the recipe's KV cache (fp8, the sliding-window layers bf16). Greedy
+it, and with it on the ring placement (`ring_expert_copies`), there also on w2
+in the row layout (`ergo_relu2_row_skip`), FULL decode CUDA graphs, the
+recipe's KV cache (fp8, the sliding-window layers bf16). Greedy
 decodes of the same prompts must agree.
 
 `test_mono_layers.py` checks one step of `ErgoModel.forward` against the stock
@@ -71,11 +72,14 @@ class MonoProbe:
         return int(runs[:, prev * block : (prev + 1) * block].sum())
 
 
-def _decode(vllm_runner, model_dir, mono: bool, batches, ring: int = 0):
+def _decode(
+    vllm_runner, model_dir, mono: bool, batches, ring: int = 0, row_skip: bool = False
+):
     """Greedy decodes of each batch of prompts on one engine, with `ring`
-    copies a block (`ring_expert_copies`) -> (each batch's outputs, each
-    rank's launch epoch moved by each batch: None without the launch, each
-    rank's runs of its copies: None without the ring)."""
+    copies a block (`ring_expert_copies`) and `row_skip`
+    (`ergo_relu2_row_skip`) -> (each batch's outputs, each rank's launch epoch
+    moved by each batch: None without the launch, each rank's runs of its
+    copies: None without the ring)."""
     from vllm import SamplingParams
     from vllm.inputs import TokensPrompt
 
@@ -88,7 +92,10 @@ def _decode(vllm_runner, model_dir, mono: bool, batches, ring: int = 0):
         worker_extension_cls=f"{__name__}.MonoProbe",
         moe_backend="aiter",
         monokernel=mono,
-        kernel_config={"ring_expert_copies": ring},
+        kernel_config={
+            "ring_expert_copies": ring,
+            "amd_kernels": {"ergo_relu2_row_skip": row_skip},
+        },
         kv_cache_dtype="fp8",
         kv_cache_dtype_skip_layers=["sliding_window"],
         block_size=M.KV_BLOCK,
@@ -133,12 +140,17 @@ def _decode(vllm_runner, model_dir, mono: bool, batches, ring: int = 0):
 
 
 @pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
-def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path):
+@pytest.mark.parametrize("row_skip", [False, True], ids=["aiter-w2", "row-skip"])
+def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path, row_skip):
     """One request whose prompt fits a served width (its prefill is not a FULL
-    capture and must run the stock layers), then a batch of 8."""
+    capture and must run the stock layers), then a batch of 8. With
+    `row_skip` the launch runs on the ring only: w2 is re-laid at load and
+    re-wrapped as it is when the ring moves the storage."""
     if torch.accelerator.device_count() < TP:
         pytest.skip(f"needs {TP} GPUs")
     pytest.importorskip("flydsl")
+    if row_skip and not M.w2_rows_ready():
+        pytest.skip("needs amd_kernels with w2 rows")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
     (tmp_path / "config.json").write_text(json.dumps(M.CONFIG))
@@ -151,11 +163,15 @@ def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path):
             for n in torch.randint(100, 600, (8,), generator=g).tolist()
         ],
     ]
-    on, moved_on, _ = _decode(vllm_runner, tmp_path, True, batches)
+    on, moved_on = [], []
+    if not row_skip:
+        on, moved_on, _ = _decode(vllm_runner, tmp_path, True, batches)
     off, moved_off, _ = _decode(vllm_runner, tmp_path, False, batches)
     # the ring placement (one pool for the launch and the moe_experts route,
     # its step counter and table half set in the captured graphs)
-    ring, moved_ring, copied = _decode(vllm_runner, tmp_path, True, batches, ring=8)
+    ring, moved_ring, copied = _decode(
+        vllm_runner, tmp_path, True, batches, ring=8, row_skip=row_skip
+    )
     # the ring moved work: some rank ran picks on its copies
     assert any(c for c in copied), copied
 
@@ -170,10 +186,8 @@ def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path):
     # vLLM is not batch invariant, and the launch runs the routed experts on
     # MXFP8 activations where vLLM's run them on bf16 ones: greedy tokens may
     # part at a near-tie, where each must be in the other decode's top tokens.
-    for a, b, c in zip(off, on, ring, strict=True):
-        check_logprobs_close(
-            outputs_0_lst=a, outputs_1_lst=b, name_0="stock", name_1="mono"
-        )
-        check_logprobs_close(
-            outputs_0_lst=a, outputs_1_lst=c, name_0="stock", name_1="ring"
-        )
+    for name, outs in [("mono", on), ("ring", ring)]:
+        for a, b in zip(off, outs):
+            check_logprobs_close(
+                outputs_0_lst=a, outputs_1_lst=b, name_0="stock", name_1=name
+            )

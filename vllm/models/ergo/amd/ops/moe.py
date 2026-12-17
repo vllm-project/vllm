@@ -64,9 +64,9 @@ ROUTES = AmdKernelsRoutes(
 
 def relu2_row_skip_refusals(vllm_config) -> list[str]:
     """Why `AmdKernelsConfig.ergo_relu2_row_skip` cannot run in this deployment
-    (every reason; none when it is off). Only the `moe_experts` route and the
-    fused-EP prefill read the re-laid w2, so every other MoE call must take the
-    route."""
+    (every reason; none when it is off). Only the `moe_experts` route, the
+    fused-EP prefill and the expert-parallel monokernel read the re-laid w2, so
+    every other MoE call must take the route."""
     kc = vllm_config.kernel_config
     akr = kc.amd_kernels
     if not akr.ergo_relu2_row_skip:
@@ -78,14 +78,14 @@ def relu2_row_skip_refusals(vllm_config) -> list[str]:
         reasons.append(
             "ergo_relu2_row_skip needs the amd_kernels moe_experts route (ROCm gfx950)"
         )
-    if kc.monokernel:
-        reasons.append(
-            "ergo_relu2_row_skip and monokernel exclude each other: the monokernel "
-            "reads the routed w2 in AITER's layout"
-        )
     pc = vllm_config.parallel_config
     if not pc.enable_expert_parallel:
         reasons.append("ergo_relu2_row_skip needs expert parallelism")
+    if kc.monokernel and kc.monokernel_tp_experts:
+        reasons.append(
+            "ergo_relu2_row_skip and monokernel_tp_experts exclude each other: the "
+            "TP-sharded copy is sliced from the routed w2 in AITER's layout"
+        )
     if pc.enable_eplb:
         reasons.append(
             "ergo_relu2_row_skip and EPLB exclude each other: the route's fixed "

@@ -320,8 +320,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self.moe_intermediate_size = config.moe_intermediate_size
         self.eps = config.rms_norm_eps
         parallel_config = vllm_config.parallel_config
-        # `AmdKernelsConfig.ergo_relu2_row_skip`: w2 re-laid at load for the
-        # experts route and the fused-EP prefill, its only readers
+        # `AmdKernelsConfig.ergo_relu2_row_skip`: w2 re-laid at load for its
+        # readers (`relu2_row_skip_refusals`)
         self.relu2_row_skip = vllm_config.kernel_config.amd_kernels.ergo_relu2_row_skip
         self.max_step_rows = vllm_config.scheduler_config.max_num_batched_tokens
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe

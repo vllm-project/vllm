@@ -259,13 +259,9 @@ def test_routed_experts_follow_the_moe_activation(
 
 
 def _relu2_row_skip_ready() -> bool:
-    if not _relu2_norm_experts_ready():
-        return False
-    import inspect
+    from tests.models.ergo.amd import mono_reference as M
 
-    from amd_kernels.moe import prepare_relu2_norm_expert_weights
-
-    return "w2_rows" in inspect.signature(prepare_relu2_norm_expert_weights).parameters
+    return _relu2_norm_experts_ready() and M.w2_rows_ready()
 
 
 @pytest.mark.skipif(
@@ -332,18 +328,24 @@ def test_relu2_row_skip_keeps_the_routed_output(
     not _relu2_row_skip_ready(), reason="needs gfx950, aiter, amd_kernels with w2 rows"
 )
 @pytest.mark.parametrize(
-    "monokernel, expert_parallel, reason",
-    [(False, True, None), (True, True, "monokernel"), (False, False, "parallelism")],
+    "monokernel, tp_experts, expert_parallel, reason",
+    [
+        (True, False, True, None),
+        (True, True, True, "monokernel_tp_experts"),
+        (False, False, False, "parallelism"),
+    ],
 )
 def test_relu2_row_skip_refuses_other_readers_of_w2(
-    default_vllm_config, monokernel, expert_parallel, reason
+    default_vllm_config, monokernel, tp_experts, expert_parallel, reason
 ):
-    """The option starts beside the fused-EP prefill, which reads the re-laid
-    w2 too, and is refused where another path would read it."""
+    """The option starts beside the fused-EP prefill and the expert-parallel
+    monokernel, which read the re-laid w2 too, and is refused where another path
+    would read it."""
     vc = default_vllm_config
     vc.kernel_config.amd_kernels.ergo_relu2_row_skip = True
     vc.kernel_config.amd_kernels.ergo_fused_ep_prefill = True
     vc.kernel_config.monokernel = monokernel
+    vc.kernel_config.monokernel_tp_experts = tp_experts
     vc.parallel_config.enable_expert_parallel = expert_parallel
     got = ops_moe.relu2_row_skip_refusals(vc)
     assert not got if reason is None else len(got) == 1 and reason in got[0], got
