@@ -187,15 +187,16 @@ class Step3ToolParser(ToolParser):
                     return None
 
                 function_name, arguments = self._parse_steptml_invoke(tool_body)
-                if not function_name:
+                if not function_name or arguments is None:
                     return None
 
-                tool_call_arr = {"name": function_name, "parameters": arguments or {}}
+                self.prev_tool_call_arr[self.current_tool_id].update(
+                    name=function_name, arguments=arguments
+                )
 
                 # Send the function name as soon as it's parsed.
                 if not self.current_tool_name_sent:
                     self.current_tool_name_sent = True
-                    self.prev_tool_call_arr[self.current_tool_id].update(tool_call_arr)
                     return DeltaMessage(
                         tool_calls=[
                             DeltaToolCall(
@@ -207,32 +208,22 @@ class Step3ToolParser(ToolParser):
                         ]
                     )
 
-                # Update our internal state with the latest parsed arguments.
-                self.prev_tool_call_arr[self.current_tool_id].update(  # noqa: E501
-                    tool_call_arr
-                )
-
                 # Only send arguments when the tool call is complete.
                 if end_tool_pos != -1:
                     self.position += end_tool_pos + len(self.TOOL_CALL_END)
                     self.prev_tool_call_arr[self.current_tool_id]["finished"] = True
 
-                    final_args = self._cast_arguments(
-                        function_name,
-                        tool_call_arr.get("parameters", {}),
+                    final_args = self._cast_arguments(function_name, arguments)
+                    final_args_json = json.dumps(final_args, ensure_ascii=False)
+                    self.streamed_args_for_tool.append(final_args_json)
+                    return DeltaMessage(
+                        tool_calls=[
+                            DeltaToolCall(
+                                index=self.current_tool_id,
+                                function=DeltaFunctionCall(arguments=final_args_json),
+                            )
+                        ]
                     )
-                    if final_args:
-                        final_args_json = json.dumps(final_args, ensure_ascii=False)
-                        return DeltaMessage(
-                            tool_calls=[
-                                DeltaToolCall(
-                                    index=self.current_tool_id,
-                                    function=DeltaFunctionCall(
-                                        arguments=final_args_json
-                                    ),
-                                )
-                            ]
-                        )
 
                 # If tool is not finished, return None to wait for more tokens.
                 return None
