@@ -38,8 +38,7 @@ class JobState:
         "_n_tasks",
         "_completed",
         "_success",
-        "_start_time",
-        "_finish_time",
+        "_job_span",
         "_lock",
     )
 
@@ -48,8 +47,7 @@ class JobState:
         self._n_tasks = n_tasks
         self._completed = 0
         self._success = True
-        self._start_time: float | None = None
-        self._finish_time: float | None = None
+        self._job_span: tuple[float, float] | None = None
         self._lock = threading.Lock()
 
     @property
@@ -60,23 +58,22 @@ class JobState:
         return self._completed == self._n_tasks
 
     def task_done(self, success: bool, start_time: float, finish_time: float) -> bool:
-        """Returns if job completed and success flag."""
+        """Returns if job completed."""
+        assert finish_time >= start_time
         with self._lock:
             self._completed += 1
             self._success = self._success and success
-            # Update job start / finish times.
-            if self._start_time is None or start_time < self._start_time:
-                self._start_time = start_time
-            if self._finish_time is None or finish_time > self._finish_time:
-                self._finish_time = finish_time
+            # Update job span
+            job_s, job_f = self._job_span or (float("inf"), float("-inf"))
+            self._job_span = (min(job_s, start_time), max(job_f, finish_time))
             return self.is_job_completed()
 
     def as_finished_job(self) -> FinishedJob:
         assert self.is_job_completed()
-        assert self._start_time is not None
-        assert self._finish_time is not None
-        transfer_time = self._finish_time - self._start_time
-        return FinishedJob(self.job_id, self._success, transfer_time, self._finish_time)
+        assert self._job_span is not None
+        start, finish = self._job_span
+        transfer_time = finish - start
+        return FinishedJob(self.job_id, self._success, transfer_time, finish)
 
 
 class DualQueueThreadPool:
@@ -201,17 +198,17 @@ class DualQueueThreadPool:
                 start_time = time.monotonic()
                 task()
                 finish_time = time.monotonic()
-                job_finished = state.task_done(True, start_time, finish_time)
+                task_success = True
             except Exception as exc:
+                task_success = False
                 finish_time = time.monotonic()
                 logger.error(
                     "Job %s block I/O failed: %s",
                     state.job_id,
                     exc,
                 )
-                job_finished = state.task_done(False, start_time, finish_time)
 
-            if job_finished:
+            if state.task_done(task_success, start_time, finish_time):
                 finished_job = state.as_finished_job()
                 with self._condition:
                     self._finished_q.append(finished_job)
