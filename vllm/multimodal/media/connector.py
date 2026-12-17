@@ -30,6 +30,7 @@ from vllm.connections import (
     MediaRequestDownloadBudget,
     MediaRequestDownloadSizeExceededError,
     _is_retryable,
+    check_media_fetch_cancelled,
     extract_http_status_code,
     global_http_connection,
 )
@@ -440,6 +441,7 @@ class MediaConnector:
 
             cached = self._get_cached_bytes(url)
             if cached is not None:
+                check_media_fetch_cancelled()
                 return media_io.load_bytes(cached)
 
             connection = self.connection
@@ -475,7 +477,9 @@ class MediaConnector:
                     raise wrapped from e
                 raise
 
+            check_media_fetch_cancelled()
             self._put_cached_bytes(url, data)
+            check_media_fetch_cancelled()
             return media_io.load_bytes(data)
 
         if url_spec.scheme == "file":

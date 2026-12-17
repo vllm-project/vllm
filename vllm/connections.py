@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Coroutine, Mapping, MutableMapping
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
 
@@ -31,6 +32,15 @@ _T = TypeVar("_T")
 # per-attempt timeout and sleeps _RETRY_BACKOFF_FACTOR ** N seconds.
 _RETRY_BACKOFF_FACTOR = 4
 _RESPONSE_READ_CHUNK_SIZE = 64 * KiB_bytes
+media_fetch_cancel_event: ContextVar[threading.Event | None] = ContextVar(
+    "media_fetch_cancel_event", default=None
+)
+
+
+def check_media_fetch_cancelled() -> None:
+    event = media_fetch_cancel_event.get()
+    if event is not None and event.is_set():
+        raise asyncio.CancelledError
 
 
 class HTTPResponseSizeExceededError(VLLMValidationError):
@@ -223,6 +233,7 @@ def _read_response_bytes(
     request_budget: MediaRequestDownloadBudget | None = None,
     deadline: float | None = None,
 ) -> bytes:
+    check_media_fetch_cancelled()
     max_bytes, media_download_limit = _get_response_size_limit(max_bytes)
     if max_bytes is None and request_budget is None and deadline is None:
         return response.content
@@ -247,6 +258,7 @@ def _read_response_bytes(
             media_download_limit,
             request_budget,
         )
+        check_media_fetch_cancelled()
     if deadline is not None:
         _remaining_media_timeout(deadline)
     return b"".join(chunks)
@@ -382,6 +394,7 @@ def _sync_retry(
         max_retries = max(envs.VLLM_MEDIA_FETCH_MAX_RETRIES, 1)
 
         for attempt in range(max_retries):
+            check_media_fetch_cancelled()
             attempt_timeout = (
                 base_timeout * (_RETRY_BACKOFF_FACTOR**attempt)
                 if base_timeout is not None
@@ -400,6 +413,7 @@ def _sync_retry(
                     ) from e
                 if not _is_retryable(e) or attempt + 1 >= max_retries:
                     raise
+                check_media_fetch_cancelled()
                 backoff = _RETRY_BACKOFF_FACTOR**attempt
                 _log_retry(
                     args,
@@ -411,11 +425,16 @@ def _sync_retry(
                     backoff,
                     base_timeout,
                 )
-                time.sleep(
+                delay = (
                     max(0, min(backoff, deadline - time.monotonic()))
                     if deadline is not None
                     else backoff
                 )
+                cancelled = media_fetch_cancel_event.get()
+                if cancelled is None:
+                    time.sleep(delay)
+                elif cancelled.wait(delay):
+                    raise asyncio.CancelledError from e
 
         raise AssertionError("unreachable")
 
@@ -611,6 +630,7 @@ class HTTPConnection:
             # Requests accesses .content when following redirects and when
             # preparing Response.next. Provide it before either path can read.
             with response:
+                check_media_fetch_cancelled()
                 body = b""
                 if not allow_redirects:
                     body = _read_response_bytes(
