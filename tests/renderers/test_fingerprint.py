@@ -6,13 +6,17 @@ implementation, so the canonical JSON and the manifest shape are pinned."""
 import hashlib
 import json
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
+from vllm.config.multimodal import MultiModalConfig
 from vllm.renderers.fingerprint import (
     CONFIG_FILES,
     PROCESSOR_FILES,
     TOKENIZER_FILES,
+    RenderFingerprintSettings,
+    _flags,
     build_manifest,
     canonical_json,
     collect_files,
@@ -110,6 +114,38 @@ def test_each_file_group_resolves_against_its_own_source(tmp_path):
     assert files["tokenizer.json"] == hashlib.sha256(b"tokenizer").hexdigest()
     assert files["config.json"] == hashlib.sha256(b"config").hexdigest()
     assert files["preprocessor_config.json"] == hashlib.sha256(b"model").hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("method", "expected"),
+    [
+        ("evs", {"video_pruning_rate": 0.5, "video_pruning_method": "evs"}),
+        ("vidcom2", {"video_pruning_rate": 0.5, "video_pruning_method": "vidcom2"}),
+        # Image pruning runs in the model, so it changes no rendered prompt.
+        ("rate", {"video_pruning_rate": None, "video_pruning_method": None}),
+    ],
+)
+def test_flags_record_video_pruning_but_not_image_pruning(method, expected):
+    mm_config = MultiModalConfig(vision_pruning_rate=0.5, vision_pruning_method=method)
+    renderer = MagicMock(
+        model_config=MagicMock(multimodal_config=mm_config, max_model_len=None),
+        chat_template_config=None,
+    )
+    settings = RenderFingerprintSettings(
+        tokenizer_mode="auto",
+        config_format="auto",
+        trust_remote_code=False,
+        reasoning_parser=None,
+        exclude_tools_when_tool_choice_none=False,
+        hf_overrides=None,
+        mm_processor_kwargs=None,
+        media_io_kwargs=None,
+        anthropic_disabled_thinking_effort="none",
+    )
+
+    flags = _flags(renderer, settings)
+
+    assert {key: flags[key] for key in expected} == expected
 
 
 def test_render_fingerprint_is_pinned_for_a_known_manifest():

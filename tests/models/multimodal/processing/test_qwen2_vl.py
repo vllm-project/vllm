@@ -914,7 +914,11 @@ def test_pruned_dummy_video_covers_admitted_video_at_short_context(
     [(0.9, 8192 * 28 * 28, 16, 896, 868), (0.95, 32768 * 28 * 28, 40, 840, 700)],
 )
 def test_high_rate_pruned_dummy_covers_admitted_video(
-    vision_pruning_rate: float, max_pixels: int, num_frames: int, width: int, height: int
+    vision_pruning_rate: float,
+    max_pixels: int,
+    num_frames: int,
+    width: int,
+    height: int,
 ) -> None:
     ctx = build_model_context(
         "Qwen/Qwen2.5-VL-3B-Instruct",

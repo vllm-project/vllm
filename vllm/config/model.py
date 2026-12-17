@@ -1016,9 +1016,9 @@ class ModelConfig:
             # Rebuild after multimodal_config exists so text-only mm_prefix
             # clearing is applied (and cached for later with_hf_config calls).
             self.model_arch_config = self.get_model_arch_config()
-        elif video_pruning_rate:
+        elif vision_pruning_rate:
             raise ValueError(
-                "Video pruning is not supported by text-only model "
+                "Vision pruning is not supported by text-only model "
                 f"{self._model_info.architecture}."
             )
 

@@ -140,7 +140,7 @@ variants:
           - "--mamba-cache-philox-rounds"
           - "5"
           - "--enable-mamba-shared-prefix-checkpoint"
-          - "--video-pruning-rate"
+          - "--vision-pruning-rate"
           - "0.5"
           - "--media-io-kwargs"
           - '{"video":{"fps":2,"num_frames":256}}'
@@ -170,7 +170,7 @@ variants:
           - "5"
           - "--chat-template-content-format"
           - "string"
-          - "--video-pruning-rate"
+          - "--vision-pruning-rate"
           - "0.5"
           - "--media-io-kwargs"
           - '{"video":{"fps":2,"num_frames":256}}'
@@ -210,9 +210,9 @@ variants:
     tp: { h100: 4, gb200: 2 }
     hardware_overrides:
       h100:
-        extra_args: ["--max-model-len", "114688", "--max-num-seqs", "32", "--limit-mm-per-prompt", '{"video":1,"image":1}', "--video-pruning-rate", "0.5", "--media-io-kwargs", '{"video":{"fps":2,"num_frames":256}}']
+        extra_args: ["--max-model-len", "114688", "--max-num-seqs", "32", "--limit-mm-per-prompt", '{"video":1,"image":1}', "--vision-pruning-rate", "0.5", "--media-io-kwargs", '{"video":{"fps":2,"num_frames":256}}']
       gb200:
-        extra_args: ["--max-model-len", "114688", "--async-scheduling", "--max-num-seqs", "32", "--limit-mm-per-prompt", '{"video":1,"image":1}', "--video-pruning-rate", "0.5", "--media-io-kwargs", '{"video":{"fps":2,"num_frames":256}}']
+        extra_args: ["--max-model-len", "114688", "--async-scheduling", "--max-num-seqs", "32", "--limit-mm-per-prompt", '{"video":1,"image":1}', "--vision-pruning-rate", "0.5", "--media-io-kwargs", '{"video":{"fps":2,"num_frames":256}}']
   nvfp4_gb200_4x:
     model_id: "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
     precision: nvfp4

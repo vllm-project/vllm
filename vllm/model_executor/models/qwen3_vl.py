@@ -58,11 +58,12 @@ from vllm.compilation.decorators import (
 )
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.multimodal import (
+    IMAGE_PRUNING_METHODS,
     VIDEO_PRUNING_METHODS,
     MultiModalConfig,
     MultiModalDummyOptions,
-    VisionPruningMethod,
     VideoDummyOptions,
+    VisionPruningMethod,
 )
 from vllm.distributed import get_pp_group, parallel_state
 from vllm.inputs import MultiModalDataDict
@@ -1489,10 +1490,11 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             assert isinstance(grid_thw, torch.Tensor)
 
             num_tokens = int(grid_thw.prod()) // merge_length
-            image_pruning_spec = (
-                self.info.ctx.get_mm_config().get_vision_pruning_spec()
-            )
-            if image_pruning_spec is not None and image_pruning_spec[0] == "rate":
+            image_pruning_spec = self.info.ctx.get_mm_config().get_vision_pruning_spec()
+            if (
+                image_pruning_spec is not None
+                and image_pruning_spec[0] in IMAGE_PRUNING_METHODS
+            ):
                 num_tokens = rate_compute_retained_tokens_count(
                     num_tokens, image_pruning_spec[1]
                 )
@@ -1818,17 +1820,6 @@ class Qwen3VLForConditionalGeneration(
         self.is_multimodal_pruning_enabled = (
             multimodal_config.is_multimodal_pruning_enabled()
         )
-        # Backwards-compatible attributes for models written against the
-        # pre-unification API: a video-only rate (None when an image-only
-        # method is active) and the effective video method.
-        if self.vision_pruning_method in VIDEO_PRUNING_METHODS:
-            self.video_pruning_rate: float | None = self.vision_pruning_rate
-            self.video_pruning_method: VisionPruningMethod | None = (
-                self.vision_pruning_method
-            )
-        else:
-            self.video_pruning_rate = None
-            self.video_pruning_method = None
 
     def _init_marker_embed_tokens(self, vllm_config: VllmConfig, prefix: str) -> None:
         """Keep the token embedding on an encoder-only instance that prunes.
@@ -2166,16 +2157,13 @@ class Qwen3VLForConditionalGeneration(
             image_embeds_out = []
             for emb, size in zip(image_embeds_split, grid_thw_list):
                 retention_mask = None
-                if self.vision_pruning_method == "rate":
+                if self.vision_pruning_method in IMAGE_PRUNING_METHODS:
                     # Prune image embeddings via RATE; retained embeddings
                     # keep their original (unpruned-grid) mrope positions.
-                    # Score only the main merger output columns: the
-                    # DeepStack feature channels appended after hidden_size
-                    # would otherwise dominate the similarity and skew
-                    # selection (see PR #60963 discussion).
-                    hidden_size = self.config.text_config.hidden_size
+                    # Only the main merger output is scored; the DeepStack
+                    # columns after it would dominate the similarity.
                     retention_mask = compute_retention_mask_rate(
-                        emb[:, :hidden_size], q=self.vision_pruning_rate
+                        emb[:, : self.visual_dim], q=self.vision_pruning_rate
                     )
                 positions = async_tensor_h2d(
                     compute_mrope_for_media(size, merge_size), emb.device

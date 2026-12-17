@@ -29,7 +29,7 @@ features:
   video_compression:
     description: "Efficient Video Sampling (EVS) prunes video tokens; 0.75 means 75% pruning"
     args:
-      - "--video-pruning-rate"
+      - "--vision-pruning-rate"
       - "0.75"
   text_only:
     description: "Skip loading the vision encoder for text-only workloads — frees VRAM for KV cache. Mutually exclusive with encoder_parallel."
@@ -111,14 +111,14 @@ guide: |
     --data-parallel-size 1 \
     --port 5566 \
     --allowed-local-media-path / \
-    --video-pruning-rate 0.75 \
+    --vision-pruning-rate 0.75 \
     --served-model-name "nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16"
   ```
 
   Flags:
   - `--max-model-len`: reduce for shorter contexts to save memory
   - `--allowed-local-media-path <root>`: limit local-file access
-  - `--video-pruning-rate <0..1>`: EVS compression; higher prunes more video tokens
+  - `--vision-pruning-rate <0..1>`: EVS compression; higher prunes more video tokens
 
   ## Client Usage
 
@@ -151,7 +151,7 @@ guide: |
       trust_remote_code=True,
       max_model_len=2**17,
       allowed_local_media_path="/",
-      video_pruning_rate=0.75,
+      vision_pruning_rate=0.75,
       media_io_kwargs=dict(video=dict(fps=2, num_frames=128)),
   )
   ```
@@ -159,7 +159,7 @@ guide: |
   ## Troubleshooting
 
   - Set `VLLM_VIDEO_LOADER_BACKEND=opencv` (required for video inputs).
-  - OOM: lower `--max-model-len` or increase `--video-pruning-rate`.
+  - OOM: lower `--max-model-len` or increase `--vision-pruning-rate`.
 
   ## References
 

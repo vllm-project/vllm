@@ -825,21 +825,26 @@ def test_auto_video_decode_skipped_without_torchcodec():
     )
 
 
-def test_video_pruning_requires_model_support():
-    with pytest.raises(ValueError, match="is not supported"):
+def test_vision_pruning_requires_model_support():
+    with pytest.raises(ValueError, match="text-only model"):
         ModelConfig("Qwen/Qwen2-0.5B-Instruct", vision_pruning_rate=0.5)
-    with pytest.raises(ValueError, match="is not supported"):
+    # The method must be implemented for at least one modality.
+    with pytest.raises(ValueError, match="'evs' is not supported"):
         ModelConfig("llava-hf/llava-1.5-7b-hf", vision_pruning_rate=0.5)
-    # vidcom2 is a video-only method: allowed on Qwen2.5-VL with a warning
-    # that image inputs stay untouched.
-    mm_config = ModelConfig(
-        "Qwen/Qwen2.5-VL-3B-Instruct",
-        vision_pruning_rate=0.5,
-        vision_pruning_method="vidcom2",
-    ).multimodal_config
-    assert mm_config is not None and mm_config.is_multimodal_pruning_enabled()
-    assert mm_config.get_vision_pruning_spec() == ("vidcom2", 0.5)
+    with pytest.raises(ValueError, match="'vidcom2' is not supported"):
+        ModelConfig(
+            "Qwen/Qwen2.5-VL-3B-Instruct",
+            vision_pruning_rate=0.5,
+            vision_pruning_method="vidcom2",
+        )
+    with pytest.raises(ValueError, match="'rate' is not supported"):
+        ModelConfig(
+            "Qwen/Qwen2.5-VL-3B-Instruct",
+            vision_pruning_rate=0.5,
+            vision_pruning_method="rate",
+        )
     mm_config = ModelConfig(
         "Qwen/Qwen2.5-VL-3B-Instruct", vision_pruning_rate=0.5
     ).multimodal_config
     assert mm_config is not None and mm_config.is_multimodal_pruning_enabled()
+    assert mm_config.get_vision_pruning_spec() == ("evs", 0.5)

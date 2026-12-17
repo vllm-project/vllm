@@ -1149,10 +1149,7 @@ class Qwen2_5_VLProcessingInfo(Qwen2VLProcessingInfo):
         )
 
     def get_video_pruning_rate(self) -> float | None:
-        mm_config = self.ctx.get_mm_config()
-        if not mm_config.is_multimodal_pruning_enabled():
-            return None
-        return mm_config.video_pruning_rate
+        return self.ctx.get_mm_config().get_video_pruning_rate()
 
 
 class Qwen2_5_VLMultiModalProcessor(Qwen2VLFeatureProcessor):

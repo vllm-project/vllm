@@ -1216,7 +1216,9 @@ class NemotronShortcutForConditionalGeneration(
         self.video_temporal_patch_size = get_video_temporal_patch_size(config)
         model_config = vllm_config.model_config
         assert model_config.multimodal_config is not None
-        self.video_pruning_rate = model_config.multimodal_config.video_pruning_rate
+        self.video_pruning_rate = (
+            model_config.multimodal_config.get_video_pruning_rate()
+        )
         if self.video_pruning_rate:
             if model_config.multimodal_config.mm_encoder_only:
                 raise ValueError("Nemotron Shortcut EVS needs the language model")

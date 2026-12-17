@@ -560,7 +560,7 @@ def test_match_qwen3vl_mrope_rate_on(
         config=hf_config,
     )
 
-    # Mirror `_postprocess_image_embeds_evs`: retained image embeddings carry
+    # Mirror `_postprocess_image_embeds_pruned`: retained image embeddings carry
     # their original grid positions (plus a dummy fifth channel).
     image_retention_mask = retention_mask[1:-1]
     num_retained = int(image_retention_mask.sum().item())

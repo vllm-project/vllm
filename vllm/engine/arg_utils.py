@@ -465,6 +465,11 @@ _IR_OP_PRIORITY_DEPRECATION_MESSAGE = (
     "removed. It will be removed in v0.34.0."
 )
 
+_VIDEO_PRUNING_ARGS_DEPRECATION_MESSAGE = (
+    "--video-pruning-rate and --video-pruning-method are deprecated; use "
+    "--vision-pruning-rate and --vision-pruning-method instead."
+)
+
 
 @dataclass
 class EngineArgs:
@@ -683,9 +688,8 @@ class EngineArgs:
     skip_mm_profiling: bool = MultiModalConfig.skip_mm_profiling
     vision_pruning_rate: float | None = MultiModalConfig.vision_pruning_rate
     vision_pruning_method: str = MultiModalConfig.vision_pruning_method
-    # Deprecated pruning flags, mapped onto the vision pruning fields in
-    # create_engine_config; do not combine them with the --vision-pruning-* flags.
-    image_pruning_rate: float | None = None
+    # Deprecated spellings of the two flags above, resolved in
+    # create_model_config.
     video_pruning_rate: float | None = None
     video_pruning_method: str | None = None
     mm_tensor_ipc: MMTensorIPC = MultiModalConfig.mm_tensor_ipc
@@ -1617,15 +1621,7 @@ class EngineArgs:
             "--vision-pruning-method",
             **multimodal_kwargs["vision_pruning_method"],
         )
-        # Deprecated vision pruning flags, superseded by --vision-pruning-rate
-        # and --vision-pruning-method above.
-        multimodal_group.add_argument(
-            "--image-pruning-rate",
-            type=float,
-            default=None,
-            help="[DEPRECATED] Use --vision-pruning-rate with "
-            "--vision-pruning-method rate instead.",
-        )
+        # Deprecated spellings of the two flags above.
         multimodal_group.add_argument(
             "--video-pruning-rate",
             type=float,
@@ -2099,43 +2095,26 @@ class EngineArgs:
         return engine_args
 
     def _resolve_vision_pruning_args(self) -> tuple[float | None, str]:
-        """Map deprecated pruning flags onto the unified vision pruning fields.
-
-        Returns `(vision_pruning_rate, vision_pruning_method)` for ModelConfig.
-        """
-        vision_pruning_rate = self.vision_pruning_rate
-        vision_pruning_method = self.vision_pruning_method
-
-        if self.image_pruning_rate is not None:
-            logger.warning_once(
-                "--image-pruning-rate is deprecated; use --vision-pruning-rate "
-                "with --vision-pruning-method rate instead."
-            )
-            if self.video_pruning_rate is not None:
-                raise ValueError(
-                    "Pass at most one of --image-pruning-rate and "
-                    "--video-pruning-rate; prefer --vision-pruning-rate."
-                )
-            if vision_pruning_rate is None:
-                vision_pruning_rate = self.image_pruning_rate
-                if vision_pruning_method == "evs":
-                    vision_pruning_method = "rate"
-
+        """Resolve the deprecated video pruning flags into the vision ones."""
+        rate, method = self.vision_pruning_rate, self.vision_pruning_method
+        if self.video_pruning_rate is not None or self.video_pruning_method is not None:
+            logger.warning_once(_VIDEO_PRUNING_ARGS_DEPRECATION_MESSAGE)
         if self.video_pruning_rate is not None:
-            logger.warning_once(
-                "--video-pruning-rate is deprecated; use --vision-pruning-rate."
-            )
-            if vision_pruning_rate is None:
-                vision_pruning_rate = self.video_pruning_rate
-
+            if rate is not None:
+                raise ValueError(
+                    "Vision pruning rate specified via both --video-pruning-rate "
+                    "and --vision-pruning-rate, only one allowed at a time."
+                )
+            rate = self.video_pruning_rate
         if self.video_pruning_method is not None:
-            logger.warning_once(
-                "--video-pruning-method is deprecated; use "
-                "--vision-pruning-method."
-            )
-            vision_pruning_method = self.video_pruning_method
-
-        return vision_pruning_rate, vision_pruning_method
+            if method != MultiModalConfig.vision_pruning_method:
+                raise ValueError(
+                    "Vision pruning method specified via both "
+                    "--video-pruning-method and --vision-pruning-method, "
+                    "only one allowed at a time."
+                )
+            method = self.video_pruning_method
+        return rate, method
 
     def create_model_config(self) -> ModelConfig:
         from vllm.config.quantization import QuantizationConfigArgs
@@ -2160,9 +2139,7 @@ class EngineArgs:
                 self.seed,
             )
 
-        vision_pruning_rate, vision_pruning_method = (
-            self._resolve_vision_pruning_args()
-        )
+        vision_pruning_rate, vision_pruning_method = self._resolve_vision_pruning_args()
 
         return ModelConfig(
             model=self.model,
