@@ -14,6 +14,7 @@ import torch
 from tests.v1.kv_connector.umbp_test_utils import (
     _kv_cache_config,
     _vllm_config,
+    _WorkerHandle,
     handshake,
     install_memory_runtime,
     make_kv_caches,
@@ -40,6 +41,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     RankTopology,
     TransferJobStatus,
     UMBPConnectorMetadata,
+    UMBPHandshakeMetadata,
     UMBPNamespace,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime import (
@@ -882,3 +884,133 @@ def test_object_evicted_after_lookup_follows_failure_policy(
     _, num_cached, _ = scheduler.kv_cache_manager.get_computed_blocks(same_prompt())
     assert num_cached == (0 if policy == "fail" else num_hit_tokens)
     worker.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Pipeline parallelism
+#
+# A pipeline-parallel producer keys each object by its stage (pp_rank). A KV
+# cache group whose layers sit on some stages only (the DSpark drafter on the
+# last stage) has objects on those stages only, so lookups, loads and the
+# replicated-group agreement must follow the stages that report the group.
+# These run on the in-memory runtime: no MORI client, no GPU.
+# ---------------------------------------------------------------------------
+
+_PP = {"pipeline_parallel_size": 2, "world_size": 2}
+
+
+def _pp_handshake(pp_rank, group_ids, replicated=()):
+    return UMBPHandshakeMetadata("ns", replicated, pp_rank, group_ids)
+
+
+@pytest.fixture
+def pp_scheduler(monkeypatch):
+    """Build embedded scheduler connectors for a two-stage engine; shut them
+    down after the test."""
+    install_memory_runtime(monkeypatch)
+    built = []
+
+    def build(**extra):
+        connector = UMBPStoreConnector(
+            _vllm_config({"mode": "embedded", **extra}, **_PP),
+            KVConnectorRole.SCHEDULER,
+            _kv_cache_config(),
+        )
+        built.append(connector)
+        return connector
+
+    yield build
+    for connector in built:
+        connector.shutdown()
+
+
+def _pp_vllm_config(num_layers: int = 4) -> SimpleNamespace:
+    vllm_config = _vllm_config({"mode": "embedded"}, **_PP)
+    vllm_config.model_config.get_total_num_hidden_layers = lambda: num_layers
+    return vllm_config
+
+
+def test_rank_topology_limits_namespaces_to_pp_ranks():
+    topology = RankTopology(tp_size=2, pp_size=4, pp_rank=1)
+    last_stage_only = RankTopology(tp_size=2, pp_size=4, pp_rank=1, pp_ranks=(3,))
+
+    assert topology.rank_count == 8
+    assert last_stage_only.rank_count == 2
+    assert last_stage_only.all_namespaces() == ((0, 0, 0, 3), (1, 0, 0, 3))
+
+
+def test_worker_drops_plans_of_groups_on_other_stages():
+    planner = KVLayoutPlanner((KVRegion("attention", 0, 32, 32, 0, 16),))
+    planner.register_kv_caches({"attention": torch.empty((8, 16), dtype=torch.float16)})
+    worker = UMBPStoreConnectorWorker(_WorkerHandle(), planner)  # holds group 0
+    plans = [
+        BlockTransferPlan("attn-key", 2, group_id=0),
+        BlockTransferPlan("draft-key", 3, group_id=1),
+    ]
+    batch = BlockLoadBatch(
+        keys=["attn-key", "draft-key"],
+        block_ids=[2, 3],
+        group_ids=[0, 1],
+        request_id="req",
+    )
+
+    assert worker.local_group_ids == (0,)
+    assert [plan.key for plan in worker._select_local(plans)] == ["attn-key"]
+    local = worker._select_local(batch)
+    assert (local.keys, local.block_ids, local.group_ids) == (["attn-key"], [2], [0])
+
+
+@pytest.mark.parametrize("key_namespace", ["auto", "explicit"])
+def test_scheduler_looks_a_group_up_only_on_its_stages(pp_scheduler, key_namespace):
+    scheduler = pp_scheduler(key_namespace=key_namespace)
+    scheduler.set_xfer_handshake_metadata(
+        {0: _pp_handshake(0, (0,)), 1: _pp_handshake(1, (0, 1))}
+    )
+    connector_scheduler = scheduler.connector_scheduler
+
+    assert connector_scheduler._topology_for(0).rank_count == 2
+    assert connector_scheduler._topology_for(1).all_namespaces() == ((0, 0, 0, 1),)
+
+
+def test_stages_agree_on_replicated_groups_they_hold(pp_scheduler):
+    """A group held by some stages only is replicated if its holders say so;
+    holders that disagree are a configuration error."""
+    scheduler = pp_scheduler()
+    scheduler.set_xfer_handshake_metadata(
+        {0: _pp_handshake(0, (0,)), 1: _pp_handshake(1, (0, 1), (1,))}
+    )
+    assert scheduler._replicated_groups == frozenset({1})
+
+    with pytest.raises(ValueError, match="disagree"):
+        scheduler.set_xfer_handshake_metadata(
+            {0: _pp_handshake(0, (0, 1)), 1: _pp_handshake(1, (0, 1), (1,))}
+        )
+
+
+def test_layer_partition_changes_the_namespace(monkeypatch):
+    """Stage keys name a stage, so engines that split the layers differently
+    must not share objects."""
+    namespaces = set()
+    for partition in ("2,2", "3,1"):
+        monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
+        namespaces.add(
+            UMBPNamespace.from_vllm_config(_pp_vllm_config(), _kv_cache_config())
+        )
+    assert len(namespaces) == 2
+
+
+def test_pipeline_stages_derive_one_namespace():
+    """Each stage sees only its own layers; the namespace must still agree."""
+    first = _kv_cache_config()
+    last = replace(
+        first,
+        kv_cache_groups=[
+            replace(group, layer_names=[f"{name}.last" for name in group.layer_names])
+            for group in first.kv_cache_groups
+        ],
+    )
+
+    vllm_config = _pp_vllm_config()
+    assert UMBPNamespace.from_vllm_config(
+        vllm_config, first
+    ) == UMBPNamespace.from_vllm_config(vllm_config, last)
