@@ -393,8 +393,10 @@ def test_trtllm_fp4_moe_no_graph(
                 run_mono(None)
                 run_mono(opted)
                 assert len(seen) == 2
-                assert all(torch.equal(ids, opted) for ids in seen)
-                assert torch.equal(opted, replay)
+                # Winners tie, so only a launch's own replay fixes their order.
+                for ids in seen:
+                    torch.testing.assert_close(ids.sort().values.long(), expected)
+                assert torch.equal(seen[1], opted)
 
         # Reference: round-trip activations and weights through FP4
         # quant/dequant so the comparison isolates kernel/activation behavior
