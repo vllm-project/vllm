@@ -158,6 +158,31 @@ EPv2 limitations:
 - Install a MoRI build that ships `mori.ops.dispatch_combine_v2`. On NICs that limit a registered memory region to 2 GiB, the window registration fails once the dispatch arena outgrows that limit (DeepSeek-V4-Pro at EP8 already does at the default 16k batched tokens).
 - Older MoRI builds leave a stale HIP error behind when the fabric-handle probe fails (e.g. on a single MI355X node), and the next PyTorch allocation raises `operation not supported`.
 
+### MoRI MegaMoE for MiniMax-M3 (ROCm)
+
+`--moe-backend mori_mega_moe` runs each MiniMax-M3 MoE layer as one MoRI `MegaMoeOp` launch: SDMA dispatch, the two MXFP4 expert GEMMs with SwiGLU-OAI between them, and the combine. When the MoRI build has the fused shared expert, steps whose largest per-rank row count over the DP group is at most 512 also compute the layer's shared expert in the same launch; other steps run the routed experts and then the shared expert MLP. It is never selected automatically.
+
+```bash
+VLLM_ROCM_USE_AITER=1 \
+vllm serve <MiniMax-M3.1 MXFP4 checkpoint> \
+    --tensor-parallel-size 1 \
+    --data-parallel-size 4 \
+    --enable-expert-parallel \
+    --moe-backend mori_mega_moe
+```
+
+Requirements:
+
+- gfx950, all EP ranks on one node, EP4 or EP8 (`--data-parallel-size 4` or `8` with TP1 and PP1), a BF16 model, MXFP4 routed experts, and `--max-num-batched-tokens` at most 32768.
+- A MoRI build whose `mori.ops.mega_moe.MegaMoeOp` takes `act="swigluoai"`, built with `BUILD_CCO_SDMA=ON`. vLLM sets `MORI_ENABLE_SDMA=1` only while it builds the MegaMoE communicator, so other MoRI users in the process keep their own setting; do not export it.
+- Optional, used when the build has them: the op's small path for this layout (up to 512 rows a rank in one launch) and the fused shared expert (`shared_inter`, which needs the small path). Without them every step runs the op's large path and the shared expert MLP; the log line `MoRI MegaMoE: the shared expert stays a separate MLP` gives the reason.
+
+Behavior:
+
+- The MegaMoE runtime is built, self-tested and warmed up in the first forward pass (the memory profiling run), so its windows count as non-torch memory before the KV cache is sized: about 3.2 GiB per rank at EP4 with `--max-num-batched-tokens 8192`.
+- The fused shared expert reads the shared expert's MXFP8 weights. When both shared expert linears run AITER's FlyDSL MXFP8 GEMM they are used without a copy; with the other ROCm MXFP8 kernels a shuffled copy is made (about 58 MB per layer). At load, the fused launch is checked against the routed experts plus the shared expert MLP on random inputs; on a mismatch it is turned off with a warning and every step runs the shared expert MLP.
+- Not supported: EPLB, dual batch overlap (`--enable-dbo`), MTP draft layers, LoRA.
+
 ### FlashInfer MegaMoE on SM107
 
 `--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel` runs FlashInfer's CuTeDSL MegaMoE on SM107 (compute capability 10.7, NVIDIA Rubin) GPUs for NVFP4 and MXFP4 expert checkpoints. MXFP4 weights are used as stored and run with MXFP8 activations, whatever activation scheme the checkpoint declares. ModelOpt NVFP4 and the MXFP4 experts of DeepSeek-V4.1 are validated; other checkpoints, for example compressed-tensors, have not yet been tested on SM107. It is never selected automatically.

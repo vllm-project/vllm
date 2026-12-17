@@ -60,6 +60,12 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedScaleMode,
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask,
+)
+from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+    fused_topk_bias,
+)
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
 )
@@ -120,6 +126,10 @@ from vllm.models.minimax_m3.amd.indexer_msa import (
 from vllm.models.minimax_m3.amd.indexer_nvfp4 import (
     MiniMaxM3IndexerRocmNvfp4Impl,
     init_rocm_nvfp4_indexer_decode_cp,
+)
+from vllm.models.minimax_m3.amd.mori_mega_moe import (
+    MiniMaxM3MoriMegaMoEExperts,
+    use_mori_mega_moe,
 )
 from vllm.models.minimax_m3.amd.ops import (
     gemma_fused_add_rmsnorm,
@@ -479,6 +489,12 @@ class MiniMaxM3MoE(nn.Module):
             prefix=f"{prefix}.gate",
         )
 
+        vllm_config = get_current_vllm_config()
+        self.use_mori_mega_moe = use_mori_mega_moe(vllm_config)
+        if self.use_mori_mega_moe:
+            self._init_mori_mega_moe(vllm_config, config, quant_config, prefix)
+            return
+
         # Shared-expert fusion (opt-in via VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS,
         # off under expert parallelism) folds the shared expert into the routed
         # MoE call as the last expert slot, so we don't build a separate module.
@@ -550,10 +566,47 @@ class MiniMaxM3MoE(nn.Module):
             prefix=f"{prefix}.experts",
         )
 
+    def _init_mori_mega_moe(
+        self,
+        vllm_config: VllmConfig,
+        config: PreTrainedConfig,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> None:
+        """MoRI MegaMoE runs the routed experts, and the shared expert too on
+        steps that fit its fused instance (`mori_mega_moe.py`)."""
+        self.is_fused_shared_expert_enabled = False
+        self.use_aiter_moe_fse = False
+        self.top_k = config.num_experts_per_tok
+        # Kept as an MLP: MegaMoE's fused instance reads its weights, and it
+        # runs on its own on larger steps.
+        self.shared_experts = MiniMaxM3MLP(
+            config=config,
+            intermediate_size=config.intermediate_size,
+            quant_config=quant_config,
+            reduce_results=False,
+            prefix=f"{prefix}.shared_experts",
+        )
+        self.experts = MiniMaxM3MoriMegaMoEExperts(
+            vllm_config,
+            num_experts=config.num_local_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
+            swiglu_limit=config.swiglu_limit,
+            swiglu_alpha=config.swiglu_alpha,
+            prefix=f"{prefix}.experts",
+        )
+
     @staticmethod
     def ebias_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
         assert param.size() == loaded_weight.size()
         param.data.copy_(loaded_weight.to(torch.float32))
+
+    def process_weights_after_loading(self) -> None:
+        # After the shared expert's linears reached their runtime layout.
+        if self.use_mori_mega_moe:
+            self.experts.finalize_weights(self.shared_experts)
 
     def forward(
         self,
@@ -564,6 +617,10 @@ class MiniMaxM3MoE(nn.Module):
         the shared expert's gate_up_proj (the routed path needs the bf16 rows)."""
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
+        if self.use_mori_mega_moe:
+            return self._forward_mori_mega_moe(hidden_states, shared_prequant).view(
+                num_tokens, hidden_dim
+            )
         if shared_prequant is not None:
             assert self.shared_experts is not None
             self.shared_experts.set_prequant(hidden_states, shared_prequant)
@@ -575,6 +632,34 @@ class MiniMaxM3MoE(nn.Module):
         )
 
         return final_hidden_states.view(num_tokens, hidden_dim)
+
+    def _forward_mori_mega_moe(
+        self,
+        hidden_states: torch.Tensor,
+        shared_prequant: QuantizedActivation | None,
+    ) -> torch.Tensor:
+        router_logits, _ = self.gate(hidden_states)
+        topk_weights, topk_ids = fused_topk_bias(
+            hidden_states=hidden_states,
+            gating_output=router_logits,
+            scoring_func="sigmoid",
+            e_score_correction_bias=self.e_score_correction_bias.data,
+            topk=self.top_k,
+            renormalize=True,
+            routed_scaling_factor=self.routed_scaling_factor,
+        )
+        # MegaMoE skips expert id -1: DP and CUDA graph padding rows.
+        is_padding = get_moe_padding_mask(hidden_states.shape[0])
+        if is_padding is not None:
+            topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
+        assert self.shared_experts is not None
+        return self.experts(
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            self.shared_experts,
+            shared_prequant,
+        )
 
 
 class MiniMaxM3Attention(nn.Module):
