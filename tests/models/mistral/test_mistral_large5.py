@@ -38,6 +38,7 @@ from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQABackend,
 )
+from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.mistral import (
     adapt_config_dict,
     drop_trunk_quantization_without_scales,
@@ -450,21 +451,15 @@ def test_ml5_packed_mxfp4_flag_and_quant_registration():
     bf16_mxfp4 = "mistral_bf16_mxfp4_mxfp8_routed_experts"
     assert mxfp8_mxfp4 in QUANTIZATION_METHODS
     assert bf16_mxfp4 in QUANTIZATION_METHODS
-    assert (
-        get_quantization_config(mxfp8_mxfp4)
-        is MistralModelOptMxfp4Mxfp8RoutedExpertsConfig
-    )
-    assert (
-        get_quantization_config(bf16_mxfp4) is MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
-    )
+    mxfp8_cls = get_quantization_config(mxfp8_mxfp4)
+    bf16_cls = get_quantization_config(bf16_mxfp4)
+    backend = "amd" if current_platform.is_rocm() else "nvidia"
+    assert mxfp8_cls.__module__.endswith(f".{backend}.mxfp4_routed_experts")
+    assert bf16_cls.__module__.endswith(f".{backend}.mxfp4_routed_experts")
 
-    q_mxfp8 = MistralModelOptMxfp4Mxfp8RoutedExpertsConfig.from_config(
-        cfg.quantization_config
-    )
+    q_mxfp8 = mxfp8_cls.from_config(cfg.quantization_config)
     assert q_mxfp8.packed_routed_experts is True
-    q_bf16 = MistralBf16Mxfp4Mxfp8RoutedExpertsConfig.from_config(
-        cfg.quantization_config
-    )
+    q_bf16 = bf16_cls.from_config(cfg.quantization_config)
     assert q_bf16.packed_routed_experts is True
     assert q_bf16.get_config_filenames() == []
 
@@ -724,7 +719,7 @@ def test_ml5_cake_gdp_gating_on_decay_lower_bound(
     monkeypatch.setattr(gdp, "_HAS_CAKE_GDP", True)
     monkeypatch.setattr(gdp, "_CAKE_HAS_DECAY_LOWER_BOUND", cake_has_lower_bound)
     monkeypatch.setattr(gdp, "current_platform", SimpleNamespace(is_cuda=lambda: True))
-    monkeypatch.setattr(gdp, "is_cake_gdp_supported", lambda *args: True)
+    monkeypatch.setattr(gdp, "is_cake_gdp_supported", lambda *args: True, raising=False)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     layer = SimpleNamespace(
         get_state_dtype=lambda: (torch.bfloat16, torch.float32),

@@ -29,6 +29,7 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.base_config import resolve_quant_method
 from vllm.models.mistral.mistral_large5.amd.mlp import (
     ClampedReLU2FeedForward,
     clamped_relu2,
@@ -125,9 +126,15 @@ class ClampedReLU2RoutedExperts(RoutedExperts):
         quant_config: QuantizationConfig | None,
         moe_config: FusedMoEConfig,
     ) -> FusedMoEMethodBase:
-        if quant_config is None:
+        method = (
+            resolve_quant_method(quant_config, self, prefix)
+            if quant_config is not None
+            else None
+        )
+        if method is None or isinstance(method, UnquantizedFusedMoEMethod):
             return ClampedReLU2UnquantizedFusedMoEMethod(moe_config)
-        return super()._get_quant_method(prefix, quant_config, moe_config)
+        assert isinstance(method, FusedMoEMethodBase)
+        return method
 
 
 class MistralLatentMoE(nn.Module):

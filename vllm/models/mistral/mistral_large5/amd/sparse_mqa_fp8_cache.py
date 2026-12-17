@@ -11,6 +11,9 @@ from vllm.triton_utils import tl, triton
 FP8_ROW_BYTES = 528
 HEAD_SIZE = 256
 GROUP_SIZE = 128
+_D = tl.constexpr(HEAD_SIZE)
+_GROUP = tl.constexpr(GROUP_SIZE)
+_FP8_BYTES = tl.constexpr(FP8_ROW_BYTES)
 
 
 @triton.jit
@@ -42,24 +45,24 @@ def _write_rows(
     block = slot // PAGE_SIZE
     row_in_block = slot % PAGE_SIZE
     if FP8:
-        row = cache + block * block_stride + row_in_block * FP8_ROW_BYTES
-        scale_ptr = (row + 2 * HEAD_SIZE).to(tl.pointer_type(tl.float32))
-        cols = tl.arange(0, GROUP_SIZE)
+        row = cache + block * block_stride + row_in_block * _FP8_BYTES
+        scale_ptr = (row + 2 * _D).to(tl.pointer_type(tl.float32))
+        cols = tl.arange(0, _GROUP)
         for group in tl.static_range(4):
             if group < 2:
                 src = key + token * key_stride
             else:
                 src = value + token * value_stride
-            x = tl.load(src + group % 2 * GROUP_SIZE + cols).to(tl.float32)
+            x = tl.load(src + group % 2 * _GROUP + cols).to(tl.float32)
             scale, inv = _pow2_scale(tl.max(tl.abs(x), 0), amax_floor, 448.0)
             q = tl.clamp(x * inv, -448.0, 448.0).to(tl.float8e4nv)
-            tl.store(row + group * GROUP_SIZE + cols, q.to(tl.uint8, bitcast=True))
+            tl.store(row + group * _GROUP + cols, q.to(tl.uint8, bitcast=True))
             tl.store(scale_ptr + group, scale)
     else:
-        row = cache + block * block_stride + row_in_block * (2 * HEAD_SIZE)
-        cols = tl.arange(0, HEAD_SIZE)
+        row = cache + block * block_stride + row_in_block * (2 * _D)
+        cols = tl.arange(0, _D)
         tl.store(row + cols, tl.load(key + token * key_stride + cols))
-        tl.store(row + HEAD_SIZE + cols, tl.load(value + token * value_stride + cols))
+        tl.store(row + _D + cols, tl.load(value + token * value_stride + cols))
 
 
 def _write_cache(

@@ -96,7 +96,7 @@ def _reference_window(
         for u in range(k.size(2)):
             key = k[t, :, u, None, :]
             residual = v[t, :, u].float() - (state * key).sum(-1)
-            state = state + (residual * beta[t, :, u])[:, :, None] * key
+            state = state + (residual * beta[t, :, u, None])[:, :, None] * key
         states.append(state)
         outputs.append((state * q[t, :, None, :]).sum(-1) * q.size(-1) ** -0.5)
     return torch.stack(outputs), torch.stack(states)

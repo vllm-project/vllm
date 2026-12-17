@@ -140,6 +140,7 @@ def _validate_pair(
         or weight.dtype != torch.uint8
         or scale.dtype != torch.uint8
         or weight.device != scale.device
+        or weight.is_meta
         or not weight.is_contiguous()
         or not scale.is_contiguous()
     ):
@@ -147,6 +148,45 @@ def _validate_pair(
             "Expected paired contiguous MXFP4 bytes (E, N, K/2) and "
             "E8M0 scale bytes (E, N, K/32)"
         )
+
+
+def _checked_weight_loader(weight_loader, tp_size: int, packed: bool):
+    resolve_loader = WeakMethod(weight_loader)
+
+    def checked_loader(
+        param, loaded_weight, weight_name, shard_id, expert_id, return_success=False
+    ):
+        is_scale = "weight_scale" in weight_name
+        if packed and is_scale and loaded_weight.dtype == torch.float8_e8m0fnu:
+            loaded_weight = loaded_weight.view(torch.uint8)
+        expected_dtype = torch.uint8 if packed else torch.bfloat16
+        if loaded_weight.dtype != expected_dtype:
+            raise ValueError(
+                f"{weight_name} must be {expected_dtype} in the checkpoint"
+            )
+        # The checkpoint's expert matrices are unsharded. w1 shards its output
+        # axis; w2 shards its input axis in units of bytes or E8M0 blocks.
+        n, k = param.shape[-2:]
+        expected = (n * tp_size, k) if shard_id == "w1" else (n, k * tp_size)
+        if loaded_weight.ndim == 3:
+            expected = (param.shape[0], *expected)
+        if loaded_weight.shape != expected:
+            raise ValueError(
+                f"{weight_name} has shape {tuple(loaded_weight.shape)}, "
+                f"expected {expected}"
+            )
+        loader = resolve_loader()
+        assert loader is not None
+        return loader(
+            param,
+            loaded_weight,
+            weight_name,
+            shard_id,
+            expert_id,
+            return_success=return_success,
+        )
+
+    return checked_loader
 
 
 def fused_mxfp4_experts(
@@ -180,7 +220,7 @@ def fused_mxfp4_experts(
         out = torch.empty((routes, n), dtype=out_dtype, device=a.device)
         block_n, block_k = 64, 128
         _expert_gemm[(expert_ids.numel(), triton.cdiv(n, block_n))](
-            q,
+            q.view(torch.uint8),
             a_scale.view(torch.uint8),
             w,
             scale,
@@ -234,7 +274,20 @@ class MistralMxfp4TritonExperts(TritonExperts):
 
     @staticmethod
     def _supports_parallel_config(config: FusedMoEParallelConfig) -> bool:
-        return not (config.dp_size > 1 or config.use_ep or config.enable_eplb)
+        return (
+            config.dp_size == config.pcp_size == 1
+            and not config.is_sequence_parallel
+            and not config.use_ep
+            and not config.enable_eplb
+        )
+
+    @staticmethod
+    def supports_lora() -> bool:
+        return False
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return False
 
     @property
     def expects_unquantized_inputs(self) -> bool:
@@ -277,13 +330,15 @@ class MistralMxfp4TritonExperts(TritonExperts):
         assert expert_map is None and not apply_router_weight_on_input
         clamp = self.moe_config.activation_clamped_relu2_limit
         assert clamp is not None
+        s1, s2 = self.w1_scale, self.w2_scale
+        assert s1 is not None and s2 is not None
         output.copy_(
             fused_mxfp4_experts(
                 hidden_states,
                 w1,
-                self.w1_scale,
+                s1,
                 w2,
-                self.w2_scale,
+                s2,
                 topk_ids,
                 topk_weights,
                 clamp,
@@ -332,6 +387,12 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                 "ML5 MXFP4 latent and TP-local intermediate dimensions must "
                 "be divisible by 32"
             )
+        if self.requantization_source is None:
+            extra_weight_attrs["weight_loader"] = _checked_weight_loader(
+                extra_weight_attrs["weight_loader"],
+                self.moe.moe_parallel_config.tp_size,
+                self.packed,
+            )
         if not self.packed:
             super().create_weights(
                 layer,
@@ -346,22 +407,6 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
             layer.num_experts = num_experts
             layer.orig_dtype = params_dtype
             layer.w13_input_scale = layer.w2_input_scale = None
-            base_loader = WeakMethod(extra_weight_attrs.pop("weight_loader"))
-
-            def packed_loader(param, loaded_weight, weight_name, *args, **kwargs):
-                if (
-                    "weight_scale" in weight_name
-                    and loaded_weight.dtype == torch.float8_e8m0fnu
-                ):
-                    loaded_weight = loaded_weight.view(torch.uint8)
-                if loaded_weight.dtype != torch.uint8:
-                    raise ValueError(
-                        f"{weight_name} must contain packed MXFP4/E8M0 bytes"
-                    )
-                loader = base_loader()
-                assert loader is not None
-                return loader(param, loaded_weight, weight_name, *args, **kwargs)
-
             for name, n, k in (
                 ("w13", intermediate, hidden),
                 ("w2", hidden, intermediate),
@@ -378,7 +423,6 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                     )
                     layer.register_parameter(f"{name}_{suffix}", p)
                     set_weight_attrs(p, extra_weight_attrs)
-                    set_weight_attrs(p, {"weight_loader": packed_loader})
                     if suffix == "weight_scale":
                         cast("Any", p).quant_method = "block"
             initialize_online_processing(layer)
@@ -394,13 +438,23 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
+        info = get_layerwise_info(layer)
+        if (
+            info.loaded_weights
+            and info.load_numel_total is not None
+            and info.load_numel < info.load_numel_total
+        ):
+            raise ValueError(
+                f"Incomplete ML5 experts: loaded {info.load_numel} of "
+                f"{info.load_numel_total} checkpoint elements"
+            )
         if not self.packed:
             w1, w2 = self.get_weights_for_quantization(layer)
-            if w1.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16:
-                raise ValueError("Online ML5 MXFP4 requires BF16 expert weights")
+            if w1.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16 or w1.is_meta:
+                raise ValueError("Online ML5 MXFP4 requires materialized BF16 experts")
             for name, weight in (("w13", w1), ("w2", w2)):
                 packed, scale = _quantize_mxfp4_moe_weight(weight)
-                replace_parameter(layer, f"{name}_weight", packed)
+                replace_parameter(layer, f"{name}_weight", packed.view(torch.uint8))
                 replace_parameter(
                     layer, f"{name}_weight_scale", scale.view(torch.uint8)
                 )

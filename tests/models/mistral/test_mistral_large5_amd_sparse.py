@@ -190,6 +190,44 @@ def test_bf16_indexer_per_query_causal_lengths():
         assert torch.isneginf(logits[i, length:]).all()
 
 
+def test_fp8_indexer_paged_logits_consume_packed_cache():
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        rocm_fp8_paged_mqa_logits_triton,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
+
+    torch.manual_seed(29)
+    q = torch.randn((2, 8, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((128, 128), device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn((2, 8), device="cuda", dtype=torch.bfloat16)
+    q_fp8, w = _indexer_q_quant_scale(q, weights, 32, 0.125, 0.0)
+    cache = torch.empty((2, 80, 132), device="cuda", dtype=torch.uint8)[:, :64]
+    _write_indexer_k(k, cache, torch.arange(128, device="cuda"), 0.0)
+    table = torch.tensor([[1, 0]], device="cuda", dtype=torch.int32)
+    seq_len = torch.tensor([[66, 67]], device="cuda", dtype=torch.int32)
+    init_workspace_manager(torch.device("cuda"))
+    try:
+        logits = rocm_fp8_paged_mqa_logits_triton(
+            q_fp8.unsqueeze(0),
+            cache.unsqueeze(2),
+            w,
+            seq_len,
+            table,
+            128,
+        )
+        k_fp8, k_scale = _fp8_reference(k, 0.0)
+        order = torch.roll(torch.arange(128, device="cuda"), 64)
+        for i, length in enumerate((66, 67)):
+            keys = k_fp8[order[:length]].float()
+            score = (keys @ q_fp8[i].float().T).relu() @ w[i]
+            expected = score * k_scale[order[:length]]
+            torch.testing.assert_close(
+                logits[i, :length], expected, atol=1e-4, rtol=1e-4
+            )
+    finally:
+        reset_workspace_manager()
+
+
 def test_fp8_sparse_decode_replay_reads_updated_slots_and_indices():
     q = torch.zeros((1, 8, 256), device="cuda", dtype=torch.bfloat16)
     k = torch.zeros((1, 256), device="cuda", dtype=torch.bfloat16)

@@ -7,10 +7,12 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from vllm.models.mistral.mistral_large5.amd import mlp
 from vllm.models.mistral.mistral_large5.amd.mlp import clamped_relu2
 from vllm.models.mistral.mistral_large5.amd.moe import sigmoid_bias_routing
 from vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts import (
     MistralMxfp4TritonExperts,
+    _checked_weight_loader,
     _validate_pair,
     fused_mxfp4_experts,
 )
@@ -68,10 +70,9 @@ def test_packed_tp_slices_keep_weight_and_scale_aligned(tp):
         i = slice(rank * local_i, (rank + 1) * local_i)
         for packing in (2, 32):
             w1 = (
-                torch.arange(full_i * (h // packing), dtype=torch.int64)
-                .view(full_i, h // packing)
-                .to(torch.uint8)
-            )
+                torch.arange(full_i * (h // packing)).view(full_i, h // packing)
+                + 29 * (torch.arange(full_i)[:, None] // local_i)
+            ).to(torch.uint8)
             w2 = (
                 torch.arange(h * (full_i // packing), dtype=torch.int64)
                 .view(h, full_i // packing)
@@ -93,6 +94,65 @@ def test_mxfp4_rejects_mismatched_scale_blocks():
     _validate_pair(w, s, 2, 96, 96)
     with pytest.raises(ValueError, match="E8M0"):
         _validate_pair(w, s[:, :, :2].contiguous(), 2, 96, 96)
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_shared_mlp_tp_shard_outputs_sum_to_dense(monkeypatch, tp):
+    rng = torch.Generator().manual_seed(7)
+    x = torch.randn(4, 8, generator=rng)
+    w1 = torch.randn(12, 8, generator=rng)
+    w2 = torch.randn(8, 12, generator=rng)
+
+    class Linear(torch.nn.Module):
+        def __init__(self, weight):
+            super().__init__()
+            self.weight = weight
+
+        def forward(self, x):
+            return x @ self.weight.T, None
+
+    def row_parallel(*args, reduce_results, **kwargs):
+        assert not reduce_results
+        return Linear(w2.chunk(tp, dim=1)[rank])
+
+    monkeypatch.setattr(mlp, "RowParallelLinear", row_parallel)
+    out = torch.zeros_like(x)
+    for rank in range(tp):
+        monkeypatch.setattr(
+            mlp,
+            "ColumnParallelLinear",
+            lambda *a, r=rank, **kw: Linear(w1.chunk(tp)[r]),
+        )
+        shared = mlp.ClampedReLU2FeedForward(
+            hidden_size=8,
+            intermediate_size=12,
+            clamp_scale=16.0,
+            quant_config=None,
+            prefix="shared_experts",
+            reduce_results=False,
+        )
+        out += shared(x)
+    expected = clamped_relu2(x @ w1.T, 16.0) @ w2.T
+    torch.testing.assert_close(out, expected)
+
+
+def test_packed_loader_keeps_e8m0_codes_and_rejects_short_scale():
+    class Loader:
+        def copy(self, param, src, name, shard, expert, *, return_success):
+            del name, shard, expert
+            torch.testing.assert_close(src, expected)
+            return return_success
+
+    base = Loader()
+    load = _checked_weight_loader(base.copy, tp_size=4, packed=True)
+    param = torch.empty(1, 96, 3, dtype=torch.uint8)
+    expected = (120 + torch.arange(12, dtype=torch.uint8)).repeat(96, 1)
+    scale = expected.view(torch.float8_e8m0fnu)
+    assert load(param, scale, "w2_weight_scale", "w2", 0, return_success=True)
+    with pytest.raises(ValueError, match="expected"):
+        load(param, scale[:, :-1], "w2_weight_scale", "w2", 0)
+    with pytest.raises(ValueError, match="torch.uint8"):
+        load(param, scale.float(), "w2_weight_scale", "w2", 0)
 
 
 @pytest.mark.parametrize("tp", [2, 4])

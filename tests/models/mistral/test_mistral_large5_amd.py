@@ -2,47 +2,37 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Backend isolation and wide residual behavior for Mistral Large 5."""
 
-from types import SimpleNamespace
+import subprocess
+import sys
 
 import pytest
 import torch
 
-from vllm.models.mistral import mistral_large5
 from vllm.models.mistral.mistral_large5.amd.wide_residual import WideResidualConnection
+from vllm.platforms import current_platform
 
 
-@pytest.mark.parametrize("rocm,backend", [(True, "amd"), (False, "nvidia")])
-def test_model_and_quantization_dispatch(monkeypatch, rocm, backend):
-    imported = []
-    model, draft, quant, bf16_quant = [object() for _ in range(4)]
-    quant_key = "mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts"
-    bf16_key = "mistral_bf16_mxfp4_mxfp8_routed_experts"
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
+def test_rocm_entry_points_do_not_import_nvidia():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from vllm.model_executor.layers.quantization import get_quantization_config
+from vllm.models.mistral import mistral_large5 as ml5
 
-    def fake_import(name, package):
-        assert package == mistral_large5.__name__
-        imported.append(name)
-        return {
-            f".{backend}.model": SimpleNamespace(
-                MistralLarge5ForCausalLM=model,
-                MistralLarge5ForConditionalGeneration=model,
-            ),
-            f".{backend}.mtp": SimpleNamespace(MistralLarge5MTP=draft),
-            f".{backend}.mxfp4_routed_experts": SimpleNamespace(
-                ML5_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION=quant_key,
-                ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION=bf16_key,
-                MistralModelOptMxfp4Mxfp8RoutedExpertsConfig=quant,
-                MistralBf16Mxfp4Mxfp8RoutedExpertsConfig=bf16_quant,
-            ),
-        }[name]
-
-    monkeypatch.setattr(mistral_large5.current_platform, "is_rocm", lambda: rocm)
-    monkeypatch.setattr(mistral_large5, "import_module", fake_import)
-    assert mistral_large5.MistralLarge5ForCausalLM is model
-    assert mistral_large5.MistralLarge5ForConditionalGeneration is model
-    assert mistral_large5.MistralLarge5MTP is draft
-    assert mistral_large5.get_routed_experts_quant_config(quant_key) is quant
-    assert mistral_large5.get_routed_experts_quant_config(bf16_key) is bf16_quant
-    assert len(imported) == 5
+for name in ml5.__all__:
+    assert ".amd." in getattr(ml5, name).__module__, name
+config = get_quantization_config("mistral_bf16_mxfp4_mxfp8_routed_experts")
+assert ".amd." in config.__module__
+assert not any("mistral_large5.nvidia" in name for name in sys.modules)
+""",
+        ],
+        check=True,
+        timeout=120,
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

@@ -14,26 +14,33 @@ from vllm.utils.platform_utils import num_compute_units
 
 _BLOCK_H = 16
 _BLOCK_N = 32
+_D = tl.constexpr(HEAD_SIZE)
+_GROUP = tl.constexpr(GROUP_SIZE)
+_LN2 = tl.constexpr(LOGE2)
 
 
 @triton.jit
 def _read_half(cache, scale_ptr, row, cols, valid, V: tl.constexpr, FP8: tl.constexpr):
-    part = HEAD_SIZE if V else 0
+    part = _D if V else 0
     addr = cache + row[:, None] + part + cols[None, :]
     if FP8:
-        x = tl.load(addr.to(tl.pointer_type(tl.float8e4nv)), valid[:, None], 0).to(
-            tl.float32
+        x = (
+            tl.load(addr, valid[:, None], 0)
+            .to(tl.float8e4nv, bitcast=True)
+            .to(tl.float32)
         )
         scale = tl.load(
             scale_ptr.to(tl.pointer_type(tl.float32))
             + row[:, None] // 4
-            + (2 * HEAD_SIZE) // 4
-            + (part + cols[None, :]) // GROUP_SIZE,
+            + (2 * _D) // 4
+            + (part + cols[None, :]) // _GROUP,
             valid[:, None],
             0.0,
         )
-        return (x * scale).to(tl.bfloat16)
-    return tl.load(addr, valid[:, None], 0)
+        result = (x * scale).to(tl.bfloat16)
+    else:
+        result = tl.load(addr, valid[:, None], 0)
+    return result
 
 
 @triton.jit
@@ -66,7 +73,7 @@ def _sparse_mqa(
     heads = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     split = tl.program_id(2)
     head_mask = heads < num_heads
-    cols = tl.arange(0, HEAD_SIZE)
+    cols = tl.arange(0, _D)
     query = tl.load(
         q + token * q_token_stride + heads[:, None] * q_head_stride + cols[None, :],
         head_mask[:, None],
@@ -74,7 +81,7 @@ def _sparse_mqa(
     )
     max_logit = tl.full((BLOCK_H,), -float("inf"), tl.float32)
     total = tl.full((BLOCK_H,), 0, tl.float32)
-    acc = tl.full((BLOCK_H, HEAD_SIZE), 0, tl.float32)
+    acc = tl.full((BLOCK_H, _D), 0, tl.float32)
     chunk = tl.cdiv(topk, SPLITS * BLOCK_N) * BLOCK_N
     lo = split * chunk
     hi = tl.minimum(lo + chunk, topk)
@@ -101,15 +108,15 @@ def _sparse_mqa(
     nonempty = total > 0
     denom = tl.where(nonempty, total, 1.0)
     norm = acc / denom[:, None]
-    lse = (max_logit + tl.log2(denom)) * LOGE2
-    max_logit *= LOGE2
+    lse = (max_logit + tl.log2(denom)) * _LN2
+    max_logit *= _LN2
     if SPLITS == 1:
         dst = token * out_token_stride + heads[:, None] * out_head_stride
         lse = tl.where(nonempty, lse, float("inf"))
         scalar_dst = token * num_heads + heads
     else:
         scalar_dst = (token * num_heads + heads) * SPLITS + split
-        dst = scalar_dst[:, None] * HEAD_SIZE
+        dst = scalar_dst[:, None] * _D
     tl.store(out + dst + cols[None, :], norm, head_mask[:, None])
     tl.store(lse_out + scalar_dst, lse, head_mask)
     tl.store(max_out + scalar_dst, max_logit, head_mask)
@@ -132,14 +139,14 @@ def _merge_splits(
     head = tl.program_id(1)
     row = token * num_heads + head
     splits = tl.arange(0, SPLITS)
-    cols = tl.arange(0, HEAD_SIZE)
+    cols = tl.arange(0, _D)
     src = row * SPLITS + splits
     lse = tl.load(mid_lse + src)
     max_lse = tl.max(lse, 0)
     valid = max_lse != -float("inf")
     weights = tl.exp(lse - tl.where(valid, max_lse, 0.0))
     total = tl.sum(weights, 0)
-    partial = tl.load(mid + src[:, None] * HEAD_SIZE + cols[None, :])
+    partial = tl.load(mid + src[:, None] * _D + cols[None, :])
     val = tl.sum(partial * weights[:, None], 0) / tl.where(valid, total, 1.0)
     tl.store(out + token * out_token_stride + head * out_head_stride + cols, val)
     tl.store(max_out + row, tl.max(tl.load(mid_max + src), 0))
