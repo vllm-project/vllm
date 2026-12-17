@@ -12,14 +12,10 @@ from vllm.triton_utils import tl, triton
 INDEX_DIM = 128
 
 
-def fwht_quantize(
-    vectors: torch.Tensor, fp8_dtype: torch.dtype | None = None
-) -> tuple[torch.Tensor, torch.Tensor]:
+def fwht_quantize(vectors: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if vectors.ndim != 2 or vectors.shape[1] != INDEX_DIM:
         raise ValueError("IndexPool quantization requires [rows, 128] vectors")
-    # The paged scorer reads the cache as the platform FP8 type. On gfx942 that
-    # is e4m3fnuz: its max is 240 (not 448), and byte 0x80 is NaN, not -0.
-    fp8_dtype = fp8_dtype or current_platform.fp8_dtype()
+    fp8_dtype = current_platform.fp8_dtype()
     fp8_max = torch.finfo(fp8_dtype).max
     x = vectors.float()
     stride = 1
