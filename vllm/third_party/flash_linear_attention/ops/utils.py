@@ -219,3 +219,22 @@ def check_shared_mem(arch: str = "none", tensor_idx: int = 0) -> bool:
         return max_shared_memory >= Backend.get_shared_memory(arch)
     except Exception:
         return False
+
+
+# Devices at or below this limit (for example 64 KiB or 96 KiB shared memory)
+# are treated as low-shared-memory for autotune config selection.
+LOW_SHARED_MEM_BYTES = 96 * 1024
+
+
+@functools.cache
+def is_low_shared_mem(tensor_idx: int = 0) -> bool:
+    try:
+        if is_amd:
+            (max_shared_memory,) = cuda_get_device_properties(
+                tensor_idx, ("shared_memory_per_block",)
+            )
+        else:
+            max_shared_memory = get_all_max_shared_mem()[tensor_idx]
+    except Exception:
+        return False
+    return 0 < max_shared_memory <= LOW_SHARED_MEM_BYTES
