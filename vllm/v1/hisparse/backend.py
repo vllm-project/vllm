@@ -37,6 +37,13 @@ class HiSparseBackend:
     def unpin_tensor(self, tensor: torch.Tensor) -> None:
         raise NotImplementedError
 
+    def allocate_host_pool(self, size: int) -> torch.Tensor | None:
+        """Allocate device-readable host memory that is freed with the tensor.
+
+        None makes the runtime allocate pageable memory and pin it instead.
+        """
+        return None
+
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
         raise NotImplementedError
 
@@ -145,22 +152,23 @@ class XPUHiSparseBackend(HiSparseBackend):  # unref: ignore[unused-class]
     supports_shared_host_pool = False
 
     def check_available(self) -> None:
-        if not all(hasattr(torch.ops._C_cache_ops, n) for n in _HISPARSE_OP_NAMES):
+        if not all(
+            hasattr(torch.ops._C_cache_ops, n) for n in _HISPARSE_OP_NAMES
+        ) or not hasattr(torch.ops._C, "xpu_host_alloc"):
             raise RuntimeError(
-                "HiSparse on XPU requires the hisparse_* ops from vllm-xpu-kernels."
+                "HiSparse on XPU requires the hisparse_* and xpu_host_alloc ops "
+                "from vllm-xpu-kernels."
             )
 
     def pin_tensor(self, tensor: torch.Tensor) -> None:
-        # Turns the range into USM host memory, which kernels can read directly.
-        if not torch.ops._C.xpu_host_register(tensor.data_ptr(), tensor.nbytes):
-            raise RuntimeError(
-                f"xpu_host_register failed for {tensor.nbytes} bytes. The device "
-                "limits a single registration to its max_mem_alloc_size."
-            )
+        raise NotImplementedError("Shared host pools are not supported on XPU yet.")
 
     def unpin_tensor(self, tensor: torch.Tensor) -> None:
-        if not torch.ops._C.xpu_host_unregister(tensor.data_ptr()):
-            raise RuntimeError("xpu_host_unregister failed.")
+        raise NotImplementedError("Shared host pools are not supported on XPU yet.")
+
+    def allocate_host_pool(self, size: int) -> torch.Tensor:
+        # Kernels read the pool directly, so it must be USM host memory.
+        return torch.ops._C.xpu_host_alloc(size).view(torch.int8)
 
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
         return torch.ops._C_cache_ops
