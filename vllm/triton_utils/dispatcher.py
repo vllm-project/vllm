@@ -11,12 +11,24 @@ without modifying core code:
         "vllm.v1.worker.gpu.input_batch._prepare_pos_seq_lens_kernel": my_impl,
     })
 
-The same call covers Triton *device functions* (``@triton.jit`` helpers
+The same call covers Triton *device functions* (`@triton.jit` helpers
 called from inside other kernels and inlined at compile time): an
 implementation that is itself a Triton kernel is swapped in directly, so
 outer kernels keep compiling and launchable kernels run natively. Only
 non-Triton implementations (plain callables, grid-remapping launchers)
 are wrapped in a launch adapter.
+
+A platform that runs a core kernel as is, but with other launch values
+(e.g. a smaller `BLOCK_SIZE`), overrides the values the kernel declares
+with `@triton.heuristics`:
+
+    from vllm.triton_utils.dispatcher import override_kernel_heuristics
+
+    override_kernel_heuristics({
+        "vllm.v1.worker.gpu.sample.penalties._penalties_kernel": {
+            "BLOCK_SIZE": 1024,
+        },
+    })
 """
 
 import importlib
@@ -43,7 +55,7 @@ def _kernel_arg_names(kernel: Callable[..., Any]) -> tuple[str, ...]:
 
 
 def _is_triton_kernel(obj: Any) -> bool:
-    """Whether ``obj`` is a real Triton kernel (JITFunction).
+    """Whether `obj` is a real Triton kernel (JITFunction).
 
     Triton kernels (both launchable kernels and device functions called
     from inside other kernels) expose the JIT launch protocol; plain
@@ -55,21 +67,21 @@ def _is_triton_kernel(obj: Any) -> bool:
 
 
 class KernelOverride:
-    """Stand in for a Triton kernel, routing launches to a non-Triton ``impl``.
+    """Stand in for a Triton kernel, routing launches to a non-Triton `impl`.
 
-    Used by :func:`register_kernels` for implementations that are not
+    Used by `register_kernels` for implementations that are not
     themselves Triton kernels (plain callables, grid-remapping launchers);
     Triton kernel implementations are swapped in directly and never wrapped.
 
     The JIT warmup infrastructure launches kernels as
-    ``kernel[grid](**kwargs)`` where ``kwargs`` are keyed by the original
+    `kernel[grid](**kwargs)` where `kwargs` are keyed by the original
     kernel's argument names. This wrapper forwards those launch arguments
     to the platform implementation: by keyword when the implementation's
     parameter names match the kernel's, otherwise positionally in the
     kernel's parameter order. An implementation that reimplements the
-    ``kernel[grid]`` protocol (a grid-remapping launcher) receives the
-    caller's grid. Compile-only JIT warmup (``kernel.warmup(grid,
-    **kwargs)``) is delegated to the implementation's own ``warmup`` when
+    `kernel[grid]` protocol (a grid-remapping launcher) receives the
+    caller's grid. Compile-only JIT warmup (`kernel.warmup(grid,
+    **kwargs)`) is delegated to the implementation's own `warmup` when
     present, and is a no-op otherwise.
     """
 
@@ -92,11 +104,11 @@ class KernelOverride:
         self._forward_by_name = impl_names == self.arg_names
 
     def __getitem__(self, grid: Any) -> Callable[..., Any]:
-        """Bind a launch grid, mirroring Triton's ``kernel[grid]``.
+        """Bind a launch grid, mirroring Triton's `kernel[grid]`.
 
         A platform override that is itself a Triton kernel (or any object
-        implementing ``__getitem__``) takes over the launch natively:
-        ``impl[grid](*args, **kwargs)`` binds against the override's own
+        implementing `__getitem__`) takes over the launch natively:
+        `impl[grid](*args, **kwargs)` binds against the override's own
         signature, so the caller's grid reaches the override unchanged.
         Such an override must mirror the original kernel's parameter names
         (or order), since launch sites key arguments by the original names.
@@ -112,7 +124,7 @@ class KernelOverride:
         """Delegate compile-only warmup to the implementation.
 
         The JIT warmup machinery compiles warmup-owned kernels as
-        ``kernel.warmup(grid, **kwargs)``. Forward that to the
+        `kernel.warmup(grid, **kwargs)`. Forward that to the
         implementation's own kernel so the override is what gets compiled.
         Implementations without a warmable Triton kernel (plain callables,
         grid-remapping launchers) have nothing to warm up and compile
@@ -163,13 +175,13 @@ def _rebind_impls(
     places besides its defining module, and both must be patched for the
     overrides to take effect everywhere:
 
-    * plain attributes of other modules (``from mod import kernel``
+    * plain attributes of other modules (`from mod import kernel`
       copies), rebound to the replacement;
-    * JIT warmup owners, whose ``kernel`` attribute is the kernel they
-      launch; swapped, and their cached ``_kernel_arg_names`` invalidated
+    * JIT warmup owners, whose `kernel` attribute is the kernel they
+      launch; swapped, and their cached `_kernel_arg_names` invalidated
       so the launch binding re-derives from the replacement.
 
-    One pass over ``sys.modules`` handles all objects in `replacements`.
+    One pass over `sys.modules` handles all objects in `replacements`.
     """
     replacements_by_original = {
         original: replacement for original, replacement in replacements
@@ -233,7 +245,7 @@ def register_kernels(overrides: Mapping[str, Callable[..., Any]]) -> None:
             An implementation that is itself a Triton kernel (also the
             only kind that works for Triton *device functions*, which are
             inlined into other kernels at compile time) is swapped in
-            directly and launches natively: ``impl[grid](*args, **kwargs)``
+            directly and launches natively: `impl[grid](*args, **kwargs)`
             binds against the implementation's own signature and the
             caller's grid reaches it unchanged. Such an implementation must
             mirror the original kernel's parameter names (or order).
@@ -265,3 +277,38 @@ def register_kernels(overrides: Mapping[str, Callable[..., Any]]) -> None:
     for name, host, attr, _, replacement in resolved:
         setattr(host, attr, replacement)
         logger.debug("Registered kernel override %s", name)
+
+
+def override_kernel_heuristics(overrides: Mapping[str, Mapping[str, Any]]) -> None:
+    """Override the `triton.heuristics` values of core Triton kernels.
+
+    Core kernels declare their tunable launch values, such as `BLOCK_SIZE`,
+    with `@triton.heuristics` and defaults chosen for CUDA. Platforms call
+    this from `Platform.register_triton_kernel_overrides` to launch the
+    same kernels with their own values.
+
+    Args:
+        overrides: Mapping from fully qualified kernel name (as in
+            `register_kernels`) to the heuristics to override. Each
+            heuristic maps to the value to launch with or, as in
+            `triton.heuristics`, to a function of the launch arguments.
+
+    Raises:
+        ValueError: If a kernel does not declare one of the heuristics.
+
+    """
+    for name, heuristics in overrides.items():
+        host, attr = _resolve_kernel(name)
+        for heuristic, value in heuristics.items():
+            # Stacked `@triton.heuristics` decorators nest one wrapper each.
+            layer = getattr(host, attr)
+            while heuristic not in getattr(layer, "values", {}):
+                layer = getattr(layer, "fn", None)
+                if layer is None:
+                    raise ValueError(
+                        f"Kernel {name!r} declares no heuristic {heuristic!r}"
+                    )
+            layer.values[heuristic] = (
+                value if callable(value) else lambda args, value=value: value
+            )
+        logger.debug("Overrode kernel heuristics %s", name)

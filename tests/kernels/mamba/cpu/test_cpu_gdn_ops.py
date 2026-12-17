@@ -500,6 +500,62 @@ def test_chunk_gated_delta_rule_cpu(
     )
 
 
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_chunk_gdn_checkpoints_match_prefix_state(state_dtype: torch.dtype) -> None:
+    # Only the second request has a checkpoint. Its cache slot is padded and
+    # is separate from the slots holding the two final states.
+    lengths = [17, 145]
+    q, k, v, a, b, A_log, dt_bias = gdn_inputs(sum(lengths), (2, 4), (64, 64))
+    g, beta = ref_gdn_gating(A_log, a, b, dt_bias)
+    inputs = (q, k, v, g.unsqueeze(0), beta.unsqueeze(0))
+    backing = torch.randn(4, 5, 64, 64, dtype=state_dtype)
+    state = backing[:, :4]
+    original = state.clone()
+    offsets = torch.tensor([0, 128], dtype=torch.int32)
+    slots = torch.tensor([0, 3], dtype=torch.int32)
+    starts = torch.tensor([0, lengths[0], sum(lengths)], dtype=torch.int32)
+    running = torch.tensor([1, 2], dtype=torch.int32)
+
+    def run(
+        tensors, pool, starts, running, checkpoint_offsets=None, checkpoint_slots=None
+    ):
+        q, k, v, g, beta = tensors
+        return ops.chunk_gated_delta_rule_cpu(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            pool,
+            True,
+            starts,
+            False,
+            True,
+            running,
+            checkpoint_offsets=checkpoint_offsets,
+            checkpoint_slots=checkpoint_slots,
+        )[0]
+
+    ref_final = original.clone()
+    ref_out = run(inputs, ref_final, starts, running)
+    prefix = [t[:, lengths[0] : lengths[0] + 128] for t in inputs]
+    ref_checkpoint = original[2:3].clone()
+    run(prefix, ref_checkpoint, starts.new_tensor([0, 128]), running.new_zeros(1))
+
+    out = run(
+        inputs,
+        state,
+        starts,
+        running,
+        checkpoint_offsets=offsets,
+        checkpoint_slots=slots,
+    )
+    torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(state[:3], ref_final[:3], rtol=0, atol=0)
+    torch.testing.assert_close(state[3], ref_checkpoint[0], rtol=0, atol=0)
+
+
 # (total_tokens, split) pairs mimicking where chunked prefill breaks a sequence
 # across two scheduler steps: chunk-aligned and non-aligned splits.
 TWO_CALL_SPLITS = [
@@ -524,9 +580,9 @@ def test_chunk_gated_delta_rule_cpu_two_call_split(
     state_dtype: torch.dtype,
 ) -> None:
     """A prefill split into two calls (the second seeded with the first's
-    ``final_state`` and a rebased ``cu_seqlens``) must match the single-call
+    `final_state` and a rebased `cu_seqlens`) must match the single-call
     result, mimicking the cross-scheduler-step handoff in
-    ``cpu_gdn_attention_core``.
+    `cpu_gdn_attention_core`.
     """
     q, k, v, a, b, A_log, dt_bias = gdn_inputs(
         num_tokens=total_tokens,
@@ -983,7 +1039,7 @@ def test_spec_forward_conv_tracks_accepted_tokens(
 @torch.inference_mode()
 def test_causal_conv1d_torch_two_call_split(total_tokens: int, split: int) -> None:
     """Non-AMX conv-state handoff: a two-call split (the second seeded via
-    ``has_initial_state=True`` from the conv_states the first wrote back) must
+    `has_initial_state=True` from the conv_states the first wrote back) must
     match the single-call result.
     """
     from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import (
@@ -1225,10 +1281,10 @@ def test_causal_conv1d_update_cpu_rejects_invalid_accepted_count(
 @pytest.mark.parametrize("total_tokens, split", TWO_CALL_SPLITS)
 @torch.inference_mode()
 def test_causal_conv1d_fwd_cpu_two_call_split(total_tokens: int, split: int) -> None:
-    """C++ prefill conv op must honor ``has_initial_state`` so a two-call split
+    """C++ prefill conv op must honor `has_initial_state` so a two-call split
     matches the single-call result.
 
-    Regression test for ``causal_conv1d_fwd_varlen_kernel_impl`` (``conv.cpp``)
+    Regression test for `causal_conv1d_fwd_varlen_kernel_impl` (`conv.cpp`)
     ignoring the carried conv state on continued chunks. Runs on aarch64 cpus with
     bf16 support or any AVX-512BF16 CPU since conv.cpp uses VDPBF16PS, not AMX tiles.
     """
@@ -1688,9 +1744,9 @@ def test_conv_weight_pack_roundtrip_unpacked_matches():
 )
 @torch.inference_mode()
 def test_spec_decode_unpacked_conv_weight_stash():
-    """Spec-decode correctness: AVX-512BF16 and AArch64 BF16 CPUs pack ``conv1d.weight``
-    in place at load time and stash the original ``(dim, width)`` tensor as
-    ``_cpu_unpacked_conv_weight``; the spec-decode path must use that stash since
+    """Spec-decode correctness: AVX-512BF16 and AArch64 BF16 CPUs pack `conv1d.weight`
+    in place at load time and stash the original `(dim, width)` tensor as
+    `_cpu_unpacked_conv_weight`; the spec-decode path must use that stash since
     reading the packed weight directly produces garbage. Verifies the recovered
     weight equals the original and that torch F.conv1d agrees with the C++ conv
     fed the packed weight.

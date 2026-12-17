@@ -4,7 +4,7 @@
 
 The cut in this fixture is layer 1, so replay starts at layer 1. That is the
 same boundary as production layer 20, on a 4-layer stand-in. The final
-``mhc_post`` and the aux capture at that cut both run on the window rows.
+`mhc_post` and the aux capture at that cut both run on the window rows.
 """
 
 from types import SimpleNamespace
@@ -32,7 +32,7 @@ _HEAD_DIM = 512
 
 
 class _RocmKvInsert:
-    """SWA cache from ``forward_kv``, checked against the KV-only insert."""
+    """SWA cache from `forward_kv`, checked against the KV-only insert."""
 
     def __init__(self, num_tokens: int):
         from vllm.models.deepseek_v41.attention import _use_v41_mxfp8_kv_record
@@ -213,6 +213,7 @@ def _model(monkeypatch):
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=config, dtype=torch.bfloat16),
         quant_config=None,
+        kernel_config=SimpleNamespace(moe_backend="auto"),
         cache_config=SimpleNamespace(swa_bounded_replay=True),
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=1,
@@ -243,9 +244,10 @@ def _model(monkeypatch):
         saved_aux.append(list(result[5]))
         return result
 
-    model._run_layers = wrapped
+    monkeypatch.setattr(model, "_run_layers", wrapped)
     scattered: list[tuple[torch.Tensor, ...]] = []
     replay = model.decoder_replay_layers
+    assert replay is not None
     run = replay._run
 
     def wrapped_run(*args, **kwargs):
@@ -253,7 +255,7 @@ def _model(monkeypatch):
         scattered.append(result)
         return result
 
-    replay._run = wrapped_run
+    monkeypatch.setattr(replay, "_run", wrapped_run)
     return model, layers, calls, saved_aux, scattered, insert
 
 

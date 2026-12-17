@@ -95,12 +95,14 @@ def prepare_fp8_layer_for_marlin(
     layer: torch.nn.Module,
     size_k_first: bool = True,
 ) -> None:
-    logger.warning_once(
-        "Your GPU does not have native support for FP8 computation but "
-        "FP8 quantization is being used. Weight-only FP8 compression will "
-        "be used leveraging the Marlin kernel. This may degrade "
-        "performance for compute-heavy workloads."
-    )
+    # On FP8-capable GPUs, Marlin was chosen for 16-bit activations (W8A16).
+    if not current_platform.has_device_capability(89):
+        logger.warning_once(
+            "Your GPU does not have native support for FP8 computation but "
+            "FP8 quantization is being used. Weight-only FP8 compression will "
+            "be used leveraging the Marlin kernel. This may degrade "
+            "performance for compute-heavy workloads."
+        )
     part_size_n = layer.output_size_per_partition
     part_size_k = layer.input_size_per_partition
     weight_block_size = getattr(layer, "weight_block_size", None)
@@ -193,7 +195,7 @@ def prepare_fp8_layer_for_marlin(
 
 
 def _moe_pad_shard_rows(x: torch.Tensor, n: int, padded_n: int) -> torch.Tensor:
-    """Zero-pad each gate/up shard of a ``(E, 2 * n, ...)`` tensor to padded_n
+    """Zero-pad each gate/up shard of a `(E, 2 * n, ...)` tensor to padded_n
     rows. FP8 zero decodes to 0.0, so the padded rows contribute nothing."""
     if padded_n == n:
         return x
@@ -205,7 +207,7 @@ def _moe_pad_shard_rows(x: torch.Tensor, n: int, padded_n: int) -> torch.Tensor:
 
 
 def _moe_pad_last(x: torch.Tensor, n: int, padded_n: int) -> torch.Tensor:
-    """Zero-pad the last dim of a ``(E, ..., n)`` tensor to padded_n."""
+    """Zero-pad the last dim of a `(E, ..., n)` tensor to padded_n."""
     if padded_n == n:
         return x
     return torch.nn.functional.pad(x, (0, padded_n - n))

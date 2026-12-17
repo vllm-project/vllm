@@ -7,10 +7,10 @@ buffer. Under DCP the
 op merges the ranks' local top-k into global token ids.
 
 Under DCP on the FlashInfer core, when the layer's indexer has the one-round DCP
-top-k merge (``dcp_local_topk``, Inferact/mum#63), ``merge_rows`` replaces the op
+top-k merge (`dcp_local_topk`, Inferact/mum#63), `merge_rows` replaces the op
 and the local-slot filter: it scores the rows (DeepGEMM paged MQA logits, bf16)
 and merges them straight into this rank's compacted physical KV rows and counts.
-With the fused DCP indexer (``fused``, indexer.py) the scoring is its scorer (the
+With the fused DCP indexer (`fused`, indexer.py) the scoring is its scorer (the
 same logits layout) and, packed, its select also takes the local top-N (the
 merge's B' rows), so the merge only all-gathers and selects."""
 
@@ -24,7 +24,7 @@ from .index import DIM, fp4_query_views, is_fp4_cache
 
 
 class IndexerStage:
-    """``indexer``: the layer's KimiK3DSAIndexer; ``rows``: the most decode rows
+    """`indexer`: the layer's KimiK3DSAIndexer; `rows`: the most decode rows
     of a step (sizes the DCP merge's outputs; 0: no direct DCP merge)."""
 
     def __init__(self, indexer, rows=0):
@@ -51,7 +51,7 @@ class IndexerStage:
         self.fp4 = indexer.use_fp4_cache
 
     def query(self, q_fp8, rows):
-        """The stock op's (query, its scales or None) of the first ``rows`` rows:
+        """The stock op's (query, its scales or None) of the first `rows` rows:
         FP8 [rows, 32, 128] (scales folded into the head weights), or MXFP4 E2M1
         [rows, 32, 64] and UE8M0 x4 [rows, 32] (contiguous copies of the views in
         the query rows, index.py)."""
@@ -95,9 +95,9 @@ class IndexerStage:
     # --- DCP top-k merge (#63) ---------------------------------------------------
     def merge_rows(self, q_fp8, head_w, metadata, stride_rows, batch, q=1):
         """DCP: this rank's flat KV rows of the merged global top-k of the first
-        ``batch`` rows (``q`` per request; compacted to a prefix, at most N per
-        row) and their counts, as ``dcp_stage.local_slots`` of the op's global
-        ids; ``metadata``: the MLA layer's. None when the step does not fit the
+        `batch` rows (`q` per request; compacted to a prefix, at most N per
+        row) and their counts, as `dcp_stage.local_slots` of the op's global
+        ids; `metadata`: the MLA layer's. None when the step does not fit the
         merge (the caller then runs the op and the filter). One all-gather over
         the DCP group, so every rank takes the same branch. The logits must hold
         no NaN: DeepSelect then returns out-of-range ids, on which the merge's
@@ -109,6 +109,7 @@ class IndexerStage:
             is_deep_select_supported,
         )
         from vllm.model_executor.layers.sparse_attn_indexer import (
+            dcp_decode_logits_width,
             kv_cache_as_quant_view,
         )
         from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import dcp_topk_merge_fits
@@ -119,7 +120,6 @@ class IndexerStage:
             fp8_fp4_paged_mqa_logits,
             mqa_logits_mx_inputs,
         )
-        from vllm.utils.math_utils import cdiv
 
         indexer, n = self.indexer, self.local_topk
         index_md: Any = get_forward_context().attn_metadata[indexer.k_cache.prefix]
@@ -138,7 +138,9 @@ class IndexerStage:
         slots, valid = self.dcp_rows[:batch], self.dcp_valid[:batch]
         ids = None if self.dcp_ids is None else self.dcp_ids[:rows, : self.topk]
         # As the stock hook: interleave 1 bounds the local lengths.
-        max_local_len = cdiv(self.max_model_len, indexer.dcp_world_size)
+        max_local_len = dcp_decode_logits_width(
+            self.max_model_len, indexer.dcp_world_size, 1
+        )
         merge = dict(
             local_topk=n,
             topk=self.topk,
@@ -201,7 +203,7 @@ class IndexerStage:
             seq_lens,
             decode.block_table,
             decode.schedule_metadata,
-            max_model_len=self.max_model_len,
+            max_model_len=max_local_len,
             logits_dtype=torch.bfloat16,
             indices=decode.indices,
         )

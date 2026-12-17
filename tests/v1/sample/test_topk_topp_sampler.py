@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import Generator
 
 from tests.utils import large_gpu_mark
-from vllm.platforms import current_platform
+from vllm.platforms import CpuArchEnum, current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.sample.ops.topk_topp_sampler import (
+    apply_top_k_top_p,
+    apply_top_k_top_p_cpu,
     apply_top_k_top_p_pytorch,
 )
 
@@ -137,9 +141,27 @@ def test_flashinfer_sampler_fallback_when_flashinfer_disabled(monkeypatch):
 # =============================================================================
 
 
-@pytest.mark.skipif(not HAS_TRITON, reason="Triton not available on this platform")
+def _triton_kernel_available() -> bool:
+    if not HAS_TRITON:
+        return False
+    from vllm.v1.sample.ops.topk_topp_triton import _supported_device
+
+    return _supported_device()
+
+
+TRITON_KERNEL_AVAILABLE = _triton_kernel_available()
+
+
+@pytest.mark.skipif(
+    not TRITON_KERNEL_AVAILABLE, reason="requires CUDA SM80+ or ROCm gfx942/gfx950"
+)
 class TestTritonTopkTopp:
     """Tests for the Triton top-k/top-p kernel."""
+
+    @pytest.fixture(autouse=True, scope="class")
+    def platform_kernel_values(self):
+        """Launch with the platform's kernel values, as worker init does."""
+        current_platform.register_triton_kernel_overrides()
 
     @pytest.fixture(autouse=True)
     def setup(self):
@@ -733,38 +755,6 @@ class TestTritonTopkTopp:
             f"{kept_topk_topp.tolist()}"
         )
 
-    @pytest.mark.parametrize("batch_size", [8, 48])
-    def test_skip_split_without_topp_only_rows(
-        self, batch_size: int, monkeypatch: pytest.MonkeyPatch
-    ):
-        """has_topp_only_rows=False skips the split pipeline; the result must
-        not change when every top-p row also has a top-k, grammar rows
-        (k >= #finite logits) included."""
-        import vllm.v1.sample.ops.topk_topp_triton as tt
-
-        vocab_size = 32000
-        logits = torch.randn(
-            batch_size, vocab_size, generator=self.generator, dtype=torch.float32
-        )
-        logits[1] = float("-inf")
-        idx = torch.randperm(vocab_size, generator=self.generator)[:30]
-        logits[1, idx] = torch.randn(30, generator=self.generator)
-        k = torch.randint(
-            50, 100, (batch_size,), generator=self.generator, dtype=torch.int32
-        )
-        p = torch.rand(batch_size, generator=self.generator) * 0.9 + 0.1
-        k[::4] = vocab_size
-        p[::4] = 1.0
-
-        expected = tt.apply_top_k_top_p_triton(logits.clone(), k, p)
-        monkeypatch.setattr(
-            tt, "_apply_topp_split", lambda *args: pytest.fail("split launched")
-        )
-        actual = tt.apply_top_k_top_p_triton(
-            logits.clone(), k, p, has_topp_only_rows=False
-        )
-        assert torch.equal(actual, expected)
-
     def test_topp_tie_break_deterministic(self):
         """Boundary-duplicate trimming must be deterministic across calls.
 
@@ -860,6 +850,397 @@ class TestTritonTopkTopp:
         num_kept_ties = kept_ties.sum(dim=-1, keepdim=True)
         assert torch.equal(kept_ties, torch.arange(num_ties) < num_kept_ties)
 
+    # Exact selection on every kernel path: the 32 to 256 logit tiers, the
+    # histogram path with a shared gather or refinement (large k, huge nuclei,
+    # ties at the cut), and the radix last resort (heavy ties).
+
+    @pytest.mark.parametrize(
+        "kind,batch,vocab,k,p",
+        [
+            ("normal", 8, 131072, None, 0.95),
+            ("normal", 16, 248320, 20, 0.95),
+            ("normal", 64, 248320, 200, None),
+            ("normal", 8, 131072, 256, 0.9),
+            ("normal", 8, 131072, 1000, 0.9),
+            ("normal", 8, 131072, 5000, None),
+            ("zipf", 8, 131072, None, 0.9),
+            ("zipf", 8, 131072, 100, 0.9),
+            ("zipf", 1, 248320, None, 0.95),
+            ("normal", 8, 248320, None, 0.99),
+            ("huge", 4, 131072, 1000, None),
+            ("huge", 4, 131072, None, 0.5),
+            ("huge", 4, 131072, 1000, 0.95),
+            ("bias", 8, 131072, 1000, None),
+            ("bias", 8, 131072, 1000, 0.95),
+            ("grammar", 8, 151936, 300, None),
+            ("grammar", 8, 151936, 500, 0.95),
+            ("normal", 4, 131072, "max", None),
+            ("bf16", 4, 131072, 300, None),
+            ("bf16", 4, 131072, None, 0.99),
+            ("bf16", 64, 65536, "mixed", "mixed"),
+            ("zeros", 8, 65536, 20, 0.5),
+            ("neginf", 8, 32000, 200, 0.9),
+            ("neginf", 8, 131072, 200, 0.9),
+            ("neginf", 8, 131072, 200, None),
+            ("neginf", 8, 131072, None, 0.9),
+            ("normal", 3, 65537, "mixed", "mixed"),
+            ("normal", 5, 1000, 50, 0.9),
+        ],
+    )
+    def test_exact_selection(self, kind, batch, vocab, k, p):
+        from vllm.v1.sample.ops.topk_topp_triton import (
+            apply_top_k_top_p_triton,
+        )
+
+        source = _make_logits(kind, batch, vocab, self.generator)
+        k = _make_param(k, batch, vocab, self.generator, torch.int32)
+        p = _make_param(p, batch, vocab, self.generator, torch.float32)
+        actual = apply_top_k_top_p_triton(source.clone(), k, p)
+        _assert_exact_filter(source, actual, k, p)
+
+    @pytest.mark.parametrize("max_k", [1, 4, 32, 64])
+    @pytest.mark.parametrize("use_p", [True, False])
+    def test_exact_hazards_at_the_cut(self, max_k, use_p):
+        """Exact cut with ties, signed zeros, underflow, -inf or NaN at the cut."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        vocab = 151936
+        source = torch.randn(12, vocab, generator=self.generator) * 4
+        source = source.bfloat16().float()
+        k = torch.tensor(
+            [1, 64, 17, 20, 20, 20, 20, 20, 20, 20, 0, 0], dtype=torch.int32
+        )
+        k = k.clamp(max=max_k)
+        k[10:] = vocab
+        source[3, ::997] = source[3].topk(int(k[3])).values[-1]
+        source[4] = -30.0
+        source[4, 5:65:3] = 0.5
+        source[4, [9000, 70000, 140000]] = torch.tensor([2.0, 1.5, 1.0])
+        source[5, 7] = 150.0
+        source[6] = float("-inf")
+        source[6, [0, 7, 300]] = torch.tensor([1.0, 3.0, 2.0])
+        source[7] = float("nan")
+        source[8] = -30.0
+        source[8, 0:200:5] = torch.tensor([0.0, -0.0] * 20)
+        source[8, [7, 11]] = torch.tensor([1.0, 0.5])
+        source[9, [3, 50, 500]] = float("nan")
+        p = torch.tensor(
+            [0.9, 1 - 1e-6, 1e-6, 0.95, 0.5, 1, 0.95, 0.95, 0.9, 0.9, 0.9, 1]
+        )
+        p = p if use_p else None
+        actual = apply_top_k_top_p_triton(source.clone(), k, p)
+        # NaN is never kept, so the reference orders it as -inf.
+        source, actual = (
+            t.masked_fill(t.isnan(), float("-inf")) for t in (source, actual)
+        )
+        _assert_exact_filter(source, actual, k, p)
+
+    @pytest.mark.parametrize("k_below_finite", [-40, 0, 1, 10])
+    def test_exact_nan_with_large_k(self, k_below_finite):
+        """NaN orders as -inf, also when the k cut is among the lowest finite logits."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        vocab = 32000
+        source = torch.randn(8, vocab, generator=self.generator) * 10
+        source[:, ::640] = float("nan")
+        k = torch.full((8,), vocab - 50 - k_below_finite, dtype=torch.int32)
+        actual = apply_top_k_top_p_triton(source.clone(), k, None)
+        source, actual = (
+            t.masked_fill(t.isnan(), float("-inf")) for t in (source, actual)
+        )
+        _assert_exact_filter(source, actual, k, None)
+
+    def test_exact_nucleus_past_a_refined_pick(self):
+        """A top-p-only nucleus of ~120 tokens over 300 near-tied maxima (one per
+        supergroup of 256), each with a runner-up in another group. The tier refines
+        the crowded bin of maxima, so only its best 64 logits are complete, and it
+        used to keep 56 runners-up in place of better maxima."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        vocab, n = 131072, 300
+        source = torch.full((1, vocab), -10.0)
+        maxima = torch.arange(n) * 256
+        source[0, maxima] = 5.0 - 0.01 * torch.randperm(n) / n
+        source[0, maxima + 16] = 5.0 - 0.03
+        p = torch.tensor([0.2])
+        actual = apply_top_k_top_p_triton(source.clone(), None, p)
+        _assert_exact_filter(source, actual, None, p)
+
+    def test_cuda_graph_replay(self):
+        """Device k/p are read at replay time, and the grid barrier resets."""
+        from vllm.v1.sample.ops.topk_topp_triton import (
+            apply_top_k_top_p_triton,
+        )
+
+        batch, vocab = 4, 65536
+        source = torch.randn(batch, vocab, generator=self.generator)
+        k = torch.tensor([1, 20, 2000, vocab], dtype=torch.int32)
+        p = torch.tensor([0.1, 0.5, 0.8, 1.0])
+        logits = source.clone()
+        apply_top_k_top_p_triton(logits, k, p)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            apply_top_k_top_p_triton(logits, k, p)
+        for _ in range(4):
+            k.copy_(k.roll(1))
+            p.copy_(p.roll(-1))
+            logits.copy_(source)
+            graph.replay()
+            _assert_exact_filter(source, logits, k, p)
+
+    def test_warmup_covers_runtime_launch(self):
+        """The startup warmup compiles the variant that every call launches, so
+        no request pays a compile."""
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+
+        kernels = (tt._levels_kernel, tt._filter_kernel)
+        for kernel in kernels:
+            kernel.device_caches.clear()
+        tt.reset_buffer_cache()
+        vocab = 65536
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(get_vocab_size=lambda: vocab)
+        )
+        for owner in (tt._levels_warmup, tt._filter_warmup):
+            owner.compile_many(owner.get_warmup_keys(vllm_config=config))
+        warmed = [_num_compiled(kernel) for kernel in kernels]
+        assert warmed == [1, 1]
+        for k, p in ((20, 0.9), (None, 0.95), (3000, None)):
+            batch = 8
+            logits = torch.randn(batch, vocab, generator=self.generator)
+            k_rows = None if k is None else torch.full((batch,), k, dtype=torch.int64)
+            p_rows = None if p is None else torch.full((batch,), p)
+            tt.apply_top_k_top_p_triton(logits, k_rows, p_rows)
+        assert [_num_compiled(kernel) for kernel in kernels] == warmed
+
+    def test_high_p_tail_is_refined_by_all_programs(self):
+        """A top-p nucleus that ends below the first histogram span (16 nats under the
+        row max) is refined in further rounds by all programs. It used to fall back to
+        one program's radix select per row, 50x to 100x slower than a nucleus inside
+        the span (p = 0.999 on real rows took 7 ms to 39 ms)."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        batch = 64
+        source = _make_logits("tail", batch, 131072, self.generator)
+
+        def median_ms(p: float) -> float:
+            p_rows = torch.full((batch,), p)
+            return _median_ms(apply_top_k_top_p_triton, source, None, p_rows)
+
+        assert median_ms(0.9995) < 10 * median_ms(0.9)
+
+    def test_empty_batch(self):
+        """Steps with no rows to filter (e.g. no drafts to verify) return as is."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        logits = torch.empty(0, 32000)
+        k = torch.empty(0, dtype=torch.int32)
+        assert apply_top_k_top_p_triton(logits, k, torch.empty(0)) is logits
+
+    def test_reserved_workspace_covers_the_call(self):
+        """Memory profiling reserves the workspace, so a call within the reserved
+        rows allocates nothing after the KV cache is sized."""
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+
+        tt.reset_buffer_cache()
+        batch, vocab = 40, 65536
+        logits = torch.randn(batch, vocab, generator=self.generator)
+        k = torch.full((batch,), 20, dtype=torch.int32)
+        tt.reserve_workspace(logits.device, batch, vocab)
+        reserved = torch.accelerator.memory_allocated()
+        tt.apply_top_k_top_p_triton(logits, k, None)
+        assert torch.accelerator.memory_allocated() == reserved
+
+    def test_rows_above_the_cap_share_the_workspace(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """More rows than MAX_ROWS are filtered MAX_ROWS at a time, in the workspace
+        reserved for MAX_ROWS rows (it took 117 KB per row at vocab 248k)."""
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+
+        monkeypatch.setattr(tt, "MAX_ROWS", 4)
+        tt.reset_buffer_cache()
+        batch, vocab = 10, 65536
+        source = torch.randn(batch, vocab, generator=self.generator)
+        k = torch.randint(1, 3000, (batch,), generator=self.generator)
+        p = torch.rand(batch, generator=self.generator)
+        actual = source.clone()
+        tt.reserve_workspace(source.device, batch, vocab)
+        reserved = torch.accelerator.memory_allocated()
+        tt.apply_top_k_top_p_triton(actual, k, p)
+        assert torch.accelerator.memory_allocated() == reserved
+        _assert_exact_filter(source, actual, k, p)
+
+    def test_strided_k_and_p(self):
+        """Strided k and p views (`.to()` keeps the strides of an int32 k)."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        batch, vocab = 8, 32000
+        source = torch.randn(batch, vocab, generator=self.generator)
+        rows = (2 * batch,)
+        k = torch.randint(1, 300, rows, generator=self.generator, dtype=torch.int32)
+        k = k[::2]
+        p = torch.rand(rows, generator=self.generator)[::2]
+        actual = apply_top_k_top_p_triton(source.clone(), k, p)
+        _assert_exact_filter(source, actual, k, p)
+
+    @pytest.mark.parametrize("kind", ["grammar", "bias", "huge"])
+    def test_large_k_is_cut_by_all_programs(self, kind: str):
+        """Top-k above 256 with fewer finite logits than k (grammar masks) or the k-th
+        logit far below the max (a biased or forced token) is cut by the histogram
+        rounds of all programs. It used to fall back to one program's radix select
+        per row, 10x to 50x slower."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        batch, vocab = 64, 151936
+        k = torch.full((batch,), 1000, dtype=torch.int32)
+        plain = torch.randn(batch, vocab, generator=self.generator)
+        hard = _make_logits(kind, batch, vocab, self.generator)
+        times = {}
+        for name, source in (("plain", plain), ("hard", hard)):
+            times[name] = _median_ms(apply_top_k_top_p_triton, source, k, None)
+        assert times["hard"] < 3 * times["plain"]
+
+    def test_misaligned_logits_after_an_aligned_call(self):
+        """Triton specializes pointers on 16-byte alignment, so logits 4 bytes off
+        it must not run the variant of an aligned call of the same shape (it failed
+        with `CUDA error: misaligned address`)."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        batch, vocab = 8, 65536
+        k = torch.full((batch,), 20, dtype=torch.int32)
+        aligned = torch.randn(batch, vocab, generator=self.generator)
+        apply_top_k_top_p_triton(aligned, k, None)
+        flat = torch.randn(batch * vocab + 1, generator=self.generator)
+        logits = flat[1:].view(batch, vocab)
+        assert logits.data_ptr() % 16 != 0
+        source = logits.clone()
+        apply_top_k_top_p_triton(logits, k, None)
+        _assert_exact_filter(source, logits, k, None)
+
+    def test_single_token_vocab(self):
+        """The kernel does not compile for a vocab of 1: PyTorch takes it."""
+        source = torch.randn(4, 1, generator=self.generator)
+        k = torch.ones(4, dtype=torch.int32)
+        actual = apply_top_k_top_p(source.clone(), k, torch.full((4,), 0.9))
+        assert torch.equal(actual, source)
+
+    @pytest.mark.parametrize("max_vocab,kernel_calls", [(1 << 20, 1), (1000, 0)])
+    def test_sampler_dispatch(
+        self, max_vocab: int, kernel_calls: int, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Logits that the kernel cannot take (here: too large a vocab) go to the
+        PyTorch implementation."""
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+
+        calls = []
+        real = tt.apply_top_k_top_p_triton
+
+        def spy(logits, k, p):
+            calls.append(logits.shape)
+            return real(logits, k, p)
+
+        monkeypatch.setattr(tt, "_MAX_VOCAB_SIZE", max_vocab)
+        monkeypatch.setattr(tt, "apply_top_k_top_p_triton", spy)
+        source = torch.randn(8, 32000, generator=self.generator)
+        k = torch.full((8,), 50, dtype=torch.int32)
+        actual = apply_top_k_top_p(source.clone(), k, None)
+        assert len(calls) == kernel_calls
+        _assert_exact_filter(source, actual, k, None)
+
+
+def _make_logits(kind: str, batch: int, vocab: int, gen: Generator) -> torch.Tensor:
+    if kind == "zipf":
+        base = -1.1 * torch.arange(1, vocab + 1, dtype=torch.float32).log()
+        return base[torch.rand(batch, vocab, generator=gen).argsort(dim=-1)]
+    if kind == "zeros":
+        return torch.zeros(batch, vocab)
+    logits = torch.randn(batch, vocab, generator=gen)
+    if kind == "tail":  # top-p 0.9995 cuts 16.7 nats below the max, past the 16
+        logits[:, :4] = 18.0
+    if kind == "huge":  # thinking-budget forcing, at a sampled position
+        logits[:, 0] = 1e9
+    if kind == "bias":  # logit_bias of +100: the k-th logit far below the max
+        logits[:, 0] += 100
+    if kind == "grammar":  # structured output: 50 to 257 allowed tokens per row
+        allowed = torch.randint(50, 258, (batch, 1), generator=gen)
+        rank = torch.rand(batch, vocab, generator=gen).argsort(-1).argsort(-1)
+        logits = logits.masked_fill(rank >= allowed, -float("inf"))
+    if kind == "neginf":
+        logits[:, 100:] = -float("inf")
+    return logits.bfloat16().float() if kind == "bf16" else logits
+
+
+def _median_ms(func, source: torch.Tensor, k, p) -> float:
+    """Median of 5 timed calls, each on a fresh copy of source."""
+    times = []
+    for _ in range(5):
+        logits = source.clone()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        func(logits, k, p)
+        end.record()
+        end.synchronize()
+        times.append(start.elapsed_time(end))
+    return sorted(times)[2]
+
+
+def _make_param(kind, batch: int, vocab: int, gen: Generator, dtype: torch.dtype):
+    if kind is None:
+        return None
+    if kind == "max":  # one row's k is vocab - 1, the others' 20
+        value = torch.full((batch,), 20, dtype=dtype)
+        value[0] = vocab - 1
+        return value
+    if kind != "mixed":
+        return torch.full((batch,), kind, dtype=dtype)
+    if dtype == torch.int32:
+        value = torch.randint(1, 300, (batch,), generator=gen, dtype=dtype)
+        value[::3] = vocab
+    else:
+        value = torch.rand(batch, generator=gen) * 0.9 + 0.1
+        value[1::3] = 1.0
+    return value
+
+
+def _assert_exact_filter(
+    source: torch.Tensor,
+    actual: torch.Tensor,
+    k: torch.Tensor | None,
+    p: torch.Tensor | None,
+):
+    """Kept tokens are exactly the prefix of the (logit desc, index asc) order
+    that top-k, then top-p on the renormalized top-k mass, selects."""
+    vocab = source.shape[1]
+    order = source.argsort(dim=-1, descending=True, stable=True)
+    kept = actual.isfinite().gather(-1, order)
+    count = kept.sum(-1)
+    ranks = torch.arange(vocab, device=source.device)
+    assert torch.equal(kept, ranks < count[:, None]), "kept set is not a prefix"
+    assert torch.equal(actual[actual.isfinite()], source[actual.isfinite()])
+    finite = source.isfinite().sum(-1)
+    budget = finite if k is None else torch.minimum(k.long(), finite)
+    assert ((count <= budget) & ((count >= 1) | (finite == 0))).all()
+    if p is None:
+        assert torch.equal(count, budget)
+        return
+    values = source.gather(-1, order).double()
+    prefix = values.masked_fill(ranks >= budget[:, None], -float("inf"))
+    prefix = prefix.softmax(-1).cumsum(-1)
+    mass = prefix.gather(-1, (count - 1).clamp_min(0)[:, None]).squeeze(-1)
+    previous = prefix.gather(-1, (count - 2).clamp_min(0)[:, None]).squeeze(-1)
+    previous = torch.where(count <= 1, 0, previous)
+    target = p.double()
+    ok = torch.where(
+        p >= 1, count == budget, (mass >= target - 1e-7) & (previous <= target + 1e-7)
+    )
+    assert (ok | (finite == 0)).all(), "top-p cutoff outside the FP64 mass bounds"
+
+
+def _num_compiled(kernel) -> int:
+    return sum(len(cache[0]) for cache in kernel.device_caches.values())
+
 
 # =============================================================================
 # FlashInfer top-k/top-p robustness tests
@@ -878,7 +1259,7 @@ class TestFlashInferTopkToppRobustness:
     single poisoned request (NaN / +Inf / -Inf in row 0) must not:
 
     1. crash or hang the process;
-    2. produce out-of-range token ids (anything outside ``[0, vocab)``);
+    2. produce out-of-range token ids (anything outside `[0, vocab)`);
     3. corrupt other batch rows — neighbours of a poisoned row must
        still receive valid token ids (regression for cross-row
        corruption in a DP batch where one bad request would otherwise
@@ -971,7 +1352,7 @@ class TestFlashInferTopkToppRobustness:
     def test_flashinfer_handles_pathological_logits(self, pattern: str, path: str):
         """flashinfer_sample must return valid ids even on poisoned logits.
 
-        Direct call into ``flashinfer_sample`` — exactly the code path the
+        Direct call into `flashinfer_sample` — exactly the code path the
         sampler takes when FI is enabled.
         """
         from vllm.v1.sample.ops.topk_topp_sampler import flashinfer_sample
@@ -1134,4 +1515,477 @@ class TestFlashInferDistributionMatch:
         assert p_value > self.ALPHA, (
             f"{label}: distribution differs from theoretical: "
             f"chi2={chi2:.2f} p_value={p_value:.2e} alpha={self.ALPHA}"
+        )
+
+
+# =============================================================================
+# CPU kernel tests
+# =============================================================================
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cpu()
+    or current_platform.get_cpu_architecture() == CpuArchEnum.X86,
+    reason="CPU top-k/top-p C++ kernels require a non-x86 CPU build",
+)
+class TestCpuTopkTopp:
+    """Tests for the CPU top-k/top-p kernel.
+
+    Structurally mirrors `TestTritonTopkTopp`: same `_compare_results`
+    contract (parity vs. PyTorch reference, with the same survivor-count
+    tolerance for top-p), same per-mode and edge-case test names. The
+    CPU kernel runs on `cpu` device regardless of `DEVICE_TYPE`.
+    """
+
+    @pytest.fixture(autouse=True)
+    def setup(self):
+        """Set up test fixtures."""
+        torch.set_default_device("cpu")
+        self.generator = Generator(device="cpu").manual_seed(42)
+
+    def _compare_results(
+        self,
+        logits: torch.Tensor,
+        k: torch.Tensor | None,
+        p: torch.Tensor | None,
+    ):
+        """Compare CPU kernel results with PyTorch sorting implementation.
+
+        For top-k only, we expect exact match.
+        For top-p (with or without top-k), we allow small differences due to
+        floating-point precision in probability sum calculations.
+        """
+        logits_pytorch = logits.clone()
+        logits_cpu = logits.clone().to(torch.float32)
+
+        result_pytorch = apply_top_k_top_p_pytorch(
+            logits_pytorch, k, p, allow_cpu_sync=True
+        )
+        k_i32 = k.to(torch.int32) if k is not None else None
+        p_f32 = p.to(torch.float32) if p is not None else None
+        result_cpu = apply_top_k_top_p_cpu(logits_cpu, k_i32, p_f32)
+
+        assert not result_cpu.isnan().any(), "NaN found in CPU kernel result"
+
+        pytorch_kept = (result_pytorch != float("-inf")).sum(dim=-1)
+        cpu_kept = (result_cpu != float("-inf")).sum(dim=-1)
+
+        if p is None:
+            # Top-k only: expect exact match
+            assert torch.equal(pytorch_kept, cpu_kept), (
+                f"Top-k mask mismatch: PyTorch kept {pytorch_kept.tolist()}, "
+                f"CPU kept {cpu_kept.tolist()}"
+            )
+        else:
+            # Top-p involved: allow small differences
+            # Either < 1% of kept values OR < 5 values absolute
+            max_diff = (pytorch_kept - cpu_kept).abs().max().item()
+            max_kept = pytorch_kept.max().item()
+            if max_kept > 0 and max_diff > 3:
+                diff_pct = max_diff / max_kept * 100
+                assert diff_pct < 0.5, (
+                    f"Top-p mask difference too large: {diff_pct:.2f}% "
+                    f"(max diff {max_diff} values out of {max_kept})"
+                )
+
+    @pytest.mark.parametrize("batch_size", [1, 8, 32, 128, 512, 1024])
+    @pytest.mark.parametrize("vocab_size", [1024, 32000, 128256])
+    def test_topk_only(self, batch_size: int, vocab_size: int):
+        """Test top-k only (p=None)."""
+        logits = torch.randn(
+            batch_size, vocab_size, generator=self.generator, dtype=torch.float32
+        )
+        k = torch.randint(
+            1, min(100, vocab_size), (batch_size,), generator=self.generator
+        )
+        # Randomly disable top-k for some rows (~25%)
+        disable_mask = torch.randint(0, 4, (batch_size,), generator=self.generator) == 0
+        k.masked_fill_(disable_mask, vocab_size)
+
+        self._compare_results(logits, k, p=None)
+
+    @pytest.mark.parametrize("batch_size", [1, 8, 32, 128, 512, 1024])
+    @pytest.mark.parametrize("vocab_size", [1024, 32000, 128256])
+    def test_topp_only(self, batch_size: int, vocab_size: int):
+        """Test top-p only (k=None)."""
+        logits = torch.randn(
+            batch_size, vocab_size, generator=self.generator, dtype=torch.float32
+        )
+        p = torch.rand(batch_size, generator=self.generator) * 0.9 + 0.1  # [0.1, 1.0]
+        # Randomly disable top-p for some rows (~25%)
+        disable_mask = torch.randint(0, 4, (batch_size,), generator=self.generator) == 0
+        p.masked_fill_(disable_mask, 1.0)
+
+        self._compare_results(logits, k=None, p=p)
+
+    @pytest.mark.parametrize("batch_size", [1, 8, 32, 128, 512, 1024])
+    @pytest.mark.parametrize("vocab_size", [1024, 32000, 128256])
+    def test_topk_and_topp(self, batch_size: int, vocab_size: int):
+        """Test combined top-k and top-p."""
+        logits = torch.randn(
+            batch_size, vocab_size, generator=self.generator, dtype=torch.float32
+        )
+        k = torch.randint(
+            1, min(100, vocab_size), (batch_size,), generator=self.generator
+        )
+        p = torch.rand(batch_size, generator=self.generator) * 0.9 + 0.1  # [0.1, 1.0]
+
+        # Randomly disable top-k for some rows (~25%)
+        disable_k = torch.randint(0, 4, (batch_size,), generator=self.generator) == 0
+        k.masked_fill_(disable_k, vocab_size)
+        # Randomly disable top-p for some rows (~25%)
+        disable_p = torch.randint(0, 4, (batch_size,), generator=self.generator) == 0
+        p.masked_fill_(disable_p, 1.0)
+
+        self._compare_results(logits, k, p)
+
+    def test_both_disabled(self):
+        """Test when both k and p are None (should be no-op)."""
+        logits = torch.randn(32, 1024, generator=self.generator, dtype=torch.float32)
+        logits_clone = logits.clone()
+
+        result = apply_top_k_top_p_cpu(logits_clone, k=None, p=None)
+
+        assert torch.equal(result, logits), "Should be no-op when both k and p are None"
+
+    def test_extreme_k_values(self):
+        """Test edge cases for k values."""
+        batch_size, vocab_size = 16, 1024
+        logits = torch.randn(
+            batch_size, vocab_size, generator=self.generator, dtype=torch.float32
+        )
+
+        # k=1 (keep only top 1)
+        k = torch.ones(batch_size, dtype=torch.int32)
+        self._compare_results(logits.clone(), k, p=None)
+
+        # k=vocab_size (keep all)
+        k = torch.full((batch_size,), vocab_size, dtype=torch.int32)
+        self._compare_results(logits.clone(), k, p=None)
+
+        # Mixed extreme values
+        k = torch.tensor([1, vocab_size, 2, vocab_size - 1] * 4, dtype=torch.int32)
+        self._compare_results(logits.clone(), k, p=None)
+
+    def test_extreme_p_values(self):
+        """Test edge cases for p values."""
+        batch_size, vocab_size = 16, 1024
+        logits = torch.randn(
+            batch_size, vocab_size, generator=self.generator, dtype=torch.float32
+        )
+
+        # p=1.0 (keep all)
+        p = torch.ones(batch_size, dtype=torch.float32)
+        self._compare_results(logits.clone(), k=None, p=p)
+
+        # Mixed values
+        p = torch.tensor([0.1, 0.5, 0.9, 1.0] * 4, dtype=torch.float32)
+        self._compare_results(logits.clone(), k=None, p=p)
+
+        # p close to 0: kernel diff vs. sort-based ref is ≤2 tokens at
+        # vocab=1024 with no PAD inputs (standard binary-search precision).
+        p = torch.full((batch_size,), 0.01, dtype=torch.float32)
+        self._compare_results(logits.clone(), k=None, p=p)
+
+    def test_large_batch(self):
+        """Test with a large batch size."""
+        batch_size, vocab_size = 512, 32000
+        logits = torch.randn(
+            batch_size, vocab_size, generator=self.generator, dtype=torch.float32
+        )
+        k = torch.randint(1, 50, (batch_size,), generator=self.generator)
+        p = torch.rand(batch_size, generator=self.generator) * 0.5 + 0.5
+
+        self._compare_results(logits, k, p)
+
+    # -----------------------------------------------------------------
+    # Tests for -inf logits (e.g. from grammar / structured output masks)
+    # -----------------------------------------------------------------
+
+    @pytest.mark.parametrize("inf_fraction", [0.5, 0.9, 0.99])
+    def test_topk_with_neginf_logits(self, inf_fraction: float):
+        """Top-k with many -inf logits (simulating grammar bitmask)."""
+        batch_size, vocab_size = 32, 128256
+        logits = torch.randn(
+            batch_size, vocab_size, generator=self.generator, dtype=torch.float32
+        )
+        mask = (
+            torch.rand(batch_size, vocab_size, generator=self.generator) < inf_fraction
+        )
+        logits[mask] = float("-inf")
+
+        k = torch.randint(
+            1, 50, (batch_size,), generator=self.generator, dtype=torch.int32
+        )
+        result = apply_top_k_top_p_cpu(logits.clone(), k, None)
+
+        assert not result.isnan().any(), "NaN found in top-k result with -inf logits"
+        for i in range(batch_size):
+            kept = (result[i] > float("-inf")).sum().item()
+            assert kept <= k[i].item(), f"Row {i}: kept {kept} > k={k[i].item()}"
+            finite_in = (logits[i] > float("-inf")).sum().item()
+            if finite_in > 0:
+                assert kept > 0, f"Row {i}: no tokens kept despite finite input"
+
+    @pytest.mark.parametrize("inf_fraction", [0.5, 0.9, 0.99])
+    def test_topp_with_neginf_logits(self, inf_fraction: float):
+        """Top-p with many -inf logits.
+
+        Exercises the PAD-sentinel blend in Pass 1 of the kernel.
+        """
+        batch_size, vocab_size = 32, 128256
+        logits = torch.randn(
+            batch_size, vocab_size, generator=self.generator, dtype=torch.float32
+        )
+        mask = (
+            torch.rand(batch_size, vocab_size, generator=self.generator) < inf_fraction
+        )
+        logits[mask] = float("-inf")
+
+        p = (
+            torch.rand(batch_size, generator=self.generator, dtype=torch.float32) * 0.9
+            + 0.1
+        )
+        result = apply_top_k_top_p_cpu(logits.clone(), None, p)
+
+        assert not result.isnan().any(), "NaN found in top-p result with -inf logits"
+        for i in range(batch_size):
+            finite_in = (logits[i] > float("-inf")).sum().item()
+            kept = (result[i] > float("-inf")).sum().item()
+            if finite_in > 0:
+                assert kept > 0, f"Row {i}: no tokens kept despite finite input"
+
+    @pytest.mark.parametrize("inf_fraction", [0.5, 0.9, 0.99])
+    def test_topk_topp_with_neginf_logits(self, inf_fraction: float):
+        """Combined top-k + top-p with many -inf logits."""
+        batch_size, vocab_size = 32, 128256
+        logits = torch.randn(
+            batch_size, vocab_size, generator=self.generator, dtype=torch.float32
+        )
+        mask = (
+            torch.rand(batch_size, vocab_size, generator=self.generator) < inf_fraction
+        )
+        logits[mask] = float("-inf")
+
+        k = torch.randint(
+            1, 50, (batch_size,), generator=self.generator, dtype=torch.int32
+        )
+        p = (
+            torch.rand(batch_size, generator=self.generator, dtype=torch.float32) * 0.9
+            + 0.1
+        )
+        result = apply_top_k_top_p_cpu(logits.clone(), k, p)
+
+        assert not result.isnan().any(), (
+            "NaN found in top-k+top-p result with -inf logits"
+        )
+        for i in range(batch_size):
+            kept = (result[i] > float("-inf")).sum().item()
+            assert kept <= k[i].item(), f"Row {i}: kept {kept} > k={k[i].item()}"
+
+    def test_all_neginf_logits(self):
+        """All logits are -inf (fully masked). Kernel should be a no-op."""
+        batch_size, vocab_size = 16, 128256
+        logits = torch.full(
+            (batch_size, vocab_size), float("-inf"), dtype=torch.float32
+        )
+
+        k = torch.randint(
+            1, 50, (batch_size,), generator=self.generator, dtype=torch.int32
+        )
+        p = torch.full((batch_size,), 0.9, dtype=torch.float32)
+
+        # top-k only
+        result = apply_top_k_top_p_cpu(logits.clone(), k, None)
+        assert not result.isnan().any(), "NaN from all-inf top-k"
+        assert (result == float("-inf")).all(), "Expected all -inf unchanged"
+
+        # top-p only
+        result = apply_top_k_top_p_cpu(logits.clone(), None, p)
+        assert not result.isnan().any(), "NaN from all-inf top-p"
+        assert (result == float("-inf")).all(), "Expected all -inf unchanged"
+
+        # top-k + top-p
+        result = apply_top_k_top_p_cpu(logits.clone(), k, p)
+        assert not result.isnan().any(), "NaN from all-inf top-k+top-p"
+        assert (result == float("-inf")).all(), "Expected all -inf unchanged"
+
+    def test_few_valid_tokens_with_neginf(self):
+        """Only a handful of tokens are finite per row (strict grammar)."""
+        batch_size, vocab_size = 32, 128256
+        logits = torch.full(
+            (batch_size, vocab_size), float("-inf"), dtype=torch.float32
+        )
+        for i in range(batch_size):
+            indices = torch.randperm(vocab_size, generator=self.generator)[:5]
+            logits[i, indices] = torch.randn(
+                5, generator=self.generator, dtype=torch.float32
+            )
+
+        k = torch.full((batch_size,), 50, dtype=torch.int32)
+        p = torch.full((batch_size,), 0.9, dtype=torch.float32)
+
+        # top-k only (k=50 but only 5 finite → keep all 5)
+        result = apply_top_k_top_p_cpu(logits.clone(), k, None)
+        assert not result.isnan().any()
+        for i in range(batch_size):
+            kept = (result[i] > float("-inf")).sum().item()
+            assert kept == 5, f"Row {i}: expected 5 kept, got {kept}"
+
+        # top-k with k < num_finite
+        k_small = torch.full((batch_size,), 3, dtype=torch.int32)
+        result = apply_top_k_top_p_cpu(logits.clone(), k_small, None)
+        assert not result.isnan().any()
+        for i in range(batch_size):
+            kept = (result[i] > float("-inf")).sum().item()
+            assert kept <= 3, f"Row {i}: expected <=3 kept, got {kept}"
+
+        # top-p only
+        result = apply_top_k_top_p_cpu(logits.clone(), None, p)
+        assert not result.isnan().any()
+        for i in range(batch_size):
+            kept = (result[i] > float("-inf")).sum().item()
+            assert kept > 0, f"Row {i}: no tokens kept"
+
+    @pytest.mark.parametrize("num_valid", [1, 2, 5, 10, 50])
+    @pytest.mark.parametrize(
+        "mode",
+        ["topk_only", "topp_only", "topk_and_topp"],
+    )
+    def test_equal_logits_few_valid(self, num_valid: int, mode: str):
+        """Few valid tokens all sharing the same logit value.
+
+        Stresses the boundary-tie duplicate-keep logic. With all-equal
+        finite logits the binary-search pivot can't differentiate — the
+        kernel's safe-fallback path must keep at least one token rather
+        than masking everything.
+        """
+        batch_size, vocab_size = 32, 128256
+        logits = torch.full(
+            (batch_size, vocab_size), float("-inf"), dtype=torch.float32
+        )
+        for i in range(batch_size):
+            indices = torch.randperm(vocab_size, generator=self.generator)[:num_valid]
+            logits[i, indices] = 1.0  # all equal
+
+        k: torch.Tensor | None = None
+        p: torch.Tensor | None = None
+        if mode in ("topk_only", "topk_and_topp"):
+            k = torch.full((batch_size,), max(1, num_valid - 1), dtype=torch.int32)
+        if mode in ("topp_only", "topk_and_topp"):
+            p = torch.full((batch_size,), 0.95, dtype=torch.float32)
+
+        result = apply_top_k_top_p_cpu(logits.clone(), k, p)
+
+        assert not result.isnan().any(), "NaN in equal-logit result"
+        for i in range(batch_size):
+            kept = (result[i] > float("-inf")).sum().item()
+            assert kept > 0, (
+                f"Row {i}: all tokens masked with {num_valid} equal-valued "
+                f"finite logits ({mode})"
+            )
+
+    @pytest.mark.parametrize("num_valid", [2, 5, 10])
+    def test_nearly_equal_logits_topp(self, num_valid: int):
+        """Few valid tokens with very similar (but not identical) logits."""
+        batch_size, vocab_size = 32, 128256
+        logits = torch.full(
+            (batch_size, vocab_size), float("-inf"), dtype=torch.float32
+        )
+        for i in range(batch_size):
+            indices = torch.randperm(vocab_size, generator=self.generator)[:num_valid]
+            # Tiny spread: values in [1.0, 1.0 + 1e-6]
+            logits[i, indices] = (
+                1.0
+                + torch.rand(num_valid, generator=self.generator, dtype=torch.float32)
+                * 1e-6
+            )
+
+        p = torch.full((batch_size,), 0.95, dtype=torch.float32)
+        result = apply_top_k_top_p_cpu(logits.clone(), None, p)
+
+        assert not result.isnan().any(), "NaN in nearly-equal-logit result"
+        for i in range(batch_size):
+            kept = (result[i] > float("-inf")).sum().item()
+            assert kept > 0, (
+                f"Row {i}: all tokens masked with {num_valid} "
+                f"nearly-equal finite logits"
+            )
+
+    def test_mixed_neginf_and_normal_rows(self):
+        """Batch with a mix of normal rows and heavily-masked rows."""
+        batch_size, vocab_size = 32, 32000
+        logits = torch.randn(
+            batch_size, vocab_size, generator=self.generator, dtype=torch.float32
+        )
+        # Mask even rows heavily (99% -inf), leave odd rows normal.
+        for i in range(0, batch_size, 2):
+            mask = torch.rand(vocab_size, generator=self.generator) < 0.99
+            logits[i][mask] = float("-inf")
+
+        k = torch.randint(
+            1, 50, (batch_size,), generator=self.generator, dtype=torch.int32
+        )
+        p = (
+            torch.rand(batch_size, generator=self.generator, dtype=torch.float32) * 0.9
+            + 0.1
+        )
+
+        result = apply_top_k_top_p_cpu(logits.clone(), k, p)
+        assert not result.isnan().any(), "NaN in mixed normal/-inf batch"
+        for i in range(batch_size):
+            kept = (result[i] > float("-inf")).sum().item()
+            assert kept <= k[i].item()
+            finite_in = (logits[i] > float("-inf")).sum().item()
+            if finite_in > 0:
+                assert kept > 0, f"Row {i}: no tokens kept"
+
+    @pytest.mark.parametrize("vocab_size", [17, 128, 1024, 32000])
+    @pytest.mark.parametrize("batch_size", [1, 8, 32])
+    def test_fused_equals_sequential(self, batch_size: int, vocab_size: int):
+        """Fused top_k_p_row must produce the same output as sequential
+        top_k_row + top_p_row on non-tied rows (no boundary duplicates).
+
+        Uses torch.allclose with rtol=1e-5, atol=1e-7 because FP64
+        reduction order may differ between the two code paths.
+        """
+        from vllm._cpu_ops import (
+            cpu_topk_sampling as _cpu_topk_sampling_op,
+        )
+        from vllm._cpu_ops import (
+            cpu_topk_topp_sampling as _cpu_topk_topp_sampling_op,
+        )
+        from vllm._cpu_ops import (
+            cpu_topp_sampling as _cpu_topp_sampling_op,
+        )
+
+        # Random non-tied logits; avoid uniform rows so boundary-tie is unlikely.
+        logits = torch.randn(
+            batch_size, vocab_size, generator=self.generator, dtype=torch.float32
+        )
+        k = torch.randint(
+            1,
+            min(50, vocab_size - 1),
+            (batch_size,),
+            generator=self.generator,
+            dtype=torch.int32,
+        )
+        p = (
+            torch.rand(batch_size, generator=self.generator, dtype=torch.float32) * 0.7
+            + 0.2
+        )  # [0.2, 0.9]
+
+        # Sequential path: apply top-k then top-p independently.
+        seq = logits.clone()
+        _cpu_topk_sampling_op(seq, k)
+        _cpu_topp_sampling_op(seq, p)
+
+        # Fused path.
+        fused = logits.clone()
+        _cpu_topk_topp_sampling_op(fused, k, p)
+
+        assert torch.allclose(fused, seq, rtol=1e-5, atol=1e-7), (
+            f"Fused and sequential outputs differ at "
+            f"batch_size={batch_size}, vocab_size={vocab_size}.\n"
+            f"Max abs diff: {(fused - seq).abs().max().item():.2e}"
         )
