@@ -885,7 +885,7 @@ impl KVCacheManagerCore {
     }
 
     fn add_pending_cow_copy(&mut self, src_block_id: u32, dst_block_id: u32) {
-        self.outputs.pending_cow_copies.push((src_block_id, dst_block_id));
+        self.outputs.push_cow_copy(0, src_block_id, dst_block_id);
     }
 
     fn get_block_metadata(&self, py: Python<'_>, block_id: u32) -> BlockMetadata {
@@ -969,11 +969,11 @@ impl KVCacheManagerCore {
     }
 
     fn take_new_block_ids(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.outputs.new_attention_block_ids)
+        self.outputs.take_new_block_ids()
     }
 
     fn take_pending_cow_copies(&mut self) -> Vec<(u32, u32)> {
-        std::mem::take(&mut self.outputs.pending_cow_copies)
+        self.outputs.take_pending_cow_copies()
     }
 
     fn take_pending_prefill_checkpoints(&mut self) -> Vec<PendingCheckpointGroup> {
@@ -981,7 +981,7 @@ impl KVCacheManagerCore {
     }
 
     fn take_pending_boundary_state_offloads(&mut self) -> Vec<(String, usize, u32, usize)> {
-        std::mem::take(&mut self.outputs.pending_boundary_state_offloads)
+        self.outputs.take_pending_boundary_state_offloads()
     }
 
     fn finalize_partial_tail_offloads(

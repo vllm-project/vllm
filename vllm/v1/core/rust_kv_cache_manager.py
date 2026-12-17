@@ -886,17 +886,34 @@ class _BlockPoolFacade:
         num_cached_blocks: int,
         block_size: int,
         kv_cache_group_id: int,
+        num_computed_tokens: int | None = None,
     ) -> None:
         if not self.enable_kv_cache_events or num_cached_blocks == 0:
             return
-        self._append_full_stored_event(
-            request,
-            group_id=kv_cache_group_id,
-            block_size=block_size,
-            num_cached_blocks=0,
-            num_full_blocks=num_cached_blocks,
-            stored_indices=range(num_cached_blocks),
+        num_full_blocks = (
+            min(num_cached_blocks, num_computed_tokens // block_size)
+            if num_computed_tokens is not None
+            else num_cached_blocks
         )
+        if num_full_blocks > 0:
+            self._append_full_stored_event(
+                request,
+                group_id=kv_cache_group_id,
+                block_size=block_size,
+                num_cached_blocks=0,
+                num_full_blocks=num_full_blocks,
+                stored_indices=range(num_full_blocks),
+            )
+        if (
+            num_computed_tokens is not None
+            and num_cached_blocks > num_full_blocks
+            and num_computed_tokens % block_size != 0
+        ):
+            self._append_partial_stored_event(
+                request,
+                group_id=kv_cache_group_id,
+                num_tokens=num_computed_tokens,
+            )
 
     def take_events(self) -> list[KVCacheEvent]:
         if not self.enable_kv_cache_events:
@@ -1496,6 +1513,7 @@ class RustKVCacheManager:
                         len(group_ids),
                         self.group_block_sizes[group_idx],
                         group_idx,
+                        num_computed_tokens,
                     )
         shared_prefix_boundary = (
             num_computed_tokens + num_uncached if num_uncached else 0

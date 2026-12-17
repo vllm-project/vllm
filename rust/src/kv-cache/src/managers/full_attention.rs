@@ -115,6 +115,7 @@ impl SingleTypeManager for FullAttentionManager {
         allocate_external_blocks_in_table(
             pool,
             outputs,
+            self.group_id,
             &mut state.table,
             self.block_size,
             0,
@@ -146,13 +147,14 @@ impl SingleTypeManager for FullAttentionManager {
             apply_consumer_cow(
                 pool,
                 outputs,
+                self.group_id,
                 &mut state.table,
                 block_idx,
                 source_block_id,
                 cow_bid,
                 "partial-hit CoW source block invalid",
             )?;
-            outputs.new_attention_block_ids.push(cow_bid);
+            outputs.push_new_block_id(self.group_id, cow_bid);
             allocated.push(cow_bid);
         }
 
@@ -162,7 +164,7 @@ impl SingleTypeManager for FullAttentionManager {
             pool.allocate_into(count, &mut allocated)?;
             let new_ids = &allocated[new_start..];
             if coord.needs_kv_cache_zeroing {
-                outputs.new_attention_block_ids.extend_from_slice(new_ids);
+                outputs.extend_new_block_ids(self.group_id, new_ids);
             }
             state.table.extend_from_slice(new_ids);
         }
@@ -300,6 +302,7 @@ impl PrefixCacheManager for FullAttentionManager {
 
     fn needs_caching(
         &self,
+        pool: &BlockPool,
         coord: &CoordConfig,
         _num_groups: usize,
         req_id: ReqId,
@@ -307,15 +310,29 @@ impl PrefixCacheManager for FullAttentionManager {
         _processed_computed_tokens: usize,
         num_prompt_tokens: Option<usize>,
     ) -> bool {
-        let cached = self.requests.get(&req_id).map_or(0, |r| r.cached_blocks);
+        let state_opt = self.requests.get(&req_id);
+        let cached = state_opt.map_or(0, |r| r.cached_blocks);
         if cached < max_cacheable / self.block_size {
             return true;
         }
         if let Some(prompt_tokens) = num_prompt_tokens
             && self.block_size != coord.hash_block_size
-            && cached <= prompt_tokens / self.block_size
         {
-            return true;
+            let boundary_tokens = reusable_prefix_length(
+                prompt_tokens,
+                coord.num_hash_lookahead_tokens,
+                coord.hash_block_size,
+            );
+            if boundary_tokens > 0
+                && boundary_tokens <= max_cacheable
+                && !boundary_tokens.is_multiple_of(self.block_size)
+                && let Some(state) = state_opt
+                && let Some(block_id) =
+                    state.table.get(boundary_tokens / self.block_size).filter(|&bid| bid != 0)
+                && state.partial_tail_cached != Some((block_id, pool.hash_clear_epoch(block_id)))
+            {
+                return true;
+            }
         }
         false
     }
@@ -362,6 +379,7 @@ impl PrefixCacheManager for FullAttentionManager {
                         CacheKey::new(self.group_id, block_hash),
                         boundary_tokens,
                     )?;
+                    state.partial_tail_cached = Some((block_id, pool.hash_clear_epoch(block_id)));
                 }
             }
         }
@@ -567,6 +585,7 @@ impl PrefixCacheManager for RswaManager {
 
     fn needs_caching(
         &self,
+        pool: &BlockPool,
         coord: &CoordConfig,
         num_groups: usize,
         req_id: ReqId,
@@ -575,6 +594,7 @@ impl PrefixCacheManager for RswaManager {
         num_prompt_tokens: Option<usize>,
     ) -> bool {
         self.inner.needs_caching(
+            pool,
             coord,
             num_groups,
             req_id,

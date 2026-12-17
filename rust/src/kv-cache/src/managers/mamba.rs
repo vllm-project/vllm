@@ -81,7 +81,7 @@ pub(crate) struct MambaManager {
     /// Per-group Mamba tip chains (`None` = root tip, `Some(b"")` = `_FALLBACK_TIP`,
     /// `Some(prev_hash)` = t-1 fallback hash).
     tips: MambaTipMap,
-    pending_prefill_checkpoints: FxHashMap<String, (usize, u32)>,
+    pending_prefill_checkpoints: Vec<(String, usize, u32)>,
 }
 
 impl MambaManager {
@@ -109,7 +109,7 @@ impl MambaManager {
             max_admission_blocks,
             requests: FxHashMap::default(),
             tips: FxHashMap::default(),
-            pending_prefill_checkpoints: FxHashMap::default(),
+            pending_prefill_checkpoints: Vec::new(),
         })
     }
 
@@ -438,6 +438,7 @@ impl SingleTypeManager for MambaManager {
         allocate_external_blocks_in_table(
             pool,
             outputs,
+            self.group_id,
             &mut state.table,
             self.block_size,
             Self::skipped_tokens(total),
@@ -466,7 +467,7 @@ impl SingleTypeManager for MambaManager {
     fn new_step_starts(&mut self, pool: &mut BlockPool) -> Result<()> {
         if !self.pending_prefill_checkpoints.is_empty() {
             let to_free: Vec<u32> =
-                self.pending_prefill_checkpoints.drain().map(|(_, (_, bid))| bid).collect();
+                self.pending_prefill_checkpoints.drain(..).map(|(_, _, bid)| bid).collect();
             pool.release(to_free.into_iter())?;
         }
         Ok(())
@@ -501,13 +502,14 @@ impl SingleTypeManager for MambaManager {
                 apply_consumer_cow(
                     pool,
                     outputs,
+                    self.group_id,
                     &mut state.table,
                     block_idx,
                     source_block_id,
                     cow_bid,
                     "partial-hit CoW source block invalid",
                 )?;
-                outputs.new_attention_block_ids.push(cow_bid);
+                outputs.push_new_block_id(self.group_id, cow_bid);
                 allocated.push(cow_bid);
             }
             let count =
@@ -586,7 +588,7 @@ impl SingleTypeManager for MambaManager {
                     bail_invariant!("Mamba producer CoW source block mismatch");
                 }
                 pool.move_block_hashes(source_block_id, cow_block_id)?;
-                outputs.pending_cow_copies.push((source_block_id, cow_block_id));
+                outputs.push_cow_copy(self.group_id, source_block_id, cow_block_id);
                 pool.inc_ref(source_block_id)?;
                 if let Some((marker_bid, boundary_tokens)) = state.producer_partial_tail.take() {
                     if marker_bid != source_block_id {
@@ -603,6 +605,7 @@ impl SingleTypeManager for MambaManager {
                 apply_consumer_cow(
                     pool,
                     outputs,
+                    self.group_id,
                     &mut state.table,
                     block_idx,
                     source_block_id,
@@ -745,6 +748,7 @@ impl PrefixCacheManager for MambaManager {
 
     fn needs_caching(
         &self,
+        _pool: &BlockPool,
         coord: &CoordConfig,
         num_groups: usize,
         req_id: ReqId,
@@ -1007,8 +1011,14 @@ impl MambaManager {
                 ckpt_pos,
             ));
         }
-        self.pending_prefill_checkpoints
-            .insert(request_id.to_owned(), (offset, block_id));
+        if let Some(entry) =
+            self.pending_prefill_checkpoints.iter_mut().find(|(id, _, _)| id == request_id)
+        {
+            entry.1 = offset;
+            entry.2 = block_id;
+        } else {
+            self.pending_prefill_checkpoints.push((request_id.to_owned(), offset, block_id));
+        }
         Ok(())
     }
 
@@ -1063,7 +1073,12 @@ impl MambaManager {
             self.deprioritize_superseded_state(pool, coord, ctx)?;
         }
 
-        if let Some((_, ckpt_bid)) = self.pending_prefill_checkpoints.remove(ctx.request_id) {
+        if let Some(pos) = self
+            .pending_prefill_checkpoints
+            .iter()
+            .position(|(id, _, _)| id == ctx.request_id)
+        {
+            let (_, _, ckpt_bid) = self.pending_prefill_checkpoints.remove(pos);
             pool.maybe_evict_cached_block(ckpt_bid);
             pool.release_one(ckpt_bid)?;
         }
@@ -1074,12 +1089,10 @@ impl MambaManager {
         if self.pending_prefill_checkpoints.is_empty() {
             return None;
         }
-        let entries = self
-            .pending_prefill_checkpoints
-            .drain()
-            .map(|(req_id, (offset, bid))| (req_id, offset, bid))
-            .collect();
-        Some((self.group_id, entries))
+        Some((
+            self.group_id,
+            std::mem::take(&mut self.pending_prefill_checkpoints),
+        ))
     }
 
     pub(crate) fn finalize_partial_tail_offload(

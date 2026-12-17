@@ -111,7 +111,7 @@ impl SingleTypeManager for CrossAttentionManager {
         }
         let allocated = pool.allocate_n(count)?;
         if coord.needs_kv_cache_zeroing {
-            outputs.new_attention_block_ids.extend_from_slice(&allocated);
+            outputs.extend_new_block_ids(self.group_id, &allocated);
         }
         table.extend_from_slice(&allocated);
         Ok(Some(BlockTable::from_tail(0, allocated)))

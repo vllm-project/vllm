@@ -65,9 +65,49 @@ impl CoordConfig {
 /// Step-local output queues populated by managers and drained by `Scheduler`.
 #[derive(Default)]
 pub struct StepOutputs {
-    pub new_attention_block_ids: Vec<u32>,
-    pub pending_cow_copies: Vec<(u32, u32)>,
+    new_attention_block_ids: Vec<(usize, u32)>,
+    pending_cow_copies: Vec<(usize, u32, u32)>,
     pub pending_boundary_state_offloads: Vec<(String, usize, u32, usize)>,
+}
+
+impl StepOutputs {
+    pub(crate) fn push_new_block_id(&mut self, group_id: usize, block_id: u32) {
+        self.new_attention_block_ids.push((group_id, block_id));
+    }
+
+    pub(crate) fn extend_new_block_ids(&mut self, group_id: usize, block_ids: &[u32]) {
+        self.new_attention_block_ids
+            .extend(block_ids.iter().copied().map(|bid| (group_id, bid)));
+    }
+
+    pub fn push_cow_copy(&mut self, group_id: usize, src_block_id: u32, dst_block_id: u32) {
+        self.pending_cow_copies.push((group_id, src_block_id, dst_block_id));
+    }
+
+    pub fn take_new_block_ids(&mut self) -> Vec<u32> {
+        if self.new_attention_block_ids.is_empty() {
+            return Vec::new();
+        }
+        // Match Python's per-group drain order while preserving intra-group FIFO.
+        self.new_attention_block_ids.sort_by_key(|&(group_id, _)| group_id);
+        self.new_attention_block_ids.drain(..).map(|(_, bid)| bid).collect()
+    }
+
+    pub fn take_pending_cow_copies(&mut self) -> Vec<(u32, u32)> {
+        if self.pending_cow_copies.is_empty() {
+            return Vec::new();
+        }
+        self.pending_cow_copies.sort_by_key(|&(group_id, _, _)| group_id);
+        self.pending_cow_copies.drain(..).map(|(_, src, dst)| (src, dst)).collect()
+    }
+
+    pub fn take_pending_boundary_state_offloads(&mut self) -> Vec<(String, usize, u32, usize)> {
+        if self.pending_boundary_state_offloads.is_empty() {
+            return Vec::new();
+        }
+        self.pending_boundary_state_offloads.sort_by_key(|entry| entry.1);
+        std::mem::take(&mut self.pending_boundary_state_offloads)
+    }
 }
 
 pub(crate) struct AllocCheckContext<'a> {
@@ -198,6 +238,7 @@ pub(crate) struct CachedBlockState {
     pub(crate) table: BlockTable,
     pub(crate) cached_blocks: usize,
     pub(crate) has_cached_entry: bool,
+    pub(crate) partial_tail_cached: Option<(u32, u32)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -243,6 +284,7 @@ pub(crate) fn scan_groups_forward(
 pub(crate) fn apply_consumer_cow(
     pool: &mut BlockPool,
     outputs: &mut StepOutputs,
+    group_id: usize,
     table: &mut BlockTable,
     block_idx: usize,
     source_block_id: u32,
@@ -259,7 +301,7 @@ pub(crate) fn apply_consumer_cow(
         bail_invariant!("CoW source block is not yet materialized on device");
     }
     table.set(block_idx, cow_bid)?;
-    outputs.pending_cow_copies.push((source_block_id, cow_bid));
+    outputs.push_cow_copy(group_id, source_block_id, cow_bid);
     pool.inc_ref(cow_bid)
 }
 
@@ -359,6 +401,7 @@ pub(crate) fn adopt_local_blocks(
 pub(crate) fn allocate_external_blocks_in_table(
     pool: &mut BlockPool,
     outputs: &mut StepOutputs,
+    group_id: usize,
     table: &mut BlockTable,
     block_size: usize,
     num_skipped_tokens: usize,
@@ -387,7 +430,7 @@ pub(crate) fn allocate_external_blocks_in_table(
     let allocated = pool.allocate_n(num_new)?;
     table.extend_from_slice(&allocated);
     if zero_new_blocks {
-        outputs.new_attention_block_ids.extend_from_slice(&allocated);
+        outputs.extend_new_block_ids(group_id, &allocated);
     }
     Ok(())
 }
@@ -508,9 +551,11 @@ pub(crate) fn record_table_blocks_for_zeroing(
         );
     }
     let start_idx = start_token / block_size;
-    outputs
-        .new_attention_block_ids
-        .extend(table.live_from(start_idx).iter().copied().filter(|&block_id| block_id != 0));
+    for &block_id in table.live_from(start_idx) {
+        if block_id != 0 {
+            outputs.push_new_block_id(group_id, block_id);
+        }
+    }
     Ok(())
 }
 
@@ -662,6 +707,7 @@ pub(crate) trait PrefixCacheManager: SingleTypeManager {
 
     fn needs_caching(
         &self,
+        pool: &BlockPool,
         coord: &CoordConfig,
         num_groups: usize,
         req_id: ReqId,

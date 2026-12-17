@@ -471,7 +471,9 @@ class KVCacheManager:
             and self.enable_kv_cache_events
             and getattr(request, "kv_cache_report_mode", "incremental") == "full"
         ):
-            self.coordinator.emit_cached_block_events(request, computed_blocks)
+            self.coordinator.emit_cached_block_events(
+                request, computed_blocks, num_new_computed_tokens
+            )
 
         # The junction to pin is where the lagging sparse-retention group stops
         # (``num_new_computed_tokens``) plus the uncached shared prefix -- i.e.
@@ -1060,7 +1062,9 @@ class KVCacheManager:
                 assert start_token % mgr.block_size == 0
                 start_idx = start_token // mgr.block_size
                 blocks = mgr.req_to_blocks[request_id]
-                mgr.new_block_ids.extend(blk.block_id for blk in blocks[start_idx:])
+                mgr.new_block_ids.extend(
+                    blk.block_id for blk in blocks[start_idx:] if not blk.is_null
+                )
 
     def take_kv_cache_block_copies(
         self,

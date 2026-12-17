@@ -51,6 +51,7 @@ pub enum RawKVCacheEvent {
 #[derive(Default)]
 struct BlockState {
     ref_count: u32,
+    hash_clear_epoch: u32,
     cache_key: Option<CacheKey>,
     block_hash_num_tokens: usize,
     previous_free: Option<u32>,
@@ -285,6 +286,8 @@ impl BlockPool {
             }
         }
         self.blocks[block_id as usize].block_hash_num_tokens = 0;
+        self.blocks[block_id as usize].hash_clear_epoch =
+            self.blocks[block_id as usize].hash_clear_epoch.wrapping_add(1);
         removed
     }
 
@@ -575,6 +578,8 @@ impl BlockPool {
         let Some(primary) = self.blocks[src_block_id as usize].cache_key.take() else {
             return Ok(());
         };
+        self.blocks[src_block_id as usize].hash_clear_epoch =
+            self.blocks[src_block_id as usize].hash_clear_epoch.wrapping_add(1);
         let num_tokens =
             std::mem::take(&mut self.blocks[src_block_id as usize].block_hash_num_tokens);
         let mut moved_any = false;
@@ -598,6 +603,10 @@ impl BlockPool {
 
     pub fn cache_key(&self, block_id: u32) -> Option<&CacheKey> {
         self.blocks.get(block_id as usize).and_then(|state| state.cache_key.as_ref())
+    }
+
+    pub(crate) fn hash_clear_epoch(&self, block_id: u32) -> u32 {
+        self.blocks.get(block_id as usize).map_or(0, |state| state.hash_clear_epoch)
     }
 
     pub fn hash_num_tokens(&self, block_id: u32) -> usize {
@@ -633,6 +642,7 @@ impl BlockPool {
         for state in &mut self.blocks {
             state.cache_key = None;
             state.block_hash_num_tokens = 0;
+            state.hash_clear_epoch = state.hash_clear_epoch.wrapping_add(1);
         }
         self.cached_head = None;
         if self.track_events {

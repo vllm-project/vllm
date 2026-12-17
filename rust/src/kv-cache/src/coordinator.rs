@@ -689,6 +689,7 @@ impl KVCacheCoordinator {
         self.managers.iter().any(|mgr| {
             mgr.as_prefix_cache().is_some_and(|pc| {
                 pc.needs_caching(
+                    &self.pool,
                     &self.config,
                     num_groups,
                     req_id,

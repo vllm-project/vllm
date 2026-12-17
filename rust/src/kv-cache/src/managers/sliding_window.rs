@@ -157,13 +157,14 @@ impl SlidingWindowManager {
             apply_consumer_cow(
                 pool,
                 outputs,
+                self.group_id,
                 &mut state.table,
                 block_idx,
                 source_block_id,
                 cow_bid,
                 "partial-hit CoW source block invalid",
             )?;
-            outputs.new_attention_block_ids.push(cow_bid);
+            outputs.push_new_block_id(self.group_id, cow_bid);
             allocated.push(cow_bid);
         }
 
@@ -175,7 +176,7 @@ impl SlidingWindowManager {
             pool.allocate_into(count, &mut allocated)?;
             let new_ids = &allocated[new_start..];
             if coord.needs_kv_cache_zeroing {
-                outputs.new_attention_block_ids.extend_from_slice(new_ids);
+                outputs.extend_new_block_ids(self.group_id, new_ids);
             }
             state.table.extend_from_slice(new_ids);
         }
@@ -286,6 +287,7 @@ impl SingleTypeManager for SlidingWindowManager {
         allocate_external_blocks_in_table(
             pool,
             outputs,
+            self.group_id,
             &mut state.table,
             self.block_size,
             skipped,
@@ -458,6 +460,7 @@ impl PrefixCacheManager for SlidingWindowManager {
 
     fn needs_caching(
         &self,
+        _pool: &BlockPool,
         _coord: &CoordConfig,
         _num_groups: usize,
         req_id: ReqId,
@@ -761,6 +764,7 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
         allocate_external_blocks_in_table(
             pool,
             outputs,
+            self.tb.inner.group_id,
             &mut state.table,
             self.tb.inner.block_size,
             skipped,
@@ -889,6 +893,7 @@ impl PrefixCacheManager for DFlashSlidingWindowManager {
 
     fn needs_caching(
         &self,
+        pool: &BlockPool,
         coord: &CoordConfig,
         num_groups: usize,
         req_id: ReqId,
@@ -897,6 +902,7 @@ impl PrefixCacheManager for DFlashSlidingWindowManager {
         num_prompt_tokens: Option<usize>,
     ) -> bool {
         self.tb.inner.needs_caching(
+            pool,
             coord,
             num_groups,
             req_id,
@@ -1143,7 +1149,7 @@ impl SingleTypeManager for SparseSlidingWindowManager {
         let backed_count = mask.iter().filter(|&&b| b).count();
         let allocated = pool.allocate_n(backed_count)?;
         if coord.needs_kv_cache_zeroing && !allocated.is_empty() {
-            outputs.new_attention_block_ids.extend_from_slice(&allocated);
+            outputs.extend_new_block_ids(self.tb.inner.group_id, &allocated);
         }
         let mut alloc_iter = allocated.into_iter();
         let entries: Vec<u32> = mask
@@ -1235,6 +1241,7 @@ impl PrefixCacheManager for SparseSlidingWindowManager {
 
     fn needs_caching(
         &self,
+        pool: &BlockPool,
         coord: &CoordConfig,
         num_groups: usize,
         req_id: ReqId,
@@ -1243,6 +1250,7 @@ impl PrefixCacheManager for SparseSlidingWindowManager {
         num_prompt_tokens: Option<usize>,
     ) -> bool {
         self.tb.inner.needs_caching(
+            pool,
             coord,
             num_groups,
             req_id,
