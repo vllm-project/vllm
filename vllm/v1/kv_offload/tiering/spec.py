@@ -111,6 +111,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     SHARED_REGION_PER_RANK = False
     # create_worker certifies every layer for canonical offload.
     supports_canonical_layout = True
+    # The layout adds the handoff trigger when it needs one, so the config
+    # cannot name it. Only the eager trigger has multi-tier support.
     STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE,)
     extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
         "backpressure",

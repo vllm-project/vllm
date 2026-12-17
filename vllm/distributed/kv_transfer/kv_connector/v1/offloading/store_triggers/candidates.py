@@ -22,6 +22,7 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     OffloadKey,
     PrepareStoreOutput,
+    make_offload_key,
 )
 from vllm.v1.request import Request, RequestStatus
 
@@ -164,6 +165,14 @@ def select_store_candidates(
         new_offload_key_chunks,
         group_store_ranges,
     )
+
+
+def block_key(
+    req: Request, group_config: GroupOffloadConfig, block_idx: int
+) -> OffloadKey:
+    """The key of the data in one GPU block of a request."""
+    hash_idx = (block_idx + 1) * group_config.hashes_per_block - 1
+    return make_offload_key(req.block_hashes[hash_idx], group_config.group_idx)
 
 
 def add_store_job(

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from typing_extensions import override
 
@@ -54,6 +54,8 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         self,
         req_status: RequestOffloadState,
         num_cached_tokens: int,
+        load_chunk_ranges: Sequence[tuple[int, int]],
+        load_block_ids: Sequence[Sequence[int]],
     ) -> None:
         req_id = req_status.req.request_id
         self._last_computed_tokens[req_id] = max(
@@ -70,7 +72,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         self._last_computed_tokens.pop(req_id, None)
 
     @override
-    def reset(self) -> None:
+    def reset(self, req_states: Mapping[ReqId, RequestOffloadState]) -> None:
         self._last_computed_tokens.clear()
 
     @override
