@@ -1554,7 +1554,10 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
         DeepseekV4Attention,
         DeepseekV4Indexer,
     )
-    from vllm.models.deepseek_v41.compressor import DeepseekCompressor
+    from vllm.models.deepseek_v41.compressor import (
+        CompressorMetadata,
+        DeepseekCompressor,
+    )
 
     torch.manual_seed(43)
     raw = torch.randn(19, 1024, device="cuda")
@@ -1570,7 +1573,7 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
     observed = tuple(torch.empty_like(cache) for cache in caches)
     rotary = SimpleNamespace(cos_sin_cache=torch.randn(32, 64, device="cuda"))
     metadata = {
-        "state": SimpleNamespace(
+        "state": CompressorMetadata(
             slot_mapping=state_slots,
             query_start_loc=torch.tensor([0, 19], dtype=torch.int32, device="cuda"),
             token_to_req_indices=torch.zeros(19, dtype=torch.int32, device="cuda"),
