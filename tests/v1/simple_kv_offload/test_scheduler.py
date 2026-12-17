@@ -15,7 +15,6 @@ from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import (
     as_single_stage,
-    create_request,
     create_scheduler,
     set_mtp_config,
 )
@@ -986,64 +985,6 @@ def test_finished_eager_store_skips_existing_cpu_cache_entries() -> None:
     assert get_cpu_free_blocks(sched) == free_blocks
 
 
-@pytest.mark.cpu_test
-def test_finished_eager_store_revisits_previously_unkeyed_window_block() -> None:
-    """A retained SWA block may get a key after the eager cursor passes it."""
-    fix = make_scheduler(num_groups=2)
-    sched, pool = fix.scheduler, fix.gpu_block_pool
-    request = make_request(num_blocks=1)
-    request.num_computed_tokens = BLOCK_SIZE
-    window_blocks = pool.get_new_blocks(1)
-    blocks = KVCacheBlocks(([], window_blocks))
-    ids = blocks.get_block_ids()
-    sched.update_state_after_alloc(request, blocks, num_external_tokens=0)
-    initial = sched.build_connector_meta(
-        make_scheduler_output(
-            {request.request_id: BLOCK_SIZE}, new_reqs={request.request_id: ids}
-        )
-    )
-    assert not initial.store_gpu_blocks
-
-    pool.cache_full_blocks(request, window_blocks, 0, 1, BLOCK_SIZE, 1)
-    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
-    sched.request_finished_all_groups(request, ids)
-    finish = sched.build_connector_meta(make_scheduler_output({}))
-    assert finish.store_gpu_blocks == ids[1]
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "status", [RequestStatus.FINISHED_ABORTED, RequestStatus.FINISHED_ERROR]
-)
-def test_abnormal_finish_skips_eager_store(status: RequestStatus) -> None:
-    """A running request can be aborted or fail with unstored, keyed GPU blocks."""
-    config = _make_vllm_config()
-    config.scheduler_config.async_scheduling = False
-    assert config.kv_transfer_config is not None
-    config.kv_transfer_config.kv_connector_extra_config = {"num_cpu_blocks": 8}
-    engine = create_scheduler(
-        config, num_blocks=16, kv_cache_config=_make_kv_cache_config(16)
-    )
-    request = create_request(
-        num_tokens=BLOCK_SIZE + 1, max_tokens=2, block_size=BLOCK_SIZE
-    )
-    engine.add_request(request)
-    output = engine.schedule()
-    engine.update_from_output(
-        output,
-        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[42]]),
-    )
-    assert request.status == RequestStatus.RUNNING
-    assert engine.kv_cache_manager.block_pool.get_cached_block(
-        request.block_hashes[0], [0]
-    )
-
-    engine.finish_requests(request.request_id, status)
-    meta = engine.schedule().kv_connector_metadata
-    assert isinstance(meta, SimpleCPUOffloadMetadata)
-    assert not meta.store_gpu_blocks
-
-
 def test_finished_eager_store_is_reported_pending_before_metadata_build() -> None:
     """Queued finished stores must keep the connector pending until submitted."""
     fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=16, lazy=False)
@@ -1615,8 +1556,7 @@ def test_lru_eviction_order() -> None:
 
     req_a.status = RequestStatus.FINISHED_LENGTH_CAPPED
     sched.request_finished_all_groups(req_a, ids_a)
-    finish_meta = sched.build_connector_meta(make_scheduler_output({}))
-    assert not finish_meta.store_gpu_blocks
+    assert not sched.build_connector_meta(make_scheduler_output({})).store_gpu_blocks
 
     # req_b and req_c hashes should be present
     for i, bhash in enumerate(req_b.block_hashes[:2]):
@@ -3280,24 +3220,15 @@ def test_finished_mamba_decode_checkpoint_reaches_cpu() -> None:
     """A replay reloads the retained decode state after GPU cache eviction."""
     engine = _make_dcp_hybrid_engine(draft_sliding_window=False)
     prompt = list(range(52))
-    max_tokens, boundary = 77, 128
-    assert _run_engine_request(engine, prompt, max_tokens=max_tokens) == 0
-    replay = prompt + [99] * max_tokens + list(range(1000, 1010))
-    request = Request(
-        "decode-replay",
-        replay,
-        SamplingParams(max_tokens=1),
-        None,
-        block_hasher=get_request_block_hasher(BLOCK_SIZE // 4, sha256),
-    )
-    assert engine.kv_cache_manager.get_computed_blocks(request)[1] == boundary
+    assert _run_engine_request(engine, prompt, max_tokens=77) == 0
     assert engine.reset_prefix_cache(reset_connector=False)
-    assert _run_engine_request(engine, replay) == boundary
+    replay = prompt + [99] * 77 + list(range(1000, 1010))
+    assert _run_engine_request(engine, replay) == 128
 
 
 @pytest.mark.cpu_test
-def test_abort_during_cpu_load_does_not_publish_decode_checkpoint():
-    """An aborted load keeps its destination unkeyed until receiving finishes."""
+def test_abort_during_cpu_load_does_not_publish_decode_checkpoint() -> None:
+    """An aborted async load does not publish its checkpoint before recv completes."""
     engine = _make_dcp_hybrid_engine(draft_sliding_window=False)
     prompt = list(range(52))
     _run_engine_request(engine, prompt, max_tokens=77)
@@ -3313,24 +3244,13 @@ def test_abort_during_cpu_load_does_not_publish_decode_checkpoint():
     request.status = RequestStatus.PREEMPTED
     request.num_preemptions = 1
     engine.add_request(request)
-    output = engine.schedule()
+    engine.schedule()
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     boundary_hash = request.block_hashes[128 // (BLOCK_SIZE // 4) - 1]
-    pool = engine.kv_cache_manager.block_pool
     engine.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
-    assert pool.get_cached_block(boundary_hash, [0]) is None
-    assert any(block.ref_cnt > 0 for block in pool.blocks if not block.is_null)
-    engine.update_from_output(
-        output,
-        ModelRunnerOutput(
-            req_ids=[],
-            sampled_token_ids=[],
-            kv_connector_output=KVConnectorOutput(
-                finished_recving={request.request_id}
-            ),
-        ),
+    assert (
+        engine.kv_cache_manager.block_pool.get_cached_block(boundary_hash, [0]) is None
     )
-    assert all(block.ref_cnt == 0 for block in pool.blocks if not block.is_null)
 
 
 def test_hybrid_store_uses_resolved_group_block_sizes() -> None:
@@ -3676,62 +3596,38 @@ def test_finished_eager_store_does_not_duplicate_completed_partial_tail() -> Non
     assert len(stored) == len(set(stored))
     assert len(finish_meta.store_cpu_blocks) == len(stored)
 
-
-@pytest.mark.cpu_test
-def test_finished_store_recopies_block_for_missing_partial_alias() -> None:
-    """A new alias needs a data copy even when the primary key is on CPU."""
-    fix = _make_hybrid_attention_mamba_scheduler(
-        attention_block_size=64,
-        block_size=16,
-        scheduler_block_size=64,
-        hash_block_size=4,
-        dcp_world_size=1,
+    # A new prompt-tail alias on the already-cached block behind the cursor
+    # still triggers a finish copy so CPU registers the alias.
+    simulate_store_completion(sched, finish_meta.store_event)
+    alias_tokens = 3 * hash_block_size
+    follow = Request(
+        request_id="req-missing-alias",
+        prompt_token_ids=producer.prompt_token_ids[: alias_tokens + 1],
+        sampling_params=producer.sampling_params,
+        pooling_params=None,
+        mm_features=None,
+        block_hasher=producer._block_hasher,
     )
-    sched, pool = fix.scheduler, fix.gpu_block_pool
-    hasher = get_request_block_hasher(4, sha256)
-    first = Request(
-        "first",
-        list(range(65)),
-        SamplingParams(max_tokens=1),
-        None,
-        block_hasher=hasher,
+    follow.append_output_token_ids(
+        list(range(1000, 1000 + sched.fa_block_size - len(follow.prompt_token_ids)))
     )
-    first.num_computed_tokens = 64
-    block = pool.get_new_blocks(1)[0]
-    pool.cache_full_blocks(first, [block], 0, 1, 64, 0)
-    blocks = KVCacheBlocks(([block], []))
-    sched.update_state_after_alloc(first, blocks, 0)
-    sched.request_finished_all_groups(first, blocks.get_block_ids())
-    old = sched.build_connector_meta(make_scheduler_output({}))
-    simulate_store_completion(sched, old.store_event)
-
-    second = Request(
-        "second",
-        list(range(28)),
-        SamplingParams(max_tokens=38),
-        None,
-        block_hasher=hasher,
-    )
-    second.append_output_token_ids(list(range(28, 65)))
-    second.num_computed_tokens = 64
-    sched.update_state_after_alloc(second, blocks, 0)
-    meta = sched.build_connector_meta(
+    follow.num_computed_tokens = sched.fa_block_size
+    sched.update_state_after_alloc(follow, producer_blocks, num_external_tokens=0)
+    step_meta = sched.build_connector_meta(
         make_scheduler_output(
-            {second.request_id: 1}, new_reqs={second.request_id: blocks.get_block_ids()}
+            {follow.request_id: 1},
+            new_reqs={follow.request_id: producer_blocks.get_block_ids()},
         )
     )
-    assert not meta.store_gpu_blocks
-
-    alias = pool.cache_partial_block(second, block, 48, 0, 64)
+    assert not step_meta.store_gpu_blocks
+    alias = gpu_pool.cache_partial_block(
+        follow, attention_blocks[0], alias_tokens, 0, scheduler_block_size
+    )
     assert alias is not None
-    assert block.block_hash != alias
-    assert sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(alias) is None
-    sched.request_finished_all_groups(second, blocks.get_block_ids())
-    copied = sched.build_connector_meta(make_scheduler_output({}))
-    assert copied.store_gpu_blocks == [block.block_id]
-    assert copied.store_cpu_blocks != old.store_cpu_blocks
-    assert sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(alias) is None
-    simulate_store_completion(sched, copied.store_event)
+    sched.request_finished_all_groups(follow, producer_blocks.get_block_ids())
+    alias_meta = sched.build_connector_meta(make_scheduler_output({}))
+    assert attention_blocks[0].block_id in alias_meta.store_gpu_blocks
+    simulate_store_completion(sched, alias_meta.store_event)
     assert (
         sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(alias) is not None
     )

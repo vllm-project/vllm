@@ -766,9 +766,9 @@ every child must make the claim for the engine to qualify. The default is
 
 In eager mode (`lazy_offload: false`), a normal request finish also stores
 retained checkpoint blocks and published partial-prefix keys that the ordinary
-eager scan missed. This includes Mamba/GDN states, keyed sliding-window blocks,
-and partial attention blocks. A continuation can reuse these checkpoints from
-CPU after GPU prefix-cache eviction, subject to available CPU cache capacity.
+eager scan missed. This includes Mamba/GDN states and partial attention
+blocks. A continuation can reuse these checkpoints from CPU after GPU
+prefix-cache eviction, subject to available CPU cache capacity.
 
 This does not change the cache managers' checkpoint boundaries or add new
 decode checkpoint stores for aborted or failed requests. Lazy mode discovers

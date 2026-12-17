@@ -746,11 +746,12 @@ class SingleTypeKVCacheManager(ABC):
         # Free blocks in reverse order so that the tail blocks are freed first.
         self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
 
-    def cache_blocks_on_free(self, request: Request) -> None:
-        """Cache retained blocks before connector finish and again on free.
+    def cache_retained_blocks(self, request: Request) -> None:
+        """Cache blocks retained until the request stops computing."""
+        return None
 
-        Implementations must be idempotent.
-        """
+    def cache_blocks_on_free(self, request: Request) -> None:
+        """Cache blocks that are only retained once the request is freed."""
         return None
 
     def reset_prefix_cache(self) -> None:
@@ -2880,9 +2881,8 @@ class MambaManager(SingleTypeKVCacheManager):
             return None
         return idx
 
-    def cache_blocks_on_free(self, request: Request) -> None:
-        """Cache the held latest decode-crossed boundary state and deprioritize
-        superseded states."""
+    def cache_retained_blocks(self, request: Request) -> None:
+        """Cache the held latest decode-crossed boundary state."""
         if self.keep_decode_resume_state:
             blocks = self.req_to_blocks.get(request.request_id, [])
             idx = self._decode_resume_block_idx(
@@ -2910,6 +2910,11 @@ class MambaManager(SingleTypeKVCacheManager):
                     materialized=True,
                 )
                 self._record_tip(request.request_id, blocks[idx])
+
+    def cache_blocks_on_free(self, request: Request) -> None:
+        """Cache the held latest decode-crossed boundary state and deprioritize
+        superseded states."""
+        self.cache_retained_blocks(request)
         if self.enable_caching:
             self._deprioritize_superseded_state(request)
 
@@ -2926,8 +2931,6 @@ class MambaManager(SingleTypeKVCacheManager):
     def _deprioritize_superseded_state(self, request: Request) -> None:
         hit_hash = self._req_hit.pop(request.request_id, None)
         tip = self._req_tip.pop(request.request_id, None)
-        if hit_hash is None and tip is None:
-            return
         if request.status not in (
             RequestStatus.FINISHED_STOPPED,
             RequestStatus.FINISHED_LENGTH_CAPPED,

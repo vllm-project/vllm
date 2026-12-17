@@ -46,7 +46,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 from vllm.v1.outputs import KVConnectorOutput
-from vllm.v1.request import RequestStatus
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
@@ -107,8 +106,6 @@ class StoreRequestState:
     block_ids: tuple[list[int], ...]
     # Per-group cursors tracking how many blocks have been stored/skipped.
     num_stored_blocks: list[int]
-    # Positional blocks passed before a prefix-cache key was available.
-    unhashed_block_indices: dict[int, set[int]] = field(default_factory=dict)
     store_events: set[int] = field(default_factory=set)
     finished: bool = False
 
@@ -766,7 +763,6 @@ class SimpleCPUOffloadScheduler:
             if state is not None:
                 state.block_ids = tuple([] for _ in range(num_groups))
                 state.num_stored_blocks = [0] * num_groups
-                state.unhashed_block_indices.clear()
 
         for req_id, block_id_groups, is_full_table in yield_req_data(scheduler_output):
             state = self._reqs_to_store.get(req_id)
@@ -877,6 +873,9 @@ class SimpleCPUOffloadScheduler:
             group_manager = self.cpu_coordinator.single_type_managers[g]
             if not group_manager.has_positionally_stable_blocks:
                 continue
+            # FIXME (yifan): handle CPU cache eviction, where
+            # num_stored_blocks can be stale and omit evicted blocks in
+            # the middle of the request.
             group_size = self.group_block_sizes[g]
             ready = min(len(group_gpu_ids), cacheable_tokens // group_size)
             resolved_hashes = resolve_block_hashes(
@@ -898,10 +897,10 @@ class SimpleCPUOffloadScheduler:
                         continue
                     gpu_block = recovered
                     gpu_block_id = gpu_block.block_id
-                admission = self._classify_store_candidate(gpu_block)
-                if admission is _StoreAdmission.NOT_HASHED:
-                    state.unhashed_block_indices.setdefault(g, set()).add(i)
-                if admission is not _StoreAdmission.READY:
+                if (
+                    self._classify_store_candidate(gpu_block)
+                    is not _StoreAdmission.READY
+                ):
                     advanced_per_group[g] += 1
                     continue
                 if len(gpu_block_ids) >= num_free:
@@ -1280,21 +1279,22 @@ class SimpleCPUOffloadScheduler:
         self, request: "Request", block_ids: tuple[list[int], ...]
     ) -> None:
         """Queue confirmed eager blocks omitted after a request enters decode."""
-        if request.status in (
-            RequestStatus.FINISHED_ABORTED,
-            RequestStatus.FINISHED_ERROR,
-        ):
-            return
         state = self._reqs_to_store.get(request.request_id)
         gpu_pool = self._gpu_block_pool
         if state is None or gpu_pool is None:
             return
         num_free = self.cpu_block_pool.get_num_free_blocks()
         gpu_ids, _, block_meta = self._select_eager_blocks_to_store(state, block_ids)
-        sources = self._find_cached_on_free_sources(state, block_ids, set(gpu_ids))
+        # Decode tokens can fill a boundary block already selected by the
+        # positional scan above; pass `set(gpu_ids)` so we never allocate two
+        # CPU blocks for one GPU block.
+        sources = self._find_finish_store_sources(state, block_ids, set(gpu_ids))
         for gpu_block_id in islice(sources, num_free - len(gpu_ids)):
             gpu_ids.append(gpu_block_id)
             if block_meta is not None:
+                # The block's own hashes are registered at completion, so no
+                # capture is needed here; emit the event without a payload, as
+                # the size-mismatch fallback above already does.
                 block_meta.append({})
         if not gpu_ids:
             return
@@ -1305,13 +1305,32 @@ class SimpleCPUOffloadScheduler:
         self._in_flight_store_gpu_blocks.update(gpu_ids)
         gpu_pool.touch([gpu_pool.blocks[bid] for bid in gpu_ids])
 
-    def _find_cached_on_free_sources(
+    def _find_finish_store_sources(
         self,
         state: StoreRequestState,
         block_ids: tuple[list[int], ...],
         seen: set[int],
     ) -> Iterator[int]:
-        """Find missing keys on held checkpoints and blocks the cursor missed."""
+        """Find retained checkpoints and prompt tails missing from CPU.
+
+        For positionally stable attention groups, mirrors
+        `FullAttentionManager._cache_partial_tail_block`: attention block
+        tables are append-only, so the final prompt hash boundary is located
+        positionally (`tail_idx`), and boundaries on a physical block edge are
+        already covered by the positional scan. Behind the eager cursor, only
+        revisit that prompt tail so ordinary CPU LRU evictions stand.
+
+        Checks every cacheable non-host-resident group, including replicated
+        draft attention groups under DCP. Groups that never key a prompt tail
+        are filtered by the registered-key check below. Prefix-cached Mamba
+        tables are not positional, so they are scanned from index 0 by their
+        registered keys (including decode checkpoints published by
+        `cache_retained_blocks`).
+
+        Only block IDs are yielded: store completion replays each GPU block's
+        registered primary and alias hashes onto the CPU block, so no keys need
+        to be captured here.
+        """
         gpu_pool = self._gpu_block_pool
         assert gpu_pool is not None
         cpu_hashes = self.cpu_block_pool.cached_block_hash_to_block
@@ -1334,16 +1353,13 @@ class SimpleCPUOffloadScheduler:
                 else 0
             )
             group_ids = block_ids[group_idx]
-            unhashed = state.unhashed_block_indices.get(group_idx, ())
             tail_idx, tail_offset = divmod(
                 prompt_tail_tokens, self.group_block_sizes[group_idx]
             )
-            # Behind the cursor, only reconsider previously unkeyed blocks
-            # and the fine-grained prompt tail. Regular LRU evictions stand.
-            earlier_tail = (tail_idx,) if tail_offset and tail_idx < start else ()
-            for idx in chain(earlier_tail, unhashed, range(start, len(group_ids))):
-                if idx >= len(group_ids):
-                    continue
+            indices: Iterable[int] = range(start, len(group_ids))
+            if tail_offset and tail_idx < min(start, len(group_ids)):
+                indices = chain((tail_idx,), indices)
+            for idx in indices:
                 gpu_block_id = group_ids[idx]
                 if (
                     gpu_block_id in seen
@@ -1352,22 +1368,18 @@ class SimpleCPUOffloadScheduler:
                     continue
                 gpu_block = gpu_pool.blocks[gpu_block_id]
                 primary = gpu_block.block_hash
-                if primary is None or get_group_id(primary) != group_idx:
+                if primary is None:
                     continue
-                if (
-                    (
-                        idx >= start
-                        or idx in unhashed
-                        or gpu_block.block_hash_num_tokens == prompt_tail_tokens
-                    )
-                    and cpu_hashes.get_one_block(primary) is None
-                ) or any(
-                    get_group_id(alias) == group_idx
-                    and cpu_hashes.get_one_block(alias) is None
+                primary_missing = (
+                    idx >= start and cpu_hashes.get_one_block(primary) is None
+                )
+                alias_missing = any(
+                    cpu_hashes.get_one_block(alias) is None
                     for alias in gpu_pool.cached_block_hashes_by_block.get(
                         gpu_block_id, ()
                     )
-                ):
+                )
+                if primary_missing or alias_missing:
                     seen.add(gpu_block_id)
                     yield gpu_block_id
 
