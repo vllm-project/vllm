@@ -5654,47 +5654,29 @@ class rocm_aiter_ops:
     @staticmethod
     @functools.cache
     def blockscale_tuned_m_count(n: int, k: int, preshuffled: bool) -> int:
-        """How many sampled batch sizes have a tuned aiter blockscale row for
-        (N, K), in the plain or the bpreshuffle table.
+        """Count tuned batch sizes using AITER's own padding and table lookup."""
+        from aiter.jit.core import AITER_CONFIGS
+        from aiter.ops.gemm_op_a8w8 import get_CKGEMM_config
 
-        A weight's layout is fixed once at load and then serves every batch
-        size, so probe M values from decode to prefill through aiter's own
-        lookup (which pads M) rather than M=1 alone: some shapes are tuned for
-        prefill-sized M only.
-        """
-        if not current_platform.is_rocm():
-            return 0
+        config_file = (
+            AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE
+            if preshuffled
+            else AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE
+        )
         try:
-            from aiter.jit.core import AITER_CONFIGS
-            from aiter.ops.gemm_op_a8w8 import get_CKGEMM_config
-
-            config_file = (
-                AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE
-                if preshuffled
-                else AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE
-            )
             return sum(
                 get_CKGEMM_config(m, n, k, config_file) is not None
                 for m in _BLOCKSCALE_SAMPLE_M
             )
-        except (AttributeError, ImportError, OSError):
+        except OSError:
             logger.warning_once(
-                "Could not read aiter's blockscale GEMM configs; treating all "
-                "shapes as untuned."
+                "Could not read AITER blockscale GEMM configs from %s.", config_file
             )
             return 0
 
     @staticmethod
-    def is_blockscale_bpreshuffle_tuned(n: int, k: int) -> bool:
-        """Whether aiter has a tuned blockscale bpreshuffle config for (N, K)."""
-        return rocm_aiter_ops.blockscale_tuned_m_count(n, k, preshuffled=True) > 0
-
-    @staticmethod
     def prefers_plain_blockscale(n: int, k: int) -> bool:
-        """Whether (N, K) should run the plain blockscale GEMM even though the
-        bpreshuffle one is tuned. The plain GEMM needs no weight relayout, so
-        it is the first choice; bpreshuffle only covers shapes the plain
-        table leaves untuned."""
+        """Keep the checkpoint layout on ties, including two untuned shapes."""
         plain = rocm_aiter_ops.blockscale_tuned_m_count(n, k, preshuffled=False)
         shuffled = rocm_aiter_ops.blockscale_tuned_m_count(n, k, preshuffled=True)
         return plain >= shuffled
