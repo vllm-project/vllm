@@ -653,27 +653,9 @@ class KVCacheCoordinator:
         )
         return all([pool.reset_prefix_cache() for pool in pools])
 
-    def _rollback_cache_blocks(self, request: Request) -> None:
-        """Discard writes cancelled by priority preemption before execution."""
-        for manager in self.single_type_managers:
-            blocks = manager.req_to_blocks.get(request.request_id, ())
-            start = request.num_computed_tokens // manager.block_size
-            pool = manager.block_pool
-            pool.evict_blocks(
-                {
-                    block.block_id
-                    for block in blocks[start:]
-                    if (block.block_hash_num_tokens or 0) > request.num_computed_tokens
-                    and pool.is_block_unmaterialized(block)
-                }
-            )
-
     def _cache_prefix_on_free(self, request: Request) -> None:
         if not self.block_pool.enable_caching:
             return
-        # Preemption frees the request before changing its status.
-        if request.status == RequestStatus.RUNNING:
-            self._rollback_cache_blocks(request)
         if self.retention_interval is None and not self.checkpoint_cache.nodes:
             return
 
@@ -699,6 +681,23 @@ class KVCacheCoordinator:
                 self.checkpoint_cache.finish_request(
                     request.block_hashes[pos // self.hash_block_size - 1]
                 )
+
+    def evict_uncomputed_blocks(
+        self, request_id: str, num_computed_tokens: int
+    ) -> None:
+        """Evict cached blocks whose hashed prefix extends past
+        `num_computed_tokens` (e.g. a request scheduled and then preempted in
+        the same step before execution)."""
+        for manager in self.single_type_managers:
+            pool = manager.block_pool
+            pool.evict_blocks(
+                {
+                    block.block_id
+                    for block in manager.req_to_blocks.get(request_id, ())
+                    if pool.is_block_unmaterialized(block)
+                    and (block.block_hash_num_tokens or 0) > num_computed_tokens
+                }
+            )
 
     def free(self, request: Request) -> None:
         """Free the blocks for the request.
