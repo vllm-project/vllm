@@ -205,3 +205,38 @@ fn tight_delimiters_preserve_reasoning_and_content_whitespace_across_chunks() {
         }
     }
 }
+
+#[test]
+fn qwen4_tool_call_opener_ends_reasoning() {
+    use vllm_tokenizer::Tokenizer as _;
+    use vllm_tokenizer::test_utils::decode_chunks;
+
+    let tokenizer = Arc::new(
+        TestTokenizer::new()
+            .with_regular_token("<think>", 256)
+            .with_regular_token("</think>", 257)
+            .with_regular_token("<tool_call>", 258)
+            .with_regular_token("</tool_call>", 259),
+    );
+    let prompt = tokenizer.encode("<|im_start|>assistant\n<think>", false).unwrap();
+    let call = "<tool_call>\n<function=f>\n</function>\n</tool_call>";
+    let wire = format!("Let me check.{call}");
+    let mut parser = builtin().create(names::QWEN4, tokenizer.clone()).unwrap();
+    parser.initialize(&prompt).unwrap();
+
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut deltas: Vec<_> = decode_chunks(tokenizer.as_ref(), &[wire.as_str()])
+        .into_iter()
+        .map(|chunk| parser.push(chunk).unwrap())
+        .collect();
+    deltas.push(parser.finish().unwrap());
+    for delta in deltas {
+        reasoning.extend(delta.reasoning.map(|text| text.text));
+        content.extend(delta.content.map(|text| text.text));
+    }
+    assert_eq!(
+        (reasoning.as_str(), content.as_str()),
+        ("Let me check.", call)
+    );
+}
