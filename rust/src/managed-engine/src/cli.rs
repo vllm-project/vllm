@@ -45,7 +45,10 @@ pub struct ManagedEngineArgs {
     /// Maximum model context length forwarded to the managed Python engine.
     ///
     /// Rust leaves validation to Python so values such as `auto` and
-    /// human-readable integers retain their engine-owned semantics.
+    /// human-readable integers retain their engine-owned semantics. With
+    /// `--remote-generation-url` there is no engine to resolve it, so the
+    /// frontend reads it as the worker's context limit and requires a positive
+    /// token count.
     #[arg(long)]
     pub max_model_len: Option<String>,
 
