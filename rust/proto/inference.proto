@@ -214,6 +214,10 @@ message ResponseOptions {
   // Return `PromptInfo.media`: the prompt's media features with only the CPU
   // kwargs, for reuse by an EC or KV consumer. Full kwargs are not returned.
   bool prompt_media = 9;
+  // In GenerateStream, end an engine error after the first token with an ERROR
+  // finish carrying the usage, then the error's status. Otherwise the RPC ends
+  // with the status alone.
+  bool output_error = 10;
 }
 
 message KVCacheParameters {
@@ -306,8 +310,9 @@ message FinishInfo {
     NOT_FINISHED = 0;  // Possibly more tokens to be streamed
     LENGTH = 1;  // Finished due to length constraint
     STOP = 2;  // Stop string/token or EOS encountered
-    ABORTED = 3;  // Request aborted/cancelled, or the engine failed if `error` is set
+    ABORTED = 3;  // Request aborted/cancelled
     REPETITION = 4;  // Repeated token pattern detected
+    ERROR = 5;  // Engine failure; sent only with ResponseOptions.output_error
   }
 
   FinishReason finish_reason = 2;
@@ -332,10 +337,8 @@ message FinishInfo {
   optional string kv_transfer_params_json = 11;
   // Encoder cache connector transfer parameters, as a JSON object.
   optional string ec_transfer_params_json = 12;
-  // Set with ABORTED when the engine failed after generating at least one
-  // token; its fields are empty when the engine gave no detail. The RPC then
-  // ends with the error's status, as for clients that do not read this field.
-  // A failure before any token ends the RPC with the status alone.
+  // The engine's error, set with ERROR. Fields are empty when the engine gave
+  // no detail.
   EngineError error = 13;
 }
 

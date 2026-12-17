@@ -992,7 +992,7 @@ async fn unary_generate_validates_repetition_detection_and_returns_repetition() 
 async fn engine_error_finish_returns_internal_for_unary_and_streaming() {
     use pb::finish_info::FinishReason as PbFinishReason;
 
-    for streaming in [false, true] {
+    for (streaming, output_error) in [(false, true), (true, false), (true, true)] {
         for prefix in [vec![], vec![b'h' as u32]] {
             let mut output_specs = Vec::new();
             if !prefix.is_empty() {
@@ -1011,6 +1011,7 @@ async fn engine_error_finish_returns_internal_for_unary_and_streaming() {
                 }),
                 response: Some(pb::ResponseOptions {
                     output_token_ids: true,
+                    output_error,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1035,14 +1036,13 @@ async fn engine_error_finish_returns_internal_for_unary_and_streaming() {
                     }
                 };
                 assert_eq!(received_tokens, prefix);
-                // After a token, the terminal output carries the usage and the
-                // engine's error before the status; before any token, the
-                // status comes alone.
-                if prefix.is_empty() {
+                // With `output_error`, after a token, the `ERROR` finish carries
+                // the usage before the status; otherwise the status comes alone.
+                if prefix.is_empty() || !output_error {
                     assert_eq!(finish, None);
                 } else {
-                    let finish = finish.expect("terminal output");
-                    assert_eq!(finish.finish_reason, PbFinishReason::Aborted as i32);
+                    let finish = finish.expect("terminal ERROR output");
+                    assert_eq!(finish.finish_reason, PbFinishReason::Error as i32);
                     assert!(finish.error.is_some(), "the engine's error");
                     assert_eq!(finish.num_output_tokens, prefix.len() as u32);
                 }

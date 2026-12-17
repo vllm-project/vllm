@@ -351,9 +351,10 @@ async fn generate_stream_responses(
                     },
                 finished,
             }) => {
-                // An error before any token ends the RPC with the status alone.
+                // Without `output_error`, or before any token, an engine error
+                // ends the RPC with the status alone.
                 if let Some(f) = finished.as_deref()
-                    && f.usage.output_token_count == 0
+                    && (!response_opts.output_error || f.usage.output_token_count == 0)
                     && let Some(status) = convert::finish_error_status(&f.finish_reason)
                 {
                     return Err(status);
@@ -379,8 +380,8 @@ async fn generate_stream_responses(
             }
         };
         y.yield_ok(response).await;
-        // The terminal output carries the usage and the engine's error; the
-        // status still fails the RPC.
+        // The terminal `ERROR` output carries the usage; the status still fails
+        // the RPC.
         if let Some(status) = finish_error {
             return Err(status);
         }

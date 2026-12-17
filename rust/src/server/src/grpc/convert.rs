@@ -414,7 +414,8 @@ pub fn to_sequence_output(
 }
 
 /// The status that ends the RPC of a request the engine failed. A stream sends
-/// it after the terminal output once a token was generated.
+/// it after the terminal `ERROR` output once a token was generated, if the
+/// client asked for `output_error`.
 pub fn finish_error_status(finish_reason: &FinishReason) -> Option<Status> {
     let FinishReason::Error(error) = finish_reason else {
         return None;
@@ -435,7 +436,8 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> pb::FinishInfo {
         FinishReason::Stop(_) => PbFinishReason::Stop,
         FinishReason::Repetition(_) => PbFinishReason::Repetition,
         FinishReason::Length => PbFinishReason::Length,
-        FinishReason::Error(_) | FinishReason::Abort => PbFinishReason::Aborted,
+        FinishReason::Error(_) => PbFinishReason::Error,
+        FinishReason::Abort => PbFinishReason::Aborted,
     };
     let error = match &finished.finish_reason {
         FinishReason::Error(error) => {
@@ -655,6 +657,7 @@ pub struct ResponseOpts {
     pub output_text: bool,
     pub output_token_ids: bool,
     pub output_logprobs: bool,
+    pub output_error: bool,
 }
 
 impl ResponseOpts {
@@ -667,6 +670,7 @@ impl ResponseOpts {
                 output_text: r.output_text.unwrap_or(true),
                 output_token_ids: r.output_token_ids,
                 output_logprobs: r.output_logprobs,
+                output_error: r.output_error,
             },
             None => Self {
                 output_text: true,
@@ -1476,7 +1480,7 @@ mod tests {
         assert!(finish_error_status(&FinishReason::Length).is_none());
     }
 
-    /// An engine error finishes with `ABORTED`, the usage, and the engine's error.
+    /// An engine error finishes with `ERROR`, the usage, and the engine's error.
     #[test]
     fn engine_error_finish_carries_usage_and_error() {
         let error = RequestError {
@@ -1497,7 +1501,7 @@ mod tests {
             [
                 FinishInfo {
                     num_output_tokens: 2,
-                    finish_reason: Aborted,
+                    finish_reason: Error,
                     kv_transfer_params: None,
                     ec_transfer_params: None,
                     num_cached_tokens: Some(
@@ -1517,7 +1521,7 @@ mod tests {
                 },
                 FinishInfo {
                     num_output_tokens: 0,
-                    finish_reason: Aborted,
+                    finish_reason: Error,
                     kv_transfer_params: None,
                     ec_transfer_params: None,
                     num_cached_tokens: Some(
