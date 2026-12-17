@@ -828,6 +828,7 @@ def triton_kernel_moe_forward(
         apply_router_weight_on_input=apply_router_weight_on_input,
         global_num_experts=effective_global_num_experts,
         expert_map=effective_expert_map,
+        has_expert_map=expert_map is not None,
     )
 
 
@@ -850,6 +851,7 @@ def triton_kernel_fused_experts(
     expert_map: torch.Tensor | None = None,
     intermediate_cache: torch.Tensor | None = None,
     a1q_scale: torch.Tensor | None = None,
+    has_expert_map: bool = False,
 ) -> torch.Tensor:
     """Triton implementation of fused expert computation using OAI kernels."""
     assert activation == MoEActivation.SWIGLUOAI, (
@@ -869,7 +871,7 @@ def triton_kernel_fused_experts(
             hidden_dim=K,
             inter_dim=w2.shape[1],
             dtype=hidden_states.dtype,
-            has_expert_map=expert_map is not None,
+            has_expert_map=has_expert_map or expert_map is not None,
         )
         a_ragged = routing_data.ragged
         gather_tok = routing_data.gather_tok
