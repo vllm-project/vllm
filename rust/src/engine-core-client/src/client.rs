@@ -1055,7 +1055,7 @@ impl EngineCoreClient {
 
     /// Finish the current weight update on every engine and, once all have
     /// finished, commit `weight_version`, if given, on each. Repeating a
-    /// finish that committed this version does nothing.
+    /// successful finish of this version does nothing.
     pub async fn finish_weight_update(&self, weight_version: Option<&str>) -> Result<()> {
         // Fails if any engine fails, so no engine commits a version another
         // one did not finish.
