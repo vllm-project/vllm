@@ -56,9 +56,6 @@ class _MMConfig:
     mm_hasher_algorithm = "blake3"
     limit_per_prompt: dict[str, int] = {}
 
-    def merge_mm_processor_kwargs(self, kwargs):
-        return dict(kwargs)
-
     def get_limit_per_prompt(self, modality):
         del modality
         return 3
@@ -97,7 +94,7 @@ class _ProcessingContext:
         return self.model_config.get_multimodal_config()
 
     def get_merged_mm_kwargs(self, kwargs):
-        return self.get_mm_config().merge_mm_processor_kwargs(kwargs)
+        return dict(kwargs)
 
     def call_hf_processor(self, hf_processor, data, kwargs):
         merged_kwargs = self.get_merged_mm_kwargs(kwargs)

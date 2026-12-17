@@ -687,6 +687,16 @@ class BaseRenderer(ABC, Generic[_T]):
             )
         self.validate_request_chat_template()
 
+    def resolve_mm_processor_kwargs(
+        self, overrides: Mapping[str, object] | None = None
+    ) -> dict[str, object]:
+        return self.mm_preprocessing_config.resolve_mm_processor_kwargs(overrides)
+
+    def resolve_media_io_kwargs(
+        self, overrides: dict[str, dict[str, Any]] | None = None
+    ) -> dict[str, dict[str, Any]] | None:
+        return self.mm_preprocessing_config.resolve_media_io_kwargs(overrides)
+
     def validate_request_mm_kwargs(
         self,
         *,
@@ -1474,16 +1484,14 @@ class BaseRenderer(ABC, Generic[_T]):
         req_media_io_kwargs: dict[str, dict[str, Any]] | None,
     ) -> None:
         """Apply model defaults and request kwargs to prompts."""
-        default_media_io_kwargs = self.mm_preprocessing_config.media_io_kwargs
-        if not default_media_io_kwargs and not req_media_io_kwargs:
+        if not self.mm_preprocessing_config.media_io_kwargs and not req_media_io_kwargs:
             return
 
         for target in self._iter_media_io_targets(prompts):
             # Merge media_io_kwargs only when the target has multimodal data or UUIDs.
             if "multi_modal_data" in target or "multi_modal_uuids" in target:
-                media_io_kwargs = merge_media_io_kwargs(
-                    default_media_io_kwargs,
-                    target.get("media_io_kwargs"),
+                media_io_kwargs = self.resolve_media_io_kwargs(
+                    target.get("media_io_kwargs")
                 )
                 if req_media_io_kwargs:
                     media_io_kwargs = merge_media_io_kwargs(

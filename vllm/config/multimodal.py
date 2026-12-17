@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import uuid
-from collections.abc import Mapping
 from functools import cache
 from pathlib import Path
 from typing import Any, Literal, TypeAlias, TypeVar, final, overload
@@ -582,17 +581,6 @@ class MultiModalConfig:
         limit_data = self.limit_per_prompt.get(modality)
 
         return limit_data is None or limit_data.allow_embeds
-
-    def merge_mm_processor_kwargs(
-        self,
-        inference_kwargs: Mapping[str, object],
-    ) -> dict[str, object]:
-        """Resolve processor defaults for callers without a renderer."""
-        from vllm.renderers.types import MultiModalPreprocessingConfig
-
-        return MultiModalPreprocessingConfig(self).resolve_mm_processor_kwargs(
-            inference_kwargs
-        )
 
     def use_gpu_video_backend(self) -> bool:
         """Return whether the configured video loader or codec uses the GPU."""

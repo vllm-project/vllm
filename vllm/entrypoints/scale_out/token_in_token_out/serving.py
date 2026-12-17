@@ -375,7 +375,6 @@ class ServingTokens(GenerateBaseServing):
                     "encode_media_fragment requires return_prompt_features."
                 )
             parts = request.content_parts or []
-            preprocessing = self.renderer.mm_preprocessing_config
             if (
                 len(request.token_ids) != len(parts)
                 or len(set(request.token_ids)) != 1
@@ -385,12 +384,12 @@ class ServingTokens(GenerateBaseServing):
                 )
                 # Per-item option lists would start at index zero on each E.
                 or _contains_list(
-                    preprocessing.resolve_mm_processor_kwargs(
+                    self.renderer.resolve_mm_processor_kwargs(
                         request.mm_processor_kwargs
                     )
                 )
                 or _contains_list(
-                    preprocessing.resolve_media_io_kwargs(request.media_io_kwargs)
+                    self.renderer.resolve_media_io_kwargs(request.media_io_kwargs)
                 )
             ):
                 return self.create_error_response(
@@ -677,10 +676,8 @@ class ServingTokens(GenerateBaseServing):
             start = max(
                 (p.offset + p.length for rs in feature_ranges for p in rs), default=0
             )
-            media_io_kwargs = (
-                self.renderer.mm_preprocessing_config.resolve_media_io_kwargs(
-                    request.media_io_kwargs
-                )
+            media_io_kwargs = self.renderer.resolve_media_io_kwargs(
+                request.media_io_kwargs
             )
             tracker = AsyncMultiModalItemTracker(
                 self.model_config, media_io_kwargs=media_io_kwargs

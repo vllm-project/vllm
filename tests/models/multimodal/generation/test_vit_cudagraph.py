@@ -967,8 +967,7 @@ def test_eonly_vit_cudagraph_outputs(
             "encoder_cudagraph_max_frames_per_batch": 2,
         },
     ) as model:
-        mm_config = model.llm.llm_engine.vllm_config.model_config.multimodal_config
-        processor_kwargs = mm_config.merge_mm_processor_kwargs({})
+        processor_kwargs = model.llm.renderer.resolve_mm_processor_kwargs()
         inputs = [
             dict(
                 processor.image_processor(

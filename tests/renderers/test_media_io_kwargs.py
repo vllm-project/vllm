@@ -35,11 +35,13 @@ MODEL_REQUEST_KW = {"image": {"image_mode": None}}
 MODEL_MERGED_KW = {"image": {"image_mode": None, "rgba_background_color": [1, 2, 3]}}
 
 
-def test_media_io_overrides_are_request_local():
+def test_media_io_overrides_are_request_local(make_renderer):
+    renderer = make_renderer()
     defaults = MultiModalConfig(media_io_kwargs=MODEL_DEFAULT_KW)
     config = MultiModalPreprocessingConfig(defaults, trust_request_mm_kwargs=True)
-    assert config.resolve_media_io_kwargs(MODEL_REQUEST_KW) == MODEL_MERGED_KW
-    assert config.resolve_media_io_kwargs(None) == MODEL_DEFAULT_KW
+    renderer.set_mm_preprocessing_config(config)
+    assert renderer.resolve_media_io_kwargs(MODEL_REQUEST_KW) == MODEL_MERGED_KW
+    assert renderer.resolve_media_io_kwargs() == MODEL_DEFAULT_KW
 
 
 def _make_model_config() -> ModelConfig:

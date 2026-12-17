@@ -50,12 +50,13 @@ def test_merge_mm_processor_kwargs_scoped_precedence():
         },
     }
 
-    config = MultiModalConfig(
+    mm_config = MultiModalConfig(
         mm_processor_kwargs=configured,
         mm_device_do_normalize=False,
     )
+    config = MultiModalPreprocessingConfig(mm_config)
 
-    assert config.merge_mm_processor_kwargs(inference) == {
+    assert config.resolve_mm_processor_kwargs(inference) == {
         "size": {
             "shortest_edge": 128,
             "longest_edge": 512,
@@ -79,7 +80,7 @@ def test_merge_mm_processor_kwargs_scoped_precedence():
 
 
 def test_merge_mm_processor_kwargs_preserves_scoped_siblings_and_precedence():
-    config = MultiModalConfig(
+    mm_config = MultiModalConfig(
         mm_processor_kwargs={
             "size": {
                 "shortest_edge": 100,
@@ -92,8 +93,9 @@ def test_merge_mm_processor_kwargs_preserves_scoped_siblings_and_precedence():
         },
         mm_device_do_normalize=False,
     )
+    config = MultiModalPreprocessingConfig(mm_config)
 
-    assert config.merge_mm_processor_kwargs(
+    assert config.resolve_mm_processor_kwargs(
         {
             "size": {"longest_edge": 1800},
             "videos_kwargs": {
@@ -116,19 +118,20 @@ def test_merge_mm_processor_kwargs_preserves_scoped_siblings_and_precedence():
 
 
 def test_merge_mm_processor_kwargs_mapping_vs_replacement():
-    config = MultiModalConfig(
+    mm_config = MultiModalConfig(
         mm_processor_kwargs={
             "size": {"shortest_edge": 64},
             "images_kwargs": {"size": {"longest_edge": 1024}},
         },
         mm_device_do_normalize=False,
     )
+    config = MultiModalPreprocessingConfig(mm_config)
 
-    assert config.merge_mm_processor_kwargs({"size": 7}) == {
+    assert config.resolve_mm_processor_kwargs({"size": 7}) == {
         "size": 7,
         "images_kwargs": {"size": 7},
     }
-    assert config.merge_mm_processor_kwargs({"size": {}}) == {
+    assert config.resolve_mm_processor_kwargs({"size": {}}) == {
         "size": {"shortest_edge": 64},
         "images_kwargs": {
             "size": {
@@ -152,19 +155,20 @@ def test_merge_mm_processor_kwargs_empty_scopes_are_absent(
     configured: dict[str, object],
     inference: dict[str, object],
 ):
-    config = MultiModalConfig(
+    mm_config = MultiModalConfig(
         mm_processor_kwargs=configured,
         mm_device_do_normalize=False,
     )
+    config = MultiModalPreprocessingConfig(mm_config)
 
-    assert config.merge_mm_processor_kwargs(inference) == {}
+    assert config.resolve_mm_processor_kwargs(inference) == {}
 
 
 @pytest.mark.parametrize("empty_inference", _EMPTY_IMAGE_SCOPE_KWARGS)
 def test_merge_mm_processor_kwargs_empty_inference_scope_preserves_config_merge(
     empty_inference: dict[str, object],
 ):
-    config = MultiModalConfig(
+    mm_config = MultiModalConfig(
         mm_processor_kwargs={
             "images_kwargs": {
                 "size": {
@@ -175,12 +179,13 @@ def test_merge_mm_processor_kwargs_empty_inference_scope_preserves_config_merge(
         },
         mm_device_do_normalize=False,
     )
+    config = MultiModalPreprocessingConfig(mm_config)
     inference = {
         "size": {"shortest_edge": 128},
         **empty_inference,
     }
 
-    assert config.merge_mm_processor_kwargs(inference) == {
+    assert config.resolve_mm_processor_kwargs(inference) == {
         "size": {"shortest_edge": 128},
         "images_kwargs": {
             "size": {
@@ -195,15 +200,16 @@ def test_merge_mm_processor_kwargs_empty_inference_scope_preserves_config_merge(
 def test_merge_mm_processor_kwargs_empty_config_scope_allows_inference_merge(
     empty_config: dict[str, object],
 ):
-    config = MultiModalConfig(
+    mm_config = MultiModalConfig(
         mm_processor_kwargs={
             "size": {"longest_edge": 512},
             **empty_config,
         },
         mm_device_do_normalize=False,
     )
+    config = MultiModalPreprocessingConfig(mm_config)
 
-    assert config.merge_mm_processor_kwargs(
+    assert config.resolve_mm_processor_kwargs(
         {
             "size": {"shortest_edge": 128},
             "images_kwargs": {"size": {"longest_edge": 1024}},
@@ -226,13 +232,14 @@ def test_merge_mm_processor_kwargs_empty_config_scope_allows_inference_merge(
 def test_merge_mm_processor_kwargs_falsey_non_mapping_scopes_are_not_empty(
     non_mapping_scope: object,
 ):
-    config = MultiModalConfig(
+    mm_config = MultiModalConfig(
         mm_processor_kwargs={"images_kwargs": non_mapping_scope},
         mm_device_do_normalize=False,
     )
+    config = MultiModalPreprocessingConfig(mm_config)
 
     for empty_inference in _EMPTY_IMAGE_SCOPE_KWARGS:
-        assert config.merge_mm_processor_kwargs(empty_inference) == {
+        assert config.resolve_mm_processor_kwargs(empty_inference) == {
             "images_kwargs": non_mapping_scope
         }
 
@@ -250,22 +257,23 @@ def test_merge_mm_processor_kwargs_non_mapping_scope_precedence(
     inference_scope: object,
     expected_scope: object,
 ):
-    config = MultiModalConfig(
+    mm_config = MultiModalConfig(
         mm_processor_kwargs={"images_kwargs": configured_scope},
         mm_device_do_normalize=False,
     )
+    config = MultiModalPreprocessingConfig(mm_config)
 
-    merged = config.merge_mm_processor_kwargs({"images_kwargs": inference_scope})
+    merged = config.resolve_mm_processor_kwargs({"images_kwargs": inference_scope})
 
     assert merged["images_kwargs"] == expected_scope
 
 
 def test_merge_mm_processor_kwargs_none_leaf_is_explicit():
-    config = MultiModalConfig(mm_device_do_normalize=False)
+    mm_config = MultiModalConfig(mm_device_do_normalize=False)
+    config = MultiModalPreprocessingConfig(mm_config)
 
-    assert config.merge_mm_processor_kwargs({"images_kwargs": {"do_resize": None}}) == {
-        "images_kwargs": {"do_resize": None}
-    }
+    merged = config.resolve_mm_processor_kwargs({"images_kwargs": {"do_resize": None}})
+    assert merged == {"images_kwargs": {"do_resize": None}}
 
 
 def test_merge_mm_processor_kwargs_normalize_and_ownership():
@@ -284,11 +292,12 @@ def test_merge_mm_processor_kwargs_normalize_and_ownership():
     configured_before = copy.deepcopy(configured)
     inference_before = copy.deepcopy(inference)
 
-    config = MultiModalConfig(
+    mm_config = MultiModalConfig(
         mm_processor_kwargs=configured,
         mm_device_do_normalize=True,
     )
-    merged = config.merge_mm_processor_kwargs(inference)
+    config = MultiModalPreprocessingConfig(mm_config)
+    merged = config.resolve_mm_processor_kwargs(inference)
 
     assert merged["do_normalize"] is False
     assert merged["do_rescale"] is False
@@ -641,7 +650,8 @@ def test_get_merged_mm_kwargs_merges_before_routing():
     }
 
 
-def test_processor_overrides_use_model_defaults_and_keep_explicit_none():
+def test_processor_overrides_use_model_defaults_and_keep_explicit_none(make_renderer):
+    renderer = make_renderer()
     config = MultiModalPreprocessingConfig(
         mm_config=MultiModalConfig(
             mm_processor_kwargs={"images_kwargs": {"size": 32, "do_resize": True}},
@@ -649,13 +659,14 @@ def test_processor_overrides_use_model_defaults_and_keep_explicit_none():
         ),
         raw_mm_processor_kwargs={"size": 16},
     )
-    resolved = config.resolve_mm_processor_kwargs(
+    renderer.set_mm_preprocessing_config(config)
+    resolved = renderer.resolve_mm_processor_kwargs(
         {"size": 64, "images_kwargs": {"do_resize": None}, "do_normalize": True}
     )
     assert resolved["images_kwargs"] == {"size": 64, "do_resize": None}
     assert resolved["do_normalize"] is False
     assert resolved["do_rescale"] is False
-    assert config.resolve_mm_processor_kwargs(None)["images_kwargs"] == {
+    assert renderer.resolve_mm_processor_kwargs()["images_kwargs"] == {
         "size": 32,
         "do_resize": True,
     }
