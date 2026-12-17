@@ -349,6 +349,10 @@ esac
 # normal IMAGE_TAG that every test step already pulls -- no separate image tag,
 # no duplicate "vLLM Against PyTorch Nightly" pipeline section. The arm64 image
 # stays on bake: arm64.hcl passes PYTORCH_NIGHTLY itself.
+if [[ "${PYPI_WHEEL:-0}" == "1" && ( "${TORCH_NIGHTLY:-0}" == "1" || -n "${TAG_SUFFIX}" ) ]]; then
+    echo "The PyPI wheel is checked only with the stable x86 test image"
+    exit 0
+fi
 if [[ "${TORCH_NIGHTLY:-0}" == "1" && "${TAG_SUFFIX}" != *-arm64 ]]; then
     echo "--- :warning: TORCH_NIGHTLY=1 -- building base image on PyTorch nightly"
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -368,6 +372,10 @@ BAKE_FILES=(-f "${VLLM_BAKE_FILE_PATH}" -f "${CI_HCL_PATH}" -f "${ZSTD_HCL_PATH}
 if [[ "${TAG_SUFFIX}" == *-arm64 ]]; then
     TARGET="test-ci-arm64"
     BAKE_FILES+=(-f .buildkite/image_build/arm64.hcl)
+fi
+if [[ "${PYPI_WHEEL:-0}" == "1" ]]; then
+    TARGET="pypi-wheel"
+    BAKE_FILES+=(-f .buildkite/image_build/pypi_wheel.hcl)
 fi
 
 prepare_cache_tags
@@ -412,7 +420,9 @@ echo "CACHE_FROM: ${CACHE_FROM}"
 echo "CACHE_FROM_BASE_BRANCH: ${CACHE_FROM_BASE_BRANCH}"
 echo "CACHE_FROM_MAIN: ${CACHE_FROM_MAIN}"
 
-check_and_skip_if_image_exists
+if [[ "${PYPI_WHEEL:-0}" != "1" ]]; then
+    check_and_skip_if_image_exists
+fi
 
 echo "--- :docker: Setting up Docker buildx bake"
 echo "Target: ${TARGET}"
@@ -441,7 +451,7 @@ trap 'rm -rf -- "${BUILD_TMP_DIR}"' EXIT
 BUILD_METADATA_FILE="${BUILD_TMP_DIR}/build-metadata.json"
 BUILD_STATUS=0
 TARGET_ARGS=("${TARGET}")
-if [[ "${VLLM_KERNEL_SYMBOL_MAP:-0}" == "1" ]]; then
+if [[ "${VLLM_KERNEL_SYMBOL_MAP:-0}" == "1" && "${PYPI_WHEEL:-0}" != "1" ]]; then
     # Build and export the map alongside the image.
     # buildx asks before writing a local output to a new directory outside the
     # checkout; under a TTY that prompt would hang the job, so grant it here.
@@ -464,4 +474,6 @@ if [[ "${VLLM_KERNEL_SYMBOL_MAP:-0}" == "1" ]]; then
         || echo "kernel symbol map upload failed; continuing" >&2
 fi
 
-annotate_image_tags
+if [[ "${PYPI_WHEEL:-0}" != "1" ]]; then
+    annotate_image_tags
+fi
