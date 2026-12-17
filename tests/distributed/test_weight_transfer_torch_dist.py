@@ -75,13 +75,6 @@ class TestBackend:
             "world_size": 3,
         }
 
-    def test_rejects_unique_id_rendezvous(self):
-        # An ncclUniqueId is only meaningful to NCCL.
-        with pytest.raises(ValueError, match="nccl_unique_id_b64"):
-            torch_dist_engine.TorchDistWeightTransferInitInfo(
-                nccl_unique_id_b64="AA==", rank_offset=1, world_size=2
-            )
-
 
 class TestBroadcast:
     def test_addresses_the_sender_within_the_group(

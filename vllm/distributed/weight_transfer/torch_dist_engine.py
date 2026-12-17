@@ -24,20 +24,6 @@ from vllm.distributed.weight_transfer.nccl_engine import (
 from vllm.distributed.weight_transfer.torch_dist_transport import TorchDistTransport
 
 
-@dataclass(kw_only=True)
-class TorchDistWeightTransferInitInfo(NCCLWeightTransferInitInfo):
-    """Worker-side init info for `torch_dist`: the NCCL fields, TCP rendezvous
-    only (an `ncclUniqueId` means nothing to `torch.distributed`)."""
-
-    def __post_init__(self) -> None:
-        if self.nccl_unique_id_b64:
-            raise ValueError(
-                "torch_dist weight transfer joins over master_address/master_port; "
-                "nccl_unique_id_b64 is only for the nccl backend."
-            )
-        super().__post_init__()
-
-
 @dataclass
 class TorchDistTrainerInitInfo(NCCLTrainerInitInfo):
     """Trainer-side init info for `torch_dist`; fields as `NCCLTrainerInitInfo`."""
@@ -64,8 +50,6 @@ def trainer_init(init_info: NCCLRendezvous | dict, rank: int = 0) -> TorchDistTr
 
 class TorchDistWeightTransferEngine(NCCLWeightTransferEngine):
     """Worker side of `torch_dist`: the NCCL engine over `TorchDistTransport`."""
-
-    init_info_cls = TorchDistWeightTransferInitInfo
 
     def _open_worker_group(
         self, init_info: NCCLWeightTransferInitInfo
