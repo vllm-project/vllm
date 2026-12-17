@@ -71,7 +71,7 @@ if TYPE_CHECKING:
         NixlBaseConnectorWorker,
     )
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -287,7 +287,7 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA, SupportsKVHandoffChecks
     ############################################################
     # Worker Side Methods
     ############################################################
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: "KVCacheViews"):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 

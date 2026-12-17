@@ -288,8 +288,8 @@ def test_kv_checksum_validates_derived_offload_connector():
 
 @pytest.mark.cpu_test
 def test_sliding_window_transfer_blocks():
-    """Sliding-window groups keep cdiv(window, block_size) + 1 blocks;
-    full-attention groups keep all blocks (0)."""
+    """Sliding-window groups keep one block more than the tokens they retain
+    span; full-attention groups keep all blocks (0)."""
     full_group = _group(_spec(2))
     assert sliding_window_transfer_blocks(full_group) == 0
 
@@ -299,11 +299,13 @@ def test_sliding_window_transfer_blocks():
     )
     assert sliding_window_transfer_blocks(sw_aligned) == 3
 
-    sw_unaligned = _group(
+    sw_mtp = _group(
         _spec(2, block_size=16),
-        manager_config=SlidingWindowManager.config(sliding_window=33),
+        manager_config=SlidingWindowManager.config(
+            sliding_window=32, extra_retained_tokens=3
+        ),
     )
-    assert sliding_window_transfer_blocks(sw_unaligned) == 4
+    assert sliding_window_transfer_blocks(sw_mtp) == 4
 
 
 @pytest.mark.cpu_test
