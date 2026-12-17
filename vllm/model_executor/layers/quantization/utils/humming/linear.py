@@ -202,6 +202,8 @@ def prepare_humming_linear(
             input_tensors.pop(name, None)
 
     # Step 2: transform weight (humming standard format) for forwarding.
+    # A `skip_bias_add` layer returns its bias as loaded: the kernel gets none.
+    has_bias = layer.has_bias and not getattr(layer, "skip_bias_add", False)
     config, tensors = prepare_and_transform_humming_tensors(
         tensors=tensors,
         shape_n=sum(layer.output_partition_sizes),
@@ -210,7 +212,7 @@ def prepare_humming_linear(
         input_schema=input_schema,
         pad_n_to_multiple=256,
         pad_k_to_multiple=128,
-        has_bias=layer.has_bias,
+        has_bias=has_bias,
         torch_dtype=layer.params_dtype,
         device=tensors["weight"].device,
     )
@@ -218,7 +220,8 @@ def prepare_humming_linear(
     if "bias" in tensors:
         zero_bias = torch.zeros_like(tensors["bias"])
         layer.register_buffer("zero_bias", zero_bias)
-    replace_layer_parameters(layer, tensors, list(layer._parameters))
+    names = [name for name in layer._parameters if name != "bias"]
+    replace_layer_parameters(layer, tensors, names)
 
     return HummingLinearForward.from_layer(
         layer, config, weight_schema.hadamard_block_size

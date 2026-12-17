@@ -572,6 +572,8 @@ class HummingLinearMethod(LinearMethodBase):
             allow_fallback=self.quant_config.allow_input_schema_fallback,
         )
         source_tensors = kernel_parameters(layer)
+        # A `skip_bias_add` layer returns its bias as loaded: the kernel gets none.
+        has_bias = layer.has_bias and not getattr(layer, "skip_bias_add", False)
         layer_config, tensors = _hm.prepare_and_transform_humming_tensors(
             tensors=source_tensors,
             shape_n=layer.output_partition_sizes_sum,
@@ -580,7 +582,7 @@ class HummingLinearMethod(LinearMethodBase):
             input_schema=self.input_schema,
             pad_n_to_multiple=256,
             pad_k_to_multiple=128,
-            has_bias=layer.has_bias,
+            has_bias=has_bias,
             torch_dtype=layer.param_dtype,
             device=layer.weight.device,
         )
@@ -590,7 +592,8 @@ class HummingLinearMethod(LinearMethodBase):
         if "bias" in tensors:
             zero_bias = torch.zeros_like(tensors["bias"])
             layer.register_buffer("zero_bias", zero_bias)
-        replace_layer_parameters(layer, tensors, list(layer._parameters))
+        names = [name for name in layer._parameters if name != "bias"]
+        replace_layer_parameters(layer, tensors, names)
         self.humming = HummingLinearForward.from_layer(
             layer, layer_config, self.weight_schema.hadamard_block_size
         )
