@@ -16,8 +16,8 @@ import zmq
 from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
     GPUBlocks,
+    HandoffBackend,
     KVEvent,
-    KVHandoffConnector,
     RequestInfo,
 )
 from vllm.distributed.kv_transfer.kv_connector.handoff.planner import HandoffBlocks
@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class NixlBaseConnectorScheduler(KVHandoffConnector):
+class NixlBaseConnectorScheduler(HandoffBackend):
     """Base implementation of Scheduler side methods shared by pull and push."""
 
     # Emitted in kv_transfer_params so an external router can distinguish a

@@ -425,7 +425,7 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
-            if (handoff := self.connector.handoff_connector) is not None:
+            if (handoff := self.connector.handoff_backend) is not None:
                 self.handoff = HandoffPlanner(
                     self.vllm_config,
                     self.kv_cache_config,

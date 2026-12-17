@@ -22,7 +22,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_
 from vllm import SamplingParams
 from vllm.config import set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
-    KVHandoffConnector,
+    HandoffBackend,
 )
 from vllm.distributed.kv_transfer.kv_connector.handoff.planner import HandoffPlanner
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
@@ -295,7 +295,7 @@ def test_lookahead_hashes_follow_truncated_prefill(
     scheduler = scheduler_cls(config, "test-engine", kv_config)
     # No Mamba checkpoint cut: only the lookahead backoff truncates.
     kv_cache_manager = SimpleNamespace(get_state_checkpoint_tokens=lambda num_tokens: 0)
-    if isinstance(scheduler, KVHandoffConnector):
+    if isinstance(scheduler, HandoffBackend):
         # Core truncates the prefills a handoff connector hands off.
         on_new_request = HandoffPlanner(
             config, kv_config, scheduler, kv_cache_manager

@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, Any
 from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
     GPUBlocks,
     GroupBlocks,
+    HandoffBackend,
     IncomingTransfer,
-    KVHandoffConnector,
     RequestFinished,
     RequestInfo,
 )
@@ -98,7 +98,7 @@ class HandoffPlanner:
         self,
         vllm_config: "VllmConfig",
         kv_cache_config: "KVCacheConfig",
-        connector: KVHandoffConnector,
+        connector: HandoffBackend,
         kv_cache_manager: "KVCacheManager | None" = None,
     ):
         self._vllm_config = vllm_config

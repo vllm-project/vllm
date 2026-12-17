@@ -762,9 +762,9 @@ def test_nixl_hisparse_full_block_import_keeps_a_writable_tail(num_tokens):
         config, KVConnectorRole.SCHEDULER, manager.kv_cache_config
     )
     connector.bind_kv_cache_manager(manager)
-    assert connector.handoff_connector is not None
+    assert connector.handoff_backend is not None
     handoff = HandoffPlanner(
-        config, manager.kv_cache_config, connector.handoff_connector, manager
+        config, manager.kv_cache_config, connector.handoff_backend, manager
     )
     request = make_request(
         "import", list(range(num_tokens)), HISPARSE_BLOCK_SIZE, sha256
