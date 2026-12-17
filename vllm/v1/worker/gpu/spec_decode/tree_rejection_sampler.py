@@ -142,7 +142,10 @@ class TreeRejectionSampler:
         logits: torch.Tensor,
         input_batch: InputBatch,
         draft_logits: object = None,
+        num_drafts: torch.Tensor | None = None,
     ) -> SamplerOutput:
+        # Draft early exit needs adaptive verification, which trees refuse.
+        assert num_drafts is None
         parents = input_batch.spec_tree_parents
         assert parents is not None
         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
