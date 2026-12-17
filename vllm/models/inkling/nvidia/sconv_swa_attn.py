@@ -133,13 +133,13 @@ def _supports_sparse_history(vllm_config: VllmConfig) -> bool:
     kv_transfer_config = vllm_config.kv_transfer_config
     if kv_transfer_config is None:
         return True
-    extra_config = kv_transfer_config.kv_connector_extra_config
-    # Only native offloading is validated with null rows, and larger chunks
-    # floor hits below the boundaries the allocator keeps.
-    return (
-        kv_transfer_config.kv_connector == "OffloadingConnector"
-        and extra_config.get("block_size") is None
-        and int(extra_config.get("blocks_per_chunk") or 1) == 1
+    from vllm.distributed.kv_transfer.kv_connector.factory import (
+        KVConnectorFactory,
+    )
+
+    connector_cls = KVConnectorFactory.get_connector_class(kv_transfer_config)
+    return connector_cls.supports_sparse_sliding_window(
+        kv_transfer_config.kv_connector_extra_config
     )
 
 

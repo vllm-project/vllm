@@ -226,6 +226,33 @@ def test_tiny_looped_model_decode_matches_prefill(tmp_path, text_overrides):
         (1, False, True, 0, "OffloadingConnector", {}, True),
         (1, False, True, 0, "OffloadingConnector", {"blocks_per_chunk": 2}, False),
         (1, False, True, 0, "NixlConnector", {}, False),
+        (
+            1,
+            False,
+            True,
+            0,
+            "MultiConnector",
+            {
+                "connectors": [
+                    {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"}
+                ]
+            },
+            True,
+        ),
+        (
+            1,
+            False,
+            True,
+            0,
+            "MultiConnector",
+            {
+                "connectors": [
+                    {"kv_connector": "NixlConnector", "kv_role": "kv_both"},
+                    {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+                ]
+            },
+            False,
+        ),
     ],
 )
 @requires_hopper_or_blackwell
