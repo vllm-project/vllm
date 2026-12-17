@@ -33,8 +33,8 @@ steps:
     - tests/tools/test_image_build.py
     - tools/kv_connector_lock.py
     - tests/tools/test_kv_connector_lock.py
-    - tests/tools/test_split_vllm_install.py
-    - tools/ci/split_vllm_install.py
+    - tests/tools/test_image_layers.py
+    - tools/ci/image_layers.py
     - tools/ci/extract_uv_config.py
     - tests/tools/test_extract_uv_config.py
   working_dir: "/vllm-workspace/"
@@ -45,7 +45,7 @@ steps:
     - pytest -v -s tests/tools/test_kv_connector_lock.py
     - >-
       pytest -v -s
-      tests/tools/test_split_vllm_install.py
+      tests/tools/test_image_layers.py
       tests/tools/test_extract_uv_config.py
   mirror:
     amd:

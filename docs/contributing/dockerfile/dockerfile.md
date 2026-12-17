@@ -40,18 +40,25 @@ Copy into a stage only the requirement files it reads. Copying the entire
 invalidate CUDA dependency layers and their downstream native builds.
 
 The `test-deps` stage branches from `vllm-runtime-base` so Git and the test
-requirements remain cached independently of per-commit vLLM wheels and source.
+requirements remain cached independently of per-commit vLLM files and source.
 It ends by installing vLLM's own runtime requirements, `tests/vllm_test_utils`,
-and DeepEP, so the per-commit wheel install has nothing left to change; the
-`test-wheel` stage fails the build if it still does.
+and DeepEP.
 
-The `test` image adds four `COPY --link` layers to `test-deps`: the compiled
-extensions, the Rust frontend, the Python files of the vLLM wheel, and the
-source tree. The first three come from `test-wheel`, which installs the wheel
-and sorts its files with `tools/ci/split_vllm_install.py`; the last comes from
-`test-src` (which branches from `toolchain` so it runs in parallel with
-`test-deps`). A host that has the previous commit's image pulls only the layers
-whose files changed.
+The test and release images add the same three `COPY --link` layers for vLLM:
+compiled extensions (`native-files`), the Rust frontend (`rust-files`), and
+Python files with the package metadata (`python-files`). Each stage lays out its
+files with `tools/ci/image_layers.py`. `python-files` builds a Python-only wheel
+with `VLLM_SKIP_NATIVE_BUILD=1` and lists the other layers' files in the
+package's `RECORD`. These stages use a small Python image, and nothing after the
+links runs a command, so a fresh builder can add a Python edit to a cached image
+without pulling the compilers or the runtime image.
+
+The layers are copied in without resolving dependencies. `test-check` and
+`release-check` fail the build if the image lacks one of vLLM's requirements.
+The `build` stage still packages the full wheel for PyPI.
+
+The `test` image also adds the source tree from `test-src`. A host that has the
+previous commit's image pulls only the layers whose files changed.
 
 The CUDA wheel and test stages exclude Git history from their source copies.
 The Python-only installation test uses `CI_STANDALONE_MERGE_BASE` when set,
@@ -83,7 +90,7 @@ Use the matching `libcurand-dev-*` or `cuda-nvrtc-dev-*` package for cuRAND or
 NVRTC. On a stock `nvidia/cuda` devel image, `dpkg -S` names the package for
 `libnvptxcompiler_static.a`.
 
-When `INSTALL_KV_CONNECTORS=true`, `vllm-openai-base` also installs a minimal
+When `INSTALL_KV_CONNECTORS=true`, `release-deps` also installs a minimal
 AWS EFA userspace (libfabric, aws-ofi-nccl and hwloc), which NIXL's LIBFABRIC
 backend and Mooncake's EFA transport load at runtime. Kernel modules and host
 limits remain host-managed.
