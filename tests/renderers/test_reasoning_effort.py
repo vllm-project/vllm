@@ -185,9 +185,11 @@ class TestMappingPrecedence:
 
 
 class TestThinkingOverrides:
-    """A supplied thinking key suppresses inference, and None inherits defaults."""
+    """Only a set thinking value suppresses inference from the request effort."""
 
-    @pytest.mark.parametrize(("value", "expected"), [(None, True), (False, False)])
+    @pytest.mark.parametrize(
+        ("value", "expected"), [(None, False), ("auto", False), (True, True)]
+    )
     def test_supplied_thinking_follows_merge_rules(self, renderer, value, expected):
         renderer.set_chat_template_config(
             ChatTemplateConfig(default_chat_template_kwargs={"enable_thinking": True})
@@ -273,7 +275,7 @@ class TestReasoningRenderParity:
         rendered = await render_parity._capture_responses(
             serving_responses, request, monkeypatch
         )
-        parser_kwargs = serving_responses._effective_chat_template_kwargs(request)
+        parser_kwargs = online_renderer.effective_chat_template_kwargs(request)
         for kwargs in (rendered.chat_params.chat_template_kwargs, parser_kwargs):
             assert kwargs["reasoning_effort"] == "none"
             assert kwargs["enable_thinking"] is False
