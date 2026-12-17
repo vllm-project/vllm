@@ -492,9 +492,9 @@ class CPUOffloadingManager(OffloadingManager):
         # a chunk that was already stored must remain in the cache after this call.
         protected = set(keys)
         if drain:
-            # A drain extends the request's stored prefix; evicting that
-            # prefix would make the stored suffix unreachable.
-            protected |= state.inserted_keys
+            # A drain extends the request's prefix, inserted or reused; evicting
+            # that prefix would make the stored suffix unreachable.
+            protected |= state.seen_keys
 
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:
