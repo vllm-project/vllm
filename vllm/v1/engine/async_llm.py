@@ -621,16 +621,25 @@ class AsyncLLM(EngineClient):
         index: int,
         queue: RequestOutputCollector,
     ):
-        if parent_req is None and not self.output_processor.has_request(
-            request.request_id
-        ):
+        is_new = not self.output_processor.has_request(request.request_id)
+        if parent_req is None and is_new:
             self.check_admission(request_id=request.request_id)
 
         # Register locally before the first await so concurrent tasks see this request.
         self.output_processor.add_request(request, prompt, parent_req, index, queue)
 
         # Add the EngineCoreRequest to EngineCore (separate process).
-        await self.engine_core.add_request_async(request)
+        try:
+            await self.engine_core.add_request_async(request)
+        except BaseException:
+            # The caller gets no output collector back, so it cannot abort the
+            # request, and no output will arrive to remove the state. Streaming
+            # input sessions are cleaned up by their own handler.
+            if is_new and not request.resumable:
+                self.output_processor.abort_requests(
+                    [request.request_id], internal=True
+                )
+            raise
 
         if self.log_requests:
             logger.info("Added request %s.", request.request_id)

@@ -1362,6 +1362,7 @@ class EngineShutdownState(IntEnum):
 # Others are deferred until the step completes.
 _INPUTS_HANDLED_DURING_STEP = (
     EngineCoreRequestType.ADD,
+    EngineCoreRequestType.ADD_BATCH,
     EngineCoreRequestType.ABORT,
     EngineCoreRequestType.EXECUTOR_FAILED,
     EngineCoreRequestType.WAKEUP,
@@ -2046,7 +2047,10 @@ class EngineCoreProc(EngineCore):
                     # Some kinds of request must wait until the step completes.
                     if req[0] in _INPUTS_HANDLED_DURING_STEP:
                         self._handle_client_request(*req)
-                        if stop_on_add and req[0] == EngineCoreRequestType.ADD:
+                        if stop_on_add and req[0] in (
+                            EngineCoreRequestType.ADD,
+                            EngineCoreRequestType.ADD_BATCH,
+                        ):
                             return True
                     else:
                         self._deferred_inputs.append(req)
@@ -2075,6 +2079,13 @@ class EngineCoreProc(EngineCore):
             if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(req):
                 return
             self.add_request(req, request_wave)
+        elif request_type == EngineCoreRequestType.ADD_BATCH:
+            for req, request_wave in request:
+                if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(
+                    req
+                ):
+                    continue
+                self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)
         elif request_type == EngineCoreRequestType.UTILITY:
@@ -2320,6 +2331,12 @@ class EngineCoreProc(EngineCore):
             oob_tensor_provider=self.tensor_ipc_receiver,
         )
         generic_decoder = MsgpackDecoder(oob_tensor_provider=self.tensor_ipc_receiver)
+        add_batch_decoder = MsgpackDecoder(
+            list[EngineCoreRequest],
+            share_mem=not config.model_config.enable_prompt_embeds
+            or config.parallel_config.distributed_executor_backend != "uni",
+            oob_tensor_provider=self.tensor_ipc_receiver,
+        )
 
         with ExitStack() as stack, zmq.Context() as ctx:
             input_sockets = [
@@ -2393,6 +2410,17 @@ class EngineCoreProc(EngineCore):
                         except Exception:
                             self._handle_request_preproc_error(req)
                             continue
+                    elif request_type == EngineCoreRequestType.ADD_BATCH:
+                        request = []
+                        for req in add_batch_decoder.decode(data_frames):
+                            try:
+                                request.append(self.preprocess_add_request(req))
+                            except MultiModalCacheMissError as e:
+                                self._handle_mm_cache_miss(req, e)
+                            except VLLMValidationError as e:
+                                self._handle_request_validation_error(req, e)
+                            except Exception:
+                                self._handle_request_preproc_error(req)
                     elif request_type == EngineCoreRequestType.UTILITY:
                         request = generic_decoder.decode(data_frames)
                         client_idx, call_id, method, args = request

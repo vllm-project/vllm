@@ -27,6 +27,7 @@ from vllm.renderers.chat_utils.item_tracker import (
     use_media_request_budgets,
 )
 from vllm.utils.async_utils import make_async, merge_async_iterators
+from vllm.v1.engine.core_client import coalesce_add_requests
 
 from ...serve.engine.protocol import ErrorResponse
 from ..pooling.protocol import IOProcessorRequest
@@ -80,7 +81,13 @@ class PoolingBaseServing(ABC, BaseServing):
         await self._preprocess_request(io_processor, ctx)
         generators = await self._prepare_generators(ctx)
         ctx.result_generator = merge_async_iterators(*generators)
-        await self._collect_batch(ctx)
+        if len(generators) > 1:
+            # The inputs of one call reach the engine together, so that it can
+            # run them in one step.
+            with coalesce_add_requests():
+                await self._collect_batch(ctx)
+        else:
+            await self._collect_batch(ctx)
         return await self._postprocessing_async(io_processor, ctx)
 
     @abstractmethod
