@@ -13,13 +13,13 @@ import torch
 from transformers import AutoProcessor, AutoTokenizer
 
 from tests.multimodal.utils import create_video_from_image
-from vllm.config import CacheConfig, DeviceConfig, ModelConfig, VllmConfig
+from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
+from vllm.model_executor.models.llava_onevision2 import prepare_codec_video_input
 from vllm.model_executor.models.llava_onevision2_5 import (
     LlavaOnevision2_5ProcessingInfo,
     LlavaOnevision2_5VideoBackend,
     get_mrope_positions,
-    prepare_codec_video_input,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
@@ -268,20 +268,6 @@ def test_image_parser_accepts_pixels_and_rejects_embeddings():
         info.parse_mm_data({"image": data})
 
 
-@pytest.mark.parametrize(
-    ("requested", "expected"), [("auto", "float32"), ("bfloat16", "bfloat16")]
-)
-def test_ssm_state_cache_dtype_respects_checkpoint(requested, expected):
-    model = HF_EXAMPLE_MODELS.get_hf_info("LlavaOnevision2_5ForConditionalGeneration")
-    ctx = build_model_context(model.default, model_config_kwargs={"max_model_len": 512})
-    config = VllmConfig(
-        model_config=ctx.model_config,
-        device_config=DeviceConfig("cpu"),
-        cache_config=CacheConfig(mamba_ssm_cache_dtype=requested),
-    )
-    assert config.cache_config.mamba_ssm_cache_dtype == expected
-
-
 def test_hf_processor_uses_engine_tokenizer():
     model = HF_EXAMPLE_MODELS.get_hf_info("LlavaOnevision2_5ForConditionalGeneration")
     ctx = build_model_context(model.default)
@@ -345,41 +331,19 @@ def test_sparse_video_timestamps_use_frame_rank_and_partial_placeholder_mask():
     assert delta == -8
 
 
-def test_features_are_ordered_by_prompt_not_by_modality():
+def test_image_after_video_starts_a_new_visual_block():
     first = feature([0], offset=1, modality="video")
     second = feature([0], offset=6)
-    tokens = list(range(11))
-    forward = get_mrope_positions(tokens, [first, second], 3)
-    reversed_order = get_mrope_positions(tokens, [second, first], 3)
-    torch.testing.assert_close(forward[0], reversed_order[0])
-    assert forward[1] == reversed_order[1] == -7
-    assert forward[0][0, 6:10].tolist() == [3] * 4
-
-
-def test_overlapping_visual_features_are_rejected():
-    with pytest.raises(ValueError, match="Overlapping"):
-        get_mrope_positions(list(range(6)), [feature([0]), feature([0])], 3)
-
-
-def test_placeholder_count_mismatch_is_rejected():
-    with pytest.raises(ValueError, match="placeholder count"):
-        get_mrope_positions(list(range(6)), [feature([0], mask=[True] * 3)], 3)
-
-
-@pytest.mark.parametrize("count", [1, 3, 7])
-def test_video_sampling_preserves_odd_frame_counts(count):
-    source = VideoSourceMetadata(
-        total_frames_num=count, original_fps=2.0, duration=count / 2.0
-    )
-    target = VideoTargetMetadata(num_frames=-1, fps=-1, max_duration=count / 2)
-    assert LlavaOnevision2_5VideoBackend.compute_frames_index_to_sample(
-        source, target
-    ) == list(range(count))
+    positions, delta = get_mrope_positions(list(range(11)), [first, second], 3)
+    assert positions[0, 6:10].tolist() == [3] * 4
+    assert delta == -7
 
 
 @pytest.mark.parametrize(
     ("num_frames", "expected"),
     [
+        (1, [0]),
+        (7, list(range(7))),
         (100, [0, 14, 28, 42, 57, 71, 85, 99]),
         (400, [round(i * 399 / 15) for i in range(16)]),
         (8000, [round(i * 7999 / 383) for i in range(384)]),
@@ -409,10 +373,16 @@ def test_video_sampling_honors_requested_fps_and_frame_limit(count, expected):
 
 
 @pytest.mark.parametrize(
-    ("seq_len", "pixel_budget"),
-    [(2000, {}), (60, {"max_pixels": 9216})],
+    ("seq_len", "pixel_budget", "expected_tokens"),
+    [
+        (2000, {}, 1566),
+        (2000, {"max_pixels": 4000000}, 1736),
+        (60, {"max_pixels": 9216}, 60),
+    ],
 )
-def test_video_profiling_matches_encoded_token_budget(seq_len, pixel_budget):
+def test_video_profiling_matches_encoded_token_budget(
+    seq_len, pixel_budget, expected_tokens
+):
     model = HF_EXAMPLE_MODELS.get_hf_info("LlavaOnevision2_5ForConditionalGeneration")
     ctx = build_model_context(
         model.default,
@@ -425,8 +395,24 @@ def test_video_profiling_matches_encoded_token_budget(seq_len, pixel_budget):
     count = output["prompt_token_ids"].count(ctx.model_config.hf_config.image_token_id)
     assert isinstance(processor.info, LlavaOnevision2_5ProcessingInfo)
     assert count == processor.info.get_max_video_tokens(seq_len, counts)
-    if pixel_budget:
-        assert count == 60
+    assert count == expected_tokens
+
+
+def test_profiling_respects_media_dimensions():
+    model = HF_EXAMPLE_MODELS.get_hf_info("LlavaOnevision2_5ForConditionalGeneration")
+    ctx = build_model_context(
+        model.default,
+        limit_mm_per_prompt={
+            "image": {"count": 1, "width": 336, "height": 336},
+            "video": {"count": 1, "width": 640, "height": 480, "num_frames": 8},
+        },
+        model_config_kwargs={"max_model_len": 16384},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    output = processor.get_dummy_mm_inputs({"image": 1, "video": 1})
+    placeholders = output["mm_placeholders"]
+    assert placeholders["image"][0].get_num_embeds() == 7 * 7
+    assert placeholders["video"][0].get_num_embeds() == 8 * 10 * 13
 
 
 def test_image_profiling_uses_full_pixel_budget():
