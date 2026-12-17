@@ -1799,12 +1799,17 @@ class Qwen3VLForConditionalGeneration(
             multimodal_config.is_multimodal_pruning_enabled()
         )
 
-    def _init_marker_embed_tokens(self, vllm_config: VllmConfig, prefix: str) -> None:
+    def _init_marker_embed_tokens(
+        self, vllm_config: VllmConfig, prefix: str, *, use_quant_config: bool = True
+    ) -> None:
         """Keep the token embedding on an encoder-only instance that prunes.
 
         Pruned video outputs include the embeddings of the timestamp and
         vision marker tokens, which `--mm-encoder-only` otherwise leaves
         unloaded with the rest of the language model.
+
+        Set `use_quant_config` to False when the full model uses an
+        unquantized token embedding table.
         """
         multimodal_config = vllm_config.model_config.get_multimodal_config()
         if not (
@@ -1817,7 +1822,7 @@ class Qwen3VLForConditionalGeneration(
         self.marker_embed_tokens = VocabParallelEmbedding(
             text_config.vocab_size,
             text_config.hidden_size,
-            quant_config=vllm_config.quant_config,
+            quant_config=vllm_config.quant_config if use_quant_config else None,
             prefix=maybe_prefix(prefix, "language_model.model.embed_tokens"),
         )
         self.hf_to_vllm_mapper = self._get_marker_embed_weights_mapper()
