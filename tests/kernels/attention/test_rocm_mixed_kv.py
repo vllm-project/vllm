@@ -47,7 +47,7 @@ def test_graph_restore_reservation_covers_single_prefill_and_decode():
         (512, 8, 32, 8),
     ):
         budget = graph_restore_workspace_bytes(
-            max_tokens, max_requests, 1024, heads, kv_heads, 128, 32
+            max_tokens, max_requests, 1024, heads, kv_heads, 128, 32, max_seq_len=8192
         )
         packed = fused_workspace_bytes(max_tokens, heads, 128, 32)
         assert packed + 4 * 1024 * kv_heads * 128 <= budget
@@ -57,6 +57,31 @@ def test_graph_restore_reservation_covers_single_prefill_and_decode():
             )
             split = fused_workspace_bytes(decodes, heads, 128, 32)
             assert restore + split + RESTORE_PLAN_BYTES <= budget
+
+
+def test_graph_restore_reservation_covers_ragged_prefill_and_decode():
+    max_tokens, max_requests, max_seq_len = 2048, 80, 8192
+    tile, heads, kv_heads, dim, splits = 1024, 16, 2, 128, 32
+    budget = graph_restore_workspace_bytes(
+        max_tokens,
+        max_requests,
+        tile,
+        heads,
+        kv_heads,
+        dim,
+        splits,
+        max_seq_len=max_seq_len,
+    )
+    resident_tile = 4 * tile * kv_heads * dim
+    for decodes in range(max_requests - 1):
+        prefill_tokens = max_tokens - decodes
+        needed = (
+            flash_restore_workspace_bytes(2, tile, prefill_tokens, heads, kv_heads, dim)
+            + fused_workspace_bytes(decodes, heads, dim, splits)
+            + restore_descriptor_bytes(2, tile, prefill_tokens, max_seq_len)
+            + resident_tile
+        )
+        assert needed <= budget
 
 
 def test_ragged_restore_descriptor_budget():

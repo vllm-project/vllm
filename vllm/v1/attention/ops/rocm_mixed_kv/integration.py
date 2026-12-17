@@ -16,6 +16,7 @@ from vllm.v1.attention.ops.rocm_mixed_kv.attention import (
     FUSED_QUERY_TILE,
     RESTORE_QUERY_TILE,
 )
+from vllm.v1.attention.ops.rocm_mixed_kv.restore import restore_descriptor_bytes
 from vllm.v1.attention.ops.rocm_mixed_kv.storage import (
     MixedKVCapacity,
     NativePagePolicy,
@@ -81,6 +82,8 @@ def graph_restore_workspace_bytes(
     kv_heads: int,
     dim: int,
     splits: int,
+    *,
+    max_seq_len: int,
 ) -> int:
     # One prefill may share a step with at most max_requests - 1 decodes.
     # Decode scratch increases up to FUSED_QUERY_TILE. Beyond it, the
@@ -96,7 +99,23 @@ def graph_restore_workspace_bytes(
     # The BF16 K/V tile remains resident in the worker workspace even on a
     # packed fallback step. The restore estimate already includes the tile.
     packed = fused_workspace_bytes(max_query_tokens, heads, dim, splits)
-    return max(restore, packed + 4 * tile * kv_heads * dim)
+    resident_tile = 4 * tile * kv_heads * dim
+    workspace = max(restore, packed + resident_tile)
+    if max_requests >= 2 and max_query_tokens >= 129:
+        # An eligible step can mix two prefill rows with leading decode rows.
+        # At least one prefill has 128 queries, and the other has at least one.
+        decodes = min(max_requests - 2, FUSED_QUERY_TILE, max_query_tokens - 129)
+        ragged = (
+            flash_restore_workspace_bytes(
+                2, tile, max_query_tokens - decodes, heads, kv_heads, dim
+            )
+            + fused_workspace_bytes(decodes, heads, dim, splits)
+            + resident_tile
+            # Bound rounded descriptor sizes separately from the scratch peak.
+            + restore_descriptor_bytes(2, tile, max_query_tokens, max_seq_len)
+        )
+        workspace = max(workspace, ragged)
+    return workspace
 
 
 def plan_mixed_kv(
@@ -181,6 +200,7 @@ def plan_mixed_kv(
                 spec.num_kv_heads,
                 dim,
                 config.attention_config.tq_max_kv_splits_for_cuda_graph,
+                max_seq_len=config.model_config.max_model_len,
             )
         workspace = max(fused_bytes, flash_bytes)
     else:

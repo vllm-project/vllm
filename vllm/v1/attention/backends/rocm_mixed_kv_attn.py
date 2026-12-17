@@ -229,6 +229,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
                     self.num_kv_heads,
                     self.head_size,
                     self.max_num_kv_splits,
+                    max_seq_len=self._max_model_len,
                 ),
             )
 
