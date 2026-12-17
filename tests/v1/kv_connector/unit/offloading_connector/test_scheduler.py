@@ -2288,6 +2288,47 @@ def test_commit_refusal_prefills_without_preparing_a_load():
 
 
 @pytest.mark.cpu_test
+def test_refused_commit_loads_the_primary_tier_hit():
+    """A commit the manager refuses, for lack of room to promote its
+    secondary-tier chunks, falls back to the primary-tier hit when no larger
+    boundary commits."""
+    scheduler = _make_partial_tail_scheduler()
+    request, req_status = _make_anchored_partial_tail_request(
+        scheduler, {}, num_tokens=46
+    )
+    resident = _resident_lookup({0: {b"h3", b"h6"}, 1: {b"h6"}})
+    secondary = _resident_lookup({0: {b"h7", b"h10"}, 1: {b"h10"}})
+
+    def lookup(key, req_context):
+        if resident(key, req_context) is LookupResult.HIT:
+            return LookupResult.HIT
+        if not req_context.load_tier_filter.allows(None, None):
+            return LookupResult.MISS
+        if secondary(key, req_context) is LookupResult.HIT:
+            return LookupResult.HIT_PENDING
+        return LookupResult.MISS
+
+    def commit_hits(keys, req_context):
+        if any(resident(key, req_context) is not LookupResult.HIT for key in keys):
+            return None
+        return dict.fromkeys(keys, CacheHitSource.HOST)
+
+    manager = scheduler.manager
+    _as_mock(manager.lookup).side_effect = lookup
+    commit = _as_mock(manager.commit_hits)
+    commit.side_effect = commit_hits
+
+    assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 28
+    calls = commit.call_args_list
+    assert len(calls) >= 3, "expected a refusal, the floor and a bisection probe"
+    refused, floor, final = calls[0], calls[1], calls[-1]
+    assert refused.args[1].load_tier_filter is TierFilter.ALL
+    assert floor.args[1].load_tier_filter == TierFilter(matchers=())
+    assert final.args[0] == floor.args[0]
+    assert set(req_status.load_sources) == set(final.args[0])
+
+
+@pytest.mark.cpu_test
 def test_committed_set_must_be_readable_before_the_hit_is_reported():
     """A committed key the walk saw pending defers the request without any
     extra lookup; the next walk that sees the set readable loads it."""
@@ -9432,8 +9473,11 @@ def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):
         kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
     )
     config.cache_config.prefix_match_unit = hash_size
+    # Simulate two ranks without launching workers or probing the local GPU count.
     config.parallel_config = ParallelConfig(
-        tensor_parallel_size=2, decode_context_parallel_size=2
+        tensor_parallel_size=2,
+        decode_context_parallel_size=2,
+        distributed_executor_backend="mp",
     )
     kv_config = _make_mamba_hybrid_kv_cache_config()
     kv_config.cache_hit_alignment_tokens = cache_hit_alignment
