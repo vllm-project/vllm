@@ -10,9 +10,6 @@ from vllm.config.speculative import (
 )
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
-from vllm.v1.worker.gpu.spec_decode.eagle.config import (
-    check_draft_lm_head_quantization,
-)
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
@@ -208,7 +205,6 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                     "DeepSeek-V4/V4.1 DSpark drafters, and as 'fp8' by the Muse "
                     "Spark DSpark drafter on ROCm"
                 )
-            check_draft_lm_head_quantization(spec)
 
         assert spec.target_model_config is not None
         _validate_qwen3_omni_dspark(

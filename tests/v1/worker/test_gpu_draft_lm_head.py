@@ -235,3 +235,27 @@ def test_layerwise_reload_of_drafter_keeps_copy(
     assert after.keys() == before.keys()
     for name, tensor in before.items():
         assert torch.equal(after[name], tensor), name
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("quantization", "min_top1"),
+    [
+        ("fp8_per_channel", 0.9),
+        pytest.param("nvfp4_weight_only", 0.75, marks=requires_nvfp4),
+    ],
+)
+def test_quantized_draft_head_with_fp32_target_head(
+    default_vllm_config, dist_init, monkeypatch, quantization, min_top1
+):
+    """With an fp32 target head (`head_dtype=float32`), the drafter's quantized
+    copy runs its own kernel and returns fp32 logits like the target head."""
+    head = _target_head(monkeypatch)
+    logits_processor = LogitsProcessor(VOCAB)
+    logits_processor.head_dtype = torch.float32
+
+    hidden = torch.randn(2048, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    ref = logits_processor(head, hidden)
+    out = logits_processor(_copy(head, quantization), hidden)
+    assert ref.dtype == out.dtype == torch.float32
+    assert (out.argmax(-1) == ref.argmax(-1)).float().mean().item() > min_top1
