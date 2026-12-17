@@ -528,6 +528,7 @@ _POSSIBLE_FP8_KERNELS: dict[PlatformEnum, list[type[Fp8LinearKernel]]] = {
         XPUW8A16Fp8LinearKernel,
         XPUW8A8Fp8LinearKernel,
         PerTensorTorchFp8LinearKernel,
+        RowWiseTorchFp8LinearKernel,
         ChannelWiseTorchFp8LinearKernel,
     ],
 }
