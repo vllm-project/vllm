@@ -13,6 +13,27 @@ const SHA256_NONE_HASH: &str = "066b1e8987e027138e98701c46128929378935f9b6cd1549
 const SHA256_CBOR_NONE_HASH: &str =
     "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0";
 
+fn hasher(hash_algo: &str, block_size: u64, lookahead: u64) -> PromptBlockHasher {
+    let none_hash = match hash_algo {
+        "sha256" => SHA256_NONE_HASH,
+        _ => SHA256_CBOR_NONE_HASH,
+    };
+    PromptBlockHasher::new(&PrefixHashConfig {
+        hash_algo: hash_algo.to_string(),
+        hash_block_size: block_size,
+        none_hash: BlockHash(hex::decode(none_hash).unwrap()),
+        num_lookahead_tokens: lookahead,
+    })
+    .unwrap()
+}
+
+fn request(prompt_token_ids: Vec<u32>) -> EngineCoreRequest {
+    EngineCoreRequest {
+        prompt_token_ids: Some(prompt_token_ids.into()),
+        ..EngineCoreRequest::default()
+    }
+}
+
 fn lora_request(lora_name: &str, lora_path: &str) -> LoraRequest {
     LoraRequest {
         lora_name: lora_name.to_string(),
@@ -64,21 +85,12 @@ fn prompt_block_hashes_match_python_engine() {
     assert_eq!(vectors.none_hashes["sha256_cbor"], SHA256_CBOR_NONE_HASH);
     assert!(!vectors.cases.is_empty());
     for case in vectors.cases {
-        let lora = case.lora.map(|lora| lora_request(&lora.name, &lora.path));
-        let hasher = PromptBlockHasher::new(&PrefixHashConfig {
-            none_hash: BlockHash(hex::decode(&vectors.none_hashes[&case.hash_algo]).unwrap()),
-            hash_algo: case.hash_algo.clone(),
-            hash_block_size: case.block_size,
-            num_lookahead_tokens: case.num_lookahead_tokens,
-        })
-        .unwrap();
         let request = EngineCoreRequest {
-            prompt_token_ids: Some(case.prompt_token_ids.into()),
+            lora_request: case.lora.map(|lora| lora_request(&lora.name, &lora.path)),
             cache_salt: case.cache_salt,
-            lora_request: lora,
-            ..EngineCoreRequest::default()
+            ..request(case.prompt_token_ids)
         };
-        let hashes = hasher
+        let hashes = hasher(&case.hash_algo, case.block_size, case.num_lookahead_tokens)
             .hash(request.to_hash_request().unwrap())
             .unwrap_or_else(|| panic!("{} {}: not hashed", case.hash_algo, case.name));
         let hashes: Vec<_> = hashes.iter().map(|hash| hex::encode(&hash.0)).collect();
@@ -94,8 +106,7 @@ fn prompt_block_hashes_match_python_engine() {
 fn mixed_prompt_is_left_to_the_engine() {
     let mixed = EngineCoreRequest {
         prompt_is_token_ids: Some(vec![true; 4]),
-        prompt_token_ids: Some(vec![1, 2, 3, 4].into()),
-        ..EngineCoreRequest::default()
+        ..request(vec![1, 2, 3, 4])
     };
     assert!(mixed.to_hash_request().is_none());
 }

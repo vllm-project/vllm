@@ -60,9 +60,100 @@ pub struct HashRequest<'a> {
     pub lora: Option<LoraKey<'a>>,
 }
 
-/// Python's C pickler starts a new frame once one reaches 64 KiB, which this
-/// encoder doesn't reproduce, so longer keys are left to the engine.
-const PICKLE_FRAME_SIZE_TARGET: usize = 64 * 1024;
+/// Computes the hashes of a prompt's full blocks the way the engine would.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptBlockHasher {
+    encoding: KeyEncoding,
+    block_size: usize,
+    none_hash: Vec<u8>,
+    num_lookahead_tokens: usize,
+}
+
+impl PromptBlockHasher {
+    /// Return a hasher for the engine's config, or `None` when this frontend
+    /// can't reproduce its hashes, in which case the engine hashes prompts.
+    pub fn new(config: &PrefixHashConfig) -> Option<Self> {
+        // TODO: support `xxhash` and `xxhash_cbor` (XXH3-128 over the same
+        // encodings).
+        let encoding = match config.hash_algo.as_str() {
+            "sha256" => KeyEncoding::Pickle,
+            "sha256_cbor" => KeyEncoding::Cbor,
+            _ => return None,
+        };
+        let block_size = usize::try_from(config.hash_block_size).ok()?;
+        let num_lookahead_tokens = usize::try_from(config.num_lookahead_tokens).ok()?;
+        let none_hash = config.none_hash.0.clone();
+        // Both encodings below write the parent hash with a 1-byte length.
+        let supported = block_size > 0 && none_hash.len() < 256;
+        supported.then_some(Self {
+            encoding,
+            block_size,
+            none_hash,
+            num_lookahead_tokens,
+        })
+    }
+
+    /// Hash full blocks with their lookahead tokens, or return `None` if
+    /// this frontend cannot encode the prompt's extra keys exactly.
+    pub fn hash(&self, request: HashRequest<'_>) -> Option<Vec<BlockHash>> {
+        let lora = request.lora;
+        // Python adds no cache-salt key for an empty salt.
+        let cache_salt = request.cache_salt.filter(|salt| !salt.is_empty());
+        let strings = (lora.into_iter()).flat_map(|lora| [lora.name, lora.path]).chain(cache_salt);
+        if self.encoding == KeyEncoding::Pickle && may_share_pickled_objects(strings) {
+            return None;
+        }
+        let keys = RequestExtraKeys {
+            lora: lora.map(|lora| {
+                ExtraKey::Tuple(vec![
+                    ExtraKey::Str("lora"),
+                    ExtraKey::Str(lora.name),
+                    ExtraKey::Str(lora.path),
+                ])
+            }),
+            cache_salt,
+        };
+        self.hash_blocks(&request.token_ids, &keys)
+    }
+
+    /// Hash each full block of `token_ids` whose lookahead tokens are also in
+    /// the prompt, chained from the engine's `NONE_HASH`. Returns `None` for a
+    /// key this frontend can't encode exactly.
+    fn hash_blocks(
+        &self,
+        token_ids: &[u32],
+        keys: &RequestExtraKeys<'_>,
+    ) -> Option<Vec<BlockHash>> {
+        let lookahead = self.num_lookahead_tokens;
+        let num_blocks = token_ids.len().saturating_sub(lookahead) / self.block_size;
+        let mut key = Vec::new();
+        let mut parent = self.none_hash.clone();
+        (0..num_blocks)
+            .map(|index| {
+                let start = index * self.block_size;
+                let end = start + self.block_size;
+                let mut extra_keys = keys.for_block(start);
+                // With lookahead, a block's extra keys become `(E, *tokens)`
+                // with the lookahead tokens after it.
+                if lookahead > 0 {
+                    let tokens = token_ids[end..end + lookahead].iter().map(|&t| ExtraKey::Int(t));
+                    extra_keys = ExtraKey::Tuple([extra_keys].into_iter().chain(tokens).collect());
+                }
+                key.clear();
+                match self.encoding {
+                    KeyEncoding::Pickle => {
+                        encode_pickle_key(&mut key, &parent, &token_ids[start..end], &extra_keys)?
+                    }
+                    KeyEncoding::Cbor => {
+                        encode_cbor_key(&mut key, &parent, &token_ids[start..end], &extra_keys)
+                    }
+                }
+                parent = Sha256::digest(&key).to_vec();
+                Some(BlockHash(parent.clone()))
+            })
+            .collect()
+    }
+}
 
 /// How the engine serializes `(parent_hash, tuple(block_tokens), extra_keys)`
 /// before hashing it with SHA-256.
@@ -110,104 +201,9 @@ impl<'a> RequestExtraKeys<'a> {
     }
 }
 
-/// Computes the hashes of a prompt's full blocks the way the engine would.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PromptBlockHasher {
-    encoding: KeyEncoding,
-    block_size: usize,
-    none_hash: Vec<u8>,
-    num_lookahead_tokens: usize,
-}
-
-impl PromptBlockHasher {
-    /// Return a hasher for the engine's config, or `None` when this frontend
-    /// can't reproduce its hashes, in which case the engine hashes prompts.
-    pub fn new(config: &PrefixHashConfig) -> Option<Self> {
-        // TODO: support `xxhash` and `xxhash_cbor` (XXH3-128 over the same
-        // encodings).
-        let encoding = match config.hash_algo.as_str() {
-            "sha256" => KeyEncoding::Pickle,
-            "sha256_cbor" => KeyEncoding::Cbor,
-            _ => return None,
-        };
-        let block_size = usize::try_from(config.hash_block_size).ok()?;
-        let num_lookahead_tokens = usize::try_from(config.num_lookahead_tokens).ok()?;
-        let none_hash = config.none_hash.0.clone();
-        // Both encodings below write the parent hash with a 1-byte length.
-        let supported = block_size > 0 && none_hash.len() < 256;
-        supported.then_some(Self {
-            encoding,
-            block_size,
-            none_hash,
-            num_lookahead_tokens,
-        })
-    }
-
-    /// Hash full blocks with their lookahead tokens, or return `None` if
-    /// this frontend cannot encode the prompt's extra keys exactly.
-    pub fn hash(&self, request: HashRequest<'_>) -> Option<Vec<BlockHash>> {
-        let HashRequest {
-            token_ids,
-            cache_salt,
-            lora,
-        } = request;
-        // Python adds no cache-salt key for an empty salt.
-        let cache_salt = cache_salt.filter(|salt| !salt.is_empty());
-        let strings = (lora.into_iter()).flat_map(|key| [key.name, key.path]).chain(cache_salt);
-        if self.encoding == KeyEncoding::Pickle && may_share_pickled_objects(strings) {
-            return None;
-        }
-        let keys = RequestExtraKeys {
-            lora: lora.map(|LoraKey { name, path }| {
-                ExtraKey::Tuple(vec![
-                    ExtraKey::Str("lora"),
-                    ExtraKey::Str(name),
-                    ExtraKey::Str(path),
-                ])
-            }),
-            cache_salt,
-        };
-        self.hash_blocks(&token_ids, &keys)
-    }
-
-    /// Hash each full block of `token_ids` whose lookahead tokens are also in
-    /// the prompt, chained from the engine's `NONE_HASH`. Returns `None` for a
-    /// key this frontend can't encode exactly.
-    fn hash_blocks(
-        &self,
-        token_ids: &[u32],
-        keys: &RequestExtraKeys<'_>,
-    ) -> Option<Vec<BlockHash>> {
-        let lookahead = self.num_lookahead_tokens;
-        let num_blocks = token_ids.len().saturating_sub(lookahead) / self.block_size;
-        let mut key = Vec::new();
-        let mut parent = self.none_hash.clone();
-        (0..num_blocks)
-            .map(|index| {
-                let start = index * self.block_size;
-                let end = start + self.block_size;
-                let mut extra_keys = keys.for_block(start);
-                // With lookahead, a block's extra keys become `(E, *tokens)`
-                // with the lookahead tokens after it.
-                if lookahead > 0 {
-                    let tokens = token_ids[end..end + lookahead].iter().map(|&t| ExtraKey::Int(t));
-                    extra_keys = ExtraKey::Tuple([extra_keys].into_iter().chain(tokens).collect());
-                }
-                key.clear();
-                match self.encoding {
-                    KeyEncoding::Pickle => {
-                        encode_pickle_key(&mut key, &parent, &token_ids[start..end], &extra_keys)?
-                    }
-                    KeyEncoding::Cbor => {
-                        encode_cbor_key(&mut key, &parent, &token_ids[start..end], &extra_keys)
-                    }
-                }
-                parent = Sha256::digest(&key).to_vec();
-                Some(BlockHash(parent.clone()))
-            })
-            .collect()
-    }
-}
+/// Python's C pickler starts a new frame once one reaches 64 KiB, which this
+/// encoder doesn't reproduce, so longer keys are left to the engine.
+const PICKLE_FRAME_SIZE_TARGET: usize = 64 * 1024;
 
 /// Whether pickle may write one of these strings as a reference to an
 /// identical object earlier in the key instead of writing it again: pickle's
@@ -385,14 +381,6 @@ fn write_cbor_head(out: &mut Vec<u8>, major: u8, value: u64) {
 mod tests {
     use super::*;
 
-    fn request(ids: &[u32]) -> HashRequest<'_> {
-        HashRequest {
-            token_ids: ids.into(),
-            cache_salt: None,
-            lora: None,
-        }
-    }
-
     fn hasher(hash_algo: &str, block_size: u64, lookahead: u64) -> PromptBlockHasher {
         PromptBlockHasher::new(&PrefixHashConfig {
             hash_algo: hash_algo.to_string(),
@@ -401,6 +389,14 @@ mod tests {
             num_lookahead_tokens: lookahead,
         })
         .unwrap()
+    }
+
+    fn request(ids: &[u32]) -> HashRequest<'_> {
+        HashRequest {
+            token_ids: ids.into(),
+            cache_salt: None,
+            lora: None,
+        }
     }
 
     #[test]
@@ -448,13 +444,11 @@ mod tests {
         let pickle = hasher("sha256", 2, 0);
         let ids = [1, 2, 3, 4];
         // Python adds no cache-salt key for an empty salt.
-        assert_eq!(
-            pickle.hash(HashRequest {
-                cache_salt: Some(""),
-                ..request(&ids)
-            }),
-            pickle.hash(request(&ids))
-        );
+        let empty_salt = HashRequest {
+            cache_salt: Some(""),
+            ..request(&ids)
+        };
+        assert_eq!(pickle.hash(empty_salt), pickle.hash(request(&ids)));
         // Pickle might write these strings as references to an earlier object:
         // repeated shared strings, or one that could be a key literal.
         let lora = |name, path, cache_salt| HashRequest {
