@@ -738,13 +738,34 @@ class DynamicVideoBackend(VideoBackend):
         original_fps = source.original_fps
         max_duration = target.max_duration
         fps = target.fps
-        max_frame_idx = source.total_frames_num - 1
+        max_frame_idx = total_frames_num - 1
+
+        if total_frames_num <= 0:
+            raise ValueError("video has no decodable frames")
+        if not math.isfinite(original_fps) or original_fps <= 0:
+            raise ValueError("video has an unknown frame rate")
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("video has an unknown duration")
+        if not math.isfinite(fps):
+            raise ValueError(f"fps must be a finite number, got {fps}")
+        if fps <= 0:
+            raise ValueError(f"fps must be positive, got {fps}")
+        if not math.isfinite(max_duration):
+            raise ValueError(
+                f"max_duration must be a finite number, got {max_duration}"
+            )
+        if max_duration <= 0:
+            raise ValueError(f"max_duration must be positive, got {max_duration}")
 
         # Refer to:
         # https://github.com/huggingface/transformers/blob/v4.55.4/src/transformers/models/glm4v/video_processing_glm4v.py#L103-L140
         frame_indices_list: list[int]
         if duration <= max_duration:
             n = int(math.floor(duration * fps))
+            if n == 0:
+                raise ValueError(
+                    f"video is shorter than one frame interval at {fps} fps"
+                )
             frame_indices_list = sorted(
                 {
                     min(max_frame_idx, int(math.ceil(i * original_fps / fps)))
@@ -753,6 +774,10 @@ class DynamicVideoBackend(VideoBackend):
             )
         else:
             num_samples = int(max_duration * fps)
+            if num_samples == 0:
+                raise ValueError(
+                    f"max_duration is shorter than one frame interval at {fps} fps"
+                )
             if num_samples >= total_frames_num:
                 frame_indices_list = list(range(total_frames_num))
             else:
@@ -1520,8 +1545,12 @@ class ClefOmniVideoBackend(VideoBackend):
         target: VideoTargetMetadata,
         **kwargs,
     ) -> list[int]:
-        if source.original_fps <= 0:
+        if not math.isfinite(source.original_fps) or source.original_fps <= 0:
             raise ValueError("video has an unknown frame rate")
+        if not math.isfinite(target.fps):
+            raise ValueError(f"fps must be a finite number, got {target.fps}")
+        if target.fps <= 0:
+            raise ValueError(f"fps must be positive, got {target.fps}")
         step = source.original_fps / target.fps
         indices = []
         k = 0
