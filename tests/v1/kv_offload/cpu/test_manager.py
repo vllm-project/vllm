@@ -387,6 +387,58 @@ def test_drain_store_does_not_evict_the_requests_own_prefix():
     assert manager.lookup(to_key(1), ctx) is LookupResult.MISS
 
 
+def test_drain_store_does_not_evict_the_requests_reused_prefix():
+    """A drained request's prefix may be chunks it loaded from the cache as
+    well as chunks it stored. The drain keeps both, but not another request's
+    reused chunk, and retries what does not fit."""
+    manager = make_cpu_manager(num_chunks=5, cache_policy="lru")
+    for req_id, stored in (("writer", [1, 2]), ("other", [9])):
+        writer = make_req_context(req_id)
+        manager.prepare_store(to_keys(stored), writer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store(to_keys(stored), writer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.on_request_finished(writer)
+    # A live request reuses chunk 9; that does not protect it from this drain.
+    reader = make_req_context("reader")
+    manager.prepare_load(to_keys([9]), reader)
+    manager.complete_load(to_keys([9]), reader)
+
+    # The request reuses chunks 1 and 2, then stores chunk 3 itself.
+    ctx = make_req_context("drain")
+    manager.prepare_load(to_keys([1, 2]), ctx)
+    manager.complete_load(to_keys([1, 2]), ctx)
+    manager.prepare_store(to_keys([3]), ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(to_keys([3]), ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    # One chunk is free and four are evictable, but only chunk 9 is not the
+    # request's prefix, so two of the three offered chunks fit.
+    output = manager.prepare_store(
+        to_keys([4, 5, 6]), ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+    )
+    assert output is not None
+    assert output.keys_to_store == to_keys([4, 5])
+    assert output.keys_to_retry == to_keys([6])
+    assert output.evicted_keys == to_keys([9])
+    manager.complete_store(to_keys([4, 5]), ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    # Nothing is free and every evictable chunk is the request's prefix.
+    output = manager.prepare_store(
+        to_keys([6]), ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+    )
+    assert output is not None
+    assert output.keys_to_store == []
+    assert output.keys_to_retry == to_keys([6])
+    assert output.evicted_keys == []
+    for key in to_keys([1, 2, 3, 4, 5]):
+        assert manager.lookup(key, ctx) is LookupResult.HIT
+
+    # Outside a drain the same store may evict the reused prefix.
+    output = manager.prepare_store(to_keys([6]), ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert output is not None
+    assert output.keys_to_store == to_keys([6])
+    assert output.evicted_keys == to_keys([2])
+    assert manager.lookup(to_key(2), ctx) is LookupResult.MISS
+
+
 def test_commit_hits_refuses_a_missing_key_and_reports_host():
     """The CPU manager reserves nothing: it refuses a set with a missing key
     and reports every committed key as a host hit."""
