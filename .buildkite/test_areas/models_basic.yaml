@@ -777,6 +777,7 @@ steps:
       tests/models/test_dory.py
       tests/models/test_dory2.py::test_loop_table_reload_preserves_captured_storage
       tests/models/test_dory2.py::test_gdp_loop_caches_share_layout_and_checkpoint_alignment
+      tests/models/test_dory2.py::test_fold_loop_conditioning_matches_conditioned_sublayer
       tests/transformers_utils/test_dory2_config.py
       tests/models/test_alice_ai.py
       tests/models/test_alice_ai_config.py

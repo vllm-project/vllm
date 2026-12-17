@@ -299,7 +299,11 @@ class Dory2Attention(nn.Module):
         )
         self.per_loop_kv = config.recurrent_kv_cache_mode == "per_loop"
         stash = None
-        if not self.per_loop_kv and len(cache_prefixes) > 1:
+        if (
+            not config.fold_loop_conditioning
+            and not self.per_loop_kv
+            and len(cache_prefixes) > 1
+        ):
             stash = torch.zeros(
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 2 * self.kv_size,
@@ -321,16 +325,23 @@ class Dory2Attention(nn.Module):
             ]
         )
 
-    def forward(self, hidden_states, loop_idx=0, active=None):
-        qkv, _ = self.qkv_proj(hidden_states)
+    def forward(self, hidden_states, loop_idx=0, active=None, folded=None):
+        if folded is None:
+            qkv, _ = self.qkv_proj(hidden_states)
+        else:
+            qkv = F.linear(hidden_states, folded.w_in, folded.b_in)
         q, kv = qkv.split([self.q_size, 2 * self.kv_size], dim=-1)
-        if self.stash is not None:
+        # Folded conditioning: every token runs every loop, so nothing is stashed.
+        if self.stash is not None and folded is None:
             stash = self.stash[: kv.shape[0]]
             kv = torch.where(active.unsqueeze(-1), kv, stash)
             stash.copy_(kv)
         k, v = kv.split(self.kv_size, dim=-1)
         # Each loop overwrites this step's KV; earlier steps retain last-loop KV.
-        output, _ = self.o_proj(self.attn[loop_idx if self.per_loop_kv else 0](q, k, v))
+        attended = self.attn[loop_idx if self.per_loop_kv else 0](q, k, v)
+        if folded is not None:
+            return F.linear(attended, folded.w_out)
+        output, _ = self.o_proj(attended)
         return output
 
 
@@ -488,6 +499,85 @@ class Dory2StateUpdate(nn.Module):
         return state + beta * (new_state - state)
 
 
+def dense_weight(module: nn.Module) -> torch.Tensor:
+    """Dense `[out, in]` matrix of a linear module, as its kernel computes it.
+
+    A packed matrix (`per_tensor_quantization`) is decoded by sending an identity
+    matrix through its own kernel. A projection that the loader split into
+    separately packed parts is the row-wise concatenation of its parts."""
+    if isinstance(module, SplitProjection):
+        parts = [dense_weight(part) for part in module.parts.values()]
+        return torch.cat(parts, dim=0)
+    quant_method = getattr(module, "quant_method", None)
+    if isinstance(quant_method, Dory2PackedMethod):
+        _, k = quant_method.shape
+        eye = torch.eye(k, dtype=torch.bfloat16, device=module.weight.device)
+        return quant_method.apply(module, eye, None).t().contiguous()
+    return module.weight
+
+
+def fold_loop_conditioning(
+    w_in: torch.Tensor,
+    w_out: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    gate: torch.Tensor,
+    adapter_gate: torch.Tensor | None = None,
+    up: torch.Tensor | None = None,
+    down: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fold one loop's conditioning of a sublayer into its first and last matrix.
+
+    A conditioned sublayer computes `gate * W_out core(W_in y)` with
+    `y = (I + up diag(adapter_gate) down) (scale * x + shift)`. For fixed
+    conditioning vectors this equals `W_out' core(W_in' x + b_in')` with
+
+        W_in'  = W_in (I + up diag(adapter_gate) down) diag(scale)
+        b_in'  = W_in (I + up diag(adapter_gate) down) shift
+        W_out' = diag(gate) W_out
+
+    Returns `(W_in', b_in', W_out')`, computed in float32 or wider.
+    """
+    dtype = torch.promote_types(w_in.dtype, torch.float32)
+    mixed = w_in.to(dtype)
+    if adapter_gate is not None and up is not None and down is not None:
+        adapter = (mixed @ up.to(dtype)) * adapter_gate.to(dtype)
+        mixed = mixed + adapter @ down.to(dtype)
+    return (
+        mixed * scale.to(dtype),
+        mixed @ shift.to(dtype),
+        gate.to(dtype).unsqueeze(-1) * w_out.to(dtype),
+    )
+
+
+class Dory2FoldedMatrices(nn.Module):
+    """First and last matrix of one conditioned sublayer with the conditioning of one
+    loop table row folded in (`fold_loop_conditioning`). The matrices are buffers
+    updated in place, so compiled stages and CUDA graphs keep valid storage. They
+    are stored in the model dtype also when the checkpoint packs the layer's
+    matrices (`per_tensor_quantization`): the fold starts from the decoded
+    matrices, and the packed originals stay loaded."""
+
+    def __init__(self, layer: "Dory2DecoderLayer", row: int) -> None:
+        super().__init__()
+        self.row = row
+        w_in, w_out = layer.fold_weights()
+        self.register_buffer("w_in", torch.zeros_like(w_in), persistent=False)
+        self.register_buffer("b_in", w_in.new_zeros(w_in.shape[0]), persistent=False)
+        self.register_buffer("w_out", torch.zeros_like(w_out), persistent=False)
+
+    @torch.no_grad()
+    def update(self, cond, w_in, w_out, up, down) -> None:
+        scale, shift, gate, adapter_gate = cond.table[self.row].split(
+            [cond.hidden_size] * 3 + [cond.adapter_rank], dim=-1
+        )
+        folded = fold_loop_conditioning(
+            w_in, w_out, scale, shift, gate, adapter_gate, up, down
+        )
+        for buffer, value in zip((self.w_in, self.b_in, self.w_out), folded):
+            buffer.copy_(value)
+
+
 class Dory2DecoderLayer(nn.Module):
     def __init__(self, config, vllm_config, prefix, layer_idx):
         super().__init__()
@@ -526,9 +616,31 @@ class Dory2DecoderLayer(nn.Module):
             else None
         )
 
-    def forward(self, hidden_states, loop_idx=0, cond_idx=0, active=None):
+    def fold_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """The mixer's first and last matrix (both without bias), dense. Packed
+        matrices are decoded, so call this after the weights are processed."""
+        if self.layer_type == "mlp":
+            first, last = self.mixer.up_proj, self.mixer.down_proj
+        elif self.layer_type == "full_attention":
+            first, last = self.mixer.qkv_proj, self.mixer.o_proj
+        else:
+            first, last = self.mixer.in_proj, self.mixer.out_proj
+        return dense_weight(first), dense_weight(last)
+
+    def forward(self, hidden_states, loop_idx=0, cond_idx=0, active=None, folded=None):
         residual = hidden_states
         hidden_states = self.norm(hidden_states)
+        if folded is not None:
+            # The loop's conditioning is inside `folded`: no table row, adapter or
+            # gate.
+            if self.layer_type == "full_attention":
+                return residual + self.mixer(hidden_states, loop_idx, folded=folded)
+            hidden_states = F.linear(hidden_states, folded.w_in, folded.b_in)
+            if self.layer_type == "mlp":
+                hidden_states = self.mixer.act_fn(hidden_states)
+            else:
+                hidden_states = self.mixer.forward_projected(hidden_states, loop_idx)
+            return residual + F.linear(hidden_states, folded.w_out)
         if self.loop_conditioning is not None:
             hidden_states, gate = self.loop_conditioning(hidden_states, cond_idx)
         if self.layer_type == "mlp":
@@ -564,6 +676,14 @@ def loop_table_row(num_loops, step):
     return (num_loops - 1) * (num_loops + 2) // 2 + step
 
 
+def _folded_matrices(model, layers, row):
+    """One `Dory2FoldedMatrices` per layer for a fixed loop table row, or None when
+    the loop conditioning is not folded."""
+    if not model.config.fold_loop_conditioning:
+        return None
+    return nn.ModuleList(Dory2FoldedMatrices(layer, row) for layer in layers)
+
+
 @support_torch_compile
 class Dory2InputBlock(nn.Module):
     def __init__(self, *, vllm_config, prefix, model):
@@ -594,10 +714,25 @@ class Dory2Loop(nn.Module):
         ]
         self.loop_seam = model.loop_seam
         self.state_update = model.state_update
+        # Folded conditioning: every request runs `n_recurrent_loops` loops, so
+        # this loop always uses one table row.
+        self.fold_row = loop_table_row(config.n_recurrent_loops, loop)
+        self.folded = _folded_matrices(model, self.layers, self.fold_row)
 
     def forward(
         self, state: torch.Tensor, input_h: torch.Tensor, loop_counts: torch.Tensor
     ) -> torch.Tensor:
+        if self.folded is not None:
+            loop_input = state + input_h
+            h = (
+                self.loop_seam.entry(loop_input, input_h, self.fold_row)
+                if self.loop
+                else loop_input
+            )
+            for layer, folded in zip(self.layers, self.folded):
+                h = layer(h, self.loop, folded=folded)
+            new_state = self.state_update(state, h, loop_input)
+            return self.loop_seam.exit(state, new_state, self.fold_row)
         rows = loop_table_row(
             loop_counts.long(), loop_counts.clamp(max=self.loop + 1) - 1
         )
@@ -618,8 +753,16 @@ class Dory2OutputBlock(nn.Module):
         config = model.config
         self.layers = model.layers[config.n_input_layers + config.n_recurrent_layers :]
         self.norm = model.norm_f
+        self.fold_row = loop_table_row(
+            config.n_recurrent_loops, config.n_recurrent_loops
+        )
+        self.folded = _folded_matrices(model, self.layers, self.fold_row)
 
     def forward(self, state: torch.Tensor, loop_counts: torch.Tensor) -> torch.Tensor:
+        if self.folded is not None:
+            for layer, folded in zip(self.layers, self.folded):
+                state = layer(state, folded=folded)
+            return self.norm(state)
         rows = loop_table_row(loop_counts.long(), loop_counts)
         for layer in self.layers:
             state = layer(state, cond_idx=rows)
@@ -699,6 +842,25 @@ class Dory2Model(nn.Module):
             if layer.loop_conditioning is not None:
                 layer.loop_conditioning.update(conds)
         self.loop_seam.update(conds, steps)
+        if config.fold_loop_conditioning:
+            for stages in (self.stages.loops, (self.stages.output_block,)):
+                for i, layer in enumerate(stages[0].layers):
+                    cond = layer.loop_conditioning
+                    assert cond is not None
+                    # Decode shared weights once for all of this layer's loop copies.
+                    w_in, w_out = layer.fold_weights()
+                    up = (
+                        dense_weight(cond.up_proj) if cond.up_proj is not None else None
+                    )
+                    down = (
+                        dense_weight(cond.down_proj)
+                        if cond.down_proj is not None
+                        else None
+                    )
+                    for stage in stages:
+                        assert stage.folded is not None
+                        stage.folded[i].update(cond, w_in, w_out, up, down)
+                    del w_in, w_out, up, down
 
     def forward(self, input_ids, positions, inputs_embeds, loop_counts, num_loops):
         num_tokens = positions.shape[-1]
@@ -807,6 +969,11 @@ class Dory2ForCausalLM(nn.Module, HasInnerState, IsHybrid):
             )
         if vllm_config.speculative_config is not None:
             raise ValueError("Dory2.0 currently supports plain decoding only")
+        if (
+            config.fold_loop_conditioning
+            and vllm_config.parallel_config.tensor_parallel_size != 1
+        ):
+            raise ValueError("Dory2.0 fold_loop_conditioning requires TP=1")
         self.model = Dory2Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -904,5 +1071,4 @@ class Dory2ForCausalLM(nn.Module, HasInnerState, IsHybrid):
             param = params[name]
             getattr(param, "weight_loader", default_weight_loader)(param, weight)
             loaded.add(name)
-        self.model.build_loop_tables()
         return loaded
