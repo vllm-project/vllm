@@ -887,7 +887,6 @@ steps:
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/kernels/linear/
       - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
-      - vllm/models/ergo/amd/fused_ep.py
       - tests/kernels/moe/test_rocm_aiter_moe.py
       - tests/kernels/moe/test_block_fp8.py
       - tests/kernels/quant_utils.py

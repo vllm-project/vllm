@@ -806,6 +806,27 @@ presets:
 
       Load balance: `--data-parallel-multi-port-external-lb` starts one API server per DP rank, on :8100 and :8101, and vllm-router >= 0.1.17 `--policy sticky_least_loaded` on :8000 fronts both: a session's first request (keyed by `X-Session-ID`) goes to the DP rank with the fewest active sessions and its later turns stay there, so they reuse that rank's prefix cache. Send a session key on every request, as in `gb300_dep2_tp4`.
 
+  mi350x_dep8_mxfp8:
+    label: "DP8, EP8, MXFP8 fused decode"
+    hardware: mi350x
+    strategy: single_node_dep
+    variants: [mxfp4_rocm]
+    description: "Opt into fused decode on eight MI350X GPUs. Requires a ROCm build with Ergo fused EP support."
+    source: { label: "vLLM #71956", href: "https://github.com/vllm-project/vllm/pull/71956" }
+    env: { VLLM_USE_RUST_FRONTEND: "0" }
+    select:
+      frontend: python
+      features: { spec_decoding: false }
+    args:
+      - "--tensor-parallel-size"
+      - "1"
+      - "--all2all-backend"
+      - "allgather_reducescatter"
+      - "--max-num-seqs"
+      - "64"
+      - "--quantization-config.moe.activation"
+      - "mxfp8"
+
   mi355x_agentx:
     label: "AgentX TP8, EP8, amd_kernels + mono"
     hardware: mi355x
@@ -924,7 +945,7 @@ notes:
       accuracy. With this option, startup fails if the configuration does not
       support fused EP or the `ergo_fused_ep8` route is disabled or unavailable.
       Prefill and steps outside these graphs still use staged BF16 AITER.
-      Omit the option to use BF16 for all expert activations.
+      Omit the option to keep DP8+EP8 on staged BF16.
   - title: "DSpark on MI350X and MI355X"
     when:
       hardware: [mi350x, mi355x]
