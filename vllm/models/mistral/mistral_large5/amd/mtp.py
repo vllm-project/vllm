@@ -11,6 +11,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import ir
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -177,7 +178,15 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
 
         shortcut_in = residual if self.has_shortcut else None
         attn_out = self.self_attn(normed_attn)
-        normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
+        if shortcut_in is None:
+            normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
+        else:
+            # The latent shortcut consumes the pre-attention residual. The
+            # normal RMSNorm call donates its residual to the fused add op.
+            norm = self.post_attention_layernorm
+            normed_ffn, residual = ir.ops.fused_add_rms_norm(
+                attn_out, residual, norm.weight.data, norm.variance_epsilon
+            )
 
         if isinstance(self.mlp, MistralLatentMoE):
             if self.has_shortcut:
