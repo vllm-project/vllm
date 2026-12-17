@@ -22,3 +22,6 @@ docker manifest push ${REPO}:nightly-"$BUILDKITE_COMMIT"
 
 # mirror the mutable tag to the vllm/vllm alias (registry-side copy of a manifest list, digest kept)
 docker buildx imagetools create -t vllm/vllm:nightly-xpu ${REPO}:nightly
+
+timeout -k 30s 20m .buildkite/scripts/mirror-to-hf.sh "$REPO" nightly ||
+  echo "WARNING: Hugging Face mirror failed for XPU nightly, continuing"
