@@ -693,6 +693,12 @@ def triton_turboquant_decode_attention(
     if grouped_k4v4:
         from vllm.v1.attention.ops.rocm_mixed_kv.grouped_decode import grouped_stage1
 
+        late_native_query = False
+        if NUM_KV_SPLITS == 16 and kv_group_size == 8 and current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx1201
+
+            late_native_query = on_gfx1201()
+
         assert (
             D == 128
             and block_size == 16
@@ -716,6 +722,7 @@ def triton_turboquant_decode_attention(
             BLOCK_KV=16,
             HAS_NATIVE=native_kv is not None,
             HAS_TABLE_ROWS=block_table_rows is not None,
+            LATE_NATIVE_QUERY=late_native_query,
             num_warps=1,
             num_stages=1,
         )

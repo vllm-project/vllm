@@ -49,6 +49,7 @@ def grouped_stage1(
     HAS_NATIVE: tl.constexpr,
     HAS_TABLE_ROWS: tl.constexpr,
     BLOCK_HEADS: tl.constexpr = 16,
+    LATE_NATIVE_QUERY: tl.constexpr = False,
 ):
     batch = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -67,14 +68,11 @@ def grouped_stage1(
         q_mask[:, None],
         0,
     ).to(tl.bfloat16)
-    if HAS_NATIVE:
-        nq = tl.load(
-            NativeQ
-            + ((batch * NUM_KV_HEADS * KV_GROUP_SIZE + q_head[:, None]) * HEAD_DIM)
-            + dim[None, :],
-            q_mask[:, None],
-            0,
-        ).to(tl.bfloat16)
+    native_q_offset = (
+        batch * NUM_KV_HEADS * KV_GROUP_SIZE + q_head[:, None]
+    ) * HEAD_DIM + dim[None, :]
+    if HAS_NATIVE and not LATE_NATIVE_QUERY:
+        nq = tl.load(NativeQ + native_q_offset, q_mask[:, None], 0).to(tl.bfloat16)
     acc = tl.zeros((BLOCK_HEADS, HEAD_DIM), tl.float32)
     running_max = tl.full((BLOCK_HEADS,), -float("inf"), tl.float32)
     running_sum = tl.zeros((BLOCK_HEADS,), tl.float32)
@@ -93,6 +91,11 @@ def grouped_stage1(
             )[:, None] * HEAD_DIM + dim[None, :]
             nk = tl.load(NativeK + addresses, visible[:, None], 0).to(tl.bfloat16)
             values = tl.load(NativeV + addresses, visible[:, None], 0).to(tl.bfloat16)
+            if LATE_NATIVE_QUERY:
+                # Keep the unrotated query out of the packed path's live registers.
+                nq = tl.load(NativeQ + native_q_offset, q_mask[:, None], 0).to(
+                    tl.bfloat16
+                )
             scores = tl.dot(nq, tl.trans(nk))
         else:
             base = (
