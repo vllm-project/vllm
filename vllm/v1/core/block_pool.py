@@ -41,7 +41,8 @@ class BlockHashToBlockMap:
     """Cache of blocks that are used for prefix caching, from block hash to
     one or more cached blocks of the pool.
 
-    Cached blocks may be in use or held for reuse by the checkpoint cache.
+    Idle cached blocks stay in the free queue until a checkpoint retains them
+    or the pool reuses them.
 
     NOTE #1: We currently don't de-duplicate the blocks in the cache,
     meaning that if a block becomes full and is cached, we don't check
@@ -98,11 +99,9 @@ class BlockHashToBlockMap:
 
 class BlockPool:
     """BlockPool that manages KVCacheBlocks.
-    It provides methods to allocate, free and cache the kv cache blocks. The
-    free_block_queue holds immediately reusable blocks. Idle cached blocks
-    remain available for admission until touched. The cached_block_hash_to_block
-    maps between block hash and cached block to support finding cached blocks
-    by their block hash.
+    The free queue holds idle blocks that no checkpoint needs. Cached blocks
+    stay in the hash index until reuse. Admission also counts idle blocks
+    that the pool can reclaim by evicting checkpoints.
 
     Args:
         num_gpu_blocks: The number of blocks in the pool.
@@ -467,7 +466,7 @@ class BlockPool:
             block.set_block_hash(block_hash_with_group_id, num_tokens=num_tokens)
             if block.prev_free_block is not None:
                 self.free_block_queue.remove(block)
-                self.checkpoint_cache.release([block])
+                self._queue_cached_blocks([block])
         elif block.block_hash != block_hash_with_group_id:
             self.cached_block_hashes_by_block.setdefault(block.block_id, set()).add(
                 block_hash_with_group_id
@@ -513,26 +512,30 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        if num_blocks > queue.num_free_blocks:
-            reclaimed = self.checkpoint_cache.evict(num_blocks - queue.num_free_blocks)
+        ret = queue.popleft_n(min(num_blocks, queue.num_free_blocks))
+        if missing := num_blocks - len(ret):
+            reclaimed = self.checkpoint_cache.evict(missing)
             for block in reclaimed:
-                if self.metrics_collector:
-                    self.metrics_collector.on_block_evicted(block)
-                self._remove_cached_block_hashes(block)
-            queue.append_n(reclaimed)
+                self._evict_cached_block(block)
+            ret.extend(reclaimed[:missing])
+            queue.prepend_n(reclaimed[missing:])
 
-        ret = queue.popleft_n(num_blocks)
         self.num_available_blocks -= num_blocks
         if self._reuse_watchers:
             self._notify_reuse(ret)
         for block in ret:
-            assert (
-                block.ref_cnt == block.cache_ref_cnt == 0 and block.block_hash is None
-            )
+            assert block.ref_cnt == block.cache_ref_cnt == 0
+            if block.block_hash is not None:
+                self._evict_cached_block(block)
             block.ref_cnt = 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_allocated(block)
         return ret
+
+    def _evict_cached_block(self, block: KVCacheBlock) -> None:
+        if self.metrics_collector:
+            self.metrics_collector.on_block_evicted(block)
+        self._remove_cached_block_hashes(block)
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
         for block in blocks:
@@ -547,8 +550,8 @@ class BlockPool:
     ) -> None:
         """Release references to blocks that stay readable until reused.
 
-        The blocks become last-resort eviction candidates regardless of prefix
-        caching: they join the cached queue and count as available.
+        Once idle, these blocks count as available but keep their place
+        behind empty blocks, even when prefix caching is disabled.
         `on_reuse` fires when `get_new_blocks` hands a block out (or the
         cache is reset), so the caller can stop reading it.
         """
@@ -560,8 +563,15 @@ class BlockPool:
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
         """Evict idle copies in FIFO order after empty blocks, before LRU."""
+        if self.checkpoint_cache.nodes:
+            # Idle copies already precede every checkpoint in allocation order.
+            return
+        moved = []
         for block in blocks:
-            self.checkpoint_cache.deprioritize(block)
+            if block.pool is self._weak_self and block.prev_free_block is not None:
+                self.free_block_queue.remove(block)
+                moved.append(block)
+        self.free_block_queue.insert_before_cached(moved)
 
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
         """Acquire one reference to each non-null block.
@@ -578,8 +588,6 @@ class BlockPool:
                 self.num_available_blocks -= 1
                 if block.prev_free_block is not None:
                     self.free_block_queue.remove(block)
-                else:
-                    self.checkpoint_cache.remove_block(block.block_id)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
@@ -609,6 +617,8 @@ class BlockPool:
             block.ref_cnt -= 1
             if block.ref_cnt == 0:
                 self.num_available_blocks += 1
+                if block.cache_ref_cnt:
+                    continue
                 if (
                     block.block_hash is None
                     and block.block_id not in self._reuse_watchers
@@ -616,14 +626,22 @@ class BlockPool:
                     free.append(block)
                     if self.metrics_collector and self.enable_caching:
                         self.metrics_collector.on_block_evicted(block)
-                elif not block.cache_ref_cnt:
+                else:
                     cached.append(block)
 
         self.free_block_queue.prepend_n(free)
         if cached:
-            self.checkpoint_cache.release(cached)
+            self._queue_cached_blocks(cached)
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks)
+
+    def _queue_cached_blocks(self, blocks: list[KVCacheBlock]) -> None:
+        # Reuse blocks left outside a checkpoint first. Pools without
+        # checkpoints keep their usual block-level LRU order.
+        if self.checkpoint_cache.nodes:
+            self.free_block_queue.prepend_cached(blocks)
+        else:
+            self.free_block_queue.append_n(blocks)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict the given block IDs from the prefix cache after a failed write.
@@ -641,28 +659,28 @@ class BlockPool:
                 f"only report block IDs that were allocated by the scheduler."
             )
             block = self.blocks[block_id]
-            if self.metrics_collector:
-                self.metrics_collector.on_block_evicted(block)
             if block.block_hash is None:
                 continue
             if block.cache_ref_cnt:
                 discarded[block_id] = block.block_hash
-            self._remove_cached_block_hashes(block)
-            if not block.ref_cnt and block.prev_free_block is None:
-                self.checkpoint_cache.remove_block(block_id)
+            self._evict_cached_block(block)
+            if not block.ref_cnt:
+                if block.prev_free_block is not None:
+                    self.free_block_queue.remove(block)
                 if block_id in self._reuse_watchers:
-                    self.checkpoint_cache.eviction_order[block_id] = block
-                else:
                     self.free_block_queue.append(block)
+                else:
+                    self.free_block_queue.prepend_n([block])
 
         if discarded:
             # Resolve duplicates only after removing every failed block.
-            self.checkpoint_cache.invalidate(
+            released = self.checkpoint_cache.invalidate(
                 {
                     block_id: self.cached_block_hash_to_block.get_one_block(key)
                     for block_id, key in discarded.items()
                 }
             )
+            self.free_block_queue.prepend_cached(released)
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
@@ -694,11 +712,14 @@ class BlockPool:
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]
             )
 
+        # Preserve allocation order across reset. An offload may still need
+        # the contents of a block until the allocator actually reuses it.
         for block in self.blocks:
             block.reset_hash()
             block.cache_ref_cnt = 0
             if not block.is_null and block.prev_free_block is None:
                 self.free_block_queue.append(block)
+        self.free_block_queue.reset_cached_head()
 
         if self.metrics_collector:
             self.metrics_collector.reset()
@@ -714,21 +735,30 @@ class BlockPool:
         """Count unused blocks, including those available through eviction."""
         return self.num_available_blocks
 
-    def get_num_uncached_free_blocks(self, limit: int) -> int:
-        """Count up to limit blocks available without eviction."""
-        return min(limit, self.free_block_queue.num_free_blocks)
+    def get_num_uncached_free_blocks(self, limit: int | None = None) -> int:
+        """Count leading blocks available without eviction, up to the limit."""
+        count = 0
+        for block in islice(self.free_block_queue, limit):
+            if block.block_hash is not None or block.block_id in self._reuse_watchers:
+                break
+            count += 1
+        return count
 
     def get_offload_candidates(self, target: int) -> list[KVCacheBlock]:
         """Snapshot idle blocks near eviction. Empty blocks count toward the target."""
-        target = min(target, self.get_num_free_blocks())
-        needed = target - self.free_block_queue.num_free_blocks
-        if needed <= 0:
-            return []
-        # Allow one extra checkpoint per block for live or shared prefixes.
-        candidates = self.checkpoint_cache.iter_best_effort_eviction_candidates(
-            max_checkpoints=2 * target
-        )
-        return [b for b in islice(candidates, needed) if b.block_hash is not None]
+        target = min(target, self.num_available_blocks)
+        queue = self.free_block_queue
+        candidates = [b for b in islice(queue, target) if b.block_hash is not None]
+        if target > queue.num_free_blocks:
+            # Allow extra work for shared prefixes and active readers. Each
+            # cached block in the free queue has already used one entry.
+            limit = 2 * target
+            preview = self.checkpoint_cache.iter_best_effort_eviction_candidates(
+                max_checkpoints=limit - len(candidates),
+                max_blocks=4 * limit - len(candidates),
+            )
+            candidates.extend(islice(preview, target - queue.num_free_blocks))
+        return candidates
 
     def get_usage(self) -> float:
         """Get the KV cache usage.

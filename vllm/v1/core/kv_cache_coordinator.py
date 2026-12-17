@@ -139,15 +139,8 @@ class KVCacheCoordinator:
             retention, scheduler_block_size, kv_cache_config
         )
         self.attention_groups = prefix_lookup_groups(kv_cache_config.kv_cache_groups)
-        self.draft_groups = [
-            g
-            for g in self.attention_groups
-            if enable_checkpoint_cache and g.manager_cls is DFlashSlidingWindowManager
-        ]
         if not any(
-            g.manager_cls.supports_sparse_retention
-            for g in self.attention_groups
-            if g not in self.draft_groups
+            g.manager_cls.supports_sparse_retention for g in self.attention_groups
         ):
             retention = None
         self.retention_interval = retention
@@ -189,6 +182,11 @@ class KVCacheCoordinator:
         full, limited = split_lookup_groups(self.attention_groups)
         self.full_context_groups = full
         self.limited_context_groups = limited
+        self.draft_groups = [
+            g
+            for g in limited
+            if enable_checkpoint_cache and g.manager_cls is DFlashSlidingWindowManager
+        ]
         self.target_windows = [g for g in limited if g not in self.draft_groups]
 
         if not enable_caching:
@@ -231,22 +229,27 @@ class KVCacheCoordinator:
         if not enable_checkpoint_cache or any(m.retains_longer_hit for m in managers):
             return
 
-        window_reaches = []
-        for g in self.target_windows:
-            assert all(managers[i].dcp_world_size == 1 for i in g.group_ids)
-            window_reaches.append(g.manager_cls.sliding_window_reach(g.manager_config))
-
-        if not window_reaches:
-            policy = CheckpointEvictionPolicy.TAIL_FIRST
-        elif retention is None and max(window_reaches) >= 2 * scheduler_block_size:
+        if self.target_windows:
+            assert all(
+                managers[i].dcp_world_size == 1
+                for group in self.target_windows
+                for i in group.group_ids
+            )
             # Dense overlapping windows are cheaper to look up directly.
+            if retention is None and any(
+                g.manager_cls.sliding_window_reach(g.manager_config)
+                >= 2 * scheduler_block_size
+                for g in self.target_windows
+            ):
+                return
+            self.checkpoint_cache.eviction_policy = (
+                CheckpointEvictionPolicy.PREFER_RECENT_PROMPTS
+            )
+        elif len(full) == 1 and len(full[0].group_ids) == 1:
+            # One full-context target already indexes every block. A draft
+            # window depends on the next prompt's length and is checked on lookup.
             return
-        elif retention == 0 and min(window_reaches) > scheduler_block_size:
-            policy = CheckpointEvictionPolicy.PREFER_PROMPT
-        else:
-            policy = CheckpointEvictionPolicy.PREFER_LAST
 
-        self.checkpoint_cache.eviction_policy = policy
         self.checkpoint_cache.block_sizes = {
             i: g.block_size for g in (*self.target_windows, *full) for i in g.group_ids
         }
@@ -501,64 +504,72 @@ class KVCacheCoordinator:
         step = self._cache_hit_alignment_tokens
         end = min(completed, len(request.block_hashes) * self.hash_block_size)
         interval = self.retention_interval
-        # Keep the prompt recent even after decode releases its local state.
-        if (
-            prompt_end is None
-            and interval is not None
-            and completed >= request.num_prompt_tokens
-        ):
-            pos = get_reusable_prefix_length(
-                request.num_prompt_tokens,
-                self.block_pool.num_hash_lookahead_tokens,
-                step,
-            )
+        # Refresh the shared prefix while it is in use. Otherwise refresh
+        # the prompt boundary at which an identical request could resume.
+        if prompt_end is None and interval is not None:
+            pos = round_down(request.shared_prefix_boundary, step)
+            if not pos:
+                pos = get_reusable_prefix_length(
+                    request.num_prompt_tokens,
+                    self.block_pool.num_hash_lookahead_tokens,
+                    step,
+                )
             if 0 < pos <= end:
                 self.checkpoint_cache.touch(
                     request.block_hashes[pos // self.hash_block_size - 1]
                 )
 
-        start = round_down(start, step) + step
-        if start > end:
+        first = round_down(start, step) + step
+        if first > end:
             return
 
-        if interval is None:
-            for pos in range(start, end + 1, step):
+        if interval is None or not self.target_windows:
+            for pos in range(first, end + 1, step):
                 self._cache_checkpoint(request, pos)
             return
 
         # The sparse mask retains replay positions and optional periodic windows.
-        if start <= request.num_prompt_tokens or interval:
-            positions = {
-                round_down(n, step) for n in self.get_replay_boundaries(request)
-            }
+        if first <= request.num_prompt_tokens or interval:
+            boundaries = self.get_replay_boundaries(request)
+            positions = {round_down(n, step) for n in boundaries}
+            if self.enable_partial_hash_hits:
+                # A prefill chunk can leave a full block before a partial checkpoint.
+                positions.update(
+                    round_down(n, self.scheduler_block_size) for n in boundaries
+                )
             if interval:
-                first = round_down(start - 1, interval) + interval
+                first = round_down(start, interval) + interval
                 positions.update(range(first, end + 1, interval))
             for pos in sorted(positions):
-                if start <= pos <= end:
+                if start < pos <= end:
                     self._cache_checkpoint(request, pos)
 
         if interval == 0 and end > request.num_prompt_tokens:
-            # Save committed states before the request releases them.
             size = self.scheduler_block_size
-            first = round_down(max(start - 1, request.num_prompt_tokens), size) + size
+            first = round_down(max(start, request.num_prompt_tokens), size) + size
             for pos in range(first, end + 1, size):
-                self._cache_checkpoint(request, pos, save_decode=True)
+                self._cache_window(request, pos)
 
-    def _cache_checkpoint(
-        self, request: Request, pos: int, *, save_decode: bool = False
-    ) -> None:
+    def _cache_window(self, request: Request, pos: int) -> None:
+        # Sparse retention can skip blocks in the last complete window.
+        # Save them even when the target uses direct lookup.
+        for group in self.limited_context_groups:
+            first, end = group.get_required_context_block_range(pos, pos)
+            for gid in group.group_ids:
+                self.single_type_managers[gid].cache_missing_blocks(request, first, end)
+        if self.checkpoint_cache.block_sizes:
+            self._cache_checkpoint(request, pos)
+
+    def _cache_checkpoint(self, request: Request, pos: int) -> None:
         """Index the target prefix and attach any newly cached draft blocks."""
+        cache = self.checkpoint_cache
         step = self._cache_hit_alignment_tokens
         hashes = request.block_hashes
         key = hashes[pos // self.hash_block_size - 1]
-        cache = self.checkpoint_cache
         node = cache.nodes.get(key)
         if node is None:
             parent = cache.find_checkpoint(hashes, pos - step, step)
-            node = self._build_checkpoint(
-                hashes, pos, parent, request, save_decode=save_decode
-            )
+            node = self._build_checkpoint(hashes, pos, parent, request)
             if node is None:
                 return
             cache.insert(key, node, request.num_prompt_tokens)
@@ -568,19 +579,8 @@ class KVCacheCoordinator:
             size = group.block_size
             for gid in group.group_ids:
                 manager = self.single_type_managers[gid]
-                if save_decode:
-                    first, end = group.get_required_context_block_range(pos, pos)
-                    manager.cache_decode_blocks(request, first, end)
                 table = manager.req_to_blocks[request.request_id]
-                held = {b.block_hash for b in node.blocks[gid]}
-                for block in table[start // size : pos // size]:
-                    if (
-                        block.block_hash is not None
-                        and not block.cache_ref_cnt
-                        and block.block_hash not in held
-                    ):
-                        node.blocks[gid].append(block)
-                        block.cache_ref_cnt += 1
+                cache.add_draft_blocks(node, gid, table[start // size : pos // size])
 
     def _build_checkpoint(
         self,
@@ -588,18 +588,13 @@ class KVCacheCoordinator:
         pos: int,
         parent: BlockHash | None,
         request: Request | None = None,
-        *,
-        save_decode: bool = False,
     ) -> CheckpointNode | None:
         managers = self.single_type_managers
         first_block = [0] * len(managers)
         for group in self.target_windows:
-            first, end = group.get_required_context_block_range(pos, pos)
+            first, _ = group.get_required_context_block_range(pos, pos)
             for gid in group.group_ids:
                 first_block[gid] = first
-                if save_decode:
-                    assert request is not None
-                    managers[gid].cache_decode_blocks(request, first, end)
 
         parent_tokens = (
             self.checkpoint_cache.nodes[parent].num_tokens if parent is not None else 0
@@ -679,17 +674,31 @@ class KVCacheCoordinator:
         # Preemption frees the request before changing its status.
         if request.status == RequestStatus.RUNNING:
             self._rollback_cache_blocks(request)
-        if self.retention_interval is None:
+        if self.retention_interval is None and not self.checkpoint_cache.nodes:
             return
 
-        # Save the last complete decode window before releasing its blocks.
         processed = min(
             request.num_computed_tokens - request.num_in_flight_tokens,
             len(request.block_hashes) * self.hash_block_size,
         )
-        boundary = round_down(processed, self.scheduler_block_size)
-        if boundary > request.num_prompt_tokens:
-            self._cache_checkpoint(request, boundary, save_decode=True)
+        if self.retention_interval is not None:
+            # Save the last complete window before releasing its blocks.
+            boundary = round_down(processed, self.scheduler_block_size)
+            if boundary > request.num_prompt_tokens:
+                self._cache_window(request, boundary)
+
+        # Only count completed requests that extended the shared prefix.
+        if request.status in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        ):
+            prompt = min(request.num_prompt_tokens, processed)
+            pos = round_down(prompt, self._cache_hit_alignment_tokens)
+            if pos > request.shared_prefix_boundary:
+                self.checkpoint_cache.finish_request(
+                    request.block_hashes[pos // self.hash_block_size - 1]
+                )
 
     def free(self, request: Request) -> None:
         """Free the blocks for the request.
@@ -699,7 +708,8 @@ class KVCacheCoordinator:
 
         """
         self._cache_prefix_on_free(request)
-        for manager in self.single_type_managers:
+        # Match delayed frees, which reverse the entire request's block list.
+        for manager in reversed(self.single_type_managers):
             manager.free(request.request_id)
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:

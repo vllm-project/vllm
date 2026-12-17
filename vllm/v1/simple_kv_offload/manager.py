@@ -668,7 +668,7 @@ class SimpleCPUOffloadScheduler:
                 gpu_ids.append(node.block_id)
             else:
                 # Keep the CPU copy as its GPU block approaches eviction.
-                cpu_pool.checkpoint_cache.touch(cached.block_id)
+                cpu_pool.free_block_queue.move_to_end(cached)
 
         # A transfer can change the eviction order when it completes.
         pending = gpu_ids or self._store_event_to_blocks or self._reqs_to_load

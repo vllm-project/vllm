@@ -39,21 +39,27 @@ A follow-up turn can resume there only if every group has the state it needs, in
 
 ### Checkpoint eviction
 
-New prompt checkpoints go to the back of the eviction queue. An admitted hit moves only the matched checkpoint to the back. Branch points stay out of the queue while they have multiple children. With full attention alone, eviction starts at the tail because every continuation needs its entire prefix.
+vLLM takes free blocks first, then evicts from a FIFO queue, then from the least recently used (LRU) queue. New prompt checkpoints enter LRU. An admitted hit moves only the matched checkpoint to the back of LRU, even if it was in the FIFO.
 
-With sparse retention, each completed decode step refreshes the checkpoint for replaying the prompt. This keeps it recent even after a sliding window advances or a recurrent state changes. It can still be evicted under pressure.
+The retention interval controls which checkpoints vLLM saves. The target model's context requirements determine their eviction order.
 
-For hybrid models, saving a new decode checkpoint moves the previous decode checkpoint to the front. For example, after a 48-token prompt, saving token 64 refreshes the prompt at 48. Saving token 80 moves 64 to the front. A subsequent hit at 64 moves it back.
+- **Tail first** applies when every target group needs the entire prefix. Evict the oldest leaf, then its parent if it has no other children.
+- **Prefer recent prompts** applies when a target group needs only part of the prefix. New decode checkpoints enter the FIFO. If three adjacent checkpoints A → B → C mark the ends of completed prompts, finishing C also moves A to the FIFO unless A has more than two children. An intermediate prefill chunk or decode checkpoint breaks this chain.
 
-When the retention interval is zero and every limited-context group needs more than one scheduler block of history, the latest decode checkpoint also goes near the front, just behind the checkpoint it supersedes. This favors prompt reuse when the next turn omits generated tokens.
+Suppose X is an older, unrelated checkpoint. A new prompt P generates two decode checkpoints C and D. The table shows the eviction order with no further hits or active readers.
 
-![Eviction order after D supersedes C. Tail first evicts X, D, C, P. Prefer last evicts C, X, P, D. Prefer prompt evicts C, D, X, P.](../assets/design/hybrid_kv_cache_manager/hybrid-prefix-eviction-order.png)
+| Policy | Evict first → last |
+| --- | --- |
+| Tail first | X → D → C → P |
+| Prefer recent prompts | C → D → X → P |
 
-vLLM uses free blocks first. Under pressure, it retires checkpoints in queue order until enough blocks are free. A checkpoint may release no blocks if other checkpoints, requests or transfers still need them. See [Eviction of completed prefixes](../design/hybrid_kv_cache_manager.md#eviction-of-completed-prefixes).
+During sparse decode, vLLM refreshes the shared prefix when available, otherwise the checkpoint for replaying the prompt.
+
+Under pressure, hybrid caches skip checkpoints whose blocks all have readers. A branch point in LRU gets one more pass through the queue per allocation. Evicting a checkpoint may release no blocks if its children still need them. See [Eviction of completed prefixes](../design/hybrid_kv_cache_manager.md#eviction-of-completed-prefixes).
 
 ### Admission headroom
 
-For hybrid checkpoint caches with retention interval zero, the scheduler budgets one extra block per limited-context group for each running request before admitting new or preempted work. Running requests can still use this space. This allowance adds to `--watermark` and scales with concurrency. Use `--no-per-request-admission-headroom` to disable it.
+For hybrid checkpoint caches with retention interval zero, the scheduler budgets one extra block per limited-context target group for each running request before admitting new or preempted work. Groups with identical lookup requirements count once. Running requests can still use this space. This allowance adds to `--watermark` and scales with concurrency. Use `--no-per-request-admission-headroom` to disable it.
 
 ### FlashInfer ReplaySSM
 

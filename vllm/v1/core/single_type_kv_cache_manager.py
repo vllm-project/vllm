@@ -15,7 +15,6 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHashWithGroupId,
     KVCacheBlock,
     get_block_hash,
-    make_block_hash_with_group_id,
     trim_null_head,
 )
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
@@ -242,10 +241,8 @@ class SingleTypeKVCacheManager:
             untracked_list
         )
 
-        # {req_id: The number of cached blocks for this given request}
-        # This is used to track the number of cached blocks for each request.
-        # This is only used to track the RUNNING requests, we do not track the
-        # data for preempted ones.
+        # First block not yet processed by cache_blocks for each running request.
+        # Sparse retention can leave earlier blocks unhashed. Preemption resets it.
         self.num_cached_block: dict[str, int] = {}
         # First block to revisit, including after sparse prefill or a draft tail.
         self._num_retired_blocks: dict[str, int] = {}
@@ -591,12 +588,9 @@ class SingleTypeKVCacheManager:
     ) -> list[KVCacheBlock] | None:
         """Return cached blocks covering this range, including a partial tail."""
         size = self.block_size
-        hash_size = self.block_pool.hash_block_size
-        table = (
-            self.req_to_blocks.get(request.request_id, ())
-            if request is not None
-            else ()
-        )
+        pool = self.block_pool
+        hash_size = pool.hash_block_size
+        table = self.req_to_blocks.get(request.request_id, ()) if request else ()
         blocks = []
         for i in range(start_block, cdiv(num_tokens, size)):
             end = (i + 1) * size
@@ -610,35 +604,33 @@ class SingleTypeKVCacheManager:
                 continue
 
             # Partial tails, detached states and retired windows need a lookup.
-            key = make_block_hash_with_group_id(
-                block_hashes[min(end, num_tokens) // hash_size - 1],
-                self.kv_cache_group_id,
-            )
-            block = self.block_pool.cached_block_hash_to_block.get_one_block(key)
+            key = block_hashes[min(end, num_tokens) // hash_size - 1]
+            cached = pool.get_cached_block(key, [self.kv_cache_group_id])
             # A complete attention block also backs a shorter prefix.
             if (
-                block is None
+                cached is None
                 and end > num_tokens
                 and end // hash_size <= len(block_hashes)
                 and isinstance(self, FullAttentionManager)
             ):
-                key = make_block_hash_with_group_id(
-                    block_hashes[end // hash_size - 1], self.kv_cache_group_id
-                )
-                block = self.block_pool.cached_block_hash_to_block.get_one_block(key)
+                key = block_hashes[end // hash_size - 1]
+                cached = pool.get_cached_block(key, [self.kv_cache_group_id])
             # A lookup can only borrow context held by existing checkpoints.
-            if block is None or (request is None and not block.cache_ref_cnt):
+            if not cached or (request is None and not cached[0].cache_ref_cnt):
                 return None
-            blocks.append(block)
+            blocks.append(cached[0])
         return blocks
 
-    def cache_decode_blocks(
+    def cache_missing_blocks(
         self, request: Request, start_block: int, end_block: int
     ) -> None:
-        """Cache completed blocks needed by a decode checkpoint."""
+        """Fill gaps in an already computed range without advancing num_cached_block."""
         if end_block > self.num_cached_block.get(request.request_id, 0):
             return
         blocks = self.req_to_blocks[request.request_id]
+        missing = [b.block_hash is None for b in blocks[start_block:end_block]]
+        if not any(missing):
+            return
         self.block_pool.cache_full_blocks(
             request=request,
             blocks=blocks,
@@ -646,7 +638,7 @@ class SingleTypeKVCacheManager:
             num_full_blocks=end_block,
             block_size=self.block_size,
             kv_cache_group_id=self.kv_cache_group_id,
-            block_mask=[b.block_hash is None for b in blocks[start_block:end_block]],
+            block_mask=missing,
             materialized=True,
         )
 
@@ -1034,9 +1026,9 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         num_request_tokens: int,
     ) -> int:
         assert isinstance(params, SlidingWindowManager.Params)
-        # Match the last block even for a one-token window. Local hits
-        # don't need the extra history kept for speculative re-prefill.
-        return max(1, params.sliding_window - 1)
+        # Include the blocks retained for speculative re-prefill. A one-token
+        # window still needs a matching block at the hit boundary.
+        return max(1, params.window_reach)
 
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
@@ -1194,7 +1186,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             # drops a block that could serve a hit.
             return None
 
-        need = cdiv(manager_config.params.sliding_window - 1, block_size)
+        need = cdiv(cls.sliding_window_reach(manager_config), block_size)
 
         mask = [False] * (end_block - start_block)
 
@@ -1383,7 +1375,7 @@ class SparseSlidingWindowManager(_TailBackedSlidingWindowManager):
         cls, params: _TailBackedSlidingWindowManager.Params, block_size: int
     ) -> int:
         # Resend, extension, and shared-prefix boundaries.
-        return 3 * cdiv(params.sliding_window - 1, block_size)
+        return 3 * cdiv(params.window_reach, block_size)
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
@@ -1871,7 +1863,7 @@ class MambaManager(SingleTypeKVCacheManager):
         `reachable_boundaries` are proven reuse points (the replay boundary and
         any cross-request shared-prefix junction, Marconi-style APC); their
         boundary state is always kept so sparse retention does not defeat reuse.
-        Decode states are handled by `cache_decode_blocks` instead.
+        A later checkpoint can fill in skipped states with `cache_missing_blocks`.
         """
         if retention_interval not in (0, None):
             raise ValueError(
@@ -2187,7 +2179,7 @@ class MambaManager(SingleTypeKVCacheManager):
         ):
             # This chunk reads the mid-block input state in `start_idx` and
             # jumps past its block end, so `start_idx` never holds block-end
-            # state; skip it in `cache_blocks` and `cache_decode_blocks`.
+            # state. Skip it even when filling in missing blocks.
             start_idx = total_computed_tokens // self.block_size
             self.num_cached_block[request.request_id] = max(
                 self.num_cached_block.get(request.request_id, 0), start_idx + 1
@@ -2334,11 +2326,11 @@ class MambaManager(SingleTypeKVCacheManager):
                         continue
                     self._record_cached_boundary(request.request_id, block)
 
-    def cache_decode_blocks(
+    def cache_missing_blocks(
         self, request: Request, start_block: int, end_block: int
     ) -> None:
         if start_block not in self._mid_block_states.get(request.request_id, ()):
-            super().cache_decode_blocks(request, start_block, end_block)
+            super().cache_missing_blocks(request, start_block, end_block)
 
     def acquire_blocks_for_connector(self, request: Request) -> list[KVCacheBlock]:
         blocks = super().acquire_blocks_for_connector(request)

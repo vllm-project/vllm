@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, auto
 from itertools import chain, islice
-from typing import Literal
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_utils import (
@@ -20,21 +19,10 @@ from vllm.v1.core.kv_cache_utils import (
 
 
 class CheckpointEvictionPolicy(Enum):
-    """Queue placement on insertion. Reuse always restores normal LRU order."""
+    """Evict early candidates in FIFO order, then use LRU. A hit restores LRU."""
 
-    LRU = ("lru", "none")  # Oldest first.
-    TAIL_FIRST = ("tail_first", "none")  # Leaves only, newly exposed tail first.
-    PREFER_LAST = ("lru", "superseded")  # Superseded decode first, then LRU.
-    PREFER_PROMPT = ("lru", "all")  # All decode first, then LRU.
-
-    def __init__(
-        self,
-        order: Literal["lru", "tail_first"],
-        decode_first: Literal["none", "superseded", "all"],
-    ) -> None:
-        self.tail_first = order == "tail_first"
-        self.evict_superseded_decode_first = decode_first in ("superseded", "all")
-        self.evict_latest_decode_first = decode_first == "all"
+    TAIL_FIRST = auto()  # Oldest leaf, then its parent.
+    PREFER_RECENT_PROMPTS = auto()  # Decode checkpoints and older prompts first.
 
 
 @dataclass(slots=True)
@@ -46,6 +34,7 @@ class CheckpointNode:
     first_block: list[int]
     blocks: list[list[KVCacheBlock]]
     children: set[BlockHash] = field(default_factory=set)
+    completed_prompt: bool = False
 
     def inherited_block_range(
         self, gid: int, size: int, first_block: int
@@ -60,22 +49,18 @@ class CheckpointNode:
 
 
 class CheckpointCache:
-    """Index resumable prefixes and evict their blocks in one shared order."""
+    """Index resumable prefixes and evict their blocks together."""
 
     def __init__(self, hash_block_size: int) -> None:
         self.hash_block_size = hash_block_size
-        self.eviction_policy = CheckpointEvictionPolicy.LRU
+        self.eviction_policy = CheckpointEvictionPolicy.TAIL_FIRST
         self.nodes: dict[BlockHash, CheckpointNode] = {}
         # Only required groups have a fixed range. Optional blocks follow
         # their owner through eviction and are looked up by hash.
         self.block_sizes: dict[int, int] = {}
         self.max_tokens = 0
-        # Idle copies held by another tier are reclaimed in release order.
-        self._deprioritized: OrderedDict[int, KVCacheBlock] = OrderedDict()
-        # Standalone blocks use their ID. Checkpoint hashes refer to nodes.
-        self.eviction_order: OrderedDict[BlockHash | int, KVCacheBlock | None] = (
-            OrderedDict()
-        )
+        self._evict_first: OrderedDict[BlockHash, None] = OrderedDict()
+        self.lru: OrderedDict[BlockHash, None] = OrderedDict()
 
     def find_checkpoint(
         self,
@@ -119,85 +104,122 @@ class CheckpointCache:
                 group_blocks[:0] = [null_block] * first
         return node.num_tokens
 
-    def release(self, blocks: list[KVCacheBlock], evict_first: bool = False) -> None:
-        if evict_first or self.nodes:
-            for block in reversed(blocks):
-                self.eviction_order[block.block_id] = block
-                self.eviction_order.move_to_end(block.block_id, last=False)
-        else:
-            for block in blocks:
-                self.eviction_order[block.block_id] = block
+    def finish_request(self, key: BlockHash) -> None:
+        """Keep the two most recent consecutive prompts in LRU order."""
+        if self.eviction_policy is CheckpointEvictionPolicy.TAIL_FIRST:
+            return
+        node = self.nodes.get(key)
+        if node is None or node.completed_prompt:
+            return
+        node.completed_prompt = True
 
-    def deprioritize(self, block: KVCacheBlock) -> None:
-        # Only standalone blocks can move independently of their checkpoint.
-        if self.eviction_order.get(block.block_id) is block:
-            del self.eviction_order[block.block_id]
-            self._deprioritized[block.block_id] = block
+        # For consecutive prompts A → B → C, evict A first. Intermediate
+        # prefill chunks and decode checkpoints break the chain.
+        for _ in range(2):
+            if node.parent is None:
+                return
+            key = node.parent
+            node = self.nodes[key]
+            if not node.completed_prompt:
+                return
+        if len(node.children) <= 2:
+            self._deprioritize(key)
 
-    def remove_block(self, block_id: int) -> None:
-        if self.eviction_order.pop(block_id, None) is None:
-            self._deprioritized.pop(block_id, None)
+    def _deprioritize(self, key: BlockHash) -> None:
+        if key in self.lru:
+            self._evict_first[key] = self.lru.pop(key)
 
     def evict(self, num_blocks: int) -> list[KVCacheBlock]:
         """Evict in queue order until at least num_blocks are available."""
         released: list[KVCacheBlock] = []
-        while self._deprioritized and len(released) < num_blocks:
-            released.append(self._deprioritized.popitem(last=False)[1])
+        tail_first = self.eviction_policy is CheckpointEvictionPolicy.TAIL_FIRST
+        # A shared prefix gets one trip to the back of LRU per allocation.
+        remaining = len(self._evict_first) + len(self.lru)
         while len(released) < num_blocks:
-            key, block = self.eviction_order.popitem(last=False)
-            if isinstance(key, int):
-                assert block is not None
-                released.append(block)
+            queue = self._evict_first or self.lru
+            key, _ = queue.popitem(last=False)
+            first_pass = remaining > 0
+            remaining -= 1
+            node = self.nodes[key]
+            shared = queue is self.lru and len(node.children) > 1
+            # After trying the other leaves, tail-first may have to remove
+            # a fully referenced leaf to reach its idle parent.
+            if (first_pass and shared) or (
+                (first_pass or not tail_first)
+                and all(b.ref_cnt for b in chain.from_iterable(node.blocks))
+            ):
+                self.lru[key] = None
             else:
-                node = self.nodes[key]
-                # When a live leaf cannot free anything, reclaim its branch's
-                # idle state without losing the running continuations.
-                if (
-                    not node.children
-                    and node.parent is not None
-                    and node.parent not in self.eviction_order
-                    and not self.eviction_policy.tail_first
-                    and all(b.ref_cnt for b in chain.from_iterable(node.blocks))
-                ):
-                    self.eviction_order[key] = None
-                    key = node.parent
-                self._evict(key, released)
+                released.extend(self._evict(key))
         return released
 
-    def touch(self, key: BlockHash | int) -> None:
-        """Refresh only the matched checkpoint or standalone block."""
-        if key in self.eviction_order:
-            self.eviction_order.move_to_end(key)
+    def touch(self, key: BlockHash) -> None:
+        """Refresh only the matched checkpoint."""
+        if key in self.lru:
+            self.lru.move_to_end(key)
+        elif key in self._evict_first:
+            self.lru[key] = self._evict_first.pop(key)
+
+    @staticmethod
+    def _retain_blocks(blocks: Iterable[KVCacheBlock]) -> None:
+        """Retain blocks for a checkpoint without changing available capacity."""
+        for block in blocks:
+            # A block found by hash may already be on its pool's free queue.
+            if block.prev_free_block is not None:
+                pool = block.pool() if block.pool else None
+                assert pool is not None
+                pool.free_block_queue.remove(block)
+            block.cache_ref_cnt += 1
+
+    @staticmethod
+    def _release_blocks(blocks: Iterable[KVCacheBlock]) -> list[KVCacheBlock]:
+        """Drop checkpoint references and return blocks the pool can reclaim."""
+        released = []
+        for block in blocks:
+            block.cache_ref_cnt -= 1
+            # The pool already removed the hashes of copied or invalidated blocks.
+            if block.cache_ref_cnt or block.ref_cnt or block.block_hash is None:
+                continue
+            released.append(block)
+        return released
 
     def insert(
         self, prefix_hash: BlockHash, node: CheckpointNode, num_prompt_tokens: int
     ) -> None:
         self.nodes[prefix_hash] = node
         self.max_tokens = max(self.max_tokens, node.num_tokens)
-        for block in chain.from_iterable(node.blocks):
-            if not block.ref_cnt:
-                self.remove_block(block.block_id)
-            block.cache_ref_cnt += 1
+        self._retain_blocks(chain.from_iterable(node.blocks))
 
         policy = self.eviction_policy
         decode = node.num_tokens > num_prompt_tokens
-        self.eviction_order[prefix_hash] = None
-        if decode and policy.evict_latest_decode_first:
-            self.eviction_order.move_to_end(prefix_hash, last=False)
+        if decode and policy is CheckpointEvictionPolicy.PREFER_RECENT_PROMPTS:
+            self._evict_first[prefix_hash] = None
+        else:
+            self.lru[prefix_hash] = None
         if node.parent is None:
             return
 
         parent = self.nodes[node.parent]
         parent.children.add(prefix_hash)
-        # Full context needs every ancestor. Other groups can release state
-        # between checkpoints, but keep branch points while children share them.
-        if policy.tail_first or len(parent.children) > 1:
-            self.eviction_order.pop(node.parent, None)
+        if policy is CheckpointEvictionPolicy.TAIL_FIRST:
+            self.lru.pop(node.parent, None)
         elif decode and parent.num_tokens <= num_prompt_tokens:
             self.touch(node.parent)
-        elif decode and policy.evict_superseded_decode_first:
-            # Move the superseded checkpoint ahead of the new one.
-            self.eviction_order.move_to_end(node.parent, last=False)
+        elif decode:
+            self._deprioritize(node.parent)
+
+    def add_draft_blocks(
+        self, node: CheckpointNode, gid: int, blocks: list[KVCacheBlock]
+    ) -> None:
+        held = {b.block_hash for b in node.blocks[gid]}
+        for block in blocks:
+            if (
+                block.block_hash is not None
+                and not block.cache_ref_cnt
+                and block.block_hash not in held
+            ):
+                node.blocks[gid].append(block)
+                self._retain_blocks([block])
 
     def move_tail(
         self,
@@ -213,8 +235,8 @@ class CheckpointCache:
             group_blocks = node.blocks[get_group_id(key)]
             if group_blocks and group_blocks[-1] is src_block:
                 group_blocks[-1] = dst_block
-                src_block.cache_ref_cnt -= 1
-                dst_block.cache_ref_cnt += 1
+                self._release_blocks([src_block])
+                self._retain_blocks([dst_block])
                 if not src_block.cache_ref_cnt:
                     break
         assert not src_block.cache_ref_cnt
@@ -236,18 +258,16 @@ class CheckpointCache:
                 yield blocks[i]
 
     def _iter_queued_blocks(self, limit: int) -> Iterator[KVCacheBlock]:
-        # A parent and its only child can appear in either order.
+        # A parent and child can appear in either order.
+        policy = self.eviction_policy
         pending_parents: set[BlockHash] = set()
-        for key, block in islice(self.eviction_order.items(), limit):
-            if isinstance(key, int):
-                assert block is not None
-                yield block
-                continue
-
+        for key in islice(chain(self._evict_first, self.lru), limit):
             node = self.nodes[key]
+            if len(node.children) > 1:
+                # Shared history may survive several evictions.
+                continue
             if node.children and key not in pending_parents:
                 pending_parents.add(key)
-                # Branch points are outside the eviction queue.
                 (child,) = node.children
                 yield from self._iter_released_blocks(node, self.nodes[child])
                 continue
@@ -257,7 +277,7 @@ class CheckpointCache:
             yield from chain.from_iterable(node.blocks)
             while node.parent is not None:
                 if (
-                    not self.eviction_policy.tail_first
+                    policy is CheckpointEvictionPolicy.PREFER_RECENT_PROMPTS
                     and node.parent not in pending_parents
                 ):
                     # When this parent comes up, its child is already gone.
@@ -269,25 +289,13 @@ class CheckpointCache:
                 yield from chain.from_iterable(node.blocks)
 
     def iter_best_effort_eviction_candidates(
-        self, max_checkpoints: int
+        self, max_checkpoints: int, max_blocks: int
     ) -> Iterator[KVCacheBlock]:
         """Preview idle blocks for lazy offloading. Consume before mutation."""
-        if self._deprioritized:
-            yield from islice(self._deprioritized.values(), max_checkpoints)
-            max_checkpoints -= len(self._deprioritized)
-            if max_checkpoints <= 0:
-                return
-
         # Bound both the queue walk and the work on long prefixes.
-        if not self.nodes:
-            for block in islice(self.eviction_order.values(), max_checkpoints):
-                assert block is not None
-                yield block
-            return
-
         blocks = self._iter_queued_blocks(max_checkpoints)
         seen: set[int] = set()
-        for block in islice(blocks, 4 * max_checkpoints):
+        for block in islice(blocks, max_blocks):
             if not block.ref_cnt and block.block_id not in seen:
                 seen.add(block.block_id)
                 yield block
@@ -295,10 +303,12 @@ class CheckpointCache:
     def clear(self) -> None:
         self.nodes.clear()
         self.max_tokens = 0
-        self.eviction_order.clear()
-        self._deprioritized.clear()
+        self.lru.clear()
+        self._evict_first.clear()
 
-    def invalidate(self, replacements: dict[int, KVCacheBlock | None]) -> None:
+    def invalidate(
+        self, replacements: dict[int, KVCacheBlock | None]
+    ) -> list[KVCacheBlock]:
         """Use surviving copies or drop checkpoints that need a discarded block."""
         # Parents precede their children. Only the last missing complete block
         # in each group matters: earlier ones leave the window first.
@@ -316,13 +326,12 @@ class CheckpointCache:
                     replacement = replacements[block.block_id]
                     if replacement is not None:
                         blocks[offset] = replacement
-                        block.cache_ref_cnt -= 1
-                        replacement.cache_ref_cnt += 1
-                        self.remove_block(replacement.block_id)
+                        self._release_blocks([block])
+                        self._retain_blocks([replacement])
                     elif gid not in self.block_sizes:
                         # Losing optional draft KV leaves the target usable.
                         blocks.pop(offset)
-                        block.cache_ref_cnt -= 1
+                        self._release_blocks([block])
                     else:
                         lost = missing.setdefault(key, {})
                         size = self.block_sizes[gid]
@@ -333,11 +342,12 @@ class CheckpointCache:
         # Remove children first to avoid copying history into invalid nodes.
         released: list[KVCacheBlock] = []
         for key in reversed(missing):
-            self.eviction_order.pop(key, None)
-            self._evict(key, released)
-        self.release(released, evict_first=True)
+            self.lru.pop(key, None)
+            self._evict_first.pop(key, None)
+            released.extend(self._evict(key))
+        return released
 
-    def _evict(self, prefix_hash: BlockHash, released: list[KVCacheBlock]) -> None:
+    def _evict(self, prefix_hash: BlockHash) -> list[KVCacheBlock]:
         node = self.nodes.pop(prefix_hash)
         if not self.nodes:
             self.max_tokens = 0
@@ -345,14 +355,15 @@ class CheckpointCache:
             parent = self.nodes[node.parent]
             parent.children.remove(prefix_hash)
             parent.children.update(node.children)
-            tail_first = self.eviction_policy.tail_first
-            if parent.children and (tail_first or len(parent.children) > 1):
-                self.eviction_order.pop(node.parent, None)
-            else:
-                self.eviction_order[node.parent] = None
-                if tail_first:
-                    # Evict the newly exposed tail next.
-                    self.eviction_order.move_to_end(node.parent, last=False)
+            if (
+                self.eviction_policy is CheckpointEvictionPolicy.TAIL_FIRST
+                and not parent.children
+            ):
+                self.lru[node.parent] = None
+                self.lru.move_to_end(node.parent, last=False)
+            elif not node.children and parent.children:
+                # The surviving continuations still share this prefix.
+                self.touch(node.parent)
 
         # Transfer existing references to one child. Each other child
         # takes a new reference to the blocks it inherits.
@@ -370,14 +381,6 @@ class CheckpointCache:
                     blocks = blocks[start:end]
                 child.blocks[gid][:0] = blocks
                 if child is not first_child:
-                    for block in blocks:
-                        block.cache_ref_cnt += 1
+                    self._retain_blocks(blocks)
 
-        for block in self._iter_released_blocks(node, first_child):
-            block.cache_ref_cnt -= 1
-            if (
-                not block.cache_ref_cnt
-                and not block.ref_cnt
-                and block.block_hash is not None
-            ):
-                released.append(block)
+        return self._release_blocks(self._iter_released_blocks(node, first_child))

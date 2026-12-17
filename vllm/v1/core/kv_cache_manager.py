@@ -241,10 +241,7 @@ class KVCacheManager:
             and self.coordinator.retention_interval == 0
             and len(self.coordinator.checkpoint_cache.block_sizes) > 1
         ):
-            self.headroom_blocks_per_request = sum(
-                len(group.group_ids)
-                for group in self.coordinator.limited_context_groups
-            )
+            self.headroom_blocks_per_request = len(self.coordinator.target_windows)
         self.kv_cache_event_metadata = tuple(
             (
                 get_kv_cache_kind(

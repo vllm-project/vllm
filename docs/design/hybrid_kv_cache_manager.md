@@ -203,7 +203,7 @@ Lookup starts at the longest matching checkpoint. With sparse retention, two pro
 
 A connector that can supply missing state can also ask how far each group matches independently.
 
-Single-group full attention and sliding windows use direct block lookup, as do long overlapping windows under dense retention.
+Single-group full attention and sliding windows use direct block lookup, as do long overlapping windows under dense retention. A single full-attention target can also use direct lookup with a DFlash drafter. Only draft blocks that fall inside the window at the end of the new prompt can constrain the hit.
 
 For example, suppose two prompts share 48 tokens and the first request saved Mamba states at 32 and 64. The node at 64 covers the attention block ending at 48, but its state includes tokens where the prompts differ. The second request resumes at 32. The scheduler can use the match at 48 to save state there for a later request.
 
@@ -213,7 +213,9 @@ For example, suppose two prompts share 48 tokens and the first request saved Mam
 
 Live requests and transfers hold active references. Checkpoints hold separate cache references. An idle block can be recycled only once no checkpoint needs it.
 
-The allocator takes free blocks first. When it needs more, it evicts checkpoints in queue order. Each surviving child inherits references to the full-attention history and overlapping window blocks it still needs. The allocator reclaims idle blocks that lose their last cache reference.
+The block pool reuses empty blocks first, then idle cached blocks that no checkpoint needs. Those cached blocks can still serve hits until the pool reuses them.
+
+If the free queue runs out, the pool asks the checkpoint cache to evict prefixes in order. Each surviving child inherits references to the full-attention history and overlapping window blocks it still needs. The pool reclaims idle blocks that lose their last cache reference.
 
 Suppose checkpoint A ends at token 64 and its child B ends at 80. With 16-token blocks and a two-block window, B needs the window blocks ending at 64 and 80. Evicting A frees the window block ending at 48 and the Mamba state at 64 if neither has another reader. If the allocation needs only one block, the other stays in the free queue.
 

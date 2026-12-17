@@ -160,6 +160,7 @@ class MooncakeStoreCoordinator:
         block_hashes: Sequence[BlockHash],
         max_length: int,
         cached_block_pool: ExternalCachedBlockPool,
+        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[bool], ...], int]:
         """Returns `(load_mask_per_group, hit_length)`. `mask[g][i]` is True iff
         group `g` populates physical block `i` (e.g. SWA and Mamba tail-only);
@@ -170,7 +171,7 @@ class MooncakeStoreCoordinator:
             block_hashes,
             max_length,
             self.cache_hit_alignment_tokens,
-            max_length,
+            num_request_tokens or max_length,
             [cast(BlockPool, cached_block_pool)] * len(self.kv_cache_groups),
         )
         masks = tuple(
@@ -183,6 +184,7 @@ class MooncakeStoreCoordinator:
         self,
         block_hashes: Sequence[BlockHash],
         token_len: int,
+        num_request_tokens: int | None = None,
     ) -> tuple[list[bool], ...]:
         """Per-group load masks: `mask[g][i]` is True iff group `g`'s
         spec would populate physical block `i` at length `token_len`
@@ -192,6 +194,7 @@ class MooncakeStoreCoordinator:
             block_hashes,
             token_len,
             ExternalCachedBlockPool(self.hash_block_size),
+            num_request_tokens,
         )
         return masks
 

@@ -965,7 +965,12 @@ def test_free_kv_cache_block_queue_popleft_n_drain_and_refill(num_blocks):
     assert queue.popleft_n(0) == []
 
     queue.append_n(blocks)
+    tail = KVCacheBlock(block_id=num_blocks)
+    queue.append(tail)
     assert queue.popleft_n(num_blocks) == blocks
+    # An offloaded copy still precedes the oldest remaining cached block.
+    queue.insert_before_cached([blocks[0]])
+    assert queue.popleft_n(2) == [blocks[0], tail]
     assert queue.num_free_blocks == 0
 
 
@@ -998,7 +1003,8 @@ def test_block_pool_free_and_deprioritize_blocks_ordering():
     from vllm.v1.core.block_pool import BlockPool
 
     pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)
-    c_lru, d1, d2, d3, pinned, uncached = pool.get_new_blocks(6)
+    c_lru, d1, d2, d3, pinned, uncached, spare = pool.get_new_blocks(7)
+    pool.free_blocks([spare])
     for idx, blk in enumerate((c_lru, d1, d2, d3, pinned)):
         blk.set_block_hash(
             make_block_hash_with_group_id(BlockHash(f"h{idx}".encode()), 0)
@@ -1017,10 +1023,11 @@ def test_block_pool_free_and_deprioritize_blocks_ordering():
     assert pool.get_offload_candidates(6) == [d1, d2, d3, c_lru]
     assert pool.get_new_blocks(1) == [uncached]
     assert d1.block_hash is not None
-    # One more empty block precedes both batches of deprioritized blocks.
-    allocated = pool.get_new_blocks(5)
-    assert allocated[1:] == [d1, d2, d3, c_lru]
-    assert pinned not in allocated
+    # Single-block allocations reveal the eviction order even when the
+    # allocator sorts the IDs returned from a batch.
+    for expected in (spare, d1, d2, d3, c_lru):
+        assert pool.get_new_blocks(1) == [expected]
+    assert pinned.ref_cnt == 1
 
 
 def test_generate_block_hash_extra_keys():
