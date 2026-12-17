@@ -37,3 +37,6 @@ docker manifest push vllm/vllm-openai:"$TAG_NAME"-"$BUILDKITE_COMMIT"
 # mirror the mutable tag to the vllm/vllm alias, e.g. vllm/vllm:nightly or vllm/vllm:nightly-cu134
 # (registry-side copy of a manifest list, so the digest is kept)
 docker buildx imagetools create -t vllm/vllm:nightly"$ORIG_TAG_SUFFIX" vllm/vllm-openai:"$TAG_NAME"
+
+timeout -k 30s 20m .buildkite/scripts/mirror-to-hf.sh vllm/vllm "nightly$ORIG_TAG_SUFFIX" ||
+  echo "WARNING: Hugging Face mirror failed for nightly$ORIG_TAG_SUFFIX, continuing"
