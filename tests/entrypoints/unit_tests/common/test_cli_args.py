@@ -78,6 +78,21 @@ def test_config_arg_parsing(serve_parser, cli_config_file):
     assert args.port == 9000
 
 
+def test_config_arg_parsing_with_equals(serve_parser, cli_config_file):
+    space_form = serve_parser.parse_args(["--config", cli_config_file])
+    equals_form = serve_parser.parse_args([f"--config={cli_config_file}"])
+    assert vars(equals_form) == vars(space_form)
+    assert equals_form.port == 12312
+
+    args = serve_parser.parse_args([f"--config={cli_config_file}", "--port", "9000"])
+    assert args.port == 9000
+    args = serve_parser.parse_args(["--port", "9000", f"--config={cli_config_file}"])
+    assert args.port == 9000
+
+    with pytest.raises(ValueError, match="No config file specified"):
+        serve_parser.parse_args(["--config="])
+
+
 def test_logging_config_cli_args(serve_parser):
     args = serve_parser.parse_args(
         [
