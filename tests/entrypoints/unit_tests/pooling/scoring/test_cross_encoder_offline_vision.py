@@ -6,11 +6,12 @@ import weakref
 import pytest
 from PIL import Image, ImageDraw
 
-from tests.utils import ROCM_ENGINE_KWARGS, VLLM_PATH
+from tests.utils import ROCM_ENGINE_KWARGS
 from vllm import PoolingParams, ScoringRequestOutput
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.utils import encode_image_url, fetch_image
 from vllm.platforms import current_platform
+from vllm.transformers_utils.chat_templates.registry import CHAT_TEMPLATES_DIR
 
 # =============================================================================
 # Constants
@@ -22,7 +23,7 @@ HF_OVERRIDES = {
     "classifier_from_token": ["no", "yes"],
     "is_original_qwen3_reranker": True,
 }
-TEMPLATE = VLLM_PATH / "examples/pooling/score/template/qwen3_vl_reranker.jinja"
+TEMPLATE = CHAT_TEMPLATES_DIR / "qwen3_vl_reranker.jinja"
 
 ROCM_ATTN_BACKENDS = [
     "ROCM_ATTN",

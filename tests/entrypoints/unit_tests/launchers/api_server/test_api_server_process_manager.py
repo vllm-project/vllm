@@ -987,6 +987,21 @@ def test_rust_frontend_args_resolve_skip_model_name_validation(
     ) == (env is not None)
 
 
+def test_rust_frontend_args_resolve_builtin_chat_template():
+    """The Rust frontend gets the path of the built-in template a missing
+    --chat-template path names."""
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.transformers_utils.chat_templates.registry import CHAT_TEMPLATES_DIR
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["--model", "org/model", "--chat-template", "examples/template_chatml.jinja"]
+    )
+    result = rust_frontend_args(args, None)
+
+    assert result["chat_template"] == str(CHAT_TEMPLATES_DIR / "template_chatml.jinja")
+
+
 def test_rust_frontend_parent_releases_listening_sockets(monkeypatch):
     """The parent's copies must not keep the ports listening once Rust has them."""
     import subprocess as subprocess_mod

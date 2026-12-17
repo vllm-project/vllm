@@ -28,13 +28,11 @@ from vllm.renderers.hf import (
     safe_apply_chat_template,
 )
 from vllm.tokenizers import get_tokenizer
+from vllm.transformers_utils.chat_templates.registry import CHAT_TEMPLATES_DIR
 
 from ..models.registry import HF_EXAMPLE_MODELS
-from ..utils import VLLM_PATH
 
-EXAMPLES_DIR = VLLM_PATH / "examples"
-
-chatml_jinja_path = VLLM_PATH / "examples/template_chatml.jinja"
+chatml_jinja_path = CHAT_TEMPLATES_DIR / "template_chatml.jinja"
 assert chatml_jinja_path.exists()
 
 
@@ -142,18 +140,13 @@ def test_apply_prompt_embeds_keeps_engine_token_ids_in_vocabulary() -> None:
         renderer.shutdown()
 
 
-def test_load_chat_template():
-    # Testing chatml template
-    template_content = load_chat_template(chat_template=chatml_jinja_path)
-
-    # Test assertions
-    assert template_content is not None
-    # Hard coded value for template_chatml.jinja
-    assert (
-        template_content
-        == """{% for message in messages %}{{'<|im_start|>' + message['role'] + '\\n' + message['content']}}{% if (loop.last and add_generation_prompt) or not loop.last %}{{ '<|im_end|>' + '\\n'}}{% endif %}{% endfor %}
-{% if add_generation_prompt and messages[-1]['role'] != 'assistant' %}{{ '<|im_start|>assistant\\n' }}{% endif %}"""  # noqa: E501
-    )
+@pytest.mark.parametrize(
+    "chat_template",
+    [chatml_jinja_path, "template_chatml.jinja", "examples/template_chatml.jinja"],
+)
+def test_load_chat_template(chat_template):
+    """A path that does not exist loads the built-in template of that name."""
+    assert load_chat_template(chat_template) == chatml_jinja_path.read_text()
 
 
 def test_no_load_chat_template_filelike():
@@ -648,9 +641,9 @@ def test_resolve_content_format_fallbacks(model, expected_format):
         ("template_falcon_180b.jinja", "string"),
         ("template_falcon.jinja", "string"),
         ("template_inkbot.jinja", "string"),
-        ("pooling/embed/template/dse_qwen2_vl.jinja", "openai"),
-        ("pooling/embed/template/vlm2vec_phi3v.jinja", "openai"),
-        ("pooling/embed/template/vlm2vec_qwen2vl.jinja", "openai"),
+        ("dse_qwen2_vl.jinja", "openai"),
+        ("vlm2vec_phi3v.jinja", "openai"),
+        ("vlm2vec_qwen2vl.jinja", "openai"),
         ("tool_chat_template_granite_20b_fc.jinja", "string"),
         ("tool_chat_template_hermes.jinja", "string"),
         ("tool_chat_template_internlm2_tool.jinja", "string"),
@@ -669,7 +662,7 @@ def test_resolve_content_format_examples(template_path, expected_format):
     # one loaded below; ``chat_template`` is not part of ``TokenizerLike``.
     dummy_tokenizer.chat_template = None  # type: ignore[attr-defined]
 
-    chat_template = load_chat_template(EXAMPLES_DIR / template_path)
+    chat_template = load_chat_template(CHAT_TEMPLATES_DIR / template_path)
     assert isinstance(chat_template, str)
 
     print("[TEXT]")
@@ -1185,7 +1178,7 @@ GRANITE_20B_FC_TOOLS = [
 
 
 class TestGranite20bFcSystemMessage:
-    """`examples/tool_chat_template_granite_20b_fc.jinja` regression tests.
+    """`tool_chat_template_granite_20b_fc.jinja` regression tests.
 
     The template lifts the system message out of the conversation and renders
     it as a `SYSTEM:` preamble, so its message loop has no branch for the
@@ -1197,7 +1190,7 @@ class TestGranite20bFcSystemMessage:
     @pytest.fixture
     def chat_template(self):
         template = load_chat_template(
-            EXAMPLES_DIR / "tool_chat_template_granite_20b_fc.jinja"
+            CHAT_TEMPLATES_DIR / "tool_chat_template_granite_20b_fc.jinja"
         )
         assert isinstance(template, str)
         return template

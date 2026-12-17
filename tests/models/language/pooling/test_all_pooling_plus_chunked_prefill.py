@@ -5,9 +5,9 @@ import torch
 from transformers import AutoModel
 
 from tests.models.utils import check_embeddings_close
-from tests.utils import VLLM_PATH
 from vllm import TokensPrompt
 from vllm.config import PoolerConfig
+from vllm.transformers_utils.chat_templates.registry import CHAT_TEMPLATES_DIR
 
 
 @pytest.mark.parametrize(
@@ -61,7 +61,7 @@ _RERANKER_HF_OVERRIDES = {
     "classifier_from_token": ["no", "yes"],
     "is_original_qwen3_reranker": True,
 }
-_RERANKER_TEMPLATE = VLLM_PATH / "examples/pooling/score/template/qwen3_reranker.jinja"
+_RERANKER_TEMPLATE = CHAT_TEMPLATES_DIR / "qwen3_reranker.jinja"
 
 
 @pytest.mark.parametrize("model", ["Qwen/Qwen3-Reranker-0.6B"])

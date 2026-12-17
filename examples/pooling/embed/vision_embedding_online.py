@@ -100,7 +100,7 @@ def run_dse_qwen2_vl(client: OpenAI, model: str):
         --runner pooling \
         --trust-remote-code \
         --max-model-len 8192 \
-        --chat-template examples/pooling/embed/template/dse_qwen2_vl.jinja
+        --chat-template dse_qwen2_vl.jinja
     """
     response = create_chat_embeddings(
         client,
@@ -308,7 +308,7 @@ def run_vlm2vec(client: OpenAI, model: str):
         --runner pooling \
         --trust-remote-code \
         --max-model-len 4096 \
-        --chat-template examples/pooling/embed/template/vlm2vec_phi3v.jinja
+        --chat-template vlm2vec_phi3v.jinja
     """
     response = create_chat_embeddings(
         client,

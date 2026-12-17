@@ -6,6 +6,9 @@ from pathlib import Path
 from typing import Any
 
 from vllm.exceptions import VLLMValidationError
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def has_request_chat_template(
@@ -38,10 +41,10 @@ def validate_chat_template(
         ):
             # Try to find the template in the built-in templates directory
             from vllm.transformers_utils.chat_templates.registry import (
-                CHAT_TEMPLATES_DIR,
+                get_builtin_chat_template_path,
             )
 
-            builtin_template_path = CHAT_TEMPLATES_DIR / chat_template
+            builtin_template_path = get_builtin_chat_template_path(chat_template)
             if not builtin_template_path.exists():
                 raise VLLMValidationError(
                     f"The supplied chat template string ({chat_template}) "
@@ -84,12 +87,13 @@ def _load_chat_template(
         if not any(c in chat_template for c in JINJA_CHARS):
             # Try to load from the built-in templates directory
             from vllm.transformers_utils.chat_templates.registry import (
-                CHAT_TEMPLATES_DIR,
+                get_builtin_chat_template_path,
             )
 
-            builtin_template_path = CHAT_TEMPLATES_DIR / chat_template
+            builtin_template_path = get_builtin_chat_template_path(chat_template)
             try:
                 with open(builtin_template_path) as f:
+                    logger.info("Using built-in chat template %s", f.name)
                     return f.read()
             except OSError:
                 msg = (

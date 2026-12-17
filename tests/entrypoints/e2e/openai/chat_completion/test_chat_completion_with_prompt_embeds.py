@@ -15,14 +15,15 @@ from openai import BadRequestError
 from PIL import Image
 from transformers import AutoConfig
 
-from tests.utils import VLLM_PATH, RemoteOpenAIServer
+from tests.utils import RemoteOpenAIServer
 from vllm.multimodal.utils import encode_image_url
 from vllm.platforms import current_platform
+from vllm.transformers_utils.chat_templates.registry import CHAT_TEMPLATES_DIR
 
 pytestmark = pytest.mark.skip_rust_frontend("does not support --enable-prompt-embeds")
 
 MODEL_NAME = "facebook/opt-125m"
-CHAT_TEMPLATE = VLLM_PATH / "examples/template_chatml.jinja"
+CHAT_TEMPLATE = CHAT_TEMPLATES_DIR / "template_chatml.jinja"
 REASONING_CHAT_TEMPLATE = (
     "{% for m in messages %}{{ '<|im_start|>' + m['role'] + '\\n' }}"
     "{% if m.get('reasoning') %}"

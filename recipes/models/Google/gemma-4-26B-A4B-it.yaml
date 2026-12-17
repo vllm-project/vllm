@@ -58,7 +58,7 @@ features:
       - "--tool-call-parser"
       - "gemma4"
       - "--chat-template"
-      - "examples/tool_chat_template_gemma4.jinja"
+      - "tool_chat_template_gemma4.jinja"
     hardware_overrides:
       dgx_spark_gb10:
         args:
@@ -351,7 +351,7 @@ guide: |
     --enable-auto-tool-choice \
     --reasoning-parser gemma4 \
     --tool-call-parser gemma4 \
-    --chat-template examples/tool_chat_template_gemma4.jinja \
+    --chat-template tool_chat_template_gemma4.jinja \
     --limit-mm-per-prompt.image 4 \
     --async-scheduling \
     --host 0.0.0.0 \
@@ -410,7 +410,7 @@ guide: |
     --tensor-parallel-size 1 \
     --enable-auto-tool-choice \
     --tool-call-parser gemma4 \
-    --chat-template examples/tool_chat_template_gemma4.jinja \
+    --chat-template tool_chat_template_gemma4.jinja \
     --reasoning-parser gemma4
   ```
 
@@ -447,7 +447,7 @@ guide: |
     --enable-auto-tool-choice \
     --reasoning-parser gemma4 \
     --tool-call-parser gemma4 \
-    --chat-template examples/tool_chat_template_gemma4.jinja \
+    --chat-template tool_chat_template_gemma4.jinja \
     --limit-mm-per-prompt.image 4 \
     --async-scheduling \
     --gpu-memory-utilization 0.9 \
@@ -490,7 +490,7 @@ guide: |
     --reasoning-parser gemma4 \
     --tool-call-parser gemma4 \
     --enable-auto-tool-choice \
-    --chat-template examples/tool_chat_template_gemma4.jinja
+    --chat-template tool_chat_template_gemma4.jinja
   ```
   Enable per-request via `extra_body={"chat_template_kwargs": {"enable_thinking": True}}`.
 
@@ -571,7 +571,7 @@ guide: |
   - [NVFP4 variant](https://huggingface.co/RedHatAI/gemma-4-26B-A4B-it-NVFP4)
   - [NVIDIA ModelOpt NVFP4 variant](https://huggingface.co/nvidia/Gemma-4-26B-A4B-NVFP4)
   - [Gemma docs](https://ai.google.dev/gemma/docs)
-  - [vLLM Gemma 4 tool-call template](https://github.com/vllm-project/vllm/blob/main/examples/tool_chat_template_gemma4.jinja)
+  - [vLLM Gemma 4 tool-call template](https://github.com/vllm-project/vllm/blob/main/vllm/transformers_utils/chat_templates/tool_chat_template_gemma4.jinja)
   - [TPU recipes: Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4)
   - [TPU recipes: Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/)
   - [Xeon 6 recipe: Gemma 4 26B-A4B IT](https://aiswcatalog.intel.com/models/google-gemma-4-26b-a4b-it)

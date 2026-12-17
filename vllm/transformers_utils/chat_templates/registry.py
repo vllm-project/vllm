@@ -67,6 +67,11 @@ def register_chat_template_fallback_path(
     _MODEL_TYPE_TO_CHAT_TEMPLATE_FALLBACK[model_type] = chat_template
 
 
+def get_builtin_chat_template_path(chat_template: str) -> Path:
+    """The template shipped with vLLM that has the file name of `chat_template`."""
+    return CHAT_TEMPLATES_DIR / Path(chat_template).name
+
+
 def get_chat_template_fallback_path(
     model_type: str,
     tokenizer_name_or_path: str,

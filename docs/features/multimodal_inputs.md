@@ -668,8 +668,8 @@ Our OpenAI-compatible server accepts multi-modal data via the [Chat Completions 
     If no default chat template is available, we will first look for a built-in fallback in [vllm/transformers_utils/chat_templates/registry.py](../../vllm/transformers_utils/chat_templates/registry.py).
     If no fallback is available, an error is raised and you have to provide the chat template manually via the `--chat-template` argument.
 
-    For certain models, we provide alternative chat templates inside [examples](../../examples).
-    For example, VLM2Vec uses [examples/pooling/embed/template/vlm2vec_phi3v.jinja](../../examples/pooling/embed/template/vlm2vec_phi3v.jinja) which is different from the default one for Phi-3-Vision.
+    For certain models, we provide alternative chat templates inside [vllm/transformers_utils/chat_templates](../../vllm/transformers_utils/chat_templates).
+    For example, VLM2Vec uses [vlm2vec_phi3v.jinja](../../vllm/transformers_utils/chat_templates/vlm2vec_phi3v.jinja) which is different from the default one for Phi-3-Vision.
 
 ### Media Download Cache
 

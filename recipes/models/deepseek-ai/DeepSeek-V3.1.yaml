@@ -39,7 +39,7 @@ features:
       - "--tool-call-parser"
       - "deepseek_v31"
       - "--chat-template"
-      - "examples/tool_chat_template_deepseekv31.jinja"
+      - "tool_chat_template_deepseekv31.jinja"
   reasoning:
     description: "Dynamic thinking mode via chat_template_kwargs={'thinking': true|false}. No separate parser flag is required; the chat template emits <think>...</think> content."
     args:
@@ -137,13 +137,13 @@ guide: |
   vLLM supports user-defined tool calling for DeepSeek-V3.1. Add these flags when launching
   the server. The example chat template ships in the official container and can also be
   downloaded from the vLLM repo:
-  [`tool_chat_template_deepseekv31.jinja`](https://github.com/vllm-project/vllm/blob/main/examples/tool_chat_template_deepseekv31.jinja).
+  [`tool_chat_template_deepseekv31.jinja`](https://github.com/vllm-project/vllm/blob/main/vllm/transformers_utils/chat_templates/tool_chat_template_deepseekv31.jinja).
 
   ```bash
   vllm serve ... \
     --enable-auto-tool-choice \
     --tool-call-parser deepseek_v31 \
-    --chat-template examples/tool_chat_template_deepseekv31.jinja
+    --chat-template tool_chat_template_deepseekv31.jinja
   ```
 
   ## Client Usage
@@ -193,4 +193,4 @@ guide: |
   ## References
 
   - [DeepSeek-V3.1 on Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V3.1)
-  - [vLLM tool chat template for DeepSeek-V3.1](https://github.com/vllm-project/vllm/blob/main/examples/tool_chat_template_deepseekv31.jinja)
+  - [vLLM tool chat template for DeepSeek-V3.1](https://github.com/vllm-project/vllm/blob/main/vllm/transformers_utils/chat_templates/tool_chat_template_deepseekv31.jinja)

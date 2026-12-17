@@ -149,7 +149,7 @@ To use a different template for one call, pass `chat_template` to `LLM.chat`.
 ```python
 from vllm.renderers.chat_utils import load_chat_template
 
-# You can find a list of existing chat templates under `examples/`
+# You can find a list of built-in chat templates under `vllm/transformers_utils/chat_templates/`
 custom_template = load_chat_template(chat_template="<path_to_template>")
 print("Loaded chat template:", custom_template)
 
