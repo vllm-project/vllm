@@ -961,8 +961,8 @@ class OutputProcessor:
             output.new_sampling_mask = output.new_sampling_mask.slice_request(
                 0, num_kept
             )
-        if output.new_activation_scores is not None:
-            output.new_activation_scores = output.new_activation_scores[:num_kept]
+        if (scores := output.new_activation_scores) is not None:
+            output.new_activation_scores = scores[:num_kept] if num_kept else None
         if output.routed_experts is not None:
             req_state.routed_experts_chunks[-1] = output.routed_experts[:-num_dropped]
 

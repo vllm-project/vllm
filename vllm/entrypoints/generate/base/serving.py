@@ -175,15 +175,13 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
     ) -> ErrorResponse | None:
         if not request.return_activation_scores:
             return None
-        vllm_config = getattr(self.engine_client, "vllm_config", None)
-        if vllm_config is not None and vllm_config.activation_monitor_config is None:
-            return self.create_error_response(
-                VLLMValidationError(
-                    "return_activation_scores requires --activation-monitor-config",
-                    parameter="return_activation_scores",
-                )
-            )
-        return None
+        cfg = getattr(self.engine_client, "vllm_config", None)
+        if cfg is None or cfg.activation_monitor_config is not None:
+            return None
+        msg = "return_activation_scores requires --activation-monitor-config"
+        return self.create_error_response(
+            VLLMValidationError(msg, parameter="return_activation_scores")
+        )
 
     def create_streaming_error_response(
         self,

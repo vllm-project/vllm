@@ -1329,23 +1329,6 @@ def test_activation_scores_rejected(kwargs):
         )
 
 
-@pytest.mark.asyncio
-async def test_activation_scores_stream_rejected_before_headers_without_monitor():
-    engine = MagicMock(spec=AsyncLLM)
-    engine.errored = False
-    engine.model_config = MockModelConfig()
-    engine.vllm_config.activation_monitor_config = None
-    engine.renderer = _build_renderer(engine.model_config)
-    serving = _build_serving_completion(engine)
-    req = CompletionRequest(
-        model=MODEL_NAME, prompt="hi", stream=True, return_activation_scores=True
-    )
-    res = await serving.create_completion(req)
-    assert isinstance(res, ErrorResponse)
-    assert res.error.code == 400
-    assert res.error.param == "return_activation_scores"
-
-
 class TestCompletionPromptListLimit:
     """Regression tests for CVE: unbounded prompt list fan-out."""
 

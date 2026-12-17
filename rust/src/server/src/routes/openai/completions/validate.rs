@@ -291,24 +291,15 @@ mod tests {
 
     #[test]
     fn validate_request_rejects_prompt_only_without_echo() {
-        let request = CompletionRequest {
+        let mut request = CompletionRequest {
             stream: false,
             echo: false,
             max_tokens: Some(0),
             ..base_request()
         };
         assert!(validate_request(&request).is_err());
-    }
-
-    #[test]
-    fn validate_request_rejects_prompt_only_echo_activation_scores() {
-        let request = CompletionRequest {
-            stream: false,
-            echo: true,
-            max_tokens: Some(0),
-            return_activation_scores: true,
-            ..base_request()
-        };
+        request.echo = true;
+        request.return_activation_scores = true;
         assert!(validate_request(&request).is_err());
     }
 }

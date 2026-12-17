@@ -328,7 +328,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Speculative decoding.
         self.speculator = None
-        self.use_aux_hidden_state_outputs = False
+        self.use_aux_hidden_state_outputs = (
+            self.vllm_config.activation_monitor_config is not None
+        )
         self.activation_monitor: ActivationMonitorRunner | None = None
         if self.speculative_config is not None:
             if self.is_last_pp_rank:
@@ -336,7 +338,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.vllm_config, self.device, self.req_states
                 )
 
-            self.use_aux_hidden_state_outputs = (
+            self.use_aux_hidden_state_outputs |= (
                 self.speculative_config.uses_aux_hidden_states
             )
 
@@ -453,7 +455,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
 
             if self.vllm_config.activation_monitor_config is not None:
-                self.use_aux_hidden_state_outputs = True
                 if self.is_last_pp_rank:
                     self.activation_monitor = ActivationMonitorRunner(
                         self.model, self.vllm_config, self.device

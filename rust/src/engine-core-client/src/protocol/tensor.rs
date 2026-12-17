@@ -221,15 +221,6 @@ pub enum ArrayRowsError {
     RowSizeOverflow { shape: Vec<usize> },
     #[error("array data is an unresolved auxiliary frame")]
     UnresolvedAuxFrame,
-    #[error("array data has {len} bytes, expected shape {shape:?}")]
-    DataLength { len: usize, shape: Vec<usize> },
-    #[error("array contains non-finite float value")]
-    NonFinite,
-    #[error("expected a float32 matrix, got {dtype:?} {shape:?}")]
-    NotF32Matrix {
-        dtype: NumpyDtype,
-        shape: Vec<usize>,
-    },
     #[error(
         "cannot concatenate {dtype:?} {shape:?} rows onto {first_dtype:?} {first_shape:?} rows"
     )]
@@ -332,37 +323,26 @@ impl WireNdArray {
         Some(bytes.chunks_exact(4).map(|c| decode(c.try_into().unwrap())).collect())
     }
 
-    pub fn f32_rows(&self) -> Result<Vec<Vec<f32>>, ArrayRowsError> {
-        let is_matrix = matches!(self.shape[..], [_, n] if n > 0);
-        if self.dtype.scalar != TensorDtype::F32 || !is_matrix {
-            return Err(ArrayRowsError::NotF32Matrix {
-                dtype: self.dtype,
-                shape: self.shape.clone(),
-            });
-        }
-        let (row_bytes, bytes) = (self.row_bytes()?, self.raw_bytes()?);
-        if self.shape[0].checked_mul(row_bytes) != Some(bytes.len()) {
-            return Err(ArrayRowsError::DataLength {
-                len: bytes.len(),
-                shape: self.shape.clone(),
-            });
+    pub fn f32_rows(&self) -> Option<Vec<Vec<f32>>> {
+        let [rows, cols] = self.shape[..] else {
+            return None;
+        };
+        let bytes = self.data.as_raw_view()?;
+        if self.dtype.scalar != TensorDtype::F32
+            || cols == 0
+            || rows.checked_mul(cols)?.checked_mul(4) != Some(bytes.len())
+        {
+            return None;
         }
         let decode = match self.dtype.endianness {
             Endianness::Little => f32::from_le_bytes,
             Endianness::Big => f32::from_be_bytes,
             Endianness::Native => f32::from_ne_bytes,
         };
-        bytes
-            .chunks_exact(row_bytes)
-            .map(|r| {
-                r.chunks_exact(4)
-                    .map(|b| {
-                        let v = decode(b.try_into().unwrap());
-                        v.is_finite().then_some(v).ok_or(ArrayRowsError::NonFinite)
-                    })
-                    .collect()
-            })
-            .collect()
+        let vals: Vec<f32> = bytes.chunks_exact(4).map(|c| decode(c.try_into().unwrap())).collect();
+        vals.iter()
+            .all(|v| v.is_finite())
+            .then(|| vals.chunks_exact(cols).map(<[f32]>::to_vec).collect())
     }
 }
 
@@ -529,21 +509,19 @@ mod tests {
 
     #[test]
     fn f32_rows_decode_whole_float32_rows() {
+        let f32_le = NumpyDtype::little(TensorDtype::F32);
         let le = [0.25_f32, 0.3, -1.5, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let array = WireNdArray::from_raw(NumpyDtype::little(TensorDtype::F32), vec![2, 2], le);
-        assert_eq!(array.f32_rows(), Ok(vec![vec![0.25, 0.3], vec![-1.5, 2.0]]));
-        let bad = WireNdArray::from_raw(TensorDtype::F32, vec![2, 2], vec![0; 12]);
-        assert!(matches!(
-            bad.f32_rows(),
-            Err(ArrayRowsError::DataLength { .. })
-        ));
+        assert_eq!(
+            WireNdArray::from_raw(f32_le, vec![2, 2], le).f32_rows(),
+            Some(vec![vec![0.25, 0.3], vec![-1.5, 2.0]])
+        );
+        assert_eq!(
+            WireNdArray::from_raw(f32_le, vec![2, 2], vec![0; 12]).f32_rows(),
+            None
+        );
         for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let non_finite = WireNdArray::from_raw(
-                NumpyDtype::little(TensorDtype::F32),
-                vec![1, 1],
-                v.to_le_bytes().to_vec(),
-            );
-            assert_eq!(non_finite.f32_rows(), Err(ArrayRowsError::NonFinite));
+            let bad = WireNdArray::from_raw(f32_le, vec![1, 1], v.to_le_bytes().to_vec());
+            assert_eq!(bad.f32_rows(), None);
         }
     }
 

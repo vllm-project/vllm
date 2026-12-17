@@ -1861,23 +1861,14 @@ async def test_activation_scores_follow_token_ids(stream, include_reasoning):
         resp = await chat.chat_completion_full_generator(req, gen, *args, parser=parser)
         rows = resp.choices[0].activation_scores or []
     assert rows == (scores.tolist() if include_reasoning else [])
-
-
-@pytest.mark.asyncio
-async def test_chat_activation_scores_stream_rejected_before_headers_without_monitor():
-    engine = _build_mock_engine()
-    engine.vllm_config.activation_monitor_config = None
-    chat = _build_serving_chat(engine)
-    req = ChatCompletionRequest(
-        model=MODEL_NAME,
-        messages=[{"role": "user", "content": "hi"}],
-        stream=True,
-        return_activation_scores=True,
-    )
-    res = await chat.create_chat_completion(req)
-    assert isinstance(res, ErrorResponse)
-    assert res.error.code == 400
-    assert res.error.param == "return_activation_scores"
+    if not stream and include_reasoning:
+        engine = _build_mock_engine()
+        engine.vllm_config.activation_monitor_config = None
+        err = await _build_serving_chat(engine).create_chat_completion(
+            req.model_copy(update={"stream": True})
+        )
+        assert isinstance(err, ErrorResponse)
+        assert (err.error.code, err.error.param) == (400, "return_activation_scores")
 
 
 async def _render_chat_prompt_token_ids(

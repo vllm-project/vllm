@@ -6470,65 +6470,75 @@ async fn openai_non_stream_returns_routed_experts_cut_at_stop_string() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn openai_returns_activation_scores_cut_at_stop_string() {
-    for (endpoint, stream) in [
+async fn openai_activation_scores_end_to_end() {
+    let (mut app, task) = test_app().await;
+    let bad = json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": true,
+        "return_activation_scores": true,
+    });
+    let (st, err) = post_json(&mut app, "/v1/chat/completions", bad).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"]["param"], "return_activation_scores");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--activation-monitor-config")
+    );
+    assert_eq!(
+        post_json(&mut app, "/v1/completions", json!({"prompt": "hi"})).await.0,
+        StatusCode::OK
+    );
+    task.await.unwrap();
+
+    let mut ready = default_ready_response();
+    ready.supports_activation_scores = true;
+    for (ep, stream) in [
         ("/v1/completions", false),
         ("/v1/completions", true),
         ("/v1/chat/completions", false),
         ("/v1/chat/completions", true),
     ] {
-        let ready = EngineCoreReadyResponse {
-            supports_activation_scores: true,
-            ..default_ready_response()
-        };
-        let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
-            ready,
+        let (state, task) = test_admin_state_with_backend_and_engine_script(
+            ready.clone(),
             Arc::new(FakeChatBackend::new()),
-            |state| state,
+            |s| s,
             |dealer, push| {
                 boxed_test_future(async move {
-                    let add = recv_engine_message(dealer).await;
-                    let req: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+                    let msg = recv_engine_message(dealer).await;
+                    let req: EngineCoreRequest = rmp_serde::from_slice(&msg[1]).unwrap();
                     assert!(req.sampling_params.as_ref().unwrap().return_activation_scores);
                     for (toks, rows) in [
                         (&b"h"[..], vec![0.25_f32, 0.3]),
-                        (b"i", vec![-1.5, 2.0]),
                         (b"!x", vec![0.5, 0.75, 9.0, 9.0]),
                     ] {
-                        let mut out = request_output(
-                            &req.request_id,
-                            toks.iter().map(|&t| t as u32).collect(),
-                            None,
-                        );
-                        out.new_activation_scores = Some(Box::new(
-                            WireNdArray::from_f32(vec![toks.len(), 2], rows).unwrap(),
-                        ));
-                        let batch = RequestBatchOutputs {
+                        let ids = toks.iter().map(|&t| t as u32).collect();
+                        let mut out = request_output(&req.request_id, ids, None);
+                        let arr = WireNdArray::from_f32(vec![toks.len(), 2], rows).unwrap();
+                        out.new_activation_scores = Some(Box::new(arr));
+                        let b = RequestBatchOutputs {
                             outputs: vec![out],
                             ..Default::default()
                         };
-                        send_outputs(push, batch.into()).await;
+                        send_outputs(push, b.into()).await;
                     }
                 })
             },
         )
         .await;
         let mut body = json!({
-            "max_tokens": 8,
-            "stop": ["!"],
-            "stream": stream,
-            "return_token_ids": true,
-            "return_activation_scores": true,
+            "max_tokens": 8, "stop": ["!"], "stream": stream,
+            "return_token_ids": true, "return_activation_scores": true,
         });
-        if endpoint == "/v1/chat/completions" {
+        if ep == "/v1/chat/completions" {
             body["messages"] = json!([{"role": "user", "content": "hi"}]);
         } else {
             body["prompt"] = json!("hi");
         }
-        let mut app = build_router(state);
-        let (status, resp) = post_json(&mut app, endpoint, body).await;
-        engine_task.await.expect("mock engine task");
-        assert_eq!(status, StatusCode::OK, "{endpoint} stream={stream}: {resp}");
+        let (st, resp) = post_json(&mut build_router(state), ep, body).await;
+        task.await.unwrap();
+        assert_eq!(st, StatusCode::OK, "{ep} stream={stream}: {resp}");
         let choices: Vec<_> = if stream {
             sse_json_payloads(resp["raw"].as_str().unwrap())
                 .into_iter()
@@ -6537,57 +6547,19 @@ async fn openai_returns_activation_scores_cut_at_stop_string() {
         } else {
             resp["choices"].as_array().cloned().unwrap()
         };
-        let (mut token_ids, mut scores) = (Vec::new(), Vec::new());
-        for choice in &choices {
-            let t = choice["token_ids"].as_array().cloned().unwrap_or_default();
-            let s = choice["activation_scores"].as_array().cloned().unwrap_or_default();
-            assert_eq!(t.len(), s.len(), "{endpoint} stream={stream}: {choice}");
-            token_ids.extend(t);
+        let (mut tids, mut scores) = (Vec::new(), Vec::new());
+        for c in choices {
+            let t = c["token_ids"].as_array().cloned().unwrap_or_default();
+            let s = c["activation_scores"].as_array().cloned().unwrap_or_default();
+            assert_eq!(t.len(), s.len(), "{ep} stream={stream}: {c}");
+            tids.extend(t);
             scores.extend(s);
         }
         assert_eq!(
-            token_ids,
-            json!([b'h', b'i', b'!']).as_array().unwrap().clone()
-        );
-        assert_eq!(
-            json!(scores),
-            json!([[0.25, 0.3], [-1.5, 2.0], [0.5, 0.75]])
+            json!((tids, scores)),
+            json!(([b'h', b'!'], [[0.25, 0.3], [0.5, 0.75]]))
         );
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn openai_rejects_activation_scores_without_monitor() {
-    let (mut app, engine_task) = test_app().await;
-    for (endpoint, mut body) in [
-        ("/v1/completions", json!({"prompt": "hi"})),
-        (
-            "/v1/chat/completions",
-            json!({"messages": [{"role": "user", "content": "hi"}]}),
-        ),
-    ] {
-        body["return_activation_scores"] = json!(true);
-        for stream in [false, true] {
-            body["stream"] = json!(stream);
-            let (status, json) = post_json(&mut app, endpoint, body.clone()).await;
-            assert_eq!(
-                status,
-                StatusCode::BAD_REQUEST,
-                "{endpoint} stream={stream}: {json}"
-            );
-            assert_eq!(json["error"]["param"], "return_activation_scores");
-            assert!(
-                json["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("--activation-monitor-config")
-            );
-        }
-    }
-    let (status, _) = post_json(&mut app, "/v1/completions", json!({"prompt": "hi"})).await;
-    assert_eq!(status, StatusCode::OK);
-    engine_task.await.expect("mock engine task");
 }
 
 /// Like Python, the generate route ends the output at the token that

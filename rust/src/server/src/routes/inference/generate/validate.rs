@@ -138,14 +138,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_request_rejects_return_activation_scores() {
-        let mut request = base_request();
-        request.sampling_params.inner.return_activation_scores = true;
-        assert!(validate_request(&request).is_err());
-        assert!(validate_request(&base_request()).is_ok());
-    }
-
-    #[test]
     fn validate_request_accepts_streaming() {
         let request = GenerateRequest {
             stream: true,

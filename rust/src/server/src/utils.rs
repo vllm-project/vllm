@@ -36,10 +36,7 @@ pub(crate) fn activation_scores_json(
     scores: Option<&WireNdArray>,
 ) -> Result<Option<Vec<Vec<f32>>>, ApiError> {
     scores
-        .map(|s| {
-            s.f32_rows()
-                .map_err(|e| server_error!("invalid activation scores: {}", e.as_report()))
-        })
+        .map(|s| s.f32_rows().ok_or_else(|| server_error!("invalid activation scores")))
         .transpose()
 }
 

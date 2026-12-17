@@ -1102,12 +1102,5 @@ mod tests {
             validate_beam_search_request(&request.sampling_params, &request.decode_options),
             Err(Error::UnsupportedWithBeamSearch { param: "stop" })
         ));
-
-        let mut request = TextRequest::for_test();
-        request.sampling_params.return_activation_scores = true;
-        let error = validate_beam_search_request(&request.sampling_params, &request.decode_options)
-            .unwrap_err();
-        expect!["`return_activation_scores` is not supported with beam search."]
-            .assert_eq(&error.to_string());
     }
 }

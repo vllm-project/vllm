@@ -302,7 +302,7 @@ class ECConnectorOutput:
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class ActivationScores:
     scores: np.ndarray
     cu_num_logits: np.ndarray
@@ -310,16 +310,8 @@ class ActivationScores:
     def slice_request(self, req_idx: int, num_tokens: int) -> np.ndarray:
         s, e = int(self.cu_num_logits[req_idx]), int(self.cu_num_logits[req_idx + 1])
         rows = self.scores[s : s + num_tokens]
-        if (
-            s + num_tokens > e
-            or rows.ndim != 2
-            or rows.shape[0] != num_tokens
-            or rows.shape[1] == 0
-        ):
-            raise ValueError(
-                f"Invalid activation score slice: got {rows.shape} "
-                f"for {num_tokens} tokens in [{s}, {e})"
-            )
+        assert s + num_tokens <= e and rows.ndim == 2
+        assert rows.shape[0] == num_tokens and rows.shape[1] > 0
         return rows
 
 

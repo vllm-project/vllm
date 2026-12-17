@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import msgspec
 import pydantic
-import regex as re
 
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 
 if TYPE_CHECKING:
-    from vllm.config.model import ModelConfig
+    from vllm.config.vllm import VllmConfig
 
 _LAYER_TAP = re.compile(r"layer\.(\d+)\.input")
 
@@ -55,8 +55,23 @@ class ActivationMonitorConfig:
     def spec(self) -> ProbeSpec:
         return self._spec
 
-    def verify_with_model_config(self, model_config: "ModelConfig") -> None:
-        self._spec.tap_layers(model_config.hf_text_config.num_hidden_layers)
+    def verify_with_vllm_config(self, vllm_config: "VllmConfig") -> None:
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_cuda_alike():
+            raise NotImplementedError("Activation monitors require CUDA or ROCm")
+        if vllm_config.cache_config.kv_sharing_fast_prefill:
+            raise NotImplementedError(
+                "Activation monitors do not support kv_sharing_fast_prefill"
+            )
+        mc, sc = vllm_config.model_config, vllm_config.speculative_config
+        if sc is not None and sc.enable_adaptive_verification:
+            raise NotImplementedError(
+                "Activation monitors do not support enable_adaptive_verification"
+            )
+        if mc is not None:
+            t = sc.target_model_config if sc and mc is sc.draft_model_config else mc
+            self._spec.tap_layers(t.hf_text_config.num_hidden_layers)
 
     def compile_factors(self) -> CompileFactors:
         factors = get_compile_factors(self, {"model"})
