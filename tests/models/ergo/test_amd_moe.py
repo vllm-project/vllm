@@ -5,7 +5,6 @@ the per-expert RMSNorm hook, score prompts like its BF16 Triton experts on the
 same expert weights."""
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -20,6 +19,7 @@ from tests.models.ergo.test_mega_moe import (
     _spawned_multi_gpu_test,
     _write_checkpoint,
 )
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from tests.utils import multi_gpu_marks
 from vllm.inputs import TokensPrompt
 from vllm.platforms import current_platform
@@ -203,22 +203,30 @@ def _greedy(request_outputs) -> tuple[list[list[int]], torch.Tensor]:
 
 
 @pytest.mark.parametrize("num_rows", [64, 333])
-@_spawned
-def test_replicated_shared_expert_mxfp8_matches_bf16(monkeypatch, num_rows: int):
-    """The replicated prefill shared expert (`moe_fused_ep`): its MXFP8 copy
-    (weights and activations) stays close to an FP32 reference, and the BF16
-    copy closer, on Ergo's shared-expert shape."""
+@override_parallel_groups(SingleRankGroup())
+def test_replicated_shared_expert_mxfp8_matches_bf16(
+    default_vllm_config, monkeypatch, num_rows: int
+):
+    """The replicated prefill shared expert (`moe_fused_ep`) on Ergo's
+    shared-expert shape: its MXFP8 copy (weights and activations) stays close
+    to an FP32 reference, and the BF16 copy closer; online-MXFP8 linears' copy,
+    gathered from their MXFP8 weights, equals the MXFP8 copy quantized from the
+    same BF16 weights."""
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
     from vllm._aiter_ops import rocm_aiter_ops
 
     rocm_aiter_ops.refresh_env_variables()
     import vllm.model_executor.layers.utils  # noqa: F401  (registers the GEMM op)
-    from vllm.models.ergo.amd.ops import moe as ops_moe
-
-    # One rank: the TP all-gather of the weights is the identity.
-    monkeypatch.setattr(ops_moe, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(ops_moe, "tensor_model_parallel_all_gather", lambda x, d: x)
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.linear import (
+        ColumnParallelLinear,
+        RowParallelLinear,
+    )
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.models.ergo.amd.ops.moe import ReplicatedSharedExpert
 
     hidden, inter = 8192, 8192
     g = torch.Generator(device="cuda").manual_seed(0)
@@ -227,23 +235,44 @@ def test_replicated_shared_expert_mxfp8_matches_bf16(monkeypatch, num_rows: int)
         w = torch.randn(out_features, in_features, generator=g, device="cuda")
         return (w * in_features**-0.5).bfloat16()
 
-    up = SimpleNamespace(weight=SimpleNamespace(data=weight(inter, hidden)))
-    down = SimpleNamespace(weight=SimpleNamespace(data=weight(hidden, inter)))
+    w_up, w_down = weight(inter, hidden), weight(hidden, inter)
+
+    def shared_linears(quant_config):
+        with torch.device("cuda"):
+            up = ColumnParallelLinear(
+                hidden, inter, bias=False, quant_config=quant_config
+            )
+            down = RowParallelLinear(
+                inter, hidden, bias=False, quant_config=quant_config
+            )
+        for linear, w in ((up, w_up), (down, w_down)):
+            linear.weight.data.copy_(w)
+            linear.quant_method.process_weights_after_loading(linear)
+        return up, down
 
     def act(t: torch.Tensor) -> torch.Tensor:
         return torch.square(torch.relu(t))
 
     x = torch.randn(num_rows, hidden, generator=g, device="cuda").bfloat16()
-    ref = act(x.float() @ up.weight.data.float().t()) @ down.weight.data.float().t()
+    ref = act(x.float() @ w_up.float().t()) @ w_down.float().t()
 
     def rel_err(out: torch.Tensor) -> float:
         return ((out.float() - ref).norm() / ref.norm()).item()
 
-    mx = ops_moe.ReplicatedSharedExpert.prepare(up, down, act, prefer_mxfp8=True)
-    bf = ops_moe.ReplicatedSharedExpert.prepare(up, down, act, prefer_mxfp8=False)
-    assert mx is not None and mx.up_mxfp8 is not None
-    assert bf is not None and bf.up_bf16 is not None
-    mx_err, bf_err = rel_err(mx(x, act)), rel_err(bf(x, act))
+    bf16_linears = shared_linears(None)
+    mx = ReplicatedSharedExpert.prepare(*bf16_linears, act, prefer_mxfp8=True)
+    bf = ReplicatedSharedExpert.prepare(*bf16_linears, act, prefer_mxfp8=False)
+    online = ReplicatedSharedExpert.prepare(
+        *shared_linears(
+            OnlineQuantizationConfig(QuantizationConfigArgs(linear="mxfp8"))
+        ),
+        act,
+        prefer_mxfp8=False,
+    )
+    assert mx is not None and bf is not None and online is not None
+    mx_out = mx(x, act)
+    torch.testing.assert_close(online(x, act), mx_out, atol=0, rtol=0)
+    mx_err, bf_err = rel_err(mx_out), rel_err(bf(x, act))
     print(f"shared expert relative error: MXFP8 {mx_err:.4f}, BF16 {bf_err:.4f}")
     # Random weights: MXFP8 measures ~5.8% on gfx950, BF16 ~0.5%; a broken
     # quantize or shuffle path is near 100%.
