@@ -82,7 +82,7 @@ def gathers_context(layer: Any, vllm_config: "VllmConfig") -> bool:
     """Whether a layer's prefill rows attend a gathered context: under DCP,
     in rank-local batches (PCP or attention PCP)."""
     from vllm.platforms import current_platform
-    from vllm.v1.attention.ops.attention_pcp import token_sharded_groups
+    from vllm.v1.attention.ops.shardq import token_sharded_groups
 
     if not current_platform.is_cuda():
         return False

@@ -162,22 +162,26 @@ The query projection has no KV cache of its own. Set `-tp.q_proj` to `tp_size / 
 
 #### Sparse MLA prefill
 
-`-pcp.attention` must divide `tp_size` and requires model-wide PCP to be off. It defaults to `tp_size` when attention and the indexer have the same DCP size (1 or `tp_size`). Set `-pcp.attention 1` to disable it.
+Sparse MLA prefill token sharding (ShardQ) is off by default. With `-tp 4`, attention splits heads across four ranks. Add `-pcp.attention 4` to split prefill tokens across those ranks instead. The group size must divide `tp_size`, and model-wide PCP must be off.
 
-The split applies to prefill steps of at least `sparse_mla_attention_pcp_min_tokens` tokens on FlashInfer and FlashAttention sparse MLA, and on ROCm for models that opt in. FlashMLA sparse requires a DeepSeek quantized KV cache and fewer than 32 query heads per TP rank. Look for `Sharding sparse MLA prefill` in the worker log to confirm which groups the backend enabled.
+The split requires at least `sparse_mla_attention_pcp_min_tokens` prefill tokens. FlashInfer and FlashAttention sparse MLA support it. FlashMLA sparse requires a DeepSeek quantized KV cache and fewer than 32 query heads per TP rank. On ROCm, AITER sparse MLA requires fewer than 16 local heads and either an `fp8_ds_mla` cache or the AITER Triton kernel. By default on ROCm, the mean context length weighted by query tokens must also exceed 4096. Look for `Sharding sparse MLA prefill` in the worker log to confirm which groups the backend enabled.
 
 On NVIDIA GPUs, DeepSeek-V3.2 and models sharing its attention layer (including GLM-5.3 with `GlmMoeDsaForCausalLM`) can start the split at `q_proj`. Each rank keeps a copy of the query weights and projects a contiguous shard of tokens. This can make causal indexer work less balanced.
 
-This requires `-pcp.q_proj` and `-pcp.attention` to equal `tp_size` with DCP and model-wide PCP off. The projection keeps its usual head layout with pipeline parallelism, LoRA, HiSparse or incompatible padding or graph capture.
+Setting `-pcp.q_proj 4` also sets `-pcp.attention 4` unless specified separately. Both sizes must equal `tp_size` with DCP and model-wide PCP off. The projection keeps its usual head layout with pipeline parallelism, LoRA, HiSparse or incompatible padding or graph capture.
 
 #### Migrating existing settings
+
+The previous settings emit deprecation warnings and are scheduled for removal in v0.38.0. Explicit group sizes take precedence. The legacy environment variable still overrides the legacy CLI flag.
 
 | Previous setting | Replacement at `-tp 4` |
 | ---------------- | ---------------------- |
 | `--dcp-q-replicate` or `VLLM_DCP_Q_REPLICATE=1` with `-dcp 2` | `-dcp 2 -tp.q_proj 2` |
-| `sparse_mla_shard_q=false` | `-pcp.attention 1` |
+| `sparse_mla_shard_q=true` | `-pcp.attention 4` |
+| `sparse_mla_shard_q=false` | Omit both PCP group flags. |
 | `sparse_mla_shard_q_mode=fuse_sp` | `-pcp.q_proj 4` |
 | `sparse_mla_shard_q_min_tokens` | `--attention-config.sparse_mla_attention_pcp_min_tokens` |
+| `sparse_mla_shard_q_min_avg_context` | `--attention-config.sparse_mla_attention_pcp_min_avg_context` |
 
 ## Technical Discussions
 

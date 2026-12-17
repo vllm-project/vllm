@@ -1476,7 +1476,7 @@ def _gathers_topk(k_cache_prefix: str) -> bool:
 
 
 def reserve_topk_exchange(k_cache_prefix: str, *gathered: torch.Tensor) -> None:
-    """Profiling run: the layer's attention PCP gathers, live together."""
+    """Profiling run: the layer's ShardQ gathers, live together."""
     if _gathers_topk(k_cache_prefix):
         _ = [torch.empty_like(t) for t in gathered]
 

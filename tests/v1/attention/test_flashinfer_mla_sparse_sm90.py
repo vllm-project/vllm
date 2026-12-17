@@ -97,7 +97,7 @@ class FakeState:
 def make_impl(qk_rope, kv_dtype="fp8_e4m3", num_heads=2, topk_width=TOPK):
     impl = object.__new__(FlashInferMLASparseSM90Impl)
     impl.num_heads = num_heads
-    impl.use_attention_pcp = False
+    impl.use_shardq = False
     impl.head_size = HEAD + qk_rope
     impl.scale = (HEAD + qk_rope) ** -0.5
     impl.kv_lora_rank = HEAD
@@ -770,10 +770,10 @@ def test_supports_combination_gates(monkeypatch, default_vllm_config):
         ("auto", 0, False, False),
     ],
 )
-def test_attention_pcp_impl_eligibility(
+def test_shardq_impl_eligibility(
     monkeypatch, default_vllm_config, kv_dtype, rope_dim, enabled, expected
 ):
-    """Only eligible NoPE layers can opt into the shared attention PCP path."""
+    """Only eligible NoPE layers can opt into the shared ShardQ path."""
     config = default_vllm_config
     config.parallel_config.tensor_parallel_size = 8
     config.parallel_config.prefill_context_parallel_group_sizes = (
@@ -804,10 +804,10 @@ def test_attention_pcp_impl_eligibility(
         v_head_dim=256,
         kv_b_proj=None,
     )
-    assert impl.use_attention_pcp is expected
+    assert impl.use_shardq is expected
 
 
-def test_attention_pcp_reads_rank_local_topk_after_decodes(monkeypatch):
+def test_shardq_reads_rank_local_topk_after_decodes(monkeypatch):
     """All heads attend the rank's compact indices after the decode prefix."""
     monkeypatch.setattr(
         sm90_mod, "triton_convert_req_index_to_global_index", ref_convert
@@ -830,14 +830,13 @@ def test_attention_pcp_reads_rank_local_topk_after_decodes(monkeypatch):
 
 
 @pytest.mark.parametrize("num_decode", [0, 1])
-def test_attention_pcp_plans_rows_apart_from_decodes(monkeypatch, num_decode):
-    """A step whose prefill rows attend as their own batch plans only its
-    decode prefix; the rows plan their own contexts on the all-heads state."""
+def test_attention_pcp_plans_prefill_separately(monkeypatch, num_decode):
+    """Only the rank-local prefill batch uses the all-heads PCP plan."""
     builder = object.__new__(FlashInferMLASparseSM90Builder)
     builder.state = state = FakeState(TOPK)
     builder.prefill_state = None
     builder._adaptive_verification = False
-    builder.rows_state = rows_state = FakeState(TOPK)
+    builder.pcp_state = pcp_state = FakeState(TOPK)
     meta_cls = sm90_mod.FlashInferMLASparseSM90Metadata
 
     def build_batch(self, common_prefix_len, cam, *args):
@@ -855,22 +854,22 @@ def test_attention_pcp_plans_rows_apart_from_decodes(monkeypatch, num_decode):
         query_start_loc_cpu=torch.tensor([0, 1, 4, 7] if num_decode else [0, 3, 6]),
         seq_lens_cpu_upper_bound=torch.tensor(([1] if num_decode else []) + [10, 20]),
     )
-    meta = builder._build_batch(0, step, prefill_rows_start=num_decode)
+    meta = builder._build_batch(0, step, separate_prefill_start=num_decode)
     assert len(state.plan_calls) == num_decode
     if num_decode:
         assert meta.state is state
         assert state.plan_calls[0][1].tolist() == [1]
-    # The rank-local rows: runs of 1 and 2 tokens.
-    rows = SimpleNamespace(
+    # The rank owns runs of one and two prefill tokens.
+    prefill = SimpleNamespace(
         num_reqs=2,
         query_start_loc_cpu=torch.tensor([0, 1, 3]),
         seq_lens_cpu_upper_bound=torch.tensor([8, 20]),
     )
-    meta = builder._build_batch(0, rows, rows_topk_start=num_decode)
-    assert meta.state is rows_state
-    ((n, lens),) = rows_state.plan_calls
+    meta = builder._build_batch(0, prefill, prefill_topk_start=num_decode)
+    assert meta.state is pcp_state
+    ((n, lens),) = pcp_state.plan_calls
     assert n == 3 and lens.tolist() == [8, 19, 20]
-    assert rows_state.row_ids is None
+    assert pcp_state.row_ids is None
 
 
 @pytest.mark.skipif(

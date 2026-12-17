@@ -237,7 +237,7 @@ def _small_hyv4_dfly_config(config):
 
 def _small_hyv4_long_config(config):
     _small_hyv4_dfly_config(config)
-    # Attention PCP needs fewer than 16 heads per rank; 16 heads give 8 at TP2.
+    # ShardQ needs fewer than 16 heads per rank; 16 heads give 8 at TP2.
     config.update({"num_attention_heads": 16})
     return config
 
@@ -374,6 +374,7 @@ _ALL_CASES = {
             **_E2E_CASES["hy4"].engine_kwargs,
             "max_model_len": 4096,
             "max_num_batched_tokens": 2048,
+            "prefill_context_parallel_group_sizes": {"attention": 2},
             "attention_config": {"sparse_mla_attention_pcp_min_avg_context": 1},
         },
     ),

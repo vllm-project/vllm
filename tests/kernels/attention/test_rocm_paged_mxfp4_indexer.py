@@ -825,7 +825,7 @@ def test_decode_row_shard_matches_replicated(monkeypatch, world, query_lens):
 @pytest.mark.parametrize("world", [2, 4])
 @pytest.mark.parametrize("gather", [True, False], ids=["gather", "dense"])
 def test_prefill_attention_pcp_matches_replicated(monkeypatch, world, gather):
-    """Each TP rank scores its attention PCP tokens: the ratio-2 layer, the candidate
+    """Each TP rank scores its ShardQ tokens: the ratio-2 layer, the candidate
     source, and a consumer whose candidate rows of other ranks hold junk must
     select what the replicated run selects for them, and the exchange puts
     every row back in token order. Rows compare as sets: the top-k order

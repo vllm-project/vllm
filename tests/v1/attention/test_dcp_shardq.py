@@ -357,7 +357,7 @@ def test_plan_maps_rank_local_rows_to_their_requests(workspace, monkeypatch):
     """Under PCP a rank's two rows of a request share its pages; under
     attention PCP each run of a rank's tokens of a request does, and every
     rank pushes the step's requests after the decodes."""
-    from vllm.v1.attention.ops import attention_pcp
+    from vllm.v1.attention.ops import shardq
 
     mla_bytes = MLA_TOKEN_BYTES["fp8"]
     workspace(mla_bytes)
@@ -376,7 +376,7 @@ def test_plan_maps_rank_local_rows_to_their_requests(workspace, monkeypatch):
     # Attention PCP: rank 0 of 2 owns two runs of each of the 8-token
     # requests and one of the 4-token request.
     monkeypatch.setattr(
-        attention_pcp,
+        shardq,
         "get_pcp_group",
         lambda _: SimpleNamespace(world_size=2, rank_in_group=0),
     )
@@ -390,7 +390,7 @@ def test_plan_maps_rank_local_rows_to_their_requests(workspace, monkeypatch):
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=64)),
     )
     step = _common_metadata([(500, 1), (100, 8), (1000, 8), (0, 2)])
-    batch = attention_pcp.build_attention_pcp_batch(step, config)
+    batch = shardq.build_attention_pcp_batch(step, config)
     assert batch is not None
     np.testing.assert_array_equal(batch.row_requests, [0, 1, 1, 2, 2, 3])
     local = batch.common_attn_metadata
@@ -615,7 +615,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
     """One rank of a DCP = TP group running a real K3.1 DSA layer.
 
     The profile run allocates the workspace and runs one full-size DCP-path
-    step. DCP attention PCP steps (short pieces and leading decodes included) then
+    step. DCP ShardQ steps (short pieces and leading decodes included) then
     match the DCP path, top-k included, without compiling any kernel after
     warmup. Small steps, steps beyond the workspace, interleave-64 DCP and
     disaggregated decode instances keep the DCP path.
@@ -654,6 +654,9 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
         hf_config_override={"index_topk": TOPK},
     )
     config.parallel_config.decode_context_parallel_size = world
+    config.parallel_config.prefill_context_parallel_group_sizes = {
+        ParallelGroup.ATTENTION: world
+    }
     config.parallel_config.dcp_comm_backend = comm_backend
     config.cache_config.cache_dtype = cache_dtype
     config.attention_config.backend = AttentionBackendEnum.FLASHINFER_MLA_SPARSE
@@ -807,7 +810,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 # small for it.
                 dcp.workspace_pages = lambda _: 16
                 dcp_metadata = builder.build(0, step)
-                assert dcp_metadata.prefill_rows is None
+                assert dcp_metadata.prefill_batch is None
                 score(inputs, dcp_metadata, index_builder.build(0, index_step))
                 dcp.workspace_pages = lambda _: max_pages
                 dcp_topk = topk_buffer[:num_tokens].clone()
@@ -823,16 +826,16 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 ), name
                 # The indexer scores the one-token requests as decodes.
                 assert index_metadata.num_decode_tokens == num_decode_tokens, name
-                rows = metadata.prefill_rows
-                assert rows is not None, name
-                exchange, context = rows.exchange, rows.context
+                prefill_batch = metadata.prefill_batch
+                assert prefill_batch is not None, name
+                exchange, context = prefill_batch.exchange, prefill_batch.context
                 assert exchange is not None and context is not None, name
                 assert index_metadata.attention_pcp is not None, name
                 assert index_metadata.prefill is not None, name
                 index_context = index_metadata.prefill.gathered_context
                 assert index_context is not None, name
                 assert exchange.num_decodes == num_decodes
-                assert rows.num_decode_tokens == num_decode_tokens
+                assert prefill_batch.num_decode_tokens == num_decode_tokens
                 assert sum(exchange.num_tokens_per_rank) == (
                     num_tokens - num_decode_tokens
                 )
@@ -850,7 +853,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 torch.accelerator.synchronize()
                 monitoring[0] = False
                 # Attention PCP's exchange kernels
-                # (vllm.v1.attention.ops.attention_pcp) are not
+                # (vllm.v1.attention.ops.shardq) are not
                 # warmup-registered, under DCP as under TP.
                 compiled[:] = [
                     c
@@ -922,7 +925,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             # alone.
             for lens in ([(100, 1), (3000, 600), (2900, 300)], [(100, 1), (3000, 1)]):
                 step = _common_metadata(lens, dcp=(world, rank))
-                assert builder.build(0, step).prefill_rows is None
+                assert builder.build(0, step).prefill_batch is None
 
             # Attention PCP with DCP requires interleave 1.
             config.parallel_config.cp_kv_cache_interleave_size = 64
@@ -947,7 +950,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
         pytest.param("nvfp4_ds_mla", "prims_ts", "ag_rs", marks=_needs_prims_ts),
     ],
 )
-def test_dsa_layer_runs_dcp_prefill_as_attention_pcp(
+def test_dsa_layer_runs_dcp_prefill_as_shardq(
     cache_dtype, kernel, comm_backend, tmp_path
 ):
     import torch.multiprocessing as mp
