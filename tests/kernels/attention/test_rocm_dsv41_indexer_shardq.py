@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Attention PCP split of the ROCm FP8 sparse-indexer prefill (DeepSeek-V4.1).
+"""ShardQ split of the ROCm FP8 sparse-indexer prefill (DeepSeek-V4.1).
 
 One GPU plays every TP rank: each rank scores its zigzag tokens, which must
 select what the replicated run selects for them, including a candidate
@@ -168,7 +168,7 @@ def _run(monkeypatch, cache, batch=None, tokens=None, cand=None, write=False):
 
 
 @pytest.mark.parametrize("world", [2, 4])
-def test_attention_pcp_split_matches_replicated(monkeypatch, world):
+def test_shardq_split_matches_replicated(monkeypatch, world):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse
     from vllm.v1.attention.ops.pcp import zigzag_layout
 

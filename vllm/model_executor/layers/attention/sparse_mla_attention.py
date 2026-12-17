@@ -23,7 +23,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonMetadata,
     MLACommonMetadataBuilder,
     MLACommonPrefillMetadata,
-    PrefillRows,
+    PrefillBatch,
     accumulate_mla_context_chunk,
     align_mla_chunked_context_workspace_size,
     build_mla_chunked_context_metadata,
@@ -57,10 +57,10 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_filter_and_convert_dcp_index,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.attention.ops.attention_pcp import make_prefill_planners
 from vllm.v1.attention.ops.cp_common import symm_mem_available
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+from vllm.v1.attention.ops.shardq import make_prefill_planners
 from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     build_hisparse_prefill_staging_plan,
@@ -290,17 +290,17 @@ class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
 T = TypeVar("T", bound=SparseMLACommonMetadata)
 
 
-def prefill_rows_metadata(
+def prefill_batch_metadata(
     common_attn_metadata: "CommonAttentionMetadata",
     num_decodes: int,
     num_decode_tokens: int,
     block_table: torch.Tensor,
 ) -> "CommonAttentionMetadata":
-    """The rows after the leading decodes, as their own batch."""
+    """Slice the rank-local batch to exclude the decode prefix."""
     cam = common_attn_metadata
     reqs = slice(num_decodes, cam.num_reqs)
 
-    def rows(x):
+    def prefill_slice(x):
         return None if x is None else x[reqs]
 
     return CommonAttentionMetadata(
@@ -315,13 +315,13 @@ def prefill_rows_metadata(
         max_seq_len=cam.max_seq_len,
         block_table_tensor=block_table[reqs],
         slot_mapping=cam.slot_mapping,
-        dcp_local_seq_lens=rows(cam.dcp_local_seq_lens),
-        request_seq_lens_cpu=rows(cam.request_seq_lens_cpu),
+        dcp_local_seq_lens=prefill_slice(cam.dcp_local_seq_lens),
+        request_seq_lens_cpu=prefill_slice(cam.request_seq_lens_cpu),
         positions=None if cam.positions is None else cam.positions[num_decode_tokens:],
-        is_prefilling=rows(cam.is_prefilling),
-        seq_lens_cpu_upper_bound=rows(cam.seq_lens_cpu_upper_bound),
-        req_idx=rows(cam.req_idx),
-        rswa_prefix_lens=rows(cam.rswa_prefix_lens),
+        is_prefilling=prefill_slice(cam.is_prefilling),
+        seq_lens_cpu_upper_bound=prefill_slice(cam.seq_lens_cpu_upper_bound),
+        req_idx=prefill_slice(cam.req_idx),
+        rswa_prefix_lens=prefill_slice(cam.rswa_prefix_lens),
     )
 
 
@@ -446,8 +446,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self.plan_rank_local, self.plan_context = make_prefill_planners(
             self, self.dcp_world_size
         )
-        # The rows attending as their own batch keep their own request ids.
-        self.rows_req_id_per_token_buffer = (
+        self.prefill_req_id_per_token_buffer = (
             torch.empty_like(self.req_id_per_token_buffer)
             if self.plan_rank_local or self.plan_context is not None
             else None
@@ -488,10 +487,12 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         return workspace_size
 
     def _build_req_id_per_token(
-        self, common_attn_metadata: "CommonAttentionMetadata", rows: bool = False
+        self, common_attn_metadata: "CommonAttentionMetadata", rank_local: bool = False
     ) -> torch.Tensor:
         return common_attn_metadata.token_to_req_indices(
-            self.rows_req_id_per_token_buffer if rows else self.req_id_per_token_buffer
+            self.prefill_req_id_per_token_buffer
+            if rank_local
+            else self.req_id_per_token_buffer
         )
 
     def _build_chunked_context_fields(
@@ -536,8 +537,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         common_attn_metadata: "CommonAttentionMetadata",
         fast_build: bool = False,
     ) -> T:
-        """The step's metadata. Under attention PCP, or PCP+DCP, the prefill
-        rows of the step's rank-local batch attend as their own batch."""
+        """Build step metadata and, for attention PCP or PCP+DCP, a prefill batch."""
         cam = common_attn_metadata
         batch = self.plan_rank_local(cam) if self.plan_rank_local else None
         local = None
@@ -552,7 +552,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             common_prefix_len,
             cam,
             fast_build,
-            prefill_rows_start=None if local is None else num_decode_tokens,
+            separate_prefill_start=None if local is None else num_decode_tokens,
         )
         if local is None:
             return metadata
@@ -562,12 +562,11 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             step = () if batch is None else (cam, batch.row_requests)
             context = self.plan_context(local, num_decodes, *step)
             block_table = context.block_table
-        # The indexer wrote the rows' top-k after the decodes'.
-        rows = self._build_batch(
+        prefill_meta = self._build_batch(
             0,
-            prefill_rows_metadata(local, num_decodes, num_decode_tokens, block_table),
+            prefill_batch_metadata(local, num_decodes, num_decode_tokens, block_table),
             fast_build,
-            rows_topk_start=num_decode_tokens,
+            prefill_topk_start=num_decode_tokens,
         )
         if (
             batch is not None
@@ -575,15 +574,17 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         ):
             # Host staging is per original request, shared by both zigzag rows.
             assert batch.local_token_ids is not None
-            rows.req_id_per_token = metadata.req_id_per_token[
+            prefill_meta.req_id_per_token = metadata.req_id_per_token[
                 batch.local_token_ids + num_decode_tokens
             ]
-            rows.block_table = metadata.block_table
-            rows.prefill = metadata.prefill
+            prefill_meta.block_table = metadata.block_table
+            prefill_meta.prefill = metadata.prefill
         if context is not None:
-            rows.block_size = context.block_size
-            rows.kv_gathered = True
-        metadata.prefill_rows = PrefillRows(num_decode_tokens, rows, batch, context)
+            prefill_meta.block_size = context.block_size
+            prefill_meta.kv_gathered = True
+        metadata.prefill_batch = PrefillBatch(
+            num_decode_tokens, prefill_meta, batch, context
+        )
         return metadata
 
     def _build_batch(
@@ -591,17 +592,19 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         common_prefix_len: int,
         common_attn_metadata: "CommonAttentionMetadata",
         fast_build: bool = False,
-        prefill_rows_start: int | None = None,
-        rows_topk_start: int | None = None,
+        separate_prefill_start: int | None = None,
+        prefill_topk_start: int | None = None,
     ) -> T:
-        """One batch's metadata: the step's, whose rows from
-        `prefill_rows_start` on may attend as their own batch, or those
-        rows', whose top-k start at `rows_topk_start`."""
-        rows = rows_topk_start is not None
-        req_id_per_token = self._build_req_id_per_token(common_attn_metadata, rows)
+        """Build the step with a split at `separate_prefill_start`, or the
+        prefill batch with indices starting at `prefill_topk_start`.
+        """
+        rank_local = prefill_topk_start is not None
+        req_id_per_token = self._build_req_id_per_token(
+            common_attn_metadata, rank_local
+        )
 
         num_decodes, num_prefills, num_decode_tokens, _ = self._split(
-            common_attn_metadata, rank_local=rows
+            common_attn_metadata, rank_local=rank_local
         )
         (
             prefill_query_start_loc,
@@ -623,7 +626,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         prefill_max_seq_len = 0
         prefill: SparseMLAPrefillMetadata | None = None
         if (
-            not rows
+            not rank_local
             and num_prefills > 0
             and (
                 self._prefill_backend is not None
@@ -672,7 +675,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                     prefill_max_query_len,
                     prefill_query_lens_cpu,
                     chunked_context,
-                    prefill_rows_start is not None or rows,
+                    separate_prefill_start is not None or rank_local,
                 ),
             )
             if self._prefill_backend is not None:
@@ -698,7 +701,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             prefill_max_seq_len=prefill_max_seq_len,
             prefill=prefill,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
-            topk_start=rows_topk_start or 0,
+            topk_start=prefill_topk_start or 0,
         )
         return metadata
 
@@ -725,8 +728,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         if (
             attention_config.sparse_mla_force_mqa
             or attention_config.hisparse_config is not None
-            # Prefill rows attending as their own batch.
             or forward_mqa
+            # ROCm gathers KV inside forward_mqa, without a separate prefill batch.
+            or (self.use_pcp and self.dcp_world_size > 1)
         ):
             return SparseMLAPrefillRoute.SPARSE_MQA
         if prefill_max_seq_len <= self.topk_tokens:
@@ -992,7 +996,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
     group_conversion_decode_only: ClassVar[bool] = False
     # Whether forward_mqa runs attention PCP's rank-local rows and is
     # validated.
-    supports_attention_pcp: ClassVar[bool] = False
+    supports_shardq: ClassVar[bool] = False
     # Whether forward_mqa also runs them over a DCP gathered context
     # (kv_gathered metadata) and is validated.
     supports_gathered_context: ClassVar[bool] = False
@@ -1088,9 +1092,9 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             kv_transfer_config is not None
             and kv_transfer_config.kv_role == "kv_consumer"
         )
-        # The attention layer decides whether to use attention PCP.
-        self.use_attention_pcp = (
-            self.supports_attention_pcp
+        # The attention layer decides whether to use ShardQ.
+        self.use_shardq = (
+            self.supports_shardq
             and qp_size > 1
             # The indexer follows this layer's split of the tokens.
             and indexer_parallel_config.decode_context_parallel_size == dcp_size

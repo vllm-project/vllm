@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Attention PCP batches and exchanges (vllm/v1/attention/ops/attention_pcp.py)."""
+"""Attention PCP batches and exchanges (vllm/v1/attention/ops/shardq.py)."""
 
 from types import SimpleNamespace
 
@@ -31,15 +31,15 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
-from vllm.v1.attention.ops import attention_pcp
-from vllm.v1.attention.ops.attention_pcp import (
-    allocate_attention_pcp_buffers,
+from vllm.v1.attention.ops import shardq
+from vllm.v1.attention.ops.pcp import zigzag_layout
+from vllm.v1.attention.ops.shardq import (
+    allocate_shardq_buffers,
     build_attention_pcp_batch,
     can_use_sequence_parallel,
     remap_parallelism,
     sequence_parallel_split,
 )
-from vllm.v1.attention.ops.pcp import zigzag_layout
 
 
 @pytest.mark.parametrize("num_tokens", [1, 7, 8, 9, 1025, 8192])
@@ -244,7 +244,7 @@ def _pcp_config(monkeypatch, world, rank, min_tokens, index_topk, num_spec=0):
     """A config for build_attention_pcp_batch, as rank `rank` of a `world`-rank
     attention PCP group."""
     monkeypatch.setattr(
-        attention_pcp,
+        shardq,
         "get_pcp_group",
         lambda _: SimpleNamespace(world_size=world, rank_in_group=rank),
     )
@@ -324,7 +324,7 @@ def test_build_attention_pcp_batch_after_indexer_decodes(monkeypatch, num_spec):
 def test_build_attention_pcp_batch_requires_long_mean_context(
     monkeypatch, seq_lens, query_lens, expected
 ):
-    """Steps of short prefills skip attention PCP even above the token minimum: the
+    """Steps of short prefills skip ShardQ even above the token minimum: the
     query-weighted mean sequence length must exceed
     sparse_mla_attention_pcp_min_avg_context, which counts a short chunk deep into a
     long prompt by its full context."""
@@ -347,7 +347,7 @@ def test_build_attention_pcp_batch_uses_hisparse_builder_boundary(
 ):
     """Under HiSparse the builder classifies decodes with max_decode_query_len
     and requires uniform decode lengths. Uniform decodes share the boundary
-    in both derivations; [4, 2, long] diverges and must skip attention PCP."""
+    in both derivations; [4, 2, long] diverges and must skip ShardQ."""
     vllm_config = _pcp_config(monkeypatch, 4, 1, 1024, 2048, 3)
     vllm_config.attention_config.hisparse_config = object()
     metadata = create_common_attn_metadata(
@@ -421,7 +421,7 @@ def test_attention_pcp_batch_rank_local_rows(
     last token, while the KV writes keep the step's slot mapping."""
     vllm_config = _pcp_config(monkeypatch, 2, rank, 1, 64)
     step = create_common_attn_metadata(_STEP, 16, torch.device("cpu"))
-    groups = attention_pcp.ATTENTION_ONLY
+    groups = shardq.ATTENTION_ONLY
     if sequence_parallel:
         groups = groups | {ParallelGroup.Q_PROJ}
     batch = build_attention_pcp_batch(step, vllm_config, groups)
@@ -483,7 +483,7 @@ def _round_trip(rank, world, port, model_path, use_sm, q_dtype, num_decode_token
         num_tokens = num_decode_tokens + sum(lens)
         vllm_config.scheduler_config.max_num_batched_tokens = num_tokens
         if use_sm:
-            allocate_attention_pcp_buffers(
+            allocate_shardq_buffers(
                 vllm_config, heads, dim, 512, q_dtype, torch.bfloat16
             )
         all_heads = world * heads
@@ -566,13 +566,13 @@ def test_indexer_build_survives_next_build(monkeypatch):
     config.attention_config.sparse_mla_attention_pcp_min_tokens = 1024
     config.attention_config.sparse_mla_attention_pcp_min_avg_context = None
     config.compilation_config.static_forward_context = {
-        "indexer": SimpleNamespace(token_sharded_groups=attention_pcp.ATTENTION_ONLY),
+        "indexer": SimpleNamespace(token_sharded_groups=shardq.ATTENTION_ONLY),
     }
     config.parallel_config.prefill_context_parallel_group_sizes = {
         ParallelGroup.ATTENTION: 2
     }
     monkeypatch.setattr(
-        attention_pcp,
+        shardq,
         "get_pcp_group",
         lambda _: SimpleNamespace(world_size=2, rank_in_group=0),
     )
@@ -694,7 +694,7 @@ def _check_builder_attention_pcp_route(rank, world, port, hisparse=False):
                 )
                 assert layer.parallel_group is ParallelGroup.ATTENTION
                 metadata = builder.build(0, common)
-                assert (metadata.prefill_rows is not None) == enabled
+                assert (metadata.prefill_batch is not None) == enabled
                 assert metadata.prefill is not None
                 expected = (
                     SparseMLAPrefillRoute.SPARSE_MQA
@@ -717,8 +717,8 @@ def _check_builder_attention_pcp_route(rank, world, port, hisparse=False):
                 assert isinstance(mixed_metadata, FlashMLASparseMetadata)
                 assert mixed_metadata.num_decodes == 1
                 assert mixed_metadata.num_decode_tokens == 1
-                assert mixed_metadata.prefill_rows is not None
-                assert mixed_metadata.prefill_rows.num_decode_tokens == 1
+                assert mixed_metadata.prefill_batch is not None
+                assert mixed_metadata.prefill_batch.num_decode_tokens == 1
                 fp8_metadata = mixed_metadata.fp8_extra_metadata
                 assert isinstance(
                     fp8_metadata,
@@ -726,7 +726,7 @@ def _check_builder_attention_pcp_route(rank, world, port, hisparse=False):
                 )
                 assert fp8_metadata.is_rank_local is False
 
-                local = mixed_metadata.prefill_rows.attn_metadata
+                local = mixed_metadata.prefill_batch.attn_metadata
                 assert isinstance(local, FlashMLASparseMetadata)
                 assert local.num_decodes == 0
                 assert local.num_decode_tokens == 0
@@ -734,10 +734,10 @@ def _check_builder_attention_pcp_route(rank, world, port, hisparse=False):
                 assert local.prefill.host_staging_plan is not None
                 assert local.prefill.host_staging_plan.first_request == 1
 
-                assert mixed_metadata.prefill_rows.exchange is not None
-                assert mixed_metadata.prefill_rows.exchange.local_token_ids is not None
+                assert mixed_metadata.prefill_batch.exchange is not None
+                assert mixed_metadata.prefill_batch.exchange.local_token_ids is not None
                 expected_ids = mixed_metadata.req_id_per_token[
-                    mixed_metadata.prefill_rows.exchange.local_token_ids
+                    mixed_metadata.prefill_batch.exchange.local_token_ids
                     + mixed_metadata.num_decode_tokens
                 ]
                 torch.testing.assert_close(
@@ -786,11 +786,11 @@ def _check_builder_attention_pcp_route(rank, world, port, hisparse=False):
 
 @pytest.mark.parametrize("hisparse", [False, True])
 def test_builder_selects_mqa_for_attention_pcp_rows(hisparse):
-    """The real builder must select the route after computing the attention PCP split,
+    """The real builder must select the route after computing the ShardQ split,
     with and without HiSparse."""
     world = 2
     if not current_platform.is_cuda() or torch.accelerator.device_count() < world:
-        pytest.skip("requires two CUDA GPUs for FlashMLA attention PCP")
+        pytest.skip("requires two CUDA GPUs for FlashMLA ShardQ")
     from vllm.v1.attention.ops import flashmla
 
     supported, reason = flashmla.is_flashmla_sparse_supported()

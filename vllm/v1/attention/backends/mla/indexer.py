@@ -52,7 +52,7 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
-from vllm.v1.attention.ops.attention_pcp import (
+from vllm.v1.attention.ops.shardq import (
     AttentionPCPBatch,
     make_prefill_planners,
 )

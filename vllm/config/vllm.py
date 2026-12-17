@@ -2267,33 +2267,27 @@ class VllmConfig:
                     "and QSA models with indexer_budget."
                 )
 
-        parallel_config = self.parallel_config
-        tp = parallel_config.tensor_parallel_size
-        dcp = parallel_config.decode_context_parallel_size
-        pcp_sizes = parallel_config.prefill_context_parallel_group_sizes
-        if pcp_sizes.get(ParallelGroup.Q_PROJ, 1) > 1 and (
-            not current_platform.is_cuda()
-            or parallel_config.pipeline_parallel_size > 1
-            or self.attention_config.hisparse_config is not None
-            or self.lora_config is not None
-        ):
-            logger.warning_once(
-                "Ignoring -pcp.q_proj. It requires CUDA, PP=1 and no HiSparse or LoRA."
-            )
-            del pcp_sizes[ParallelGroup.Q_PROJ]
-        indexer = parallel_config.for_group(ParallelGroup.INDEXER)
+        # Translate explicit legacy ShardQ requests during deprecation.
+        attention = self.attention_config
+        fuse_sp = attention.sparse_mla_shard_q_mode == "fuse_sp"
+        shard_q = attention.sparse_mla_shard_q
+        if shard_q is None:
+            shard_q = fuse_sp
+        pc = self.parallel_config
+        tp = pc.tensor_parallel_size
+        dcp = pc.decode_context_parallel_size
         if (
-            self.model_config is not None
+            shard_q
+            and self.model_config is not None
             and hasattr(self.model_config.hf_text_config, "index_topk")
-            and parallel_config.prefill_context_parallel_size == 1
-            # Under DCP the attention PCP group is the DCP group, which the
-            # indexer's must match.
+            and pc.prefill_context_parallel_size == 1
             and dcp in (1, tp)
-            and indexer.decode_context_parallel_size == dcp
+            and pc.for_group(ParallelGroup.INDEXER).decode_context_parallel_size == dcp
         ):
-            # Sparse-MLA (DSA) attention splits prefill queries by token across
-            # the TP ranks.
-            pcp_sizes.setdefault(ParallelGroup.ATTENTION, tp)
+            pcp_sizes = pc.prefill_context_parallel_group_sizes
+            size = pcp_sizes.setdefault(ParallelGroup.ATTENTION, tp)
+            if fuse_sp and size == tp and dcp == 1 and pc.use_sequence_parallel_moe:
+                pcp_sizes.setdefault(ParallelGroup.Q_PROJ, tp)
 
         self._normalize_piecewise_cudagraph_mode(
             breakable_cudagraph_enabled=breakable_cudagraph_enabled

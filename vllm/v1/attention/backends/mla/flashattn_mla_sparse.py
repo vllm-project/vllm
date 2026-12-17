@@ -163,7 +163,7 @@ class FlashAttnMLASparseMetadataBuilder(
 
 class FlashAttnMLASparseImpl(SparseMLACommonImpl[FlashAttnMLASparseMetadata]):
     group_conversion_decode_only: ClassVar[bool] = True
-    supports_attention_pcp: ClassVar[bool] = True
+    supports_shardq: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -231,7 +231,7 @@ class FlashAttnMLASparseImpl(SparseMLACommonImpl[FlashAttnMLASparseMetadata]):
         if isinstance(q, tuple):
             q_nope, q_rope = q
         else:
-            # Attention PCP exchanges the absorbed query and RoPE columns together.
+            # ShardQ exchanges the absorbed query and RoPE columns together.
             q_nope = q[..., : self.kv_lora_rank]
             q_rope = q[..., self.kv_lora_rank :]
         kv_rows, _ = flat_kv_row_view(kv_cache, block_size)

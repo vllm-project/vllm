@@ -435,7 +435,7 @@ def test_indexer_warmup_normalizes_zero_compress_ratios():
     }
 
 
-# PCP+DCP and DCP attention PCP steps launch the normalized rank 0 / world 1 key.
+# PCP+DCP and DCP ShardQ steps launch the normalized rank 0 / world 1 key.
 @pytest.mark.parametrize(
     "pcp,attention_pcp,normalized", [(4, None, True), (1, 4, True), (1, 1, False)]
 )

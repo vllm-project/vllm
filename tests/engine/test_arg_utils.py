@@ -772,6 +772,8 @@ def test_parallel_group_sizes_cli():
 
     args = parser.parse_args(["-tp", "4", "-pcp.q_proj", "4"])
     assert args.prefill_context_parallel_group_sizes == {"q_proj": 4}
+    assert parser.parse_args(["--dcp-q-replicate"]).dcp_q_replicate is True
+    assert parser.parse_args(["--no-dcp-q-replicate"]).dcp_q_replicate is False
     for invalid in ("true", "2.0"):
         with pytest.raises(ArgumentError):
             parser.parse_args(["-tp", invalid])

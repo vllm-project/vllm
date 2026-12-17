@@ -121,7 +121,7 @@ class SparseMLAIndexGroup:
         idx_mapping: torch.Tensor | None = None,
         topk_start: int = 0,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        # A mixed attention PCP step converts its token shard after the decode tokens,
+        # A mixed ShardQ step converts its token shard after the decode tokens,
         # into the rows after theirs, so the group keeps both conversions. A
         # DBO microbatch likewise converts into its own rows of the step.
         topk_start += dbo_current_ubatch_token_offset()

@@ -86,7 +86,7 @@ def pack_live_indices_(indices: torch.Tensor) -> torch.Tensor:
 class HYV4AiterMLASparseImpl(ROCMAiterMLASparseImpl):
     """Sparse MLA that packs and counts each top-k row before reading it."""
 
-    supports_attention_pcp: ClassVar[bool] = False
+    supports_shardq: ClassVar[bool] = False
 
     def forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer):
         assert self.topk_indices_buffer is not None

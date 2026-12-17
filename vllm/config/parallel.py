@@ -665,6 +665,10 @@ class ParallelConfig:
     overrides it via [`set_dcp_defaults`][vllm.config.ParallelConfig.set_dcp_defaults].
     """
 
+    dcp_q_replicate: bool | None = None
+    """Deprecated. Use `-tp.q_proj` set to TP / DCP to replicate queries.
+    Will be removed in v0.38.0."""
+
     cp_kv_cache_interleave_size: int = 1
     """Interleave size of kv_cache storage while using DCP.
     Store interleave_size tokens on dcp_rank i, then store next
@@ -852,54 +856,63 @@ class ParallelConfig:
             # Only EPLB needs the model's expert count to pick a default.
             self.eplb_config.num_redundant_experts = 0
 
+        self._resolve_parallel_groups()
+        return self
+
+    def _resolve_parallel_groups(self) -> None:
         # Resolve -dcp.attention once so a draft can override the model's DCP.
-        dcp_sizes = self.decode_context_parallel_group_sizes
-        if ParallelGroup.Q_PROJ in dcp_sizes:
+        dcp_groups = self.decode_context_parallel_group_sizes
+        if ParallelGroup.Q_PROJ in dcp_groups:
             raise ValueError("dcp.q_proj is unsupported. Use tp.q_proj to shard Q.")
-        self.decode_context_parallel_size = dcp_sizes.pop(
+        self.decode_context_parallel_size = dcp_groups.pop(
             ParallelGroup.ATTENTION, self.decode_context_parallel_size
         )
+        shards = {self.decode_context_parallel_size, *dcp_groups.values()} - {1}
+        if len(shards) > 1:
+            raise ValueError(f"DCP sizes > 1 must be the same, got {sorted(shards)}.")
+
         tp = self.tensor_parallel_size
         pcp = self.prefill_context_parallel_size
-        dcp = self.decode_context_parallel_size
+        dcp = self.max_dcp_size
+        if pcp == 1 and tp % dcp:
+            raise ValueError(f"tp_size={tp} must be divisible by dcp_size={dcp}.")
+        if pcp > 1 and dcp not in (1, pcp, tp * pcp):
+            raise ValueError(
+                f"With TP={tp} and PCP={pcp}, DCP={dcp} must be 1, "
+                f"PCP ({pcp}) or TP x PCP ({tp * pcp})."
+            )
+
+        # Q can be replicated across the ranks sharing the attention cache.
+        q_tp = tp // self.decode_context_parallel_size if pcp == 1 else tp
+        replicate = self.dcp_q_replicate
+        if envs.is_set("VLLM_DCP_Q_REPLICATE"):
+            replicate = envs.VLLM_DCP_Q_REPLICATE
+        if replicate is not None:
+            logger.warning_once(
+                "--dcp-q-replicate and VLLM_DCP_Q_REPLICATE are deprecated and "
+                "will be removed in v0.38.0. Use -tp.q_proj %d instead.",
+                q_tp if replicate else tp,
+            )
+            if replicate and q_tp < tp:
+                self.tensor_parallel_group_sizes.setdefault(ParallelGroup.Q_PROJ, q_tp)
         for group, size in self.tensor_parallel_group_sizes.items():
-            allowed = {tp}
-            if group is ParallelGroup.Q_PROJ and pcp == 1:
-                allowed.add(tp // dcp)
+            allowed = {tp, q_tp} if group is ParallelGroup.Q_PROJ else {tp}
             if size not in allowed:
                 raise ValueError(f"tp.{group}={size} must be one of {sorted(allowed)}.")
+
+        # Splitting at the query projection also splits attention.
         pcp_sizes = self.prefill_context_parallel_group_sizes
-        for group, qp in pcp_sizes.items():
-            if qp == 1:
+        if (q_pcp := pcp_sizes.get(ParallelGroup.Q_PROJ, 1)) > 1:
+            pcp_sizes.setdefault(ParallelGroup.ATTENTION, q_pcp)
+        for group, size in pcp_sizes.items():
+            if size == 1:
                 continue
-            if group is ParallelGroup.Q_PROJ:
-                if qp != tp or pcp_sizes.get(ParallelGroup.ATTENTION, tp) != tp:
-                    raise ValueError("pcp.q_proj and pcp.attention must both equal tp.")
-                if self.max_dcp_size > 1:
-                    raise ValueError("pcp.q_proj cannot be combined with DCP.")
-            elif group is not ParallelGroup.ATTENTION:
+            if group not in (ParallelGroup.ATTENTION, ParallelGroup.Q_PROJ):
                 raise ValueError(f"pcp.{group} is not supported.")
             if pcp > 1:
                 raise ValueError(f"pcp.{group} cannot be combined with pcp_size.")
-            if tp % qp != 0:
-                raise ValueError(f"tp_size must be divisible by pcp.{group}={qp}.")
-        sizes = {dcp, *dcp_sizes.values()}
-        if len(sizes - {1}) > 1:
-            raise ValueError(
-                f"DCP sizes above 1 must be the same, got {sorted(sizes)}."
-            )
-        dcp = max(sizes)
-        if pcp == 1:
-            # DCP reuses the TP ranks when PCP is disabled.
-            if tp % dcp != 0:
-                raise ValueError(f"tp_size={tp} must be divisible by dcp_size={dcp}.")
-        elif dcp not in (1, pcp, tp * pcp):
-            raise ValueError(
-                "When PCP is enabled, DCP must be disabled, span the PCP "
-                "axis, or span the full TP x PCP axis. "
-                f"Got TP={tp}, PCP={pcp}, DCP={dcp}; valid DCP sizes are "
-                f"{sorted({1, pcp, tp * pcp})}."
-            )
+            if tp % size:
+                raise ValueError(f"tp_size must be divisible by pcp.{group}={size}.")
 
         if self.dcp_comm_backend == "flashinfer_a2a_fused" and dcp > 1:
             # Deferred so the FlashInfer import stays off other DCP paths.
@@ -910,8 +923,6 @@ class ParallelConfig:
                     "dcp_comm_backend='flashinfer_a2a_fused' requires CUDA and "
                     "FlashInfer >= 0.7.6."
                 )
-
-        return self
 
     def for_group(self, group: ParallelGroup | None) -> Self:
         """This config with the sizes of the layers in parallelism group

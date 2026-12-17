@@ -555,6 +555,9 @@ def test_layer_takes_mha_for_mha_routes(route, uses_mha):
         (2048, {"hisparse": True}, _MQA),
         # Prefill rows attending as their own batch (PCP+DCP, attention PCP).
         (2048, {"rows": True}, _MQA),
+        # ROCm gathers the sharded context inside forward_mqa.
+        (2048, {"pcp": True, "dcp": 2}, _MQA),
+        (2048, {"pcp": True}, _DENSE),
         (2048, {"dcp": 2}, _DENSE),
         (8192, {}, _MASKED),
         (8192, {"force_mqa": True}, _MQA),
@@ -581,6 +584,7 @@ def test_prefill_route(seq_len, overrides, expected):
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
     builder.topk_tokens = 2048
+    builder.use_pcp = overrides.get("pcp", False)
     builder.dcp_world_size = overrides.get("dcp", 1)
     builder.topk_mask_workspace = (
         None
@@ -3054,10 +3058,10 @@ def test_sparse_mla_index_groups_own_distinct_physical_buffers():
 @pytest.mark.parametrize("mixed", [True, False])
 @pytest.mark.parametrize("return_valid_counts", [False, True])
 @pytest.mark.parametrize("shard_fits", [True, False])
-def test_sparse_mla_index_group_shares_attention_pcp_rows_after_decode_rows(
+def test_sparse_mla_index_group_shares_shardq_rows_after_decode_rows(
     monkeypatch, hisparse, mixed, return_valid_counts, shard_fits
 ):
-    """A attention PCP step converts its token shard after any decode tokens; every
+    """A ShardQ step converts its token shard after any decode tokens; every
     layer of the group must reuse both conversions, and get the shard's rows
     from its own conversion when they don't fit after the decode rows."""
     device = torch.device(DEVICE_TYPE)

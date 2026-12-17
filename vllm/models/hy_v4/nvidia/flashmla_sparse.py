@@ -17,7 +17,7 @@ The subclass intentionally keeps the inherited `get_name()`
 `_canonicalize_sparse_mla_kv_cache_dtype` promotes a quantized KV cache to
 `fp8_ds_mla` for it, and `FlashMLASparseImpl` asserts that layout — so a new
 name would silently change KV cache behaviour. This subclass also supplies
-full-head sinks for attention PCP prefill.
+full-head sinks for ShardQ prefill.
 """
 
 import math
@@ -41,12 +41,12 @@ from vllm.v1.attention.backends.mla.flashmla_sparse import (
     FlashMLASparseMetadataBuilder,
 )
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
-from vllm.v1.attention.ops.attention_pcp import gather_full_sinks_
 from vllm.v1.attention.ops.flashmla import (
     flash_mla_sparse_fwd,
     flash_mla_with_kvcache,
     get_mla_metadata,
 )
+from vllm.v1.attention.ops.shardq import gather_full_sinks_
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -72,8 +72,8 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
     `out *= exp(lse) / (exp(lse) + exp(sink))`.
     """
 
-    # Attention PCP computes every head for each rank's rows.
-    supports_attention_pcp: ClassVar[bool] = True
+    # ShardQ computes every head for each rank's token slice.
+    supports_shardq: ClassVar[bool] = True
 
     def _compute_fp8_mixed_batch(
         self, num_heads: int, vllm_config: VllmConfig, sliding_window: int | None
@@ -166,7 +166,7 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
 
     def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
         super().process_weights_after_loading(act_dtype)
-        if self.sinks is None or not self.use_attention_pcp:
+        if self.sinks is None or not self.use_shardq:
             return
         self._sinks_full = gather_full_sinks_(self.sinks, self._sinks_full)
 

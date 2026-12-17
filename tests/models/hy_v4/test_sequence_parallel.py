@@ -50,7 +50,7 @@ def _check_ihc_rows(worker, sequence_parallel):
             args[0].shape[0],
         )
         worker.ihc_token_rows.append(
-            (current_rows, expected, layer_metadata.prefill_rows is not None)
+            (current_rows, expected, layer_metadata.prefill_batch is not None)
         )
 
     model.register_forward_pre_hook(begin_step, with_kwargs=True)
@@ -70,7 +70,7 @@ def _check_ihc_rows(worker, sequence_parallel):
 def test_ihc_shards_rows_and_preserves_generation(
     vllm_runner, tmp_path, monkeypatch, enforce_eager
 ):
-    """Shard iHC rows with and without attention PCP and preserve generation."""
+    """Shard iHC rows with and without ShardQ and preserve generation."""
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     backend = "FLASHMLA_SPARSE"
     num_heads = 32
@@ -81,7 +81,7 @@ def test_ihc_shards_rows_and_preserves_generation(
             pytest.skip("fp8_ds_mla sparse MLA requires gfx950")
         monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
         backend = "ROCM_AITER_MLA_SPARSE"
-        # ROCm attention PCP needs fewer than 16 heads per rank.
+        # ROCm ShardQ needs fewer than 16 heads per rank.
         num_heads = 16
     config = HYV4Config(
         vocab_size=1024,
@@ -109,7 +109,7 @@ def test_ihc_shards_rows_and_preserves_generation(
     sampling = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=16)
     outputs: list[list[CompletionOutput]] = []
     modes = [(False, False), (True, False), (True, True)]
-    for sequence_parallel, use_attention_pcp in modes:
+    for sequence_parallel, use_shardq in modes:
         with vllm_runner(
             str(tmp_path),
             load_format="dummy",
@@ -130,9 +130,7 @@ def test_ihc_shards_rows_and_preserves_generation(
                 "sparse_mla_attention_pcp_min_tokens": 64,
                 "sparse_mla_attention_pcp_min_avg_context": 1,
             },
-            prefill_context_parallel_group_sizes={}
-            if use_attention_pcp
-            else {"attention": 1},
+            prefill_context_parallel_group_sizes={"attention": 2} if use_shardq else {},
             gpu_memory_utilization=0.1,
             # A fixed KV cache keeps the test's memory the same on any GPU size.
             kv_cache_memory_bytes=1 << 30,
@@ -155,16 +153,16 @@ def test_ihc_shards_rows_and_preserves_generation(
                 assert all(
                     any(
                         (full > local) == sequence_parallel
-                        and rows_pcp == use_attention_pcp
-                        for full, local, rows_pcp in rows
+                        and has_prefill_batch == use_shardq
+                        for full, local, has_prefill_batch in rank_steps
                         if full >= 1024
                     )
-                    for rows in observed
+                    for rank_steps in observed
                 ), "iHC SP and attention PCP were not selected independently"
-    for (_, use_attention_pcp), runs in zip(modes[1:], outputs[1:]):
+    for (_, use_shardq), runs in zip(modes[1:], outputs[1:]):
         check_logprobs_close(
             outputs_0_lst=[(list(r.token_ids), r.text, r.logprobs) for r in outputs[0]],
             outputs_1_lst=[(list(r.token_ids), r.text, r.logprobs) for r in runs],
             name_0="replicated",
-            name_1=f"sequence-parallel, attention PCP={use_attention_pcp}",
+            name_1=f"sequence-parallel, attention PCP={use_shardq}",
         )
