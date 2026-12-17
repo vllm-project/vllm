@@ -3049,33 +3049,12 @@ def test_rust_partial_tail_rehash_and_zeroing_skip_null_parity():
         r_e.append_output_token_ids([301])
         assert mgr_64.allocate_slots(r_e, 1) is not None
         ev_rehash = mgr_64.take_events()
-        # Full-report mode hitting partial tail@80 on bs=32 (Full+Mamba hybrid)
-        # must emit 2 full blocks + 1 partial tail block per group without IndexError.
-        r_p = make_request("rP", toks[:81], 16, sha256)
-        assert mgr.allocate_slots(r_p, 81) is not None
-        r_p.num_computed_tokens = 81
-        _, ckpt_ret = mgr.take_mamba_prefill_checkpoints()
-        mgr.free(r_p)
-        mgr.free_blocks(ckpt_ret)
-        mgr.take_events()
-        mgr.new_step_starts()
-        r_f = make_request("rF", toks[:85], 16, sha256)
-        r_f.kv_cache_report_mode = "full"
-        _, hit_f, _ = mgr.get_computed_blocks(r_f)
-        assert hit_f == 80
-        ev_full_report = mgr.take_events()
-        return ev_b, hit_c, ev_rehash, ev_full_report
+        return ev_b, hit_c, ev_rehash
 
     py_res = run_partial_tail(KVCacheManager)
     rs_res = run_partial_tail(RustKVCacheManager)
     assert rs_res == py_res
     assert len(rs_res[0]) == 1 and rs_res[1] == (80, 0) and len(rs_res[2]) == 1
-    assert [(e.group_idx, e.block_size, len(e.block_hashes)) for e in rs_res[3]] == [
-        (0, 32, 2),
-        (0, 16, 1),
-        (1, 32, 2),
-        (1, 16, 1),
-    ]
 
     def run_zeroing_skip_null(mgr_cls):
         cfg = KVCacheConfig(
@@ -3136,7 +3115,6 @@ class _FuzzModelProfile:
     max_in_flight_tokens: int | None = None
     enable_caching: bool = True
     num_hash_lookahead_tokens: int = 0
-    enable_kv_cache_events: bool = True
     dcp_world_size: int = 1
     watermark: float = 0.0
     enable_mamba_shared_prefix_checkpoint: bool = False
@@ -3374,7 +3352,6 @@ def _build_real_fuzz_profile(model_arch: str) -> _FuzzModelProfile:
             16,
             16,
             enable_caching=False,
-            enable_kv_cache_events=False,
             is_cross_attn=True,
         )
     if model_arch == "hybrid_full_sparse_swa":
@@ -3450,9 +3427,7 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     profile = _build_real_fuzz_profile(model_arch)
-    assert RustKVCacheManager.is_supported(
-        profile.kv_cache_config, enable_kv_cache_events=profile.enable_kv_cache_events
-    )
+    assert RustKVCacheManager.is_supported(profile.kv_cache_config)
 
     def run_seed(seed: int) -> None:
         rng = random.Random(seed)
@@ -3467,7 +3442,7 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
             enable_caching=profile.enable_caching,
             num_hash_lookahead_tokens=profile.num_hash_lookahead_tokens,
             collect_stats=True,
-            enable_kv_cache_events=profile.enable_kv_cache_events,
+            enable_kv_cache_events=False,
             dcp_world_size=profile.dcp_world_size,
             watermark=profile.watermark,
             enable_mamba_shared_prefix_checkpoint=(
@@ -3482,7 +3457,6 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
         assert rs.group_block_sizes == py.group_block_sizes
         assert rs.state_checkpoint_alignment == py.state_checkpoint_alignment
         assert rs.mamba_shared_prefix_checkpoint == py.mamba_shared_prefix_checkpoint
-        assert rs.kv_cache_event_metadata == py.kv_cache_event_metadata
 
         roots = [
             [rng.randint(1, 50) for _ in range(rng.choice([12, 16, 24, 32, 48, 64]))]
@@ -3545,7 +3519,6 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
             assert (
                 rs.take_boundary_state_offloads() == py.take_boundary_state_offloads()
             )
-            assert rs.take_events() == py.take_events()
             assert rs.make_prefix_cache_stats() == py.make_prefix_cache_stats()
 
         def check_req(r_py: Request, r_rs: Request) -> None:
@@ -3602,8 +3575,6 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
             elif rng.random() < 0.15:
                 lim = rng.randint(1, len(tokens))
                 r_py.prefix_cache_hit_limit = r_rs.prefix_cache_hit_limit = lim
-            if rng.random() < 0.2:
-                r_py.kv_cache_report_mode = r_rs.kv_cache_report_mode = "full"
             enc = rng.choice([16, 32, 48]) if profile.is_cross_attn else 0
             return r_py, r_rs, False, enc
 
