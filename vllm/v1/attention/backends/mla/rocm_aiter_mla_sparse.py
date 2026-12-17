@@ -65,6 +65,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_sparse_attn_prefill,
     rocm_sparse_decode_bf16_num_splits,
 )
+from vllm.v1.attention.ops.shardq import gather_full_sinks_
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -1337,6 +1338,7 @@ def reference_mla_sparse_prefill(
 
 class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     supports_dcp = True
+    supports_shardq: ClassVar[bool] = True
     can_return_lse_for_decode = True
     use_aiter_sparse_mla = False
     use_hisparse = False
@@ -1377,6 +1379,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             if self.dcp_world_size > 1:
                 raise ValueError("DCP not supported with attention sinks")
         self.sinks: torch.Tensor | None = sinks
+        self._sinks_full: torch.Tensor | None = None
         super().__init__(
             num_heads,
             head_size,
@@ -1397,13 +1400,14 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             raise NotImplementedError("ROCm sparse DCP does not support mxfp4_mla")
         if self.kv_cache_dtype == "fp8_ds_mla":
             # The fp8_ds_mla branch of forward_mqa routes to aiter's Triton
-            # sparse_mla_fwd, which is validated on gfx950 only.
-            from vllm.platforms.rocm import on_gfx950
+            # sparse_mla_fwd, which reads the fp8_dsv32_mla layout on gfx950
+            # and, in gfx942's native fnuz, on gfx942.
+            from vllm.platforms.rocm import get_cdna_version
 
-            if not on_gfx950():
+            if get_cdna_version() not in (3, 4):
                 raise NotImplementedError(
                     "ROCM_AITER_MLA_SPARSE with kv_cache_dtype=fp8_ds_mla "
-                    "requires gfx950 (aiter Triton sparse_mla_fwd, "
+                    "requires gfx942 or gfx950 (aiter Triton sparse_mla_fwd, "
                     "fp8_dsv32_mla layout)."
                 )
             if self.pcp_world_size > 1 and self.dcp_world_size > 1:
@@ -1512,9 +1516,15 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             )
             current_workspace_manager().get_simultaneous(*self._hisparse_scratch_specs)
 
+    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+        super().process_weights_after_loading(act_dtype)
+        if self.sinks is None or not self.use_shardq:
+            return
+        self._sinks_full = gather_full_sinks_(self.sinks, self._sinks_full)
+
     def _attn_sink(self, q: torch.Tensor) -> torch.Tensor | None:
         """Returns the sinks for the heads of `q`."""
-        return self.sinks
+        return self.sinks if q.shape[1] == self.num_heads else self._sinks_full
 
     def _aiter_sparse_mla_unsupported_reason(
         self, vllm_config: VllmConfig

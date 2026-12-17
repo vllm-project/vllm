@@ -11,14 +11,17 @@ import torch.nn as nn
 from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.siglip import SiglipVisionModel
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.processors.internvl import (
-    InternVLChatImageProcessor,
-    InternVLChatProcessor,
+from vllm.transformers_utils.processors.nemotron_vl import (
+    SIGLIP_MEAN,
+    SIGLIP_STD,
+    LlamaNemotronVLEmbedImageProcessor,
+    LlamaNemotronVLEmbedProcessor,
 )
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
@@ -82,9 +85,9 @@ class Eagle2_5_VLProcessingInfo(BaseInternVLProcessingInfo):
         kwargs.setdefault("dynamic_image_size", config.dynamic_image_size)
         kwargs.setdefault("use_thumbnail", config.use_thumbnail)
 
-        return InternVLChatImageProcessor(**kwargs)
+        return LlamaNemotronVLEmbedImageProcessor(**kwargs)
 
-    def get_hf_processor(self, **kwargs) -> InternVLChatProcessor:
+    def get_hf_processor(self, **kwargs) -> LlamaNemotronVLEmbedProcessor:
         config = self.get_hf_config()
         vision_config = config.vision_config
 
@@ -94,7 +97,7 @@ class Eagle2_5_VLProcessingInfo(BaseInternVLProcessingInfo):
         downsample_ratio = config.downsample_ratio
         image_seq_length = int((image_size // patch_size) ** 2 * (downsample_ratio**2))
 
-        return InternVLChatProcessor(
+        return LlamaNemotronVLEmbedProcessor(
             tokenizer=self.get_tokenizer(),
             image_processor=image_processor,
             image_seq_length=image_seq_length,
@@ -134,6 +137,7 @@ class Eagle2_5_VLForConditionalGeneration(
     """
 
     supports_encoder_tp_data = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -218,6 +222,16 @@ class Eagle2_5_VLForConditionalGeneration(
             quant_config=quant_config,
             num_hidden_layers_override=num_hidden_layers,
             prefix=prefix,
+            input_norm=(
+                FusedMMInputNorm(
+                    image_mean=list(SIGLIP_MEAN),
+                    image_std=list(SIGLIP_STD),
+                    rescale_factor=1 / 255,
+                    layout="bchw",
+                )
+                if self.multimodal_config.mm_device_do_normalize
+                else None
+            ),
         )
 
     def _init_mlp1(self, config: PreTrainedConfig) -> nn.Module:
