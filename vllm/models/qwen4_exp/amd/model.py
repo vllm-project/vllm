@@ -72,6 +72,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
+    sp_all_gather_packed,
     sp_reduce_scatter,
     sp_shard,
 )
@@ -662,32 +663,14 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         if use_hc_mix and self.config.num_hidden_layers in self.aux_hidden_state_layers:
             aux_hidden_states.append(sample_hidden_states)
         if self.use_hc_sequence_parallel:
-            hidden_size = self.config.hidden_size
-            if self._mtp_hidden_buffer is not None or aux_hidden_states:
-                # Gather LM-head, MTP, and aux states together in one collective.
-                to_gather = [sample_hidden_states]
-                split_sizes = [hidden_size]
-                if self._mtp_hidden_buffer is not None:
-                    to_gather.append(multi_hidden)
-                    split_sizes.append(self.config.hc_count * hidden_size)
-                if aux_hidden_states:
-                    to_gather.extend(aux_hidden_states)
-                    split_sizes.extend([hidden_size] * len(aux_hidden_states))
-                packed_hidden_states = sp_all_gather(torch.cat(to_gather, dim=-1))[
-                    :full_num_tokens
-                ]
-                parts = list(packed_hidden_states.split(split_sizes, dim=-1))
-                sample_hidden_states = parts[0].contiguous()
-                part_idx = 1
-                if self._mtp_hidden_buffer is not None:
-                    multi_hidden = parts[part_idx]
-                    part_idx += 1
-                if aux_hidden_states:
-                    aux_hidden_states = parts[part_idx:]
-            else:
-                sample_hidden_states = sp_all_gather(sample_hidden_states)[
-                    :full_num_tokens
-                ]
+            mtp = [multi_hidden] if self._mtp_hidden_buffer is not None else []
+            gathered = sp_all_gather_packed(
+                [sample_hidden_states, *mtp, *aux_hidden_states], full_num_tokens
+            )
+            sample_hidden_states = gathered[0].contiguous()
+            if mtp:
+                multi_hidden = gathered[1]
+            aux_hidden_states = gathered[1 + len(mtp) :]
         if self._mtp_hidden_buffer is not None:
             # Capture the pre-final-mixer multi-stream hidden state
             # [T, hc_count*H] for the MTP drafter (zero extra compute:
