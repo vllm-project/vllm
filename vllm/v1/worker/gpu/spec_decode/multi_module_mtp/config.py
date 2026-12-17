@@ -8,7 +8,7 @@ class MultiModuleMTPSpeculatorConfig(MTPSpeculatorConfig):
         "vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator."
         "MultiModuleMTPSpeculator"
     )
-    supports_pcp = False
+    supports_pcp = True
     # Each draft step runs its own MTP module.
     one_token_draft_decodes = False
 
