@@ -52,13 +52,14 @@ following `quantization.quant_algo` values:
   NVFP4 above 16 rows. Routed experts use the b12x MoE backend, which supports
   tensor parallelism without expert parallelism.
 
-With `--enable-disaggregated-quantization`, compatible ModelOpt kernels can
+With `--allow-disaggregated-quantization`, compatible ModelOpt kernels can
 choose between BF16 and NVFP4 activations on the same weights. For example,
 use `{"quant_algo": "W4A16_NVFP4", "group_size": 16, "input_quant_algo": "NVFP4"}`
 with a calibrated `input_scale`. The backend selects one precision for the
 entire call based on the input row count, including padding.
 Batching and padding can change the result and reduce accuracy.
-The default ignores `input_quant_algo`.
+The flag preserves backend priority. Kernels without this optimization keep
+their usual precision. By default, vLLM ignores `input_quant_algo`.
 
 For per-tensor `FP8`, vLLM converts E4M3FN weights and scales to E4M3FNUZ
 when required by the GPU, for example on AMD MI300.

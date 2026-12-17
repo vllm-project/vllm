@@ -94,7 +94,7 @@ def test_llm_compiled_cuda_graphs_match_eager(tmp_path, vllm_runner, monkeypatch
         with vllm_runner(
             str(model),
             enforce_eager=eager,
-            enable_disaggregated_quantization=True,
+            allow_disaggregated_quantization=True,
             compilation_config=None
             if eager
             else {"cudagraph_mode": "FULL_AND_PIECEWISE"},

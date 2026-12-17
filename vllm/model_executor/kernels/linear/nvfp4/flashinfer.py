@@ -62,6 +62,10 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
     """BF16 x NVFP4 GEMM via FlashInfer's CuTe-DSL backend."""
 
     @classmethod
+    def _supports_disagg_quant(cls) -> bool:
+        return current_platform.is_device_capability_family(100)
+
+    @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
@@ -89,12 +93,6 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 
     @classmethod
     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
-        if (
-            config is not None
-            and config.shared
-            and not current_platform.is_device_capability_family(100)
-        ):
-            return False, "SM12x repacks the weights for W4A16"
         act_dtype = config.act_dtype if config is not None else None
         if act_dtype not in (None, torch.bfloat16):
             return False, f"requires BF16 activations, got {act_dtype}"
