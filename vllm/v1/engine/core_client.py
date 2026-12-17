@@ -1532,9 +1532,8 @@ class AsyncMPClient(MPClient):
     async def finish_weight_update_async(
         self, weight_version: str | None = None
     ) -> None:
-        # With data parallelism, each call reaches every engine and fails if
-        # any engine fails, so no engine commits a version another one did not
-        # finish.
+        # With DP, DPLBAsyncMPClient.call_utility_async reaches every engine and
+        # fails if any does, so no engine commits a version another did not finish.
         await self.call_utility_async("finish_weight_update", weight_version)
         if weight_version is not None:
             await self.call_utility_async("commit_weight_version", weight_version)
