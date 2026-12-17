@@ -29,14 +29,15 @@ class GateLinear(ReplicatedLinear):
     1. cuteDSL ll_bf16_gemm (SM90+, M<=16, bf16 in, fp32 out,
        any shape w/ K divisible by 8)
     2. fp32 specialized kernel (bf16/fp32 in, fp32 out; SM90+
-       model-specific shapes and batch limits, gfx950 any shape with M<=32)
+       model-specific shapes and batch limits, gfx942/gfx950 any shape with
+       M<=32)
     3. cuteDSL ll_fp32w_gemm (SM90+, M<=32, bf16/fp32 in, fp32 out,
        any shape)
     4. bf16x3 CuteDSL kernel (SM90 or SM100, bf16 in, fp32 weight)
     5. ROCm bf16x3 router GEMM (gfx950, bf16 in, fp32 weight, fp32 out,
        M>=2048)
-    6. cuBLAS bf16×bf16→fp32 (SM90+ + bf16 weight + fp32 out_dtype); gfx950
-       routes low M through the tier 2 kernel
+    6. cuBLAS bf16×bf16→fp32 (SM90+ + bf16 weight + fp32 out_dtype); gfx942
+       and gfx950 route low M through the tier 2 kernel
     7. F.linear via ReplicatedLinear (ultimate fallback)
 
     The `out_dtype` attribute is mutable and can be set after init
@@ -129,8 +130,8 @@ class GateLinear(ReplicatedLinear):
                     and (is_hopper or is_blackwell)
                     and (input_size, output_size) in self.FP32_SUPPORTED_SHAPES
                 )
-                # FP32 weights: gfx950 only. The gfx1250 path needs BF16 weights.
-                or cdna_version == 4
+                # FP32 weights: gfx942/gfx950 only; the gfx1250 path needs BF16.
+                or cdna_version in (3, 4)
             )
         )
         self.allow_bf16x3_router_gemm = (
@@ -377,7 +378,7 @@ class GateLinear(ReplicatedLinear):
 
         # Tier 6: cuBLAS bf16→fp32
         if self.allow_cublas_router_gemm and x.dtype == torch.bfloat16:
-            if self.cdna_version >= 4:
+            if self.cdna_version >= 3:
                 output = torch.ops.vllm.fp32_router_gemm_dispatch(x, self.weight, False)
             else:
                 output = torch.mm(x, self.weight.T, out_dtype=torch.float32)

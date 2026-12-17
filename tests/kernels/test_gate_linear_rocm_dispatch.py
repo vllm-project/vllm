@@ -5,7 +5,7 @@
 These assert the dispatch flags directly, so they run device-free by mocking
 the platform predicates. `allow_cublas_router_gemm` selects the
 bf16xbf16->fp32 `torch.mm` epilogue, while `allow_fp32_router_gemm` selects
-the gfx950 low-M kernel with fp32 weights and output.
+the gfx942 / gfx950 low-M kernel with fp32 weights and output.
 
 The ROCm branch is guarded on `not bias` because `torch.mm` has no bias
 term; a biased gate must fall back so the bias is not silently dropped.
@@ -30,6 +30,7 @@ def _make_gate(
     out_dtype: torch.dtype | None = torch.float32,
     input_size: int = 2048,
     output_size: int = 64,
+    on_gfx942: bool = False,
     on_gfx950: bool = False,
     on_gfx1250: bool = False,
     parallel_world_size: int = 1,
@@ -56,6 +57,7 @@ def _make_gate(
     if is_rocm:
         import vllm.platforms.rocm as rocm_platform
 
+        monkeypatch.setattr(rocm_platform, "on_gfx942", lambda: on_gfx942)
         monkeypatch.setattr(rocm_platform, "on_gfx950", lambda: on_gfx950)
         monkeypatch.setattr(rocm_platform, "on_gfx1250", lambda: on_gfx1250)
         # get_cdna_version checks gfx90a/gfx942 first, so patch it too, or the
@@ -63,7 +65,7 @@ def _make_gate(
         monkeypatch.setattr(
             rocm_platform,
             "get_cdna_version",
-            lambda: 4 if on_gfx950 else 5 if on_gfx1250 else 0,
+            lambda: 3 if on_gfx942 else 4 if on_gfx950 else 5 if on_gfx1250 else 0,
         )
 
     return GateLinear(
@@ -130,8 +132,9 @@ def test_rocm_set_out_dtype_respects_bias_guard(monkeypatch):
         (7168, 384),
     ],
 )
-def test_rocm_gfx950_enables_fp32_router_gemm(
-    monkeypatch, input_size: int, output_size: int
+@pytest.mark.parametrize("arch", ["gfx942", "gfx950"])
+def test_rocm_enables_fp32_router_gemm(
+    monkeypatch, input_size: int, output_size: int, arch: str
 ) -> None:
     gate = _make_gate(
         monkeypatch,
@@ -139,7 +142,8 @@ def test_rocm_gfx950_enables_fp32_router_gemm(
         params_dtype=torch.float32,
         input_size=input_size,
         output_size=output_size,
-        on_gfx950=True,
+        on_gfx942=arch == "gfx942",
+        on_gfx950=arch == "gfx950",
     )
     assert gate.allow_fp32_router_gemm
     assert not gate.allow_cublas_router_gemm
@@ -165,7 +169,7 @@ def test_rocm_fp32_router_gemm_is_replicated_across_ep_sizes(
 @pytest.mark.parametrize(
     ("input_size", "output_size", "params_dtype", "bias", "on_gfx950"),
     [
-        pytest.param(6144, 128, torch.float32, False, False, id="gfx942"),
+        pytest.param(6144, 128, torch.float32, False, False, id="other-arch"),
         pytest.param(6144, 128, torch.bfloat16, False, True, id="bf16-weight"),
         pytest.param(6144, 128, torch.float32, True, True, id="bias"),
     ],
