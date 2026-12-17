@@ -191,11 +191,13 @@ def test_merge_multimodal_embeddings_no_sync():
 def test_get_rename_mapper_keeps_only_renames():
     """`None` means "do not load", which is meaningless to the consumers of
     this mapper (LoRA name parsing, quantization config layer lists), and
-    applying it would silently shrink their lists. Transformers' renamings,
-    written for weight names, rename the modules in those lists too."""
+    applying it would silently shrink their lists. Renamings, written for weight
+    names, rename the modules in those lists as their weights."""
     mapper = WeightsMapper(
         orig_to_new_renaming=[
-            WeightRenaming(r"\.self_attn\.dense\.", ".self_attn.o_proj.")
+            WeightRenaming(r"\.self_attn\.dense\.", ".self_attn.o_proj."),
+            WeightRenaming(r"\.gate\.weight", ".router.weight"),
+            WeightRenaming(r"moe\.input_linear\.weight", "moe.experts.gate_up_proj"),
         ],
         orig_to_new_regex={re.compile(r"^drop_regex\."): None},
         orig_to_new_substr={"drop_substr": None, "keep_substr": "kept"},
@@ -215,9 +217,12 @@ def test_get_rename_mapper_keeps_only_renames():
     for name in ("drop_regex.w", "drop_substr.w", "drop_prefix.w", "w.drop_suffix"):
         assert mapper._map_name(name) is None
         assert renames._map_name(name) == name
-    assert renames.apply_list(["layers.0.self_attn.dense"]) == [
-        "layers.0.self_attn.o_proj"
-    ]
+    modules = {
+        "layers.0.self_attn.dense": "layers.0.self_attn.o_proj",
+        "layers.0.mlp.gate": "layers.0.mlp.router",
+        "layers.0.moe.input_linear": "layers.0.moe.experts",
+    }
+    assert renames.apply_list(list(modules)) == list(modules.values())
 
 
 def test_weights_mapper_stacks_one_weight_into_several_shards():

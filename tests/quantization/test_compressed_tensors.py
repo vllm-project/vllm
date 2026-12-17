@@ -849,8 +849,8 @@ def test_apply_vllm_mapper_rewrites_regex_literals_and_keeps_fusion():
     """Prefix, substring, and suffix rules apply to re: targets.
 
     Stacked q/k/v maps stay on concrete paths. Class names and kv-cache
-    field names are left alone. Transformers' renamings (the Transformers
-    modeling backend's), written for weight names, rename concrete paths.
+    field names are left alone. Transformers' renamings, written for weight
+    names, rename concrete paths.
     """
     gate = {"weights": "gate"}
     attn = {"weights": "attn"}
