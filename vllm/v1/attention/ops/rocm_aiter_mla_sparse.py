@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
+from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.distributed import get_tp_group
 from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context
@@ -33,7 +33,6 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.mxfp4_mla.read import load_mxfp4_rows
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
-from vllm.v1.attention.ops.shardq import shardq_allowed
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if current_platform.is_rocm():
@@ -1472,16 +1471,6 @@ class Gfx942FlyDslDecodeTopKKernel(
 
 
 _GFX942_FLYDSL_DECODE_TOP_K_KERNEL = Gfx942FlyDslDecodeTopKKernel()
-
-
-def query_parallel_indexer_enabled(vllm_config: VllmConfig) -> bool:
-    """Whether an indexer may score only this rank's ShardQ rows and gather the
-    top-k back; the exchange runs on PyNCCL, outside DCP."""
-    return (
-        shardq_allowed(vllm_config)
-        and vllm_config.parallel_config.decode_context_parallel_size == 1
-        and not envs.VLLM_DISABLE_PYNCCL
-    )
 
 
 def _gathers_shardq_topk(k_cache_prefix: str) -> bool:
