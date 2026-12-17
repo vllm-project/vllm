@@ -207,52 +207,14 @@ def test_tiny_looped_model_decode_matches_prefill(tmp_path, text_overrides):
 
 @pytest.mark.skipif(_is_rocm, reason="Sparse conv history is NVIDIA-only")
 @pytest.mark.parametrize(
-    (
-        "ubatch_size",
-        "enable_dbo",
-        "enable_caching",
-        "retention_interval",
-        "kv_connector",
-        "extra_config",
-        "sparse",
-    ),
+    ("ubatch_size", "enable_dbo", "enable_caching", "retention_interval", "sparse"),
     [
-        (1, False, True, 0, None, {}, True),
-        (2, False, True, 0, None, {}, False),
-        (1, True, True, 0, None, {}, False),
-        (1, False, True, None, None, {}, False),
-        (1, False, False, 0, None, {}, True),
-        (1, False, False, None, "OffloadingConnector", {}, False),
-        (1, False, True, 0, "OffloadingConnector", {}, True),
-        (1, False, True, 0, "OffloadingConnector", {"blocks_per_chunk": 2}, False),
-        (1, False, True, 0, "NixlConnector", {}, False),
-        (
-            1,
-            False,
-            True,
-            0,
-            "MultiConnector",
-            {
-                "connectors": [
-                    {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"}
-                ]
-            },
-            True,
-        ),
-        (
-            1,
-            False,
-            True,
-            0,
-            "MultiConnector",
-            {
-                "connectors": [
-                    {"kv_connector": "NixlConnector", "kv_role": "kv_both"},
-                    {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
-                ]
-            },
-            False,
-        ),
+        (1, False, True, 0, True),
+        (2, False, True, 0, False),
+        (1, True, True, 0, False),
+        (1, False, True, None, False),
+        (1, False, False, 0, True),
+        (1, False, False, None, False),
     ],
 )
 @requires_hopper_or_blackwell
@@ -263,12 +225,9 @@ def test_short_conv_cache_policy(
     enable_dbo,
     enable_caching,
     retention_interval,
-    kv_connector,
-    extra_config,
     sparse,
 ):
     from vllm.config import (
-        KVTransferConfig,
         ModelConfig,
         VllmConfig,
         set_current_vllm_config,
@@ -289,12 +248,6 @@ def test_short_conv_cache_policy(
     config.parallel_config.enable_dbo = enable_dbo
     config.cache_config.enable_prefix_caching = enable_caching
     config.cache_config.prefix_cache_retention_interval = retention_interval
-    if kv_connector is not None:
-        config.kv_transfer_config = KVTransferConfig(
-            kv_connector=kv_connector,
-            kv_role="kv_both",
-            kv_connector_extra_config=extra_config,
-        )
     monkeypatch.setattr(
         sconv_swa_attn, "get_tensor_model_parallel_world_size", lambda: 1
     )

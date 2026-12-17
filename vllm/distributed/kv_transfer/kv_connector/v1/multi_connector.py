@@ -204,20 +204,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return False
 
     @classmethod
-    def supports_sparse_sliding_window(cls, extra_config: dict[str, Any]) -> bool:
-        """MultiConnector supports sparse sliding-window groups only if all of
-        its child connectors do.
-        """
-        return all(
-            KVConnectorFactory.get_connector_class(
-                KVTransferConfig(**conn_config)
-            ).supports_sparse_sliding_window(
-                conn_config.get("kv_connector_extra_config", {})
-            )
-            for conn_config in extra_config.get("connectors", [])
-        )
-
-    @classmethod
     def all_children_support_hma(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         """Return True only if every configured child connector supports HMA."""
         connectors_config = kv_transfer_config.kv_connector_extra_config.get(

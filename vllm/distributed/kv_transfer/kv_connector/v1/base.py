@@ -919,27 +919,6 @@ class KVConnectorBase_V1(ABC):
         """
         return False
 
-    @classmethod
-    def supports_sparse_sliding_window(cls, extra_config: dict[str, Any]) -> bool:
-        """Check if this connector tolerates null blocks inside a
-        sliding-window group's block table.
-
-        A sparse sliding-window manager backs only the blocks later steps
-        read and maps the rest to the null block. A connector supports it
-        when it stores and loads only physical blocks, and its hits end on
-        block boundaries.
-
-        Args:
-            extra_config: The kv_connector_extra_config dict from
-                KVTransferConfig.
-
-        Returns:
-            True if this connector supports sparse sliding-window groups,
-            False otherwise.
-
-        """
-        return False
-
     def get_finished_count(self) -> int | None:
         """Get the count of requests expected to complete send/receive operations
         via this connector. This method is used to initialize the

@@ -88,14 +88,6 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         # Loads wait for the compute stream before writing to the device.
         return False
 
-    @classmethod
-    def supports_sparse_sliding_window(cls, extra_config: dict[str, Any]) -> bool:
-        # Multi-block chunks floor hits below the blocks a sparse group backs.
-        return (
-            extra_config.get("block_size") is None
-            and int(extra_config.get("blocks_per_chunk") or 1) == 1
-        )
-
     def __init__(
         self,
         vllm_config: VllmConfig,
