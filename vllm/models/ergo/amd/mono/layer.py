@@ -54,6 +54,7 @@ from vllm.models.ergo.amd.mono.stages import front as F
 from vllm.models.ergo.amd.mono.stages import gemv
 from vllm.models.ergo.amd.mono.stages import ring as RG
 from vllm.models.ergo.amd.mono.stages import route as R
+from vllm.models.ergo.amd.mono.stages import rows_down as RD
 from vllm.models.ergo.amd.mono.stages import shared as SH
 from vllm.models.ergo.amd.mono.stages import tpx as TX
 
@@ -86,6 +87,9 @@ class LayerBuild(msgspec.Struct, frozen=True):
     # the ring placement (`stages.ring`): w13 / w13s / w2 / w2s / enorm hold
     # this many copy slots past the rank's own experts (0: EP only)
     ring: int = 0
+    # w2 in the row layout (`ergo_relu2_row_skip`, EP only): the routed down
+    # reads only the rows ReLU² leaves live (`stages.rows_down`)
+    w2_rows: bool = False
 
 
 ABI = (
@@ -145,11 +149,12 @@ def step_tag(epoch, slot):
     return (e & ((1 << 22) - 1)) * TAG_SLOTS + slot + 1
 
 
-def scratch_layout(s: int, tp: int = L.TP) -> dict:
+def scratch_layout(s: int, tp: int = L.TP, w2_rows: bool = False) -> dict:
     """The mailbox regions (tagged pairs), then the plain buffers, 16 B
     aligned: RES1 (fp32 [S, H]), XBUF (bf16 [S, H]), XQ (e4m3 [S, H]), XQS
     (e8m0 [S, H / 32]), HS (bf16 [S, SI]), INTER (e4m3 [S TOPK, I]) and
-    INTERS (an e8m0 a word, [S TOPK, I / 32])."""
+    INTERS (an e8m0 a word, [S TOPK, I / 32]); with `w2_rows`, the row
+    down's regions after them (`rows_down.scratch_regions`)."""
     picks = s * L.TOPK
     si = L.si(tp)
     up_groups = SH.up_groups(tp)
@@ -182,6 +187,9 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
     for name, pairs in (("xqf", NRED), ("hsf", up_groups), ("outf", NRED)):
         nbytes = CP.COPIES * CP.stride(pairs * 8)
         lay |= pair_layout([(name, nbytes // 8)], 256, scratch_bytes(lay))
+    if w2_rows:
+        for name, nbytes in RD.scratch_regions(s, tp):
+            lay |= pair_layout([(name, nbytes // 8)], 256, scratch_bytes(lay))
     return lay
 
 
@@ -299,7 +307,10 @@ def build_layer(key: LayerBuild):
     L.need(1 <= s <= S_MAX, f"{s} rows: the launch takes 1 .. {S_MAX}")
     core_k, local, si = L.core(tp), L.local(tp), L.si(tp)
     sp = L.s_pad(s)
-    scr = scratch_layout(s, tp)
+    w2r = key.w2_rows
+    if w2r:
+        L.need(not key.tpx and s <= L.TILE_M, "w2_rows: EP builds of <= 16 rows")
+    scr = scratch_layout(s, tp, w2r)
 
     @fx.struct
     class OLds:
@@ -329,11 +340,22 @@ def build_layer(key: LayerBuild):
     class YLds:
         y: fx.Array[fx.Int32, E.y_lds_words(ylocal, sp), 16]
 
-    @fx.union
-    class StageLds:
-        o: OLds
-        xq: XqLds
-        y: YLds
+    def stage_lds(ring_units=0):
+        if ring_units:
+
+            @fx.struct
+            class DnLds:  # `rows_down`'s ring
+                ring: fx.Array[fx.Int32, ring_units * RD.UNIT // 4, 16]
+
+        @fx.union
+        class StageLds:
+            o: OLds
+            xq: XqLds
+            y: YLds
+            if ring_units:
+                dn: DnLds
+
+        return StageLds
 
     def smem(red_halves):
         @fx.struct
@@ -349,14 +371,36 @@ def build_layer(key: LayerBuild):
             rstd: fx.Array[fx.Float32, sp * L.TOPK, 16]
             stats: fx.Array[fx.Float32, sp * B.STAT_SLOTS, 16]
             dnc: fx.Array[fx.Int32, 4, 16]  # `E.down_slot`'s counts by `red` pair
+            # `rows_down`'s counters, chain, fill descriptors, picks, zero row
+            # and ug's mask words
+            if w2r:
+                dn_done: fx.Array[fx.Int32, 4, 16]
+                dn_ch: fx.Array[fx.Int32, nslot + 1, 16]
+                dn_fd: fx.Array[fx.Int32, 4 * nslot, 16]
+                dn_pk: fx.Array[fx.Int8, 16 * nslot, 16]
+                dn_zero: fx.Array[fx.Int32, 32, 16]
+                dn_msk: fx.Array[fx.Int32, 2 * WAVES, 16]
 
         return Smem
 
-    # down alternates two `red` pairs by slot (`E.down_slot`) where they fit
-    dn_pairs = s <= L.TILE_M and (
-        dsl_size_of(smem(4)) + dsl_size_of(StageLds) <= LDS_BYTES
-    )
-    Smem = smem(4 if dn_pairs else 2 if s <= L.TILE_M else 1)
+    if w2r:
+        # the row down's ring takes the LDS the union leaves (no `red` pairs)
+        Smem = smem(2)
+        units = (LDS_BYTES - dsl_size_of(Smem)) // 1024
+        while (
+            units > 0 and dsl_size_of(Smem) + dsl_size_of(stage_lds(units)) > LDS_BYTES
+        ):
+            units -= 1
+        L.need(units >= RD.min_units(s), f"w2_rows: {units} ring units")
+        StageLds = stage_lds(units)
+        dn_pairs = False
+    else:
+        StageLds = stage_lds()
+        # down alternates two `red` pairs by slot (`E.down_slot`) where they fit
+        dn_pairs = s <= L.TILE_M and (
+            dsl_size_of(smem(4)) + dsl_size_of(StageLds) <= LDS_BYTES
+        )
+        Smem = smem(4 if dn_pairs else 2 if s <= L.TILE_M else 1)
 
     keyed = key_tuple(key, SOURCES)
     name = f"ergo_mono_layer_tp{tp}_s{s}" + ("_tpx" if tpx else "")
@@ -365,6 +409,7 @@ def build_layer(key: LayerBuild):
     name += "_pko" if key.wo_packed else ""
     name += "_pkq" if key.wqkv_packed else ""
     name += f"_ring{ring}" if ring else ""
+    name += "_w2r" if w2r else ""
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def klayer(
@@ -468,6 +513,7 @@ def build_layer(key: LayerBuild):
                 "ssq_lds": lds.ssq.ptr,
                 "rstd_lds": lds.rstd.ptr,
                 "tpx": tpx,
+                "w2_rows": w2r,
                 "stats": lds.stats.ptr,
                 "rt": {
                     "route": lds.route.ptr,
@@ -527,6 +573,8 @@ def build_layer(key: LayerBuild):
                 n: (sreg(scratch, scr[n][0], n), scr[n][1] // CP.COPIES)
                 for n in CP.FLAGS
             }
+            if const_expr(w2r):
+                c |= RD.context(c, scratch, scr, lds, st_lds.dn.peek(), units, mb)
             if const_expr(tpx):
                 pr = c["peer"]
                 c |= {
@@ -541,6 +589,8 @@ def build_layer(key: LayerBuild):
                 }
             if tid < 4:
                 fx.ptr_store(fx.Int32(0), c["dnc"] + tid)
+            if const_expr(w2r):
+                RD.clear_once(c)
             is_r = (bid >= R0) & (bid < R0 + R.R_TASKS)
             is_u = (bid >= U0) & (bid < U0 + SH.UP_CTAS)
             # ---- wo and its all-reduce push, then the router's and the shared
@@ -581,12 +631,13 @@ def build_layer(key: LayerBuild):
                 TX.stage_enorm(c)
             else:
                 # the shared down's weights in flight under the last slot
-                dops = X.run_down(
-                    c,
-                    nu,
-                    w0,
-                    lambda: [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)],
-                )
+                def fin():
+                    return [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)]
+
+                if const_expr(w2r):
+                    dops = RD.run_down(c, nu, fin)
+                else:
+                    dops = X.run_down(c, nu, w0, fin)
                 X.stage_enorm(c)
                 SH.wait_hs(c)
                 SH.stage_down_pair(c, bid, bid + BLOCKS, dops)

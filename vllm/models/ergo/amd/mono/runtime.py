@@ -297,11 +297,15 @@ def _bf16_weight(linear) -> torch.Tensor:
     return linear.quant_method.apply(linear, eye).t().contiguous()
 
 
-def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
+def _weight_refusals(
+    model, tp_size: int, mx: tuple[bool, bool], w2_rows: bool = False
+) -> list[str]:
     """Why the layers' weights cannot be read as they are. Expert-parallel:
     this rank's `local` whole experts, in rank order. Tensor-parallel: every
     expert's w1 rows `r I / tp ..` and w2 rows `r H / tp ..` (the output-sharded
-    down projection), which the TP-sharded build (`stages.tpx`) reads."""
+    down projection), which the TP-sharded build (`stages.tpx`) reads.
+    `w2_rows` (`ergo_relu2_row_skip`): the experts route re-laid every layer's
+    w2 in place (`stages.rows_down` reads it, expert-parallel only)."""
     from ..moe import ErgoAiterMxfp4Experts, ErgoMoE
     from . import layout as L
 
@@ -323,6 +327,12 @@ def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
             [-1] * first + list(range(local)) + [-1] * (len(slots) - first - local)
         ):
             reasons.append(f"layer {i}: experts not contiguous by rank")
+        akr = getattr(moe, "akr_experts", None)
+        if w2_rows and (moe.tp_experts or akr is None or not akr.w2_rows):
+            reasons.append(
+                f"layer {i}: ergo_relu2_row_skip needs expert-parallel experts "
+                "whose w2 the experts route re-laid"
+            )
         try:
             t = _layer_tensors(layer, model.norm)
         except AttributeError as err:
@@ -384,7 +394,9 @@ class ErgoMono:
         self.tp_experts = not vllm_config.parallel_config.enable_expert_parallel
         mx = _shared_mxfp8(model, vllm_config)
         self.mx = next(iter(mx), (False, False))
-        reasons = _weight_refusals(model, self.tp_size, self.mx)
+        # w2 re-laid to rows at load (`ergo_relu2_row_skip`): the row down
+        self.w2_rows = vllm_config.kernel_config.amd_kernels.ergo_relu2_row_skip
+        reasons = _weight_refusals(model, self.tp_size, self.mx, self.w2_rows)
         if len(mx) > 1:
             reasons.append("the shared expert's online quantization differs by layer")
         moe = [
@@ -448,12 +460,13 @@ class ErgoMono:
                 wo_packed=self.packed[0],
                 wqkv_packed=self.packed[1],
                 ring=ring,
+                w2_rows=self.w2_rows,
             )
             for s in self.widths
         }
         self.scratch = {
             s: torch.zeros(
-                scratch_bytes(scratch_layout(s, self.tp_size)),
+                scratch_bytes(scratch_layout(s, self.tp_size, self.w2_rows)),
                 dtype=torch.uint8,
                 device=device,
             )
@@ -521,11 +534,12 @@ class ErgoMono:
             model.layers[i].mono = self
         logger.info_once(
             "Ergo monokernel: %d MoE layers, widths %s, packed wo / wqkv %s / %s, "
-            "%s routed experts",
+            "%s routed experts%s",
             len(self.tensors),
             ", ".join(map(str, self.widths)),
             *self.packed,
             "TP-sharded" if self.tp_experts else "expert-parallel",
+            ", w2 rows (ReLU² down-row skip)" if self.w2_rows else "",
         )
 
     def serves(self, num_tokens: int) -> bool:

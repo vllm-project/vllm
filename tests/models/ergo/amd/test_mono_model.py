@@ -4,7 +4,8 @@
 `mono_reference` (the dense layer 0, MoE layers 1-3) on random real-shape
 weights at TP8 on CDNA4, served by `vllm_runner` without `--monokernel`, with
 it, and (with expert parallelism) with it on the ring placement
-(`ring_expert_copies`), FULL decode CUDA graphs, the recipe's KV cache (fp8,
+(`ring_expert_copies`), there also on w2 in the row layout
+(`ergo_relu2_row_skip`), FULL decode CUDA graphs, the recipe's KV cache (fp8,
 the sliding-window layers bf16), with and without expert parallelism. Greedy
 decodes of the same prompts must agree.
 
@@ -96,11 +97,15 @@ def _agreement(stock, mono):
     return diffs, overlaps
 
 
-def _decode(vllm_runner, model_dir, mono: bool, batches, ep: bool, ring: int = 0):
+def _decode(
+    vllm_runner, model_dir, mono: bool, batches, ep: bool, ring: int = 0,
+    row_skip: bool = False,
+):  # fmt: skip
     """Greedy decodes of each batch of prompts on one engine, with `ring`
-    copies a block (`ring_expert_copies`) -> (each batch's outputs, each
-    rank's launch epoch moved by each batch: None without the launch, each
-    rank's runs of its copies: None without the ring)."""
+    copies a block (`ring_expert_copies`) and `row_skip`
+    (`ergo_relu2_row_skip`) -> (each batch's outputs, each rank's launch epoch
+    moved by each batch: None without the launch, each rank's runs of its
+    copies: None without the ring)."""
     from vllm import SamplingParams
     from vllm.inputs import TokensPrompt
 
@@ -113,7 +118,10 @@ def _decode(vllm_runner, model_dir, mono: bool, batches, ep: bool, ring: int = 0
         worker_extension_cls=f"{__name__}.MonoProbe",
         moe_backend="aiter",
         monokernel=mono,
-        kernel_config={"ring_expert_copies": ring},
+        kernel_config={
+            "ring_expert_copies": ring,
+            "amd_kernels": {"ergo_relu2_row_skip": row_skip},
+        },
         kv_cache_dtype="fp8",
         kv_cache_dtype_skip_layers=["sliding_window"],
         block_size=M.KV_BLOCK,
@@ -158,13 +166,23 @@ def _decode(vllm_runner, model_dir, mono: bool, batches, ep: bool, ring: int = 0
 
 
 @pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
-@pytest.mark.parametrize("ep", [True, False], ids=["ep", "tp"])
-def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path, ep):
+@pytest.mark.parametrize(
+    "ep, row_skip",
+    [(True, False), (False, False), (True, True)],
+    ids=["ep", "tp", "ep-row-skip"],
+)
+def test_mono_decode_matches_the_model(
+    vllm_runner, monkeypatch, tmp_path, ep, row_skip
+):
     """One request whose prompt fits a served width (its prefill is not a FULL
-    capture and must run the stock layers), then a batch of 8."""
+    capture and must run the stock layers), then a batch of 8. With
+    `row_skip` the launch runs on the ring only: w2 is re-laid at load and
+    re-wrapped as it is when the ring moves the storage."""
     if torch.accelerator.device_count() < TP:
         pytest.skip(f"needs {TP} GPUs")
     pytest.importorskip("flydsl")
+    if row_skip and not M.w2_rows_ready():
+        pytest.skip("needs amd_kernels with w2 rows")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
     (tmp_path / "config.json").write_text(json.dumps(M.CONFIG))
@@ -177,14 +195,16 @@ def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path, ep):
             for n in torch.randint(100, 600, (8,), generator=g).tolist()
         ],
     ]
-    on, moved_on, _ = _decode(vllm_runner, tmp_path, True, batches, ep)
+    on, moved_on = [], []
+    if not row_skip:
+        on, moved_on, _ = _decode(vllm_runner, tmp_path, True, batches, ep)
     off, moved_off, _ = _decode(vllm_runner, tmp_path, False, batches, ep)
     ring, moved_ring = [], []
     if ep:
         # the ring placement (one pool for the launch and the moe_experts
         # route, its step counter and table half set in the captured graphs)
         ring, moved_ring, copied = _decode(
-            vllm_runner, tmp_path, True, batches, ep, ring=8
+            vllm_runner, tmp_path, True, batches, ep, ring=8, row_skip=row_skip
         )
         # the ring moved work: some rank ran picks on its copies
         assert any(c for c in copied), copied

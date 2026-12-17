@@ -370,11 +370,11 @@ def _weights(rank=0, tp=8, tp_experts=False, **over):
 
 @pytest.fixture
 def weight_refusals(monkeypatch):
-    def run(rank=0, tp=8, mx=(False, False), **over):
+    def run(rank=0, tp=8, mx=(False, False), w2_rows=False, **over):
         monkeypatch.setattr(
             runtime, "get_tp_group", lambda: SimpleNamespace(rank_in_group=rank)
         )
-        return runtime._weight_refusals(_weights(rank, tp, **over), tp, mx)
+        return runtime._weight_refusals(_weights(rank, tp, **over), tp, mx, w2_rows)
 
     return run
 
@@ -415,6 +415,8 @@ def test_mxfp8_shared_expert_weights_are_taken(weight_refusals):
             {"w_o": torch.empty(1, dtype=torch.float8_e4m3fn, device="meta")},
             "wo and the shared expert must be bf16",
         ),
+        # `ergo_relu2_row_skip` without the experts route that re-lays w2
+        ({"w2_rows": True}, "whose w2 the experts route re-laid"),
     ],
 )
 def test_weights_the_launch_cannot_read_are_refused(weight_refusals, over, reason):
@@ -466,7 +468,9 @@ def test_scratch_and_peer_regions_do_not_overlap(tp):
     )
 
     for lay, start in [
-        (scratch_layout(s, tp), 0) for s in range(1, runtime.MAX_ROWS + 1)
+        (scratch_layout(s, tp, w2_rows), 0)
+        for s in range(1, runtime.MAX_ROWS + 1)
+        for w2_rows in (False, True)
     ] + [(peer_layout(tp), guard.FLAG_BYTES)]:
         spans = sorted(lay.values())
         assert spans[0][0] >= start
@@ -484,6 +488,8 @@ def test_scratch_and_peer_regions_do_not_overlap(tp):
         ({"tokens": L.MAX_TOKENS + 1}, "rows"),
         ({"tp": 2}, "tp 2"),
         ({"tokens": L.TPX_MAX_TOKENS + 1, "tpx": True}, "TPX takes"),
+        ({"w2_rows": True, "tpx": True}, "w2_rows: EP builds"),
+        ({"w2_rows": True, "tokens": L.TILE_M + 1}, "w2_rows: EP builds"),
     ],
 )
 def test_unbuildable_launches_are_refused(over, what):
@@ -507,6 +513,8 @@ def test_unbuildable_launches_are_refused(over, what):
         dict(tokens=7, shared_up_mxfp8=True, shared_down_mxfp8=True),
         dict(tokens=7, wo_packed=True, wqkv_packed=True),
         dict(tokens=7, tp=4),
+        dict(tokens=16, w2_rows=True),
+        dict(tokens=7, ring=9, w2_rows=True),
     ],
 )
 def test_launch_compiles(key, monkeypatch):

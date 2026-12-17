@@ -260,13 +260,9 @@ def test_routed_experts_follow_the_moe_activation(
 
 
 def _relu2_row_skip_ready() -> bool:
-    if not _relu2_norm_experts_ready():
-        return False
-    import inspect
+    from tests.models.ergo.amd import mono_reference as M
 
-    from amd_kernels.moe import prepare_relu2_norm_expert_weights
-
-    return "w2_rows" in inspect.signature(prepare_relu2_norm_expert_weights).parameters
+    return _relu2_norm_experts_ready() and M.w2_rows_ready()
 
 
 @pytest.mark.skipif(
@@ -358,9 +354,9 @@ def _skip_config(**over):
     "over, reason",
     [
         ({}, None),
-        # the monokernel reads w2 in AITER's layout
-        ({"monokernel": True}, "exclude each other"),
-        # the fused-EP prefill route reads w2 in AITER's layout too
+        # the expert-parallel monokernel reads the re-laid w2 too
+        ({"monokernel": True}, None),
+        # the fused-EP prefill route reads w2 in AITER's layout
         ({"fused_ep_prefill": True}, "ergo_fused_ep_prefill"),
         # the route runs one contiguous block of experts per rank
         ({"enable_expert_parallel": False}, "needs expert parallelism"),
@@ -373,8 +369,9 @@ def _skip_config(**over):
 def test_relu2_row_skip_runs_only_where_the_route_takes_every_call(
     monkeypatch, over, reason
 ):
-    """The re-laid w2 has no other reader: a deployment where the experts route
-    could miss a call is refused at startup, with the reason."""
+    """Only the experts route and the expert-parallel monokernel read the
+    re-laid w2: a deployment where another MoE path could take a call is
+    refused at startup, with the reason."""
     monkeypatch.setattr(ops_moe, "available", lambda: True)
     got = ops_moe.relu2_row_skip_refusals(_skip_config(**over))
     if reason is None:
