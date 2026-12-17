@@ -36,7 +36,7 @@ A critical insight is that heartbeating must start **as soon as a request enters
 
 To achieve this, D's connector (`NixlConnectorScheduler`) starts tracking a request for heartbeats in `incoming()`, which the scheduler calls when a request with `do_remote_prefill=True` arrives. Requests are grouped by `remote_engine_id` for efficient batching. On each scheduler step, heartbeat metadata is packaged into `NixlConnectorMetadata` and sent to the worker, throttled by a heartbeat interval of `lease_duration // 6` (~5s). A newly tracked request is heartbeated at the next step without waiting for the interval, as a router may have held it for most of its lease.
 
-Tracking stops when either the KV transfer completes (via `update_connector_output`) or the request finishes/aborts (via `request_finished`).
+Tracking stops when either the KV transfer completes (via `update_connector_output`) or the request finishes/aborts (via `on_events()`, on `RequestFinished`).
 
 ### Timing and simplicity
 

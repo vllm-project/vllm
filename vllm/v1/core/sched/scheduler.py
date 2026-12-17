@@ -433,9 +433,7 @@ class Scheduler(SchedulerInterface):
                     self.kv_cache_manager,
                 )
         self.kv_checksum = KVChecksumScheduler.create(
-            self.vllm_config,
-            self.kv_cache_manager,
-            self._external_cache_hit_sources if self.connector is not None else None,
+            self.vllm_config, self.kv_cache_manager, self._external_cache_hit_sources
         )
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
@@ -1678,9 +1676,7 @@ class Scheduler(SchedulerInterface):
                     num_external_computed_tokens=num_external_computed_tokens,
                     delay_cache_blocks=load_kv_async,
                     skip_zeroing_group_ids=(
-                        self._kv_loader(
-                            request
-                        ).get_loaded_kv_cache_group_ids_for_prefix(
+                        self._loaded_kv_cache_group_ids_for_prefix(
                             request, num_computed_tokens
                         )
                         if load_kv_async and self.connector is not None
@@ -4084,9 +4080,7 @@ class Scheduler(SchedulerInterface):
         """Whether the KV connector's load for `request` restores every DSV41
         SWA bounded-replay group, as a P/D transfer of the request's own blocks
         does; a prefix-cache store holds no window."""
-        loaded_groups = self._kv_loader(
-            request
-        ).get_loaded_kv_cache_group_ids_for_prefix(request, end_token)
+        loaded_groups = self._loaded_kv_cache_group_ids_for_prefix(request, end_token)
         return bool(self.prefix_replay_group_ids) and set(
             self.prefix_replay_group_ids
         ).issubset(loaded_groups)
@@ -4132,6 +4126,13 @@ class Scheduler(SchedulerInterface):
         return (
             self.handoff is not None and self.handoff.has_offer(request)
         ) or self.connector.may_load_async(request)
+
+    def _loaded_kv_cache_group_ids_for_prefix(
+        self, request: Request, end_token: int
+    ) -> tuple[int, ...]:
+        return self._kv_loader(request).get_loaded_kv_cache_group_ids_for_prefix(
+            request, end_token
+        )
 
     def _external_cache_hit_sources(
         self, request: Request, num_external_tokens: int

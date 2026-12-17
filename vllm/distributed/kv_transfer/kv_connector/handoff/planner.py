@@ -64,7 +64,7 @@ class HandoffBlocks:
         position `first_blocks[g]` (default 0). Without `clip_state` a Mamba
         group keeps every block, for per-step lists of new blocks."""
         if len(block_ids) == 0:
-            return ()
+            return GPUBlocks()
         config = self._kv_cache_config
         groups = []
         for i, (group_id, ids) in enumerate(
@@ -79,7 +79,7 @@ class HandoffBlocks:
                 first += state
                 ids = ids[state : state + 1]
             groups.append(GroupBlocks(group_id, first, ids))
-        return tuple(groups)
+        return GPUBlocks(tuple(groups))
 
 
 class HandoffPlanner:
@@ -106,8 +106,20 @@ class HandoffPlanner:
         self._connector = connector
         self._kv_cache_manager = kv_cache_manager
         self._has_mamba = kv_cache_config.has_mamba_layers
-        self._bounded_replay = any(
+        # Trailing prompt tokens a handed-off prefill never computes. Mamba
+        # needs h(N-1) so the decoder can derive h(N) itself. A sliding window
+        # under bounded replay is not replayed after a load, so it must be laid
+        # out for the token the decoder recomputes. Multi-module MTP keeps its
+        # whole lookahead window off the prefill, which would otherwise embed
+        # the unverified drafts in the MTP layer's KV cache. The decoder would
+        # never rebuild them, because the update is sized by the rejection
+        # count, which is zero for the first decode.
+        bounded_replay = any(
             g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
+        )
+        self._min_backoff = max(
+            int(self._has_mamba or bounded_replay),
+            vllm_config.num_reprefillable_tokens,
         )
         self.transfer_blocks = HandoffBlocks(vllm_config, kv_cache_config)
         # Offers of requests whose load is not planned yet.
@@ -160,7 +172,7 @@ class HandoffPlanner:
         assert params is not None
         loads = self.loads(request)
         num_tokens = num_external_tokens if loads else 0
-        dst: GPUBlocks = ()
+        dst = GPUBlocks()
         if num_tokens > 0:
             unhashed = blocks.get_unhashed_block_ids_all_groups()
             dst = self.transfer_blocks(
@@ -192,7 +204,7 @@ class HandoffPlanner:
         peer if it is complete."""
         if self._incoming.pop(request.request_id, None) is not None:
             # Finished before its load was planned, e.g. aborted while waiting.
-            self._connector.load(info, 0, ())
+            self._connector.load(info, 0, GPUBlocks())
             return False, None
         if request.status not in (
             RequestStatus.FINISHED_LENGTH_CAPPED,
@@ -200,7 +212,7 @@ class HandoffPlanner:
         ):
             return False, None
         blocks = self.transfer_blocks(block_ids)
-        held = any(g.block_ids for g in blocks)
+        held = any(blocks.block_ids)
         transfer = self._connector.outgoing(
             info, request.num_computed_tokens if held else 0, blocks
         )
@@ -219,32 +231,16 @@ class HandoffPlanner:
     ) -> dict[CacheHitSource, int]:
         return {CacheHitSource.P2P: num_external_tokens} if num_external_tokens else {}
 
-    def _min_backoff(self) -> int:
-        """Trailing prompt tokens a handed-off prefill never computes.
-
-        Mamba needs h(N-1) so the decoder can derive h(N) itself. A sliding
-        window under bounded replay is not replayed after a load, so it must
-        be laid out for the token the decoder recomputes. Multi-module MTP
-        keeps its whole lookahead window off the prefill, which would
-        otherwise embed the unverified drafts in the MTP layer's KV cache. The
-        decoder would never rebuild them, because the update is sized by the
-        rejection count, which is zero for the first decode.
-        """
-        return max(
-            1 if self._has_mamba or self._bounded_replay else 0,
-            self._vllm_config.num_reprefillable_tokens,
-        )
-
     def _num_backoff_tokens(self, num_prompt_tokens: int) -> int:
         """Trailing prompt tokens a handed-off prefill skips and its decoder
-        recomputes: `_min_backoff()`. With `mamba_checkpoint_backoff`, it is
+        recomputes: `_min_backoff`. With `mamba_checkpoint_backoff`, it is
         widened for a prefix-cached Mamba model down to the last checkpoint a
         local prefill would cache. P then backs off up to one block and sends
         a state that sits on a checkpoint; D recomputes the tail and caches
         that state, so later D-local turns of the conversation hit it. Without
         it, D holds no prefix-cached state for the prompt, but its steps stay
         decode-only."""
-        backoff = self._min_backoff()
+        backoff = self._min_backoff
         if backoff and num_prompt_tokens <= backoff:
             return 0
         if not self._connector.mamba_checkpoint_backoff:
@@ -304,12 +300,8 @@ class HandoffPlanner:
         if request.kv_transfer_params.get("do_remote_decode"):
             return min(transfer.num_tokens or 0, request.num_prompt_tokens)
         num_prompt_tokens = len(request.prompt_token_ids or [])
-        backoff = self._min_backoff()
-        max_tokens = (
-            num_prompt_tokens - backoff
-            if backoff and num_prompt_tokens > backoff
-            else num_prompt_tokens
-        )
+        backoff = self._min_backoff
+        max_tokens = num_prompt_tokens - (backoff if num_prompt_tokens > backoff else 0)
         if request.skip_reading_external_kv:
             # P doesn't truncate these, see `_truncate`.
             return max_tokens

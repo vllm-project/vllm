@@ -1968,7 +1968,7 @@ class MooncakeConnectorScheduler(HandoffBackend):
         return IncomingTransfer(params.get("remote_num_tokens"))
 
     def load(self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks) -> None:
-        block_ids = [group.block_ids for group in blocks]
+        block_ids = list(blocks.block_ids)
         # Without blocks the worker only notifies P to release its blocks.
         self._reqs_need_recv[request.request_id] = (request, block_ids, num_tokens)
         if not any(block_ids):
@@ -1984,11 +1984,8 @@ class MooncakeConnectorScheduler(HandoffBackend):
         if request.request_id not in self._prefill_transfer_ids:
             return None
         self._handed_off.add(request.request_id)
-        if not self._layerwise and any(group.block_ids for group in blocks):
-            self._reqs_need_send[request.request_id] = (
-                request,
-                [group.block_ids for group in blocks],
-            )
+        if not self._layerwise and any(blocks.block_ids):
+            self._reqs_need_send[request.request_id] = (request, list(blocks.block_ids))
         return OutgoingTransfer()
 
     def on_events(self, events: Sequence[KVEvent]) -> None:

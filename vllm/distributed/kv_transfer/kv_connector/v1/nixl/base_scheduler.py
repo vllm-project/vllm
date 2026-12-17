@@ -18,11 +18,11 @@ from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
     GPUBlocks,
     HandoffBackend,
     KVEvent,
+    OutgoingTransfer,
     RequestInfo,
 )
 from vllm.distributed.kv_transfer.kv_connector.handoff.planner import HandoffBlocks
 from vllm.distributed.kv_transfer.kv_connector.utils import (
-    BlockIds,
     EngineId,
     yield_req_data,
 )
@@ -112,10 +112,9 @@ class NixlBaseConnectorScheduler(HandoffBackend):
         self._handshake_data: dict[tuple[int, int], bytes] = {}
         self._registration_generation = 0
 
-        # Requests that need to start recv/send.
-        # New requests are added by update_state_after_alloc in
-        # the scheduler. Used to make metadata passed to Worker.
-        # Each with the blocks to receive into and whether the request waits.
+        # Requests that need to start recv/send, added by `load`, each with
+        # the blocks to receive into and whether the request waits. Used to
+        # make metadata passed to Worker.
         self._reqs_need_recv: dict[ReqId, tuple[RequestInfo, GPUBlocks, bool]] = {}
         self._reqs_need_save: dict[ReqId, Request] = {}
         # Reqs to send and their expiration time
@@ -385,10 +384,10 @@ class NixlBaseConnectorScheduler(HandoffBackend):
             req = req_to_save
 
             assert req.kv_transfer_params is not None
-            groups = self._transfer_blocks(new_block_id_groups, clip_state=False)
+            blocks = self._transfer_blocks(new_block_id_groups, clip_state=False)
             meta.add_new_req_to_save(
                 request_id=req_id,
-                local_block_ids=tuple(group.block_ids for group in groups),
+                local_block_ids=blocks.block_ids,
                 kv_transfer_params=req.kv_transfer_params,
             )
             assert scheduler_output.num_scheduled_tokens is not None
@@ -414,9 +413,9 @@ class NixlBaseConnectorScheduler(HandoffBackend):
         for req_id, (req, blocks, awaiting_kvs) in self._reqs_need_recv.items():
             meta.add_new_req_to_recv(
                 request_id=req_id,
-                local_block_ids=tuple(group.block_ids for group in blocks),
+                local_block_ids=blocks.block_ids,
                 kv_transfer_params=req.kv_transfer_params,
-                local_first_blocks=tuple(group.first_block for group in blocks),
+                local_first_blocks=blocks.first_blocks,
                 awaiting_kvs=awaiting_kvs,
             )
 
@@ -470,17 +469,17 @@ class NixlBaseConnectorScheduler(HandoffBackend):
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
         params = request.kv_transfer_params
-        if params:
-            # Requests whose blocks a peer may read once they finish.
-            if params.get("do_remote_decode") or (
-                params.get("do_remote_prefill")
-                and self.is_bidirectional_kv_xfer_enabled
-            ):
-                self._reqs_in_batch.add(request.request_id)
-            if self.use_host_buffer and params.get("do_remote_decode"):
-                # NOTE: when accelerator is not directly supported by Nixl,
-                # prefilled blocks need to be saved to host memory before transfer.
-                self._reqs_need_save[request.request_id] = request
+        if not params:
+            return
+        # Requests whose blocks a peer may read once they finish.
+        if params.get("do_remote_decode") or (
+            params.get("do_remote_prefill") and self.is_bidirectional_kv_xfer_enabled
+        ):
+            self._reqs_in_batch.add(request.request_id)
+        if self.use_host_buffer and params.get("do_remote_decode"):
+            # NOTE: when accelerator is not directly supported by Nixl,
+            # prefilled blocks need to be saved to host memory before transfer.
+            self._reqs_need_save[request.request_id] = request
 
     def on_events(self, events: Sequence[KVEvent]) -> None:
         for event in events:
@@ -494,11 +493,36 @@ class NixlBaseConnectorScheduler(HandoffBackend):
                 self._reqs_not_processed.add(req_id)
                 self._reqs_need_save.pop(req_id, None)
 
-    def request_finished(
-        self,
-        request: "Request",
-        block_ids: BlockIds,
-    ) -> tuple[bool, dict[str, Any] | None]:
+    def request_finished(self, request: "Request") -> tuple[bool, None]:
         """Whether the workers report the request's blocks sent: if
         `outgoing`, which core calls first, offered them to a peer."""
         return request.request_id in self._reqs_need_send, None
+
+    def _outgoing_transfer(
+        self,
+        request: RequestInfo,
+        num_tokens: int,
+        blocks: GPUBlocks,
+        is_p_node: bool,
+        **params: Any,
+    ) -> OutgoingTransfer:
+        """The kv_transfer_params a peer reads or receives `blocks` with,
+        plus the mode's own `params`."""
+        parallel_config = self.vllm_config.parallel_config
+        return OutgoingTransfer(
+            dict(
+                do_remote_prefill=is_p_node,
+                do_remote_decode=not is_p_node,
+                remote_block_ids=blocks.block_ids,
+                remote_engine_id=self.engine_id,
+                remote_request_id=request.request_id,
+                remote_host=self.side_channel_host,
+                remote_port=self.side_channel_port,
+                tp_size=self.transfer_tp_size,
+                dcp_size=parallel_config.decode_context_parallel_size,
+                pp_size=parallel_config.pipeline_parallel_size,
+                remote_num_tokens=num_tokens,
+                transfer_mode=self._TRANSFER_MODE,
+                **params,
+            )
+        )

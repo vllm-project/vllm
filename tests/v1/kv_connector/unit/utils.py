@@ -1012,7 +1012,7 @@ class HandoffCore:
         self, request: Request, block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict | None]:
         held, params = self.planner.request_finished(request, block_ids)
-        sending, _ = self.connector.request_finished(request, block_ids)
+        sending, _ = self.connector.request_finished(request)
         return held or sending, params
 
 

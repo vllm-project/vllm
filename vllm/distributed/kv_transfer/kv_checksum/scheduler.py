@@ -58,10 +58,6 @@ _PAYLOAD_VERSION = 1
 
 _SENT_FINISH_REASONS = (FinishReason.STOP, FinishReason.LENGTH)
 
-HitSources = Callable[["Request", int], dict[CacheHitSource, int]]
-"""The tiers that supply a request's planned external tokens (the scheduler's
-`get_external_cache_hit_sources` for whatever loads them)."""
-
 
 @dataclass
 class KVChecksumPayload:
@@ -220,7 +216,7 @@ class KVChecksumScheduler:
         self,
         vllm_config: "VllmConfig",
         kv_cache_manager: "KVCacheManager",
-        hit_sources: HitSources,
+        hit_sources: Callable[["Request", int], dict[CacheHitSource, int]],
     ):
         kv_transfer_config = vllm_config.kv_transfer_config
         assert kv_transfer_config is not None
@@ -251,9 +247,9 @@ class KVChecksumScheduler:
         cls,
         vllm_config: "VllmConfig",
         kv_cache_manager: "KVCacheManager",
-        hit_sources: HitSources | None,
+        hit_sources: Callable[["Request", int], dict[CacheHitSource, int]],
     ) -> "KVChecksumScheduler | None":
-        if hit_sources is None or not kv_checksum_enabled(vllm_config):
+        if not kv_checksum_enabled(vllm_config):
             return None
         return cls(vllm_config, kv_cache_manager, hit_sources)
 

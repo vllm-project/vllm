@@ -1211,7 +1211,8 @@ def test_scheduler_request_finished():
         request.kv_transfer_params["transfer_id"] = request.request_id
         core.on_new_request(request)
         request.status = status
-        return core.request_finished(request, block_ids)
+        core.planner.request_finished(request, block_ids)
+        return scheduler_connector.request_finished(request, block_ids)
 
     # Case: Capped length (Successful prefill, need to send to decoder)
     delay_free, _ = finish(1, RequestStatus.FINISHED_LENGTH_CAPPED, ([10, 11],))
@@ -1271,7 +1272,8 @@ def test_scheduler_ships_kv_checksums_with_finished_blocks():
     core = HandoffCore(connector.connector_scheduler)
     core.on_new_request(request)
     request.status = RequestStatus.FINISHED_LENGTH_CAPPED
-    core.request_finished(request, ([10, 11],))
+    core.planner.request_finished(request, ([10, 11],))
+    connector.request_finished_all_groups(request, ([10, 11],))
 
     meta = connector.build_connector_meta(
         MagicMock(kv_checksums_to_send={"id-1": b"checksums"})

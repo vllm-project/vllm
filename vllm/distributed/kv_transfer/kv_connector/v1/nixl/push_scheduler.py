@@ -153,7 +153,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             "decode_host": self.side_channel_host,
             "decode_port": self.side_channel_port,
             "decode_tp_size": (self.vllm_config.parallel_config.tensor_parallel_size),
-            "local_block_ids": tuple(group.block_ids for group in blocks),
+            "local_block_ids": blocks.block_ids,
             "remote_engine_id": params["remote_engine_id"],
             "remote_host": params["remote_host"],
             "remote_port": params["remote_port"],
@@ -194,10 +194,10 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             )
             return None
 
-        block_ids = tuple(group.block_ids for group in blocks)
+        block_ids = blocks.block_ids
         if any(block_ids):
             logger.debug(
-                "NixlPushConnector request_finished(%s) waiting for %d seconds "
+                "NixlPushConnector outgoing(%s) waiting for %d seconds "
                 "before releasing blocks",
                 request.request_id,
                 self._kv_lease_duration,
@@ -213,22 +213,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 transfer_id,
             )
 
-        return OutgoingTransfer(
-            dict(
-                do_remote_prefill=True,
-                do_remote_decode=False,
-                remote_block_ids=block_ids,
-                remote_engine_id=self.engine_id,
-                remote_request_id=request.request_id,
-                remote_host=self.side_channel_host,
-                remote_port=self.side_channel_port,
-                tp_size=self.transfer_tp_size,
-                dcp_size=self.vllm_config.parallel_config.decode_context_parallel_size,
-                pp_size=self.vllm_config.parallel_config.pipeline_parallel_size,
-                remote_num_tokens=num_tokens,
-                transfer_mode=self._TRANSFER_MODE,
-            )
-        )
+        return self._outgoing_transfer(request, num_tokens, blocks, is_p_node=True)
 
     def build_connector_meta(
         self,

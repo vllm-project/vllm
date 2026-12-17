@@ -320,7 +320,8 @@ def test_request_finished_with_hma_groups():
     sw_blocks = list(range(100, 120))
     block_ids = (fa_blocks, sw_blocks)
 
-    delay_free, _ = core.request_finished(request, block_ids)
+    core.planner.request_finished(request, block_ids)
+    delay_free, _ = scheduler.request_finished(request, block_ids)
     assert delay_free is True
     assert request.request_id in scheduler._reqs_need_send
 
