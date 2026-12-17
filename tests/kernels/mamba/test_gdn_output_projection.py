@@ -54,7 +54,10 @@ def test_output_projection_norms_per_head_and_flattens(
     assert out.dtype == dtype
 
 
-@pytest.mark.parametrize("num_tokens", [1, 37])
+@pytest.mark.parametrize(
+    ("num_tokens", "num_heads", "match_fla_tiling"),
+    [(1, 4, False), (37, 4, False), (256, 32, True)],
+)
 @pytest.mark.parametrize("norm_before_gate", [True, False])
 @pytest.mark.parametrize("activation", ["silu", "sigmoid"])
 @pytest.mark.skipif(
@@ -63,7 +66,11 @@ def test_output_projection_norms_per_head_and_flattens(
 )
 @torch.inference_mode()
 def test_fused_gated_rms_norm_strided_z_bitwise(
-    num_tokens: int, norm_before_gate: bool, activation: str
+    num_tokens: int,
+    num_heads: int,
+    match_fla_tiling: bool,
+    norm_before_gate: bool,
+    activation: str,
 ) -> None:
     """The Qwen3.5 fused gated RMS norm reads z from its packed strided view
     of the qkvz projection and matches `rmsnorm_fn` on the copied/reshaped
@@ -77,7 +84,7 @@ def test_fused_gated_rms_norm_strided_z_bitwise(
 
     torch.manual_seed(0)
     dtype = torch.bfloat16
-    num_heads, head_dim = 4, 128
+    head_dim = 128
     qkvz_row = 2 * 2 * 128 + 2 * num_heads * head_dim
     qkvz = torch.randn(num_tokens, qkvz_row, dtype=dtype, device="cuda")
     z_view = qkvz[:, qkvz_row - num_heads * head_dim :]
@@ -107,11 +114,24 @@ def test_fused_gated_rms_norm_strided_z_bitwise(
         head_v_dim=head_dim,
         norm_before_gate=norm_before_gate,
         activation=activation,
+        match_fla_tiling=match_fla_tiling,
     )
 
     torch.testing.assert_close(
         out.view(num_tokens, num_heads, head_dim), ref, rtol=0, atol=0
     )
+
+
+def _assert_fp8_matches(q: torch.Tensor, reference: torch.Tensor) -> None:
+    # Compilation can change an occasional BF16 rounding decision. Allow
+    # one FP8 step for those elements and treat +0 and -0 as equal.
+    def codes(t: torch.Tensor) -> torch.Tensor:
+        b = t.view(torch.uint8).int()
+        return torch.where(b >= 128, -(b & 0x7F), b)
+
+    dist = (codes(q) - codes(reference)).abs()
+    assert torch.all(dist <= 1)
+    assert (dist > 0).sum().item() <= dist.numel() * 1e-4
 
 
 # 48/24/12 value heads per rank: TP1/2/4 of a 48-head model.
@@ -172,12 +192,95 @@ def test_fused_gated_rms_norm_fp8_matches_chain(
 
     assert ref_q.float().abs().max().item() == 448.0
 
-    # Arch-dependent compilation flips occasional bf16 rounding boundaries;
-    # codes must be within one FP8 step (+0 == -0).
-    def codes(t: torch.Tensor) -> torch.Tensor:
-        b = t.view(torch.uint8).int()
-        return torch.where(b >= 128, -(b & 0x7F), b)
+    _assert_fp8_matches(q, ref_q)
 
-    dist = (codes(q) - codes(ref_q)).abs()
-    assert dist.max().item() <= 1
-    assert (dist > 0).float().mean().item() <= 1e-4
+
+@pytest.mark.parametrize("num_tokens", [0, 1, 4, 16, 127, 256, 1024])
+@pytest.mark.parametrize("num_heads", [8, 32])
+@pytest.mark.parametrize("norm_before_gate", [True, False])
+@pytest.mark.parametrize("activation", ["silu", "sigmoid"])
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.has_device_capability(89)),
+    reason="the pre-quantized group-128 FP8 consumer requires CUDA SM89+",
+)
+@torch.inference_mode()
+def test_fused_gated_rms_norm_group128_matches_chain(
+    num_tokens: int, num_heads: int, norm_before_gate: bool, activation: str
+) -> None:
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        per_token_group_quant_fp8,
+    )
+    from vllm.models.qwen3_5.common.fused_gdn_gated_norm import (
+        fused_gdn_gated_rms_norm,
+    )
+
+    g = torch.Generator(device="cuda").manual_seed(num_tokens)
+    hidden = num_heads * 128
+    dtype = torch.bfloat16
+    packed = torch.randn(
+        num_tokens, 3 * hidden, generator=g, dtype=dtype, device="cuda"
+    )
+    x = torch.randn(num_tokens, hidden, generator=g, dtype=dtype, device="cuda")
+    if num_tokens:
+        x[0, :128] = 0  # Exercise the scale floor for an all-zero group.
+    kwargs = dict(
+        z=packed[:, 2 * hidden :],
+        weight=torch.rand(128, generator=g, dtype=dtype, device="cuda"),
+        eps=1e-6,
+        num_v_heads=num_heads,
+        head_v_dim=128,
+        norm_before_gate=norm_before_gate,
+        activation=activation,
+    )
+    q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    scale = torch.empty(num_heads, num_tokens, device="cuda", dtype=torch.float32).t()
+    fused_gdn_gated_rms_norm(x=x, out=q, group_scale_out=scale, **kwargs)
+
+    ref = torch.empty_like(x)
+    fused_gdn_gated_rms_norm(x=x, out=ref, **kwargs)
+    ref_q, ref_scale = per_token_group_quant_fp8(
+        ref, group_size=128, column_major_scales=True, use_ue8m0=False
+    )
+    assert scale.stride() == ref_scale.stride()
+    torch.testing.assert_close(scale, ref_scale, rtol=1e-6, atol=0)
+    _assert_fp8_matches(q, ref_q)
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.has_device_capability(80)),
+    reason="the batch-invariant BF16 test requires CUDA SM80+",
+)
+@torch.inference_mode()
+def test_fused_gated_rms_norm_is_batch_invariant(monkeypatch) -> None:
+    from vllm.models.qwen3_5.common.fused_gdn_gated_norm import (
+        fused_gdn_gated_rms_norm,
+    )
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    num_tokens, num_heads, head_dim = 1024, 32, 128
+    hidden = num_heads * head_dim
+    g = torch.Generator(device="cuda").manual_seed(num_tokens)
+    dtype = torch.bfloat16
+    packed = torch.randn(
+        num_tokens, 3 * hidden, generator=g, dtype=dtype, device="cuda"
+    )
+    x = torch.randn(num_tokens, hidden, generator=g, dtype=dtype, device="cuda")
+    z = packed[:, 2 * hidden :]
+    kwargs = dict(
+        weight=torch.rand(head_dim, generator=g, dtype=dtype, device="cuda"),
+        eps=1e-6,
+        num_v_heads=num_heads,
+        head_v_dim=head_dim,
+        norm_before_gate=True,
+        activation="sigmoid",
+    )
+
+    whole = torch.empty_like(x)
+    split = torch.empty_like(x)
+    fused_gdn_gated_rms_norm(x=x, z=z, out=whole, **kwargs)
+    for x_chunk, z_chunk, out_chunk in zip(
+        x.split(128), z.split(128), split.split(128)
+    ):
+        fused_gdn_gated_rms_norm(x=x_chunk, z=z_chunk, out=out_chunk, **kwargs)
+
+    torch.testing.assert_close(whole, split, rtol=0, atol=0)
