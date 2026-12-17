@@ -2,10 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """One host mapping backing a rank's CPU KV caches."""
 
-import functools
 import mmap
 import os
-from collections.abc import Callable
 
 import torch
 
@@ -38,28 +36,10 @@ def parse_hugepage_size(value: object) -> int | None:
     return HUGEPAGE_SIZES[key]
 
 
-class _ReleasingMmap(mmap.mmap):
-    """Runs `on_release` while still mapped, right before unmapping."""
-
-    on_release: Callable[[], None] | None = None
-
-    def __del__(self) -> None:
-        if self.on_release is not None:
-            self.on_release()
-
-
-def alloc_host_buffer(
-    nbytes: int,
-    hugepage_size: int | None = None,
-    transparent_hugepages: bool | None = None,
-    on_release: Callable[[int], None] | None = None,
-) -> torch.Tensor:
+def alloc_host_buffer(nbytes: int, hugepage_size: int | None = None) -> torch.Tensor:
     """Map and populate an int8 CPU tensor of whole backing pages.
 
-    HugeTLB pages never fall back to ordinary pages. Without HugeTLB,
-    `transparent_hugepages` asks for THP (MADV_HUGEPAGE); None defers to
-    THP_MEM_ALLOC_ENABLE=1. `on_release(address)` runs when the last reference
-    goes away, before the mapping is unmapped (e.g. to unregister it).
+    HugeTLB pages never fall back to ordinary pages.
     """
     page_size = hugepage_size or mmap.PAGESIZE
     nbytes = round_up(max(nbytes, 1), page_size)
@@ -67,9 +47,8 @@ def alloc_host_buffer(
     flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
     if hugepage_size:
         flags |= _MAP_HUGETLB | (hugepage_size.bit_length() - 1) << _MAP_HUGE_SHIFT
-    mmap_cls = _ReleasingMmap if on_release is not None else mmap.mmap
     try:
-        buf = mmap_cls(-1, nbytes, flags=flags)
+        buf = mmap.mmap(-1, nbytes, flags=flags)
     except OSError as e:
         raise RuntimeError(
             f"Cannot map {nbytes / 2**30:.2f} GiB of {kind} pages: {e}. "
@@ -78,9 +57,7 @@ def alloc_host_buffer(
     # Keep pinned pages out of fork() children.
     buf.madvise(mmap.MADV_DONTFORK)
     exclude_from_core_dump(buf)
-    if transparent_hugepages is None:
-        transparent_hugepages = os.environ.get("THP_MEM_ALLOC_ENABLE") == "1"
-    if not hugepage_size and transparent_hugepages:
+    if not hugepage_size and os.environ.get("THP_MEM_ALLOC_ENABLE") == "1":
         try:
             buf.madvise(mmap.MADV_HUGEPAGE)
         except OSError as e:
@@ -95,8 +72,4 @@ def alloc_host_buffer(
             f"Cannot populate {nbytes / 2**30:.2f} GiB of {kind} pages: "
             f"{e}. The container's memory or hugetlb limit is too small."
         ) from e
-    tensor = torch.frombuffer(buf, dtype=torch.int8)
-    if on_release is not None:
-        assert isinstance(buf, _ReleasingMmap)
-        buf.on_release = functools.partial(on_release, tensor.data_ptr())
-    return tensor
+    return torch.frombuffer(buf, dtype=torch.int8)
