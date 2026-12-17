@@ -237,7 +237,13 @@ async fn encode_holds_an_admission_slot_until_the_request_finishes() {
         matches!(error, Error::EngineRequestFailed { .. }),
         "{error:?}"
     );
-    let error = llm.encode(sample_request()).await.unwrap_err();
+    // A new ID: the client handles the first batch's `finished_requests` after
+    // delivering its output, which would close a new request reusing the ID.
+    let request = EncodeRequest {
+        request_id: "embed-2".to_string(),
+        ..sample_request()
+    };
+    let error = llm.encode(request).await.unwrap_err();
     assert!(
         matches!(error, Error::EngineRequestFailed { .. }),
         "{error:?}"
@@ -378,15 +384,28 @@ async fn encode_reports_terminal_output_without_pooling_tensor() {
 async fn cancelling_encode_future_aborts_engine_request() {
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
-    let (request_received_tx, request_received_rx) = oneshot::channel();
 
     let (shutdown_tx, engine_task) = spawn_mock_engine_task(
         handshake_address.clone(),
         EngineId::from_engine_index(0),
-        move |dealer, _push| {
+        |dealer, push| {
             Box::pin(async move {
                 let request = recv_engine_request(dealer).await;
-                request_received_tx.send(()).unwrap();
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![EngineCoreOutput {
+                            request_id: request.request_id.clone(),
+                            pooling_output: Some(Box::new(
+                                WireTensor::from_f32(vec![1], vec![0.5]).unwrap(),
+                            )),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
 
                 let abort = timeout(Duration::from_secs(1), dealer.recv()).await.unwrap().unwrap();
                 let frames = abort.into_vec();
@@ -403,7 +422,18 @@ async fn cancelling_encode_future_aborts_engine_request() {
         let llm = Arc::clone(&llm);
         async move { llm.encode(sample_request()).await }
     });
-    request_received_rx.await.unwrap();
+    // The engine can receive the request before `encode` resumes from sending
+    // it, so wait until `encode` has consumed an unfinished output.
+    let first_output = format!(
+        r#"vllm:time_to_first_token_seconds_count{{model_name="{model_name}",engine="0"}} 1"#
+    );
+    timeout(Duration::from_secs(10), async {
+        while !METRICS.render().unwrap().contains(&first_output) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
     encode_task.abort();
     assert!(encode_task.await.unwrap_err().is_cancelled());
     // Like a dropped generate stream, the request counts as aborted.
