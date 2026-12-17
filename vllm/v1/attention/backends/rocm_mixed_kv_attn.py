@@ -197,6 +197,9 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
             kv_cache_dtype="turboquant_4bit_nc",
             **kwargs,
         )
+        from vllm.platforms.rocm import on_gfx1201
+
+        self._gfx1201 = on_gfx1201()
         self._soa_store = False
         self._use_flydsl = False
         self.native_kv: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -399,6 +402,30 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
         decode_step: bool = False,
         padded_decode: bool = False,
     ) -> None:
+        grouped_k4v4 = (
+            self.head_size == 128
+            and self.num_kv_groups in (4, 8)
+            and (
+                padded_decode
+                or (
+                    decode_step
+                    and max_seq_len >= 2048
+                    and (query.shape[0] >= 4 or max_seq_len >= 4096)
+                )
+            )
+        )
+        num_splits = self.max_num_kv_splits
+        if (
+            grouped_k4v4
+            and padded_decode
+            and query.shape[0] >= 64
+            and self.num_kv_groups == 8
+            and cache.shape[1] == 16
+            and num_splits == 32
+            and self._gfx1201
+        ):
+            # The padded batch size is fixed for this captured graph.
+            num_splits = 16
         fused_attention(
             query,
             cache,
@@ -410,24 +437,13 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
             layer._tq_PiT,
             layer._tq_centroids,
             self.scale,
-            num_splits=self.max_num_kv_splits,
+            num_splits=num_splits,
             output=out,
             block_kv=4 if max_seq_len <= 1024 else 8,
             query_tile_tokens=FUSED_QUERY_TILE,
             uniform_decode=decode_step,
             padded_decode=padded_decode,
-            grouped_k4v4=(
-                self.head_size == 128
-                and self.num_kv_groups in (4, 8)
-                and (
-                    padded_decode
-                    or (
-                        decode_step
-                        and max_seq_len >= 2048
-                        and (query.shape[0] >= 4 or max_seq_len >= 4096)
-                    )
-                )
-            ),
+            grouped_k4v4=grouped_k4v4,
         )
 
     def _restore_fits_uncaptured(self, md: TurboQuantMetadata) -> bool:
