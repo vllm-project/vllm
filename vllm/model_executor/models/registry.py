@@ -1044,6 +1044,7 @@ class _ModelInfo:
     is_hybrid: bool
     has_noops: bool
     supports_replayssm: bool
+    manages_replayssm: bool
     supports_transcription: bool
     supports_transcription_only: bool
     supports_kv_cache_grouping: bool
@@ -1080,6 +1081,7 @@ class _ModelInfo:
             is_attention_free=is_attention_free(model),
             is_hybrid=is_hybrid(model),
             supports_replayssm=supports_replayssm(model),
+            manages_replayssm=getattr(model, "manages_replayssm", False),
             supports_transcription=supports_transcription(model),
             supports_transcription_only=(
                 supports_transcription(model) and model.supports_transcription_only

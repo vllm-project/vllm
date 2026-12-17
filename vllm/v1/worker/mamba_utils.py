@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
+from collections.abc import Sequence
 from typing import Any, cast
 
 import torch
@@ -32,6 +33,27 @@ from vllm.v1.worker.replayssm_utils import (
 )
 
 logger = init_logger(__name__)
+
+
+@dataclasses.dataclass(frozen=True)
+class PrefixCachePublish:
+    """What a model's `state_manager` gets after sampling with prefix caching, to
+    save each request's state at the block boundary its kept tokens reached
+    (Mamba-2's ReplaySSM postprocess reads the same)."""
+
+    idx_mapping: torch.Tensor
+    """Batch row -> request-state index."""
+    num_computed_tokens: torch.Tensor
+    """Per request-state index, after this step."""
+    live_cols: torch.Tensor
+    """Per request-state index: the block-table column the step ran in."""
+    block_tables: Sequence[torch.Tensor]
+    """The step's int32 block table of every KV-cache group, in
+    `kv_cache_config.kv_cache_groups` order, one row per batch row."""
+    block_size: int
+    """Tokens per mamba block: the state after (c + 1) * block_size tokens
+    lives in column c."""
+
 
 # 16 saturates HBM on H100/GB200 across the reqs=8..128 range in
 # microbenchmarks
@@ -734,6 +756,9 @@ def _get_mamba_gpu_state_copy_funcs(
     copy_funcs: MambaStateCopyFuncsByType,
 ) -> MambaStateCopyFuncs:
     state_copy_funcs = copy_funcs[spec.mamba_type]
+    if isinstance(layer, MambaBase) and layer.state_manager is not None:
+        # The model's manager moves and publishes this layer's states itself.
+        return ()
     scale_pages = _mamba2_ssm_scale_pages(spec)
     if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
         if (
@@ -1179,7 +1204,8 @@ class MambaSpecDecodeGPUContext:
                 None means batch order already equals request state order.
 
         """
-        if num_reqs == 0 or not self.is_initialized:
+        # No states: every Mamba layer's manager moves its own.
+        if num_reqs == 0 or not self.is_initialized or self.num_states == 0:
             return
         total_states = self.num_states
         grid = (num_reqs, total_states, _TEMPORAL_TILES)
@@ -1224,7 +1250,8 @@ class MambaSpecDecodeGPUContext:
         (PRECOMPUTED_NEW_COMPUTED).
         `idx_mapping` maps batch row -> req-state slot (HAS_IDX_MAPPING).
         """
-        if num_reqs == 0 or not self.is_initialized:
+        # No states: every Mamba layer's manager publishes its own.
+        if num_reqs == 0 or not self.is_initialized or self.num_states == 0:
             return
 
         # V2 reads non-contiguous idx_mapping positions, so snapshot the whole

@@ -4,12 +4,27 @@
 
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
 from vllm.platforms import current_platform
 
 from .configuration_nemotron4 import Nemotron4Config, Nemotron4TextConfig
+
+
+def run_replay(mixer, rows: torch.Tensor, out: torch.Tensor) -> None:
+    """A GDP layer's replay forward as the model runs it: the forward's first
+    GDP layer plans the step first (`nemotron_shortcut_gdp_plan`)."""
+    if mixer.gdp_replay_layer == 0:
+        mixer.plan_replay_step()
+    mixer._forward_replay(rows, out)
+
+
+def triton_compiles(kernel) -> int:
+    """How many binaries Triton has built for the JIT `kernel`, on every
+    device."""
+    return sum(len(cache[0]) for cache in kernel.device_caches.values())
 
 
 def make_config(**overrides) -> Nemotron4TextConfig:
@@ -49,6 +64,13 @@ def make_config(**overrides) -> Nemotron4TextConfig:
     )
     kwargs.update(overrides)
     return Nemotron4TextConfig(**kwargs)
+
+
+def make_kv_cache_config(*groups: list[str]) -> SimpleNamespace:
+    """A KV-cache layout: each group's layer names."""
+    return SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(layer_names=names) for names in groups]
+    )
 
 
 def save_checkpoint_config(
