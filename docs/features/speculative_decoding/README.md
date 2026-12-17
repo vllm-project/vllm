@@ -175,17 +175,18 @@ runner then:
   `supports_spec_tree_verify`;
 - samples the target at every verify row and, from the root, accepts the
   child whose draft token is its parent's sample. Each request's accepted
-  rows are the first `num_sampled` entries of `InputBatch.spec_tree_path`.
-  Before drafting again, the speculator must move their KV and recurrent
-  state into chain order, for example in `prepare_propose`.
+  rows are the first `num_sampled` entries of `InputBatch.spec_tree_path`;
+- calls the speculator's `commit_spec_tree`, which must move every accepted
+  row's KV and recurrent state into chain order before the target's state is
+  post-processed (e.g. saved for prefix caching).
 
 Requests for logprobs, penalties, bad words, a thinking budget or structured
 outputs are rejected, since a tree's verify rows don't share the history these
 read; if `generation_config.json` sets a penalty, serve with
 `--generation-config vllm`. Startup is refused with watermarking, adaptive
 verification, a non-`standard` rejection sampling method, trace replay,
-sampling masks, batch-sharded sampling, microbatching, prefill context
-parallelism, custom logits processors or a model-specific sampler.
+sampling masks, batch-sharded sampling, microbatching, pipeline or prefill
+context parallelism, custom logits processors or a model-specific sampler.
 
 ## `--speculative-config` schema
 

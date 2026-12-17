@@ -91,8 +91,8 @@ class BaseSpeculator(ABC):
     # + 1]` int32, the parent of each verify row of the request in that
     # request-state slot (-1 at the root), written by `propose` with its draft
     # tokens. The runner verifies every step along it (`SpecTreeInputs`,
-    # `TreeRejectionSampler`) and requires every target attention backend to
-    # support that. None: chains.
+    # `TreeRejectionSampler`), requires every target attention backend to
+    # support that, and calls `commit_spec_tree`. None: chains.
     spec_tree_parents: torch.Tensor | None = None
 
     @abstractmethod
@@ -139,6 +139,17 @@ class BaseSpeculator(ABC):
     ) -> None:
         """Prepare draft-side watermarking before `propose`. No-op by default."""
         return
+
+    def commit_spec_tree(
+        self, input_batch: InputBatch, num_sampled: torch.Tensor
+    ) -> None:
+        """For speculators that set `spec_tree_parents`, called every step
+        after verification and before the target's state is post-processed
+        (e.g. saved for prefix caching): move the accepted path's KV and
+        recurrent state into chain order. The path is
+        `input_batch.spec_tree_path` (None when nothing was verified),
+        `num_sampled` rows per request."""
+        raise NotImplementedError
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         """A new or resumed request was assigned request-state slot

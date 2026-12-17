@@ -1620,6 +1620,7 @@ class VllmConfig:
                 parallel_config.enable_batch_sharded_sampling
             ),
             "microbatching": parallel_config.use_ubatching,
+            "pipeline parallelism": parallel_config.pipeline_parallel_size > 1,
             "prefill context parallelism": (
                 parallel_config.prefill_context_parallel_size > 1
             ),

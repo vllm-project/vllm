@@ -2544,6 +2544,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch, draft_lookahead=1
             )
 
+        if self.spec_tree is not None:
+            assert self.speculator is not None
+            self.speculator.commit_spec_tree(input_batch, num_sampled)
+
         # Postprocess results and update request states.
         # NOTE: This is intentionally done after creating the AsyncOutput,
         # ensuring that `copy_event` is recorded before calling postprocess.
