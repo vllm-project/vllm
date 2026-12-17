@@ -154,21 +154,14 @@ impl<'a> From<&'a lora::LoraRequest> for LoraKey<'a> {
 }
 
 impl EngineCoreRequest {
-    /// Return the hash inputs unless the prompt requires unsupported extra keys.
     pub(crate) fn to_hash_request(&self) -> Option<HashRequest<'_>> {
-        // TODO: encode multimodal extra keys, `("mm", identifier, offset)` per
-        // item overlapping the block, and the prompt-embeds keys of mixed-mode
-        // requests once this frontend supports prompt embeds.
-        if self.mm_features.as_ref().is_some_and(|features| !features.is_empty())
-            || self.prompt_embeds.is_some()
-            || self.prompt_is_token_ids.is_some()
-        {
-            return None;
-        }
         Some(HashRequest {
             token_ids: self.prompt_token_ids.as_ref()?.to_u32_vec()?.into(),
             cache_salt: self.cache_salt.as_deref(),
             lora: self.lora_request.as_ref().map(Into::into),
+            has_mm_features: self.mm_features.as_ref().is_some_and(|features| !features.is_empty()),
+            has_prompt_embeds: self.prompt_embeds.is_some(),
+            is_mixed_prompt: self.prompt_is_token_ids.is_some(),
         })
     }
 

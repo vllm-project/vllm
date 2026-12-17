@@ -58,6 +58,9 @@ pub struct HashRequest<'a> {
     pub token_ids: Cow<'a, [u32]>,
     pub cache_salt: Option<&'a str>,
     pub lora: Option<LoraKey<'a>>,
+    pub has_mm_features: bool,
+    pub has_prompt_embeds: bool,
+    pub is_mixed_prompt: bool,
 }
 
 /// How the engine serializes `(parent_hash, tuple(block_tokens), extra_keys)`
@@ -142,6 +145,12 @@ impl PromptBlockHasher {
     /// Hash full blocks with their lookahead tokens, or return `None` if
     /// this frontend cannot encode the prompt's extra keys exactly.
     pub fn hash(&self, request: HashRequest<'_>) -> Option<Vec<BlockHash>> {
+        // TODO: encode multimodal extra keys, `("mm", identifier, offset)` per
+        // item overlapping the block, and the prompt-embeds keys of mixed-mode
+        // requests once this frontend supports prompt embeds.
+        if request.has_mm_features || request.has_prompt_embeds || request.is_mixed_prompt {
+            return None;
+        }
         let lora = request.lora;
         // Python adds no cache-salt key for an empty salt.
         let cache_salt = request.cache_salt.filter(|salt| !salt.is_empty());
@@ -396,6 +405,9 @@ mod tests {
             token_ids: ids.into(),
             cache_salt: None,
             lora: None,
+            has_mm_features: false,
+            has_prompt_embeds: false,
+            is_mixed_prompt: false,
         }
     }
 
@@ -449,6 +461,16 @@ mod tests {
             ..request(&ids)
         };
         assert_eq!(pickle.hash(empty_salt), pickle.hash(request(&ids)));
+        let multimodal = HashRequest {
+            has_mm_features: true,
+            ..request(&ids)
+        };
+        assert_eq!(pickle.hash(multimodal), None);
+        let embeds = HashRequest {
+            has_prompt_embeds: true,
+            ..request(&ids)
+        };
+        assert_eq!(pickle.hash(embeds), None);
         // Pickle might write these strings as references to an earlier object:
         // repeated shared strings, or one that could be a key literal.
         let lora = |name, path, cache_salt| HashRequest {

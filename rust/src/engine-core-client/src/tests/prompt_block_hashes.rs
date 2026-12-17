@@ -103,10 +103,20 @@ fn prompt_block_hashes_match_python_engine() {
 }
 
 #[test]
+fn empty_mm_features_do_not_prevent_hashing() {
+    let mut req = request(vec![1, 2, 3, 4]);
+    req.mm_features = Some(vec![]);
+    assert!(hasher("sha256", 2, 0).hash(req.to_hash_request().unwrap()).is_some());
+}
+
+#[test]
 fn mixed_prompt_is_left_to_the_engine() {
     let mixed = EngineCoreRequest {
         prompt_is_token_ids: Some(vec![true; 4]),
         ..request(vec![1, 2, 3, 4])
     };
-    assert!(mixed.to_hash_request().is_none());
+    assert_eq!(
+        hasher("sha256", 2, 0).hash(mixed.to_hash_request().unwrap()),
+        None
+    );
 }
