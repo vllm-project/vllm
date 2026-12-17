@@ -12,6 +12,7 @@ import vllm.envs as envs
 from vllm.model_executor.determinism.batch_invariant_configs import (
     _get_descriptor_matmul_config,
     _get_matmul_config,
+    _get_matmul_split_k,
     resolve_tuned_matmul_configs,
 )
 from vllm.platforms import current_platform
@@ -362,10 +363,9 @@ def _split_k_reduce_kernel(
     tl.store(c_ptrs, total.to(c_ptr.dtype.element_ty), mask=mask)
 
 
-def _matmul_split_k_two_pass(a, b, c, bias, config):
+def _matmul_split_k_two_pass(a, b, c, bias, config, split_k):
     M, K = a.shape
     N = b.shape[1]
-    split_k = config.pop("SPLIT_K")
     ws = torch.empty((split_k, M, N), device=a.device, dtype=torch.float32)
     tiles = triton.cdiv(M, config["BLOCK_SIZE_M"]) * triton.cdiv(
         N, config["BLOCK_SIZE_N"]
@@ -460,8 +460,9 @@ def matmul_persistent(
         },
     }
     config = _get_matmul_config(M, N, K, dtype, configs[dtype])
-    if config.pop("SPLIT_K_TWO_PASS", False):
-        return _matmul_split_k_two_pass(a, b, c, bias, config)
+    split_k, two_pass = _get_matmul_split_k(M, N, K, dtype)
+    if two_pass:
+        return _matmul_split_k_two_pass(a, b, c, bias, config, split_k)
     matmul_kernel_persistent[grid](
         a,
         b,
@@ -482,7 +483,7 @@ def matmul_persistent(
         B_LARGE=b.numel() > 2**31,
         C_LARGE=c.numel() > 2**31,
         HAS_BIAS=bias is not None,
-        SEGMENTS=config.pop("SPLIT_K", 1),
+        SEGMENTS=split_k,
         **config,
     )
     return c

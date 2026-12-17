@@ -1581,7 +1581,7 @@ def _get_matmul_config(
         if max_m >= M:
             m_config = bucket_config
             break
-    config = {
+    return {
         "BLOCK_SIZE_M": m_config.block_m,
         "BLOCK_SIZE_N": m_config.block_n,
         "BLOCK_SIZE_K": shape_config.block_k,
@@ -1589,11 +1589,18 @@ def _get_matmul_config(
         "num_warps": m_config.num_warps,
         "num_stages": m_config.num_stages,
     }
-    if shape_config.split_k > 1:
-        assert K % (shape_config.split_k * shape_config.block_k) == 0
-        config["SPLIT_K"] = shape_config.split_k
-        config["SPLIT_K_TWO_PASS"] = shape_config.m_split >= M
-    return config
+
+
+def _get_matmul_split_k(M: int, N: int, K: int, dtype: torch.dtype) -> tuple[int, bool]:
+    """Return (K chunks, whether M takes the two-pass split-K kernels)."""
+    if not _TUNED_MATMUL_CONFIGS_RESOLVED:
+        resolve_tuned_matmul_configs()
+    configs = _TUNED_MATMUL_CONFIGS_FOR_DEVICE
+    shape_config = configs.get((N, K)) if configs and dtype == torch.bfloat16 else None
+    if shape_config is None or shape_config.split_k == 1:
+        return 1, False
+    assert K % (shape_config.split_k * shape_config.block_k) == 0
+    return shape_config.split_k, shape_config.m_split >= M
 
 
 def _get_descriptor_matmul_config(

@@ -380,6 +380,8 @@ def test_tuned_split_k_shapes_batch_invariance(monkeypatch, family, n, k):
     ms = (1, 2, 3, 7, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 2048)
     for b in (None, bias):
         full = bi.linear_batch_invariant(x, w, b)
+        ref = x.float() @ w.float().t() + (0 if b is None else b.float())
+        torch.testing.assert_close(full.float(), ref, rtol=2e-2, atol=2e-2)
         for m in ms:
             assert torch.equal(bi.linear_batch_invariant(x[:m], w, b), full[:m]), m
         for pos in (0, 64, 299):
@@ -390,8 +392,10 @@ def test_tuned_split_k_shapes_batch_invariance(monkeypatch, family, n, k):
         xs, graph = x[:16].clone(), torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             out = bi.linear_batch_invariant(xs, w, bias)
-        graph.replay()
-        assert torch.equal(out, full[:16])
+        for rows in (slice(0, 16), slice(16, 32)):
+            xs.copy_(x[rows])
+            graph.replay()
+            assert torch.equal(out, full[rows])
     # Split-K must change the bits, or the checks above could not fail.
     table = bi_configs._TUNED_MATMUL_CONFIGS_FOR_DEVICE
     assert table is not None
