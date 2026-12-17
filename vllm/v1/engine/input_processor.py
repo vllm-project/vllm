@@ -429,7 +429,9 @@ class InputProcessor:
             dp_size = parallel_config.data_parallel_size
             dp_local_size = parallel_config.data_parallel_size_local
             num_ranks = dp_local_size if parallel_config.local_engines_only else dp_size
-            if data_parallel_rank is not None and not (0 <= data_parallel_rank < num_ranks):
+            if data_parallel_rank is not None and not (
+                0 <= data_parallel_rank < num_ranks
+            ):
                 raise VLLMValidationError(
                     f"data_parallel_rank {data_parallel_rank} "
                     f"is out of range [0, {num_ranks})."
@@ -556,12 +558,13 @@ class InputProcessor:
                 metadata_only = decoder_input.get("mm_metadata_only", {})
 
                 if not all(
-                    isinstance(leaf, str) for leaf in json_iter_leaves(decoder_mm_hashes)
+                    isinstance(leaf, str)
+                    for leaf in json_iter_leaves(decoder_mm_hashes)
                 ):
                     raise ValueError(
-                        f"mm_hashes must contain only strings, got: {decoder_mm_hashes}. "
-                        "This is likely due to an incorrect custom implementation of "
-                        "MultiModalProcessor.apply method."
+                        "mm_hashes must contain only strings, got: "
+                        f"{decoder_mm_hashes}. This is likely due to an incorrect "
+                        "custom implementation of MultiModalProcessor.apply method."
                     )
 
                 # Merge and flatten multimodal placeholders, hashes and inputs

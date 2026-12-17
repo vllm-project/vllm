@@ -585,7 +585,13 @@ class AsyncLLM(EngineClient):
         if reasoning_parser_kwargs is not None:
             request.reasoning_parser_kwargs = reasoning_parser_kwargs
 
-        await self._dp_lora_manager.ensure_loaded(request.lora_request)
+        try:
+            await self._dp_lora_manager.ensure_loaded(request.lora_request)
+        except BaseException:
+            # The request is not sent to the engine, also when the caller is
+            # cancelled while the adapter loads.
+            discard_unsent_mm_features(self.renderer, request.mm_features)
+            raise
         self.input_processor.assign_request_id(request)
 
         # We start the output_handler on the first call to add_request() so
@@ -618,7 +624,9 @@ class AsyncLLM(EngineClient):
             child_request.mm_features = mm_features
             child_requests.append(child_request)
 
-        self._check_admission_of(mm_features, parent_params.n, parent_request.request_id)
+        self._check_admission_of(
+            mm_features, parent_params.n, parent_request.request_id
+        )
         try:
             for idx, child_request in enumerate(child_requests):
                 self.output_processor.add_request(

@@ -7,6 +7,7 @@ import copy
 import multiprocessing
 import queue
 import uuid
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,6 +16,7 @@ import torch
 
 from vllm import SamplingParams
 from vllm.exceptions import VLLMValidationError
+from vllm.lora.request import LoRARequest
 from vllm.multimodal.cache.shm import (
     ShmObjectStoreReceiverCache,
     ShmObjectStoreSenderCache,
@@ -412,6 +414,58 @@ def test_frontend_rejection_releases_only_items_that_were_handed_out():
     processor.renderer.queue_mm_cache_invalidations.assert_called_once()
 
 
+def _processed_request(lora_request: LoRARequest) -> EngineCoreRequest:
+    return EngineCoreRequest(
+        request_id="req",
+        external_req_id="external",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=_make_requests(1)[0].mm_features,
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=lora_request,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+
+
+def test_llm_engine_releases_a_request_whose_lora_id_is_taken():
+    request = _processed_request(LoRARequest("new", 1, "/adapters/new"))
+    frontend = MagicMock()
+    frontend._lora_adapters = {1: ("old", "/adapters/old")}
+    frontend._register_lora = partial(LLMEngine._register_lora, frontend)
+
+    with pytest.raises(VLLMValidationError, match="already used"):
+        LLMEngine.add_request(frontend, "req", request, request.sampling_params)
+
+    frontend.renderer.queue_mm_cache_releases.assert_called_once_with(["hash0"])
+    frontend.engine_core.add_request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        VLLMValidationError("Data-parallel LoRA adapter ID 1 is already in use."),
+        asyncio.CancelledError(),
+    ],
+    ids=["rejected", "cancelled"],
+)
+def test_async_llm_releases_a_request_whose_lora_fails_to_load(failure):
+    request = _processed_request(LoRARequest("new", 1, "/adapters/new"))
+    frontend = MagicMock()
+    frontend.errored = False  # a MagicMock attribute would be truthy
+    frontend._dp_lora_manager.ensure_loaded = AsyncMock(side_effect=failure)
+    frontend.engine_core.add_request_async = AsyncMock()
+
+    with pytest.raises(type(failure)):
+        asyncio.run(
+            AsyncLLM.add_request(frontend, "req", request, request.sampling_params)
+        )
+
+    frontend.renderer.queue_mm_cache_releases.assert_called_once_with(["hash0"])
+    frontend.engine_core.add_request_async.assert_not_called()
+
+
 # ---- child requests of n > 1 share one hand-out ----
 
 
@@ -481,6 +535,7 @@ def test_engines_mark_the_features_of_n_children_as_shared(engine):
         LLMEngine.add_request(frontend, "parent", request, request.sampling_params)
         sent = [c.args[0] for c in frontend.engine_core.add_request.call_args_list]
     else:
+        frontend._dp_lora_manager.ensure_loaded = AsyncMock()
         frontend.engine_core.add_request_async = AsyncMock()
         asyncio.run(
             AsyncLLM.add_request(frontend, "parent", request, request.sampling_params)
@@ -491,3 +546,5 @@ def test_engines_mark_the_features_of_n_children_as_shared(engine):
     assert len(sent) == 3
     assert not any(f.release_if_unread for r in sent for f in r.mm_features)
     assert features[0].release_if_unread  # the caller's objects are not mutated
+    # The workers read the items of sent requests, so the frontend keeps them.
+    frontend.renderer.queue_mm_cache_releases.assert_not_called()
