@@ -102,10 +102,17 @@ def tool_call(name: str, **arguments: str) -> list[str]:
     return pieces + ["</｜content｜>", "</｜tool｜>"]
 
 
-def parse(parser, token_ids: list[int], request=None):
+def text_of(parser, token_ids: list[int], stop_text: bool = True) -> str:
+    """The text of `token_ids`. The engine leaves out the stop token's text."""
+    if not stop_text and token_ids[-1:] == ids(RETURN):
+        token_ids = token_ids[:-1]
+    return parser.model_tokenizer.decode(token_ids)
+
+
+def parse(parser, token_ids: list[int], request=None, stop_text: bool = True):
     """Reasoning, content and `(name, arguments)` of each call."""
     reasoning, content, calls = parser.parse(
-        parser.model_tokenizer.decode(token_ids),
+        text_of(parser, token_ids, stop_text),
         request or make_request(),
         model_output_token_ids=token_ids,
     )
@@ -116,17 +123,27 @@ def parse(parser, token_ids: list[int], request=None):
     )
 
 
-def stream(parser, token_ids: list[int], request=None, chunk_size: int = 1):
-    """The same result from `chunk_size` tokens per delta, and the deltas."""
+def stream(
+    parser,
+    token_ids: list[int],
+    request=None,
+    chunk_size: int = 1,
+    tail: int = 0,
+    stop_text: bool = True,
+):
+    """The same result from `chunk_size` tokens per delta, the last `tail`
+    tokens in one, and the deltas."""
     request = request or make_request()
     reasoning, content, calls, deltas = "", "", {}, []
-    for start in range(0, len(token_ids), chunk_size):
-        chunk = token_ids[start : start + chunk_size]
+    split = len(token_ids) - tail
+    chunks = [token_ids[k : k + chunk_size] for k in range(0, split, chunk_size)]
+    chunks += [token_ids[split:]] if tail else []
+    for k, chunk in enumerate(chunks):
         delta = parser.parse_delta(
-            parser.model_tokenizer.decode(chunk),
+            text_of(parser, chunk, stop_text),
             chunk,
             request,
-            finished=start + chunk_size >= len(token_ids),
+            finished=k == len(chunks) - 1,
         )
         deltas.append(delta)
         if delta is None:
@@ -427,6 +444,51 @@ class TestLiteralTags:
         value = "a</｜content｜></｜arg｜> b"
         _, _, calls = parse(parser, ids(*tool_call("get_weather", city=value)))
         assert calls == [("get_weather", {"city": value})]
+
+    @pytest.mark.parametrize("streamed", [False, True])
+    @pytest.mark.parametrize(
+        ("pieces", "expected"),
+        [
+            (
+                ["see " + RETURN, *tool_call("get_weather", city="P"), RETURN],
+                ("see " + RETURN, None, [("get_weather", {"city": "P"})]),
+            ),
+            (
+                [*tool_call("get_weather", city="a" + RETURN), RETURN],
+                (None, None, [("get_weather", {"city": "a" + RETURN})]),
+            ),
+            (["done " + RETURN, RETURN], ("done " + RETURN, None, [])),
+            (
+                COMPLETION,
+                (
+                    "I should check.",
+                    "On it.",
+                    [
+                        (
+                            "get_weather",
+                            {"city": "Paris", "days": 2, "units": None, "extra": 7},
+                        )
+                    ],
+                ),
+            ),
+        ],
+    )
+    def test_spelled_out_return_before_the_stop_token(
+        self, tokenizer, pieces, expected, streamed
+    ):
+        # The engine keeps the stop token's ID and leaves out its text. When
+        # streamed, every token after the first arrives in one delta.
+        token_ids = ids(*pieces)
+        if streamed:
+            result, _ = stream(
+                make_parser(tokenizer),
+                token_ids,
+                tail=len(token_ids) - 1,
+                stop_text=False,
+            )
+        else:
+            result = parse(make_parser(tokenizer), token_ids, stop_text=False)
+        assert result == expected
 
 
 WEATHER = {

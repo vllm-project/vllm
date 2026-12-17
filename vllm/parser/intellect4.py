@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import functools
 import json
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
@@ -103,6 +104,8 @@ _TERMINALS = {
     "RETURN": RETURN,
 }
 
+# The most tokens that spell `RETURN` as text: a token is at least one byte.
+_RETURN_TEXT_TOKENS = len(RETURN.encode())
 _ARG_START = open_tag("arg") + open_tag("name")
 _KEY_END = close_tag("name") + open_tag("content")
 _VALUE_END = close_tag("content") + close_tag("arg")
@@ -466,6 +469,7 @@ class Intellect4Parser(ParserEngine):
             raise ValueError(
                 f"The tokenizer lacks INTELLECT-4 special tokens: {missing}"
             )
+        self._return_token_id = self.vocab[RETURN]
 
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
@@ -542,6 +546,23 @@ class Intellect4Parser(ParserEngine):
         if calls is None:
             return StructuralTag(format=answer)
         return StructuralTag(format=OrFormat(elements=[calls.format, answer]))
+
+    def _preprocess_feed(
+        self,
+        delta_text: str,
+        delta_token_ids: Sequence[int],
+    ) -> tuple[str, Sequence[int]]:
+        """The engine keeps the stop token in the IDs and leaves its text out.
+        Without that text, the scanner would take a `<｜return｜>` the model
+        wrote as text for the stop token. Text that ends in the tag already
+        holds it unless the tokens before the stop token spell it."""
+        if not delta_token_ids or delta_token_ids[-1] != self._return_token_id:
+            return delta_text, delta_token_ids
+        if delta_text.endswith(RETURN) and not self.model_tokenizer.decode(
+            delta_token_ids[-_RETURN_TEXT_TOKENS - 1 : -1]
+        ).endswith(RETURN):
+            return delta_text, delta_token_ids
+        return delta_text + RETURN, delta_token_ids
 
     def _fix_arg_types(self, args_json: str, func_name: str, streamed: str = "") -> str:
         """Type each raw value by the types its schema admits, following
