@@ -299,7 +299,11 @@ class Dory2Attention(nn.Module):
         )
         self.per_loop_kv = config.recurrent_kv_cache_mode == "per_loop"
         stash = None
-        if not self.per_loop_kv and len(cache_prefixes) > 1:
+        if (
+            not config.fold_loop_conditioning
+            and not self.per_loop_kv
+            and len(cache_prefixes) > 1
+        ):
             stash = torch.zeros(
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 2 * self.kv_size,
@@ -563,21 +567,12 @@ class Dory2FoldedMatrices(nn.Module):
         self.register_buffer("w_out", torch.zeros_like(w_out), persistent=False)
 
     @torch.no_grad()
-    def update(self, layer: "Dory2DecoderLayer") -> None:
-        cond = layer.loop_conditioning
-        assert cond is not None
+    def update(self, cond, w_in, w_out, up, down) -> None:
         scale, shift, gate, adapter_gate = cond.table[self.row].split(
             [cond.hidden_size] * 3 + [cond.adapter_rank], dim=-1
         )
-        has_adapter = cond.up_proj is not None and cond.down_proj is not None
         folded = fold_loop_conditioning(
-            *layer.fold_weights(),
-            scale,
-            shift,
-            gate,
-            adapter_gate if has_adapter else None,
-            dense_weight(cond.up_proj) if has_adapter else None,
-            dense_weight(cond.down_proj) if has_adapter else None,
+            w_in, w_out, scale, shift, gate, adapter_gate, up, down
         )
         for buffer, value in zip((self.w_in, self.b_in, self.w_out), folded):
             buffer.copy_(value)
@@ -847,10 +842,25 @@ class Dory2Model(nn.Module):
             if layer.loop_conditioning is not None:
                 layer.loop_conditioning.update(conds)
         self.loop_seam.update(conds, steps)
-        for stage in (*self.stages.loops, self.stages.output_block):
-            if stage.folded is not None:
-                for layer, folded in zip(stage.layers, stage.folded):
-                    folded.update(layer)
+        if config.fold_loop_conditioning:
+            for stages in (self.stages.loops, (self.stages.output_block,)):
+                for i, layer in enumerate(stages[0].layers):
+                    cond = layer.loop_conditioning
+                    assert cond is not None
+                    # Decode shared weights once for all of this layer's loop copies.
+                    w_in, w_out = layer.fold_weights()
+                    up = (
+                        dense_weight(cond.up_proj) if cond.up_proj is not None else None
+                    )
+                    down = (
+                        dense_weight(cond.down_proj)
+                        if cond.down_proj is not None
+                        else None
+                    )
+                    for stage in stages:
+                        assert stage.folded is not None
+                        stage.folded[i].update(cond, w_in, w_out, up, down)
+                    del w_in, w_out, up, down
 
     def forward(self, input_ids, positions, inputs_embeds, loop_counts, num_loops):
         num_tokens = positions.shape[-1]
@@ -1061,5 +1071,4 @@ class Dory2ForCausalLM(nn.Module, HasInnerState, IsHybrid):
             param = params[name]
             getattr(param, "weight_loader", default_weight_loader)(param, weight)
             loaded.add(name)
-        self.model.build_loop_tables()
         return loaded
