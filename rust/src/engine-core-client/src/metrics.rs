@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 
 use tracing::info;
 use vllm_metrics::{
-    EngineLabels, HistogramMetric, METRICS, RequestMetrics, SchedulerMetrics,
-    SchedulerSeriesConfig, SchedulerStatsHandles,
+    EngineLabels, HistogramMetric, LoraLoadTransitionLabels, LoraLoadedLabels, METRICS,
+    RequestMetrics, SchedulerMetrics, SchedulerSeriesConfig, SchedulerStatsHandles,
 };
 
+use crate::protocol::lora::LoraLoadEvent;
 use crate::protocol::stats::{SchedulerIterationDetails, SchedulerStats};
 use crate::protocol::utility::SleepLevel;
 use crate::transport::ConnectedEngine;
@@ -79,8 +80,24 @@ impl SchedulerStatsRecorder {
                     kv_connectors: &ready.kv_connectors,
                     kv_cache_metrics: ready.kv_cache_metrics,
                 };
-                let engine = engine.engine_id.engine_index()?;
-                Some((engine, metrics.resolve_handles(model_name, engine, config)))
+                let index = engine.engine_id.engine_index()?;
+                if ready.supports_lora {
+                    let labels = EngineLabels {
+                        model_name: model_name.to_string(),
+                        engine: index,
+                    };
+                    metrics
+                        .engine_state
+                        .lora_gpu_slots
+                        .get_or_create(&labels)
+                        .set(u64::from(ready.max_loras));
+                    metrics
+                        .engine_state
+                        .lora_cpu_slots
+                        .get_or_create(&labels)
+                        .set(u64::from(ready.max_cpu_loras));
+                }
+                Some((index, metrics.resolve_handles(model_name, index, config)))
             })
             .collect();
 
@@ -205,19 +222,91 @@ fn iteration_log_line(
     line
 }
 
+/// Exports loaded-LoRA-adapter gauges and transition timings from
+/// `LoraLoadEvent` snapshots, diffing per engine so evicted adapters drop
+/// their series.
+#[derive(Default)]
+pub(crate) struct LoraLoadedExporter {
+    current: HashMap<u32, BTreeSet<LoraLoadedLabels>>,
+}
+
+impl LoraLoadedExporter {
+    pub(crate) fn update(
+        &mut self,
+        metrics: &SchedulerMetrics,
+        model_name: &str,
+        engine: u32,
+        event: &LoraLoadEvent,
+    ) {
+        let state = &metrics.engine_state;
+        for timing in &event.load_times {
+            state
+                .lora_load_seconds
+                .get_or_create(&LoraLoadTransitionLabels {
+                    model_name: model_name.to_string(),
+                    engine,
+                    transition: timing.transition.clone(),
+                })
+                .observe(timing.seconds);
+        }
+
+        let engine_labels = EngineLabels {
+            model_name: model_name.to_string(),
+            engine,
+        };
+        state
+            .lora_gpu_adapters
+            .get_or_create(&engine_labels)
+            .set(event.gpu_adapters.len() as u64);
+        state
+            .lora_cpu_adapters
+            .get_or_create(&engine_labels)
+            .set(event.cpu_adapters.len() as u64);
+
+        let gpu: BTreeSet<&str> = event.gpu_adapters.iter().map(String::as_str).collect();
+        let pinned: BTreeSet<&str> = event.pinned_adapters.iter().map(String::as_str).collect();
+        let next: BTreeSet<LoraLoadedLabels> = event
+            .cpu_adapters
+            .iter()
+            .map(|adapter_name| LoraLoadedLabels {
+                model_name: model_name.to_string(),
+                engine,
+                adapter_name: adapter_name.clone(),
+                level: if gpu.contains(adapter_name.as_str()) {
+                    "gpu"
+                } else {
+                    "cpu"
+                },
+                pinned: pinned.contains(adapter_name.as_str()),
+                rank: event.ranks.get(adapter_name).copied().unwrap_or(0),
+            })
+            .collect();
+
+        let prev = self.current.entry(engine).or_default();
+        for stale in prev.difference(&next) {
+            state.lora_adapter_loaded.remove(stale);
+        }
+        for added in next.difference(prev) {
+            state.lora_adapter_loaded.get_or_create(added).set(1);
+        }
+        *prev = next;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::io;
     use std::sync::{Arc, Mutex};
 
     use expect_test::expect;
-    use vllm_metrics::METRICS;
-
     use itertools::Itertools as _;
+    use vllm_metrics::{METRICS, Metrics};
 
-    use super::SchedulerStatsRecorder;
+    use super::{LoraLoadedExporter, SchedulerStatsRecorder};
     use crate::mock_engine::default_ready_response;
     use crate::protocol::handshake::EngineCoreReadyResponse;
+    use crate::protocol::lora::{LoraLoadEvent, LoraLoadTiming};
     use crate::protocol::stats::{SchedulerIterationDetails, SchedulerStats};
     use crate::transport::{ConnectedEngine, EngineId};
 
@@ -270,6 +359,119 @@ mod tests {
             vllm:kv_block_lifetime_seconds_count{model_name="model",engine="0"} 0
             vllm:nixl_xfer_time_seconds_count{model_name="model",engine="0"} 0"#]]
         .assert_eq(&series);
+    }
+
+    #[test]
+    fn lora_loaded_exports_residency_timings_and_evictions() {
+        let metrics = Metrics::new();
+        let mut exporter = LoraLoadedExporter::default();
+        let snapshot = |metrics: &Metrics| {
+            metrics
+                .render()
+                .unwrap()
+                .lines()
+                .filter(|l| {
+                    l.starts_with("vllm:lora_adapter_loaded{")
+                        || l.starts_with("vllm:num_gpu_loaded_lora_adapters{")
+                        || l.starts_with("vllm:num_cpu_loaded_lora_adapters{")
+                        || l.starts_with("vllm:lora_adapter_load_seconds_count{")
+                        || l.starts_with("vllm:lora_adapter_load_seconds_sum{")
+                })
+                .sorted()
+                .join("\n")
+        };
+
+        exporter.update(
+            &metrics.scheduler,
+            "model",
+            0,
+            &LoraLoadEvent {
+                gpu_adapters: vec!["a".into()],
+                cpu_adapters: vec!["a".into(), "b".into()],
+                pinned_adapters: vec!["a".into()],
+                ranks: BTreeMap::from([("a".into(), 64)]),
+                load_times: vec![
+                    LoraLoadTiming {
+                        adapter_name: "a".into(),
+                        transition: "load".into(),
+                        seconds: 0.4,
+                    },
+                    LoraLoadTiming {
+                        adapter_name: "a".into(),
+                        transition: "activate".into(),
+                        seconds: 0.05,
+                    },
+                ],
+            },
+        );
+        expect![[r#"
+            vllm:lora_adapter_load_seconds_count{model_name="model",engine="0",transition="activate"} 1
+            vllm:lora_adapter_load_seconds_count{model_name="model",engine="0",transition="load"} 1
+            vllm:lora_adapter_load_seconds_sum{model_name="model",engine="0",transition="activate"} 0.05
+            vllm:lora_adapter_load_seconds_sum{model_name="model",engine="0",transition="load"} 0.4
+            vllm:lora_adapter_loaded{model_name="model",engine="0",adapter_name="a",level="gpu",pinned="true",rank="64"} 1
+            vllm:lora_adapter_loaded{model_name="model",engine="0",adapter_name="b",level="cpu",pinned="false",rank="0"} 1
+            vllm:num_cpu_loaded_lora_adapters{model_name="model",engine="0"} 2
+            vllm:num_gpu_loaded_lora_adapters{model_name="model",engine="0"} 1"#]]
+        .assert_eq(&snapshot(&metrics));
+
+        // "a" evicted from GPU to CPU and unpinned, "b" evicted entirely; empty
+        // `load_times` leaves the histogram untouched.
+        exporter.update(
+            &metrics.scheduler,
+            "model",
+            0,
+            &LoraLoadEvent {
+                cpu_adapters: vec!["a".into()],
+                ..Default::default()
+            },
+        );
+        expect![[r#"
+            vllm:lora_adapter_load_seconds_count{model_name="model",engine="0",transition="activate"} 1
+            vllm:lora_adapter_load_seconds_count{model_name="model",engine="0",transition="load"} 1
+            vllm:lora_adapter_load_seconds_sum{model_name="model",engine="0",transition="activate"} 0.05
+            vllm:lora_adapter_load_seconds_sum{model_name="model",engine="0",transition="load"} 0.4
+            vllm:lora_adapter_loaded{model_name="model",engine="0",adapter_name="a",level="cpu",pinned="false",rank="0"} 1
+            vllm:num_cpu_loaded_lora_adapters{model_name="model",engine="0"} 1
+            vllm:num_gpu_loaded_lora_adapters{model_name="model",engine="0"} 0"#]]
+        .assert_eq(&snapshot(&metrics));
+    }
+
+    #[test]
+    fn lora_slot_capacity_published_only_when_enabled() {
+        let metrics = Metrics::new();
+        let lora_ready = EngineCoreReadyResponse {
+            supports_lora: true,
+            max_loras: 4,
+            max_cpu_loras: 16,
+            ..default_ready_response()
+        };
+        SchedulerStatsRecorder::new(
+            &metrics.scheduler,
+            "model",
+            &[
+                ConnectedEngine {
+                    engine_id: EngineId::from_engine_index(0),
+                    ready_response: lora_ready,
+                },
+                ConnectedEngine {
+                    engine_id: EngineId::from_engine_index(1),
+                    ready_response: default_ready_response(),
+                },
+            ],
+        );
+
+        let slots = metrics
+            .render()
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("vllm:max_"))
+            .sorted()
+            .join("\n");
+        expect![[r#"
+            vllm:max_cpu_lora_adapters{model_name="model",engine="0"} 16
+            vllm:max_gpu_lora_adapters{model_name="model",engine="0"} 4"#]]
+        .assert_eq(&slots);
     }
 
     #[test]

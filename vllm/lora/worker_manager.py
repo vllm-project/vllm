@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import time
+from collections import deque
 from contextlib import contextmanager
 from typing import Any, Literal
 
@@ -10,8 +12,17 @@ from vllm.config import VllmConfig
 from vllm.config.lora import LoRAConfig
 from vllm.exceptions import LoRAAdapterNotFoundError
 from vllm.logger import init_logger
+from vllm.lora.load_event import (
+    MAX_PENDING_LOAD_TIMINGS as MAX_PENDING_LOAD_TIMINGS,
+)
+from vllm.lora.load_event import (
+    LoRALoadEvent,
+    LoRALoadTiming,
+    LoRATransition,
+)
 from vllm.lora.lora_model import LoRAModel
 from vllm.lora.model_manager import (
+    LoRALoadedState,
     LoRAModelManager,
     LRUCacheLoRAModelManager,
     create_lora_manager,
@@ -68,6 +79,10 @@ class WorkerLoRAManager:
                 text_config, "max_position_embeddings", None
             )
         self.device = device
+        self._load_timings: deque[LoRALoadTiming] = deque(
+            maxlen=MAX_PENDING_LOAD_TIMINGS
+        )
+        self._last_loaded_state: LoRALoadedState | None = None
         # Lazily initialized by create_lora_manager.
         self._adapter_manager: LoRAModelManager
 
@@ -203,6 +218,7 @@ class WorkerLoRAManager:
         except Exception as e:
             raise e
 
+        lora.name = lora_request.lora_name
         return lora
 
     def add_dummy_lora(self, lora_request: LoRARequest, rank: int) -> bool:
@@ -259,10 +275,40 @@ class WorkerLoRAManager:
             return False
         # One-time per adapter
         with gpu_sync_allowed():
-            loaded_adapter = self._load_adapter(adapter_request)
+            loaded_adapter = self._timed_load_adapter(adapter_request)
             loaded = self._adapter_manager.add_adapter(loaded_adapter)
-            self._adapter_manager.activate_adapter(loaded_adapter.id)
+            self._timed_activate_adapter(
+                adapter_request.lora_int_id, adapter_request.lora_name
+            )
         return loaded
+
+    def _timed_load_adapter(self, lora_request: LoRARequest) -> LoRAModel:
+        start = time.perf_counter()
+        lora = self._load_adapter(lora_request)
+        self._record_load_timing(lora_request.lora_name, "load", start)
+        return lora
+
+    def _timed_activate_adapter(self, adapter_id: int, adapter_name: str) -> None:
+        start = time.perf_counter()
+        if self._adapter_manager.activate_adapter(adapter_id):
+            self._record_load_timing(adapter_name, "activate", start)
+
+    def _record_load_timing(
+        self, adapter_name: str, transition: LoRATransition, start: float
+    ) -> None:
+        self._load_timings.append(
+            LoRALoadTiming(
+                adapter_name=adapter_name,
+                transition=transition,
+                seconds=time.perf_counter() - start,
+            )
+        )
+
+    def drain_load_timings(self) -> list[LoRALoadTiming]:
+        """Adapter transitions measured since the last drain, oldest first."""
+        timings = list(self._load_timings)
+        self._load_timings.clear()
+        return timings
 
     def remove_adapter(self, adapter_id: int) -> bool:
         return self._adapter_manager.remove_adapter(adapter_id)
@@ -272,6 +318,28 @@ class WorkerLoRAManager:
 
     def list_adapters(self) -> set[int]:
         return set(self._adapter_manager.list_adapters())
+
+    def take_load_event(self) -> LoRALoadEvent | None:
+        """Snapshot the adapter caches if they changed or a transition was
+        timed since the last take. Adapters added without a name (dummy
+        LoRAs) are named by their int id."""
+        state = self._adapter_manager.get_loaded_state()
+        load_times = self.drain_load_timings()
+        if state == self._last_loaded_state and not load_times:
+            return None
+        self._last_loaded_state = state
+        adapters = self._adapter_manager.list_adapters()
+
+        def names(ids: set[int]) -> list[str]:
+            return sorted({adapters[i].name for i in ids})
+
+        return LoRALoadEvent(
+            gpu_adapters=names(state.active_ids),
+            cpu_adapters=names(state.registered_ids),
+            pinned_adapters=names(state.pinned_ids),
+            ranks={adapters[i].name: adapters[i].rank for i in state.registered_ids},
+            load_times=load_times,
+        )
 
 
 class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
@@ -315,8 +383,16 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
                 "than the number of GPU LoRA slots "
                 f"({self._adapter_manager.lora_slots})."
             )
-        for lora in loras_map.values():
-            self.add_adapter(lora)
+        for lora_id in sorted(loras_map):
+            self.add_adapter(loras_map[lora_id])
+
+    def pin_adapter(self, adapter_id: int) -> bool:
+        state = self._adapter_manager.get_loaded_state()
+        if adapter_id in state.registered_ids and adapter_id not in state.active_ids:
+            self._timed_activate_adapter(
+                adapter_id, self._adapter_manager.list_adapters()[adapter_id].name
+            )
+        return super().pin_adapter(adapter_id)
 
     def add_adapter(self, lora_request: LoRARequest) -> bool:
         # Note that this method is not thread-safe. It may be invoked multiple
@@ -333,7 +409,7 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
                 # evicting any existing adapters.
                 # This may cause the # of loaded lora adapters to very temporarily
                 # exceed `--max-cpu-loras`.
-                lora = self._load_adapter(lora_request)
+                lora = self._timed_load_adapter(lora_request)
 
                 # Remove the existing adapter if it exists
                 # Use case for LoRA inplace
@@ -353,5 +429,7 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
                     self._adapter_manager.get_adapter(lora_request.lora_int_id)
                     is not None
                 )
-            self._adapter_manager.activate_adapter(lora_request.lora_int_id)
+            self._timed_activate_adapter(
+                lora_request.lora_int_id, lora_request.lora_name
+            )
         return loaded

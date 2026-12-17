@@ -985,6 +985,10 @@ class AsyncLLM(EngineClient):
                             iteration_stats=iteration_stats,
                             mm_cache_stats=renderer.stat_mm_cache(),
                         )
+                        if outputs.lora_load_event is not None:
+                            logger_ref[0].record_lora_load_event(
+                                outputs.lora_load_event, outputs.engine_index
+                            )
             except Exception as e:
                 if not isinstance(e, EngineDeadError):
                     logger.exception("AsyncLLM output_handler failed.")

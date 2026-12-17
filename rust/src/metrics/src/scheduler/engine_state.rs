@@ -13,7 +13,7 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::registry::Registry;
 
 use super::SchedulerMetrics;
-use crate::{EngineLabels, F64Gauge, U64Gauge};
+use crate::{EngineLabels, F64Gauge, Histogram, U64Gauge};
 
 /// Labels for `vllm:engine_sleep_state`: one series per engine and state,
 /// `awake`, `weights_offloaded` (sleep level 1) or `discard_all` (level 2).
@@ -44,6 +44,28 @@ pub struct LoraInfoLabels {
     pub waiting_lora_adapters: LoraAdapterNames,
 }
 
+/// Labels for `vllm:lora_adapter_load_seconds`.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct LoraLoadTransitionLabels {
+    pub model_name: String,
+    pub engine: u32,
+    pub transition: String,
+}
+
+const LORA_LOAD_SECONDS_BUCKETS: [f64; 10] =
+    [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+
+/// Labels for `vllm:lora_adapter_loaded`, one series per resident adapter.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, EncodeLabelSet)]
+pub struct LoraLoadedLabels {
+    pub model_name: String,
+    pub engine: u32,
+    pub adapter_name: String,
+    pub level: &'static str,
+    pub pinned: bool,
+    pub rank: u32,
+}
+
 /// Per-engine state that does not come from `SchedulerStats`.
 pub struct EngineStateMetrics {
     /// `vllm:engine_sleep_state`, set by the engine client's sleep and wake
@@ -57,6 +79,15 @@ pub struct EngineStateMetrics {
     /// `vllm:cache_config_info`, one series per engine, always `1`. Labeled
     /// with every `CacheConfig.metrics_info()` field plus `engine`.
     pub cache_config_info: Family<Vec<(String, String)>, F64Gauge>,
+
+    // Worker-side LoRA adapter cache residency, driven by `LoraLoadEvent`
+    // snapshots.
+    pub lora_gpu_adapters: Family<EngineLabels, U64Gauge>,
+    pub lora_cpu_adapters: Family<EngineLabels, U64Gauge>,
+    pub lora_gpu_slots: Family<EngineLabels, U64Gauge>,
+    pub lora_cpu_slots: Family<EngineLabels, U64Gauge>,
+    pub lora_adapter_loaded: Family<LoraLoadedLabels, U64Gauge>,
+    pub lora_load_seconds: Family<LoraLoadTransitionLabels, Histogram, fn() -> Histogram>,
 }
 
 impl EngineStateMetrics {
@@ -74,7 +105,11 @@ impl EngineStateMetrics {
         let lora_info = Family::default();
         registry.register(
             "vllm:lora_requests_info",
-            "Running stats on lora requests.",
+            "Running stats on lora requests. \
+             DEPRECATED: encodes adapter names into comma-separated \
+             label values; superseded by vllm:lora_adapter_loaded, \
+             vllm:num_gpu_loaded_lora_adapters and \
+             vllm:num_cpu_loaded_lora_adapters.",
             lora_info.clone(),
         );
 
@@ -85,10 +120,53 @@ impl EngineStateMetrics {
             cache_config_info.clone(),
         );
 
+        let mut lora_gauge = |name, help| {
+            let family: Family<EngineLabels, U64Gauge> = Family::default();
+            registry.register(name, help, family.clone());
+            family
+        };
+        let lora_gpu_adapters = lora_gauge(
+            "vllm:num_gpu_loaded_lora_adapters",
+            "Number of LoRA adapters loaded into GPU slots.",
+        );
+        let lora_cpu_adapters = lora_gauge(
+            "vllm:num_cpu_loaded_lora_adapters",
+            "Number of LoRA adapters resident in the worker's CPU cache (superset of the GPU-loaded set).",
+        );
+        let lora_gpu_slots = lora_gauge(
+            "vllm:max_gpu_lora_adapters",
+            "Number of GPU LoRA slots (max_loras).",
+        );
+        let lora_cpu_slots = lora_gauge(
+            "vllm:max_cpu_lora_adapters",
+            "Number of CPU cache LoRA slots (max_cpu_loras).",
+        );
+
+        let lora_adapter_loaded = Family::default();
+        registry.register(
+            "vllm:lora_adapter_loaded",
+            "Whether a LoRA adapter is loaded in the worker's adapter caches. The series exists (value 1) while the adapter is resident; 'level' is 'gpu' when the adapter is active in a GPU slot and 'cpu' when it is only in the host cache. 'rank' is the adapter's LoRA rank.",
+            lora_adapter_loaded.clone(),
+        );
+        let lora_load_seconds = Family::new_with_constructor(
+            (|| Histogram::new(LORA_LOAD_SECONDS_BUCKETS)) as fn() -> Histogram,
+        );
+        registry.register(
+            "vllm:lora_adapter_load_seconds",
+            "Histogram of LoRA adapter transition time on the worker in seconds. 'transition' is 'load' for a read from disk into the CPU cache and 'activate' for the host time to start the copy from the CPU cache into a GPU slot; the copy itself runs asynchronously and is not included.",
+            lora_load_seconds.clone(),
+        );
+
         Self {
             engine_sleep_state,
             lora_info,
             cache_config_info,
+            lora_gpu_adapters,
+            lora_cpu_adapters,
+            lora_gpu_slots,
+            lora_cpu_slots,
+            lora_adapter_loaded,
+            lora_load_seconds,
         }
     }
 

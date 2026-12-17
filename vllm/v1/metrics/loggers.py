@@ -20,6 +20,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorProm,
 )
 from vllm.logger import init_logger
+from vllm.lora.load_event import LoRALoadEvent
+from vllm.lora.metrics import LoRAProm
 from vllm.plugins import STAT_LOGGER_PLUGINS_GROUP, load_plugins_by_group
 from vllm.v1.engine import FinishReason
 from vllm.v1.metrics.buckets import histogram_buckets
@@ -71,6 +73,11 @@ class StatLoggerBase(ABC):
         mm_cache_stats: MultiModalCacheStats | None = None,
         engine_idx: int = 0,
     ): ...
+
+    def record_lora_load_event(  # noqa: B027
+        self, event: LoRALoadEvent, engine_idx: int = 0
+    ):
+        pass
 
     @abstractmethod
     def log_engine_initialized(self): ...
@@ -474,6 +481,14 @@ class PerEngineStatLoggerAdapter(AggregateStatLoggerBase):
             engine_idx=engine_idx,
         )
 
+    def record_lora_load_event(self, event: LoRALoadEvent, engine_idx: int = 0):
+        if engine_idx not in self.per_engine_stat_loggers:
+            logger.warning("Unexpected engine_idx: %d", engine_idx)
+            return
+        self.per_engine_stat_loggers[engine_idx].record_lora_load_event(
+            event, engine_idx
+        )
+
     def log(self):
         for per_engine_stat_logger in self.per_engine_stat_loggers.values():
             per_engine_stat_logger.log()
@@ -491,6 +506,7 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
     _kv_connector_cls = KVConnectorProm
     _ec_connector_cls = ECConnectorProm
     _perf_metrics_cls = PerfMetricsProm
+    _lora_cls = LoRAProm
 
     def __init__(
         self, vllm_config: VllmConfig, engine_indexes: list[int] | None = None
@@ -1128,30 +1144,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         #
         # LoRA metrics
         #
-
-        # TODO: This metric might be incorrect in case of using multiple
-        # api_server counts which uses prometheus mp.
-        self.gauge_lora_info: Gauge | None = None
-        if vllm_config.lora_config is not None:
-            if len(self.engine_indexes) > 1:
-                logger.warning(
-                    "vllm:lora_requests_info prometheus metrics may be "
-                    "incorrect/misleading with data parallel deployments."
-                )
-            self.labelname_max_lora = "max_lora"
-            self.labelname_waiting_lora_adapters = "waiting_lora_adapters"
-            self.labelname_running_lora_adapters = "running_lora_adapters"
-            self.max_lora = vllm_config.lora_config.max_loras
-            self.gauge_lora_info = self._gauge_cls(
-                name="vllm:lora_requests_info",
-                documentation="Running stats on lora requests.",
-                multiprocess_mode="sum",
-                labelnames=[
-                    self.labelname_max_lora,
-                    self.labelname_waiting_lora_adapters,
-                    self.labelname_running_lora_adapters,
-                ],
-            )
+        self.lora_prom = self._lora_cls(
+            vllm_config.lora_config, labelnames, per_engine_labelvalues
+        )
 
     def log_metrics_info(self, type: str, config_obj: SupportsMetricsInfo):
         metrics_info = config_obj.metrics_info()
@@ -1176,6 +1171,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             metrics_info = config_obj.metrics_info()
             metrics_info["engine"] = str(engine_index)
             info_gauge.labels(**metrics_info).set(1)
+
+    def record_lora_load_event(self, event: LoRALoadEvent, engine_idx: int = 0):
+        self.lora_prom.observe_load_event(event, engine_idx)
 
     def record(
         self,
@@ -1274,19 +1272,7 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                     for gap in event.reuse_gaps_seconds:
                         reuse_hist.observe(gap)
 
-            if self.gauge_lora_info is not None:
-                running_lora_adapters = ",".join(
-                    scheduler_stats.running_lora_adapters.keys()
-                )
-                waiting_lora_adapters = ",".join(
-                    scheduler_stats.waiting_lora_adapters.keys()
-                )
-                lora_info_labels = {
-                    self.labelname_running_lora_adapters: running_lora_adapters,
-                    self.labelname_waiting_lora_adapters: waiting_lora_adapters,
-                    self.labelname_max_lora: self.max_lora,
-                }
-                self.gauge_lora_info.labels(**lora_info_labels).set_to_current_time()
+            self.lora_prom.observe_scheduler_stats(scheduler_stats)
 
         if mm_cache_stats is not None:
             self.counter_mm_cache_queries[engine_idx].inc(mm_cache_stats.queries)
@@ -1484,6 +1470,14 @@ class StatLoggerManager:
                 mm_cache_stats=mm_cache_stats,
                 engine_idx=engine_idx,
             )
+
+    def record_lora_load_event(
+        self, event: LoRALoadEvent, engine_idx: int | None = None
+    ):
+        if engine_idx is None:
+            engine_idx = 0
+        for stat_logger in self.stat_loggers:
+            stat_logger.record_lora_load_event(event, engine_idx)
 
     def record_sleep_state(self, sleep: int = 0, level: int = 0):
         for logger in self.stat_loggers:
