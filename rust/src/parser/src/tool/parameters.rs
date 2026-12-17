@@ -638,6 +638,25 @@ mod tests {
     }
 
     #[test]
+    fn integers_outside_i64_are_preserved() {
+        let params = ToolSchema::from_schema(json!({
+            "type": "object",
+            "properties": {
+                "count": { "type": "integer" }
+            }
+        }));
+
+        assert_eq!(
+            params.convert("count", text("9223372036854775809")),
+            json!(9223372036854775809_u64)
+        );
+        // Beyond `i64::MIN` and `u64::MAX`, `Number` cannot hold the value, so the text stays.
+        for text_value in ["-9223372036854775809", "18446744073709551616"] {
+            assert_eq!(params.convert("count", text(text_value)), json!(text_value));
+        }
+    }
+
+    #[test]
     fn nullable_schemas_accept_null() {
         let params = ToolSchema::from_schema(json!({
             "type": "object",
