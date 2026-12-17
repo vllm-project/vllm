@@ -183,6 +183,11 @@ pub struct EngineCoreReadyResponse {
     /// metrics.
     #[serde(default)]
     pub kv_cache_metrics: bool,
+    /// Whether the engine reports iteration details in its scheduler stats:
+    /// it was started with `--enable-logging-iteration-details` and collects
+    /// stats.
+    #[serde(default)]
+    pub reports_iteration_details: bool,
 }
 
 impl EngineCoreReadyResponse {

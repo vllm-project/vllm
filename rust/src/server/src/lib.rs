@@ -488,8 +488,8 @@ async fn serve(
         let grpc_tls = server_tls.as_ref().and_then(|tls| tls.grpc.clone());
         let message_limit = state.api_server_options.request_body_limit_bytes.unwrap_or(usize::MAX);
         let (health_reporter, health_service) = health_reporter();
-        // Control and KvEvents drive the engine-core client directly, so they
-        // are only served over an `EngineCoreLlm`.
+        // Control, KvEvents and IterationDetails drive the engine-core client
+        // directly, so they are only served over an `EngineCoreLlm`.
         let has_engine_core = state.has_engine_core_client();
         let control_service = has_engine_core.then(|| {
             grpc::ControlGrpcService::new(
@@ -500,6 +500,12 @@ async fn serve(
         });
         let kv_events_service = has_engine_core.then(|| {
             grpc::KvEventsGrpcService::new(grpc::KvEventsServiceImpl::new(
+                state.clone(),
+                server_shutdown.clone(),
+            ))
+        });
+        let iteration_details_service = has_engine_core.then(|| {
+            grpc::IterationDetailsGrpcService::new(grpc::IterationDetailsServiceImpl::new(
                 state.clone(),
                 server_shutdown.clone(),
             ))
@@ -517,7 +523,8 @@ async fn serve(
             .add_service(health_service)
             .add_optional_service(control_service)
             .add_service(inference_service)
-            .add_optional_service(kv_events_service);
+            .add_optional_service(kv_events_service)
+            .add_optional_service(iteration_details_service);
         Some((addr, grpc_listener, svc, grpc_tls, health_monitor))
     } else {
         None

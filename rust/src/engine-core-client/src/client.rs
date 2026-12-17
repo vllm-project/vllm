@@ -18,6 +18,7 @@ use crate::client::imp::{ClientInner, run_abort_loop, run_output_dispatcher_loop
 use crate::client::readiness::{RecheckGuard, run_readiness_loop};
 use crate::coordinator::CoordinatorHandle;
 use crate::error::{Error, Result, bail_invalid_client_config};
+use crate::iteration_details::{IterationDetailsRelays, IterationDetailsSubscription};
 use crate::kv_events::{KvEventRelays, SequencedKvEventBatch};
 use crate::metrics::EngineSleepState;
 use crate::prompt_block_hasher::PromptBlockHasher;
@@ -348,6 +349,8 @@ pub struct EngineCoreClient {
     /// KV event relays, each started on the ZMQ runtime by its rank's first
     /// subscriber.
     kv_event_relays: KvEventRelays,
+    /// Iteration-details relays, fed by the output dispatcher.
+    iteration_details_relays: Arc<IterationDetailsRelays>,
 }
 
 impl EngineCoreClient {
@@ -440,6 +443,7 @@ impl EngineCoreClient {
         validate_lora_capabilities(&connected.engines)?;
         let prompt_block_hasher = prompt_block_hasher(&connected.engines);
         let kv_event_relays = KvEventRelays::new(&connected.engines);
+        let iteration_details_relays = Arc::new(IterationDetailsRelays::new(&connected.engines));
         let (output_tx, output_rx) = mpsc::channel(64);
         let (abort_tx, abort_rx) = mpsc::unbounded_channel();
         let engines = connected.engines;
@@ -463,7 +467,13 @@ impl EngineCoreClient {
             output_tx,
         )));
         let dispatcher_task = AbortOnDropHandle::new(
-            runtime.spawn(run_output_dispatcher_loop(inner.clone(), output_rx)),
+            runtime.spawn(run_output_dispatcher_loop(
+                inner.clone(),
+                output_rx,
+                iteration_details_relays
+                    .any_reported()
+                    .then(|| iteration_details_relays.clone()),
+            )),
         );
         let abort_task =
             AbortOnDropHandle::new(runtime.spawn(run_abort_loop(inner.clone(), abort_rx)));
@@ -536,6 +546,7 @@ impl EngineCoreClient {
             coordinator_output_task,
             coordinator_task,
             kv_event_relays,
+            iteration_details_relays,
         })
     }
 
@@ -603,6 +614,16 @@ impl EngineCoreClient {
         (self.kv_event_relays)
             .subscribe(data_parallel_rank, self.runtime.handle())
             .await
+    }
+
+    /// Subscribe to the iteration details that the engine of a data-parallel
+    /// rank reports in its scheduler stats. A subscriber that falls more than
+    /// 1024 scheduler stats behind loses some.
+    pub fn subscribe_iteration_details(
+        &self,
+        data_parallel_rank: u32,
+    ) -> Result<IterationDetailsSubscription> {
+        self.iteration_details_relays.subscribe(data_parallel_rank)
     }
 
     /// Return the first engine's ready response.

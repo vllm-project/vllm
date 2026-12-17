@@ -9,7 +9,9 @@ use tonic_health::server::HealthReporter;
 use tracing::{debug, info, warn};
 use vllm_llm::Llm;
 
-use super::{ControlGrpcService, InferenceGrpcService, KvEventsGrpcService};
+use super::{
+    ControlGrpcService, InferenceGrpcService, IterationDetailsGrpcService, KvEventsGrpcService,
+};
 
 /// Health service for liveness probes. It reports `NOT_SERVING` only after an
 /// engine failure: pause, sleep, weight updates, and orderly shutdown leave it
@@ -42,8 +44,8 @@ impl EngineHealth {
 pub(crate) struct HealthMonitor {
     reporter: HealthReporter,
     engine: EngineHealth,
-    /// Whether engine-core gRPC services (`vllm.Control`, `vllm.KvEvents`)
-    /// are served, so their health is published.
+    /// Whether engine-core gRPC services (`vllm.Control`, `vllm.KvEvents`,
+    /// `vllm.IterationDetails`) are served, so their health is published.
     serves_engine_core: bool,
     /// Readiness as last published to `readiness` and `vllm.Inference`.
     ready: bool,
@@ -62,6 +64,7 @@ impl HealthMonitor {
         if serves_engine_core {
             reporter.set_serving::<ControlGrpcService>().await;
             reporter.set_serving::<KvEventsGrpcService>().await;
+            reporter.set_serving::<IterationDetailsGrpcService>().await;
         }
         reporter.set_service_status(LIVENESS_SERVICE, ServingStatus::Serving).await;
         set_readiness(&reporter, ready).await;
@@ -113,6 +116,7 @@ impl HealthMonitor {
         let inference_service = InferenceGrpcService::NAME;
         let control_service = ControlGrpcService::NAME;
         let kv_events_service = KvEventsGrpcService::NAME;
+        let iteration_details_service = IterationDetailsGrpcService::NAME;
         let status = ServingStatus::NotServing;
         let mut readiness_open = true;
         let engine_failed = loop {
@@ -163,6 +167,7 @@ impl HealthMonitor {
         if self.serves_engine_core {
             reporter.set_not_serving::<ControlGrpcService>().await;
             reporter.set_not_serving::<KvEventsGrpcService>().await;
+            reporter.set_not_serving::<IterationDetailsGrpcService>().await;
         }
         // The gRPC services are served alongside the same engine client, so overall
         // server health mirrors its engine health.
@@ -182,6 +187,7 @@ impl HealthMonitor {
         reporter.clear_service_status(inference_service).await;
         reporter.clear_service_status(control_service).await;
         reporter.clear_service_status(kv_events_service).await;
+        reporter.clear_service_status(iteration_details_service).await;
         reporter.clear_service_status("").await;
         reporter.clear_service_status(LIVENESS_SERVICE).await;
         reporter.clear_service_status(READINESS_SERVICE).await;
@@ -253,6 +259,7 @@ mod tests {
             for service in [
                 <ControlGrpcService as NamedService>::NAME,
                 <KvEventsGrpcService as NamedService>::NAME,
+                <IterationDetailsGrpcService as NamedService>::NAME,
             ] {
                 let request = Request::new(HealthCheckRequest {
                     service: service.to_string(),
