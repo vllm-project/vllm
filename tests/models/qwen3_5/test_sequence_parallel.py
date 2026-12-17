@@ -121,7 +121,7 @@ def _check_fp8_ag_gemm(
     for tokens_per_rank in (256, 640, 1024):
         x = torch.randn(tokens_per_rank, HIDDEN_SIZE, device=device).bfloat16()
         num_tokens = tokens_per_rank * tp_size - 3
-        assert ag_gemm._can_fuse(x, num_tokens) == (tokens_per_rank == 640)
+        assert ag_gemm._can_fuse(x, num_tokens) == (tokens_per_rank >= 512)
         expected, _ = linear(sp_all_gather(x)[:num_tokens])
         if tokens_per_rank == 1024:
             params = FP8BlockParams.from_layer(linear)
