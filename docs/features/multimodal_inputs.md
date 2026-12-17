@@ -1092,7 +1092,7 @@ vllm serve <model> --trust-request-mm-kwargs \
 - A request for all frames (`num_frames: -1`) is accepted when the video's sampled frame count, after `fps`, is within the limit. Otherwise it is rejected before any frame is decoded.
 - `fps` needs no limit of its own, because it only lowers the sampled frame count.
 
-The limit has no default.
+The limit has no default. When it is set, vLLM also sizes its encoder memory reservation for the largest item the server accepts; see [Multi-modal encoder budget](../configuration/conserving_memory.md#multi-modal-encoder-budget).
 
 #### Pre-extracted Frame Sequences with `media_io_kwargs`
 

@@ -41,7 +41,6 @@ def get_mm_max_toks_per_item(
     }
 
 
-# Process-wide: several components build a MultiModalBudget at startup.
 _MAX_ACCEPTED_ITEM_EMBEDS: dict[tuple, int] = {}
 
 
@@ -122,13 +121,25 @@ class MultiModalBudget:
 
         # Encoder budget is computed from all active modalities (including
         # embedding-only ones that need encoder cache space).
-        max_item_embeds = None
-        if scheduler_config.max_encoder_items_per_step is not None:
-            max_item_embeds = self._max_accepted_item_embeds(tower_mm_max_toks_per_item)
+        # With a server frame limit (video `max_num_frames`), size the budget for
+        # the largest item the server accepts rather than the processor's
+        # declared maximum, which can be a context-length video. Items above it
+        # are rejected at admission (InputProcessor).
+        max_accepted_item_embeds = None
+        mm_config = model_config.get_multimodal_config()
+        if (
+            mm_config.media_io_kwargs.get("video", {}).get("max_num_frames")
+            and active_mm_max_toks_per_item.keys() == tower_mm_max_toks_per_item.keys()
+            and max(active_mm_max_toks_per_item.values(), default=0)
+            > scheduler_config.max_num_batched_tokens
+        ):
+            max_accepted_item_embeds = self._max_accepted_item_embeds(
+                tower_mm_max_toks_per_item
+            )
         encoder_compute_budget, encoder_cache_size = compute_mm_encoder_budget(
             scheduler_config,
             active_mm_max_toks_per_item,
-            max_item_embeds,
+            max_accepted_item_embeds,
         )
 
         self.encoder_compute_budget = encoder_compute_budget
@@ -150,9 +161,9 @@ class MultiModalBudget:
         self.mm_max_items_per_batch: Mapping[str, int] = mm_max_items_per_batch
 
     def _max_accepted_item_embeds(self, max_toks_per_item: Mapping[str, int]) -> int:
-        """Embeddings of the largest item the server accepts, over the tower
-        modalities: one processed dummy item per modality, built at the server's
-        media limits (e.g. video `max_num_frames`). Computed once per process."""
+        """Embeddings of the largest item the server accepts: one processed dummy
+        item per modality, built at the server's media limits. Computed once per
+        process, since several components build a MultiModalBudget."""
         key = (
             self.model_config.model,
             self.max_model_len,

@@ -174,24 +174,12 @@ class SchedulerConfig:
     is_multimodal_model: bool = False
     """True if the model is multimodal."""
 
+    # TODO (ywang96): Make this configurable.
     max_num_encoder_input_tokens: int = Field(init=False)
-    """Multimodal encoder compute budget: the most encoder embeddings one
-    scheduler step may compute, only used in V1. Resolved, not set directly:
-    from `max_encoder_items_per_step` when that is set, else from
-    `max_num_batched_tokens`, raised to the largest item the processor declares."""
+    """Multimodal encoder compute budget, only used in V1.
 
-    max_encoder_items_per_step: int | None = Field(default=None, ge=1)
-    """How many of the largest multimodal items one scheduler step may encode.
-
-    None (default) keeps the derived budget above. Set, the per-step encoder
-    budget becomes this many times the embedding count of the largest item the
-    server accepts, measured at startup from a processed dummy item built at the
-    server's media limits (for video, `max_num_frames` in `--media-io-kwargs` when
-    set). Startup profiling then reserves encoder memory for exactly that much
-    work and the scheduler never exceeds it, so a burst of items queues across
-    steps instead of being encoded together: `1` encodes one video at a time.
-    A request whose item has more embeddings than the budget is rejected at
-    admission."""
+    NOTE: This is not currently configurable. It will be overridden by
+    max_num_batched_tokens in case max multimodal embedding size is larger."""
 
     encoder_cache_size: int | None = Field(default=None, ge=1)
     """Multimodal encoder cache size in tokens, only used in V1, or None to
@@ -393,7 +381,6 @@ class SchedulerConfig:
             "enable_chunked_prefill",
             "is_multimodal_model",
             "max_num_encoder_input_tokens",
-            "max_encoder_items_per_step",
             "encoder_cache_size",
             "policy",
             "disable_chunked_mm_input",

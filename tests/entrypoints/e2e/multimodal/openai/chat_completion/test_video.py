@@ -37,8 +37,6 @@ def server():
         "--media-io-kwargs",
         json.dumps({"video": {"num_frames": 32, "max_num_frames": 32}}),
         "--trust-request-mm-kwargs",
-        "--max-encoder-items-per-step",
-        "1",
     ]
 
     # ROCm: Allow more time to download videos from external sources.

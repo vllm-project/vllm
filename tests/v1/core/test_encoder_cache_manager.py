@@ -646,42 +646,29 @@ def test_create_manager_keeps_custom_constructor_compatible(enable_events):
     assert manager.take_events() == expected
 
 
-# ------------------ max_encoder_items_per_step ------------------ #
-def test_encoder_compute_budget_defaults_and_is_raised_to_the_largest_item():
-    config = _scheduler_config(max_num_batched_tokens=4096)
-    assert config.max_num_encoder_input_tokens == 4096
-    assert config.max_encoder_items_per_step is None
-
-    # Unchanged behaviour: the budget fits one declared-largest item, and a
-    # measured item size is ignored without max_encoder_items_per_step.
-    for measured in (None, 10173):
-        compute_budget, cache_size = compute_mm_encoder_budget(
-            config, {"video": 131072}, measured
-        )
-        assert (compute_budget, cache_size) == (131072, 131072)
+# ---------- budget from the largest item the server accepts ---------- #
+@pytest.mark.parametrize("measured", [None, 200_000])
+def test_encoder_budget_uses_declared_maximum_without_a_smaller_measured_item(
+    measured,
+):
+    config = _scheduler_config(max_num_batched_tokens=16384)
+    budget = compute_mm_encoder_budget(config, {"video": 131072}, measured)
+    assert budget == (131072, 131072)
 
 
-@pytest.mark.parametrize("items", [1, 2, 8])
-def test_items_per_step_sizes_the_budget_from_the_accepted_item(items):
-    config = _scheduler_config(
-        max_num_batched_tokens=4096, max_encoder_items_per_step=items
+@pytest.mark.parametrize(
+    ("measured", "expected"),
+    [(10173, 16384), (66948, 66948)],  # one step's worth, or one larger item
+)
+def test_encoder_budget_sized_from_the_largest_accepted_item(measured, expected):
+    config = _scheduler_config(max_num_batched_tokens=16384)
+    budget = compute_mm_encoder_budget(config, {"video": 1048576}, measured)
+    assert budget == (expected, expected)
+
+
+def test_encoder_budget_keeps_a_larger_requested_cache():
+    config = _scheduler_config(max_num_batched_tokens=16384, encoder_cache_size=48000)
+    assert compute_mm_encoder_budget(config, {"video": 1048576}, 10173) == (
+        16384,
+        48000,
     )
-    compute_budget, cache_size = compute_mm_encoder_budget(
-        config, {"video": 1048576}, 10173
-    )
-    # Below the declared largest item: items above it are rejected at admission,
-    # so the cache only needs to hold the budget.
-    assert compute_budget == items * 10173
-    assert cache_size == items * 10173
-
-
-def test_items_per_step_keeps_a_larger_requested_cache():
-    config = _scheduler_config(
-        max_num_batched_tokens=4096,
-        max_encoder_items_per_step=1,
-        encoder_cache_size=48000,
-    )
-    compute_budget, cache_size = compute_mm_encoder_budget(
-        config, {"video": 1048576}, 10173
-    )
-    assert (compute_budget, cache_size) == (10173, 48000)

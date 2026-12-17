@@ -713,7 +713,7 @@ class InputProcessor:
                             f"with {num_embeds} embedding tokens, which exceeds the "
                             f"per-step encoder budget of "
                             f"{self.mm_encoder_compute_budget} "
-                            f"(--max-encoder-items-per-step). Please reduce the "
+                            f"(sized from max_num_frames in --media-io-kwargs). Please reduce the "
                             f"input size (e.g. fewer video frames)."
                         )
 
