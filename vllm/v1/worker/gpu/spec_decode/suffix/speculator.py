@@ -740,16 +740,14 @@ class SuffixSpeculator(BaseSpeculator):
             if self.num_steps % _STATS_HALF_LIFE == 0:
                 self.accept_stats.bitwise_right_shift_(1)
 
-        # Bound the scan to the batch's longest history from host-side upper
-        # bounds (no sync): a request's total_len is at most its seq_len + 1
-        # (bonus token) or its prefill_len, and occurrence ends lie below it.
+        # Bound the scan to the batch's longest drafting history from the
+        # host-side upper bound (no sync): chunked-prefill rows (seq_len <
+        # prefill_len) have num_sampled=0 and are skipped, so every drafting
+        # row has total_len <= seq_len + 1 (bonus token) and ends lie below it.
         num_blocks = self.n_blocks
         seq_lens_ub = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
         if seq_lens_ub is not None and num_reqs > 0:
             max_len = int(seq_lens_ub[:num_reqs].max()) + 1
-            prefill_len_np = getattr(input_batch, "prefill_len_np", None)
-            if prefill_len_np is not None:
-                max_len = max(max_len, int(prefill_len_np[:num_reqs].max()))
             num_blocks = min(num_blocks, triton.cdiv(max_len, self.block_l))
 
         _suffix_local_scan_kernel[(num_reqs, num_blocks)](

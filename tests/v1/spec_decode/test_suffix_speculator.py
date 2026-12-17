@@ -84,13 +84,7 @@ def _finish(spec, req_states, slot_by_id):
 
 
 def _propose(
-    spec,
-    req_states,
-    slots,
-    num_sampled=None,
-    num_rejected=None,
-    seq_lens_ub=None,
-    prefill_len_np=None,
+    spec, req_states, slots, num_sampled=None, num_rejected=None, seq_lens_ub=None
 ):
     n = len(slots)
     max_reqs = req_states.total_len.gpu.shape[0]
@@ -105,8 +99,6 @@ def _propose(
     )
     if seq_lens_ub is not None:
         batch.seq_lens_cpu_upper_bound = torch.tensor(seq_lens_ub, dtype=torch.int32)
-    if prefill_len_np is not None:
-        batch.prefill_len_np = np.array(prefill_len_np, dtype=np.int32)
     if num_sampled is None:
         num_sampled = [1] * n
     if num_rejected is None:
@@ -174,10 +166,10 @@ def test_local_bounded_scan_matches_reference(vocab):
         assert drafts[s, : len(ref)].tolist() == ref
 
 
-def test_local_bounded_scan_grid_bounds():
-    """Grid bound pins both the +1 bonus-token margin and prefill_len_np."""
+def test_local_bounded_scan_bonus_token_margin():
+    """Grid bound pins the +1 bonus-token margin at a block boundary."""
     k, depth, max_len = 4, 24, 1024
-    spec, rs = _make(k, depth, 2, max_len, corpus_tokens=0)
+    spec, rs = _make(k, depth, 1, max_len, corpus_tokens=0)
     assert spec.block_l == 256
 
     # Single 257-token row with vocab=1 and seq_lens_ub=[256]: pos=256 lives in
@@ -185,17 +177,7 @@ def test_local_bounded_scan_grid_bounds():
     # block 0 and returns pos=255 (num_valid=2).
     toks = np.zeros(257, dtype=np.int64)
     _set(rs, 0, toks[:1], toks[1:])
-    drafts, num_valid = _propose(spec, rs, [0], seq_lens_ub=[256], prefill_len_np=[1])
-    ref = _local_draft(toks, k, depth)
-    assert num_valid[0] == len(ref) == 1
-    assert drafts[0, :1].tolist() == ref
-
-    # prefill_len_np larger than seq_lens_ub + 1 must widen the scan grid:
-    # 513 tokens with seq_lens_ub=[100] and prefill_len_np=[513] needs block 2
-    # to reach pos=512 (num_valid=1 vs 4 if prefill_len_np were ignored).
-    toks = np.zeros(513, dtype=np.int64)
-    _set(rs, 0, toks, [])
-    drafts, num_valid = _propose(spec, rs, [0], seq_lens_ub=[100], prefill_len_np=[513])
+    drafts, num_valid = _propose(spec, rs, [0], seq_lens_ub=[256])
     ref = _local_draft(toks, k, depth)
     assert num_valid[0] == len(ref) == 1
     assert drafts[0, :1].tolist() == ref
