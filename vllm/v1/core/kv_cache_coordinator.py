@@ -392,8 +392,18 @@ class KVCacheCoordinator(ABC):
         )
         if not all(pool.can_reset_prefix_cache(deferred_blocks) for pool in pools):
             return False
+
+        # Pools may share an event queue (e.g. HiSparse host and device pools),
+        # so emit AllBlocksCleared once per queue.
+        seen_event_queues: set[int] = set()
         for pool in pools:
-            pool._clear_prefix_cache()
+            emit_event = True
+            if pool.enable_kv_cache_events:
+                queue_id = id(pool.kv_event_queue)
+                emit_event = queue_id not in seen_event_queues
+                seen_event_queues.add(queue_id)
+            pool._clear_prefix_cache(emit_event=emit_event)
+
         for manager in self.single_type_managers:
             manager.reset_prefix_cache()
         return True
