@@ -262,6 +262,34 @@ strategy_overrides:
           - "--gpu-memory-utilization"
           - "0.75"
 
+presets:
+  mi355x_agentic:
+    label: "Agentic: prefill graphs + probabilistic MTP drafts"
+    hardware: mi355x
+    strategy: single_node_tp
+    variants: [bf16]
+    workload: "Agentic multi-turn (AgentX traces)"
+    description: "One MI355X at TP1: prefill steps up to 8192 tokens replay CUDA graphs, which lowers TTFT, and MTP samples its draft tokens, which lowers TPOT for clients that sample."
+    source: { label: "vLLM #73077", href: "https://github.com/vllm-project/vllm/pull/73077" }
+    image: "vllm/vllm-openai-rocm:qwen4@sha256:f0b1907a237ba8c7b62e537297ed8944944cb94c97496500107182318c57ad5a"
+    select:
+      frontend: python
+      features: { spec_decoding: true }
+    json_args:
+      "--compilation-config": { max_prefill_cudagraph_capture_tokens: 8192 }
+      "--speculative-config": { draft_sample_method: "probabilistic" }
+    runbook: |
+      Measured on one MI355X (TP1) with AIPerf replaying
+      `semianalysisai/cc-traces-weka-062126` at concurrency 16, 3600 s per
+      run, 4 runs per arm, real MTP acceptance.
+
+      | | Baseline | Prefill graphs | Probabilistic drafts | Preset |
+      |---|---:|---:|---:|---:|
+      | TTFT p50 | 199 ms | 145 ms | 201 ms | 143 ms |
+      | TPOT p50 | 2.69 ms | 2.59 ms | 2.35 ms | 2.28 ms |
+      | Output tok/s per user, p50 | 292 | 320 | 323 | 360 |
+      | Accepted tokens per draft | 1.67 | 1.68 | 1.91 | 1.91 |
+
 hardware_overrides:
   hopper:
     extra_args:
