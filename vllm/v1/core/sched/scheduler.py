@@ -3817,6 +3817,15 @@ class Scheduler(SchedulerInterface):
         is no running requests taking KV cache.
         """
         if reset_running_requests:
+            if getattr(self.connector, "sends_kv_before_finish", False) is True and any(
+                not self._request_blocks_can_be_freed(r)
+                or (r.max_tokens == 1 and r.num_in_flight_tokens > 0)
+                for r in self.running
+            ):
+                raise RuntimeError(
+                    "Failed to reset KV cache while requests with in-flight "
+                    "forward-anchored KV sends are running."
+                )
             # For logging.
             timestamp = time.monotonic()
             # Invalidate all the current running requests KV's by pushing them to

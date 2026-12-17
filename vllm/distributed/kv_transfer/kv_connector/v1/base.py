@@ -283,7 +283,7 @@ class KVConnectorBase_V1(ABC):
         `request_finished()`, right after the step that wrote it.
 
         With overlapping batches, the scheduler then defers block frees and
-        does not preempt requests that have a step in flight.
+        skips KV-pressure preemption for requests that have a step in flight.
         """
         return False
 

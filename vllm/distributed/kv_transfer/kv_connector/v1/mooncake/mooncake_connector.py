@@ -2109,7 +2109,9 @@ class MooncakeConnectorScheduler:
             self._reqs_need_send.clear()
             # Sent to D on the MooncakeXferResponse that reports the transfer.
             meta.kv_checksums = scheduler_output.kv_checksums_to_send or {}
-            for req, prompt_blocks in self.far.arm(scheduler_output):
+            for req, prompt_blocks in self.far.arm(
+                scheduler_output, self._kv_cache_manager
+            ):
                 assert req.kv_transfer_params is not None
                 meta.reqs_to_arm[req.request_id] = (
                     req.kv_transfer_params["transfer_id"],
@@ -2981,14 +2983,23 @@ class MooncakeConnectorWorker:
 
                 async with self._sender_transfer_semaphore:
                     ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
-                    cancelled_reqs: list[ReqId] = []
+                    rejected_reqs: list[ReqId] = []
+                    rejected_msg: str | None = None
                     try:
                         for d_req_id, send_meta in done_reqs:
-                            # Recheck after admission in case KV expired or was cancelled.
-                            if (
+                            # Recheck after admission (may have expired or cancelled).
+                            live = (
                                 self.reqs_need_send.get(send_meta.transfer_id)
                                 is send_meta
+                            )
+                            if (
+                                live
                                 and not send_meta.cancelled
+                                and not (
+                                    send_meta.need_send
+                                    and send_meta.sent + send_meta.sending
+                                    >= send_meta.need_send
+                                )
                             ):
                                 # Mark it sending to avoid expiration.
                                 send_meta.sending += 1
@@ -3001,9 +3012,20 @@ class MooncakeConnectorWorker:
                                         meta.remote_pcp_size,
                                     )
                             elif send_meta.cancelled:
-                                cancelled_reqs.append(d_req_id)
+                                rejected_reqs.append(d_req_id)
+                                rejected_msg = "Request cancelled on P side."
                                 logger.warning(
                                     "Request %s cancelled before sending on P side.",
+                                    d_req_id,
+                                )
+                            elif live:
+                                rejected_reqs.append(d_req_id)
+                                rejected_msg = (
+                                    rejected_msg
+                                    or "Transfer already satisfied on P side."
+                                )
+                                logger.warning(
+                                    "Request %s exceeded expected pulls on P side.",
                                     d_req_id,
                                 )
                             else:
@@ -3025,13 +3047,12 @@ class MooncakeConnectorWorker:
                             local_regions,
                             remote_regions,
                         )
-                        if cancelled_reqs:
-                            err_reqs = [*cancelled_reqs, *err_reqs]
-                            cancel_msg = "Request cancelled on P side."
+                        if rejected_reqs:
+                            err_reqs = [*rejected_reqs, *err_reqs]
                             err_msg = (
-                                cancel_msg
+                                rejected_msg
                                 if err_msg is None
-                                else f"{cancel_msg}; {err_msg}"
+                                else f"{rejected_msg}; {err_msg}"
                             )
                         err_req_set = set(err_reqs)
                         ok_ready_reqs = [
@@ -3069,22 +3090,24 @@ class MooncakeConnectorWorker:
                                 continue
 
                             send_meta.sent += 1
-                            if (
-                                send_meta.sent == send_meta.need_send
-                                and not send_meta.awaiting_commit
-                                and self._drop_transfer(send_meta.transfer_id)
-                                is not None
-                            ):
-                                self.finished_sending_reqs.add(send_meta.p_req_id)
                     finally:
                         for _, send_meta in ready_reqs:
                             send_meta.sending -= 1
-                            if (
-                                send_meta.cancelled
-                                and send_meta.sending == 0
-                                and self._drop_transfer(
-                                    send_meta.transfer_id, abort=True
-                                )
+                            if send_meta.sending != 0:
+                                continue
+                            if send_meta.cancelled:
+                                if (
+                                    self._drop_transfer(
+                                        send_meta.transfer_id, abort=True
+                                    )
+                                    is not None
+                                ):
+                                    self.finished_sending_reqs.add(send_meta.p_req_id)
+                            elif (
+                                not send_meta.awaiting_commit
+                                and send_meta.need_send
+                                and send_meta.sent >= send_meta.need_send
+                                and self._drop_transfer(send_meta.transfer_id)
                                 is not None
                             ):
                                 self.finished_sending_reqs.add(send_meta.p_req_id)
@@ -3714,6 +3737,7 @@ class MooncakeConnectorWorker:
             return None
         if abort:
             send_meta.aborted.set()
+            send_meta.ready.set()
         self._on_transfer_dropped(transfer_id)
         return send_meta
 
@@ -4267,33 +4291,41 @@ class MooncakeConnectorWorker:
                     # created before this request reached request_finished().
                     existing.p_req_id = p_req_id
                     existing.expire_time = float("inf")
+        expired = getattr(self, "_expired_transfer_ids", None)
         for transfer_id in metadata.reqs_to_commit:
             send_meta = self.reqs_need_send[transfer_id]
             send_meta.awaiting_commit = False
-            if send_meta.need_send and send_meta.sent == send_meta.need_send:
+            if send_meta.cancelled:
+                self._drop_transfer(transfer_id, abort=True)
+                if expired is not None:
+                    expired[transfer_id] = time.perf_counter()
+                self.finished_sending_reqs.add(send_meta.p_req_id)
+            elif (
+                send_meta.sending == 0
+                and send_meta.need_send
+                and send_meta.sent >= send_meta.need_send
+            ):
                 # D pulled everything before request_finished() committed it.
                 self._drop_transfer(transfer_id)
                 self.finished_sending_reqs.add(send_meta.p_req_id)
-            else:
+            elif send_meta.ready.is_set():
                 send_meta.expire_time = time.perf_counter() + (
                     self._kv_lease_duration or envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
                 )
         for transfer_id in metadata.reqs_not_processed:
+            # A pull that arrives after the abort must fail at once instead of
+            # creating a placeholder that waits for blocks that never come.
+            if expired is not None:
+                expired[transfer_id] = time.perf_counter()
             aborted_meta = self.reqs_need_send.get(transfer_id)
             if aborted_meta is not None:
                 aborted_meta.cancelled = True
                 if aborted_meta.sending:
                     continue  # the in-flight pull reports it
                 self._drop_transfer(transfer_id, abort=True)
-                aborted_meta.ready.set()
                 if aborted_meta.awaiting_commit:
                     # Armed: the scheduler holds its blocks until reported.
                     self.finished_sending_reqs.add(aborted_meta.p_req_id)
-            # A pull that arrives after the abort must fail at once instead of
-            # creating a placeholder that waits for blocks that never come.
-            expired = getattr(self, "_expired_transfer_ids", None)
-            if expired is not None:
-                expired[transfer_id] = time.perf_counter()
 
     async def _arm_send_reqs(
         self,
@@ -4310,13 +4342,32 @@ class MooncakeConnectorWorker:
             send_meta.local_block_ids = block_ids
             send_meta.awaiting_commit = True
             armed.append(send_meta)
-        await self.sender_loop.run_in_executor(
-            self._event_executor, kv_ready.synchronize
-        )
+        try:
+            await self.sender_loop.run_in_executor(
+                self._event_executor, kv_ready.synchronize
+            )
+        except Exception:
+            logger.exception("Failed waiting for KV-ready event on armed sends")
+            expired = getattr(self, "_expired_transfer_ids", None)
+            for send_meta in armed:
+                if self.reqs_need_send.get(send_meta.transfer_id) is not send_meta:
+                    continue
+                send_meta.cancelled = True
+                if not send_meta.awaiting_commit:
+                    self._drop_transfer(send_meta.transfer_id, abort=True)
+                    if expired is not None:
+                        expired[send_meta.transfer_id] = time.perf_counter()
+                    self.finished_sending_reqs.add(send_meta.p_req_id)
+                else:
+                    send_meta.ready.set()
+            return
+        lease = self._kv_lease_duration or envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
         for send_meta in armed:
             # Skip sends cancelled while the forward was still running.
             if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
                 send_meta.ready.set()
+                if not send_meta.awaiting_commit:
+                    send_meta.expire_time = time.perf_counter() + lease
 
     async def _send_lease_heartbeats(
         self, lease_heartbeats: dict[EngineId, LeaseHeartbeat]
