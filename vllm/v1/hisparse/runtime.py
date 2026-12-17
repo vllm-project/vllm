@@ -230,6 +230,12 @@ def pin_tensor(tensor: torch.Tensor) -> None:
     get_hisparse_backend().pin_tensor(tensor)
 
 
+def int64_address(tensor: torch.Tensor) -> int:
+    """The tensor's address as int64 bits, for storing in an int64 tensor."""
+    address = tensor.data_ptr()
+    return address - (1 << 64) if address >= 1 << 63 else address
+
+
 class HiSparseHostPool:
     """Keep the single host backing and its exact registration range."""
 
@@ -268,8 +274,12 @@ class HiSparseHostPool:
             self.backing = self.registered[:size]
         else:
             check_hisparse_host_memory(size)
-            self.backing, self.registered = allocate_pinned_host_pool(size)
-            self.pinned = [self.registered]
+            pool = get_hisparse_backend().allocate_host_pool(size)
+            if pool is not None:
+                self.backing = self.registered = pool
+            else:
+                self.backing, self.registered = allocate_pinned_host_pool(size)
+                self.pinned = [self.registered]
         return self.backing
 
 
@@ -353,6 +363,9 @@ def allocate_hisparse_host_pools(
         barrier=tp_group.barrier,
         creator_memory_check=check_hisparse_host_memory,
         populate_shard=(tp_group.rank_in_group % local_world_size, local_world_size),
+        unlink_owner=(
+            tp_group.rank_in_group == get_hisparse_host_leader_rank(vllm_config)
+        ),
         num_segments=REGION_SEGMENTS,
     )
     pinned: list[torch.Tensor] = []
@@ -364,7 +377,7 @@ def allocate_hisparse_host_pools(
             pin_tensor(tensor)
             pinned.append(tensor)
     except Exception:
-        release_pinned_state(pinned, region)
+        release_pinned_state(pinned, region, abort_startup=True)
         raise
     return pinned, region
 
@@ -372,6 +385,8 @@ def allocate_hisparse_host_pools(
 def release_pinned_state(
     pinned_host_pools: list[torch.Tensor],
     shared_host_region: SharedOffloadRegion | None = None,
+    *,
+    abort_startup: bool = False,
 ) -> None:
     """Synchronize and release registered host KV pools."""
     if pinned_host_pools or shared_host_region is not None:
@@ -411,7 +426,10 @@ def release_pinned_state(
             )
 
     if shared_host_region is not None:
-        shared_host_region.cleanup()
+        if abort_startup:
+            shared_host_region.abort_startup_cleanup()
+        else:
+            shared_host_region.cleanup()
 
 
 def hisparse_prefill_staging_remap(
@@ -1093,7 +1111,7 @@ class HiSparseSlotInvalidator:
         if num_tokens == 0 or not leaders:
             return
         tables = [leader.index_group.device_global_indices for leader in leaders]
-        key = tuple(table.data_ptr() for table in tables)
+        key = tuple(int64_address(table) for table in tables)
         group_table = self._group_tables.get(key)
         if group_table is None:
             if any(table.shape != tables[0].shape for table in tables):
