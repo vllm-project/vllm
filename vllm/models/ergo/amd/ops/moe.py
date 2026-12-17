@@ -64,9 +64,10 @@ ROUTES = AmdKernelsRoutes(
 
 # Smallest step the MoE routes serve.
 MIN_ROWS = 1
-# Largest step of `moe_router`: above it the experts re-sort the routing launch's
-# rows, and at 2048 rows the stock gate + router are faster.
-ROUTER_MAX_ROWS = 288
+# Largest step of `moe_router`; below it the amd_kernels entry's rows decide.
+# Above it, releases without `sort` run the routing's sorting prefill pair,
+# whose sort the experts repeat.
+ROUTER_MAX_ROWS = 1024
 # Smallest per-rank row count where fused EP dispatch/combine beats all-gather
 # + local experts + reduce-scatter on token-sharded prefill steps.
 FUSED_EP_MIN_ROWS_PER_RANK = 64
@@ -479,7 +480,7 @@ class AkrExperts:
         ok = self._routes.get(n)
         if ok is None:
             reason = (
-                f"{n} rows: above {ROUTER_MAX_ROWS}, the stock router is faster"
+                f"{n} rows: above {ROUTER_MAX_ROWS}"
                 if n > ROUTER_MAX_ROWS
                 else h.blocker(x)
             )
