@@ -327,7 +327,27 @@ def _qsa_mqa_paged_reference(
 ) -> torch.Tensor:
     pages = page_table.index_select(0, token_to_req.long()).long()
     keys = k_cache[pages, :, 0, :].flatten(1, 2)
-    scores = torch.einsum("rhd,rnd->rnh", q.float(), keys.float())
+    if q.dtype == torch.float8_e4m3fn and current_platform.is_device_capability(89):
+        # Ada FP8 MMA rounds partial sums even with FP32 output. Use cuBLAS
+        # independently of Triton so rounding cannot move the top-k boundary
+        # relative to the reference. FP8 GEMM needs a multiple of 16 columns.
+        scale = torch.ones(1, device=q.device, dtype=torch.float32)
+        width = keys.shape[1]
+        scores = torch.stack(
+            [
+                torch._scaled_mm(
+                    query,
+                    torch.nn.functional.pad(key, (0, 0, 0, -width % 16)).T,
+                    scale,
+                    scale,
+                    out_dtype=torch.float32,
+                    use_fast_accum=True,
+                )[:, :width].T
+                for query, key in zip(q, keys)
+            ]
+        )
+    else:
+        scores = torch.einsum("rhd,rnd->rnh", q.float(), keys.float())
     logits = torch.relu(scores).sum(dim=-1) / math.sqrt(q.shape[-1])
     positions = torch.arange(keys.shape[1], device=q.device).unsqueeze(0)
     return logits.masked_fill(positions >= visible_lengths.unsqueeze(1), -torch.inf)
