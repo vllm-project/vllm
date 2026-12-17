@@ -820,6 +820,10 @@ class KVCacheManager:
         """
         self.coordinator.free(request)
 
+    def free_blocks_from(self, request_id: str, start_token: int) -> None:
+        """Free and detach blocks starting at block-aligned `start_token`."""
+        self.coordinator.free_blocks_from(request_id, start_token)
+
     def remove_skipped_blocks(
         self,
         request_id: str,
