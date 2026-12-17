@@ -30,6 +30,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    MambaPrefillCheckpoint,
     get_reusable_prefix_length,
 )
 from vllm.v1.metrics.stats import PrefixCacheStats
@@ -1068,10 +1069,10 @@ class KVCacheManager:
 
     def take_mamba_prefill_checkpoints(
         self,
-    ) -> tuple[dict[int, dict[str, tuple[int, int]]], list[KVCacheBlock]]:
+    ) -> tuple[dict[int, dict[str, MambaPrefillCheckpoint]], list[KVCacheBlock]]:
         """Drain pending detached prefill checkpoints and return their retained
         blocks."""
-        checkpoints: dict[int, dict[str, tuple[int, int]]] = {}
+        checkpoints: dict[int, dict[str, MambaPrefillCheckpoint]] = {}
         retained_blocks: list[KVCacheBlock] = []
         for group_id, mgr in enumerate(self.coordinator.single_type_managers):
             if not isinstance(mgr, MambaManager):
@@ -1079,11 +1080,17 @@ class KVCacheManager:
             pending = mgr.take_pending_prefill_checkpoints()
             if not pending:
                 continue
-            checkpoints[group_id] = {
-                req_id: (offset, block.block_id)
-                for req_id, (offset, block) in pending.items()
-            }
-            retained_blocks.extend(block for _, block in pending.values())
+            group: dict[str, MambaPrefillCheckpoint] = {}
+            for req_id, row in pending.items():
+                offset, block = row[0]
+                retained_blocks.append(block)
+                if len(row) == 2:
+                    fallback, other = row[1]
+                    retained_blocks.append(other)
+                    group[req_id] = (offset, block.block_id, fallback, other.block_id)
+                else:
+                    group[req_id] = (offset, block.block_id)
+            checkpoints[group_id] = group
         return checkpoints, retained_blocks
 
     def take_boundary_state_offloads(

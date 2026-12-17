@@ -3298,3 +3298,46 @@ def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
     assert set(ckpts[1]) == {peer.request_id}
     manager.block_pool.free_blocks(retained)
     manager.free(peer)
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+@pytest.mark.parametrize("retention_interval", [None, 0])
+def test_dual_prefill_checkpoint_sibling_and_tail(rollback, retention_interval):
+    """A sibling diverges before the tail, but can resume at the last block."""
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=16,
+        full_block_size=16,
+        mamba_block_size=64,
+        num_prefill_checkpoint_blocks=2,
+    )
+    manager.coordinator.retention_interval = retention_interval
+    tokens = list(range(120))
+    req = make_request("first", tokens, 16, sha256)
+    free_before = manager.block_pool.get_num_free_blocks()
+    assert manager.allocate_slots(req, 120) is not None
+    assert manager.estimate_cached_tokens(req) == 112
+
+    if rollback:
+        manager.free(req)
+        assert manager.take_mamba_prefill_checkpoints() == ({}, [])
+        assert manager.take_boundary_state_offloads() == {}
+        assert manager.block_pool.get_num_free_blocks() == free_before
+        for pos in (64, 112):
+            assert (
+                manager.block_pool.get_cached_block(
+                    req.block_hashes[pos // 16 - 1], [1]
+                )
+                is None
+            )
+        return
+
+    _, retained = manager.take_mamba_prefill_checkpoints()
+    assert len(retained) == 2
+    manager.block_pool.free_blocks(retained)
+    manager.free(req)
+    manager.new_step_starts()
+    sibling = make_request("sibling", tokens[:80] + [900] * 40, 16, sha256)
+    continuation = make_request("continuation", tokens + [901], 16, sha256)
+    assert manager.get_computed_blocks(sibling)[1] == 64
+    assert manager.get_computed_blocks(continuation)[1] == 112

@@ -900,7 +900,9 @@ def test_handoff_handler_is_absent_without_handoffs(request_runner):
     assert list(runner.connector_scheduler._store_handlers) == [StoreTrigger.ON_COMPUTE]
 
 
-@pytest.mark.parametrize("reuse_kind", ["block_table", "cow", "prefill_checkpoint"])
+@pytest.mark.parametrize(
+    "reuse_kind", ["block_table", "cow", "prefill_checkpoint", "fallback_checkpoint"]
+)
 def test_aligned_boundary_store_flushes_before_block_reuse(reuse_kind):
     scheduler = _make_partial_tail_scheduler()
     _make_partial_tail_request(scheduler)
@@ -923,6 +925,8 @@ def test_aligned_boundary_store_flushes_before_block_reuse(reuse_kind):
         output.kv_cache_block_copies = [KVCacheBlockCopy(98, 99)]
     elif reuse_kind == "prefill_checkpoint":
         output.mamba_prefill_checkpoints = {1: {"req": (16, 99)}}
+    elif reuse_kind == "fallback_checkpoint":
+        output.mamba_prefill_checkpoints = {1: {"req": (24, 98, 16, 99)}}
     else:
         output.scheduled_cached_reqs.req_ids = ["req"]
         output.scheduled_cached_reqs.new_block_ids = [([], [99])]

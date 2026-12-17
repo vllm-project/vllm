@@ -11,17 +11,18 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.kv_cache_interface import MambaPrefillCheckpoint
 
 
 def align_mamba_prefill_checkpoints(
-    checkpoints: Mapping[int, Mapping[str, tuple[int, int]]] | None,
+    checkpoints: Mapping[int, Mapping[str, MambaPrefillCheckpoint]] | None,
     req_ids: Sequence[str],
-) -> dict[int, dict[int, tuple[int, int]]] | None:
+) -> dict[int, dict[int, MambaPrefillCheckpoint]] | None:
     """Map scheduler prefill checkpoints from `req_id` to batch row index."""
     if not checkpoints:
         return None
     req_id_to_row = {req_id: row for row, req_id in enumerate(req_ids)}
-    aligned: dict[int, dict[int, tuple[int, int]]] = {}
+    aligned: dict[int, dict[int, MambaPrefillCheckpoint]] = {}
     for group_id, group_ckpts in checkpoints.items():
         row_ckpts = {
             req_id_to_row[req_id]: ckpt
@@ -42,6 +43,7 @@ class MambaPrefillCheckpointMetadata:
     # SSD chunk split, FlashInfer GDN's checkpoint plan).
     offsets: list[int] | None = None
     query_lens: list[int] | None = None
+    slots_per_sequence: int = 1
 
 
 class MambaPrefillCheckpointBuilder:
@@ -69,17 +71,23 @@ class MambaPrefillCheckpointBuilder:
         ckpts = m.mamba_prefill_checkpoints
         if ckpts.keys().isdisjoint(request_rows):
             return None
-        checkpoint_offsets = [0] * len(request_rows)
-        state_indices = [NULL_BLOCK_ID] * len(request_rows)
+        # Interleave the optional fallback with the tail. Unused slots stay null.
+        slots = 2 if any(len(c) == 4 for c in ckpts.values()) else 1
+        checkpoint_offsets = [0] * (len(request_rows) * slots)
+        state_indices = [NULL_BLOCK_ID] * len(checkpoint_offsets)
         for i, row in enumerate(request_rows):
             if (ckpt := ckpts.get(row)) is not None:
-                checkpoint_offsets[i], state_indices[i] = ckpt
+                index = i * slots
+                checkpoint_offsets[index], state_indices[index] = ckpt[:2]
+                if len(ckpt) == 4:
+                    checkpoint_offsets[index + 1], state_indices[index + 1] = ckpt[2:]
         all_query_lens = m.query_start_loc_cpu.diff().tolist()
         query_lens = [all_query_lens[row] for row in request_rows]
         device = m.query_start_loc.device
         return MambaPrefillCheckpointMetadata(
             async_tensor_h2d(checkpoint_offsets, dtype=torch.int32, device=device),
             async_tensor_h2d(state_indices, dtype=torch.int32, device=device),
+            slots_per_sequence=slots,
             offsets=checkpoint_offsets,
             query_lens=query_lens,
         )
@@ -164,6 +172,7 @@ class MambaPrefillCheckpointExporter:
             has_recurrent,
             recurrent_rows is not None,
             int(token_indices is not None),
+            checkpoint.slots_per_sequence,
             block_size,
         )
 
@@ -197,6 +206,7 @@ def store_cache_checkpoints_kernel(
     HAS_RECURRENT: tl.constexpr,
     HAS_RECURRENT_ROWS: tl.constexpr,
     has_token_map,
+    SLOTS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     seq_idx = tl.program_id(0)
@@ -215,7 +225,9 @@ def store_cache_checkpoints_kernel(
         )
         width_idx = cols // STATE_LEN
         history_idx = cols % STATE_LEN
-        checkpoint_end = tl.load(query_start_loc_ptr + seq_idx) + checkpoint_offset
+        checkpoint_end = (
+            tl.load(query_start_loc_ptr + seq_idx // SLOTS) + checkpoint_offset
+        )
         token_idx = (checkpoint_end - STATE_LEN + history_idx).to(tl.int64)
         # Runtime flag, not constexpr: warmup only runs the map case, so a
         # constexpr compiled the no-map kernel mid-serving.
