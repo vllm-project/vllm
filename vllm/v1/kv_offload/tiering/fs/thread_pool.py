@@ -12,6 +12,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable
 from typing import Generic, NamedTuple, TypeVar
+from math import inf
 
 from vllm.logger import init_logger
 
@@ -31,7 +32,7 @@ class FinishedJob(NamedTuple, Generic[_JobIdT]):
 class JobState(Generic[_JobIdT]):
     """Thread-safe completion tracker for a set of per-block I/O tasks.
 
-    Each task calls task_done(success) when it finishes.
+    Each task calls task_done(success, start_time, finish_time) when it finishes.
     """
 
     __slots__ = (
@@ -39,7 +40,8 @@ class JobState(Generic[_JobIdT]):
         "_n_tasks",
         "_completed",
         "_success",
-        "_transfer_time",
+        "_start_time",
+        "_finish_time",
         "_lock",
     )
 
@@ -48,23 +50,32 @@ class JobState(Generic[_JobIdT]):
         self._n_tasks = n_tasks
         self._completed = 0
         self._success = True
-        self._transfer_time = 0.0
+        self._start_time = inf
+        self._finish_time = -inf
         self._lock = threading.Lock()
 
     @property
     def job_id(self) -> _JobIdT:
         return self._job_id
 
-    def task_done(
-        self, success: bool, transfer_time: float
-    ) -> tuple[bool, bool, float]:
-        """Returns if job completed and success flag."""
+    def _is_job_completed(self) -> bool:
+        return self._completed == self._n_tasks
+
+    def task_done(self, success: bool, start_time: float, finish_time: float) -> bool:
+        """Returns if job completed."""
+        assert finish_time >= start_time
         with self._lock:
             self._completed += 1
-            self._transfer_time += transfer_time
-            if not success:
-                self._success = False
-            return self._completed == self._n_tasks, self._success, self._transfer_time
+            self._success = self._success and success
+            self._start_time = min(self._start_time, start_time)
+            self._finish_time = max(self._finish_time, finish_time)
+            return self._is_job_completed()
+
+    def as_finished_job(self) -> FinishedJob:
+        assert self._is_job_completed()
+        assert self._start_time <= self._finish_time
+        transfer_time = self._finish_time - self._start_time
+        return FinishedJob(self.job_id, self._success, transfer_time, self._finish_time)
 
 
 class DualQueueThreadPool(Generic[_JobIdT]):
@@ -188,25 +199,21 @@ class DualQueueThreadPool(Generic[_JobIdT]):
             try:
                 start_time = time.monotonic()
                 task()
-                transfer_time = time.monotonic() - start_time
-                job_finished, success, total_time = state.task_done(True, transfer_time)
+                finish_time = time.monotonic()
+                task_success = True
             except Exception as exc:
-                transfer_time = time.monotonic() - start_time
+                task_success = False
+                finish_time = time.monotonic()
                 logger.error(
                     "Job %s block I/O failed: %s",
                     state.job_id,
                     exc,
                 )
-                job_finished, success, total_time = state.task_done(
-                    False, transfer_time
-                )
 
-            if job_finished:
-                finished = FinishedJob(
-                    state.job_id, success, total_time, start_time + transfer_time
-                )
+            if state.task_done(task_success, start_time, finish_time):
+                finished_job = state.as_finished_job()
                 with self._condition:
-                    self._finished_q.append(finished)
+                    self._finished_q.append(finished_job)
                     self._inflight_jobs -= 1
                     if self._inflight_jobs == 0:
                         self._idle.notify_all()
