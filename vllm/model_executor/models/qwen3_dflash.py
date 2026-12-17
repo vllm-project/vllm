@@ -660,14 +660,12 @@ class DFlashQwen3Model(nn.Module):
         assert speculative_config is not None
         self.config = speculative_config.draft_model_config.hf_config
         self.vocab_size = self.config.vocab_size
-        # The draft loaders resolve the draft's quant config once and attach
-        # it to the config they hand over; resolve only when nothing was
-        # attached (e.g. direct construction in tests).
-        self.quant_config = (
-            vllm_config.quant_config
-            if vllm_config.quant_config is not None
-            else get_draft_quant_config(vllm_config)
-        )
+        # Resolve the draft's own quant config here. vllm_config derives
+        # from the target's config (the draft loaders build it with
+        # dataclasses.replace), so its quant_config field holds the target's
+        # config unless a caller overwrote it; the model must not depend on
+        # that.
+        self.quant_config = get_draft_quant_config(vllm_config)
         if self.quant_config is not None and self.quant_config_mapper is not None:
             self.quant_config.apply_vllm_mapper(self.quant_config_mapper)
         map_draft_quant_config(
@@ -1148,15 +1146,12 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
             prefix=maybe_prefix(prefix, "model"),
             start_layer_id=target_layer_num,
         )
-        # Resolved once by the inner model above; do not resolve again here.
-        self.quant_config = self.model.quant_config
-
         logit_scale = getattr(self.config, "logit_scale", 1.0)
         self.lm_head = ParallelLMHead(
             self.config.draft_vocab_size,
             self.config.hidden_size,
             quant_config=(
-                self.quant_config
+                get_draft_quant_config(vllm_config)
                 if getattr(self.config, "has_own_lm_head", False)
                 else None
             ),

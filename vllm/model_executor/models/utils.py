@@ -1271,11 +1271,10 @@ def get_draft_quant_config(vllm_config: VllmConfig) -> "QuantizationConfig | Non
 
     When the draft checkpoint carries a HF ``quantization_config``, that config
     is returned as before. When it does not, every registered quantization
-    backend gets one chance to claim the checkpoint through its
-    ``QuantizationConfig.from_draft_checkpoint`` hook (for example an Exl3
-    plugin recognizing ``*.trellis`` sidecars). The first non-None result
-    wins; when no backend claims the draft it stays unquantized and None is
-    returned.
+    backend that overrides the ``QuantizationConfig.from_draft_checkpoint``
+    hook gets one chance to claim the checkpoint (for example an Exl3 plugin
+    recognizing ``*.trellis`` sidecars). The first non-None result wins; when
+    no backend claims the draft it stays unquantized and None is returned.
 
     Args:
         vllm_config: The vLLM configuration object.
@@ -1308,36 +1307,78 @@ def get_draft_quant_config(vllm_config: VllmConfig) -> "QuantizationConfig | Non
     return _promote_draft_quant_config(draft_model_config)
 
 
-def _promote_draft_quant_config(
-    draft_model_config: "ModelConfig",
-) -> "QuantizationConfig | None":
-    """Ask registered quantization backends to claim a draft checkpoint.
+# Quantization config classes that override
+# ``QuantizationConfig.from_draft_checkpoint``, resolved lazily by
+# _draft_promotion_candidates and cached against the registry contents, so
+# registering another quantization method invalidates the cache.
+_promotion_candidates = None
+_promotion_candidates_registry: tuple[str, ...] = ()
 
-    Runs only when the draft has no HF ``quantization_config``. Each backend's
-    ``from_draft_checkpoint`` classmethod inspects the checkpoint and returns a
-    config when it recognizes its own format. Backends that do not recognize
-    the checkpoint return None, so unquantized drafts stay unquantized.
+
+def _draft_promotion_candidates() -> list[type["QuantizationConfig"]]:
+    """Return the quantization config classes that can claim a draft
+    checkpoint: those that override
+    ``QuantizationConfig.from_draft_checkpoint``.
+
+    The registry is scanned once and the result cached. Backends that keep
+    the default hook are never consulted by draft promotion, so after the
+    first scan an unquantized draft costs no per-backend imports or calls.
     """
     from vllm.model_executor.layers.quantization import (
         QUANTIZATION_METHODS,
         get_quantization_config,
     )
+    from vllm.model_executor.layers.quantization.base_config import (
+        QuantizationConfig,
+    )
 
-    tried: set[type[QuantizationConfig]] = set()
-    for method in QUANTIZATION_METHODS:
+    global _promotion_candidates, _promotion_candidates_registry
+    registry = tuple(QUANTIZATION_METHODS)
+    if _promotion_candidates is not None and _promotion_candidates_registry == registry:
+        return _promotion_candidates
+
+    candidates: list[type[QuantizationConfig]] = []
+    seen: set[type[QuantizationConfig]] = set()
+    for method in registry:
         try:
             config_cls = get_quantization_config(method)
         except Exception:
             logger.debug(
-                "Skipping quantization method %r while promoting the draft "
-                "quant config",
+                "Skipping quantization method %r while scanning for draft "
+                "checkpoint promotion hooks",
                 method,
                 exc_info=True,
             )
             continue
-        if config_cls in tried:
+        if config_cls in seen:
             continue
-        tried.add(config_cls)
+        seen.add(config_cls)
+        # Compare the underlying functions: attribute access on a classmethod
+        # builds a new bound method each time, so identity on the method
+        # itself would never match for an inherited hook.
+        hook = config_cls.from_draft_checkpoint
+        if getattr(hook, "__func__", hook) is not (
+            QuantizationConfig.from_draft_checkpoint.__func__
+        ):
+            candidates.append(config_cls)
+
+    _promotion_candidates = candidates
+    _promotion_candidates_registry = registry
+    return candidates
+
+
+def _promote_draft_quant_config(
+    draft_model_config: "ModelConfig",
+) -> "QuantizationConfig | None":
+    """Ask quantization backends that override ``from_draft_checkpoint`` to
+    claim a draft checkpoint.
+
+    Runs only when the draft has no HF ``quantization_config``. Each such
+    backend's hook inspects the checkpoint and returns a config when it
+    recognizes its own format. Backends that do not recognize the checkpoint
+    return None, so unquantized drafts stay unquantized.
+    """
+    for config_cls in _draft_promotion_candidates():
         try:
             quant_config = config_cls.from_draft_checkpoint(
                 draft_model_config.model,
@@ -1345,10 +1386,10 @@ def _promote_draft_quant_config(
                 revision=draft_model_config.revision,
             )
         except Exception:
-            logger.warning(
-                "Quantization method %r failed to inspect draft checkpoint %r "
-                "for promotion",
-                method,
+            logger.debug(
+                "Quantization backend %s failed to inspect draft checkpoint "
+                "%r for promotion",
+                config_cls.__name__,
                 draft_model_config.model,
                 exc_info=True,
             )
