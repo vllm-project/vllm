@@ -101,7 +101,37 @@ def get_hisparse_kv_cache_groups(
     regular_groups = (
         get_kv_cache_groups(vllm_config, other_specs) if other_specs else []
     )
-    return _lay_out_hisparse_groups(vllm_config, sparse_layers, regular_groups)
+    groups = _lay_out_hisparse_groups(vllm_config, sparse_layers, regular_groups)
+    if not other_specs or vllm_config.cache_config.kv_cache_layout is None:
+        return groups
+    # Grouped with the sparse layers as without HiSparse, the other layers
+    # split to fit the attention blocks instead of setting the block alone.
+    dense_layers = {
+        name: replace(lc, spec=replace(lc.spec, cache_role=None))
+        for name, lc in sparse_layers.items()
+    }
+    packed_groups = [
+        group
+        for group in get_kv_cache_groups(vllm_config, other_specs | dense_layers)
+        if sparse_layers.keys().isdisjoint(group.layer_names)
+    ]
+    if sum(len(group.layer_names) for group in packed_groups) != len(other_specs):
+        return groups
+    return min(
+        groups,
+        _lay_out_hisparse_groups(vllm_config, sparse_layers, packed_groups),
+        key=lambda groups: _request_pool_bytes(vllm_config, groups),
+    )
+
+
+def _request_pool_bytes(vllm_config: VllmConfig, groups: list[KVCacheGroup]) -> int:
+    from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block
+
+    return _pool_bytes_per_block(vllm_config, groups) * sum(
+        group.max_allocated_blocks_per_request(vllm_config)
+        for group in groups
+        if not group.host_resident
+    )
 
 
 def _lay_out_hisparse_groups(
@@ -109,11 +139,11 @@ def _lay_out_hisparse_groups(
     sparse_layers: dict[str, KVCacheLayerConfig],
     regular_groups: list[KVCacheGroup],
 ) -> list[KVCacheGroup]:
-    """Lay out the groups to fill the largest regular page. When a block-outer
-    layout's pool block is not whole indexer pages, either the block grows to
-    whole pages or the pages spread out to divide the block, whichever takes
-    less memory per request. Before the layout is resolved, only the per-layer
-    specs are used."""
+    """Lay out the groups to fill the largest regular page, or one page of
+    every host layer if that is larger. When a block-outer layout's pool block
+    is not whole indexer pages, the pages can also spread out to divide the
+    block. Takes the layout with the least memory per request. Before the
+    layout is resolved, only the per-layer specs are used."""
     from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block
 
     block_bytes = max((g.page_size_bytes for g in regular_groups), default=0)
@@ -122,32 +152,33 @@ def _lay_out_hisparse_groups(
     )
     if not block_bytes or vllm_config.cache_config.kv_cache_layout is None:
         return groups
-    if _pool_bytes_per_block(vllm_config, groups) == block_bytes:
-        return groups
-    other_groups = [
-        group for group in groups if group.role is not KVCacheGroupRole.HISPARSE_INDEXER
-    ]
-    candidates = [
-        groups,
-        _fill_hisparse_groups(
-            vllm_config,
-            sparse_layers,
-            regular_groups,
-            _pool_bytes_per_block(vllm_config, other_groups),
-            spread_indexer_pages=True,
-        ),
-    ]
-    return min(
-        candidates,
-        key=lambda groups: (
-            _pool_bytes_per_block(vllm_config, groups)
-            * sum(
-                group.max_allocated_blocks_per_request(vllm_config)
-                for group in groups
-                if not group.host_resident
-            )
-        ),
+    candidates = [groups]
+    host_specs, _ = _partition_hisparse_specs(
+        {name: lc.spec for name, lc in sparse_layers.items()}
     )
+    host_page_bytes = sum(spec.page_size_bytes for spec in host_specs.values())
+    if host_page_bytes > block_bytes:
+        candidates.append(
+            _fill_hisparse_groups(
+                vllm_config, sparse_layers, regular_groups, host_page_bytes
+            )
+        )
+    if _pool_bytes_per_block(vllm_config, groups) != block_bytes:
+        other_groups = [
+            group
+            for group in groups
+            if group.role is not KVCacheGroupRole.HISPARSE_INDEXER
+        ]
+        candidates.append(
+            _fill_hisparse_groups(
+                vllm_config,
+                sparse_layers,
+                regular_groups,
+                _pool_bytes_per_block(vllm_config, other_groups),
+                spread_indexer_pages=True,
+            )
+        )
+    return min(candidates, key=lambda groups: _request_pool_bytes(vllm_config, groups))
 
 
 def get_hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int:
@@ -247,7 +278,13 @@ def _fill_hisparse_groups(
             if block_bytes % (pages * _INDEXER_PAGE_ALIGNMENT) == 0
         )
         indexer_page_bytes = page_stride * len(indexer_specs)
-    pages_per_block = max(block_bytes // indexer_page_bytes, 1)
+    # An indexer block holds whole host blocks.
+    (host_block_size,) = {spec.block_size for spec in host_specs.values()}
+    indexer_block_size = next(iter(indexer_specs.values())).block_size
+    pages_per_host_block = max(host_block_size // indexer_block_size, 1)
+    pages_per_block = pages_per_host_block * max(
+        block_bytes // (indexer_page_bytes * pages_per_host_block), 1
+    )
     indexer_group = KVCacheGroup.from_layers(
         {
             name: replace(
@@ -343,22 +380,30 @@ def create_hisparse_layout(
 ) -> HiSparseLayout:
     """Size the host pool for groups laid out by `get_hisparse_kv_cache_groups`."""
     (host_group,) = [group for group in groups if group.host_resident]
-    gqa_host_specs = [
+    from vllm.v1.core.kv_cache_planning import layer_tp_replicas
+
+    parallel = vllm_config.parallel_config
+    tp_size = parallel.tensor_parallel_size
+    sharded_host_specs = [
         spec
         for spec in host_group.kv_cache_specs.values()
         if not isinstance(spec, MLAAttentionSpec)
+        and layer_tp_replicas(spec, tp_size, parallel.decode_context_parallel_size)
+        < tp_size
     ]
-    shared_host_pool = not gqa_host_specs and use_shared_hisparse_host_pool(vllm_config)
+    shared_host_pool = not sharded_host_specs and use_shared_hisparse_host_pool(
+        vllm_config
+    )
     host_block_stride = get_hisparse_host_block_stride(
         host_group.page_size_bytes,
         use_shared_host_pool=shared_host_pool,
     )
     logical_block_bytes = host_block_stride
-    if gqa_host_specs:
+    if sharded_host_specs:
         total_num_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
         logical_block_bytes = sum(
             spec.num_states * total_num_kv_heads * spec.state_content_size_bytes
-            for spec in gqa_host_specs
+            for spec in sharded_host_specs
         )
     gpu_block_size = host_group.block_size
     # A vLLM-managed indexer offload tier holds the same tokens as the host
@@ -385,7 +430,6 @@ def create_hisparse_layout(
         indexer_chunk_bytes = round_up(
             indexer_group.page_size_bytes, SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
         )
-        parallel = vllm_config.parallel_config
         num_hosts = parallel.world_size // parallel.local_world_size
         indexer_replicated = get_device_runtime().capabilities.shared_region and (
             use_replicated_offload_layout(
@@ -398,7 +442,7 @@ def create_hisparse_layout(
             )
         )
         indexer_copies = num_hosts if indexer_replicated else parallel.world_size
-        if not gqa_host_specs:
+        if not sharded_host_specs:
             host_pool_copies = num_hosts if shared_host_pool else parallel.world_size
         logical_block_bytes += cdiv(
             indexer_chunk_bytes * gpu_block_size * indexer_copies,
