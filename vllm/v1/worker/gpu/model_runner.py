@@ -1084,6 +1084,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if (
             self.pcp_manager is not None
             and input_batch.pcp is not None
+            and input_batch.pcp.global_num_tokens is not None
             and hidden_states is not None
         ):
             hidden_states, aux_hidden_states, input_batch = (
