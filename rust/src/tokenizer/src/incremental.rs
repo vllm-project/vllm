@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::ops::Range;
+
 use crate::{Result, Tokenizer};
 
 mod attribution;
@@ -13,6 +15,15 @@ pub trait IncrementalDecoder: Send {
     /// Push one generated token and return how many new string bytes were
     /// added.
     fn push_token(&mut self, token_id: u32) -> Result<usize>;
+
+    /// Return the text that pushing `token_id` now would release, without
+    /// pushing it. A special token the output skips gives its spelling
+    /// instead, like Python's `convert_ids_list_to_tokens`.
+    ///
+    /// Every candidate at one position is previewed on the same history of
+    /// pushed tokens. May finish lazy prompt seeding, which never changes the
+    /// output.
+    fn preview_token(&mut self, token_id: u32) -> Result<String>;
 
     /// Consume any text which is currently ready.
     fn next_chunk(&mut self) -> Option<DecodedText>;
@@ -76,6 +87,14 @@ impl<'a, T: Tokenizer + ?Sized> DecodeStream<'a, T> {
 const SAFE_SUFFIX_MIN: usize = 4;
 const SAFE_SUFFIX_MAX: usize = 6;
 
+/// A UTF-8 character has at most 3 bytes before its last, and every token
+/// that decodes to text holds at least one byte.
+const MAX_PARTIAL_CHAR_TOKENS: usize = 3;
+
+/// The most U+FFFD an incomplete character decodes to: byte fallback gives one
+/// per byte, and a character has at most 3 bytes before its last.
+const MAX_PENDING_REPLACEMENTS: usize = 3;
+
 impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
     /// Decide whether `token_id` can be anchored at its own first byte inside
     /// `new_chunk`, separately from the older tokens still pending.
@@ -109,9 +128,11 @@ impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
             return Ok(None);
         }
         let own = self.tokenizer.decode(&[token_id], self.skip_special_tokens)?;
+        // Bytes of this token still pending are not in `new_chunk` yet.
+        let own = &own[..determined_len(&own)];
         let independent = !own.is_empty()
             && new_chunk.len() == pending_chunk.len() + own.len()
-            && new_chunk.ends_with(&own);
+            && new_chunk.ends_with(own);
         Ok(independent.then_some(pending_chunk.len()))
     }
 
@@ -139,11 +160,39 @@ impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
         }
     }
 
+    /// Seed the prefix from the prompt context before the first generated
+    /// token is pushed or previewed.
+    fn ensure_seeded(&mut self) -> Result<()> {
+        if !self.prefix_seeded && !self.ids.is_empty() {
+            self.seed_prefix()?;
+            self.prefix_seeded = true;
+        }
+        Ok(())
+    }
+
+    /// Return the range of `string`, the decode of `self.ids` with one more
+    /// token, that the token releases: the determined text past the prefix,
+    /// or `None` when there is none yet.
+    fn release_range(&self, string: &str) -> Option<Range<usize>> {
+        let prefix_len = self.prefix.len();
+        // Byte fallback decodes a whole byte run as U+FFFD until it is valid,
+        // which also replaces released text; nothing is determined then.
+        let end = if string.starts_with(&self.prefix) {
+            determined_len(string)
+        } else {
+            string.trim_end_matches('\u{FFFD}').len()
+        };
+        // Ensure we split at a utf-8 char boundary.
+        (end > prefix_len).then(|| string.floor_char_boundary(prefix_len)..end)
+    }
+
     /// Seed `self.prefix` from the shortest trailing prompt suffix whose
-    /// filtered context is still long enough and whose decoded text has no
-    /// U+FFFD. A clean decode means the suffix starts and ends at valid
-    /// UTF-8/token boundaries, so priming from it is equivalent to priming from
-    /// the full prompt.
+    /// filtered context is still long enough and whose decoded text is
+    /// non-empty and has no U+FFFD. A clean decode means the suffix starts and
+    /// ends at valid UTF-8/token boundaries, so priming from it is equivalent to
+    /// priming from the full prompt. An empty decode (only skipped special
+    /// tokens) says nothing about the text before it, which may end partway
+    /// through a character.
     fn seed_prefix(&mut self) -> Result<()> {
         let prompt_len = self.ids.len();
         if prompt_len > SAFE_SUFFIX_MIN {
@@ -151,7 +200,10 @@ impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
             for suffix_len in SAFE_SUFFIX_MIN..=max_try {
                 let start = prompt_len - suffix_len;
                 let (decoded, context_ids) = self.decode_prompt_context(&self.ids[start..])?;
-                if !decoded.contains('\u{FFFD}') && context_ids.len() >= SAFE_SUFFIX_MIN {
+                if !decoded.is_empty()
+                    && !decoded.contains('\u{FFFD}')
+                    && context_ids.len() >= SAFE_SUFFIX_MIN
+                {
                     self.prefix = decoded;
                     self.ids = context_ids;
                     self.prefix_index = self.ids.len();
@@ -161,25 +213,70 @@ impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
         }
         let (decoded, context_ids) = self.decode_prompt_context(&self.ids)?;
         self.ids = context_ids;
+        self.prefix_index = self.ids.len();
         if !decoded.ends_with('\u{FFFD}') {
             self.prefix = decoded;
-            self.prefix_index = self.ids.len();
+            return Ok(());
         }
+        // The prompt ends partway through a character. Keep that character's
+        // tokens in the context so it decodes whole once completed (byte
+        // fallback decodes a byte run only as a whole), and keep the prompt
+        // text before it out of the output. A byte-level BPE token can hold
+        // text and partial bytes together, so trimming may give the longer
+        // prefix. Without a clean boundary within reach (a literal U+FFFD
+        // right before the partial character looks the same), the whole
+        // prompt stays in the context so no byte of the character is lost.
+        let mut prefix = decoded.trim_end_matches('\u{FFFD}').to_owned();
+        self.prefix_index = 0;
+        let mut end = self.ids.len();
+        let mut steps = 0;
+        while end > 0 && steps < MAX_PARTIAL_CHAR_TOKENS {
+            end -= 1;
+            // Skipped special tokens and ids the tokenizer cannot map decode
+            // to nothing, so they hold no byte of the character.
+            let id = self.ids[end];
+            if (self.skip_special_tokens && self.tokenizer.is_special_id(id))
+                || self.tokenizer.id_to_token(id).is_none()
+            {
+                continue;
+            }
+            steps += 1;
+            let text = self.tokenizer.decode(&self.ids[..end], self.skip_special_tokens)?;
+            if !text.ends_with('\u{FFFD}') {
+                self.prefix_index = end;
+                if text.len() > prefix.len() {
+                    prefix = text;
+                }
+                break;
+            }
+        }
+        self.prefix = prefix;
         Ok(())
     }
 }
 
+/// Length of the text in `string` that later tokens cannot change: all but the
+/// trailing U+FFFD an incomplete character may have decoded to. Any U+FFFD
+/// before those is final, so a run of them never holds text back for long.
+fn determined_len(string: &str) -> usize {
+    let mut end = string.len();
+    for _ in 0..MAX_PENDING_REPLACEMENTS {
+        match string[..end].strip_suffix('\u{FFFD}') {
+            Some(rest) => end = rest.len(),
+            None => break,
+        }
+    }
+    end
+}
+
 impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
     fn push_token(&mut self, token_id: u32) -> Result<usize> {
-        if !self.prefix_seeded && !self.ids.is_empty() {
-            self.seed_prefix()?;
-            self.prefix_seeded = true;
-        }
+        self.ensure_seeded()?;
 
         self.ids.push(token_id);
         let string = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
-        let prefix_len = self.prefix.len();
-        let produced_text = string.len() > prefix_len && !string.ends_with('\u{FFFD}');
+        let release = self.release_range(&string);
+        let produced_text = release.is_some();
 
         // Skipped undefined IDs leave the decoded text unchanged. Check only
         // non-emitting steps to avoid id_to_token's lookup and String allocation
@@ -197,8 +294,8 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
             return Ok(0);
         }
 
-        // Ensure we split at a utf-8 char boundary.
-        let new_chunk = &string[string.floor_char_boundary(prefix_len)..];
+        let release = release.expect("text was produced");
+        let new_chunk = &string[release.clone()];
         // Text is released, so the pending group resolves in this push either
         // way; never carry its joint decode into a later push.
         let pending = self.pending_string.take();
@@ -222,10 +319,44 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
                 self.decoded.append_visible_text(new_chunk);
             }
         }
-        self.ids.drain(..self.prefix_index);
-        self.prefix = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
-        self.prefix_index = self.ids.len();
-        Ok(new_chunk.len())
+        let new_bytes = new_chunk.len();
+        if release.end == string.len() {
+            self.ids.drain(..self.prefix_index);
+            self.prefix = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+            self.prefix_index = self.ids.len();
+        } else {
+            // This token completed characters and also started one. Only its
+            // own bytes can hold the start, so the window restarts from it when
+            // its decode ends in the same incomplete text; otherwise keep the
+            // window. Either way a run of such tokens releases each character.
+            let pending = &string[release.end..];
+            let own = self.tokenizer.decode(&[token_id], self.skip_special_tokens)?;
+            if own.ends_with(pending) {
+                self.ids.drain(..self.ids.len() - 1);
+                self.prefix_index = 0;
+                self.prefix = own[..own.len() - pending.len()].to_owned();
+                self.pending_string = Some(own);
+            } else {
+                self.prefix = string[..release.end].to_owned();
+                self.pending_string = Some(string);
+            }
+        }
+        Ok(new_bytes)
+    }
+
+    fn preview_token(&mut self, token_id: u32) -> Result<String> {
+        if self.skip_special_tokens && self.tokenizer.is_special_id(token_id) {
+            return self.tokenizer.decode(&[token_id], false);
+        }
+        self.ensure_seeded()?;
+
+        self.ids.push(token_id);
+        let string = self.tokenizer.decode(&self.ids, self.skip_special_tokens);
+        self.ids.pop();
+        let string = string?;
+        Ok(self
+            .release_range(&string)
+            .map_or_else(String::new, |range| string[range].to_owned()))
     }
 
     fn next_chunk(&mut self) -> Option<DecodedText> {
@@ -239,9 +370,9 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
         &mut self,
         truncate_output_to: Option<usize>,
     ) -> Result<(Option<DecodedText>, DecodedText)> {
-        // If the prefix was never seeded (no push_token was called), `ids`
-        // holds only prompt context — decoding it would re-emit prompt text.
-        if self.prefix_seeded && !self.ids.is_empty() {
+        // Only pushed tokens leave text pending. Without them `ids` holds only
+        // prompt context, and decoding it would re-emit prompt text.
+        if self.pending_string.is_some() {
             let string = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
             let prefix_len = self.prefix.len();
             // Ensure we split at a utf-8 char boundary.
@@ -269,6 +400,8 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use crate::AddedTokens;
     use crate::test_utils::TestTokenizer;
@@ -352,6 +485,140 @@ mod tests {
         assert!(last_chunk.is_some());
     }
 
+    /// Backend whose tokens are byte pieces, as in byte-level BPE, where one
+    /// token can finish a character and start the next: ធ is E1 9E 92. Records
+    /// the longest sequence it was asked to decode.
+    #[derive(Debug, Default)]
+    struct BytePieceBackend {
+        longest_decode: AtomicUsize,
+    }
+
+    impl Tokenizer for BytePieceBackend {
+        fn encode_with(
+            &self,
+            _text: &str,
+            _add_special_tokens: bool,
+            _added_tokens: AddedTokens,
+        ) -> Result<Vec<u32>> {
+            unreachable!()
+        }
+
+        fn decode(&self, token_ids: &[u32], _skip_special_tokens: bool) -> Result<String> {
+            self.longest_decode.fetch_max(token_ids.len(), Ordering::Relaxed);
+            let bytes: Vec<u8> = token_ids
+                .iter()
+                .flat_map(|id| match id {
+                    1 => &b"\xe1\x9e"[..],
+                    2 => b"\x92\xe1\x9e",
+                    3 => b"\x92",
+                    4 => "\u{FFFD}".as_bytes(),
+                    5 => b"!",
+                    _ => unreachable!("unexpected token id: {id}"),
+                })
+                .copied()
+                .collect();
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
+
+        fn token_to_id(&self, _token: &str) -> Option<u32> {
+            unreachable!()
+        }
+
+        fn id_to_token(&self, id: u32) -> Option<String> {
+            Some(id.to_string())
+        }
+    }
+
+    #[test]
+    fn releases_each_character_a_straddling_token_completes() {
+        let backend = BytePieceBackend::default();
+        let mut decoder = backend.create_decode_stream(&[], false, 0);
+
+        let new_bytes = [1, 2, 2, 3].map(|id| decoder.push_token(id).unwrap());
+        assert_eq!(new_bytes, [0, 3, 3, 3]);
+        let (_, full) = decoder.flush(None).unwrap();
+        assert_eq!(full.text, "ធធធ");
+        // Each token is anchored at the character holding its first byte.
+        let anchors = full.attributions.iter().map(|attribution| attribution.anchor);
+        assert_eq!(
+            anchors.collect::<Vec<_>>(),
+            [0, 0, 3, 6].map(|byte_offset| TokenAnchor::Visible { byte_offset })
+        );
+    }
+
+    /// A run of tokens that each finish one character and start the next has
+    /// no clean boundary, yet the decoded window stays short.
+    #[test]
+    fn straddling_run_keeps_decode_window_short() {
+        let backend = BytePieceBackend::default();
+        let mut decoder = backend.create_decode_stream(&[], false, 0);
+
+        decoder.push_token(1).unwrap();
+        for _ in 0..100 {
+            decoder.preview_token(2).unwrap();
+            assert_eq!(decoder.push_token(2).unwrap(), "ធ".len());
+        }
+        assert!(backend.longest_decode.load(Ordering::Relaxed) <= 3);
+    }
+
+    /// U+FFFD that no later token can change are released as they come, so a
+    /// long run of them never makes a preview carry the whole run.
+    #[test]
+    fn replacement_run_is_released_as_it_grows() {
+        let backend = BytePieceBackend::default();
+        let mut decoder = backend.create_decode_stream(&[], false, 0);
+
+        for i in 0..100 {
+            assert!(decoder.preview_token(5).unwrap().len() <= "\u{FFFD}\u{FFFD}\u{FFFD}!".len());
+            let new_bytes = decoder.push_token(4).unwrap();
+            assert_eq!(new_bytes, if i < 3 { 0 } else { "\u{FFFD}".len() });
+        }
+        assert_eq!(decoder.flush(None).unwrap().1.text, "\u{FFFD}".repeat(100));
+    }
+
+    /// Byte fallback: ids are bytes, and a byte run decodes as one U+FFFD per
+    /// byte unless the whole run is valid UTF-8.
+    #[derive(Debug)]
+    struct ByteFallbackBackend;
+
+    impl Tokenizer for ByteFallbackBackend {
+        fn encode_with(
+            &self,
+            _text: &str,
+            _add_special_tokens: bool,
+            _added_tokens: AddedTokens,
+        ) -> Result<Vec<u32>> {
+            unreachable!()
+        }
+
+        fn decode(&self, token_ids: &[u32], _skip_special_tokens: bool) -> Result<String> {
+            let bytes: Vec<u8> = token_ids.iter().map(|&id| id as u8).collect();
+            Ok(String::from_utf8(bytes).unwrap_or_else(|_| "\u{FFFD}".repeat(token_ids.len())))
+        }
+
+        fn token_to_id(&self, _token: &str) -> Option<u32> {
+            unreachable!()
+        }
+
+        fn id_to_token(&self, id: u32) -> Option<String> {
+            Some(id.to_string())
+        }
+    }
+
+    /// An incomplete character turns the released one before it back into
+    /// U+FFFD too; none of those is released.
+    #[test]
+    fn byte_fallback_run_releases_only_complete_characters() {
+        let backend = ByteFallbackBackend;
+        let mut decoder = backend.create_decode_stream(&[], false, 0);
+
+        // 鑫 = E9 91 AB, twice.
+        let new_bytes =
+            [0xe9, 0x91, 0xab, 0xe9, 0x91, 0xab].map(|id| decoder.push_token(id).unwrap());
+        assert_eq!(new_bytes, [0, 0, 3, 0, 0, 3]);
+        assert_eq!(decoder.flush(None).unwrap().1.text, "鑫鑫");
+    }
+
     /// Backend where token 0 is a special token.
     #[derive(Debug)]
     struct SpecialTokenBackend;
@@ -414,6 +681,19 @@ mod tests {
         let added = decoder.push_token(b'!' as u32).unwrap();
         assert_eq!(added, 1);
         assert_eq!(decoder.output(), "!");
+    }
+
+    #[test]
+    fn completes_character_started_in_prompt_without_releasing_prompt_text() {
+        // Qwen3 splits "A鈀!" as [32, 165 | 230, 222, 0] at this prompt
+        // boundary. The first generated byte still leaves 鈀 (E9 88 80) incomplete.
+        let mut decoder = Utf8Backend.create_decode_stream(&[b'A' as u32, 0xe9], true, 0);
+        assert_eq!(decoder.push_token(0x88).unwrap(), 0);
+        assert!(decoder.next_chunk().is_none());
+        decoder.push_token(0x80).unwrap();
+        assert_eq!(decoder.next_chunk().unwrap().text, "鈀");
+        decoder.push_token(b'!' as u32).unwrap();
+        assert_eq!(decoder.flush(None).unwrap().1.text, "鈀!");
     }
 
     #[test]
@@ -615,10 +895,16 @@ mod tests {
     fn flush_without_push_token_does_not_leak_undecodable_prompt_tail() {
         let backend = Utf8Backend;
         let prompt = vec![0xe4, 0xbd];
-        let mut decoder = backend.create_decode_stream(&prompt, false, 0);
+        // A preview seeds the prefix from the prompt but pushes nothing.
+        for preview in [false, true] {
+            let mut decoder = backend.create_decode_stream(&prompt, false, 0);
+            if preview {
+                decoder.preview_token(b'!' as u32).unwrap();
+            }
 
-        let (last_chunk, full) = decoder.flush(None).unwrap();
-        assert_eq!(last_chunk, None);
-        assert_eq!(full.text, "");
+            let (last_chunk, full) = decoder.flush(None).unwrap();
+            assert_eq!(last_chunk, None, "preview={preview}");
+            assert_eq!(full.text, "", "preview={preview}");
+        }
     }
 }
