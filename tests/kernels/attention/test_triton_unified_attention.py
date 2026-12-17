@@ -230,7 +230,8 @@ def test_window_aware_segments_gate(
         # SM100's tuned large-head prefill launch (BLOCK_M 32, 8 warps).
         ((10, 0), 9, {}, {"num_stages": 2, "num_warps": 8}),
         # The 168-register cap is for BLOCK_M 16 at head size 256 only.
-        ((9, 0), 1, {"head_size": 512}, {}),
+        # SM90 head size 512 3D decode uses its tuned 2-stage, 4-warp launch.
+        ((9, 0), 1, {"head_size": 512}, {"num_stages": 2, "num_warps": 4}),
         ((9, 0), 1, {"num_query_heads": 32}, {}),
         ((9, 0), 1, {"head_size": 128}, {}),
         ((9, 0), 1, {"window_size": (-1, -1)}, {}),
