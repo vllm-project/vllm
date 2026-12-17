@@ -31,6 +31,7 @@ from vllm.models.deepseek_v41.amd import (
 from vllm.models.deepseek_v41.amd.akr_routes import ROUTES
 from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
 from vllm.platforms import current_platform
+from vllm.triton_utils import triton
 
 # the GPU module fixture owns the distributed state for all its tests
 pytestmark = pytest.mark.skip_global_cleanup
@@ -420,6 +421,7 @@ def moe(vllm_config):
         renormalize=True,
         routed_scaling_factor=1.5,
         image_sentinel_lo=0,
+        experts=types.SimpleNamespace(router_eplb_args=lambda: None),
     )
     module.akr_router = akr_moe._router(module)
     assert module.akr_router is not None and not isinstance(module.akr_router, str)
@@ -455,7 +457,8 @@ def test_router_matches_stock(moe, m):
         assert out is None
         return
     assert out is not None
-    weights, ids = out
+    weights, ids, placed = out
+    assert not placed
     ref_weights, ref_ids = _stock_router(moe, x)
     # the 6th and 7th scores may tie within the GEMMs' fp32 rounding
     same = (ids.sort(dim=1).values == ref_ids.sort(dim=1).values).all(dim=1)
@@ -463,6 +466,48 @@ def test_router_matches_stock(moe, m):
     exact = (ids == ref_ids).all(dim=1)
     torch.testing.assert_close(weights[exact], ref_weights[exact], rtol=1e-4, atol=1e-5)
     _check_replay(lambda: akr_moe.router_topk(moe, x), x.normal_)
+
+
+@pytest.mark.parametrize("record", [True, False])
+def test_router_places_eplb_routes(moe, monkeypatch, record):
+    """EPLB placement in the router: the physical slots and load counts of
+    MegaMoE's own placement kernel run on the router's logical ids."""
+    from vllm.distributed.eplb.eplb_state import compute_logical_maps
+    from vllm.models.deepseek_v4.amd.mega_moe import _eplb_place_experts_kernel
+
+    m, num_logical, num_physical = 132, 384, 392
+    gen = torch.Generator().manual_seed(3)
+    phys2log = torch.cat(
+        [torch.arange(num_logical), torch.randperm(num_logical, generator=gen)[:8]]
+    )[torch.randperm(num_physical, generator=gen)]
+    mapping, replicas = (t[0].cuda() for t in compute_logical_maps(phys2log[None], 384))
+    load = torch.zeros(num_physical, dtype=torch.int32, device="cuda")
+    should_record = torch.tensor(record, device="cuda")
+    unpadded = torch.tensor(m - 4, dtype=torch.int32, device="cuda")
+    tables = (mapping, replicas, load, should_record, unpadded)
+    x = torch.randn(m, H, device="cuda", dtype=torch.bfloat16)
+    out = akr_moe.router_topk(moe, x)
+    assert out is not None
+    weights, logical_ids, placed = out
+    assert not placed
+
+    ref_ids = torch.empty_like(logical_ids)
+    _eplb_place_experts_kernel[(triton.cdiv(m, 64),)](
+        logical_ids, weights, ref_ids, weights, m, mapping, replicas, num_logical,
+        mapping.stride(0), load, num_physical, should_record, unpadded, 0,
+        TOPK=6, TOPK_P2=8, ROUTED_PER_RANK=49, FUSE_SHARED=0, BLOCK_M=64,
+    )  # fmt: skip
+    ref_load = load.clone()
+    load.zero_()
+
+    monkeypatch.setattr(moe.experts, "router_eplb_args", lambda: tables)
+    out = akr_moe.router_topk(moe, x)
+    assert out is not None
+    eplb_weights, ids, placed = out
+    assert placed
+    torch.testing.assert_close(eplb_weights, weights, rtol=0, atol=0)
+    torch.testing.assert_close(ids, ref_ids, rtol=0, atol=0)
+    torch.testing.assert_close(load, ref_load, rtol=0, atol=0)
 
 
 @pytest.fixture(scope="module")
