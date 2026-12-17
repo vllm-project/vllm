@@ -1770,15 +1770,9 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
             if supports_aux_spec:
                 supported_methods.update({"dflash", "dspark"})
             if spec_config.method not in supported_methods:
-                if supports_aux_spec:
-                    raise NotImplementedError(
-                        "Qwen4Exp speculative decoding supports only DSpark, "
-                        "DFlash, its native MTP checkpoint, and linear n-gram "
-                        "proposers"
-                    )
                 raise NotImplementedError(
-                    "Qwen4Exp speculative decoding supports only its native MTP "
-                    "checkpoint and linear n-gram proposers on this platform"
+                    "Qwen4Exp supports only the following speculative decoding "
+                    f"methods on this platform: {sorted(supported_methods)}"
                 )
         if current_platform.is_cpu():
             from vllm.models.qwen4_exp.cpu.runtime import verify_cpu_config

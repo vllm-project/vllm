@@ -1451,14 +1451,9 @@ class SpeculativeConfig:
         reach the draft config — otherwise a draft belonging to a large
         target is instantiated at full size even when the target is shrunk.
 
-        Dict overrides are mostly target-specific key patches, but
-        rope-relevant keys (`rope_parameters` / `rope_theta`, including nested
-        `text_config`) and draft auxiliary-state selection (`aux_hidden_state`)
-        must reach the draft — otherwise a YaRN-style target override leaves
-        the draft on native rope (#58080) or `--hf-overrides` cannot override
-        a checkpoint's auxiliary state source. `max_position_embeddings`
-        stays target-only so the draft max-model-len clamp keeps holding
-        (#63909).
+        Dict overrides are target-specific by default. Only keys in
+        `_DRAFT_HF_OVERRIDE_KEYS` are forwarded to the draft, including those
+        nested under supported HF config wrappers.
 
         The composed override must stay picklable: the draft `ModelConfig`
         is sent to spawned engine-core processes, so a local closure would

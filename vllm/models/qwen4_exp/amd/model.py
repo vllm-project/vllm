@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen4Exp model."""
 
-from bisect import bisect_left
 from collections.abc import Iterable
 from itertools import islice
 
@@ -83,7 +82,10 @@ from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from ..common.hyperconnection import is_hc_sequence_parallel_enabled
+from ..common.hyperconnection import (
+    is_hc_sequence_parallel_enabled,
+    resolve_aux_hidden_state_source,
+)
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .ple_layer import Qwen4ExpPLELayer
@@ -408,7 +410,7 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
 
 class Qwen4ExpModel(EagleModelMixin, nn.Module):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
-    supports_aux_hidden_states_over_pp = True
+    supports_aux_hidden_states_over_pp = False
     _aux_hidden_state_source: str = "hc_mean"
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -475,9 +477,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             self.hyper_connection_mixer = None
 
         spec_config = vllm_config.speculative_config
-        self._aux_hidden_state_source = self._resolve_aux_hidden_state_source(
-            spec_config
-        )
+        self._aux_hidden_state_source = resolve_aux_hidden_state_source(spec_config)
         # MTP HC multi-stream outputs: when speculative method=="mtp" and the
         # model uses HC with hc_count>1, retain the pre-final-mixer multi-stream
         # hidden state [T, hc_count*H] so the MTP drafter can feed a real
@@ -545,62 +545,6 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
-    @staticmethod
-    def _resolve_aux_hidden_state_source(spec_config: object | None) -> str:
-        draft_model_config = getattr(spec_config, "draft_model_config", None)
-        draft_hf_cfg = getattr(draft_model_config, "hf_config", None)
-        aux_source = getattr(draft_hf_cfg, "aux_hidden_state", None)
-        if aux_source is None or aux_source == "":
-            draft_architectures = set(
-                getattr(draft_model_config, "architectures", ()) or ()
-            )
-            draft_architectures.update(getattr(draft_hf_cfg, "architectures", ()) or ())
-            aux_source = (
-                "block_input"
-                if "DFlash2DraftModel" in draft_architectures
-                else "hc_mean"
-            )
-        if aux_source not in ("hc_mean", "block_input"):
-            raise ValueError(
-                f"Unsupported Qwen4Exp aux_hidden_state source: {aux_source!r}. "
-                "Expected 'hc_mean' or 'block_input'."
-            )
-        return str(aux_source)
-
-    def _cache_aux_pp_layout(self) -> None:
-        if self._aux_hidden_state_source != "block_input":
-            super()._cache_aux_pp_layout()
-            return
-        from vllm.distributed.parallel_state import model_parallel_is_initialized
-
-        if not model_parallel_is_initialized():
-            return
-        pp = get_pp_group()
-        if pp.world_size < 2 or pp.is_first_rank:
-            return
-        self._aux_slot_base_cached = bisect_left(
-            self.aux_hidden_state_layers, self.start_layer
-        )
-        self._aux_first_local_layer = self.start_layer
-
-    def aux_hidden_state_slot_keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        if self._aux_hidden_state_source != "block_input":
-            return super().aux_hidden_state_slot_keys()
-        pp = get_pp_group()
-        if pp.world_size < 2:
-            return (), ()
-        base = self._aux_slot_base_cached
-        end = (
-            base
-            if pp.is_last_rank
-            else bisect_left(self.aux_hidden_state_layers, self.end_layer)
-        )
-        key = self.AUX_HIDDEN_STATE_KEY
-        return (
-            tuple(f"{key}{i}" for i in range(base)),
-            tuple(f"{key}{i}" for i in range(base, end)),
-        )
-
     def _reduce_hc_aux_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return hidden_states.unflatten(
             -1, (self.config.hc_count, self.config.hidden_size)
@@ -635,24 +579,18 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
 
         full_num_tokens = positions.shape[-1]
+        use_hc_mix = self._aux_hidden_state_source == "hc_mix"
         aux_hidden_states: list[torch.Tensor] = []
-        if get_pp_group().is_first_rank and 0 in self.aux_hidden_state_layers:
-            # Layer 0 captures the HC mean of the embeddings even in
-            # block_input mode.
+        if not use_hc_mix and 0 in self.aux_hidden_state_layers:
             aux_hidden_states.append(self._reduce_hc_aux_hidden(hidden_states))
         block_output = None
         injection = None
         last_layer = None
-        use_block_input_aux = self._aux_hidden_state_source == "block_input"
         for layer_idx, layer in islice(
             enumerate(self.layers), self.start_layer, self.end_layer
         ):
             last_layer = layer
-            capture_here = (
-                use_block_input_aux
-                and layer_idx > 0
-                and layer_idx in self.aux_hidden_state_layers
-            )
+            capture_here = use_hc_mix and layer_idx in self.aux_hidden_state_layers
             layer_out = layer(
                 hidden_states=hidden_states,
                 prev_block_output=block_output,
@@ -693,10 +631,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 block_output = None
                 injection = None
                 hidden_states = hidden_states + deepstack_embed
-            if (
-                not use_block_input_aux
-                and (layer_idx + 1) in self.aux_hidden_state_layers
-            ):
+            if not use_hc_mix and (layer_idx + 1) in self.aux_hidden_state_layers:
                 if block_output is not None and injection is not None:
                     hidden_states = layer.mlp_hyper_connection.combine(
                         hidden_states, block_output, injection
@@ -712,18 +647,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 hidden_states = last_layer.mlp_hyper_connection.combine(
                     hidden_states, block_output, injection
                 )
-            if self.use_hc_sequence_parallel and aux_hidden_states:
-                hidden_size = self.config.hidden_size
-                packed_aux = sp_all_gather(torch.cat(aux_hidden_states, dim=-1))[
-                    :full_num_tokens
-                ]
-                aux_hidden_states = list(packed_aux.split(hidden_size, dim=-1))
-            return IntermediateTensors(
-                {
-                    "hidden_states": hidden_states,
-                    **self.pack_local_aux_hidden_states(aux_hidden_states),
-                }
-            )
+            return IntermediateTensors({"hidden_states": hidden_states})
 
         # The final mixer consumes the last pending combine and returns both
         # the sampled single stream and the materialized multi-stream state.
@@ -735,10 +659,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             )
         else:
             multi_hidden, sample_hidden_states, _ = final_mixer.mix(hidden_states)
-        if (
-            use_block_input_aux
-            and self.config.num_hidden_layers in self.aux_hidden_state_layers
-        ):
+        if use_hc_mix and self.config.num_hidden_layers in self.aux_hidden_state_layers:
             aux_hidden_states.append(sample_hidden_states)
         if self.use_hc_sequence_parallel:
             hidden_size = self.config.hidden_size
