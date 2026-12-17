@@ -222,6 +222,7 @@ def test_cpu_int4_moe_kernel(M, N, K, E, topk, group_size, seed, activation_dtyp
         rtol=INT4_W4A8_RTOL,
     )
 
+
 @pytest.mark.parametrize("M", NUM_TOKENS)
 @pytest.mark.parametrize("activation_dtype", ACTIVATION_DTYPES)
 @pytest.mark.parametrize(
@@ -279,6 +280,7 @@ def test_cpu_int4_moe_combine(
     torch.testing.assert_close(
         out.float(), ref_out, atol=0.05 * ref_out.abs().max().item(), rtol=0
     )
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
