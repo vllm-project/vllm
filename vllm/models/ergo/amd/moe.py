@@ -59,6 +59,7 @@ from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
+from .ops import gate_router
 from .ops.moe import (
     ROUTES,
     AkrExperts,
@@ -484,6 +485,10 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self.overlap_shared = self.akr_experts is not None and ROUTES.on(
             "shared_overlap"
         )
+        if self.akr_experts is not None:
+            gate_router.warm_up(
+                self.gate.weight, self.router_bias, self.routed_scaling_factor
+            )
 
     @property
     def _expert_slot_map(self) -> torch.Tensor | None:
@@ -549,6 +554,14 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if r is not None:
             # amd_kernels route `moe_router` (moe.expert_routing)
             return r.codes, r.scales, r.topk_weights, r.topk_ids
+        if gate_router.serves(x, self.gate.weight):
+            topk_weights, topk_ids = gate_router.gate_router(
+                x, self.gate.weight, self.router_bias, self.routed_scaling_factor
+            )
+            is_padding = get_moe_padding_mask(x.shape[0])
+            if is_padding is not None:
+                topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
+            return x, None, topk_weights, topk_ids
         router_logits, _ = self.gate(x)
         router = self.experts.router
         topk_weights, topk_ids = router.select_experts(
