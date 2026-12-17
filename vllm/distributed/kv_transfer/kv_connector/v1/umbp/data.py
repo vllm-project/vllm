@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
 )
+from vllm.distributed.utils import get_pp_indices
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -150,6 +151,9 @@ class RankTopology:
     pcp_size: int = 1
     dcp_rank: int = 0
     dcp_size: int = 1
+    # With PP, the pipeline stages holding one KV cache group's layers; None
+    # means every stage. A group absent from a stage has no object there.
+    pp_ranks: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         for name in ("tp_size", "pp_size", "pcp_size", "dcp_size"):
@@ -163,6 +167,13 @@ class RankTopology:
         ):
             if rank < 0 or rank >= size:
                 raise ValueError(f"{name}={rank} is outside [0, {size})")
+        if self.pp_ranks is not None and (
+            not self.pp_ranks
+            or any(rank < 0 or rank >= self.pp_size for rank in self.pp_ranks)
+        ):
+            raise ValueError(
+                f"pp_ranks={self.pp_ranks} is not within [0, {self.pp_size})"
+            )
 
     @classmethod
     def from_vllm_config(cls, vllm_config: Any) -> RankTopology:
@@ -198,6 +209,12 @@ class RankTopology:
         return len(self.all_namespaces())
 
     def all_namespaces(self) -> tuple[tuple[int, int, int, int], ...]:
+        if self.pp_ranks is not None:
+            return tuple(
+                namespace
+                for namespace in replace(self, pp_ranks=None).all_namespaces()
+                if namespace[3] in self.pp_ranks
+            )
         if self.dcp_size > 1:
             if self.tp_size % self.dcp_size:
                 raise ValueError("dcp_size must divide tp_size")
@@ -321,6 +338,24 @@ class UMBPNamespace:
             # out of the namespace that UMBP-only engines restore as canonical
             # KV. Added only when set, so UMBP-only namespaces are unchanged.
             fields["foreign_kv"] = True
+        if parallel_config.pipeline_parallel_size > 1:
+            # Each stage sees only its own layers, but the stages must agree on
+            # one namespace; keys carry the stage and group. Fingerprint what
+            # every stage shares instead of the layers.
+            cache_config = vllm_config.cache_config
+            pp_size = parallel_config.pipeline_parallel_size
+            num_layers = model_config.get_total_num_hidden_layers()
+            fields["groups"] = {
+                "cache_dtype": str(getattr(cache_config, "cache_dtype", None)),
+                "mamba_ssm_cache_dtype": str(
+                    getattr(cache_config, "mamba_ssm_cache_dtype", None)
+                ),
+                "num_groups": len(kv_cache_config.kv_cache_groups),
+                # Stage keys name a stage, not its layers.
+                "pp_layers": [
+                    get_pp_indices(num_layers, rank, pp_size) for rank in range(pp_size)
+                ],
+            }
         payload = json.dumps(
             fields, sort_keys=True, separators=(",", ":"), default=str
         ).encode()
@@ -333,6 +368,9 @@ class UMBPHandshakeMetadata(KVConnectorHandshakeMetadata):
 
     namespace: str
     replicated_groups: tuple[int, ...] = ()
+    # The reporting worker's pipeline stage and the KV cache groups it holds.
+    pp_rank: int = 0
+    group_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

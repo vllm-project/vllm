@@ -121,10 +121,6 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         runtime_config = UMBPRuntimeConfig.from_vllm(
             vllm_config
         ).resolve_for_rank_count(topology.rank_count)
-        if topology.pp_size > 1:
-            raise NotImplementedError(
-                f"{runtime_config.mode} UMBP does not support pipeline parallelism"
-            )
         # A restored prefix skips the draft model's prefill too, so its KV must
         # come from the pool along with the target's.
         cacheable = set(kv_cache_config.prefix_cacheable_group_ids)
@@ -208,7 +204,10 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_worker is None or self._namespace is None:
             return None
         return UMBPHandshakeMetadata(
-            self._namespace.value, tuple(sorted(self._replicated_groups))
+            self._namespace.value,
+            tuple(sorted(self._replicated_groups)),
+            pp_rank=self._topology.pp_rank,
+            group_ids=self.connector_worker.local_group_ids or (),
         )
 
     def set_xfer_handshake_metadata(
@@ -223,13 +222,17 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         ]
         # Only workers see per-layer specs, so the scheduler adopts their
         # replicated groups even when the namespace is configured.
-        replicated = {report.replicated_groups for report in reports}
-        if len(replicated) > 1:
-            raise ValueError(
-                "UMBP workers must report the same replicated groups, got "
-                f"{sorted(replicated)}"
-            )
-        self._replicated_groups = frozenset(replicated.pop() if replicated else ())
+        if self._topology.pp_size > 1:
+            self._replicated_groups = _replicated_across_stages(reports)
+            self._bind_group_stages(reports)
+        else:
+            replicated = {report.replicated_groups for report in reports}
+            if len(replicated) > 1:
+                raise ValueError(
+                    "UMBP workers must report the same replicated groups, got "
+                    f"{sorted(replicated)}"
+                )
+            self._replicated_groups = frozenset(replicated.pop() if replicated else ())
         if self._namespace is not None:
             if self.connector_scheduler.codec is not None:
                 self.connector_scheduler.codec = self._codec(self._namespace)
@@ -243,6 +246,18 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 f"{sorted(namespaces)}"
             )
         self._bind_scheduler_namespace(UMBPNamespace(namespaces.pop()))
+
+    def _bind_group_stages(self, reports: list[UMBPHandshakeMetadata]) -> None:
+        """A group's object exists only on the stages that hold its layers
+        (e.g. a drafter on the last stage)."""
+        stages: dict[int, set[int]] = {}
+        for report in reports:
+            for group_id in report.group_ids:
+                stages.setdefault(group_id, set()).add(report.pp_rank)
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.bind_group_stages(
+            {group_id: tuple(sorted(ranks)) for group_id, ranks in stages.items()}
+        )
 
     def get_known_num_matched_tokens(self, request: Request) -> int | None:
         if self.connector_scheduler is None:
@@ -261,6 +276,12 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def on_load_failure(self, request_ids: set[str]) -> None:
         if self.connector_scheduler is not None:
             self.connector_scheduler.on_load_failure(request_ids)
+
+    def set_xfer_handshake_metadata_pp_aware(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        # Each report names its own pipeline stage.
+        self.set_xfer_handshake_metadata(dict(enumerate(metadata.values())))
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
@@ -478,3 +499,24 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_scheduler.close()
         if self.connector_worker is not None:
             self.connector_worker.close()
+
+
+def _replicated_across_stages(
+    reports: list[UMBPHandshakeMetadata],
+) -> frozenset[int]:
+    """Replicated groups under PP: the workers holding a group must agree."""
+    replicated: set[int] = set()
+    for group_id in {g for report in reports for g in report.group_ids}:
+        flags = {
+            group_id in report.replicated_groups
+            for report in reports
+            if group_id in report.group_ids
+        }
+        if len(flags) > 1:
+            raise ValueError(
+                f"UMBP workers holding group {group_id} disagree on whether "
+                "it is TP-replicated"
+            )
+        if flags.pop():
+            replicated.add(group_id)
+    return frozenset(replicated)

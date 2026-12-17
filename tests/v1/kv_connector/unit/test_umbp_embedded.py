@@ -431,18 +431,6 @@ def test_runtime_config_resolves_total_embedded_capacity_per_rank():
     assert "capacity_bytes" not in config.options
 
 
-def test_embedded_connector_rejects_pipeline_parallelism():
-    with pytest.raises(NotImplementedError, match="pipeline parallelism"):
-        UMBPStoreConnector(
-            _vllm_config(
-                {"mode": "embedded"},
-                pipeline_parallel_size=2,
-            ),
-            KVConnectorRole.SCHEDULER,
-            _kv_cache_config(),
-        )
-
-
 def test_lookup_sockets_separate_engines_and_data_parallel_ranks(socket_dir):
     def path(options, dp_index=0):
         config = UMBPRuntimeConfig("embedded", {"lookup_dir": socket_dir, **options})
