@@ -20,6 +20,16 @@ if TYPE_CHECKING:
 class HiSparseBackend:
     supports_shared_host_pool = False
     stats_dtype = torch.uint64
+    # Whether the residency resolver must launch on the compute stream. A
+    # backend sets this when its resolver op cannot run concurrently with
+    # compute-stream kernels on another stream. The host-to-hot gather still
+    # runs on the group's copy stream.
+    resolver_on_compute_stream = False
+    # Whether leader-only residency classes of a role-tiered layout should
+    # stage their misses (see HiSparseConfig.leader_staging) instead of
+    # maintaining a hot LRU: worth it where the resolver's union, slot map and
+    # LRU bookkeeping costs far more than re-copying the leader rows.
+    leader_classes_stage_misses = False
 
     def check_available(self) -> None:
         raise NotImplementedError

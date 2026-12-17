@@ -48,6 +48,7 @@ from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparseRuntime,
+    ResolvedHiSparseConfig,
     _has_hisparse_ops,
 )
 from vllm.v1.kv_cache_interface import (
@@ -1235,7 +1236,7 @@ def test_allocate_hisparse_kv_caches_host_pool_and_view_less_specs():
     )
 
 
-def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
+def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows(monkeypatch):
     """The row copy data plane sees all heads' K/V without copying host storage."""
     spec = AttentionSpec(
         block_size=2,
@@ -1280,17 +1281,22 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
     caches = allocate_hisparse_kv_caches(
         config, torch.device("cpu"), KVCacheLayout.BLNHC, [2, 2, 2], host_pool
     )
-    # Exercise the real bind methods on CPU without starting GPU streams.
-    runtime = object.__new__(HiSparseRuntime)
-    runtime.row_width = 8
-    runtime.kv_dtype = torch.bfloat16
-    runtime.backend = CUDAHiSparseBackend()
-    runtime.is_group_leader = True
-    runtime.index_group = SimpleNamespace(
-        followers=[],
-        device_global_indices=torch.full((1, 2), -1),
-        lru_slots=torch.arange(2),
-        swap_stats=torch.zeros(2),
+    # Exercise the real bind methods on CPU: the runtime comes from its
+    # constructor, so it carries the residency class the binding assigns;
+    # only the compiled-op check is bypassed.
+    monkeypatch.setattr(CUDAHiSparseBackend, "check_available", lambda self: None)
+    monkeypatch.setattr(
+        hisparse_runtime_module,
+        "get_hisparse_backend",
+        lambda: CUDAHiSparseBackend(),
+    )
+    runtime = HiSparseRuntime(
+        config=ResolvedHiSparseConfig(top_k=2, device_buffer_size=2, max_union_rows=2),
+        max_num_reqs=1,
+        row_width=8,
+        kv_dtype=torch.bfloat16,
+        device="cpu",
+        max_swap_rows=1,
     )
     handle = HiSparseCacheHandle(runtime)
     # Distinct block/token/head/K/V values in the canonical attention view

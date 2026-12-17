@@ -140,8 +140,14 @@ def _as_cache_handles(*handles: SimpleNamespace) -> list[HiSparseCacheHandle]:
     """Hand the worker SimpleNamespace stand-ins for its cache handles.
 
     Each stand-in carries only the HiSparseCacheHandle fields its test's code
-    path reads, so reading any other field still raises AttributeError.
+    path reads, so reading any other field still raises AttributeError. The
+    one exception is the residency class, which ``start_step`` reads from
+    every handle: a stand-in belongs to the legacy leader class unless the
+    test says otherwise.
     """
+    for handle in handles:
+        if not hasattr(handle.runtime, "residency_class_name"):
+            handle.runtime.residency_class_name = "leader"
     return [*handles]  # type: ignore[list-item]  # SimpleNamespace stand-ins
 
 
@@ -152,13 +158,18 @@ def test_hisparse_worker_get_kv_connector_stats_reads_completed_snapshot(monkeyp
     worker._metrics_event = MagicMock()
     worker._metrics_event.query.return_value = True
     compute_stream = MagicMock()
-    group = SimpleNamespace(
+    # One residency class holding the group's leader; its stats are drained
+    # through the copy stream of the first member's index group.
+    leader = SimpleNamespace()
+    group = SimpleNamespace(copy_stream=MagicMock(), residency_classes=lambda: [cls])
+    leader.index_group = group
+    cls = SimpleNamespace(
         swap_stats=torch.tensor([12, 4], dtype=torch.uint64),
         swap_stats_host=torch.empty(2, dtype=torch.uint64),
         stats_row_bytes=16,
-        copy_stream=MagicMock(),
+        members=[leader],
     )
-    worker.leader_runtimes = [SimpleNamespace(index_group=group)]  # type: ignore[list-item]  # runtime stand-in
+    worker.leader_runtimes = [leader]  # type: ignore[list-item]  # runtime stand-in
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda: compute_stream)
 
@@ -166,7 +177,7 @@ def test_hisparse_worker_get_kv_connector_stats_reads_completed_snapshot(monkeyp
     compute_stream.wait_stream.assert_called_once_with(group.copy_stream)
     group.copy_stream.wait_stream.assert_called_once_with(compute_stream)
     worker._metrics_event.record.assert_called_once_with()
-    assert group.swap_stats.tolist() == [0, 0]
+    assert cls.swap_stats.tolist() == [0, 0]
 
     stats = worker.get_kv_connector_stats()
     assert stats is not None
@@ -1262,7 +1273,7 @@ def test_hisparse_step_waits_for_previous_host_write(monkeypatch, is_host_writer
             command=None,
             host_block_ids=[],
             row_mirrors={},
-            all_context_pages_on_device=True,
+            all_pages_on_device_by_class={"leader": True},
             row_mirrors_from_device=False,
             residency_updates={},
         ),
@@ -1274,7 +1285,7 @@ def test_hisparse_step_waits_for_previous_host_write(monkeypatch, is_host_writer
             command=None,
             host_block_ids=[],
             row_mirrors={},
-            all_context_pages_on_device=True,
+            all_pages_on_device_by_class={"leader": True},
             row_mirrors_from_device=False,
             residency_updates={},
         ),
@@ -1345,7 +1356,7 @@ def test_hisparse_empty_step_does_not_replay_stale_host_mirror(monkeypatch):
             command=None,
             host_block_ids=[],
             row_mirrors={},
-            all_context_pages_on_device=True,
+            all_pages_on_device_by_class={"leader": True},
             row_mirrors_from_device=False,
             residency_updates={},
         ),
@@ -1389,7 +1400,7 @@ def test_hisparse_layer_mirror_only_inside_connector_step(monkeypatch):
             command=None,
             host_block_ids=[],
             row_mirrors={},
-            all_context_pages_on_device=True,
+            all_pages_on_device_by_class={"leader": True},
             row_mirrors_from_device=False,
             residency_updates={},
         ),
