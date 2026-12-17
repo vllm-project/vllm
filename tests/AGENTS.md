@@ -35,12 +35,13 @@
 - **Deterministic and exact by construction.** Use greedy or seeded sampling.
   Assert equality where the result is exact (a change that must not alter
   output is compared against the code it replaces, not another reference), and
-  keep tolerances as tight as the math allows. vLLM is not batch invariant by default: batch size, chunked
-  prefill, prefix caching, backend, and TP size can flip greedy tokens, so
-  compare against a reference with `check_logprobs_close` /
-  `check_embeddings_close`, or require `VLLM_BATCH_INVARIANT=1` for exact
-  equality. Never synchronize with a fixed `sleep`; poll an explicit condition
-  with a timeout, and force race orderings with events.
+  keep tolerances as tight as the math allows. vLLM is not batch invariant by
+  default: batch size, chunked prefill, prefix caching, backend, and TP size
+  can flip greedy tokens, so compare against a reference with
+  `check_logprobs_close` / `check_embeddings_close`, or require
+  `VLLM_BATCH_INVARIANT=1` for exact equality. Never synchronize with a fixed
+  `sleep`; poll an explicit condition with a timeout, and force race orderings
+  with events.
 - **No personal-account checkpoints.** Tests must not load models from
   personal Hugging Face accounts; see `docs/contributing/model/tests.md`
   (Model loading) for moving them into the `vllm` org.
@@ -60,3 +61,11 @@
   (including `--ignore` / `--deselect`), write it as a `>-` block with
   `pytest -v -s` on the first line and one path per line, so concurrent PRs
   adding tests do not conflict on the same line.
+- **A specialized decode is held to the shared suite.** An AMD
+  `specialized_decode/` or `mono/` package under `vllm/models/` replaces a
+  whole decoder layer, so tolerances it picks for itself prove nothing: its
+  test subclasses `DecodeNumerics` and names the package it covers in the
+  subclass body, so the suite derives both the float64 reference and the
+  error bound from the arithmetic the model declares. Pre-existing gaps are
+  listed in `tools/pre_commit/decode_numerics_allowlist.txt` with a reason
+  each; that list is not the way to land a new package.

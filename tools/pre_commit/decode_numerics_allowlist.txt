@@ -1,0 +1,32 @@
+# Allowlist for tools/pre_commit/check_decode_numerics.py
+#
+# AMD specialized-decode packages that predate the `DecodeNumerics` contract,
+# captured when the check was first added so the gate starts green. Every entry
+# is a package whose kernel math is currently checked by nothing, or by a
+# tolerance it picked for itself.
+#
+# To remove a line, write the adapter: a test under tests/ that subclasses
+# `DecodeNumerics` and names the package in its own body,
+#
+#     class TestKimiK3DecodeNumerics(DecodeNumerics):
+#         package = "vllm/models/kimi_k3/amd/specialized_decode"
+#
+# and the check will tell you to delete the line here.
+#
+# Rules:
+#   * Do not add a new entry to unblock a PR. A package that lands today lands
+#     with its adapter. `tests/tools/test_check_decode_numerics.py` freezes the
+#     set of names this file may hold, so growing it is a reviewed test edit.
+#   * Every entry needs a trailing `# <reason>` naming what is missing and who
+#     or what is expected to supply it. "pre-existing" is not a reason.
+#   * One repo-relative package directory per line, no trailing slash.
+
+vllm/models/deepseek_v41/amd/mono  # own numerics test on hand-set tolerances, first to port, next PR in #68016
+vllm/models/deepseek_v4/amd/mono  # own numerics test, ports after deepseek_v41's since it builds on it
+vllm/models/ergo/amd/mono  # own numerics test against vLLM's modules, hand-set tolerances
+vllm/models/kimi_k3/amd/specialized_decode  # own numerics test on hand-set tolerances, no derived bound
+vllm/models/minimax_m3/amd/mono  # host-side tests only, nothing checks what the launches compute
+vllm/models/minimax_m3/amd/specialized_decode  # op-level tests against its own reference, not the layer
+vllm/models/mistral/mistral_large4/amd/specialized_decode  # 11k lines of kernel, runtime and KV tests only
+vllm/models/muse_spark/amd/mono  # host-side and guard tests only, nothing checks the launch math
+vllm/models/qwen4_exp/amd/specialized_decode  # own full-mode test on hand-set rtol/atol, no derived bound
