@@ -96,7 +96,7 @@ class KVConnector:
     ) -> KVConnectorOutput | None:
         return None
 
-    def finalize_step(self) -> None:
+    def finalize_step(self, output: KVConnectorOutput | None = None) -> None:
         pass
 
     def record_mrope_position_delta(self, req_id: str, delta: int) -> None:
@@ -291,9 +291,10 @@ class ActiveKVConnector(KVConnector):
             self.kv_connector.wait_for_save()
         transfer_results = self.kv_connector.get_transfer_results(finished_req_ids)
         output = self._build_transfer_output(transfer_results)
-        output.kv_connector_worker_meta = (
-            self.kv_connector.build_connector_worker_meta()
-        )
+        if not defer_finalize:
+            output.kv_connector_worker_meta = (
+                self.kv_connector.build_connector_worker_meta()
+            )
         kv_checksums = self._checksum(transfer_results, finished_req_ids, output)
         if self._polls:
             self._hold_transfer_results(output, kv_checksums)
@@ -315,10 +316,17 @@ class ActiveKVConnector(KVConnector):
         if self._reports_mrope_position_deltas and not self._disabled:
             self._mrope_position_deltas[req_id] = delta
 
-    def finalize_step(self) -> None:
+    def finalize_step(self, output: KVConnectorOutput | None = None) -> None:
         if self._disabled:
             return
         self.kv_connector.wait_for_save()
+        if output is not None:
+            # wait_for_save() can complete work (e.g. a store job that a
+            # non-writer rank acknowledges) whose worker metadata belongs to
+            # this step's output.
+            output.kv_connector_worker_meta = (
+                self.kv_connector.build_connector_worker_meta()
+            )
         self.kv_connector.clear_connector_metadata()
 
     def _checksum(
