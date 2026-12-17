@@ -11,6 +11,7 @@ import msgspec
 import numpy as np
 import pytest
 import torch
+import zmq
 from transformers import Qwen2VLConfig
 
 from vllm import LLM, SamplingParams
@@ -24,12 +25,19 @@ from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
 from vllm.platforms import current_platform
-from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType
+from vllm.v1.engine import (
+    EngineCoreOutputs,
+    EngineCoreRequest,
+    EngineCoreRequestType,
+    FinishReason,
+)
 from vllm.v1.engine.core import (
     EngineCore,
     EngineCoreProc,
     _decode_add_request,
+    _recover_add_request_metadata,
 )
+from vllm.v1.engine.core_client import SyncMPClient
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
@@ -39,68 +47,108 @@ MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 def test_decode_error_does_not_stop_input_processing(
     caplog: pytest.LogCaptureFixture,
 ):
-    """The ADD decoder remains usable after dropping a malformed frame."""
-    malformed_request = msgspec.msgpack.encode(
-        ["bad", [1.5], None, None, None, 0.0, None, None, None]
+    """The ADD decoder remains usable after rejecting an invalid priority."""
+    malformed_request = make_decode_error_request()
+    valid_request = msgspec.structs.replace(
+        malformed_request, request_id="good", priority=0
     )
-    valid_request = MsgpackEncoder().encode(
-        [
-            "good",
-            np.array([1], dtype=np.int64),
-            None,
-            None,
-            None,
-            0.0,
-            None,
-            None,
-            None,
-        ]
-    )[0]
+    encoder = MsgpackEncoder()
     decoder = MsgpackDecoder(EngineCoreRequest)
 
     with caplog.at_level(logging.ERROR, logger="vllm.v1.engine.core"):
-        assert _decode_add_request(decoder, [malformed_request]) is None
+        assert _decode_add_request(decoder, encoder.encode(malformed_request)) is None
 
-    request = _decode_add_request(decoder, [valid_request])
+    request = _decode_add_request(decoder, encoder.encode(valid_request))
     assert request is not None
     assert request.request_id == "good"
-    assert request.prompt_token_ids == [1]
+    np.testing.assert_array_equal(request.prompt_token_ids, [1])
     assert "Failed to deserialize ADD request" in caplog.text
 
 
-def test_decode_error_returns_request_scoped_error():
-    """A malformed ADD request returns an error when its routing metadata survives."""
-    malformed_request = msgspec.msgpack.encode(
-        ["bad", [1.5], None, None, None, 0.0, None, None, None, None, None, 3]
+def make_decode_error_request(client_index=0):
+    return EngineCoreRequest(
+        request_id="bad",
+        prompt_token_ids=np.array([1], dtype=np.int32),
+        mm_features=None,
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        client_index=client_index,
+        priority=0.5,  # type: ignore[arg-type]
     )
-    engine_core = EngineCoreProc.__new__(EngineCoreProc)
-    engine_core.output_queue = queue.Queue()
-
-    engine_core._handle_add_decode_error([malformed_request])
-
-    client_index, outputs = engine_core.output_queue.get_nowait()
-    output = outputs.outputs[0]
-    assert client_index == 3
-    assert output.request_id == "bad"
-    assert str(output.finish_reason) == "error"
-    assert output.error is not None
-    assert output.error.code == "validation_error"
 
 
-def test_decode_error_without_recoverable_metadata_is_dropped(
-    caplog: pytest.LogCaptureFixture,
-):
-    """Malformed or empty ADD payloads do not raise while reporting the drop."""
-    engine_core = EngineCoreProc.__new__(EngineCoreProc)
-    engine_core.output_queue = queue.Queue()
+@pytest.mark.parametrize("client_index", [-2, -1, 2, 999, True, 0.5, "0", None])
+def test_decode_error_rejects_invalid_client_index(client_index):
+    """Recovered metadata must not index another socket or the coordinator."""
+    frames = MsgpackEncoder().encode(make_decode_error_request(client_index))
+    assert _recover_add_request_metadata(frames, num_clients=2) is None
 
-    with caplog.at_level(logging.ERROR, logger="vllm.v1.engine.core"):
-        engine_core._handle_add_decode_error([])
-        engine_core._handle_add_decode_error([msgspec.msgpack.encode([123])])
 
-    assert engine_core.output_queue.empty()
-    assert "Cannot recover ADD request metadata" in caplog.text
-    assert "Failed to recover ADD request metadata" in caplog.text
+@pytest.mark.parametrize("client_index", [0, 1])
+def test_decode_error_recovers_client_routing(client_index):
+    frames = MsgpackEncoder().encode(make_decode_error_request(client_index))
+    with pytest.raises(msgspec.ValidationError, match="float"):
+        MsgpackDecoder(EngineCoreRequest).decode(frames)
+    assert _recover_add_request_metadata(
+        [zmq.Frame(frame) for frame in frames], num_clients=2
+    ) == ("bad", client_index)
+
+
+@pytest.mark.parametrize("frames", [[], [b"\xc1"], [b"\x90"], [b"\x91\x01"]])
+def test_decode_error_without_metadata_is_dropped(frames):
+    assert _recover_add_request_metadata(frames, num_clients=1) is None
+
+
+def test_decode_error_recovers_omitted_client_index():
+    frames = MsgpackEncoder().encode(make_decode_error_request())
+    payload = msgspec.msgpack.decode(frames[0])
+    payload = payload[: EngineCoreRequest.__struct_fields__.index("client_index")]
+    assert _recover_add_request_metadata(
+        [msgspec.msgpack.encode(payload)], num_clients=1
+    ) == ("bad", 0)
+
+
+@pytest.mark.timeout(180)
+def test_decode_error_socket_recovery(vllm_runner, monkeypatch):
+    """Bad wire messages return errors or are dropped; later inference succeeds."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    with vllm_runner(MODEL_NAME, enforce_eager=True) as runner:
+        llm = runner.get_llm()
+        client = llm.llm_engine.engine_core
+        assert isinstance(client, SyncMPClient)
+        encoder = MsgpackEncoder()
+        malformed_frames = [[], [b"\xc1"], [msgspec.msgpack.encode([123])]]
+        malformed_frames.extend(
+            encoder.encode(make_decode_error_request(index)) for index in (-2, -1, 999)
+        )
+        for frames in malformed_frames:
+            client.input_socket.send_multipart(
+                [client.core_engine, EngineCoreRequestType.ADD.value, *frames]
+            )
+
+        client.add_request(make_decode_error_request())
+        outputs = client.outputs_queue.get(timeout=10)
+        assert isinstance(outputs, EngineCoreOutputs)
+        assert outputs.finished_requests == {"bad"}
+        assert len(outputs.outputs) == 1
+        output = outputs.outputs[0]
+        assert output.request_id == "bad"
+        assert output.finish_reason == FinishReason.ERROR
+        assert output.error is not None
+        assert output.error.code == "validation_error"
+
+        params = SamplingParams(temperature=0, max_tokens=2)
+        rejected = llm.generate("Hello", params, priority=[0.5], use_tqdm=False)
+        assert rejected[0].finished
+        assert rejected[0].outputs[0].finish_reason == "error"
+        good = llm.generate("Hello", params, use_tqdm=False)
+        assert good[0].finished
+        assert good[0].outputs[0].token_ids
+        assert good[0].outputs[0].finish_reason in ("stop", "length")
 
 
 def test_input_socket_thread_failure_is_reported():

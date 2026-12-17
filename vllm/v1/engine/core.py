@@ -144,12 +144,13 @@ def _decode_add_request(
     try:
         return decoder.decode(data_frames)
     except Exception:
-        logger.exception("Failed to deserialize ADD request; dropping it.")
+        logger.exception("Failed to deserialize ADD request.")
         return None
 
 
 def _recover_add_request_metadata(
     data_frames: Sequence[bytestr],
+    num_clients: int,
 ) -> tuple[str, int] | None:
     """Recover routing metadata from an ADD payload after typed decoding fails."""
     if not data_frames:
@@ -169,8 +170,8 @@ def _recover_add_request_metadata(
         client_index_pos = EngineCoreRequest.__struct_fields__.index("client_index")
         if len(payload) > client_index_pos:
             client_index = payload[client_index_pos]
-            if type(client_index) is not int:
-                raise ValueError("client_index is not an integer")
+        if type(client_index) is not int or not 0 <= client_index < num_clients:
+            raise ValueError("client_index does not identify an output client")
 
         return request_id, client_index
     except Exception:
@@ -1414,6 +1415,7 @@ _INPUTS_HANDLED_DURING_STEP = (
     EngineCoreRequestType.ADD,
     EngineCoreRequestType.ABORT,
     EngineCoreRequestType.EXECUTOR_FAILED,
+    EngineCoreRequestType.INPUT_THREAD_FAILED,
     EngineCoreRequestType.WAKEUP,
 )
 # While waiting for a step's output, how long to busy-poll for new inputs
@@ -2627,7 +2629,9 @@ class EngineCoreProc(EngineCore):
 
     def _handle_add_decode_error(self, data_frames: Sequence[bytestr]) -> None:
         """Return an error for an ADD request whose typed payload is invalid."""
-        if metadata := _recover_add_request_metadata(data_frames):
+        if metadata := _recover_add_request_metadata(
+            data_frames, len(self.addresses.outputs)
+        ):
             request_id, client_index = metadata
             self._send_finish_outputs_to_client(
                 [request_id],
