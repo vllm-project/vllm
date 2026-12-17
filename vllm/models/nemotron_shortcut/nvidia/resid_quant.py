@@ -1452,7 +1452,7 @@ def forward_backbone(
             layer, streams, pre, spec, store=nxt is not None or capture
         )
         if capture:
-            aux_hidden_states.append(model._read_hidden(streams))
+            aux_hidden_states.append(model._read_aux_hidden(streams))
     return pre[0]
 
 
