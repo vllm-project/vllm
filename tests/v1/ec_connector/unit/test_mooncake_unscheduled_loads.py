@@ -11,7 +11,10 @@ The buffer holds exactly two embeddings, so a third successful push means an
 earlier slot was reclaimed.
 """
 
+import ctypes
+import time
 import types
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -26,9 +29,15 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake import (
 from vllm.distributed.ec_transfer.ec_connector.mooncake import (
     worker as worker_mod,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
+    ECMooncakeConnectorMetadata,
+    ECMooncakeLoadSpec,
+    ECMooncakePushSpec,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
     SchedulerTransferState,
 )
+from vllm.utils.network_utils import get_open_port
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
 
@@ -50,6 +59,16 @@ class _FakeTransfer:
         return True
 
     def ensure_ready(self):
+        pass
+
+    def local_session(self):
+        return "session"
+
+    def write(self, session, sources, destinations, lengths):
+        for source, destination, length in zip(sources, destinations, lengths):
+            ctypes.memmove(destination, source, length)
+
+    def release_sources(self, addresses):
         pass
 
     def close(self):
@@ -391,3 +410,56 @@ def test_late_report_does_not_settle_a_newer_load_of_the_same_image(ec):
     ec.report()
     assert record.state is SchedulerTransferState.FAILED
     assert not ec.sched.ensure_cache_available(second, 0)
+
+
+@pytest.mark.parametrize("encoded_first", [True, False])
+def test_image_without_a_slot_does_not_fail_the_rest_of_its_batch(
+    ec, monkeypatch, request, encoded_first
+):
+    ec.worker._control_port = port = get_open_port()
+    ec.worker.start_services()
+    cfg = replace(
+        config_mod.MooncakeECConfig.from_vllm_config(None),
+        is_producer=True,
+        is_consumer=False,
+        control_timeout_ms=10_000,
+    )
+    monkeypatch.setattr(
+        config_mod.MooncakeECConfig, "from_vllm_config", classmethod(lambda c, v: cfg)
+    )
+    encoder = worker_mod.ECMooncakeWorker(SimpleNamespace(model_config=None))
+    request.addfinalizer(encoder.close)
+    images = {f"h{i}": torch.full(SHAPE, i, dtype=torch.bfloat16) for i in (1, 2, 3)}
+    items = [("h1", "t1"), ("h1", "t2"), ("h2", "t3"), ("h3", "t4")]
+    metadata = ECMooncakeConnectorMetadata(
+        pushes=[
+            ECMooncakePushSpec(
+                mm_hash, NBYTES, SHAPE, "bfloat16", f"tcp://127.0.0.1:{port}", tid
+            )
+            for mm_hash, tid in items
+        ]
+    )
+    if encoded_first:
+        with ec.worker._consumer_memory.lock:
+            encoder.start_save_caches(metadata, images)
+    else:
+        encoder.start_save_caches(metadata, {})
+        encoder._control_executor.shutdown()
+        for mm_hash in images:
+            encoder.save_caches(images, mm_hash)
+    deadline = time.monotonic() + 10
+    while encoder.build_connector_worker_meta().pending_saves:
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+
+    ec.load(
+        ECMooncakeConnectorMetadata(
+            loads=[
+                ECMooncakeLoadSpec(mm_hash, NBYTES, SHAPE, "bfloat16", tid)
+                for mm_hash, tid in items[1:]
+            ]
+        )
+    )
+    assert ec.encoder_cache.keys() == {"h1", "h2"}
+    for mm_hash, tensor in ec.encoder_cache.items():
+        assert torch.equal(tensor, images[mm_hash])
