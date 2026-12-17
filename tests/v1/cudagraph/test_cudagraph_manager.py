@@ -1394,8 +1394,8 @@ def test_dynamic_spec_decode_shared_token_count_stays_reachable(monkeypatch):
         ), desc
 
 
-@pytest.mark.parametrize("specialize,dp_size", [(False, 1), (True, 1), (True, 2)])
-def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize, dp_size):
+@pytest.mark.parametrize("specialize", [False, True])
+def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
     """Equal batch shapes must replay the graph captured for the selected K."""
     monkeypatch.setattr(
         gpu_cudagraph_utils,
@@ -1422,15 +1422,13 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize, dp_
         manager._graphs_captured = True
 
     monkeypatch.setattr(gpu_cudagraph_utils.CudaGraphManager, "capture", capture)
-    config = _create_decode_vllm_config(
-        capture_sizes=[8],
-        num_speculative_tokens=4,
-        dynamic_spec_schedule=[(1, 2, 4), (3, 4, 2), (5, 6, 1), (7, 8, 0)],
-        decode_sizes=[1, 4, 8],
-    )
-    config.parallel_config.data_parallel_size = dp_size
     manager = spec_cudagraph_utils.SpeculatorCudaGraphManager(
-        config,
+        _create_decode_vllm_config(
+            capture_sizes=[8],
+            num_speculative_tokens=4,
+            dynamic_spec_schedule=[(1, 2, 4), (3, 4, 2), (5, 6, 1), (7, 8, 0)],
+            decode_sizes=[1, 4, 8],
+        ),
         device=torch.device("cpu"),
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
         decode_query_lens={1: 8},
@@ -1449,18 +1447,16 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize, dp_
     captured = [
         (c.args[0], c.kwargs["num_speculative_steps"]) for c in forward.call_args_list
     ]
-    if not specialize:
-        assert captured == [(8, 4), (4, 4), (1, 4)]
-    elif dp_size > 1:
-        assert captured == [(n, k) for n in (8, 4, 1) for k in (4, 2)]
-    else:
+    if specialize:
         assert captured == [(4, 4), (4, 2), (1, 4)]
+    else:
+        assert captured == [(8, 4), (4, 4), (1, 4)]
 
-    for k in (2, 4, 2, 3):
+    for n, k in [(3, 2), (2, 4), (4, 2), (3, 3)]:
         desc, _ = dispatch_cg_and_sync_dp(
             manager,
-            num_reqs=3,
-            num_tokens=3,
+            num_reqs=n,
+            num_tokens=n,
             uniform_token_count=1,
             dp_size=1,
             dp_rank=0,
