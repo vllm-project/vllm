@@ -28,6 +28,8 @@ _S = TypeVar("_S", list[int], "torch.Tensor")
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
+_UNSET_VALUES = (None, "auto")
+
 # Prompt keys whose entry i describes token i of the prompt, so they must be
 # reduced with the same slice as the prompt tokens themselves. Anything added
 # here is truncated by `TokenizeParams.apply_post_tokenization`.
@@ -40,30 +42,32 @@ _PARALLEL_TO_PROMPT_TOKENS = (
 )
 
 
-def merge_kwargs(
-    defaults: dict[str, Any] | None,
-    overrides: dict[str, Any] | None,
+def filter_unset_kwargs(
+    kwargs: dict[str, Any] | None,
     /,
     *,
-    unset_values: tuple[object, ...] = (None, "auto"),
-    keep_unset_without_default: bool = False,
+    unset_values: tuple[object, ...] = _UNSET_VALUES,
 ) -> dict[str, Any]:
-    """Merge overrides, optionally keeping unset values for keys without defaults."""
-    if defaults is None:
-        defaults = {}
-    if overrides is None:
-        overrides = {}
-
-    return defaults | {
+    return {
         key: value
-        for key, value in overrides.items()
-        if (keep_unset_without_default and key not in defaults)
-        or not any(
+        for key, value in (kwargs or {}).items()
+        if not any(
             value is unset
             or (isinstance(value, str) and isinstance(unset, str) and value == unset)
             for unset in unset_values
         )
     }
+
+
+def merge_kwargs(
+    defaults: dict[str, Any] | None,
+    overrides: dict[str, Any] | None,
+    /,
+    *,
+    unset_values: tuple[object, ...] = _UNSET_VALUES,
+) -> dict[str, Any]:
+    """Merge overrides into defaults, ignoring unset values in overrides only."""
+    return (defaults or {}) | filter_unset_kwargs(overrides, unset_values=unset_values)
 
 
 def map_reasoning_effort(
@@ -102,7 +106,7 @@ def recursively_merge_kwargs(
     overrides: dict[str, Any] | None,
     /,
     *,
-    unset_values: tuple[object, ...] = (None, "auto"),
+    unset_values: tuple[object, ...] = _UNSET_VALUES,
 ) -> dict[str, Any]:
     if defaults is None:
         defaults = {}
@@ -178,9 +182,12 @@ class ChatParams:
                 default_media_io_kwargs,
                 self.media_io_kwargs,
             ),
-            mm_processor_kwargs=recursively_merge_kwargs(
-                default_mm_processor_kwargs,
-                self.mm_processor_kwargs,
+            mm_processor_kwargs=(
+                recursively_merge_kwargs(
+                    default_mm_processor_kwargs, self.mm_processor_kwargs
+                )
+                if default_mm_processor_kwargs
+                else self.mm_processor_kwargs
             ),
         )
 
