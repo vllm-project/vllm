@@ -15,6 +15,7 @@ from vllm.logger import init_logger
 from vllm.utils.import_utils import has_torchcodec_image_decoding
 from vllm.utils.serial_utils import numpy2tensor, tensor2base64
 from vllm.utils.sparse_utils import (
+    check_numpy_payload_size,
     check_sparse_tensor_invariants_threadsafe,
     load_torch_payload,
     safe_to_dense,
@@ -204,6 +205,7 @@ class ImageEmbeddingMediaIO(MediaIO[torch.Tensor]):
 
     def _load_numpy(self, data: bytes) -> torch.Tensor:
         with BytesIO(data) as buffer:
+            check_numpy_payload_size(buffer, parameter="image_embeds")
             return numpy2tensor(np.load(buffer))
 
     def load_bytes(self, data: bytes) -> torch.Tensor:
@@ -217,7 +219,10 @@ class ImageEmbeddingMediaIO(MediaIO[torch.Tensor]):
 
     def load_file(self, filepath: Path) -> torch.Tensor:
         if filepath.suffix == ".npy":
-            return numpy2tensor(np.load(filepath))
+            with filepath.open("rb") as f:
+                check_numpy_payload_size(f, parameter="image_embeds")
+                array = np.load(f)
+            return numpy2tensor(array)
 
         with check_sparse_tensor_invariants_threadsafe():
             tensor = torch.load(filepath, weights_only=True)

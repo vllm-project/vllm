@@ -7,7 +7,8 @@ sparse tensor invariant validation. `check_torch_archive_size()` bounds the
 memory `torch.load` allocates for the tensor storages of a payload.
 `load_torch_payload()` maps unreadable client bytes to a validation error.
 `safe_to_dense()` bounds the memory a deserialized tensor may allocate when
-densified.
+densified. `check_numpy_payload_size()` bounds the array a NumPy `.npy`
+embedding payload declares before `np.load` allocates it.
 
 PyTorch's `torch.sparse.check_sparse_tensor_invariants()` context manager
 manipulates a **process-global** flag (save/enable/restore). When multiple
@@ -19,13 +20,17 @@ All call sites MUST use `check_sparse_tensor_invariants_threadsafe()`
 which serializes access behind a lock.
 """
 
+import ast
 import contextlib
+import math
 import threading
 import zipfile
 from io import BytesIO
-from typing import Final
+from typing import Any, BinaryIO, Final
 
+import numpy as np
 import torch
+from numpy.lib import format as np_format
 
 import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
@@ -91,6 +96,89 @@ def check_torch_archive_size(payload: bytes, *, parameter: str) -> None:
             f"increase this limit.",
             parameter=parameter,
             value=inflated_bytes,
+        )
+
+
+_NUMPY_MAX_HEADER_SIZE: Final = 10_000
+
+
+def _read_numpy_header_v3(fp: BinaryIO) -> tuple[tuple[int, ...], np.dtype[Any]]:
+    raw_length = fp.read(4)
+    if len(raw_length) != 4:
+        raise ValueError("Truncated NumPy header.")
+    header_length = int.from_bytes(raw_length, "little")
+    if header_length > _NUMPY_MAX_HEADER_SIZE:
+        raise ValueError(
+            f"NumPy header length {header_length} exceeds "
+            f"{_NUMPY_MAX_HEADER_SIZE} bytes."
+        )
+    raw_header = fp.read(header_length)
+    if len(raw_header) != header_length:
+        raise ValueError("Truncated NumPy header.")
+    header = ast.literal_eval(raw_header.decode("utf-8"))
+    if not isinstance(header, dict) or set(header) != {
+        "descr",
+        "fortran_order",
+        "shape",
+    }:
+        raise ValueError("Invalid NumPy header.")
+    shape = header["shape"]
+    if not isinstance(shape, tuple) or not all(isinstance(dim, int) for dim in shape):
+        raise ValueError(f"Invalid NumPy shape: {shape!r}")
+    if not isinstance(header["fortran_order"], bool):
+        raise ValueError("Invalid NumPy fortran_order.")
+    try:
+        dtype = np_format.descr_to_dtype(header["descr"])
+    except TypeError as exc:
+        raise ValueError(f"Invalid NumPy dtype: {header['descr']!r}") from exc
+    return shape, dtype
+
+
+def _read_numpy_header(fp: BinaryIO) -> tuple[tuple[int, ...], np.dtype[Any]]:
+    version = np_format.read_magic(fp)
+    if version == (1, 0):
+        shape, _, dtype = np_format.read_array_header_1_0(fp)
+    elif version == (2, 0):
+        shape, _, dtype = np_format.read_array_header_2_0(fp)
+    elif version == (3, 0):
+        shape, dtype = _read_numpy_header_v3(fp)
+    else:
+        raise ValueError(f"Unsupported NumPy format version: {version}")
+    return shape, dtype
+
+
+def check_numpy_payload_size(fp: BinaryIO, *, parameter: str) -> None:
+    """Bound the array a client-supplied `.npy` embedding payload declares.
+
+    `np.load` allocates an array of the header's declared shape before it
+    reads the data, so a tiny payload can request a huge allocation. Parse the
+    header first and reject payloads whose declared size exceeds
+    `VLLM_MAX_EMBED_DECODE_BYTES` before `np.load` allocates anything.
+    """
+    max_bytes = envs.VLLM_MAX_EMBED_DECODE_BYTES
+    if max_bytes <= 0:
+        return
+
+    start = fp.tell()
+    try:
+        shape, dtype = _read_numpy_header(fp)
+    finally:
+        fp.seek(start)
+
+    # Object arrays are rejected by `np.load(..., allow_pickle=False)`; their
+    # data is unpickled rather than allocated from the declared shape.
+    if dtype.hasobject:
+        return
+
+    nbytes = math.prod(shape) * dtype.itemsize
+    if nbytes > max_bytes:
+        raise VLLMValidationError(
+            f"`{parameter}` declares shape {tuple(shape)}, which would "
+            f"allocate {nbytes} bytes ({nbytes / MiB_bytes:.0f} MiB) when "
+            f"loaded, exceeding the {max_bytes} byte limit. Set "
+            f"VLLM_MAX_EMBED_DECODE_BYTES to increase this limit.",
+            parameter=parameter,
+            value=nbytes,
         )
 
 

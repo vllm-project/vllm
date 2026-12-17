@@ -17,6 +17,7 @@ import numpy as np
 import pybase64 as base64
 import pytest
 import torch
+from numpy.lib import format as np_format
 
 import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
@@ -48,6 +49,25 @@ def _encode_tensor(tensor: torch.Tensor) -> bytes:
     torch.save(tensor, buffer)
     buffer.seek(0)
     return base64.b64encode(buffer.read())
+
+
+def _encode_numpy_header(
+    shape: tuple[int, ...],
+    *,
+    dtype: str = "<f4",
+    version: tuple[int, int] = (1, 0),
+) -> bytes:
+    """An `.npy` payload whose header declares `shape` and carries no data."""
+    header = {"descr": dtype, "fortran_order": False, "shape": shape}
+    buffer = io.BytesIO()
+    if version == (1, 0):
+        np_format.write_array_header_1_0(buffer, header)
+        return buffer.getvalue()
+    np_format.write_array_header_2_0(buffer, header)
+    payload = bytearray(buffer.getvalue())
+    if version == (3, 0):
+        payload[6:8] = b"\x03\x00"
+    return bytes(payload)
 
 
 def _create_malicious_sparse_tensor() -> torch.Tensor:
@@ -420,6 +440,11 @@ EMBEDDING_MEDIA_IO = [
     (VideoEmbeddingMediaIO, "video_embeds"),
 ]
 
+NUMPY_EMBEDDING_MEDIA_IO = [
+    (ImageEmbeddingMediaIO, "image_embeds"),
+    (VideoEmbeddingMediaIO, "video_embeds"),
+]
+
 
 def _create_oversized_sparse_tensor(shape: tuple[int, int]) -> torch.Tensor:
     """A *valid* sparse tensor with one stored element and a declared `shape`.
@@ -511,6 +536,56 @@ class TestEmbeddingDecodeSizeLimit:
 
         with pytest.raises(VLLMValidationError):
             io_cls().load_file(path)
+
+    @pytest.mark.parametrize("io_cls,parameter", NUMPY_EMBEDDING_MEDIA_IO)
+    @pytest.mark.parametrize("version", [(1, 0), (2, 0), (3, 0)])
+    def test_media_io_rejects_oversized_numpy_base64(
+        self, io_cls, parameter, version, small_decode_limit
+    ):
+        payload = _encode_numpy_header(OVERSIZED_SHAPE, version=version)
+        encoded = base64.b64encode(payload).decode("utf-8")
+
+        with pytest.raises(VLLMValidationError) as exc_info:
+            io_cls().load_base64("", encoded)
+
+        assert "VLLM_MAX_EMBED_DECODE_BYTES" in str(exc_info.value)
+        assert parameter in str(exc_info.value)
+
+    @pytest.mark.parametrize("io_cls,parameter", NUMPY_EMBEDDING_MEDIA_IO)
+    def test_media_io_rejects_oversized_numpy_file(
+        self, io_cls, parameter, tmp_path, small_decode_limit
+    ):
+        path = tmp_path / "embeds.npy"
+        path.write_bytes(_encode_numpy_header(OVERSIZED_SHAPE))
+
+        with pytest.raises(VLLMValidationError) as exc_info:
+            io_cls().load_file(path)
+
+        assert "VLLM_MAX_EMBED_DECODE_BYTES" in str(exc_info.value)
+        assert parameter in str(exc_info.value)
+
+    def test_numpy_payload_rejected_before_np_load(
+        self, monkeypatch, small_decode_limit
+    ):
+        def fail(*args, **kwargs):
+            raise AssertionError("np.load called for an oversized header")
+
+        monkeypatch.setattr(np, "load", fail)
+        payload = _encode_numpy_header(OVERSIZED_SHAPE)
+        encoded = base64.b64encode(payload).decode("utf-8")
+
+        with pytest.raises(VLLMValidationError):
+            VideoEmbeddingMediaIO().load_base64("", encoded)
+
+    @pytest.mark.parametrize("io_cls,parameter", NUMPY_EMBEDDING_MEDIA_IO)
+    def test_media_io_accepts_numpy_within_limit(self, io_cls, parameter):
+        array = np.arange(4, dtype=np.float32).reshape(2, 2)
+        buffer = io.BytesIO()
+        np.save(buffer, array)
+        encoded = base64.b64encode(buffer.getvalue()).decode("utf-8")
+
+        loaded = io_cls().load_base64("", encoded)
+        torch.testing.assert_close(loaded, torch.from_numpy(array))
 
     @pytest.mark.parametrize("io_cls,parameter", EMBEDDING_MEDIA_IO)
     def test_media_io_rejects_non_tensor_payload(self, io_cls, parameter):
