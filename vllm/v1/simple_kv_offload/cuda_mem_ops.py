@@ -233,31 +233,44 @@ def build_params(
     )
 
 
-def copy_blocks(
-    src_block_ids: list[int],
-    dst_block_ids: list[int],
-    params: BatchMemcpyParams,
+def batch_memcpy(
+    dsts: np.ndarray,
+    srcs: np.ndarray,
+    sizes: np.ndarray,
+    stream: torch.cuda.Stream,
+    src_access_order: int,
 ) -> None:
-    """Copy blocks via cuMemcpyBatchAsync / hipMemcpyBatchAsync."""
-    n = len(src_block_ids)
-    if n == 0:
-        return
+    """Copy arbitrary `(dst, src, size)` uint64 ranges with one batch call."""
+    global _batch_memcpy
+    if _batch_memcpy is None:
+        _batch_memcpy = _resolve_batch_memcpy()
+    attrs = _CUmemcpyAttributes(
+        srcAccessOrder=src_access_order, flags=_batch_copy_flags
+    )
+    _launch_batch(
+        dsts,
+        srcs,
+        sizes,
+        attrs,
+        _batch_memcpy[1],
+        ctypes.c_size_t(0),
+        stream.cuda_stream,
+    )
 
-    assert _batch_memcpy is not None, "build_params() must run before copy_blocks()"
+
+def _launch_batch(
+    dst_all: np.ndarray,
+    src_all: np.ndarray,
+    sz_all: np.ndarray,
+    attrs: _CUmemcpyAttributes,
+    num_attrs: int,
+    fail_idx: ctypes.c_size_t,
+    stream_handle: int,
+) -> None:
+    assert _batch_memcpy is not None
     fn, _ = _batch_memcpy
-
-    src_ids = np.array(src_block_ids, dtype=np.uint64)
-    dst_ids = np.array(dst_block_ids, dtype=np.uint64)
-
-    src_all = (
-        params.src_bases[:, None] + src_ids[None, :] * params.bpb[:, None]
-    ).ravel()
-    dst_all = (
-        params.dst_bases[:, None] + dst_ids[None, :] * params.bpb[:, None]
-    ).ravel()
-    sz_all = np.repeat(params.bpb, n)
-    total = n * params.num_layers
-
+    attrs_idx = ctypes.c_size_t(0)
+    total = len(sz_all)
     # Chunk on ROCm: hipMemcpyBatchAsync faults above 8192 descriptors/call.
     # CUDA is uncapped (max_desc == 0) and issues a single call.
     max_desc = _resolve_max_batch_descriptors()
@@ -269,13 +282,46 @@ def copy_blocks(
             src_all[off : off + cnt].ctypes.data,
             sz_all[off : off + cnt].ctypes.data,
             cnt,
-            ctypes.addressof(params.attrs),
-            ctypes.byref(params.attrs_idx),
-            params.num_attrs,
-            ctypes.byref(params.fail_idx),
-            params.stream_handle,
+            ctypes.addressof(attrs),
+            ctypes.byref(attrs_idx),
+            num_attrs,
+            ctypes.byref(fail_idx),
+            stream_handle,
         )
         if err != 0:
             raise RuntimeError(
-                f"batch memcpy failed: err={err} failIdx={params.fail_idx.value}"
+                f"batch memcpy failed: err={err} failIdx={fail_idx.value}"
             )
+
+
+def copy_blocks(
+    src_block_ids: list[int],
+    dst_block_ids: list[int],
+    params: BatchMemcpyParams,
+) -> None:
+    """Copy blocks via cuMemcpyBatchAsync / hipMemcpyBatchAsync."""
+    n = len(src_block_ids)
+    if n == 0:
+        return
+
+    assert _batch_memcpy is not None, "build_params() must run before copy_blocks()"
+
+    src_ids = np.array(src_block_ids, dtype=np.uint64)
+    dst_ids = np.array(dst_block_ids, dtype=np.uint64)
+
+    src_all = (
+        params.src_bases[:, None] + src_ids[None, :] * params.bpb[:, None]
+    ).ravel()
+    dst_all = (
+        params.dst_bases[:, None] + dst_ids[None, :] * params.bpb[:, None]
+    ).ravel()
+    sz_all = np.repeat(params.bpb, n)
+    _launch_batch(
+        dst_all,
+        src_all,
+        sz_all,
+        params.attrs,
+        params.num_attrs,
+        params.fail_idx,
+        params.stream_handle,
+    )
