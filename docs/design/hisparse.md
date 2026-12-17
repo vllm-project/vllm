@@ -126,6 +126,16 @@ footprint. Host-pool metrics are listed in
 | Evict | The pool handing a released block to another allocation, which destroys any GPU copy it held. |
 | Residency update | The scheduler telling the worker which GPU block, if any, each of a request's pages is read from (`take_residency_updates`). The block table stays append-only. |
 
+## Sharing host capacity across DP replicas
+
+Set `dp_shared_host_pool_gib` on a standalone `HiSparseConnector` to
+share a single host memory budget across local data-parallel (DP)
+replicas. Each replica acquires and releases host blocks on demand.
+Use `host_pool_gib` for a dedicated per-replica budget.
+
+Prefix caches remain local to each replica. A prefix hit still requires
+the corresponding GPU indexer entries.
+
 ## QSA models
 
 For Qwen4Exp QSA models, HiSparse offloads the main K/V cache.

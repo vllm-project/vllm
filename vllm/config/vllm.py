@@ -1318,6 +1318,23 @@ class VllmConfig:
                 compilation_config.max_cudagraph_capture_size = 0
                 compilation_config.cudagraph_capture_sizes = []
 
+    def _verify_hisparse_shared_host_pool(self) -> None:
+        parallel = self.parallel_config
+        if (
+            parallel.data_parallel_size < 2
+            or parallel.nnodes != 1
+            or parallel.data_parallel_backend != "mp"
+        ):
+            raise ValueError(
+                "dp_shared_host_pool_gib requires at least two local MP DP ranks"
+            )
+        if parallel.prefill_context_parallel_size != 1:
+            raise ValueError("dp_shared_host_pool_gib requires PCP=1")
+        if parallel.enable_elastic_ep:
+            raise ValueError("dp_shared_host_pool_gib does not support elastic EP")
+        if parallel.distributed_executor_backend not in ("uni", "mp"):
+            raise ValueError("dp_shared_host_pool_gib requires the uni or mp executor")
+
     def _post_init_kv_transfer_config(self) -> None:
         """Update KVTransferConfig based on top-level configs in VllmConfig.
 
@@ -1368,7 +1385,9 @@ class VllmConfig:
             )
         kv_transfer_config = self.kv_transfer_config
         if (
-            hisparse_host_pool_gib(kv_transfer_config)
+            kv_transfer_config is not None
+            and not kv_transfer_config.uses_dp_shared_host_pool()
+            and hisparse_host_pool_gib(kv_transfer_config)
             == hisparse_config.auto_total_host_mem_gib
         ):
             return
@@ -1414,7 +1433,7 @@ class VllmConfig:
         user_connector = {
             f.name: getattr(kv_transfer_config, f.name)
             for f in fields(kv_transfer_config)
-            if f.name != "engine_id"
+            if f.init and f.name != "engine_id"
         }
         kv_transfer_config.kv_connector = "MultiConnector"
         kv_transfer_config.kv_connector_module_path = None
@@ -2235,6 +2254,11 @@ class VllmConfig:
                 raise ValueError(
                     "HiSparse does not support decode context parallelism."
                 )
+            if (
+                self.kv_transfer_config is not None
+                and self.kv_transfer_config.uses_dp_shared_host_pool()
+            ):
+                self._verify_hisparse_shared_host_pool()
             if self.compilation_config.cudagraph_mode == CUDAGraphMode.FULL:
                 raise ValueError(
                     "HiSparse does not support cudagraph_mode=FULL; use "
@@ -2577,14 +2601,15 @@ class VllmConfig:
         ):
             raise ValueError(
                 "HiSparse requires hisparse_config.auto_total_host_mem_gib, or a KV "
-                "transfer config with HiSparseConnector and host_pool_gib; to "
-                "combine it with another connector, nest both in MultiConnector "
-                "instead of using --kv-offloading-size."
+                "transfer config with HiSparseConnector and host_pool_gib or "
+                "dp_shared_host_pool_gib. For MultiConnector, use a "
+                "per-replica host_pool_gib budget."
             )
         if (
             self.attention_config.hisparse_config is not None
             and self.cache_config.enable_prefix_caching
             and self.kv_transfer_config is not None
+            and not self.kv_transfer_config.uses_dp_shared_host_pool()
             and not self.kv_transfer_config.has_connector("OffloadingConnector")
             and not self.kv_transfer_config.has_connector("MooncakeStoreConnector")
         ):

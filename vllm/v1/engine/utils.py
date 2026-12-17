@@ -3,6 +3,7 @@
 
 import contextlib
 import os
+import tempfile
 import threading
 import weakref
 from collections.abc import Callable, Generator, Sequence
@@ -259,10 +260,19 @@ def _exited_cleanly(proc: BaseProcess) -> bool:
     return info is not None and info.si_code == os.CLD_EXITED and info.si_status == 0
 
 
+def _create_hisparse_shared_pool_dir() -> tempfile.TemporaryDirectory[str]:
+    """Keep the shared backing files alive for the lifetime of the engines."""
+    from vllm.distributed.device_communicators.shm_broadcast import SHM_PATH
+
+    return tempfile.TemporaryDirectory(prefix="vllm-hisparse-", dir=SHM_PATH)
+
+
 class CoreEngineProcManager:
     """Utility class to handle creation, readiness, and shutdown
     of background processes used by the AsyncLLM and LLMEngine.
     """
+
+    _hisparse_pool_dir: tempfile.TemporaryDirectory[str] | None = None
 
     def __init__(
         self,
@@ -288,6 +298,17 @@ class CoreEngineProcManager:
             "tensor_queue": tensor_queue,
         }
 
+        transfer = vllm_config.kv_transfer_config
+        if transfer is not None and transfer.uses_dp_shared_host_pool():
+            if (
+                start_index != 0
+                or local_engine_count != vllm_config.parallel_config.data_parallel_size
+            ):
+                raise ValueError(
+                    "dp_shared_host_pool_gib requires all DP ranks in one local launch"
+                )
+            self._hisparse_pool_dir = _create_hisparse_shared_pool_dir()
+            common_kwargs["hisparse_pool_dir"] = self._hisparse_pool_dir.name
         if client_handshake_address:
             common_kwargs["client_handshake_address"] = client_handshake_address
 
@@ -353,10 +374,11 @@ class CoreEngineProcManager:
                         process_kind="EngineCore",
                     ):
                         proc.start()
-        finally:
-            # Kill other procs if not all are running.
-            if self.finished_procs():
-                self.shutdown()
+        except BaseException:
+            self.shutdown()
+            raise
+        if self.finished_procs():
+            self.shutdown()
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown engine core processes with configurable timeout."""
@@ -372,6 +394,8 @@ class CoreEngineProcManager:
                     process_timeout,
                 )
             shutdown(self.processes, timeout=process_timeout)
+            if self._hisparse_pool_dir is not None:
+                self._hisparse_pool_dir.cleanup()
 
     def monitor_engine_liveness(self) -> None:
         """Monitor engine core process liveness."""
