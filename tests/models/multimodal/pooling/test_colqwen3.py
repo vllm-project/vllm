@@ -13,7 +13,9 @@ import pybase64 as base64
 import pytest
 import torch
 from PIL import Image
+from transformers import AutoModel, AutoTokenizer
 
+from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.entrypoints.pooling.scoring.types import ScoreMultiModalParam
 from vllm.renderers.chat_utils import (
     ChatCompletionContentPartImageParam,
@@ -27,6 +29,8 @@ MODELS = [
     "OpenSearch-AI/Ops-Colqwen3-4B",
     "nvidia/nemotron-colembed-vl-4b-v2",
 ]
+
+NEMOTRON_MODEL = "nvidia/nemotron-colembed-vl-4b-v2"
 
 EMBED_DIMS = {
     "TomoroAI/tomoro-colqwen3-embed-4b": 320,
@@ -44,15 +48,42 @@ TEXT_DOCUMENTS = [
     "This document contains important financial data.",
 ]
 
-DTYPE = "half"
+DTYPE = "float32"
+ATOL = 1e-5
 # The Tomoro model needs room for its vision encoder and a 4096-token KV cache
 # on the 16 GiB devices used by the H200 MIG test lane.
 GPU_MEMORY_UTILIZATION = 0.8
 
 
+def _hf_reference_embeddings(model: str) -> torch.Tensor:
+    tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+    inputs = tokenizer(TEXT_QUERIES[0], return_tensors="pt")
+    hf_model = (
+        AutoModel.from_pretrained(
+            model,
+            dtype=torch.float32,
+            trust_remote_code=True,
+        )
+        .to(torch.device("cuda"))
+        .eval()
+    )
+    inputs = {k: v.to(hf_model.device) for k, v in inputs.items()}
+    with torch.inference_mode():
+        output = hf_model(**inputs)
+    if hasattr(output, "embeddings"):
+        embedding = output.embeddings[0]
+    elif torch.is_tensor(output):
+        embedding = output[0] if output.dim() == 3 else output
+    else:
+        embedding = torch.nn.functional.normalize(output.last_hidden_state[0], dim=-1)
+    return embedding.float().cpu()
+
+
 @pytest.fixture(scope="module", params=MODELS)
 def colqwen3_model(request, vllm_runner):
     model = request.param
+    expected = _hf_reference_embeddings(model)
+    cleanup_dist_env_and_memory()
     with vllm_runner(
         model,
         runner="pooling",
@@ -60,8 +91,10 @@ def colqwen3_model(request, vllm_runner):
         max_model_len=4096,
         enforce_eager=True,
         gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
+        mm_encoder_attn_backend="TORCH_SDPA",
+        attention_config={"backend": "FLEX_ATTENTION"},
     ) as vllm_model:
-        yield model, vllm_model
+        yield model, vllm_model, expected
 
 
 def _make_base64_image(
@@ -163,17 +196,33 @@ def _run_relevance_test(
 
 
 def test_colqwen3_token_embed(colqwen3_model) -> None:
-    model, vllm_model = colqwen3_model
+    model, vllm_model, _ = colqwen3_model
     _run_token_embed_test(vllm_model, model)
 
 
+def test_colqwen3_matches_hf_runtime(colqwen3_model) -> None:
+    model, vllm_model, expected = colqwen3_model
+    outputs = vllm_model.token_embed([TEXT_QUERIES[0]])
+    embedding = torch.tensor(outputs[0])
+    assert embedding.shape == expected.shape
+    try:
+        torch.testing.assert_close(embedding, expected, atol=ATOL, rtol=0)
+    except AssertionError:
+        if model == NEMOTRON_MODEL:
+            pytest.xfail(
+                "Nemotron Colembed needs bidirectional attention and a skipped "
+                "final norm; tracked in #73801."
+            )
+        raise
+
+
 def test_colqwen3_late_interaction_scoring(colqwen3_model) -> None:
-    _, vllm_model = colqwen3_model
+    _, vllm_model, _ = colqwen3_model
     _run_late_interaction_test(vllm_model)
 
 
 def test_colqwen3_relevance_ordering(colqwen3_model) -> None:
-    _, vllm_model = colqwen3_model
+    _, vllm_model, _ = colqwen3_model
     _run_relevance_test(vllm_model)
 
 
@@ -254,15 +303,15 @@ def _run_multimodal_image_query_text_docs_test(
 
 
 def test_colqwen3_multimodal_text_query_image_docs(colqwen3_model) -> None:
-    _, vllm_model = colqwen3_model
+    _, vllm_model, _ = colqwen3_model
     _run_multimodal_text_query_image_docs_test(vllm_model)
 
 
 def test_colqwen3_multimodal_mixed_docs(colqwen3_model) -> None:
-    _, vllm_model = colqwen3_model
+    _, vllm_model, _ = colqwen3_model
     _run_multimodal_mixed_docs_test(vllm_model)
 
 
 def test_colqwen3_multimodal_image_query_text_docs(colqwen3_model) -> None:
-    _, vllm_model = colqwen3_model
+    _, vllm_model, _ = colqwen3_model
     _run_multimodal_image_query_text_docs_test(vllm_model)
