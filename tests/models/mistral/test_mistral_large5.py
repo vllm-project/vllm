@@ -1351,3 +1351,18 @@ def test_ml5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch
     assert observed["indexer_buf"] == 1_048_576 * (576 * 2 // 132) * 2
     assert vllm_config.model_config is target_model_config
     assert draft_model_config.max_model_len == 128_000
+
+
+def test_ml5_local_tensor_names_do_not_need_runai(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Run:ai is only for object storage")
+
+    monkeypatch.setattr(fp8_scales, "list_safetensors", unexpected)
+    with pytest.raises(FileNotFoundError):
+        fp8_scales._read_tensor_names(str(tmp_path))
+    save_file({"a.weight": torch.zeros(1)}, tmp_path / "consolidated.safetensors")
+    assert fp8_scales._read_tensor_names(str(tmp_path)) == {"a.weight"}

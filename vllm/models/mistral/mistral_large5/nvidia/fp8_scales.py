@@ -9,8 +9,6 @@ checkpoint's safetensors headers once during config verification and appends
 unscaled modules to `ModelOptMxFp8Config.exclude_modules`.
 """
 
-from pathlib import Path
-
 from vllm.config import ModelConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -19,7 +17,8 @@ from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
     ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION,
     MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
 )
-from vllm.transformers_utils.runai_utils import list_safetensors
+from vllm.transformers_utils.config import get_safetensors_params_metadata
+from vllm.transformers_utils.runai_utils import is_runai_obj_uri, list_safetensors
 
 logger = init_logger(__name__)
 
@@ -76,7 +75,7 @@ def exclude_ml5_modules_without_fp8_scales(vllm_config: VllmConfig) -> None:
         return
     checkpoint = model_config.model_weights or model_config.model
     try:
-        tensor_names = _read_tensor_names(checkpoint)
+        tensor_names = _read_tensor_names(checkpoint, model_config.revision)
     except FileNotFoundError:
         if load_format == "dummy":
             logger.info(
@@ -134,7 +133,7 @@ def exclude_ml5_draft_latent_projections_without_fp8_scales(
         return
     checkpoint = draft_model_config.model_weights or draft_model_config.model
     try:
-        tensor_names = _read_tensor_names(checkpoint)
+        tensor_names = _read_tensor_names(checkpoint, draft_model_config.revision)
     except FileNotFoundError:
         if load_format == "dummy":
             return
@@ -198,26 +197,19 @@ def _has_fp8_weight_scales(
     return bool(scaled)
 
 
-def _read_tensor_names(checkpoint: str) -> frozenset[str]:
-    """Read tensor names from local or object-storage safetensors headers."""
-    paths = [
-        path
-        for path in list_safetensors(path=checkpoint)
-        if Path(path).match("consolidated*.safetensors")
-        or Path(path).match("*.safetensors")
-    ]
+def _read_tensor_names(checkpoint: str, revision: str | None = None) -> frozenset[str]:
+    """Read tensor names from local, Hub or object-storage safetensors headers."""
+    if not is_runai_obj_uri(checkpoint):
+        names = frozenset(
+            get_safetensors_params_metadata(checkpoint, revision=revision)
+        )
+        if not names:
+            raise FileNotFoundError(f"No safetensors files in {checkpoint}")
+        return names
+
+    paths = list_safetensors(path=checkpoint)
     if not paths:
         raise FileNotFoundError(f"No safetensors files in {checkpoint}")
-
-    # Prefer fast local header read when local files exist (no runai dependency).
-    if all(Path(p).is_file() for p in paths):
-        from safetensors import safe_open
-
-        names: set[str] = set()
-        for p in paths:
-            with safe_open(p, framework="pt") as f:
-                names.update(f.keys())
-        return frozenset(names)
 
     from runai_model_streamer.safetensors_streamer import safetensors_pytorch
 
