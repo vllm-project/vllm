@@ -186,19 +186,12 @@ class ColQwen3Model(Qwen3VLForConditionalGeneration, SupportsLateInteraction):
 
         # Build the projection layer if embed_dim is known
         if self.embed_dim is not None:
-            # ColPali defines `custom_text_proj = nn.Linear(hidden, dim)`, i.e.
-            # bias=True by default, and trained checkpoints ship a
-            # `custom_text_proj.bias`. Construct with a bias and zero-initialize
-            # it: a bias-less checkpoint then behaves identically to bias=False,
-            # while `load_weights` picks up a trained bias instead of silently
-            # dropping it (which shifts every per-token vector).
             self.custom_text_proj = nn.Linear(
                 hidden_size,
                 self.embed_dim,
-                bias=True,
+                bias=False,
                 dtype=head_dtype,
             )
-            nn.init.zeros_(self.custom_text_proj.bias)
         else:
             # Will be created during load_weights when dim is inferred
             self.custom_text_proj = None
@@ -300,19 +293,21 @@ class ColQwen3Model(Qwen3VLForConditionalGeneration, SupportsLateInteraction):
                 if self.custom_text_proj is not None:
                     param_name = name.split(".")[-1]
                     param = getattr(self.custom_text_proj, param_name, None)
+                    if param is None and param_name == "bias":
+                        # ColPali defines the projection with bias=True, so
+                        # checkpoints can carry a trained bias even though the
+                        # layer is built bias-less; attach it on demand.
+                        param = nn.Parameter(
+                            torch.empty(
+                                weight.shape,
+                                device=self.custom_text_proj.weight.device,
+                                dtype=self.custom_text_proj.weight.dtype,
+                            )
+                        )
+                        self.custom_text_proj.bias = param
                     if param is not None:
                         weight = weight.to(device=param.device, dtype=param.dtype)
                         default_weight_loader(param, weight)
                         loaded.add(f"custom_text_proj.{param_name}")
-
-            # A bias-less checkpoint keeps the zero-initialized bias, which is
-            # equivalent to `bias=False`; mark it loaded so the strict check in
-            # `DefaultModelLoader` does not report it as missing.
-            if (
-                self.custom_text_proj is not None
-                and self.custom_text_proj.bias is not None
-                and "custom_text_proj.bias" not in loaded
-            ):
-                loaded.add("custom_text_proj.bias")
 
         return loaded
