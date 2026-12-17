@@ -16,6 +16,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 
 from ..configs import ErgoConfig
 from .akr_attention import ErgoAttentionKernels, decode_only
@@ -102,8 +103,18 @@ class ErgoAttention(nn.Module):
     def process_weights_after_loading(self) -> None:
         self.akr.load(self)
 
-    def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        return self.akr.wo_proj(self, self.core(positions, x))
+    def forward(
+        self,
+        positions: torch.Tensor,
+        x: torch.Tensor,
+        sequence_parallel: bool = False,
+    ) -> torch.Tensor:
+        """With `sequence_parallel`, `x` and the output hold the current rank's
+        `sp_shard` rows."""
+        if sequence_parallel:
+            x = sp_all_gather(x)[: positions.shape[0]]
+        output = self.akr.wo_proj(self, self.core(positions, x))
+        return sp_reduce_scatter(output) if sequence_parallel else output
 
     def core(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """The attention output before `wo` (its input)."""
