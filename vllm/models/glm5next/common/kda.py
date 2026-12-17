@@ -1192,10 +1192,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             assert isinstance(attn_metadata_raw, dict)
             attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
         if attn_metadata_narrowed is None:
-            # Profile/warmup dummy runs may omit mamba-family metadata. They
-            # still norm, as forward does without a fused decode, so the
-            # profiled memory matches a real step.
-            if self._norm_in_forward:
+            # Profile/warmup dummy runs may omit mamba-family metadata. With
+            # AITER's fused decode they still norm, as forward does without a
+            # fused decode, so the profiled memory matches a real step.
+            if self.kda_decode_backend == "aiter":
                 core_attn_out.copy_(self.o_norm(core_attn_out, g2))
             return
         assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
