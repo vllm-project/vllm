@@ -8,11 +8,15 @@ import torch
 
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.config import CUDAGraphMode
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadataBuilder
+from vllm.v1.attention.backends.triton_attn import (
+    TritonAttentionMetadataBuilder,
+)
 from vllm.v1.attention.backends.triton_attn_diffkv import (
     TritonAttentionDiffKVMetadataBuilder,
 )
+from vllm.v1.attention.ops import triton_unified_attention
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 
@@ -248,3 +252,196 @@ def test_whisper_block_pooling_preserves_expanded_slot_mapping():
     assert torch.equal(
         metadata.slot_mapping, torch.tensor([8, 9, 10, 11, -1, -1, -1, -1])
     )
+
+
+class _RDNAAttentionLayer(AttentionLayerBase):
+    """The attributes the TRITON_ATTN builder reads from an attention layer."""
+
+    def __init__(self, num_heads: int, sliding_window: int | None):
+        self.impl = SimpleNamespace(num_heads=num_heads)
+        self.sliding_window = sliding_window
+
+    def get_attn_backend(self):
+        raise NotImplementedError
+
+    def get_kv_cache_config(self, vllm_config):
+        raise NotImplementedError
+
+
+def _rdna_builder(
+    monkeypatch,
+    arch: str,
+    num_heads: int,
+    num_kv_heads: int,
+    sliding_window: int = 0,
+    num_speculative_tokens: int | None = None,
+    capture_sizes: list[int] | None = None,
+) -> TritonAttentionMetadataBuilder:
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.get_cdna_version", lambda: None)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1201", lambda: arch == "gfx1201")
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1100", lambda: arch == "gfx1100")
+    monkeypatch.setattr(triton_unified_attention, "TUNED_ARCH", arch)
+    speculative_config = None
+    if num_speculative_tokens is not None:
+        speculative_config = SimpleNamespace(
+            num_speculative_tokens=num_speculative_tokens,
+            speculator_config=SimpleNamespace(parallel_drafting=False),
+        )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            get_num_attention_heads=lambda _: num_heads,
+            get_num_kv_heads=lambda _: num_kv_heads,
+            get_head_size=lambda: 64,
+            rswa_window=None,
+        ),
+        parallel_config=None,
+        scheduler_config=SimpleNamespace(max_num_seqs=128),
+        speculative_config=speculative_config,
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=(
+                CUDAGraphMode.FULL_AND_PIECEWISE
+                if capture_sizes
+                else CUDAGraphMode.NONE
+            ),
+            cudagraph_capture_sizes=capture_sizes,
+            static_forward_context={
+                "layer.0": _RDNAAttentionLayer(num_heads, sliding_window or None)
+            },
+        ),
+    )
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=num_kv_heads, head_size=64, dtype=torch.bfloat16
+    )
+    return TritonAttentionMetadataBuilder(spec, ["layer.0"], config, "cpu")
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="Imports vllm.platforms.rocm, whose module init requires a CUDA or "
+    "ROCm torch build; not importable on XPU/CPU/TPU.",
+)
+@pytest.mark.parametrize("arch", ["gfx1201", "gfx1100"])
+@pytest.mark.parametrize("num_kv_heads", [1, 2, 4, 8])
+@pytest.mark.parametrize("sliding_window", [0, 1024])
+@pytest.mark.parametrize("num_speculative_tokens", [None, 3])
+def test_rdna_split_kv_scratch_holds_every_tuned_batch(
+    monkeypatch, arch, num_kv_heads, sliding_window, num_speculative_tokens
+):
+    """Every batch that runs the tuned split-KV gets its config's segment count and
+    launch, with a scratch view that holds all of its query tokens."""
+    builder = _rdna_builder(
+        monkeypatch,
+        arch,
+        4 * num_kv_heads,
+        num_kv_heads,
+        sliding_window,
+        num_speculative_tokens,
+    )
+    batch_kinds = [(builder.split_kv_decode, builder.seq_threshold_3D_decode, 1)]
+    if num_speculative_tokens is not None:
+        batch_kinds.append(
+            (
+                builder.split_kv_spec_decode,
+                builder.seq_threshold_3D_spec_decode,
+                1 + num_speculative_tokens,
+            )
+        )
+    for config, threshold, query_len in batch_kinds:
+        assert config is not None
+        for num_seqs in range(1, threshold + 1):
+            batch = BatchSpec(
+                seq_lens=[256] * num_seqs, query_lens=[query_len] * num_seqs
+            )
+            metadata = builder.build(0, create_common_attn_metadata(batch, 16, "cpu"))
+            segments = config.segments(num_seqs, num_kv_heads)
+            assert metadata.num_par_softmax_segments == segments
+            assert metadata.softmax_segm_output.shape[2] == segments
+            assert metadata.softmax_segm_max.shape[0] >= num_seqs * query_len
+            assert metadata.split_kv_launch == config.launch
+
+
+class _SplitKVRecorder:
+    """Stands in for the attention kernels and records whether they ran split-KV."""
+
+    def __init__(self):
+        self.is_3d = None
+
+    def __getitem__(self, grid):
+        def launch(**kwargs):
+            if "IS_3D" in kwargs:
+                self.is_3d = kwargs["IS_3D"]
+
+        return launch
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="Imports vllm.platforms.rocm, whose module init requires a CUDA or "
+    "ROCm torch build; not importable on XPU/CPU/TPU.",
+)
+@pytest.mark.parametrize("arch", ["gfx1201", "gfx1100"])
+@pytest.mark.parametrize("sliding_window", [0, 1024])
+@pytest.mark.parametrize("num_kv_heads", [1, 2, 3, 4, 5, 6, 8])
+def test_rdna_split_kv_choice_survives_cuda_graph_padding(
+    monkeypatch, arch, sliding_window, num_kv_heads
+):
+    """A decode batch of n requests replays the CUDA graph captured for the next
+    capture size, so the launcher must pick 2D/3D for n as it did for that size."""
+    capture_sizes = [1, 2, 4] + list(range(8, 129, 8))
+    num_heads = 2 * num_kv_heads
+    builder = _rdna_builder(
+        monkeypatch,
+        arch,
+        num_heads,
+        num_kv_heads,
+        sliding_window,
+        capture_sizes=capture_sizes,
+    )
+    recorder = _SplitKVRecorder()
+    monkeypatch.setattr(triton_unified_attention, "kernel_unified_attention", recorder)
+    monkeypatch.setattr(triton_unified_attention, "reduce_segments", recorder)
+    kv_cache = torch.empty(
+        (4 * max(capture_sizes), 16, num_kv_heads, 64), dtype=torch.bfloat16
+    )
+
+    def runs_split_kv(num_seqs: int) -> bool:
+        batch = BatchSpec(seq_lens=[64] * num_seqs, query_lens=[1] * num_seqs)
+        m = builder.build(
+            0, create_common_attn_metadata(batch, 16, "cpu", arange_block_indices=True)
+        )
+        q = torch.empty((num_seqs, num_heads, 64), dtype=torch.bfloat16)
+        triton_unified_attention.unified_attention(
+            q=q,
+            k=kv_cache,
+            v=kv_cache,
+            out=torch.empty_like(q),
+            cu_seqlens_q=m.query_start_loc,
+            max_seqlen_q=m.max_query_len,
+            seqused_k=m.seq_lens,
+            max_seqlen_k=m.max_seq_len,
+            softmax_scale=64**-0.5,
+            causal=True,
+            window_size=(sliding_window - 1, 0) if sliding_window else (-1, -1),
+            block_table=m.block_table,
+            softcap=0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            seq_threshold_3D=m.seq_threshold_3D,
+            num_par_softmax_segments=m.num_par_softmax_segments,
+            softmax_segm_output=m.softmax_segm_output,
+            softmax_segm_max=m.softmax_segm_max,
+            softmax_segm_expsum=m.softmax_segm_expsum,
+            split_kv_launch=m.split_kv_launch,
+        )
+        assert recorder.is_3d is not None
+        return recorder.is_3d
+
+    for num_seqs in range(1, max(capture_sizes) + 1):
+        padded = min(size for size in capture_sizes if size >= num_seqs)
+        assert runs_split_kv(num_seqs) == runs_split_kv(padded), (
+            f"{num_seqs} decode requests and their CUDA graph size {padded} "
+            "pick different 2D/3D paths"
+        )
