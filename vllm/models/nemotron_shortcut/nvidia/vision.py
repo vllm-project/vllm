@@ -58,7 +58,6 @@ from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 from vllm.multimodal.parse import (
     ImageSize,
     MultiModalDataItems,
-    MultiModalDataParser,
     VideoProcessorItems,
 )
 from vllm.multimodal.processing import (
@@ -622,40 +621,7 @@ def profile_video_num_frames(
     return max(1, tubelets) * temporal_patch_size
 
 
-class _TimedVideoProcessorItems(VideoProcessorItems):
-    """Video items whose processor-cache key includes the loader metadata.
-
-    For every T the prompt carries each frame's time, which comes from the
-    metadata (`fps`, `frames_indices`). The base class adds the metadata
-    to the key only for `MediaWithBytes` items, so two raw-frame inputs with
-    the same frames and a different fps would share cached timestamps.
-    """
-
-    def get_item_for_hash(self, index: int) -> object:
-        item = super().get_item_for_hash(index)
-        if isinstance(item, tuple) or not isinstance(self.metadata, list):
-            return item
-        metadata = self.metadata[index]
-        return item if metadata is None else (item, metadata)
-
-
-class _NemotronShortcutTimedVideoDataParser(MultiModalDataParser):
-    """Data parser whose video items use `_TimedVideoProcessorItems`."""
-
-    def _parse_video_data(self, data):
-        items = super()._parse_video_data(data)
-        if type(items) is VideoProcessorItems:
-            items = _TimedVideoProcessorItems(items.data, metadata=items.metadata)
-        return items
-
-
 class NemotronShortcutProcessingInfo(BaseProcessingInfo):
-    def get_data_parser(self) -> MultiModalDataParser:
-        return _NemotronShortcutTimedVideoDataParser(
-            expected_hidden_size=self._get_expected_hidden_size(),
-            allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
-        )
-
     def get_hf_config(self) -> PreTrainedConfig:
         return self.ctx.get_hf_config()
 
