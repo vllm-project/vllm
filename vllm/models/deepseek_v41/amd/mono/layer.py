@@ -32,6 +32,7 @@ from .attention.device import (
     CM_DEV,
     THREADS,
     DualBase,
+    first_task,
     gstore,
     kernel_symbol,
     memrealtime,
@@ -48,9 +49,10 @@ from .attention.plan import (
     index_qx_bytes,
 )
 from .common.arch import GFX942
+from .common.grid import GRID_MAX
 from .common.mx import clamp_fp8
 from .common.ops import bf16_pair, butterfly, fp8_pack4, fresh, peer_bases, traced
-from .common.plan import first_task, key_tuple
+from .common.plan import key_tuple
 from .common.sync import Mailbox, dense_put, preg, publish, sreg
 from .sources import SOURCES
 from .stages import gemv as stages_gemv
@@ -164,6 +166,8 @@ class MonoBuild:
             )
             # the shared offload needs that many CTAs (``moe.DSH_RANKS``)
             and moe.DSH_RANKS <= BLOCKS
+            # the 256-CTA layout's (a smaller grid places its stages in passes)
+            and BLOCKS == GRID_MAX
         )
 
     @property
@@ -190,6 +194,8 @@ class MonoBuild:
 
     @property
     def tuned_front(self) -> bool:
+        if BLOCKS != GRID_MAX:
+            return False
         from vllm.platforms.rocm import get_cdna_version
 
         return self.tuned or (
@@ -448,7 +454,9 @@ def _k1_tasks(key: MonoBuild):
         # the gates on CTAs without a wqkv part (past the front's key-table /
         # qkv CTAs) while they fit: on a wqkv CTA a gate holds up its partials
         GATE0 = n_wqkv + s
-    assert GATE0 + s <= BLOCKS
+    # A smaller grid wraps the norm and gate tasks round after the slices: both
+    # wait on the slices only (LIN, PMIX), never on later work.
+    assert GATE0 + s <= BLOCKS or BLOCKS < GRID_MAX
     return NORM0, GATE0
 
 
@@ -1345,7 +1353,7 @@ def build_mono_k2(key: MonoBuild):
     BackM = mb_back.back_lds_members(s, Dims(tp))
     SplitLds, GemvLds = BackM["split"], BackM["gemv"]
     MoeLds = moe.moe_smem(s, rs, False)
-    assert SLICES + 2 * s <= BLOCKS
+    assert BLOCKS < GRID_MAX or SLICES + 2 * s <= BLOCKS
     SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp))
 
     @fx.union
@@ -1623,7 +1631,7 @@ def build_mono_ffn(key: MonoBuild):
     assert rs.experts // 64 in SORT_NETS
     MoeLds = moe.moe_smem(s, rs, False)
     half = peer_half_bytes(tp)
-    assert SLICES + 2 * s <= BLOCKS
+    assert BLOCKS < GRID_MAX or SLICES + 2 * s <= BLOCKS
     SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp))
 
     @fx.union
