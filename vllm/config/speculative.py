@@ -15,6 +15,7 @@ from vllm.config.cache import CacheDType
 from vllm.config.kernel import MoEBackend, validate_moe_backend
 from vllm.config.model import HfOverrides, ModelConfig
 from vllm.config.parallel import ParallelConfig
+from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.config.utils import (
     CompileFactors,
     config,
@@ -129,6 +130,7 @@ _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 _METHOD_SPECIFIC_OPTIONS = (
     "draft_temperature_scale",
     "dspark_draft_topk",
+    "use_confidence_head",
     "draft_lm_head_quantization",
     "index_share_for_mtp_iteration",
     "xpress_topc",
@@ -532,13 +534,13 @@ class SpeculativeConfig:
     If `None`, use the value from the draft model's Hugging Face config."""
 
     # Advanced control
-    draft_lm_head_quantization: Literal["fp8", "nvfp4"] | None = None
-    """Quantize the drafter's copy of a target lm_head it shares (EAGLE, MTP
-    and DeepSeek-V4/V4.1 DSpark), or, with "fp8", the Muse Spark DSpark
-    drafter's own lm_head and Markov head on ROCm or the single_forward and
-    double_forward draft heads. "fp8" uses per-row weight and per-token
-    activation scales on the platform's FP8 linear kernel; "nvfp4" is
-    weight-only on the platform's W4A16 kernel. The target verifies with its
+    draft_lm_head_quantization: QuantSpec | None = None
+    """Online quantization of the drafter's copy of a target lm_head it shares
+    (EAGLE, MTP and DeepSeek-V4/V4.1 DSpark), or, as "fp8" only, of the Muse
+    Spark DSpark drafter's own heads on ROCm and the single_forward and
+    double_forward draft heads. Takes an lm_head spec, or "fp8" for
+    `fp8_per_channel` and "nvfp4" for `nvfp4_weight_only`;
+    `quantization_config.draft_lm_head` sets it. The target verifies with its
     own head, so only the acceptance length can change."""
     use_local_argmax_reduction: bool = False
     """Use vocab-parallel local argmax instead of all-gathering full logits
@@ -632,6 +634,12 @@ class SpeculativeConfig:
     enable_adaptive_verification: bool = False
     """Whether to adaptively size the draft-verification budget from per-request
     confidence. Currently only supported for method="dspark"."""
+
+    use_confidence_head: bool | None = None
+    """Set to False to not build the draft checkpoint's confidence head, so
+    adaptive verification uses the online acceptance estimator instead. By
+    default, the head is used when the checkpoint has one. Currently, the only
+    method with confidence heads is method="dspark"."""
 
     prefill_skip_draft_verification: bool = False
     """On a P/D prefill instance, schedule no draft tokens for the target.
@@ -778,6 +786,7 @@ class SpeculativeConfig:
             "draft_sample_method",
             "draft_temperature_scale",
             "dspark_draft_topk",
+            "use_confidence_head",
             "xpress_topc",
             "fly_window_size",
             "fly_entropy_threshold",
@@ -1986,6 +1995,14 @@ class SpeculativeConfig:
                 f"methods: {registered}."
             )
         return value
+
+    @field_validator("draft_lm_head_quantization", mode="before")
+    @classmethod
+    def _parse_draft_lm_head_quantization(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        aliases = {"fp8": "fp8_per_channel", "nvfp4": "nvfp4_weight_only"}
+        return QuantizationConfigArgs(lm_head=aliases.get(value, value)).lm_head
 
     @field_validator("attention_backend", mode="before")
     @classmethod

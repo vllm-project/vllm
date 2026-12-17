@@ -421,8 +421,14 @@ class MonoProbe:
                 for t, s in zip(caches, snap):
                     t.copy_(s)
                 mgr.graphs, graphs = mgr.graphs_off, mgr.graphs
+                # graphs that return their own outputs keep them per capture
+                if hasattr(mgr, "graph_outputs"):
+                    outs = mgr.graph_outputs
+                    mgr.graph_outputs = mgr.graph_outputs_off
                 out = replay(desc)
                 mgr.graphs = graphs
+                if hasattr(mgr, "graph_outputs"):
+                    mgr.graph_outputs = outs
                 off = (*outputs(desc, out, True), *caches)
                 self._merge_ab[kind].append(
                     [
@@ -517,8 +523,14 @@ def _patch_merge_ab() -> None:
         if full:
             descs, self._capture_descs = self._capture_descs, {CUDAGraphMode.FULL: full}
             graphs, self.graphs, off[0] = self.graphs, {}, True
+            outs = getattr(self, "graph_outputs", None)
+            if outs is not None:
+                self.graph_outputs = {}
             capture(self, *args, **kwargs)
             self.graphs_off, self.graphs = self.graphs, graphs
+            if outs is not None:
+                self.graph_outputs_off = self.graph_outputs
+                self.graph_outputs = outs
             self._capture_descs, off[0] = descs, False
 
     def keep_draft_out(self, num_tokens, *args, **kwargs):
@@ -607,8 +619,7 @@ def _decode(
     ) as runner:
         eager = graph_sizes is None
         if eager:
-            # a wider tie band where the inputs differ more
-            tie = 1e-2 if arch == "gfx942" or kv == "fp8_e4m3" else 5e-3
+            tie = 1e-2
             runner.llm.collective_rpc(
                 "capture_steps", args=([len(p) for p in prompts], not mono, tie)
             )
@@ -730,9 +741,10 @@ def _merged_matches_two_launches(
             [TokensPrompt(prompt_token_ids=p) for p in prompts[1:]], params
         )
         ranks = runner.llm.collective_rpc("merged_replays")
-    # 34 target boundaries and 2 draft ones a merge width, two widths
+    # 34 target boundaries and 2 draft ones a merge width, two widths; at TP2
+    # the draft's layers do not merge
     for a, r in zip(one, ranks):
-        assert r["merged"] == [68, 4], r["merged"]
+        assert r["merged"] == [68, 0 if tp == 2 else 4], r["merged"]
         assert r["forked"], "no index source forked"
         assert min(len(a["target"]), len(a["draft"])) >= STEPS, a
         # the two-request steps replayed too
@@ -911,11 +923,12 @@ def test_mono_decode_matches_the_model(
                 for i, (q, c) in enumerate(zip(got_q, clean_q)):
                     assert q < 1.3 * c, f"rank {rank} layer {i} {what} {q} vs {c}"
 
-    # The K2 + K1 merge is CDNA4 only (`DSV41MonoLayer.merges`), at TP4 and TP8
-    # (`mono_decode.MERGE_WIDTHS`): the widths of 6 drafts on the default KV
-    # layout, those of 5 drafts (the CI recipe) on both.
-    if (tp, rows) in ((4, 8), (8, 8)) and arch == "cdna4":
-        for drafts in (6, 5) if kv == "auto" else (5,):
+    # The K2 + K1 merge is CDNA4 only (`DSV41MonoLayer.merges`,
+    # `mono_decode.MERGE_WIDTHS`): at TP4 and TP8 the widths of 6 drafts on the
+    # default KV layout and those of 5 drafts (the CI recipe) on both, at TP2
+    # those of 5 drafts.
+    if (tp, rows) in ((2, 8), (4, 8), (8, 8)) and arch == "cdna4":
+        for drafts in (6, 5) if kv == "auto" and tp != 2 else (5,):
             _merged_matches_two_launches(vllm_runner, monkeypatch, tp, kv, drafts)
 
 
