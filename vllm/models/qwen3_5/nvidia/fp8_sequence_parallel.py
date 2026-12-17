@@ -8,17 +8,17 @@ from functools import lru_cache
 import torch
 
 from vllm.distributed import get_tp_group
-from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel import (
+from vllm.model_executor.kernels.linear.fp8.block_base import (
     FP8BlockParams,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
-    CutlassFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8.cutlass import (
+    CutlassFp8LinearKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.deep_gemm import (
-    DeepGemmFp8BlockScaledMMKernel,
+from vllm.model_executor.kernels.linear.fp8.deep_gemm import (
+    DeepGemmFp8BlockLinearKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
-    FlashInferFp8DeepGEMMDynamicBlockScaledKernel,
+from vllm.model_executor.kernels.linear.fp8.flashinfer import (
+    FlashInferFp8DeepGemmDynamicBlockLinearKernel,
 )
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -75,13 +75,13 @@ def _kernel(linear, x: torch.Tensor, tokens: int):
     ):
         return None
     kernel = getattr(linear.quant_method, "fp8_linear", None)
-    if isinstance(kernel, FlashInferFp8DeepGEMMDynamicBlockScaledKernel):
+    if isinstance(kernel, FlashInferFp8DeepGemmDynamicBlockLinearKernel):
         # Choose using the full projection size. A small shard must not
         # independently switch a DeepGEMM projection to FlashInfer swapAB.
         if tokens < 32:
             return None
         kernel = kernel.fallback
-    if isinstance(kernel, CutlassFP8ScaledMMLinearKernel):
+    if isinstance(kernel, CutlassFp8LinearKernel):
         # Dynamic tensor-wide scales cannot be computed independently per shard.
         if (
             kernel.input_quant_key() is not None
@@ -90,7 +90,7 @@ def _kernel(linear, x: torch.Tensor, tokens: int):
         ):
             return kernel
         return None
-    if isinstance(kernel, DeepGemmFp8BlockScaledMMKernel):
+    if isinstance(kernel, DeepGemmFp8BlockLinearKernel):
         return kernel
     return None
 
@@ -107,7 +107,7 @@ def fp8_ag_gemm(
     tp = get_tp_group()
     m = x.size(0)
     bias = None if linear.skip_bias_add else linear.bias
-    block = not isinstance(kernel, CutlassFP8ScaledMMLinearKernel)
+    block = not isinstance(kernel, CutlassFp8LinearKernel)
     if block:
         if m % 4 or (tp.world_size == 2 and m < 4096):
             return None
@@ -164,7 +164,7 @@ def fp8_gemm_rs(linear: RowParallelLinear, x: torch.Tensor) -> torch.Tensor | No
     if tp.world_size != 2 or x.size(0) < 2048 * tp.world_size:
         return None
     kernel = _kernel(linear, x, x.size(0))
-    if not isinstance(kernel, CutlassFP8ScaledMMLinearKernel):
+    if not isinstance(kernel, CutlassFp8LinearKernel):
         return None
     pad = -x.size(0) % tp.world_size
     parts = x.chunk(tp.world_size)
