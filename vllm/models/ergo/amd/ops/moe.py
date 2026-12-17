@@ -65,6 +65,7 @@ ROUTES = AmdKernelsRoutes(
         "shared_overlap",
         "tp_stage1",
         "tp_stage2",
+        "tp_fused",
     ),
     needs={"moe_router": ("moe_experts",), "shared_overlap": ("moe_experts",)},
 )

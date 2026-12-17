@@ -17,14 +17,17 @@ them.
   `tp_stage1` route on, whose MXFP8 intermediate comes from the MXFP8 hidden
   rows, straight from fp32, and with the `tp_stage2` route on, whose stage 2
   reads the copy engines' intermediate where it landed, on every copy-engine
-  chunk. At row counts on and around each branch's threshold: a bf16 or an
-  MXFP8 intermediate, gathered by RCCL or on the copy engines in one chunk or
-  in even and uneven token chunks (one exchange after another), and a
-  last-dim or a dim-0 gather of the routed rows. Also replayed from a CUDA
-  graph of a decode-sized step past the launch's widths, whose last rows are
-  graph padding (expert ids -1), on new rows. A row whose top-8 sits at a near
-  tie in the reference may route differently; at most a quarter of a step's
-  rows (one at fewer) may be set aside for that.
+  chunk; and with the `tp_fused` route on, whose one cross-rank launch serves
+  the 17-64-row steps from the MXFP8 hidden rows with an MXFP8 intermediate
+  and adds the shared expert's normed rows itself. At row counts on and around
+  each branch's threshold: a bf16 or an MXFP8 intermediate, gathered by RCCL
+  or on the copy engines in one chunk or in even and uneven token chunks (one
+  exchange after another), and a last-dim or a dim-0 gather of the routed
+  rows. Also replayed from a CUDA graph of a decode-sized step past the
+  launch's widths, whose last rows are graph padding (expert ids -1), on new
+  rows (also on the `tp_fused` launch). A row whose top-8 sits at a near tie
+  in the reference may route differently; at most a quarter of a step's rows
+  (one at fewer) may be set aside for that.
 """
 
 import functools
@@ -42,6 +45,8 @@ from vllm.models.ergo.amd.tp_experts import (
     CE_MIN_TOKENS,
     GATHER_DIM0_MIN_TOKENS,
     MXFP8_MIN_ROUTES,
+    TP_FUSED_MAX_ROWS,
+    TP_FUSED_MIN_ROWS,
     ce_chunks,
 )
 
@@ -55,6 +60,8 @@ ROWS = sorted(
     | {n + d for n in (GATHER_DIM0_MIN_TOKENS, CE_MIN_TOKENS) for d in (-1, 0, 1)}
     | {CE_CHUNK_MIN_TOKENS, CE_CHUNK_MIN_TOKENS + 1}
 )
+# the `tp_fused` steps: its fewest and most rows, and two verify steps between
+FUSED_ROWS = (TP_FUSED_MIN_ROWS, 21, 28, TP_FUSED_MAX_ROWS)
 # a graph-captured step past the launch's widths, and its rows of padding
 GRAPH_ROWS, PADDING = 24, 5
 # (cosine at least, relative L2 error below): fp32 accumulation order, and a
@@ -172,6 +179,7 @@ def _check_layer(tp: int, rank: int, device, routes: tuple[str, ...] = ()) -> No
     # batched tokens up to the largest step, so every step from CE_MIN_TOKENS
     # rows takes the copy engines
     tp_stage1, tp_stage2 = "tp_stage1" in routes, "tp_stage2" in routes
+    tp_fused = "tp_fused" in routes
     vc, model, experts = M.build_model(
         tp, rank, device, ep=False, max_tokens=ROWS[-1], routes=routes
     )
@@ -186,11 +194,26 @@ def _check_layer(tp: int, rank: int, device, routes: tuple[str, ...] = ()) -> No
     # copy-engine steps, the RCCL steps keep AITER's stages. Each route's calls
     # are counted: stage 1 decides the reference per step and must serve at
     # least one, stage 2 must serve every copy-engine chunk.
-    rows = [s for s in ROWS if not routes or s >= CE_MIN_TOKENS]
+    if tp_fused:
+        rows = list(FUSED_ROWS)
+    else:
+        rows = [s for s in ROWS if not routes or s >= CE_MIN_TOKENS]
     entries = (tp_experts.relu2_tp_stage1_mxfp8, tp_experts.relu2_tp_stage2_mxfp8)
     calls: tuple[list, list] = ([], [])
     tp_experts.relu2_tp_stage1_mxfp8 = lambda *a: calls[0].append(1) or entries[0](*a)
     tp_experts.relu2_tp_stage2_mxfp8 = lambda *a: calls[1].append(1) or entries[1](*a)
+    # the fused launch must serve every step of its rows (non-vacuity)
+    assert (moe.tp_fused is not None) == tp_fused
+    fused_calls: list = []
+    if tp_fused:
+        engine = moe.tp_fused.engine
+
+        class _Counting:
+            def __call__(self, *a, **k):
+                fused_calls.append(1)
+                return engine(*a, **k)
+
+        moe.tp_fused.engine = _Counting()
     failures, served_steps = [], 0
     try:
         for s in rows:
@@ -209,8 +232,13 @@ def _check_layer(tp: int, rank: int, device, routes: tuple[str, ...] = ()) -> No
             )
             a8 = mxfp8 and served > 0
             served_steps += a8
-            want, clear = _reference(x, moe, experts[i], tp, rank, mxfp8, a8)
-            want = _folded_reference(want, x, moe, mxfp8)
+            if tp_fused:
+                # MXFP8 hidden rows and intermediate; the shared rows in bf16
+                want, clear = _reference(x, moe, experts[i], tp, rank, True, True)
+                want = _folded_reference(want, x, moe, mxfp8=False)
+            else:
+                want, clear = _reference(x, moe, experts[i], tp, rank, mxfp8, a8)
+                want = _folded_reference(want, x, moe, mxfp8)
             assert M.same_on_every_rank(out), s
             c, r = M.cos(out[clear], want[clear]), M.rel(out[clear], want[clear])
             if int((~clear).sum()) > max(1, s // 4) or not (
@@ -219,19 +247,24 @@ def _check_layer(tp: int, rank: int, device, routes: tuple[str, ...] = ()) -> No
                 failures.append((s, int((~clear).sum()), c, r))
     finally:
         tp_experts.relu2_tp_stage1_mxfp8, tp_experts.relu2_tp_stage2_mxfp8 = entries
+        if tp_fused:
+            moe.tp_fused.engine = engine
     assert not failures, failures
+    assert len(fused_calls) == (len(rows) if tp_fused else 0)
     assert (served_steps > 0) == tp_stage1
     assert moe.ce_gathers[0].exchanges - exchanges == sum(
         s >= CE_MIN_TOKENS for s in rows
     )
     assert len(calls[1]) == (sum(map(ce_chunks, rows)) if tp_stage2 else 0)
-    if not routes:
-        _check_graph(vc, moe, experts[i], tp, rank, device)
+    if not routes or tp_fused:
+        _check_graph(vc, moe, experts[i], tp, rank, device, fused=tp_fused)
 
 
-def _check_graph(vc, moe, experts, tp: int, rank: int, device) -> None:
+def _check_graph(
+    vc, moe, experts, tp: int, rank: int, device, fused: bool = False
+) -> None:
     """A CUDA graph of a step past the launch's widths whose last rows are
-    padding, replayed on new rows."""
+    padding, replayed on new rows (on the `tp_fused` launch with `fused`)."""
     from vllm.config import set_current_vllm_config
     from vllm.distributed.parallel_state import graph_capture
     from vllm.forward_context import set_forward_context
@@ -251,7 +284,7 @@ def _check_graph(vc, moe, experts, tp: int, rank: int, device) -> None:
     x = torch.randn(n, L.HIDDEN, generator=g, device=device).to(M.BF16)
     x_in[:n] = x
     graph.replay()
-    want, clear = _reference(x, moe, experts, tp, rank, mxfp8=False)
+    want, clear = _reference(x, moe, experts, tp, rank, mxfp8=fused, a8=fused)
     want = _folded_reference(want, x, moe, mxfp8=False)
     got = out[:n]
     assert M.same_on_every_rank(got)
@@ -273,7 +306,8 @@ def _remote(tp: int, *checks):
 
 @pytest.mark.skipif(not M.on_gfx950(), reason="AITER's MXFP4 experts on gfx950")
 @pytest.mark.parametrize(
-    "routes", [(), ("tp_stage1",), ("tp_stage2",), ("tp_stage1", "tp_stage2")]
+    "routes",
+    [(), ("tp_stage1",), ("tp_stage2",), ("tp_stage1", "tp_stage2"), ("tp_fused",)],
 )
 @pytest.mark.parametrize("tp", L.SUPPORTED_TPS)
 def test_tp_experts_match_the_reference(

@@ -194,7 +194,10 @@ def _make_model_state_cls():
             warm_up_drafters()
 
         def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            from vllm.models.ergo.amd.tp_experts import poll_tp_fused
+
             poll_drafters()
+            poll_tp_fused()
             return super().compute_sample_logits(hidden_states)
 
     return ErgoRocmModelState

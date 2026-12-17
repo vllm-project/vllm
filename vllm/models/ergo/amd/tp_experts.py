@@ -48,6 +48,10 @@ from .ops.moe import (
 )
 
 if TYPE_CHECKING:
+    from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.tp import (
+        TensorParallelExperts,
+    )
+
     from vllm.distributed.device_communicators.rocm_sdma_all_gather import SdmaAllGather
 
 logger = init_logger(__name__)
@@ -639,3 +643,92 @@ class HsplitExperts:
             )  # fmt: skip
         else:
             output.copy_(tp.all_gather(mine, dim=-1))
+
+
+# Steps of route `tp_fused`: the fused launch takes up to 64 rows; smaller steps
+# are the monokernel's.
+TP_FUSED_MIN_ROWS = 17
+TP_FUSED_MAX_ROWS = 64
+# One fused-launch engine per device, shared by the layers (its IPC pool and
+# control words are collective to create).
+_tp_fused_engine: dict[torch.device, "TensorParallelExperts"] = {}
+
+
+class TpFusedExperts:
+    """Route `tp_fused`: one layer's routed experts and shared term on the
+    fused TP launch. The router gives MXFP8 rows and the global top-k (no
+    sort); the sort launch and the fused launch then leave every rank holding
+    the whole rows (routed plus the shared expert's normed rows)."""
+
+    def __init__(self, moe, experts, routing, engine) -> None:
+        self.moe, self.routing, self.engine = moe, routing, engine
+        routed = moe.experts.routed_experts
+        qc = experts.quant_config
+        u8 = torch.uint8
+        self.w = (routed.w13_weight.view(u8), qc.w1_scale.view(u8),
+                  routed.w2_weight.view(u8), qc.w2_scale.view(u8))  # fmt: skip
+        self.norm_scale = routed.expert_output_norm_scale
+        self.shared_scale = moe.shared_expert_output_norm.scale
+
+    @classmethod
+    def prepare(cls, moe, experts) -> "TpFusedExperts | None":
+        if not ROUTES.on("tp_fused"):
+            return None
+        from amd_kernels.moe import prepare_expert_routing
+        from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.tp import (
+            TensorParallelExperts,
+        )
+
+        tp = get_tp_group()
+        routing = prepare_expert_routing(
+            moe.gate.weight.data,
+            moe.router_bias.data,
+            moe.top_k,
+            float(moe.routed_scaling_factor),
+            expert_offset=0,
+            sort=False,
+        )
+        if isinstance(routing, str):
+            logger.warning("Ergo TP fused experts off: %s", routing)
+            return None
+        dev = moe.router_bias.device
+        first = dev not in _tp_fused_engine
+        if first:
+            # collective: every rank creates it at its first MoE layer
+            _tp_fused_engine[dev] = TensorParallelExperts(
+                tp.rank_in_group, tp.world_size, tp.cpu_group, dev
+            )
+        engine = _tp_fused_engine[dev]
+        self = cls(moe, experts, routing, engine)
+        if first:
+            engine.warm_up(*self.w, self.norm_scale, shared_scale=self.shared_scale)
+            logger.info(
+                "Ergo TP fused experts (route tp_fused): %d..%d rows",
+                TP_FUSED_MIN_ROWS,
+                TP_FUSED_MAX_ROWS,
+            )
+        return self
+
+    def serves(self, x: torch.Tensor) -> bool:
+        return TP_FUSED_MIN_ROWS <= x.shape[0] <= TP_FUSED_MAX_ROWS
+
+    def __call__(self, x: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
+        r = self.routing(x.contiguous())
+        out = self.engine(
+            r.codes, r.scales, *self.w, r.topk_weights, r.topk_ids, self.norm_scale,
+            self.moe.eps, shared=shared, shared_scale=self.shared_scale,
+        )  # fmt: skip
+        return out
+
+
+def poll_tp_fused() -> None:
+    """Fail-stop when a fused launch set its sticky error word (a wait for a
+    peer rank passed its deadline, or the routing differed between ranks).
+    Graph replays never reach Python, so the model state polls this every step;
+    the read is asynchronous (no host sync)."""
+    for engine in _tp_fused_engine.values():
+        if err := engine.poll_errors():
+            raise RuntimeError(
+                f"Ergo TP fused experts: rank {engine.rank} error word {err} "
+                "(a wait for a peer rank timed out, or the ranks' routing differed)"
+            )

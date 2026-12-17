@@ -12,6 +12,7 @@ from torch import nn
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config import VllmConfig
 from vllm.config.quantization import user_activation_override
+from vllm.distributed import get_tp_group
 from vllm.distributed.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -70,7 +71,7 @@ from .ops.moe import (
     pack_routes,
     rocm_aiter_relu2_mxfp4_routes,
 )
-from .tp_experts import CeGathers, ErgoRoutedExperts, HsplitExperts
+from .tp_experts import CeGathers, ErgoRoutedExperts, HsplitExperts, TpFusedExperts
 
 logger = init_logger(__name__)
 
@@ -407,6 +408,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             routed_experts.moe_config.skip_final_all_reduce = True
         self._tp_shared: torch.Tensor | None = None
         self.hsplit_experts: HsplitExperts | None = None
+        self.tp_fused: TpFusedExperts | None = None
         # the H-split experts' copy-engine all-gathers, owned by the model
         self.ce_gathers: CeGathers | None = None
         self.max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -541,6 +543,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             self.hsplit_experts = experts.hsplit_experts = HsplitExperts(
                 self, experts, self.mxfp8_activations
             )
+            self.tp_fused = TpFusedExperts.prepare(self, experts)
         else:
             experts.post_gemm2_hook = self._finalize_routes
         self._prepare_amd_kernels(experts)
@@ -758,6 +761,13 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             return sp_reduce_scatter(routed), sp_reduce_scatter(shared)
         if self.akr_experts is not None and self.akr_experts.serves(x):
             return self._forward_amd_kernels(x)
+        if self.tp_fused is not None and self.tp_fused.serves(x):
+            up, _ = self.shared_up_proj(x)
+            # the shared expert's rows of this rank, then the fused TP launch
+            # adds their normed rows to the routed rows
+            act = get_tp_group().all_gather(self.shared_act_fn(up), dim=-1)
+            shared_rows = self.hsplit_experts._shared_rows(act)
+            return self.tp_fused(x, shared_rows), None
         if self.hsplit_experts is not None:
             # The shared expert rides the routed chain, which adds its normed
             # rows to the routed rows.
