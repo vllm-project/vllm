@@ -220,20 +220,31 @@ class Internlm2ToolParser(ToolParser):
             text, action = text.split("<|action_start|><|plugin|>")
             action = action.split("<|action_end|>".strip())[0]
             action = action[action.find("{") :]
-            action_dict = json.loads(action)
-            name, parameters = (
-                action_dict["name"],
-                json.dumps(
-                    action_dict.get("parameters", action_dict.get("arguments", {})),
-                    ensure_ascii=False,
-                ),
-            )
+            try:
+                action_dict = json.loads(action)
+                name = action_dict["name"]
+            except (json.JSONDecodeError, KeyError, TypeError):
+                # The action block is cut off, for example when max_tokens lands
+                # inside the call, or it is not the object internlm emits.
+                # Return the text as content, the way the streaming path does,
+                # instead of raising and failing the whole response.
+                logger.warning(
+                    "Could not parse InternLM2 tool call from %r, returning text",
+                    model_output,
+                )
+                return ExtractedToolCallInformation(
+                    tools_called=False, tool_calls=[], content=model_output
+                )
 
             if not tools or name not in [t.function.name for t in tools]:
-                ExtractedToolCallInformation(
+                return ExtractedToolCallInformation(
                     tools_called=False, tool_calls=[], content=text
                 )
 
+            parameters = json.dumps(
+                action_dict.get("parameters", action_dict.get("arguments", {})),
+                ensure_ascii=False,
+            )
             tool_calls = [
                 ToolCall(function=FunctionCall(name=name, arguments=parameters))
             ]
