@@ -151,8 +151,9 @@ def _num_running_requests(metrics_text: str) -> float:
 async def _wait_for_running_request(
     metrics_url: str,
     timeout: float = _INFLIGHT_REQUEST_START_TIMEOUT,
+    count: int = 1,
 ) -> float:
-    """Wait until the server reports a running request, returning the delay.
+    """Wait until the server reports `count` running requests, returning the delay.
 
     `ShutdownState.inflight_requests` is incremented before the HTTP call is
     awaited, so it only shows that a client coroutine started. Draining can
@@ -165,10 +166,12 @@ async def _wait_for_running_request(
         while time.monotonic() < deadline:
             response = await metrics_client.get(metrics_url)
             response.raise_for_status()
-            if _num_running_requests(response.text) > 0:
+            if _num_running_requests(response.text) >= count:
                 return time.monotonic() - start
             await asyncio.sleep(_INFLIGHT_REQUEST_POLL_INTERVAL)
-    raise AssertionError(f"No request reached the running state within {timeout}s")
+    raise AssertionError(
+        f"{count} request(s) did not reach the running state within {timeout}s"
+    )
 
 
 @pytest.mark.skip_rust_frontend(
@@ -444,7 +447,8 @@ async def test_wait_timeout_with_short_duration():
 @pytest.mark.asyncio
 async def test_wait_timeout_aborts_requests_past_deadline():
     """Verify a request still running at the drain deadline ends with
-    finish_reason='abort' and the server exits within the budget."""
+    finish_reason='abort', or a 503 if it is a P/D prefill that has no KV to
+    hand over, and the server exits within the budget."""
     wait_timeout = 2
     server_args = [
         "--dtype",
@@ -478,14 +482,28 @@ async def test_wait_timeout_aborts_requests_past_deadline():
                 extra_body={"ignore_eos": True},
             )
         )
-        await _wait_for_running_request(remote_server.url_for("metrics"))
+        prefill_request = asyncio.create_task(
+            client.completions.create(
+                model=MODEL_NAME,
+                prompt="Write a story: ",
+                max_tokens=8000,
+                extra_body={
+                    "ignore_eos": True,
+                    "kv_transfer_params": {"do_remote_decode": True},
+                },
+            )
+        )
+        await _wait_for_running_request(remote_server.url_for("metrics"), count=2)
 
         start_time = time.time()
         proc.send_signal(signal.SIGTERM)
 
-        response = await asyncio.wait_for(
-            request, timeout=wait_timeout + _SHUTDOWN_DETECTION_TIMEOUT
+        response, prefill_error = await asyncio.wait_for(
+            asyncio.gather(request, prefill_request, return_exceptions=True),
+            timeout=wait_timeout + _SHUTDOWN_DETECTION_TIMEOUT,
         )
+        assert isinstance(prefill_error, openai.InternalServerError), prefill_error
+        assert prefill_error.status_code == 503
         assert response.choices[0].finish_reason == "abort", (
             f"Expected the request to be aborted at the drain deadline, got "
             f"finish_reason={response.choices[0].finish_reason!r}"

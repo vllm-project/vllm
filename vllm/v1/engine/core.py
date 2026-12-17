@@ -2731,6 +2731,20 @@ class EngineCoreProc(EngineCore):
             # Map client_index to list of request_ids that belong to that client.
             by_client = defaultdict[int, set[str]](set)
             for request in aborted_reqs:
+                if (request.kv_transfer_params or {}).get("do_remote_decode"):
+                    # A P/D router could take an abort for a completed prefill.
+                    error = RequestError(
+                        code="prefill_aborted",
+                        message="Prefill was aborted before completion. Please retry.",
+                        retryable=True,
+                    )
+                    self._send_finish_outputs_to_client(
+                        [request.request_id],
+                        request.client_index,
+                        FinishReason.ERROR,
+                        error,
+                    )
+                    continue
                 by_client[request.client_index].add(request.request_id)
             for client_index, req_ids in by_client.items():
                 self._send_abort_outputs_to_client(list(req_ids), client_index)
