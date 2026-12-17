@@ -339,6 +339,7 @@ def _skip_config(**over):
             enabled=True,
             disabled_routes=over.pop("disabled_routes", ()),
             ergo_relu2_row_skip=True,
+            ergo_fused_ep_prefill=over.pop("fused_ep_prefill", False),
         ),
     )
     cfg = SimpleNamespace(
@@ -359,6 +360,8 @@ def _skip_config(**over):
         ({}, None),
         # the monokernel reads w2 in AITER's layout
         ({"monokernel": True}, "exclude each other"),
+        # the fused-EP prefill route reads w2 in AITER's layout too
+        ({"fused_ep_prefill": True}, "ergo_fused_ep_prefill"),
         # the route runs one contiguous block of experts per rank
         ({"enable_expert_parallel": False}, "needs expert parallelism"),
         ({"enable_eplb": True}, "no EPLB"),
