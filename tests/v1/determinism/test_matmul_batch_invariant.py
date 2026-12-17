@@ -394,5 +394,6 @@ def test_tuned_split_k_shapes_batch_invariance(monkeypatch, family, n, k):
         assert torch.equal(out, full[:16])
     # Split-K must change the bits, or the checks above could not fail.
     table = bi_configs._TUNED_MATMUL_CONFIGS_FOR_DEVICE
+    assert table is not None
     monkeypatch.setitem(table, (n, k), table[(n, k)]._replace(split_k=1))
     assert not torch.equal(bi.linear_batch_invariant(x[:16], w, bias), full[:16])
