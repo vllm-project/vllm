@@ -74,7 +74,7 @@ def test_read_mode_does_not_gate_the_manager(tmp_path):
     job for a manager that cannot write. The manager keeps no direction state
     of its own, so it still accepts a store if called directly."""
     spec = _make_spec(tmp_path, access_mode="read")
-    manager = spec.get_manager()
+    manager = spec.get_manager(None)
     key = make_offload_key(b"block-hash", 0)
 
     output = manager.prepare_store(

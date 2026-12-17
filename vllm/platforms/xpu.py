@@ -324,7 +324,10 @@ class XPUPlatformBase(Platform):
         dtype: torch.dtype,
         backend: "AttentionBackendEnum | None" = None,
     ) -> "AttentionBackendEnum":
-        if dtype == torch.float32:
+        if dtype == torch.float32 and backend in (
+            None,
+            AttentionBackendEnum.FLASH_ATTN,
+        ):
             logger.warning_once(
                 "Flash Attention on XPU does not support float32 dtype. "
                 "Falling back to Triton Attention backend for vit attention."
@@ -432,6 +435,10 @@ class XPUPlatformBase(Platform):
                     "Use an unquantized KV cache dtype or disable "
                     "VLLM_BATCH_INVARIANT."
                 )
+
+        cache_config = vllm_config.cache_config
+        if cache_config.enable_extensible_kv_cache is None:
+            cache_config.enable_extensible_kv_cache = False
 
         compilation_config = vllm_config.compilation_config
         if compilation_config.compile_sizes is None:
@@ -753,6 +760,12 @@ class XPUPlatformBase(Platform):
     @classmethod
     def use_custom_op_collectives(cls) -> bool:
         return True
+
+    @classmethod
+    def get_accelerator_view_from_cpu_tensor(
+        cls, cpu_tensor: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.ops._C.get_xpu_view_from_cpu_tensor(cpu_tensor)
 
 
 # Level Zero Sysman (pyzes) backed XPU platform.

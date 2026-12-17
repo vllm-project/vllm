@@ -67,7 +67,13 @@ class FSOffloadingManager(OffloadingManager):
         return RequestOffloadingContext()
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext,
+        *,
+        record_sync: bool = True,
+    ) -> LookupResult:
         if key in self._index:
             self._index.move_to_end(key)
             return LookupResult.HIT
@@ -105,6 +111,7 @@ class FSOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
         keys_to_store = [
             k for k in keys if k not in self._index and k not in self._storing

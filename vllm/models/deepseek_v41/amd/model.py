@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterable
 from functools import partial
 from itertools import islice
 
+import numpy as np
 import regex as re
 import torch
 import torch.nn as nn
@@ -1443,11 +1444,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
                 if is_pp_missing_parameter(name, self):
                     break
-                if name not in params_dict:
-                    head, _, leaf = name.rpartition(".")
-                    suffixed = f"{head}.base_layer.{leaf}"
-                    if suffixed in params_dict:
-                        name = suffixed
                 name = _resolve_param_name(name)
                 param = params_dict[name]
                 weight_loader = param.weight_loader
@@ -1496,13 +1492,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 else:
                     if is_pp_missing_parameter(name, self):
                         continue
-                    # Non-LoRA params on a LoRA-wrapped module live at
-                    # ``<head>.base_layer.<leaf>``; the checkpoint is plain.
-                    if name not in params_dict:
-                        head, _, leaf = name.rpartition(".")
-                        suffixed = f"{head}.base_layer.{leaf}"
-                        if suffixed in params_dict:
-                            name = suffixed
                     name = _resolve_param_name(name)
                     param = params_dict[name]
                     weight_loader = getattr(
@@ -1595,10 +1584,6 @@ def _make_deepseek_v4_weights_mapper(
         # ``w{1,2,3}_weight_scale`` (no _inv suffix). Linear scales use the
         # parameter name registered by their quantization method.
         scale_regex = {
-            # ``.base_layer.``-namespace variant (LoRA-wrapped experts).
-            re.compile(
-                r"(\.experts\.\d+\.w[123]\.base_layer)\.scale$"
-            ): r"\1.weight_scale",
             re.compile(r"(\.experts\.\d+\.w[123])\.scale$"): r"\1.weight_scale",
             # The ``embed.weight`` -> ``embed_tokens.weight`` suffix rule
             # renames the engram fp8 table but not its scale; route the
@@ -1616,10 +1601,6 @@ def _make_deepseek_v4_weights_mapper(
         # scales as ``w{13,2}_weight_scale_inv``. Map all ``.scale`` keys
         # there.
         scale_regex = {
-            # ``.base_layer.``-namespace variant of the above.
-            re.compile(
-                r"(\.experts\.\d+\.w[123]\.base_layer)\.scale$"
-            ): r"\1.weight_scale_inv",
             # Same engram reroute as the fp4 branch above.
             re.compile(r"(engram\.embed)\.scale$"): r"\1_tokens.weight_scale_inv",
             # Quark exports spell the same tensor ``embed.weight_scale``,
@@ -1674,6 +1655,15 @@ class DeepseekV4MixtureOfExperts(MixtureOfExperts):
         self.num_routed_experts = example_moe.n_routed_experts
         self.num_shared_experts = example_moe.n_shared_experts
         self.num_redundant_experts = example_moe.n_redundant_experts
+
+    def initial_physical_to_logical_map(self) -> torch.Tensor | None:
+        """The EPLB initial placement (`EPLBConfig.initial_placement`) the
+        MegaMoE experts loaded their weights in, or None for the default."""
+        rows = [getattr(moe.experts, "phys2log", None) for moe in self.moe_mlp_layers]
+        if not rows or all(r is None for r in rows):
+            return None
+        assert all(r is not None for r in rows)
+        return torch.from_numpy(np.stack(rows))
 
     def update_physical_experts_metadata(
         self,
@@ -1795,6 +1785,10 @@ class DeepseekV41LLMForCausalLM(
 
     @staticmethod
     def get_model_state_cls():
+        if envs.VLLM_DSV41_EXPERT_COUNTS:
+            from .expert_counts import ExpertCountsModelState
+
+            return ExpertCountsModelState
         from .model_state import DeepseekV41RocmModelState
 
         return DeepseekV41RocmModelState

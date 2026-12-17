@@ -850,6 +850,8 @@ class AttentionImplBase(ABC, Generic[T]):
     # TODO add support to more backends:
     # https://github.com/vllm-project/vllm/issues/25584
     supports_quant_query_input: bool = False
+    # Also pass the original query when this backend needs both representations.
+    requires_unquantized_query: bool = False
 
     dcp_world_size: int
     dcp_rank: int
@@ -1063,6 +1065,7 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
     """MLA attention implementation with forward_mqa and forward_mha methods."""
 
     supports_pcp: bool = True
+    use_shardq: bool = False
 
     def get_fp8_ds_mla_row_bytes(self) -> int:
         return 656
