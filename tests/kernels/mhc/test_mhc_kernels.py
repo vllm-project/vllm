@@ -919,6 +919,35 @@ def test_mhc_boundary_correctness(num_tokens):
         torch.testing.assert_close(result, ref, atol=atol, rtol=rtol)
 
 
+@pytest.mark.skipif(not HAS_TILELANG_MHC, reason="TileLang MHC support required")
+def test_mhc_boundary_warmup_enables_capture():
+    hidden, num_tokens = 5120, 29
+    if mhc_boundary_weight(hidden, 4, torch.device(DEVICE)) is None:
+        pytest.skip("The CuTe DSL mHC boundary needs SM100 and CuTe DSL")
+    from vllm.models.deepseek_v41.nvidia.ops.mhc_boundary import (
+        mhc_shifted_post_pre_boundary,
+        prepare_boundary_weight,
+        warmup_mhc_boundary,
+    )
+
+    set_random_seed(0)
+    args, _ = _shifted_post_pre_case(num_tokens, hidden)
+    boundary_args = list(args)
+    boundary_args[5] = prepare_boundary_weight(args[5])
+    warmup_mhc_boundary(hidden, args[12], [1, num_tokens, 512])
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = mhc_shifted_post_pre_boundary(*boundary_args)
+    assert captured is not None
+    graph.replay()
+
+    eager = mhc_shifted_post_pre_boundary(*boundary_args)
+    assert eager is not None
+    for actual, expected in zip(captured, eager, strict=True):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 def sinkhorn_normalize_ref(x: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:
     x = x.softmax(-1) + eps
     x = x / (x.sum(-2, keepdim=True) + eps)

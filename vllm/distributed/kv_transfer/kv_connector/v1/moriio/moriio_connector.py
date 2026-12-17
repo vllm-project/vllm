@@ -18,12 +18,14 @@ import numpy as np
 import torch
 import zmq
 
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     clip_ssm_state_blocks,
     get_current_attn_backends,
+    sliding_window_transfer_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -300,6 +302,35 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
         return False
+
+    @classmethod
+    def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
+        """Prefer a head-major block layout (LBHNC) for non-MLA models.
+
+        With heterogeneous TP (e.g. a TP4 producer feeding a TP1 consumer) each
+        producer rank writes only its own KV heads into the consumer's blocks.
+        In a token-major layout (LBNHC) those heads are interleaved per token,
+        so one block needs block_size RDMA writes of a single head slice each
+        instead of one contiguous write, and long prompts exceed the QP send
+        queue depth ("SQ full"). Same choice as NixlConnector, including its
+        MLA rule: an MLA cache has one latent head replicated on every rank, so
+        the layout does not matter there.
+
+        The AITER shuffle KV layout is left to the attention backend: its decode
+        kernel needs K and V as separate dense planes (LHBNC), which LBHNC
+        breaks. LHBNC keeps heads outside tokens, so transfers stay contiguous.
+        """
+        if vllm_config.model_config is None:
+            return None
+        if vllm_config.model_config.use_mla:
+            return None
+        if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
+            return None
+        logger.info_once(
+            "MoRIIOConnector setting KV cache layout to LBHNC (head-major blocks: "
+            "one RDMA write per block per head slice)."
+        )
+        return "LBHNC"
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
@@ -727,7 +758,8 @@ class MoRIIOConnectorScheduler:
             if self.mode == MoRIIOMode.WRITE and any(
                 issubclass(g.manager_cls, SlidingWindowManager)
                 and not any(
-                    isinstance(spec, MLAAttentionSpec) for spec in g.distinct_specs
+                    isinstance(spec, MLAAttentionSpec)
+                    for spec in g.kv_cache_specs.values()
                 )
                 for g in kv_cache_config.transfer_groups
             ):
@@ -737,16 +769,8 @@ class MoRIIOConnectorScheduler:
                     "--disable-hybrid-kv-cache-manager."
                 )
 
-        sw_sizes_tokens: list[tuple[int, int]] = [
-            (p.sliding_window, g.block_size)
-            if isinstance(p := g.manager_config.params, SlidingWindowManager.Params)
-            else (0, self.block_size)
-            for g in kv_cache_config.transfer_groups
-        ]
-        # +1 conservatively covers window/block boundary overlap.
         self.blocks_per_sw = [
-            cdiv(n_tokens, block_size) + 1 if n_tokens else 0
-            for n_tokens, block_size in sw_sizes_tokens
+            sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
         ]
         # Per-group block size over transfer_groups (matching blocks_per_sw and
         # the connector's block payload), used to clamp each full-attention group
@@ -2920,7 +2944,7 @@ class MoRIIOConnectorWorker:
                     "MoRIIO KDA conv transfer requires the DS (dim-first) "
                     "state layout; set VLLM_SSM_CONV_STATE_LAYOUT=DS"
                 )
-            self._conv_decomp = derive_mamba_conv_split(mamba_spec, self.world_size)
+            self._conv_decomp = derive_mamba_conv_split(mamba_spec)
         # KDA layers use packed pages with different geometry; only record
         # attention tensor shapes here.
         self.kv_cache_shapes = {
