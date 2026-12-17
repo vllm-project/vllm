@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+from array import array
 from dataclasses import dataclass
 
 import pytest
@@ -614,7 +615,7 @@ def make_scheduler_output(
                     mm_features=[],
                     sampling_params=None,
                     pooling_params=None,
-                    block_ids=block_ids,
+                    packed_block_ids=tuple(array("i", g) for g in block_ids),
                     num_computed_tokens=0,
                     lora_request=None,
                     prefill_token_ids=[],
