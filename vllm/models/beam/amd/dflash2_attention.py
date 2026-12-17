@@ -20,6 +20,7 @@ import torch
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.utils.platform_utils import num_compute_units
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -159,6 +160,11 @@ class BeamDFlash2AttentionBackend(AttentionBackend):
     def supports_sliding_window(cls) -> bool:
         return True
 
+    @classmethod
+    def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
+        # gfx950 (MI350X/MI355X) is the validated ROCm architecture.
+        return current_platform.is_rocm() and capability == DeviceCapability(9, 5)
+
     @staticmethod
     def get_impl_cls() -> type["BeamDFlash2AttentionImpl"]:
         return BeamDFlash2AttentionImpl
@@ -183,6 +189,20 @@ class BeamDFlash2AttentionImpl(AttentionImpl[BeamDFlash2AttentionMetadata]):
         kv_sharing_target_layer_name: str | None = None,
         sinks: torch.Tensor | None = None,
     ) -> None:
+        from vllm.compilation.backends import model_tag
+
+        vllm_config = get_current_vllm_config()
+        model_config = vllm_config.model_config
+        # A registered backend can be selected explicitly, even for target layers.
+        if (
+            model_tag != "dflash_head"
+            or vllm_config.speculative_config is None
+            or model_config is None
+            or "DFlash2BeamDraftModel" not in model_config.architectures
+        ):
+            raise ValueError(
+                "BEAM_DFLASH2_SPLIT_KV requires a Beam DFlash2 draft layer."
+            )
         if alibi_slopes is not None or sinks is not None:
             raise NotImplementedError(
                 "Beam DFlash2 attention supports neither ALiBi nor sinks."
@@ -203,7 +223,6 @@ class BeamDFlash2AttentionImpl(AttentionImpl[BeamDFlash2AttentionMetadata]):
         device_index = torch.accelerator.current_device_index()
         device = torch.device("cuda", device_index)
         self.target_programs = 2 * num_compute_units(device_index)
-        vllm_config = get_current_vllm_config()
         scheduler_config = vllm_config.scheduler_config
         rows = _get_workspace_rows(
             max_num_reqs=scheduler_config.max_num_seqs,

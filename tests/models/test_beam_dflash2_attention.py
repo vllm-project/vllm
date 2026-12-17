@@ -59,7 +59,13 @@ def test_explicit_dflash_backend_respects_per_kind_precedence(
     assert _has_explicit_dflash_attention_backend(attention_config) is expected
 
 
-def test_default_dflash_backend_is_selected_for_beam_configuration():
+@pytest.mark.parametrize(
+    ("major", "minor", "selected"),
+    [(9, 4, False), (9, 5, True), (11, 0, False)],
+)
+def test_default_dflash_backend_is_selected_for_beam_configuration(
+    monkeypatch, major, minor, selected
+):
     from vllm.config import (
         AttentionConfig,
         CacheConfig,
@@ -70,8 +76,11 @@ def test_default_dflash_backend_is_selected_for_beam_configuration():
     from vllm.models.beam.amd.dflash2_attention import (
         BeamDFlash2AttentionBackend,
     )
+    from vllm.platforms.interface import DeviceCapability
     from vllm.utils.torch_utils import set_default_torch_dtype
 
+    capability = DeviceCapability(major, minor)
+    monkeypatch.setattr(current_platform, "get_device_capability", lambda: capability)
     cache_config = CacheConfig(cache_dtype="auto")
     vllm_config = VllmConfig(
         attention_config=AttentionConfig(use_non_causal=True),
@@ -82,7 +91,7 @@ def test_default_dflash_backend_is_selected_for_beam_configuration():
         set_default_torch_dtype(torch.bfloat16),
     ):
         backend = _default_dflash_attention_backend(128, cache_config)
-    assert backend is BeamDFlash2AttentionBackend
+    assert backend is (BeamDFlash2AttentionBackend if selected else None)
 
 
 def test_dflash_metadata_builder_can_be_constructed():
@@ -201,6 +210,64 @@ def _run(q, kv, query_start_loc, seq_lens, block_table, window, causal, **scales
         **scales,
     )
     return out
+
+
+def test_fused_insert_and_split_kv_with_large_head_stride():
+    from vllm.models.beam.amd.attention_ops import beam_qk_norm_rope
+
+    device = torch.device("cuda")
+    if torch.accelerator.get_memory_info(device)[0] < 5 * 2**30:
+        pytest.skip("needs free memory for the >4 GiB strided BF16 cache")
+
+    torch.manual_seed(0)
+    head_size, page_size = 128, 16
+    num_heads, num_kv_heads = 6, 3
+    token_stride = 2 * head_size
+    block_stride = page_size * token_stride
+    head_stride = 2**30 + block_stride
+    # Each stride fits int32, but the third head's offset does not.
+    # Leave the padding untouched; only one token per head is read and written.
+    kv = torch.empty_strided(
+        (1, num_kv_heads, page_size, token_stride),
+        (block_stride, head_stride, token_stride, 1),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    q = torch.randn((1, num_heads * head_size), dtype=kv.dtype, device=device)
+    k = torch.randn((1, num_kv_heads * head_size), dtype=kv.dtype, device=device)
+    v = torch.randn_like(k)
+    weight = torch.ones(head_size, dtype=kv.dtype, device=device)
+    slot = torch.zeros(1, dtype=torch.int64, device=device)
+    q_out, k_out = beam_qk_norm_rope(
+        q,
+        k,
+        weight,
+        weight,
+        1e-6,
+        slot,
+        None,
+        head_size,
+        value=v,
+        kv_cache=kv,
+        slot_mapping=slot,
+    )
+    torch.testing.assert_close(
+        kv[0, :, 0, :head_size], k_out.view(num_kv_heads, head_size)
+    )
+    torch.testing.assert_close(kv[0, :, 0, head_size:], v.view(num_kv_heads, head_size))
+
+    out = _run(
+        q_out.view(1, num_heads, head_size),
+        kv,
+        torch.tensor([0, 1], dtype=torch.int32, device=device),
+        torch.ones(1, dtype=torch.int32, device=device),
+        torch.zeros((1, 1), dtype=torch.int32, device=device),
+        window=4096,
+        causal=False,
+    )
+    # Single-key attention must return the value, broadcast over its GQA group.
+    expected = v.view(1, num_kv_heads, head_size).repeat_interleave(2, dim=1)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("causal", [False, True])
@@ -359,7 +426,19 @@ def test_split_kv_fp8_cache_matches_reference(causal, window, page_size):
     torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
 
 
-def test_impl_fp8_cache_update_and_forward_matches_reference():
+def test_impl_rejects_non_draft_use():
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.models.beam.amd.dflash2_attention import BeamDFlash2AttentionImpl
+
+    with (
+        set_current_vllm_config(VllmConfig()),
+        pytest.raises(ValueError, match="requires a Beam DFlash2 draft layer"),
+    ):
+        BeamDFlash2AttentionImpl(num_heads=5, head_size=128, scale=128**-0.5)
+
+
+def test_impl_fp8_cache_update_and_forward_matches_reference(monkeypatch):
+    from vllm.compilation.backends import set_model_tag
     from vllm.config import SchedulerConfig, VllmConfig, set_current_vllm_config
     from vllm.models.beam.amd.dflash2_attention import (
         BeamDFlash2AttentionImpl,
@@ -405,7 +484,15 @@ def test_impl_fp8_cache_update_and_forward_matches_reference():
             is_encoder_decoder=False,
         )
     )
-    with set_current_vllm_config(config):
+    monkeypatch.setattr(
+        config, "model_config", SimpleNamespace(architectures=["DFlash2BeamDraftModel"])
+    )
+    monkeypatch.setattr(
+        config,
+        "speculative_config",
+        SimpleNamespace(speculator_config=SimpleNamespace(num_lookahead_tokens=6)),
+    )
+    with set_current_vllm_config(config), set_model_tag("dflash_head"):
         impl = BeamDFlash2AttentionImpl(
             num_heads=num_heads,
             num_kv_heads=1,
