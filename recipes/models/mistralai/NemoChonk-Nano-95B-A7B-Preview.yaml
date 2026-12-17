@@ -1,0 +1,83 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+meta:
+  title: "Mistral 5 NemoChonk Nano Preview"
+  slug: "nemochonk-nano-95b-a7b-preview"
+  provider: "Mistral AI"
+  description: "Hybrid Gated DeltaProduct and sparse MQA mixture-of-experts model with built-in MTP."
+  date_added: 2026-12-17
+  date_updated: 2026-12-17
+  tasks: [text]
+  default_hardware: mi355x
+  hardware:
+    mi355x: verified
+
+model:
+  model_id: "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+  min_vllm_version: "0.36.0"
+  nightly_required: true
+  install:
+    docker: false
+    pip:
+      note: "Run inside the validated ROCm runtime vllm/vllm-openai-rocm@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d with MI355X devices exposed. This installs the tokenizer and overlays the pinned vLLM Python source; no published wheel or standalone image contains the port at validation time."
+      command: |
+        git clone --branch mistral5-nemochonk-gfx950 https://github.com/jamesETsmith/vllm.git vllm-gfx950
+        git -C vllm-gfx950 checkout --detach 6300c42da17dfd4ff0bacff8a1b1cde85c70ecc1
+        python3 -m pip install 'mistral-common[image]==2.0.0rc1'
+        export PYTHONPATH="$PWD/vllm-gfx950${PYTHONPATH:+:$PYTHONPATH}"
+  architecture: moe
+  parameter_count: "95B"
+  active_parameters: "7B"
+  context_length: 1048576
+  base_args:
+    - "--revision"
+    - "9cd610c3f4de49ebdaed5ca745acee74757713d6"
+    - "--tokenizer-revision"
+    - "9cd610c3f4de49ebdaed5ca745acee74757713d6"
+    - "--tokenizer-mode"
+    - "mistral"
+    - "--config-format"
+    - "mistral"
+    - "--load-format"
+    - "mistral"
+    - "--safetensors-load-strategy"
+    - "eager"
+    - "--max-model-len"
+    - "131072"
+  base_env:
+    VLLM_ROCM_USE_AITER: "1"
+    OMP_NUM_THREADS: "1"
+
+features:
+  reasoning:
+    description: "Parse Mistral reasoning separately from the answer."
+    args: ["--reasoning-parser", "mistral"]
+  tool_calling:
+    description: "Enable the Mistral tool-call parser and automatic tool choice."
+    args: ["--tool-call-parser", "mistral", "--enable-auto-tool-choice"]
+  spec_decoding:
+    description: "Draft three tokens using the checkpoint's built-in MTP head."
+    args: ["--speculative-config", '{"method":"mtp","num_speculative_tokens":3}']
+
+opt_in_features: [tool_calling]
+
+variants:
+  default:
+    precision: mxfp4
+    vram_minimum_gb: 76
+    description: "Preview checkpoint with MXFP4 routed experts and MXFP8 linear weights."
+    supported_hardware: [mi355x]
+    tp: { mi355x: 2 }
+
+compatible_strategies: [single_node_tp]
+strategy_overrides:
+  single_node_tp:
+    tp: 2
+
+guide: |
+  Validated for text serving on two MI355X GPUs with TP2 and MTP3.
+  Full five-shot GSM8K scored 97.65% with the recipe's 131,072-token context
+  cap. The checkpoint advertises a 1M-token window, but that configuration was
+  not validated for Nano on MI355X.
+
+  - [Model card](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+  - [Validated ROCm source](https://github.com/jamesETsmith/vllm/commit/6300c42da17dfd4ff0bacff8a1b1cde85c70ecc1)
