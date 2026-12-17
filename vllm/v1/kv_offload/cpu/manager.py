@@ -56,8 +56,8 @@ class _RequestCacheAccess:
     key_groups: dict[int, list[OffloadKey]] = field(default_factory=dict)
     seen_keys: set[OffloadKey] = field(default_factory=set)
     inserted_keys: set[OffloadKey] = field(default_factory=set)
-    # Keys stored from the GPU, without tiering promotions. Recorded only for a
-    # request-scoped cpu.invalidate, which drops them when the request finishes.
+    # Chunks stored from the GPU by key, without tiering promotions. Recorded only
+    # for a request-scoped cpu.invalidate, which drops them when the request finishes.
     stored_chunks: dict[OffloadKey, ChunkStatus] | None = None
     reused_keys: set[OffloadKey] = field(default_factory=set)
     store_miss_keys: set[OffloadKey] = field(default_factory=set)
@@ -185,11 +185,7 @@ class CPUOffloadingManager(OffloadingManager):
         applied = not_cached = retained = 0
         for key, expected in targets:
             chunk = self._policy.get(key)
-            if (
-                chunk is None
-                or chunk.invalidated
-                or (expected is not None and chunk is not expected)
-            ):
+            if chunk is None or chunk.invalidated or chunk is not expected:
                 not_cached += 1
                 continue
             if chunk.retained:
@@ -329,7 +325,9 @@ class CPUOffloadingManager(OffloadingManager):
         if invalidations.invalidate_request and state.stored_chunks is None:
             state.stored_chunks = {}
         if invalidations.lease_keys:
-            self._invalidate((key, None) for key in invalidations.lease_keys)
+            self._invalidate(
+                (key, self._policy.get(key)) for key in invalidations.lease_keys
+            )
         return RequestOffloadingContext()
 
     @override
