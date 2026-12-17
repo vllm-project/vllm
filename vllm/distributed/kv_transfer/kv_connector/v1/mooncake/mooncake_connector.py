@@ -85,7 +85,6 @@ from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
-from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
@@ -1961,11 +1960,6 @@ class MooncakeConnectorScheduler:
             self._pending_layerwise_sends: set[str] = set()
             self._aborted_layerwise_reqs: dict[ReqId, TransferId] = {}
             self._completed_layerwise_sends: set[str] = set()
-            for index, group in enumerate(self.kv_cache_config.transfer_groups):
-                if issubclass(group.manager_cls, SlidingWindowManager):
-                    self.blocks_per_sw[index] = (
-                        cdiv(group.sliding_window_reach, group.block_size) + 1
-                    )
 
     def get_sw_clipped_blocks(
         self,
@@ -2444,10 +2438,6 @@ class MooncakeConnectorWorker:
         self.num_sender_workers = kv_transfer_config.kv_connector_extra_config.get(
             "num_workers", 10
         )
-        # Create more tasks than workers to keep the thread pool saturated.
-        # Tasks can await async events, so a surplus (2x is a robust heuristic)
-        # prevents workers from idling.
-        self.num_sender_tasks = self.num_sender_workers * 2
         protocol = kv_transfer_config.kv_connector_extra_config.get(  # type: ignore[union-attr]
             "mooncake_protocol", "rdma"
         )
@@ -2575,12 +2565,12 @@ class MooncakeConnectorWorker:
                 thread_name_prefix="vllm-mooncake-sender",
                 initializer=self._bind_sender_thread_device,
             )
+            # Bound transfer admission to match the executor pool.
+            self._sender_transfer_semaphore = asyncio.Semaphore(self.num_sender_workers)
             logger.debug(
                 "Mooncake Prefiller: use %d workers to send kvcaches",
                 self.num_sender_workers,
             )
-            # An asyncio queue to buffer incoming requests for the sender
-            self.sender_worker_queue = asyncio.Queue[tuple[bytes, bytes]]()
             self.sender_loop = asyncio.new_event_loop()
             # Background thread for processing new sending requests.
             self._sender_listener_t = threading.Thread(
@@ -2860,7 +2850,8 @@ class MooncakeConnectorWorker:
         sock = self.async_zmq_ctx.socket(zmq.ROUTER)
         if self._layerwise:
             sock.setsockopt(zmq.LINGER, 0)
-        sender_tasks: list[asyncio.Task] = []
+        # Per-request tasks avoid readiness HoL; transfer concurrency stays bounded.
+        sender_tasks: set[asyncio.Task[None]] = set()
         try:
             self.side_channel_port = sock.bind_to_random_port(f"tcp://{self.hostname}")
             logger.debug(
@@ -2869,26 +2860,19 @@ class MooncakeConnectorWorker:
                 self.side_channel_port,
             )
             await self.register_worker_with_bootstrap()
-
-            # Create async worker tasks that process items from the queue
-            sender_tasks = [
-                asyncio.create_task(self._sender_worker(sock))
-                for _ in range(self.num_sender_tasks)
-            ]
             if not self._layerwise:
-                sender_tasks.append(
-                    asyncio.create_task(self._expire_sends_periodically())
-                )
-
+                sender_tasks.add(asyncio.create_task(self._expire_sends_periodically()))
             ready_event.set()
             while True:
                 identity, metadata_bytes = await sock.recv_multipart()
-                # Answer lease control messages here, not in a sender worker:
-                # those can all be waiting for prefills, and a lease must not
-                # wait for one.
+                # Handle lease control inline so it never queues behind transfers.
                 if await self._handle_control_message(identity, metadata_bytes, sock):
                     continue
-                await self.sender_worker_queue.put((identity, metadata_bytes))
+                task = asyncio.create_task(
+                    self._handle_sender_request(sock, identity, metadata_bytes)
+                )
+                sender_tasks.add(task)
+                task.add_done_callback(sender_tasks.discard)
         except zmq.ContextTerminated:
             logger.debug("ZMQ context terminated, exiting Mooncake sender thread.")
         except Exception as e:
@@ -2898,10 +2882,12 @@ class MooncakeConnectorWorker:
         finally:
             if self._layerwise:
                 sock.close(linger=0)
-            # Clean up worker tasks
-            for task in sender_tasks:
+            # Clean up in-flight sender tasks
+            pending_tasks = list(sender_tasks)
+            for task in pending_tasks:
                 task.cancel()
-            await asyncio.gather(*sender_tasks, return_exceptions=True)
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
             if not self._layerwise:
                 sock.close(linger=0)
 
@@ -2950,28 +2936,27 @@ class MooncakeConnectorWorker:
                 send_meta.expire_time = max(send_meta.expire_time, new_expire_time)
         return MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH)
 
-    async def _sender_worker(self, sock: zmq.asyncio.Socket):
-        while True:
+    async def _handle_sender_request(
+        self,
+        sock: zmq.asyncio.Socket,
+        identity: bytes,
+        metadata_bytes: bytes,
+    ) -> None:
+        try:
+            await self._handle_side_channel_message(identity, metadata_bytes, sock)
+        except (asyncio.CancelledError, zmq.ContextTerminated):
+            return
+        except Exception as e:
+            logger.error("Error processing Mooncake xfer request: %s", e)
+            error_response = MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.ERROR, err_msg=str(e)
+            )
             try:
-                identity, metadata_bytes = await self.sender_worker_queue.get()
-                try:
-                    await self._handle_side_channel_message(
-                        identity, metadata_bytes, sock
-                    )
-                except Exception as e:
-                    logger.error("Error processing Mooncake xfer request: %s", e)
-                    error_response = MooncakeXferResponse(
-                        status=MooncakeXferResponseStatus.ERROR, err_msg=str(e)
-                    )
-                    await sock.send_multipart(
-                        (identity, self._encoder.encode(error_response))
-                    )
-                finally:
-                    self.sender_worker_queue.task_done()
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error("Error in _sender_worker: %s", e)
+                await sock.send_multipart(
+                    (identity, self._encoder.encode(error_response))
+                )
+            except zmq.ZMQError:
+                logger.debug("ZMQ socket closed while sending Mooncake error response.")
 
     async def _handle_side_channel_message(
         self,
@@ -3131,131 +3116,145 @@ class MooncakeConnectorWorker:
             for d_req_id, send_meta in pending_reqs.items()
         ]
 
-        while wait_tasks:
-            done, pending = await asyncio.wait(
-                wait_tasks,
-                timeout=envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-
-            if not done:
-                # Timeout, abort all pending requests.
-                for task in wait_tasks:
-                    task.cancel()
-                logger.warning(
-                    "Timeout waiting for P side ready: %s", list(pending_reqs)
+        try:
+            while wait_tasks:
+                done, pending = await asyncio.wait(
+                    wait_tasks,
+                    timeout=envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-                response = MooncakeXferResponse(
-                    status=MooncakeXferResponseStatus.FINISH,
-                    err_reqs=list(pending_reqs),
-                    err_msg="Timeout waiting for P side ready.",
-                    layout_id=meta.layout_id,
-                )
-                await sock.send_multipart((identity, self._encoder.encode(response)))
-                break
 
-            wait_tasks = list(pending)
-            response_status = (
-                MooncakeXferResponseStatus.CONTINUE
-                if wait_tasks
-                else MooncakeXferResponseStatus.FINISH
-            )
-            ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
-            try:
+                if not done:
+                    # Timeout, abort all pending requests.
+                    logger.warning(
+                        "Timeout waiting for P side ready: %s", list(pending_reqs)
+                    )
+                    response = MooncakeXferResponse(
+                        status=MooncakeXferResponseStatus.FINISH,
+                        err_reqs=list(pending_reqs),
+                        err_msg="Timeout waiting for P side ready.",
+                        layout_id=meta.layout_id,
+                    )
+                    await sock.send_multipart(
+                        (identity, self._encoder.encode(response))
+                    )
+                    break
+
+                wait_tasks = list(pending)
+                response_status = (
+                    MooncakeXferResponseStatus.CONTINUE
+                    if wait_tasks
+                    else MooncakeXferResponseStatus.FINISH
+                )
+                done_reqs: list[tuple[ReqId, SendBlockMeta]] = []
                 for task in done:
                     d_req_id, send_meta = task.result()
                     del pending_reqs[d_req_id]
-                    # Do we still in reqs_need_send (not expired)?
-                    if send_meta.transfer_id in self.reqs_need_send:
-                        # Mark it sending to avoid expiration.
-                        send_meta.sending += 1
-                        ready_reqs.append((d_req_id, send_meta))
-                        if not send_meta.need_send:
-                            self.resolve_need_send(
-                                send_meta,
-                                remote_tp_ranks,
-                                meta.remote_pp_size,
-                                meta.remote_pcp_size,
+                    done_reqs.append((d_req_id, send_meta))
+
+                async with self._sender_transfer_semaphore:
+                    ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
+                    try:
+                        for d_req_id, send_meta in done_reqs:
+                            # Recheck after admission in case KV expired while queued.
+                            if (
+                                self.reqs_need_send.get(send_meta.transfer_id)
+                                is send_meta
+                            ):
+                                # Mark it sending to avoid expiration.
+                                send_meta.sending += 1
+                                ready_reqs.append((d_req_id, send_meta))
+                                if not send_meta.need_send:
+                                    self.resolve_need_send(
+                                        send_meta,
+                                        remote_tp_ranks,
+                                        meta.remote_pp_size,
+                                        meta.remote_pcp_size,
+                                    )
+                            else:
+                                # Otherwise (expired, very unlikely), just forget it.
+                                logger.warning(
+                                    "Request %s expired before sending on P side.",
+                                    d_req_id,
+                                )
+
+                        (
+                            src_ptrs,
+                            dst_ptrs,
+                            lengths,
+                            err_reqs,
+                            err_msg,
+                        ) = await self._build_transfer_params(
+                            ready_reqs,
+                            meta,
+                            local_regions,
+                            remote_regions,
+                        )
+                        err_req_set = set(err_reqs)
+                        ok_ready_reqs = [
+                            (d_req_id, send_meta)
+                            for d_req_id, send_meta in ready_reqs
+                            if d_req_id not in err_req_set
+                        ]
+
+                        if len(src_ptrs):
+                            remote_session = (
+                                f"{meta.remote_hostname}:{meta.remote_port}"
                             )
-                    else:
-                        # Otherwise (expired, very unlikely), just forget it.
-                        logger.warning(
-                            "Request %s expired before sending on P side.", d_req_id
-                        )
+                            transfer_err_msg = await self.sender_loop.run_in_executor(
+                                self._sender_executor,
+                                self._send_blocks,
+                                remote_session,
+                                src_ptrs,
+                                dst_ptrs,
+                                lengths,
+                            )
+                            if transfer_err_msg is not None:
+                                err_msg = (
+                                    transfer_err_msg
+                                    if err_msg is None
+                                    else f"{err_msg}; {transfer_err_msg}"
+                                )
+                                err_reqs = list(err_reqs)
+                                for d_req_id, _ in ok_ready_reqs:
+                                    err_reqs.append(d_req_id)
+                                    err_req_set.add(d_req_id)
+                                ok_ready_reqs = []
 
-                (
-                    src_ptrs,
-                    dst_ptrs,
-                    lengths,
-                    err_reqs,
-                    err_msg,
-                ) = await self._build_transfer_params(
-                    ready_reqs,
-                    meta,
-                    local_regions,
-                    remote_regions,
+                        for d_req_id, send_meta in ready_reqs:
+                            if d_req_id in err_req_set:
+                                continue
+
+                            send_meta.sent += 1
+                            if (
+                                send_meta.sent == send_meta.need_send
+                                and self._drop_transfer(send_meta.transfer_id)
+                                is not None
+                            ):
+                                self.finished_sending_reqs.add(send_meta.p_req_id)
+                    finally:
+                        for _, send_meta in ready_reqs:
+                            send_meta.sending -= 1
+
+                response = MooncakeXferResponse(
+                    status=response_status,
+                    ok_reqs=[d_req_id for d_req_id, _ in ok_ready_reqs] or None,
+                    err_reqs=err_reqs or None,
+                    err_msg=err_msg,
+                    layout_id=meta.layout_id,
+                    kv_checksums={
+                        d_req_id: send_meta.kv_checksums
+                        for d_req_id, send_meta in ok_ready_reqs
+                        if send_meta.kv_checksums is not None
+                    }
+                    or None,
                 )
-                err_req_set = set(err_reqs)
-                ok_ready_reqs = [
-                    (d_req_id, send_meta)
-                    for d_req_id, send_meta in ready_reqs
-                    if d_req_id not in err_req_set
-                ]
-
-                if len(src_ptrs):
-                    remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
-                    transfer_err_msg = await self.sender_loop.run_in_executor(
-                        self._sender_executor,
-                        self._send_blocks,
-                        remote_session,
-                        src_ptrs,
-                        dst_ptrs,
-                        lengths,
-                    )
-                    if transfer_err_msg is not None:
-                        err_msg = (
-                            transfer_err_msg
-                            if err_msg is None
-                            else f"{err_msg}; {transfer_err_msg}"
-                        )
-                        err_reqs = list(err_reqs)
-                        for d_req_id, _ in ok_ready_reqs:
-                            err_reqs.append(d_req_id)
-                            err_req_set.add(d_req_id)
-                        ok_ready_reqs = []
-
-                for d_req_id, send_meta in ready_reqs:
-                    if d_req_id in err_req_set:
-                        continue
-
-                    send_meta.sent += 1
-                    if (
-                        send_meta.sent == send_meta.need_send
-                        and self._drop_transfer(send_meta.transfer_id) is not None
-                    ):
-                        self.finished_sending_reqs.add(send_meta.p_req_id)
-            except BaseException:
+                await sock.send_multipart((identity, self._encoder.encode(response)))
+        finally:
+            if wait_tasks:
                 for task in wait_tasks:
                     task.cancel()
-                raise
-            finally:
-                for _, send_meta in ready_reqs:
-                    send_meta.sending -= 1
-
-            response = MooncakeXferResponse(
-                status=response_status,
-                ok_reqs=[d_req_id for d_req_id, _ in ok_ready_reqs] or None,
-                err_reqs=err_reqs or None,
-                err_msg=err_msg,
-                layout_id=meta.layout_id,
-                kv_checksums={
-                    d_req_id: send_meta.kv_checksums
-                    for d_req_id, send_meta in ok_ready_reqs
-                    if send_meta.kv_checksums is not None
-                }
-                or None,
-            )
-            await sock.send_multipart((identity, self._encoder.encode(response)))
+                await asyncio.gather(*wait_tasks, return_exceptions=True)
 
     def _expected_peer_workers(
         self, remote_tp_ranks: Collection[int], remote_pp_size: int
