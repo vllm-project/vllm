@@ -308,19 +308,58 @@ def test_control_client_wakes_warm_connection_and_closes_promptly(
 ) -> None:
     """Warm-peer requests and close() must wake the poller immediately."""
     monkeypatch.setattr(control, "_CONTROL_POLL_INTERVAL_MS", 5000)
-    addresses, _ = mooncake_control_server
+    addresses, requests = mooncake_control_server
+    idle_poll_cond = threading.Condition()
+    idle_poll_requests = 0
+    poller_class = control.zmq.Poller
+
+    class TrackingPoller:
+        def __init__(self) -> None:
+            self._poller = poller_class()
+
+        def poll(self, timeout: int | None = None) -> list[tuple[Any, int]]:
+            if timeout is None and len(self._poller.sockets) > 1:
+                with idle_poll_cond:
+                    nonlocal idle_poll_requests
+                    idle_poll_requests = max(idle_poll_requests, requests[0])
+                    idle_poll_cond.notify_all()
+            return self._poller.poll(timeout=timeout)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._poller, name)
+
+    def wait_for_idle_poll(expected_requests: int) -> None:
+        with idle_poll_cond:
+            assert idle_poll_cond.wait_for(
+                lambda: idle_poll_requests >= expected_requests,
+                timeout=2.0,
+            )
+
+    monkeypatch.setattr(control.zmq, "Poller", TrackingPoller)
     client = control.ControlClient(timeout_ms=5000)
+    closed = False
     try:
         assert client.request(addresses[0], {"op": "ping"}) == {"ports": [19020, 19021]}
-        # Let the I/O thread re-enter poller.poll() with the warm monitor socket.
-        time.sleep(0.02)
+        wait_for_idle_poll(1)
+
         t0 = time.monotonic()
         assert client.request(addresses[0], {"op": "ping"}) == {"ports": [19020, 19021]}
         assert time.monotonic() - t0 < 1.0
+        wait_for_idle_poll(2)
+
+        closer = threading.Thread(target=client.close, daemon=True)
+        closer.start()
+        closer.join(timeout=1.0)
+        closed_promptly = not closer.is_alive()
+        if not closed_promptly:
+            with contextlib.suppress(OSError):
+                client._wake_w.send(b"\x01")
+            closer.join(timeout=1.0)
+        closed = not closer.is_alive()
+        assert closed_promptly
     finally:
-        t0 = time.monotonic()
-        client.close()
-        assert time.monotonic() - t0 < 1.0
+        if not closed:
+            client.close()
     assert client._wake_r.fileno() == -1
     assert client._wake_w.fileno() == -1
 
