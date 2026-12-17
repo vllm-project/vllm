@@ -65,7 +65,11 @@ class AsyncEplbExecutor:
         self.thread.start()
 
     def submit(self, name: str, fn: Callable[..., Any], **kwargs: Any) -> Future:
-        """Queue `fn(stream, **kwargs)`; `name` is for the log if it raises."""
+        """Queue `fn(stream, **kwargs)`; `name` is for the log if it raises.
+
+        Jobs run in submission order, so a job sees every event recorded
+        before it was submitted.
+        """
         future: Future = Future()
         self._jobs.put((future, name, partial(fn, **kwargs)))
         return future
@@ -118,34 +122,42 @@ class AsyncEplbLayerResult:
 
 
 @dataclass(slots=True)
-class Idle:
-    """No cycle; ready for the next one."""
+class NoRebalanceState:
+    """No cycle; the job of a reset cycle may still be running."""
 
 
 @dataclass(slots=True)
-class Running:
-    """The job of the first layer in `layers_left` is submitted or finished."""
+class ActiveRebalanceState:
+    """The job of the first layer in `layers_pending` is submitted or finished."""
 
     # Layers not applied yet, with the load stats on each model's first layer.
-    layers_left: deque[tuple["EplbModelState", int, EplbStats | None]]
+    layers_pending: deque[tuple["EplbModelState", int, EplbStats | None]]
     job: Future = field(init=False)
     # The workers' vote on the previous layer's apply, until it is read.
-    apply_vote: Future | None = None
+    previous_apply_vote: Future | None = None
     start_time: float = 0.0
 
 
 @dataclass(slots=True)
-class Finishing:
+class FinalVotePendingState:
     """Every layer is applied; the vote on the last one is not read yet."""
 
     apply_vote: Future
 
 
 @dataclass(slots=True)
-class Failed:
+class FailedRebalanceState:
     """The cycle failed on some rank; every call raises until a reset."""
 
     cause: BaseException
+
+
+RunnerState = (
+    NoRebalanceState
+    | ActiveRebalanceState
+    | FinalVotePendingState
+    | FailedRebalanceState
+)
 
 
 class AsyncEplbRunner:
@@ -162,7 +174,7 @@ class AsyncEplbRunner:
         self._executor = AsyncEplbExecutor(device_index, get_ep_group().rank_in_group)
         self._policy = policy
         self._migration_batching = migration_batching
-        self._state: Idle | Running | Finishing | Failed = Idle()
+        self._state: RunnerState = NoRebalanceState()
         # Set by a reset; the jobs of the cycle then transfer nothing.
         self._stop = threading.Event()
         # A layer failed to apply on this rank, or the device failed right after
@@ -171,23 +183,28 @@ class AsyncEplbRunner:
 
     @property
     def cycle_running(self) -> bool:
-        return isinstance(self._state, Running)
+        return self._active is not None
+
+    @property
+    def _active(self) -> ActiveRebalanceState | None:
+        state = self._state
+        return state if isinstance(state, ActiveRebalanceState) else None
 
     def start(self, cycle: list[tuple["EplbModelState", EplbStats]]) -> None:
         """Start a cycle of the given models and their load stats. Every EP rank
         must call this in the same step.
         """
         self.raise_if_failed()
-        assert isinstance(self._state, Idle)
+        assert isinstance(self._state, NoRebalanceState)
         self._stop = threading.Event()
-        running = Running(
+        active = ActiveRebalanceState(
             deque(
                 (model_state, layer_idx, None if layer_idx else stats)
                 for model_state, stats in cycle
                 for layer_idx in range(model_state.model.num_moe_layers)
             )
         )
-        if not running.layers_left:
+        if not active.layers_pending:
             return
         error, main_stream_done = None, None
         try:
@@ -195,8 +212,8 @@ class AsyncEplbRunner:
             main_stream_done.record()
         except Exception as exc:
             error = exc
-        self._submit_job(running, None, main_stream_done, error)
-        self._state = running
+        self._submit_job(active, None, main_stream_done, error)
+        self._state = active
 
     def raise_if_failed(self) -> None:
         """Raise on every rank if the cycle failed on any rank.
@@ -205,25 +222,25 @@ class AsyncEplbRunner:
         every forward, so that none runs on placements that differ. The workers
         vote while this thread prepares the forward, so it normally does not wait.
         """
-        state = self._state
-        if isinstance(state, Failed):
-            self._raise(state)
-        if isinstance(state, Idle) or state.apply_vote is None:
-            return
-        if (error := state.apply_vote.exception()) is not None:
-            self._fail(error)
-        if isinstance(state, Running):
-            state.apply_vote = None
-        else:
-            self._state = Idle()
+        match self._state:
+            case FailedRebalanceState() as failed:
+                self._raise(failed)
+            case ActiveRebalanceState(previous_apply_vote=Future() as vote) as active:
+                if (error := vote.exception()) is not None:
+                    self._fail(error)
+                active.previous_apply_vote = None
+            case FinalVotePendingState(apply_vote=vote):
+                if (error := vote.exception()) is not None:
+                    self._fail(error)
+                self._state = NoRebalanceState()
 
     def poll(self) -> None:
         """Apply the layer if every rank finished its job. Called by every EP
         rank once per step; raises on every rank if a job failed on any rank.
         """
         self.raise_if_failed()
-        if isinstance(self._state, Running) and self._all_ranks_done(self._state):
-            self._finish_layer(self._state)
+        if (active := self._active) is not None and self._all_ranks_done(active):
+            self._finish_layer(active)
 
     def reset(self) -> None:
         """Drop the cycle and clear the error, for fault recovery.
@@ -236,7 +253,7 @@ class AsyncEplbRunner:
         after it.
         """
         self._stop.set()
-        self._state = Idle()
+        self._state = NoRebalanceState()
 
     def drain(self) -> None:
         """Drop the cycle once every rank finished its submitted job, so that
@@ -244,12 +261,12 @@ class AsyncEplbRunner:
         nothing; a full rearrange is expected to follow.
         """
         self.raise_if_failed()
-        if not isinstance(self._state, Running):
+        if (active := self._active) is None:
             return
         logger.info("Draining the async EPLB cycle")
-        while not self._all_ranks_done(self._state):
+        while not self._all_ranks_done(active):
             time.sleep(0.001)
-        self._state = Idle()
+        self._state = NoRebalanceState()
 
     def shutdown(self, timeout: float | None) -> None:
         """Stop the worker thread after its jobs; a reset stops them first."""
@@ -259,19 +276,20 @@ class AsyncEplbRunner:
         """The layer of the running job and the EP ranks still running it.
         Called by every EP rank in the same step, while a cycle is running.
         """
-        assert isinstance(self._state, Running)
-        model_state, layer_idx, _ = self._state.layers_left[0]
+        active = self._active
+        assert active is not None
+        model_state, layer_idx, _ = active.layers_pending[0]
         ep_group = get_ep_group()
         busy = torch.zeros(ep_group.world_size, dtype=torch.int32)
-        busy[ep_group.rank_in_group] = int(not self._state.job.done())
+        busy[ep_group.rank_in_group] = int(not active.job.done())
         ep_group.cpu_all_reduce_(busy)
         return model_state, layer_idx, busy.nonzero().flatten().tolist()
 
-    def _finish_layer(self, running: Running) -> None:
-        result: AsyncEplbLayerResult | None = running.job.result()
+    def _finish_layer(self, active: ActiveRebalanceState) -> None:
+        result: AsyncEplbLayerResult | None = active.job.result()
         # Every rank resets between the same two steps, so no job here was stopped.
         assert result is not None
-        model_state, layer_idx, _ = running.layers_left.popleft()
+        model_state, layer_idx, _ = active.layers_pending.popleft()
         error, main_stream_done = None, None
         try:
             main_stream_done = torch.Event()
@@ -287,7 +305,7 @@ class AsyncEplbRunner:
                     num_layers,
                     num_layers,
                     model_state.model_name,
-                    time.perf_counter() - running.start_time,
+                    time.perf_counter() - active.start_time,
                 )
             # expert_buffer is on the device and this layer's copy out of it is
             # only queued on the main stream. The next job's writes are not
@@ -297,37 +315,39 @@ class AsyncEplbRunner:
         except Exception as exc:
             error = self.apply_error = exc
         stop, cpu_group = self._stop, get_eplb_group().cpu_group
-        apply_vote = running.apply_vote = self._executor.submit(
+        apply_vote = active.previous_apply_vote = self._executor.submit(
             f"the apply of layer {layer_idx} of {model_state.model_name}",
             lambda stream: _any_rank_stopped(stop, cpu_group, error),
         )
-        if running.layers_left:
-            self._submit_job(running, result.plan, main_stream_done, error)
+        if active.layers_pending:
+            self._submit_job(active, result.plan, main_stream_done, error)
         else:
-            self._state = Finishing(apply_vote)
+            self._state = FinalVotePendingState(apply_vote)
 
     def _submit_job(
         self,
-        running: Running,
+        active: ActiveRebalanceState,
         plan: AsyncEplbPlan | None,
         main_stream_done: torch.Event | None,
         error: Exception | None,
     ) -> None:
         """Submit the job of the next layer, after the vote on the last apply.
-        A rank that failed with `error` submits it too, so that no peer waits
-        for it.
+
+        `main_stream_done`, if given, must be recorded before this call: the
+        job waits for it before it touches device memory. A rank that failed
+        with `error` submits the job too, so that no peer waits for it.
         """
-        model_state, layer_idx, stats = running.layers_left[0]
+        model_state, layer_idx, stats = active.layers_pending[0]
         if stats is not None:
             # The job of a model's first layer computes the plan.
             plan = None
-            running.start_time = time.perf_counter()
+            active.start_time = time.perf_counter()
         # Bound now: FT recovery replaces the group's cpu_group in place.
         eplb_group = get_eplb_group()
-        running.job = self._executor.submit(
+        active.job = self._executor.submit(
             f"the transfer of layer {layer_idx} of {model_state.model_name}",
             transfer_layer_to_buffer,
-            apply_vote=running.apply_vote,
+            apply_vote=active.previous_apply_vote,
             plan=plan,
             policy=self._policy,
             eplb_stats=stats,
@@ -344,12 +364,12 @@ class AsyncEplbRunner:
             error=error,
         )
 
-    def _all_ranks_done(self, running: Running) -> bool:
+    def _all_ranks_done(self, active: ActiveRebalanceState) -> bool:
         """All-reduce over the EP ranks; raises on every rank if a job failed on
         any rank.
         """
-        done = running.job.done()
-        error = running.job.exception() if done else None
+        done = active.job.done()
+        error = active.job.exception() if done else None
         ep_group = get_ep_group()
         # One row per rank, because cpu_all_reduce_ only sums.
         flags = torch.zeros(ep_group.world_size, 2, dtype=torch.int32, device="cpu")
@@ -369,10 +389,10 @@ class AsyncEplbRunner:
         return not busy.any()
 
     def _fail(self, cause: BaseException) -> NoReturn:
-        self._state = Failed(cause)
+        self._state = FailedRebalanceState(cause)
         self._raise(self._state)
 
-    def _raise(self, failed: Failed) -> NoReturn:
+    def _raise(self, failed: FailedRebalanceState) -> NoReturn:
         # A new exception each time, so that tracebacks do not pile up.
         raise RuntimeError(f"Async EPLB stopped: {failed.cause}") from failed.cause
 
