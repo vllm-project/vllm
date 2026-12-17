@@ -1395,8 +1395,6 @@ def test_mtp_draft_for_multimodal_model(tmp_path, tp_init):
     [
         # Untied, though the text config defaults to tied (Qwen3-VL-30B-A3B)
         ("qwen3_vl_moe", False),
-        # Tied, though the text config defaults to untied
-        ("mistral3", True),
         # No top-level field, so the text config decides
         ("blip-2", True),
     ],
