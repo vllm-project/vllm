@@ -202,7 +202,12 @@ fn build_video_item(
     mm_hash: String,
     model_dtype: ModelDtype,
 ) -> Result<PreparedItem> {
-    let tensors = tensor::collect_tensors(preprocessed, support.spec.primary_key(), model_dtype)?;
+    let tensors = tensor::collect_tensors(
+        preprocessed,
+        support.spec.primary_key(),
+        model_dtype,
+        support.spec.device_do_normalize(),
+    )?;
 
     let mut data = MmKwargsItem::new();
     for (key, tensor) in tensors {

@@ -41,6 +41,23 @@ def test_supports_multimodal_inputs(model_id, limit_mm_per_prompt, expected):
     assert ctx.model_config.supports_multimodal_inputs is expected
 
 
+@pytest.mark.parametrize(
+    ("model_id", "supports"),
+    [("zai-org/GLM-5.3-Flash", True), ("lightonai/LightOnOCR-1B-1025", False)],
+)
+@pytest.mark.parametrize("rust_frontend", ["0", "1"])
+@pytest.mark.parametrize("requested", [None, True, False])
+def test_mm_device_do_normalize(
+    monkeypatch, model_id, supports, rust_frontend, requested
+):
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", rust_frontend)
+    ctx = build_model_context(
+        model_id, model_config_kwargs={"mm_device_do_normalize": requested}
+    )
+    expected = supports and (rust_frontend == "0" if requested is None else requested)
+    assert ctx.model_config.get_multimodal_config().mm_device_do_normalize is expected
+
+
 @pytest.mark.parametrize("backend", ["FLASH_ATTN", "TORCH_SDPA"])
 def test_mm_encoder_attn_backend_str_conversion(backend):
     config = MultiModalConfig(mm_encoder_attn_backend=backend)

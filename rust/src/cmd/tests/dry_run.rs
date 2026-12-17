@@ -50,9 +50,48 @@ fn dry_run_supports_loadable_model() {
         model.path(),
         json!({"skip_tokenizer_init": true}),
         expect![[r#"
-            {"supported":true}
+            {"supported":true,"extra_support":{"mm_device_do_normalize":false}}
         "#]],
     );
+}
+
+#[test]
+fn dry_run_reports_mm_device_do_normalize_capability() {
+    for (config, tokens, expected) in [
+        (
+            r#"{"model_type":"qwen3_vl","vocab_size":16,"image_token_id":1,"video_token_id":2,"vision_start_token_id":3,"vision_end_token_id":4,"vision_config":{"patch_size":16}}"#,
+            &["<|image_pad|>", "<|video_pad|>"][..],
+            expect![[r#"
+                {"supported":true,"extra_support":{"mm_device_do_normalize":true}}
+            "#]],
+        ),
+        (
+            r#"{"model_type":"llama4","vocab_size":16,"image_token_index":4,"vision_config":{"image_size":336,"patch_size":14}}"#,
+            &[
+                "<|image_start|>",
+                "<|image_end|>",
+                "<|image|>",
+                "<|patch|>",
+                "<|tile_x_separator|>",
+                "<|tile_y_separator|>",
+            ][..],
+            expect![[r#"
+                {"supported":true,"extra_support":{"mm_device_do_normalize":false}}
+            "#]],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let vocab: serde_json::Map<_, _> = std::iter::once(("<unk>".into(), json!(0)))
+            .chain(tokens.iter().enumerate().map(|(i, &t)| (t.into(), json!(i + 1))))
+            .collect();
+        std::fs::write(dir.path().join("config.json"), config).unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            json!({"version": "1.0", "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"}}).to_string(),
+        )
+        .unwrap();
+        check(dir.path(), json!({}), expected);
+    }
 }
 
 #[test]

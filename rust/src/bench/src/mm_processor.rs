@@ -331,6 +331,7 @@ async fn run_mm_processor_with_engine(
         backends.chat_backend,
     )
     .with_mm_processor_cache(mm_cache);
+    chat.validate_mm_device_do_normalize()?;
 
     let semaphore = Arc::new(Semaphore::new(args.max_concurrency));
 

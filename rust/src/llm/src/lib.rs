@@ -95,6 +95,11 @@ pub trait Llm: Any + Send + Sync {
     /// Facts fixed when this `Llm` was created.
     fn info(&self) -> &LlmInfo;
 
+    /// Whether the engine normalizes multimodal image/video pixels on device.
+    fn mm_device_do_normalize(&self) -> bool {
+        false
+    }
+
     /// Subscribe to health. It changes permanently to `false` once this `Llm`
     /// fails and can never serve again; restarting the process is the remedy.
     fn subscribe_health(&self) -> watch::Receiver<bool>;
@@ -470,6 +475,10 @@ impl EngineCoreLlm {
 impl Llm for EngineCoreLlm {
     fn info(&self) -> &LlmInfo {
         &self.info
+    }
+
+    fn mm_device_do_normalize(&self) -> bool {
+        self.client.ready_response().mm_device_do_normalize
     }
 
     fn subscribe_health(&self) -> watch::Receiver<bool> {
