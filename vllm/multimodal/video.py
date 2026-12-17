@@ -19,7 +19,7 @@ from vllm.multimodal.video_decoders import (
     resolve_video_backend_kwargs,
 )
 from vllm.utils.import_utils import PlaceholderModule
-from vllm.utils.math_utils import is_non_negative_number
+from vllm.utils.math_utils import is_positive_number
 from vllm.utils.registry import ExtensionManager
 
 try:
@@ -33,11 +33,6 @@ logger = init_logger(__name__)
 DecodedFrames: TypeAlias = npt.NDArray | torch.Tensor
 """Decoded video frames: a host `np.ndarray`, or a device `torch.Tensor`
 when a GPU decoding codec is used (e.g. torchcodec with `device="cuda"`)."""
-
-
-def _is_positive_number(x: int | float) -> bool:
-    """Return whether `x` is a finite, positive int or float (excluding bool)."""
-    return is_non_negative_number(x) and x > 0
 
 
 def _frame_nbytes(frames: DecodedFrames) -> int:
@@ -747,7 +742,7 @@ class DynamicVideoBackend(VideoBackend):
         max_frame_idx = total_frames_num - 1
 
         if not all(
-            _is_positive_number(value)
+            is_positive_number(value)
             for value in (total_frames_num, original_fps, duration, fps, max_duration)
         ):
             raise ValueError(
@@ -1545,9 +1540,9 @@ class ClefOmniVideoBackend(VideoBackend):
         target: VideoTargetMetadata,
         **kwargs,
     ) -> list[int]:
-        if not _is_positive_number(source.original_fps):
+        if not is_positive_number(source.original_fps):
             raise ValueError("video has an unknown frame rate")
-        if not _is_positive_number(target.fps):
+        if not is_positive_number(target.fps):
             raise ValueError(f"fps must be positive, got {target.fps}")
         step = source.original_fps / target.fps
         indices = []
