@@ -47,18 +47,15 @@ class RLOfflineMixin(OfflineInferenceMixin):
         while not staging_finished(self.llm_engine.collective_rpc("staging_status")):
             time.sleep(0.1)
 
-    def start_weight_update(self, weight_version: str | None = None) -> None:
-        """Start a new weight update. Repeating a start for this version does
-        nothing until the update receives a chunk."""
+    def start_weight_update(self) -> None:
+        """Start a new weight update."""
         self._wait_for_staging()  # raise a failed stage before any rank starts
-        kwargs = None if weight_version is None else {"weight_version": weight_version}
-        self.llm_engine.collective_rpc("start_weight_update", kwargs=kwargs)
+        self.llm_engine.collective_rpc("start_weight_update")
 
-    def start_draft_weight_update(self, weight_version: str | None = None) -> None:
+    def start_draft_weight_update(self) -> None:
         """Start a new weight update targeting the speculative draft model."""
         self._wait_for_staging()  # raise a failed stage before any rank starts
-        kwargs = None if weight_version is None else {"weight_version": weight_version}
-        self.llm_engine.collective_rpc("start_draft_weight_update", kwargs=kwargs)
+        self.llm_engine.collective_rpc("start_draft_weight_update")
 
     def update_weights(self, request: WeightTransferUpdateRequest | dict) -> None:
         """Update the weights of the model.

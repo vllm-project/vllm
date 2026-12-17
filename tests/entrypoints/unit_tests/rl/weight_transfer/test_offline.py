@@ -403,9 +403,9 @@ def test_finish_is_a_no_op_only_when_repeating_a_committed_finish(vllm_runner):
 
 
 @create_new_process_for_each_test()
-def test_a_versioned_start_repeats_until_the_update_receives_a_chunk(vllm_runner):
-    """Repeating a versioned start does nothing until the update receives a
-    chunk; a versioned start after that starts the update again."""
+def test_a_repeated_start_restarts_the_update(vllm_runner):
+    """A start while an update is open, before or after a chunk, starts the
+    update again; it then finishes complete."""
     if torch.accelerator.device_count() < 1:
         pytest.skip("Need at least 1 GPU for this test")
 
@@ -440,13 +440,14 @@ def test_a_versioned_start_repeats_until_the_update_receives_a_chunk(vllm_runner
                 )
             )
 
-        llm.start_weight_update("step-1")
+        llm.start_weight_update()
         MockWeightTransferEngine.start_called = False
-        llm.start_weight_update("step-1")
-        assert not MockWeightTransferEngine.start_called
+        llm.start_weight_update()
+        assert MockWeightTransferEngine.start_called
 
         update()
-        llm.start_weight_update("step-1")
+        MockWeightTransferEngine.start_called = False
+        llm.start_weight_update()
         assert MockWeightTransferEngine.start_called
         assert any(llm.collective_rpc("has_incomplete_weight_update"))
 
@@ -454,11 +455,6 @@ def test_a_versioned_start_repeats_until_the_update_receives_a_chunk(vllm_runner
         llm.finish_weight_update("step-1")
         assert not any(llm.collective_rpc("has_incomplete_weight_update"))
         assert llm.get_weight_version() == "step-1"
-
-        # without a version, a second start still fails
-        llm.start_weight_update()
-        with pytest.raises(Exception, match="already active"):
-            llm.start_weight_update()
 
 
 @create_new_process_for_each_test()
