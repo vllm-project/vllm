@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
+from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
 from vllm.v1.kv_offload.cpu.platforms.cuda import swap_blocks_batch
 
 
@@ -29,3 +30,28 @@ def test_triton_swap_copies_source_bytes():
 
     for s, t in zip(src, dst):
         assert torch.equal(t, s)  # kernel copied the source bytes verbatim
+
+
+@pytest.mark.parametrize(
+    ("multi_processor_count", "max_threads_per_sm"),
+    [(7, 768), (11, 1280), (110, 1536), (152, 2048)],
+)
+def test_resolve_num_sms_uses_device_budget(
+    monkeypatch, multi_processor_count, max_threads_per_sm
+):
+    class _Props:
+        pass
+
+    props = _Props()
+    props.multi_processor_count = multi_processor_count
+    props.max_threads_per_multi_processor = max_threads_per_sm
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: props)
+    cuda_module._resolve_num_sms.cache_clear()
+    blocks_per_sm = max(1, max_threads_per_sm // (32 * cuda_module.NUM_WARPS))
+    expected = max(
+        1,
+        int(cuda_module.OCCUPANCY_FRACTION * multi_processor_count * blocks_per_sm),
+    )
+    assert cuda_module._resolve_num_sms(0) == expected
+    cuda_module._resolve_num_sms.cache_clear()
