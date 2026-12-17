@@ -56,7 +56,7 @@ def relative_error(result: torch.Tensor, reference: torch.Tensor) -> float:
 
 def cosine(result: torch.Tensor, reference: torch.Tensor) -> float:
     """Cosine similarity of the flattened tensors: direction only, which
-    separates a mis-scaled result from a differently shaped one."""
+    separates a wrongly scaled result from a differently shaped one."""
     a, b = result.double().flatten(), reference.double().flatten()
     return (a @ b / (a.norm() * b.norm()).clamp(min=R.FLT_MIN)).item()
 

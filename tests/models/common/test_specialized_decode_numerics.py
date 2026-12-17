@@ -207,7 +207,7 @@ class SyntheticDecode:
         gate = _softmax2(scores.gather(-1, chosen))
         if self.mutation == "dropped_expert":
             gate = gate * torch.tensor([1.0] + [0.0] * (TOPK - 1))
-        dense = torch.einsum("td,ehd->teh", hidden, inputs.experts)
+        dense = torch.einsum("td,eod->teo", hidden, inputs.experts)
         picked = dense.gather(1, chosen[..., None].expand(-1, -1, HIDDEN))
         out = (picked * gate[..., None]).sum(1)
         if self.mutation == "flipped_sign":
@@ -575,7 +575,7 @@ def test_the_sweep_refuses_a_maximum_below_a_declared_width():
 
 
 # ---------------------------------------------------------------- metrics
-def test_the_metrics_separate_a_mis_scaled_result_from_a_wrong_one():
+def test_the_metrics_separate_a_wrongly_scaled_result_from_a_wrong_one():
     reference = _perturbed(seed=15, n=128)[0].reshape(8, 16)
     assert N.relative_error(reference, reference) == 0.0
     assert N.cosine(reference, reference) == pytest.approx(1.0)
