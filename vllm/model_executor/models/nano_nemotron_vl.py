@@ -92,6 +92,7 @@ from vllm.multimodal.video_prune.evs import (
     compute_retention_mask,
 )
 from vllm.renderers import TokenizeParams
+from vllm.renderers.types import MultiModalPreprocessingConfig
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.processors.internvl import get_internvl_target_ratios
@@ -709,8 +710,10 @@ class NanoNemotronVLMultiModalProcessor(
         inputs: ProcessorInputs,
         timing_ctx: TimingContext,
     ) -> MultiModalInput:
-        mm_config = self.info.ctx.model_config.get_multimodal_config()
-        merged_kwargs = mm_config.merge_mm_processor_kwargs(
+        preprocessing = MultiModalPreprocessingConfig(
+            self.info.ctx.model_config.get_multimodal_config()
+        )
+        merged_kwargs = preprocessing.resolve_mm_processor_kwargs(
             inputs.hf_processor_mm_kwargs
         )
         use_audio_in_video = bool(merged_kwargs.get("use_audio_in_video", False))

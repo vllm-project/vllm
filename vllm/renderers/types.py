@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from vllm.exceptions import VLLMValidationError
+from vllm.logger import init_logger
 from vllm.multimodal.media.connector import merge_media_io_kwargs
+from vllm.renderers.mm_processor_kwargs import _merge_mm_processor_kwargs
 from vllm.renderers.params import (
     ChatParams,
     map_reasoning_effort,
@@ -16,6 +19,8 @@ from vllm.renderers.params import (
 if TYPE_CHECKING:
     from vllm.config.multimodal import MultiModalConfig
     from vllm.renderers.chat_utils.types import ChatTemplateContentFormatOption
+
+logger = init_logger(__name__)
 
 
 class LiteralChatTemplate(str):
@@ -141,11 +146,27 @@ class MultiModalPreprocessingConfig:
         return self.mm_config.mm_processor_kwargs if self.mm_config else None
 
     def resolve_mm_processor_kwargs(
-        self, overrides: dict[str, Any] | None
+        self, overrides: Mapping[str, object] | None
     ) -> dict[str, object]:
         if self.mm_config is None:
-            return overrides or {}
-        return self.mm_config.merge_mm_processor_kwargs(overrides or {})
+            return dict(overrides or {})
+        overrides = overrides or {}
+        merged = _merge_mm_processor_kwargs(
+            self.mm_processor_kwargs or {},
+            overrides,
+        )
+        if self.mm_config.mm_device_do_normalize:
+            # The model expects raw pixels and normalises on device;
+            # overriding these per request would silently double-normalise.
+            for key in ("do_normalize", "do_rescale"):
+                if overrides.get(key):
+                    logger.warning_once(
+                        "mm_device_do_normalize is enabled; ignoring "
+                        "per-request mm_processor_kwargs[%r].",
+                        key,
+                    )
+                merged[key] = False
+        return merged
 
     def resolve_media_io_kwargs(
         self, overrides: dict[str, dict[str, Any]] | None

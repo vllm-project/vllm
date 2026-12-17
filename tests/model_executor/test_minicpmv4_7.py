@@ -49,7 +49,7 @@ def test_modality_mm_kwargs_resolution():
         _flat_processor_kwargs,
         _scoped_mm_kwarg,
     )
-    from vllm.multimodal.processing.context import _resolve_mm_processor_kwargs
+    from vllm.renderers.mm_processor_kwargs import _resolve_mm_processor_kwargs
 
     # What MiniCPMV4_6{Image,Video}ProcessorKwargs declare.
     processor_keys = {"downsample_mode", "max_slice_nums"}

@@ -21,6 +21,7 @@ from vllm.renderers.embed_utils import (
     safe_load_prompt_embeds,
     safe_load_prompt_embeds_async,
 )
+from vllm.renderers.types import MultiModalPreprocessingConfig
 
 from .types import InputAudio, ModalityStr, MultiModalEmbedsPayload
 
@@ -61,9 +62,8 @@ def _loads_audio_from_video(
 ) -> bool:
     """Whether to add each video's audio track as an audio item, with the request's
     setting taking precedence over the server's."""
-    kwargs = mm_processor_kwargs or {}
-    if (mm_config := model_config.multimodal_config) is not None:
-        kwargs = mm_config.merge_mm_processor_kwargs(kwargs)
+    preprocessing = MultiModalPreprocessingConfig(model_config.multimodal_config)
+    kwargs = preprocessing.resolve_mm_processor_kwargs(mm_processor_kwargs)
     return bool(get_load_audio_from_video(kwargs))
 
 
