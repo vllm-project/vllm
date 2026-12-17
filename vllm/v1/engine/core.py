@@ -148,6 +148,36 @@ def _decode_add_request(
         return None
 
 
+def _recover_add_request_metadata(
+    data_frames: Sequence[bytestr],
+) -> tuple[str, int] | None:
+    """Recover routing metadata from an ADD payload after typed decoding fails."""
+    if not data_frames:
+        logger.error("Cannot recover ADD request metadata: payload has no frames.")
+        return None
+
+    try:
+        payload = msgspec.msgpack.decode(data_frames[0])
+        if not isinstance(payload, list) or not payload:
+            raise ValueError("payload is not a non-empty array")
+
+        request_id = payload[0]
+        if not isinstance(request_id, str):
+            raise ValueError("request_id is not a string")
+
+        client_index = 0
+        client_index_pos = EngineCoreRequest.__struct_fields__.index("client_index")
+        if len(payload) > client_index_pos:
+            client_index = payload[client_index_pos]
+            if type(client_index) is not int:
+                raise ValueError("client_index is not an integer")
+
+        return request_id, client_index
+    except Exception:
+        logger.exception("Failed to recover ADD request metadata; dropping it.")
+        return None
+
+
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 
@@ -2429,6 +2459,7 @@ class EngineCoreProc(EngineCore):
                     if request_type == EngineCoreRequestType.ADD:
                         req = _decode_add_request(add_request_decoder, data_frames)
                         if req is None:
+                            self._handle_add_decode_error(data_frames)
                             continue
                         try:
                             request = self.preprocess_add_request(req)
@@ -2593,6 +2624,20 @@ class EngineCoreProc(EngineCore):
             "Unexpected error pre-processing request %s", request.request_id
         )
         self._send_error_outputs_to_client([request.request_id], request.client_index)
+
+    def _handle_add_decode_error(self, data_frames: Sequence[bytestr]) -> None:
+        """Return an error for an ADD request whose typed payload is invalid."""
+        if metadata := _recover_add_request_metadata(data_frames):
+            request_id, client_index = metadata
+            self._send_finish_outputs_to_client(
+                [request_id],
+                client_index,
+                FinishReason.ERROR,
+                RequestError(
+                    code="validation_error",
+                    message="Failed to deserialize ADD request.",
+                ),
+            )
 
     def _handle_request_validation_error(
         self, request: EngineCoreRequest, error: VLLMValidationError
