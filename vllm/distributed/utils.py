@@ -14,6 +14,7 @@ import struct
 import sys
 import time
 import uuid
+import weakref
 from collections import deque
 from collections.abc import Sequence
 from datetime import timedelta
@@ -72,20 +73,20 @@ def all_reduce_int(
     return int(tensor.item())
 
 
-def cpu_all_reduce_(
+def _gloo_cpu_all_reduce_(
     tensor: torch.Tensor,
     group: ProcessGroup,
     timeout: timedelta | None = None,
+    ranks: Sequence[int] | None = None,
 ) -> torch.Tensor:
-    """Low-latency in-place SUM all-reduce of a small CPU tensor over a gloo group.
+    """In-place SUM all-reduce of a small CPU tensor via Gloo P2P exchanges.
 
     Recursive doubling within power-of-two blocks, then one concurrent exchange
-    between blocks. Results are bitwise identical across ranks. Works with
-    stateless (unregistered) process groups.
-
-    `timeout` bounds each p2p wait; None means no timeout.
+    between blocks. Results are bitwise identical across ranks. `ranks`, if
+    given, are the group ranks taking part (default: all).
     """
-    world_size = group.size()
+    ranks = ranks or range(group.size())
+    world_size = len(ranks)
     if world_size == 1:
         return tensor
     block_size = world_size & -world_size
@@ -96,7 +97,7 @@ def cpu_all_reduce_(
 
     timeout = timeout or timedelta(0)
 
-    rank = group.rank()
+    rank = ranks.index(group.rank())
     tag = _CPU_ALL_REDUCE_TAG_BASE
 
     # Recursive doubling within the block (peers stay in the aligned block).
@@ -105,7 +106,7 @@ def cpu_all_reduce_(
         scratch = torch.empty_like(tensor)
         mask = 1
         while mask < block_size:
-            peer = rank ^ mask
+            peer = ranks[rank ^ mask]
             # Wait for both ops before touching either buffer.
             recv_work = group.recv([scratch], peer, tag)
             send_work = group.send([tensor], peer, tag)
@@ -126,10 +127,10 @@ def cpu_all_reduce_(
         works = []
         for b, buf in enumerate(block_sums):
             if b != my_block:
-                works.append(group.recv([buf], b * block_size + lane, tag))
+                works.append(group.recv([buf], ranks[b * block_size + lane], tag))
         for b in range(num_blocks):
             if b != my_block:
-                works.append(group.send([tensor], b * block_size + lane, tag))
+                works.append(group.send([tensor], ranks[b * block_size + lane], tag))
         for work in works:
             work.wait(timeout)
         # Sum in block order so every rank computes the identical result.
@@ -138,6 +139,37 @@ def cpu_all_reduce_(
             total.add_(buf)
         tensor.copy_(total)
     return tensor
+
+
+_shm_cpu_all_reduces: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def cpu_all_reduce_(
+    tensor: torch.Tensor,
+    group: ProcessGroup,
+    timeout: timedelta | None = None,
+) -> torch.Tensor:
+    """Low-latency in-place SUM all-reduce of a small CPU tensor over a gloo group.
+
+    Ranks sharing a node exchange through shared memory and node leaders over
+    Gloo P2P (see `ShmCpuAllReduce`); other tensors use Gloo P2P directly.
+    Results are bitwise identical across ranks. Works with stateless
+    (unregistered) process groups; the first call per group is a collective
+    setup. `timeout` bounds each wait; None means no timeout.
+    """
+    if group.size() == 1:
+        return tensor
+    try:
+        shm = _shm_cpu_all_reduces[group]
+    except KeyError:
+        from vllm.distributed.device_communicators.shm_cpu_all_reduce import (
+            ShmCpuAllReduce,
+        )
+
+        shm = _shm_cpu_all_reduces[group] = ShmCpuAllReduce.create(group, timeout)
+    if shm is not None and shm.supports(tensor):
+        return shm.all_reduce_(tensor, group, timeout)
+    return _gloo_cpu_all_reduce_(tensor, group, timeout)
 
 
 def divide(numerator, denominator):
@@ -208,6 +240,15 @@ def split_tensor_along_last_dim(
     return tensor_list
 
 
+def get_default_pp_partition(num_hidden_layers: int, pp_size: int) -> list[int]:
+    """Layers per PP stage when `VLLM_PP_LAYER_PARTITION` is unset, as
+    distributed by `get_pp_indices`."""
+    partitions = [num_hidden_layers // pp_size] * pp_size
+    for i in range(2, num_hidden_layers % pp_size + 2):
+        partitions[-i] += 1
+    return partitions
+
+
 def get_pp_indices(
     num_hidden_layers: int, pp_rank: int, pp_size: int
 ) -> tuple[int, int]:
@@ -241,12 +282,8 @@ def get_pp_indices(
         if any(p < 0 for p in partitions):
             raise ValueError(f"Negative layer count in {partition_list_str=}.")
     else:
-        layers_per_partition = num_hidden_layers // pp_size
-        partitions = [layers_per_partition for _ in range(pp_size)]
-
-        if remaining_layers := num_hidden_layers % pp_size:
-            for i in range(2, remaining_layers + 2):
-                partitions[-i] += 1
+        partitions = get_default_pp_partition(num_hidden_layers, pp_size)
+        if num_hidden_layers % pp_size:
             logger.info(
                 "Hidden layers were unevenly partitioned: [%s]. "
                 "This can be manually overridden using the "
@@ -315,7 +352,7 @@ class StatelessProcessGroup:
     def send_obj(self, obj: Any, dst: int):
         """Send an object to a destination rank."""
         self.expire_data()
-        key = f"send_to/{dst}/{self.send_dst_counter[dst]}"
+        key = f"send_to/{dst}/from/{self.rank}/{self.send_dst_counter[dst]}"
         self.store.set(key, pickle.dumps(obj))
         self.send_dst_counter[dst] += 1
         self.entries.append((key, time.time()))
@@ -331,11 +368,16 @@ class StatelessProcessGroup:
             else:
                 break
 
+    def _recv_obj_key(self, src: int) -> str:
+        return f"send_to/{self.rank}/from/{src}/{self.recv_src_counter[src]}"
+
+    def has_pending_obj(self, src: int) -> bool:
+        """Check whether the next object from this rank is ready to receive."""
+        return self.store.check([self._recv_obj_key(src)])
+
     def recv_obj(self, src: int) -> Any:
         """Receive an object from a source rank."""
-        obj = pickle.loads(
-            self.store.get(f"send_to/{self.rank}/{self.recv_src_counter[src]}")
-        )
+        obj = pickle.loads(self.store.get(self._recv_obj_key(src)))
         self.recv_src_counter[src] += 1
         return obj
 
@@ -822,8 +864,8 @@ def stateless_destroy_torch_distributed_process_group(pg: ProcessGroup) -> None:
 def get_worker_rank_suffix(global_rank: int | None = None) -> str:
     """Generate a descriptive rank suffix for worker identification.
 
-    Returns a string like 'dp0_pp0_tp0_dcp0_ep0_rank0' including all
-    parallel dimensions: DP, PP, TP, DCP, EP.
+    Returns a string like 'dp0_pp0_tp0_pcp0_dcp0_ep0_rank0' including all
+    parallel dimensions: DP, PP, TP, PCP, DCP, EP.
 
     Args:
         global_rank: Optional global rank to append. If not provided,
@@ -838,6 +880,7 @@ def get_worker_rank_suffix(global_rank: int | None = None) -> str:
         get_dcp_group,
         get_dp_group,
         get_ep_group,
+        get_pcp_group,
         get_pp_group,
         get_tp_group,
     )
@@ -846,10 +889,14 @@ def get_worker_rank_suffix(global_rank: int | None = None) -> str:
         dp_rank = get_dp_group().rank_in_group
         pp_rank = get_pp_group().rank_in_group
         tp_rank = get_tp_group().rank_in_group
+        pcp_rank = get_pcp_group().rank_in_group
         dcp_rank = get_dcp_group().rank_in_group
         ep_rank = get_ep_group().rank_in_group
 
-        suffix = f"dp{dp_rank}_pp{pp_rank}_tp{tp_rank}_dcp{dcp_rank}_ep{ep_rank}"
+        suffix = (
+            f"dp{dp_rank}_pp{pp_rank}_tp{tp_rank}"
+            f"_pcp{pcp_rank}_dcp{dcp_rank}_ep{ep_rank}"
+        )
         if global_rank is not None:
             suffix = f"{suffix}_rank{global_rank}"
         return suffix

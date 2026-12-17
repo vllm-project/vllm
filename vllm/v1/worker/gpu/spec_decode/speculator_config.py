@@ -148,6 +148,14 @@ class SpeculatorConfig:
         unlimited. A smaller limit lowers overall max_model_len."""
         return None
 
+    def max_num_target_forward_tokens(
+        self, max_num_batched_tokens: int, max_num_seqs: int
+    ) -> int:
+        """The most tokens one target model forward runs, which bounds the
+        compile ranges: more than max_num_batched_tokens when the speculator
+        runs rows of its own through the target."""
+        return max_num_batched_tokens
+
     @property
     def num_prefill_lookahead_tokens(self) -> int:
         """See `VllmConfig.num_prefill_lookahead_tokens`."""
@@ -182,13 +190,13 @@ class SpeculatorConfig:
         """Why prefill context parallelism can't be used, or None."""
         if self.supports_pcp:
             return None
-        return (
-            "MRV2 PCP only supports DSpark or single-module MTP speculative decoding."
-        )
+        return f"MRV2 PCP does not support {type(self).__name__}."
 
 
 class DraftModelSpeculatorConfig(SpeculatorConfig):
     """A speculator whose draft model is loaded from the `model` checkpoint."""
+
+    supported_options = frozenset({"draft_temperature_scale"})
 
     # The draft model takes the target's positions, so its
     # max_position_embeddings is raised to the target's max_model_len where its
@@ -253,6 +261,7 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             max_model_len=spec.max_model_len,  # type: ignore[arg-type]
             spec_target_max_model_len=target.max_model_len,
             quantization=spec.quantization,
+            quantization_config=cls.draft_quantization_config(spec),
             enforce_eager=target.enforce_eager,
             max_logprobs=target.max_logprobs,
             hf_overrides=draft_hf_overrides,
@@ -322,6 +331,12 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
         return None
 
     @classmethod
+    def draft_quantization_config(cls, spec: "SpeculativeConfig") -> Any:
+        """`--quantization-config` for the draft `ModelConfig`. Overridden by
+        drafts that ship inside the target checkpoint."""
+        return None
+
+    @classmethod
     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
         return
 
@@ -370,6 +385,12 @@ _CONFIG_BY_METHOD: dict[str, str] = {
     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
     "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
+    "single_forward": _builtin(
+        "single_forward.config", "SingleForwardSpeculatorConfig"
+    ),
+    "double_forward": _builtin(
+        "single_forward.config", "DoubleForwardSpeculatorConfig"
+    ),
 }
 
 # Combined checkpoints need a model-specific transform before the draft's
