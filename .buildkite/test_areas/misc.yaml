@@ -964,6 +964,7 @@ steps:
   commands:
   - pytest -v -s -m 'cpu_test' tests/multimodal
   - pytest -v -s tests/config
+  - pytest -v -s tests/tokenizers_/test_hf.py
   - >-
     pytest -v -s
     tests/test_pcp_dp.py

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 import pickle
 from copy import deepcopy
 
@@ -8,7 +9,7 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import AutoTokenizer, TokenizersBackend
 
-from vllm.tokenizers import TokenizerLike
+from vllm.tokenizers import TokenizerLike, get_tokenizer
 from vllm.tokenizers.hf import (
     CachedHfTokenizer,
     ThreadSafeHFTokenizerMixin,
@@ -16,6 +17,9 @@ from vllm.tokenizers.hf import (
     get_cached_tokenizer,
     maybe_make_thread_pool,
 )
+from vllm.transformers_utils.processor import get_processor
+from vllm.transformers_utils.processors.lfm3_vl import Lfm3VlProcessor
+from vllm.transformers_utils.tokenizer import InvalidTokenizerConfig
 
 
 @pytest.fixture
@@ -26,6 +30,77 @@ def local_tokenizer_dir(tmp_path):
     )
     tokenizer.save_pretrained(tmp_path)
     return tmp_path
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"init_inputs": ["../unused.txt"]},
+        {"init_inputs": "invalid"},
+        {"init_inputs": {"unused": 0}},
+        {"vocab": "unused.txt"},
+        {"merges": "../unused.txt"},
+        {"vocab_file": "unused.txt"},
+        {"merges_file": "unused.txt"},
+        {"tokenizer_file": "unused.json"},
+        {"gguf_file": "unused.gguf"},
+    ],
+)
+def test_tokenizer_config_rejects_file_arguments(local_tokenizer_dir, override):
+    (local_tokenizer_dir / "config.json").write_text('{"model_type": "llama"}')
+    config = local_tokenizer_dir / "tokenizer_config.json"
+    config.write_text(json.dumps(json.loads(config.read_text()) | override))
+
+    with pytest.raises(ValueError, match="tokenizer_config.json"):
+        get_tokenizer(local_tokenizer_dir, tokenizer_mode="hf")
+
+
+def test_tokenizer_config_allows_inline_data(local_tokenizer_dir):
+    config = local_tokenizer_dir / "tokenizer_config.json"
+    data = json.loads(config.read_text())
+    data.update(init_inputs=[], vocab={"[UNK]": 0}, merges=[], tokenizer_file=None)
+    config.write_text(json.dumps(data))
+
+    tokenizer = CachedHfTokenizer.from_pretrained(local_tokenizer_dir)
+    assert tokenizer.decode([0]) == "[UNK]"
+
+
+def test_tokenizer_config_backend_override(local_tokenizer_dir):
+    (local_tokenizer_dir / "config.json").write_text(
+        '{"model_type": "step5", "architectures": ["Step5ForConditionalGeneration"]}'
+    )
+    assert isinstance(
+        get_tokenizer(local_tokenizer_dir, tokenizer_mode="hf"), TokenizersBackend
+    )
+    (local_tokenizer_dir / "tokenizer_config.json").write_text(
+        '{"vocab": "unused.txt"}'
+    )
+
+    with pytest.raises(ValueError, match="tokenizer_config.json"):
+        get_tokenizer(local_tokenizer_dir, tokenizer_mode="hf")
+
+
+def test_processor_rejects_tokenizer_config_file_argument(local_tokenizer_dir):
+    (local_tokenizer_dir / "tokenizer_config.json").write_text(
+        '{"vocab": "unused.txt"}'
+    )
+
+    with pytest.raises(InvalidTokenizerConfig, match="tokenizer_config.json"):
+        get_processor(str(local_tokenizer_dir), processor_cls=Lfm3VlProcessor)
+
+
+def test_tokenizer_config_separate_tokenizer(local_tokenizer_dir, vllm_runner):
+    config = local_tokenizer_dir / "tokenizer_config.json"
+    data = json.loads(config.read_text())
+    data["vocab"] = str(local_tokenizer_dir.parent / "unused.txt")
+    config.write_text(json.dumps(data))
+
+    with pytest.raises(ValueError, match="tokenizer_config.json"):
+        vllm_runner(
+            "vllm/tiny-random-LlamaForCausalLM",
+            tokenizer_name=str(local_tokenizer_dir),
+            enforce_eager=True,
+        )
 
 
 def test_cached_tokenizer_ignores_unrelated_jinja(local_tokenizer_dir):
