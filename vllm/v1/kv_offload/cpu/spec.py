@@ -6,7 +6,7 @@ from typing_extensions import override
 
 from vllm.distributed.device_communicators.shm_broadcast import check_shm_free_space
 from vllm.logger import init_logger
-from vllm.utils.math_utils import round_up
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     OffloadingCounterMetadata,
@@ -14,11 +14,14 @@ from vllm.v1.kv_offload.base import (
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingMetricMetadata,
+    OffloadingParent,
     OffloadingSpec,
     OffloadingWorker,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
+from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -52,12 +55,40 @@ def _all_workers_barrier() -> None:
 class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
+    STORE_TRIGGERS_ALLOWED = (
+        StoreTrigger.ON_COMPUTE,
+        StoreTrigger.ON_PREEMPTION,
+    )
+    extra_config_keys = OffloadingSpec.extra_config_keys | {
+        "async_init",
+        "async_init_pin_pace",
+        "cache_policy_module_path",
+        "cpu_bytes_to_use",
+        "eviction_policy",
+        "max_tracker_size",
+        "store_threshold",
+    }
 
     @classmethod
     def build_metric_definitions(
         cls, extra_config: dict[str, Any]
     ) -> dict[str, OffloadingMetricMetadata]:
         definitions: dict[str, OffloadingMetricMetadata] = {
+            CPUOffloadingMetrics.HINT_ACTIONS: OffloadingCounterMetadata(
+                documentation=(
+                    "KV hint actions the CPU offloading tier acted on, labeled "
+                    "by action type and outcome (applied, ignored, rejected)."
+                ),
+                labelnames=("action_type", "outcome"),
+            ),
+            CPUOffloadingMetrics.HINT_KEYS: OffloadingCounterMetadata(
+                documentation=(
+                    "Keys targeted by applied KV hint actions, labeled by "
+                    "action type and outcome (applied, not_cached, "
+                    "lease_limit, retained)."
+                ),
+                labelnames=("action_type", "outcome"),
+            ),
             CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC: OffloadingGaugeMetadata(
                 documentation=(
                     "Fraction of CPU KV-cache space currently pinned by active "
@@ -174,8 +205,8 @@ class CPUOffloadingSpec(OffloadingSpec):
         if not 0 <= self.async_init_pin_pace < float("inf"):
             raise ValueError("async_init_pin_pace must be a finite number >= 0")
 
-        cpu_bytes_to_use = self.extra_config.get("cpu_bytes_to_use")
-        if not cpu_bytes_to_use:
+        cpu_bytes_to_use = int(self.extra_config.get("cpu_bytes_to_use") or 0)
+        if not cpu_bytes_to_use and config.default_num_blocks is None:
             raise Exception(
                 "cpu_bytes_to_use must be specified in kv_connector_extra_config"
             )
@@ -213,6 +244,9 @@ class CPUOffloadingSpec(OffloadingSpec):
                     self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
                 )
             self.num_chunks = region_budget // aligned_kv_bytes_per_chunk
+            if not cpu_bytes_to_use:
+                assert config.default_num_blocks is not None
+                self.num_chunks = cdiv(config.default_num_blocks, self.blocks_per_chunk)
             if self.num_chunks < shared_row_chunks and config.parallel.rank == 0:
                 logger.info(
                     "Per-rank CPU offload regions page-align each rank's slot: "
@@ -265,7 +299,9 @@ class CPUOffloadingSpec(OffloadingSpec):
         }
 
     @override
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(
+        self, offloading_parent: OffloadingParent | None
+    ) -> OffloadingManager:
         if not self._manager:
             self._manager = CPUOffloadingManager(
                 num_chunks=self.num_chunks, **self._cpu_manager_kwargs()
@@ -328,20 +364,20 @@ class CPUOffloadingSpec(OffloadingSpec):
                 populate=not self.async_init,
                 registrar=runtime,
             )
+        endpoint = LocalCPUEndpoint(
+            kv_caches=kv_caches,
+            blocks_per_chunk=self.blocks_per_chunk,
+            num_cpu_chunks=self.num_chunks,
+            mmap_region=mmap_region,
+            defer_host_setup=self.async_init,
+            prefault_shard=prefault_shard,
+            pin_pace=self.async_init_pin_pace,
+            runtime=runtime,
+        )
         try:
-            return CPUOffloadingWorker(
-                kv_caches=kv_caches,
-                blocks_per_chunk=self.blocks_per_chunk,
-                num_cpu_chunks=self.num_chunks,
-                mmap_region=mmap_region,
-                defer_host_setup=self.async_init,
-                prefault_shard=prefault_shard,
-                pin_pace=self.async_init_pin_pace,
-                runtime=runtime,
-            )
+            return CPUOffloadingWorker(endpoint=endpoint)
         except Exception:
-            if mmap_region is not None:
-                mmap_region.cleanup()
+            endpoint.cleanup()
             raise
 
     @override
