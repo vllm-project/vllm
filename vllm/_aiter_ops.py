@@ -4768,11 +4768,7 @@ class rocm_aiter_ops:
                 # masked_fill keeps the shape, so this stays on the gpu (no cpu sync).
                 rows = x.reshape(num_tokens, x.shape[-1])
                 fp8_max = get_fp8_min_max()[1]
-                amax = (
-                    rows.masked_fill(row_is_padding.unsqueeze(-1), 0.0)
-                    .abs()
-                    .amax()
-                )
+                amax = rows.masked_fill(row_is_padding.unsqueeze(-1), 0.0).abs().amax()
                 amax = amax.to(torch.float32)
                 scale = (amax / fp8_max).reshape(1)
                 is_dynamic = False
