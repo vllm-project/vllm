@@ -55,7 +55,9 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
         assert cls.base_method is not None
         # Before wrapping, which hides the checkpoint's own dtype.
         cls.resolve_draft_dtype(spec)
-        wrap_eagle_hf_config(spec, cls.base_method)
+        # K3 DFlash2 already declares a native MLA architecture.
+        if spec.draft_model_config.hf_config.model_type != "k3_dflash2":
+            wrap_eagle_hf_config(spec, cls.base_method)
 
     @classmethod
     def resolve_draft_dtype(cls, spec: "SpeculativeConfig") -> None:

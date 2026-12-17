@@ -699,6 +699,8 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
 
         # ---- Prefill: fused key-concat + cache-insert + attention ----
         if num_mha_tokens > 0:
+            if getattr(self, "draft_window", 0):
+                raise RuntimeError("Windowed K3 draft attention requires decode rows.")
             self._forward_prefill_fused(
                 q[num_mqa_tokens:],
                 kv_c_normed[num_mqa_tokens:],

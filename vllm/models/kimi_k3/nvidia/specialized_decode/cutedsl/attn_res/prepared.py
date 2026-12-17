@@ -48,7 +48,9 @@ def statistics_blocks(tp, dcp):
 
 
 @cache
-def compile_consumer(nb, delta, write, final, slots, cap, arch, aux=False, stats=0):
+def compile_consumer(
+    nb, delta, write, final, slots, cap, arch, aux=False, stats=0, mix_aux=False
+):
     """`stats`: the precomputed variant over [stats, 7168] / [stats, 2] FP32 rows."""
     row, weight, eps = dynamic_fake(2), fake((7168,), (1,)), cutlass.Float32(1e-6)
     source = fake((slots, cap, 7168), (cap * 7168, 7168, 1)) if slots else row
@@ -59,12 +61,13 @@ def compile_consumer(nb, delta, write, final, slots, cap, arch, aux=False, stats
         write=write,
         final=final,
         precomputed=stats > 0,
+        mix_aux=mix_aux,
     )
     args: tuple = (source, row, dynamic_fake(3), weight, weight, weight, row, eps, eps)
     if stats:
         args += (fake((stats, 7168), None, torch.float32),)
         args += (fake((stats, 2), None, torch.float32),)
-    args += (row,) * aux  # the updated prefix row, also stored to an aux stream
+    args += (row,) * aux
     return cute.compile(kernel, *args, make_fake_stream(), options=f"--gpu-arch={arch}")
 
 
@@ -75,6 +78,7 @@ class PreparedAttnRes:
         self.device = weights[0].device
         self.views = tuple(to_cute(w.reshape(-1)) for w in weights)
         self.key, self.eps = key, tuple(map(cutlass.Float32, eps))
+        self.mix_aux = False
         self.code = self._compile(0, 0)
         self.ring: Any = None
         self.aux: Any = None
@@ -82,7 +86,9 @@ class PreparedAttnRes:
 
     def _compile(self, slots, cap, aux=False, stats=0):
         arch = architecture(self.device)
-        return compile_consumer(*self.key, slots, cap, arch, aux, stats)
+        return compile_consumer(
+            *self.key, slots, cap, arch, aux, stats, aux and self.mix_aux
+        )
 
     @classmethod
     def for_target(cls, target, *, final=False, has_delta=True):
@@ -103,8 +109,9 @@ class PreparedAttnRes:
         shape = tuple(mailbox.shape[:2])
         self.ring = self._compile(*shape), to_cute(mailbox), shape
 
-    def bind_aux(self):
-        """Variants that also store the updated prefix rows (a stock aux stream)."""
+    def bind_aux(self, *, mix_aux=False):
+        """Store the prefix or the BF16 pre-norm mixture in each auxiliary row."""
+        self.mix_aux = mix_aux
         ring = None
         if self.ring is not None:
             slots, cap = self.ring[2]

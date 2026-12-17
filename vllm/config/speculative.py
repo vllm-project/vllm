@@ -131,6 +131,7 @@ _METHOD_SPECIFIC_OPTIONS = (
     "draft_temperature_scale",
     "dspark_draft_topk",
     "use_confidence_head",
+    "match_draft_top_p",
     "draft_lm_head_quantization",
     "index_share_for_mtp_iteration",
     "xpress_topc",
@@ -720,6 +721,10 @@ class SpeculativeConfig:
     Only valid for model-based speculators. Target sampling parameters are
     unchanged."""
 
+    match_draft_top_p: bool | None = None
+    """Use the request's top-p nucleus for K3 DFlash2 candidate sampling and
+    cache the same masked scores for rejection sampling. Disabled by default."""
+
     dspark_draft_topk: int | None = Field(default=None, ge=1)
     """For Qwen3 DSpark drafting, evaluate the Markov projection only for the
     top-k base-logit candidates. Requires draft tensor parallel size 1."""
@@ -787,6 +792,7 @@ class SpeculativeConfig:
             "draft_temperature_scale",
             "dspark_draft_topk",
             "use_confidence_head",
+            "match_draft_top_p",
             "xpress_topc",
             "fly_window_size",
             "fly_entropy_threshold",

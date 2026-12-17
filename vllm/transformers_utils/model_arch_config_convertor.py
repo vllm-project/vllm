@@ -328,6 +328,7 @@ class ModelArchConfigConvertorBase:
             "dots3_note",
             "deepseek_mtp",
             "k3_dspark",
+            "k3_dflash2",
             "glm5_next",
             "glm5_next_text",
             "glm_moe_dsa",

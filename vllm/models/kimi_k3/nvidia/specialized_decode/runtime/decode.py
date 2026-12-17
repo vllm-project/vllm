@@ -200,12 +200,12 @@ class SpecializedDecode:
             if isinstance(moe, PreparedMoE):
                 consumer.bind_ring(moe.tail.tail_box.out.buffer)
                 self.fused_before[layer.layer_idx] = consumer
-        # The AttnRes entering each aux layer (or the final one) also stores the
-        # updated prefix: the stock aux stream (prefix sum plus the last MLP output).
+        # Capture either the updated prefix or the pre-norm AttnRes mixture.
         self.aux_layers = tuple(backbone.aux_hidden_state_layers)
         end = layers[-1].layer_idx + 1
         for index in self.aux_layers:
-            (self.final if index == end else self.before[index]).bind_aux()
+            consumer = self.final if index == end else self.before[index]
+            consumer.bind_aux(mix_aux=backbone._aux_attn_res_stream)
         self.bind_statistics_ahead(layers)
         empty = partial(torch.empty, device=self.device, dtype=torch.bfloat16)
         self.hidden = (empty((64, 7168)), empty((64, 7168)))
@@ -466,7 +466,6 @@ class SpecializedDecode:
         if x is None:
             x = self.embed_input_ids(input_ids)
         out = torch.empty_like(x)
-        # The stock aux streams: the AttnRes prefix entering each aux layer.
         aux_out = [torch.empty_like(x) for _ in self.aux_layers]
         aux = dict(zip(self.aux_layers, aux_out))
         b, q, slots = x.shape[0], step.q, step.slot_mapping

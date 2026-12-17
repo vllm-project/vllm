@@ -41,7 +41,7 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     if reason is not None:
         raise ValueError(f"Kimi K3 specialized decode does not support {reason}")
     spec = vllm_config.speculative_config
-    if spec is not None:
+    if spec is not None and spec.method == "dspark":
         # The draft model loads after this target: build it as the specialized
         # drafter (its own module, ``drafter.model``).
         from ..drafter.model import register
@@ -107,6 +107,11 @@ def unsupported(vllm_config) -> str | None:
     from vllm.platforms import current_platform
 
     parallel, spec = vllm_config.parallel_config, vllm_config.speculative_config
+    k3_dflash2 = (
+        spec is not None
+        and spec.method == "dflash"
+        and spec.draft_model_config.hf_config.model_type == "k3_dflash2"
+    )
     text = vllm_config.model_config.hf_text_config
     moe = tuple(
         getattr(text, name, None)
@@ -179,8 +184,8 @@ def unsupported(vllm_config) -> str | None:
             "deployments without FULL decode CUDA graphs (e.g. enforce-eager)",
         ),
         (
-            spec is not None and spec.method != "dspark",
-            "speculative methods but DSpark",
+            spec is not None and spec.method != "dspark" and not k3_dflash2,
+            "speculative methods but DSpark and K3 DFlash2",
         ),
         # DraftDcp compiles each exact (n, k) at the eager warmup before capture.
         (
@@ -214,8 +219,10 @@ def unsupported(vllm_config) -> str | None:
             "more than 7 speculative tokens",
         ),
         (
-            spec is not None and envs.VLLM_KIMI_K3_AUX_ATTN_RES_STREAM,
-            "the AttnRes aux stream",
+            spec is not None
+            and envs.VLLM_KIMI_K3_AUX_ATTN_RES_STREAM
+            and not k3_dflash2,
+            "the AttnRes aux stream (K3 DFlash2 only)",
         ),
         # The MLA cores read a per-tensor FP8 cache.
         (
