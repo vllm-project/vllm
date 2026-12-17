@@ -999,6 +999,23 @@ def test_layer_partition_changes_the_namespace(monkeypatch):
     assert len(namespaces) == 2
 
 
+def test_group_block_size_changes_the_pp_namespace():
+    first = _kv_cache_config()
+    group = first.kv_cache_groups[0]
+    spec = replace(group.kv_cache_spec, block_size=2 * group.kv_cache_spec.block_size)
+    other = replace(
+        first,
+        kv_cache_groups=[
+            replace(group, kv_cache_spec=spec),
+            *first.kv_cache_groups[1:],
+        ],
+    )
+    vllm_config = _pp_vllm_config()
+    assert UMBPNamespace.from_vllm_config(
+        vllm_config, first
+    ) != UMBPNamespace.from_vllm_config(vllm_config, other)
+
+
 def test_pipeline_stages_derive_one_namespace():
     """Each stage sees only its own layers; the namespace must still agree."""
     first = _kv_cache_config()

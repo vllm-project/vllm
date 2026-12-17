@@ -350,7 +350,11 @@ class UMBPNamespace:
                 "mamba_ssm_cache_dtype": str(
                     getattr(cache_config, "mamba_ssm_cache_dtype", None)
                 ),
-                "num_groups": len(kv_cache_config.kv_cache_groups),
+                # A group's block size and spec type are global, its layers not.
+                "group_specs": [
+                    (group.kv_cache_spec.block_size, type(group.kv_cache_spec).__name__)
+                    for group in kv_cache_config.kv_cache_groups
+                ],
                 # Stage keys name a stage, not its layers.
                 "pp_layers": [
                     get_pp_indices(num_layers, rank, pp_size) for rank in range(pp_size)
