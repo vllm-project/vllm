@@ -24,29 +24,19 @@ logger = init_logger(__name__)
 
 
 def _reap_process_group(pending: list["ProcessGroup"]) -> threading.Thread:
-    """Free the group in `pending` on a background thread nobody waits for.
+    """Free the group on a daemon thread, so the caller never waits for it.
 
-    Freeing an `xccl` group blocks until the other side leaves it too. The
-    trainer usually finishes while the vLLM server keeps running, so freeing the
-    group on the caller's thread would keep the trainer alive as long as the
-    server. `abort()` and `shutdown()` don't help: the wait happens in the
-    group's destructor. A daemon thread can wait there; Python exits without it.
-
-    The group comes in a one-element list and the caller must keep no reference
-    of its own: whoever drops the last reference runs the destructor, so it has
-    to be this thread.
+    Freeing an `xccl` group blocks until the peer leaves too, and the vLLM
+    server outlives the trainer. The caller hands over its only reference in
+    `pending`, so the destructor runs on this thread.
     """
 
     def reap() -> None:
-        # `abort()` rather than `shutdown()`: abort drops the local state, while
-        # shutdown asks the transport to finalize, which means waiting on a peer
-        # that may never arrive (and on oneCCL, failing hard enough to take the
-        # process down if it has already died). A transfer group has nothing in
-        # flight to lose -- every round ends synchronized.
+        # `abort()`, not `shutdown()`: shutdown waits for the peer.
         with contextlib.suppress(Exception):
             pending[0].abort()
         while pending:
-            pending.pop()  # the destructor lands here, on nobody's critical path
+            pending.pop()
 
     thread = threading.Thread(
         target=reap, name="weight-transfer-pg-reaper", daemon=True
@@ -148,21 +138,12 @@ class TorchDistTransport:
         dist.barrier(group=self.process_group)
 
     def destroy(self) -> None:
-        """Leave the transfer group without waiting for the other end.
-
-        Whichever side finishes first faces a peer that is still in the group, so
-        nothing here may depend on that peer -- and leaving the group is exactly
-        what can block on one, so `_reap_process_group` takes it from here. The
-        communicator itself is unusable the moment this returns.
-        """
+        """Leave the transfer group without waiting for the peer."""
         if self.process_group is None:
             return
-        # Drop the exit hook with the group: it holds a strong reference to this
-        # communicator, and a long-lived process that builds one per update round
-        # would otherwise accumulate a registration for each.
+        # The exit hook holds a reference to this transport; drop it with the group.
         atexit.unregister(self.destroy)
-        # Hand the group over by list, holding no reference to it here, so the
-        # reaper thread drops the last one (see its docstring).
+        # Keep no reference here, so the reaper drops the last one.
         pending = [self.process_group]
         self.process_group = None  # type: ignore[assignment]
         self.disabled = True
