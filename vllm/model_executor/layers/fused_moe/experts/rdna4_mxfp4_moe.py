@@ -24,7 +24,6 @@ weight-only MXFP4 weight-loading contract.
 Registered as `Mxfp4MoeBackend.RDNA4_MXFP4` in the oracle and gated on gfx12.
 """
 
-import contextlib
 import dataclasses
 
 import torch
@@ -103,10 +102,6 @@ def _weighted_reduce(
     tl.store(output + row * hidden + column, acc, column < hidden)
 
 
-with contextlib.suppress(ImportError):  # non-ROCm builds
-    import vllm._rocm_C  # noqa: F401
-
-
 def _rocm_ops():
     return torch.ops._rocm_C
 
@@ -134,9 +129,24 @@ def repack_experts_rdna4(
             pe = torch.cat([pe[::2], pe[1::2]], dim=0)
             se = torch.cat([se[::2], se[1::2]], dim=0)
         kn = pe.contiguous().view(torch.uint32).view(N, k8).t().contiguous()
-        b_q[e] = _rocm_ops().mxfp4_moe_repack_rdna4(kn.unsqueeze(0))[0]
+        b_q[e] = kn.view(k8 // 4, 4, N).permute(0, 2, 1)
         b_scale[e] = se.t()
     return b_q, b_scale
+
+
+def _fold_base(scales: torch.Tensor) -> torch.Tensor:
+    if scales.ndim != 3 or scales.dtype != torch.uint8:
+        raise RuntimeError("expected uint8 MXFP4 scales with shape [E, K/32, N]")
+
+    scales = scales.to(torch.int32)
+    base = (scales.amax(1) - 13).clamp_min(1)
+    # All group exponents must fit within 13 steps of the column's E5M2 base.
+    if not (scales.amin(1) - base >= -13).all().item():
+        raise RuntimeError(
+            "An E8M0 column span exceeds the E5M2 fold range (26 steps). "
+            "This checkpoint is unsupported by the RDNA4 MXFP4 MoE kernels."
+        )
+    return base.to(torch.uint8).contiguous()
 
 
 def _first_set(*values: float | None) -> float:
@@ -191,8 +201,8 @@ class RDNA4Mxfp4Experts(mk.FusedMoEExpertsModular):
         self._use_skinny_decode = on_gfx1201()
         # Fold validation synchronizes with the device, so do it before capture.
         assert quant_config.w1_scale is not None and quant_config.w2_scale is not None
-        self.w1_base = _rocm_ops().mxfp4_moe_fold_base_rdna4(quant_config.w1_scale)
-        self.w2_base = _rocm_ops().mxfp4_moe_fold_base_rdna4(quant_config.w2_scale)
+        self.w1_base = _fold_base(quant_config.w1_scale)
+        self.w2_base = _fold_base(quant_config.w2_scale)
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:

@@ -19,10 +19,6 @@
 // split K and reduce through LDS), so results are stored directly: no output
 // zero-fill and no atomics. Padded slots are never written.
 
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -30,6 +26,7 @@
 #include <cstdlib>
 
 #include "qdq_mxfp4_rdna4.cuh"
+#include "torch_utils.h"
 
 #if defined(__gfx1200__) || defined(__gfx1201__)
   #define __HIP__MXFP4_RDNA4__
@@ -724,18 +721,6 @@ void launch(const MoeArgs& ar, T* c, const T* bias, int block_size_m,
 }  // namespace moe_mxfp4_rdna4
 }  // namespace vllm
 
-// [E, K/8, N] uint32 -> [E, K/32, N, 4] fragment-major (one 16-byte load per
-// lane per E8M0 group). Scales stay [E, K/32, N] (checkpoint [E, N, K/32] is
-// a plain permute on the Python side).
-torch::Tensor mxfp4_moe_repack_rdna4(torch::Tensor const& b_q) {
-  TORCH_CHECK(b_q.dim() == 3 && b_q.size(1) % 4 == 0,
-              "mxfp4_moe_repack_rdna4: expected [E, K/8, N] with K % 32 == 0");
-  const int64_t E = b_q.size(0), G = b_q.size(1) / 4, N = b_q.size(2);
-  return b_q.contiguous().view({E, G, 4, N}).permute({0, 1, 3, 2}).contiguous();
-}
-
-// Per-column E5M2 fold base for the hybrid kernel: base = max_g(e8m0) - 13,
-// clamped to >= 1, as uint8 [E, N] from scales [E, K/32, N].
 // block_size_m by average routed slots per expert (num_tokens * top_k /
 // num_experts), measured at gpt-oss-20b shapes on gfx1201: the skinny WMMA
 // kernels up to 8 slots/expert, 32/64-row tiles through 96, the hybrid LDS-B
@@ -749,102 +734,93 @@ int64_t mxfp4_moe_block_size_rdna4(int64_t num_tokens, int64_t top_k,
   return 256;
 }
 
-torch::Tensor mxfp4_moe_fold_base_rdna4(torch::Tensor const& b_scales) {
-  TORCH_CHECK(b_scales.dim() == 3 && b_scales.scalar_type() == at::kByte,
-              "mxfp4_moe_fold_base_rdna4: expected uint8 [E, K/32, N]");
-  const auto si = b_scales.to(at::kInt);
-  const auto base = (si.amax(1) - 13).clamp_min(1);
-  // Lossless iff every group scale is within [base-13, base+13] (the shifted
-  // E2M1 magnitudes 0.5..6 stay E5M2 normals), i.e. a per-column E8M0 span of
-  // at most 26 steps. Measured spans: <= 10 (dense Qwen3.8-27B), <= 8
-  // (gpt-oss-120b experts). A checkpoint exceeding it is rejected here; the
-  // MoE op has no unfolded (E4M3) path to fall back to.
-  TORCH_CHECK((si.amin(1) - base >= -13).all().item<bool>(),
-              "mxfp4_moe_fold_base_rdna4: an E8M0 column span exceeds the "
-              "E5M2 fold range (26 steps); this checkpoint is not supported "
-              "by the RDNA4 MXFP4 MoE kernels");
-  return base.to(at::kByte).contiguous();
-}
-
-void moe_mxfp4_gemm_rdna4(
-    torch::Tensor const& a_fp8, torch::Tensor const& a_scale, torch::Tensor& c,
-    torch::Tensor const& b_q, torch::Tensor const& b_scales,
-    torch::Tensor const& topk_weights, torch::Tensor const& sorted_token_ids,
-    torch::Tensor const& expert_ids,
-    torch::Tensor const& num_tokens_post_padded, int64_t top_k,
-    int64_t block_size_m, bool mul_topk_weight,
-    const std::optional<torch::Tensor>& bias, torch::Tensor const& b_base,
-    bool direct_routing, bool reduce_output) {
+void moe_mxfp4_gemm_rdna4(torch::stable::Tensor const& a_fp8,
+                          torch::stable::Tensor const& a_scale,
+                          torch::stable::Tensor& c,
+                          torch::stable::Tensor const& b_q,
+                          torch::stable::Tensor const& b_scales,
+                          torch::stable::Tensor const& topk_weights,
+                          torch::stable::Tensor const& sorted_token_ids,
+                          torch::stable::Tensor const& expert_ids,
+                          torch::stable::Tensor const& num_tokens_post_padded,
+                          int64_t top_k, int64_t block_size_m,
+                          bool mul_topk_weight,
+                          const std::optional<torch::stable::Tensor>& bias,
+                          torch::stable::Tensor const& b_base,
+                          bool direct_routing, bool reduce_output) {
   using namespace vllm::moe_mxfp4_rdna4;
-  TORCH_CHECK(a_fp8.is_cuda() && a_fp8.dim() == 2 &&
-                  a_fp8.scalar_type() == at::kByte && a_fp8.is_contiguous(),
-              "a_fp8 must be a contiguous uint8 [rows, K]");
-  TORCH_CHECK(a_scale.numel() == a_fp8.size(0),
-              "a_scale must have one entry per A row");
-  TORCH_CHECK(
-      c.dim() == 2 && c.is_contiguous() &&
-          (c.scalar_type() == at::kHalf || c.scalar_type() == at::kBFloat16),
-      "c must be contiguous fp16/bf16 [M*top_k, N]");
-  TORCH_CHECK(
+  using torch::headeronly::ScalarType;
+  STD_TORCH_CHECK(a_fp8.is_cuda() && a_fp8.dim() == 2 &&
+                      a_fp8.scalar_type() == ScalarType::Byte &&
+                      a_fp8.is_contiguous(),
+                  "a_fp8 must be a contiguous uint8 [rows, K]");
+  STD_TORCH_CHECK(a_scale.numel() == a_fp8.size(0),
+                  "a_scale must have one entry per A row");
+  STD_TORCH_CHECK(c.dim() == 2 && c.is_contiguous() &&
+                      (c.scalar_type() == ScalarType::Half ||
+                       c.scalar_type() == ScalarType::BFloat16),
+                  "c must be contiguous fp16/bf16 [M*top_k, N]");
+  STD_TORCH_CHECK(
       b_q.dim() == 4 && b_q.size(3) == 4 && b_q.is_contiguous(),
       "b_q must be fragment-major [E, K/32, N, 4] from mxfp4_moe_repack_rdna4");
-  TORCH_CHECK(b_scales.dim() == 3 && b_scales.is_contiguous() &&
-                  b_scales.scalar_type() == at::kByte,
-              "b_scales must be contiguous uint8 [E, K/32, N]");
+  STD_TORCH_CHECK(b_scales.dim() == 3 && b_scales.is_contiguous() &&
+                      b_scales.scalar_type() == ScalarType::Byte,
+                  "b_scales must be contiguous uint8 [E, K/32, N]");
   const int K = (int)a_fp8.size(1), N = (int)b_q.size(2);
-  TORCH_CHECK(K % kGroup == 0 && b_q.size(1) == K / kGroup &&
-                  b_scales.size(1) == K / kGroup && b_scales.size(2) == N,
-              "K/32 mismatch between a_fp8, b_q and b_scales");
-  TORCH_CHECK(c.size(1) == N, "c must have N columns");
-  TORCH_CHECK(block_size_m == 8 || block_size_m == 16 || block_size_m == 32 ||
-                  block_size_m == 64 || block_size_m == 256,
-              "block_size_m must be 8, 16, 32, 64 or 256");
-  TORCH_CHECK(top_k >= 1, "top_k must be >= 1");
-  TORCH_CHECK(sorted_token_ids.scalar_type() == at::kInt &&
-                  expert_ids.scalar_type() == at::kInt &&
-                  num_tokens_post_padded.scalar_type() == at::kInt,
-              "routing tensors must be int32");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(K % kGroup == 0 && b_q.size(1) == K / kGroup &&
+                      b_scales.size(1) == K / kGroup && b_scales.size(2) == N,
+                  "K/32 mismatch between a_fp8, b_q and b_scales");
+  STD_TORCH_CHECK(c.size(1) == N, "c must have N columns");
+  STD_TORCH_CHECK(block_size_m == 8 || block_size_m == 16 ||
+                      block_size_m == 32 || block_size_m == 64 ||
+                      block_size_m == 256,
+                  "block_size_m must be 8, 16, 32, 64 or 256");
+  STD_TORCH_CHECK(top_k >= 1, "top_k must be >= 1");
+  STD_TORCH_CHECK(sorted_token_ids.scalar_type() == ScalarType::Int &&
+                      expert_ids.scalar_type() == ScalarType::Int &&
+                      num_tokens_post_padded.scalar_type() == ScalarType::Int,
+                  "routing tensors must be int32");
+  STD_TORCH_CHECK(
       !reduce_output || (direct_routing && bias.has_value() && c.size(0) == 1 &&
                          a_fp8.size(0) == 4 && top_k == 1 && mul_topk_weight &&
                          topk_weights.numel() == 4),
       "fused reduction requires one token routed to four biased experts");
-  TORCH_CHECK(!direct_routing ||
-                  (block_size_m == 8 && K == 2880 && expert_ids.is_cuda() &&
-                   expert_ids.is_contiguous() &&
-                   (reduce_output
-                        ? expert_ids.numel() == 4
-                        : (expert_ids.numel() == c.size(0) && c.size(0) <= 8 &&
-                           a_fp8.size(0) * top_k == c.size(0)))),
-              "direct routing requires one expert ID per routed slot");
+  STD_TORCH_CHECK(!direct_routing ||
+                      (block_size_m == 8 && K == 2880 && expert_ids.is_cuda() &&
+                       expert_ids.is_contiguous() &&
+                       (reduce_output ? expert_ids.numel() == 4
+                                      : (expert_ids.numel() == c.size(0) &&
+                                         c.size(0) <= 8 &&
+                                         a_fp8.size(0) * top_k == c.size(0)))),
+                  "direct routing requires one expert ID per routed slot");
   const int num_token_blocks =
       direct_routing ? (int)c.size(0)
                      : (int)(sorted_token_ids.size(0) / block_size_m);
-  TORCH_CHECK(expert_ids.size(0) >= num_token_blocks,
-              "expert_ids must have one entry per token block");
+  STD_TORCH_CHECK(expert_ids.size(0) >= num_token_blocks,
+                  "expert_ids must have one entry per token block");
   if (bias) {
-    TORCH_CHECK(bias->dim() == 2 && bias->size(0) == b_q.size(0) &&
-                    bias->size(1) == N && bias->is_contiguous() &&
-                    bias->scalar_type() == c.scalar_type(),
-                "bias must be contiguous [E, N] with c's dtype");
+    STD_TORCH_CHECK(bias->dim() == 2 && bias->size(0) == b_q.size(0) &&
+                        bias->size(1) == N && bias->is_contiguous() &&
+                        bias->scalar_type() == c.scalar_type(),
+                    "bias must be contiguous [E, N] with c's dtype");
   }
   if (mul_topk_weight) {
-    TORCH_CHECK(topk_weights.scalar_type() == at::kFloat &&
-                    topk_weights.numel() >= c.size(0),
-                "topk_weights must be fp32 with one entry per slot");
+    STD_TORCH_CHECK(topk_weights.scalar_type() == ScalarType::Float &&
+                        topk_weights.numel() >= c.size(0),
+                    "topk_weights must be fp32 with one entry per slot");
   }
-  const at::cuda::OptionalCUDAGuard guard(a_fp8.device());
-  auto stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard guard(a_fp8.get_device_index());
+  auto stream = get_current_cuda_stream(a_fp8.get_device_index());
 
   MoeArgs ar;
-  ar.aq = reinterpret_cast<const uint8_t*>(a_fp8.data_ptr());
-  ar.ascale = a_scale.data_ptr<float>();
-  ar.b_q = reinterpret_cast<const uint32_t*>(b_q.data_ptr());
-  ar.b_scales = reinterpret_cast<const uint8_t*>(b_scales.data_ptr());
-  ar.topk_w = mul_topk_weight ? topk_weights.data_ptr<float>() : nullptr;
-  ar.sorted_token_ids = sorted_token_ids.data_ptr<int32_t>();
-  ar.expert_ids = expert_ids.data_ptr<int32_t>();
-  ar.num_tokens_post_padded = num_tokens_post_padded.data_ptr<int32_t>();
+  ar.aq = reinterpret_cast<const uint8_t*>(a_fp8.const_data_ptr());
+  ar.ascale = a_scale.const_data_ptr<float>();
+  ar.b_q = reinterpret_cast<const uint32_t*>(b_q.const_data_ptr());
+  ar.b_scales = reinterpret_cast<const uint8_t*>(b_scales.const_data_ptr());
+  ar.topk_w = mul_topk_weight ? topk_weights.const_data_ptr<float>() : nullptr;
+  ar.sorted_token_ids = sorted_token_ids.const_data_ptr<int32_t>();
+  ar.expert_ids = expert_ids.const_data_ptr<int32_t>();
+  ar.num_tokens_post_padded = num_tokens_post_padded.const_data_ptr<int32_t>();
   ar.total_slots = (int)c.size(0);
   ar.top_k = (int)top_k;
   ar.N = N;
@@ -853,29 +829,30 @@ void moe_mxfp4_gemm_rdna4(
   ar.direct_routing = direct_routing;
   ar.reduce_output = reduce_output;
   // Weights are consumed as E5M2 with the E8M0 scale folded around the
-  // per-column base from mxfp4_moe_fold_base_rdna4 (computed once at repack).
-  // That op's span check is the only guard: there is no E4M3 fallback.
-  TORCH_CHECK(b_base.is_cuda() && b_base.dim() == 2 &&
-                  b_base.size(0) == b_q.size(0) && b_base.size(1) == N &&
-                  b_base.is_contiguous() && b_base.scalar_type() == at::kByte,
-              "b_base must be contiguous uint8 [E, N] from "
-              "mxfp4_moe_fold_base_rdna4");
-  ar.b_base = reinterpret_cast<const uint8_t*>(b_base.data_ptr());
-  TORCH_CHECK(a_fp8.numel() < (1ll << 32),
-              "a_fp8 too large for 32-bit offsets");
+  // per-column base validated when the weights are prepared.
+  // There is no E4M3 fallback.
+  STD_TORCH_CHECK(b_base.is_cuda() && b_base.dim() == 2 &&
+                      b_base.size(0) == b_q.size(0) && b_base.size(1) == N &&
+                      b_base.is_contiguous() &&
+                      b_base.scalar_type() == ScalarType::Byte,
+                  "b_base must be contiguous uint8 [E, N]");
+  ar.b_base = reinterpret_cast<const uint8_t*>(b_base.const_data_ptr());
+  STD_TORCH_CHECK(a_fp8.numel() < (1ll << 32),
+                  "a_fp8 too large for 32-bit offsets");
   ar.a_bytes = (uint32_t)a_fp8.numel();
   ar.w_stride = (size_t)b_q.size(1) * N * 4;
   ar.s_stride = (size_t)b_scales.size(1) * N;
   if (num_token_blocks == 0) return;
-  if (c.scalar_type() == at::kHalf) {
+  if (c.scalar_type() == ScalarType::Half) {
     launch<half>(
-        ar, reinterpret_cast<half*>(c.data_ptr()),
-        bias ? reinterpret_cast<const half*>(bias->data_ptr()) : nullptr,
+        ar, reinterpret_cast<half*>(c.mutable_data_ptr()),
+        bias ? reinterpret_cast<const half*>(bias->const_data_ptr()) : nullptr,
         (int)block_size_m, num_token_blocks, stream);
   } else {
-    launch<bf16_t>(
-        ar, reinterpret_cast<bf16_t*>(c.data_ptr()),
-        bias ? reinterpret_cast<const bf16_t*>(bias->data_ptr()) : nullptr,
-        (int)block_size_m, num_token_blocks, stream);
+    launch<bf16_t>(ar, reinterpret_cast<bf16_t*>(c.mutable_data_ptr()),
+                   bias
+                       ? reinterpret_cast<const bf16_t*>(bias->const_data_ptr())
+                       : nullptr,
+                   (int)block_size_m, num_token_blocks, stream);
   }
 }
