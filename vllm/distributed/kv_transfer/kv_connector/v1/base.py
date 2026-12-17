@@ -60,7 +60,7 @@ if TYPE_CHECKING:
     from vllm.config.kv_transfer import KVTransferConfig
     from vllm.distributed.kv_events import KVCacheEvent, KVConnectorKVEvents
     from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
-        KVHandoffConnector,
+        HandoffBackend,
     )
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
         KVConnectorPromMetrics,
@@ -264,7 +264,7 @@ class KVConnectorBase_V1(ABC):
         return self._kv_transfer_config.is_kv_producer
 
     @property
-    def handoff_connector(self) -> "KVHandoffConnector | None":
+    def handoff_backend(self) -> "HandoffBackend | None":
         """The P/D handoff side of this connector's scheduler role, if any.
         Core plans its transfers (`HandoffPlanner`) and loads the requests it
         offers; the connector then loads nothing itself."""

@@ -210,7 +210,7 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     @property
-    def handoff_connector(self) -> "NixlBaseConnectorScheduler | None":
+    def handoff_backend(self) -> "NixlBaseConnectorScheduler | None":
         return self.connector_scheduler
 
     def get_finished_count(self) -> int | None:

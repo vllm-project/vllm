@@ -31,9 +31,9 @@ from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
     GPUBlocks,
+    HandoffBackend,
     IncomingTransfer,
     KVEvent,
-    KVHandoffConnector,
     OutgoingTransfer,
     RequestInfo,
 )
@@ -1704,7 +1704,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
     ############################################################
 
     @property
-    def handoff_connector(self) -> "MooncakeConnectorScheduler | None":
+    def handoff_backend(self) -> "MooncakeConnectorScheduler | None":
         return self.connector_scheduler
 
     def get_num_new_matched_tokens(
@@ -1876,7 +1876,7 @@ class MooncakeConnector(MooncakeBaseConnector):
             )
 
 
-class MooncakeConnectorScheduler(KVHandoffConnector):
+class MooncakeConnectorScheduler(HandoffBackend):
     """Implementation of Scheduler side methods.
 
     Core plans each handoff (`HandoffPlanner`). A layerwise prefill streams

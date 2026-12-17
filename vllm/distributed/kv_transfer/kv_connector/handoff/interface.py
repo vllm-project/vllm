@@ -67,8 +67,11 @@ KVEvent = RequestFinished
 """What core reports through `on_events`."""
 
 
-class KVHandoffConnector(ABC):
-    """Scheduler side of a P/D handoff connector.
+class HandoffBackend(ABC):
+    """Scheduler side of a P/D handoff connector whose transfers
+    `HandoffPlanner` plans.
+
+    An internal interface, not a stable API for out-of-tree connectors.
 
     Core calls these methods on the engine thread; they must return promptly.
     """

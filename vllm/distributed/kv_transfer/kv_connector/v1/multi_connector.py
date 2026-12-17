@@ -44,7 +44,7 @@ from vllm.v1.outputs import KVConnectorOutput
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
     from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
-        KVHandoffConnector,
+        HandoffBackend,
     )
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
@@ -332,10 +332,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return any(c.has_unordered_loads for c in self._connectors)
 
     @property
-    def handoff_connector(self) -> "KVHandoffConnector | None":
-        handoffs = [
-            h for c in self._connectors if (h := c.handoff_connector) is not None
-        ]
+    def handoff_backend(self) -> "HandoffBackend | None":
+        handoffs = [h for c in self._connectors if (h := c.handoff_backend) is not None]
         assert len(handoffs) <= 1, "At most one sub-connector can be a P/D handoff"
         return handoffs[0] if handoffs else None
 

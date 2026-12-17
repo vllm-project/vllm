@@ -11,9 +11,9 @@ import pytest
 from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
     GPUBlocks,
     GroupBlocks,
+    HandoffBackend,
     IncomingTransfer,
     KVEvent,
-    KVHandoffConnector,
     OutgoingTransfer,
     RequestFinished,
     RequestInfo,
@@ -30,7 +30,7 @@ pytestmark = pytest.mark.cpu_test
 BLOCK_SIZE = 16
 
 
-class _Connector(KVHandoffConnector):
+class _Connector(HandoffBackend):
     """Offers `offer` for every request and records what core asks."""
 
     def __init__(self, offer: IncomingTransfer | None = None):
@@ -59,7 +59,7 @@ class _Connector(KVHandoffConnector):
 
 
 def _planner(
-    connector: KVHandoffConnector | None = None, hybrid: bool = True, **config
+    connector: HandoffBackend | None = None, hybrid: bool = True, **config
 ) -> HandoffPlanner:
     """A planner over full attention plus the groups `make_kv_cache_config`
     adds for `config`."""
