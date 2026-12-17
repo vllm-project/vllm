@@ -89,13 +89,13 @@ from vllm.v1.attention.backends.mla.sparse_indexer import (
     DeepseekV41SparseIndexerBackend,
 )
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
+from vllm.v1.attention.backends.mla.sparse_utils import dbo_ubatch_rows_property
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     MLAAttentionSpec,
     get_kv_quant_mode,
 )
-from vllm.v1.attention.backends.mla.sparse_utils import dbo_ubatch_rows_property
 
 logger = init_logger(__name__)
 

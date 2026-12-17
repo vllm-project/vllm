@@ -84,10 +84,12 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
     dense_logits_rows,
 )
-from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
+from vllm.v1.attention.backends.mla.sparse_utils import (
+    SparseMLAPrefillRoute,
+    dbo_ubatch_rows_property,
+)
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
-from vllm.v1.attention.backends.mla.sparse_utils import dbo_ubatch_rows_property
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:

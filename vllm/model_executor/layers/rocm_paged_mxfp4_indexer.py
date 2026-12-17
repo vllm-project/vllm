@@ -13,11 +13,11 @@ from torch import nn
 
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
+from vllm.v1.attention.backends.mla.sparse_utils import dbo_ubatch_rows_property
 from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     rocm_mxfp4_sparse_attn_indexer,
     rocm_mxfp4_sparse_mqa_indexer,
 )
-from vllm.v1.attention.backends.mla.sparse_utils import dbo_ubatch_rows_property
 
 
 class RocmSparseAttnIndexer(SparseAttnIndexer):
