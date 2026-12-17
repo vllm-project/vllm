@@ -81,11 +81,20 @@ class ClusterAttnRes:
     exponent sum) [rows, 2], read instead of running `pre`."""
 
     def __init__(
-        self, nb, *, slots=1, has_delta=True, write=-1, final=False, precomputed=False
+        self,
+        nb,
+        *,
+        slots=1,
+        has_delta=True,
+        write=-1,
+        final=False,
+        precomputed=False,
+        mix_aux=False,
     ):
         self.nb, self.slots, self.has_delta = nb, slots, has_delta
         self.write, self.final = write, final
         self.precomputed = precomputed
+        self.mix_aux = mix_aux
         self.npre = 2 * nb
         self.npost = (2 if final else 4) if nb else 1
         self.kpre = 1 << max(self.npre - 1, 0).bit_length()
@@ -299,8 +308,9 @@ class ClusterAttnRes:
         self.exchange(values, self.npost, self.kpost, bufs, 1, ids)
         row = (words[0], words[1], words[2], words[3])
         store_words(at(prefix, token, col), row)
-        for stream_out in aux:
-            store_words(at(stream_out, token, col), row)
+        if cutlass.const_expr(not self.mix_aux or self.nb == 0):
+            for stream_out in aux:
+                store_words(at(stream_out, token, col), row)
         if cutlass.const_expr(self.write >= 0):
             store_words(block_ptr(blocks, token, self.write, col), row)
         result = cute.make_rmem_tensor((1, 8), Float32)
@@ -315,7 +325,7 @@ class ClusterAttnRes:
             alpha = cute.math.exp(maximum - top, fastmath=True)
             ep = cute.math.exp(logit - top, fastmath=True)
             denominator = fma(alpha, exp_sum, ep)
-            if cutlass.const_expr(self.final):
+            if cutlass.const_expr(self.final or self.mix_aux):
                 # As the stock final AttnRes (no output norm): the rescaled sum
                 # acc = alpha * mixture + ep * new, then bf16(acc * (1.f / s)).
                 inverse = rcp_approx(denominator)
@@ -324,6 +334,13 @@ class ClusterAttnRes:
                         acc = fma(ep, v[NEW, i], alpha * mixture[0, i])
                         result[0, i] = acc * inverse
                     round_pair(result, 0, j)
+                if cutlass.const_expr(self.mix_aux):
+                    for j in cutlass.range_constexpr(4):
+                        words[j] = bf16x2(result[0, 2 * j], result[0, 2 * j + 1])
+                    mixed = (words[0], words[1], words[2], words[3])
+                    for stream_out in aux:
+                        store_words(at(stream_out, token, col), mixed)
+            if cutlass.const_expr(self.final):
                 fin = cute.make_rmem_tensor(1, Float32)
                 fin[0] = dot8(result, 0, result, 0)
                 self.exchange(fin, 1, 1, bufs, 2, ids)
