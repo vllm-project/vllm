@@ -87,6 +87,7 @@ def _stub_foundry(monkeypatch, active=True, refuse_at=None):
     api.is_active = lambda: "deactivate" not in _names(api)
     api.record_kv_budget = record("record_kv_budget", lambda measured: 7)
     api.capture_one = record("capture_one", ("graph", "outputs"))
+    api.capture_one_breakable = record("capture_one_breakable", ("capture", "output"))
     api.configure_subprocess = api.capture_scope = scope
     monkeypatch.setitem(sys.modules, cgp.FOUNDRY_API, api)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
@@ -206,6 +207,16 @@ def test_adapter_forwards_to_foundry(monkeypatch, mode):
         "log_init_summary",
     ]
     assert api.calls[7][1] == ("decoder",)
+
+
+def test_breakable_capture_forwards_to_foundry(monkeypatch):
+    api = _stub_foundry(monkeypatch)
+    backend = cgp.init_cuda_graph_persistence(_worker_config("save"))
+    result = backend.capture_one_breakable(
+        "desc", lambda **kw: None, pool=None, model=None, input_addresses=[]
+    )
+    assert result == ("capture", "output")
+    assert "capture_one_breakable" in _names(api)
 
 
 @pytest.mark.parametrize("refuse_at", ["activate", "before_distributed_init"])

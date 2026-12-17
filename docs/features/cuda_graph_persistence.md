@@ -38,8 +38,12 @@ processes, which vLLM therefore starts with `spawn`; setting
 `VLLM_WORKER_MULTIPROC_METHOD` to `fork` with the flag is an error.
 
 Persistence covers FULL decode CUDA graphs (`cudagraph_mode` `FULL` or
-`FULL_DECODE_ONLY`; other graphs are captured as usual) on CUDA; on other
-platforms vLLM turns the flag off with a warning. With weights from
+`FULL_DECODE_ONLY`) and breakable PIECEWISE graphs
+(`VLLM_USE_BREAKABLE_CUDAGRAPH`, the default for frontier models on NVIDIA) on
+CUDA; other graphs are captured as usual, and on other platforms vLLM turns the
+flag off with a warning. In a breakable graph, an NCCL all-reduce runs as an
+eager step between graph segments, since a restored graph cannot replay a
+captured NCCL kernel. With weights from
 [`vllm preload`](fast_start.md), start the daemon with
 `--weight-cache-backend vmm_ipc`, which maps the weights at addresses Foundry
 keeps from SAVE to LOAD; with the default `torch_ipc` backend the engine starts
