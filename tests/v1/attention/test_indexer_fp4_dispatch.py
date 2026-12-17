@@ -133,7 +133,9 @@ def test_rocm_fp4_builder_selects_bounded_graph_stable_schedule(
         else None
     )
     config.compilation_config = SimpleNamespace(
-        max_cudagraph_capture_size=max_capture, cudagraph_capture_sizes=capture_sizes
+        max_cudagraph_capture_size=max_capture,
+        cudagraph_capture_sizes=capture_sizes,
+        static_forward_context={},
     )
     spec = MLAAttentionSpec(
         block_size=256,
@@ -511,6 +513,7 @@ def _platform(monkeypatch, *, rocm, capability=100, gfx950=True):
     platform = SimpleNamespace(
         is_rocm=lambda: rocm,
         is_cuda=lambda: not rocm,
+        is_xpu=lambda: False,
         is_device_capability_family=Mock(
             side_effect=lambda family: capability // 10 == family // 10
         ),
