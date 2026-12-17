@@ -170,6 +170,29 @@ class OffloadingParent(ABC):
         lookup are skipped.
         """
 
+    @abstractmethod
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> Sequence[LookupResult]:
+        """Whether the device holds each of `keys`, one result per key.
+
+        HIT if every block of the chunk is prefix-cached, MISS if not, RETRY
+        if the answer is not available yet; ask again later. v1 answers HIT or
+        MISS; RETRY is for an asynchronous parent. Advisory: blocks may be
+        evicted at any time. Callable from any thread under the manager lock;
+        it never waits on the scheduler. Discovery only: no pins.
+        """
+
+    @abstractmethod
+    def claim_hits(self, keys: Sequence[OffloadKey], req_context: ReqContext) -> None:
+        """Store the device copies of `keys` into the manager.
+
+        Each key must be a HIT of `lookup()` at this safe point. At the next
+        `build_connector_meta()`, the parent calls
+        `prepare_store(keys, req_context, trigger=StoreTrigger.ON_DEMAND)` and
+        runs the store. Does not call the manager. Scheduler thread only.
+        """
+
 
 class StoreTrigger(Enum):
     """Why the connector asks the manager to store the keys."""
@@ -181,6 +204,8 @@ class StoreTrigger(Enum):
     ON_HANDOFF = "on_handoff"
     # The request is preempted and its GPU blocks are about to be freed.
     ON_PREEMPTION = "on_preemption"
+    # A consumer demanded keys that only the device holds.
+    ON_DEMAND = "on_demand"
 
 
 class OffloadPolicy(Enum):
@@ -289,7 +314,7 @@ This class runs in the scheduler, tracks which blocks are offloaded
 and their address.
 
 The class provides the following primitives:
-    lookup() - check whether a single block is offloaded and ready.
+    lookup() - check whether the given blocks are offloaded and ready.
     prepare_load() - prepare given blocks to be read.
         The given blocks will be protected from eviction.
         This function returns a LoadSpec which encapsulates
@@ -402,23 +427,33 @@ class OffloadingManager(ABC):
     @abstractmethod
     def lookup(
         self,
-        key: OffloadKey,
+        keys: Sequence[OffloadKey],
         req_context: ReqContext,
         *,
         record_sync: bool = True,
-    ) -> LookupResult:
-        """Checks whether a single block is offloaded and ready to be read.
+    ) -> Sequence[LookupResult]:
+        """Checks whether the given blocks are offloaded and ready to be read.
+
+        The call is total: it returns exactly one result per key, in order,
+        and never stops at a miss or searches for a window. Those scan rules
+        depend on the group type and stay with the caller, which also decides
+        how the keys are sliced and paged. A batch may probe past the point
+        where the caller's scan stops, so a manager can be asked about keys
+        that will not be loaded; work it does ahead of that stop must stay
+        discovery-only, with no pins or reservations. A key is addressed by
+        its value alone: lookup must not depend on per-key positions carried
+        by the request context.
 
         Args:
-            key: the key identifying the block to lookup.
+            keys: the keys identifying the blocks to look up.
             req_context: per-request context (e.g. kv_transfer_params).
             record_sync: record blocking lookup time and queried keys. False
                 for an off-step refresh, which does not block the scheduler.
 
         Returns:
-            HIT if the block is offloaded and ready, MISS if not found,
-            HIT_PENDING if found but not yet readable, or RETRY if the
-            lookup should be retried later.
+            One result per key: HIT if the block is offloaded and ready, MISS
+            if not found, HIT_PENDING if found but not yet readable, or RETRY
+            if the lookup should be retried later.
 
         """
         pass

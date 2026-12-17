@@ -38,6 +38,7 @@ Native offload core
 | `OffloadingConnectorWorker` | Executes scheduler metadata: submits loads/stores, reports completions. Common code lives in `worker.py`; platform code sits behind an abstraction. | Eviction, hit policy, request scheduling. |
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
+| `OffloadingParent` | The connector-side hooks a manager calls back for work only the adapter can do: refresh a deferred lookup, check the device for keys, and claim device copies. | GPU bytes, tier internals. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
 | CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
@@ -45,7 +46,7 @@ Native offload core
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
 | `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across a process boundary, heavy scheduler-thread work. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
-| Store triggers (`on_compute`, `on_handoff`, `on_preemption`) | When finished/prompt/preempted chunks become store jobs. | Other triggers, transfer backends. |
+| Store triggers (`on_compute`, `on_handoff`, `on_preemption`, `on_demand`) | When finished/prompt/preempted chunks become store jobs, and when a peer's device claim does. | Other triggers, transfer backends. |
 | FS thread pool | Generic priority executor for disk I/O. | Domain types such as `JobId`. |
 | `canonical_mapping` | Derives canonical byte mappings from vLLM KV layout. Lives in the adapter. | Policy. `kv_offload` imports it today; add no new imports. |
 

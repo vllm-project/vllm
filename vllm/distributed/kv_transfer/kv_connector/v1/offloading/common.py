@@ -6,7 +6,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
 )
-from vllm.v1.kv_offload.base import LoadStoreSpec, OffloadKey, StoreTrigger
+from vllm.v1.kv_offload.base import LoadStoreSpec, OffloadKey, ReqContext, StoreTrigger
 
 ReqId = str
 
@@ -89,6 +89,9 @@ class TransferJobStatus:
     fenced_block_ids: list[int] | None = None
     # The trigger of the handler that made a store job. The scheduler sets it.
     trigger: StoreTrigger | None = None
+    # A store's request context when it has no scheduler-side request, such as
+    # a device copy stored for a peer.
+    req_context: ReqContext | None = None
 
 
 @dataclass

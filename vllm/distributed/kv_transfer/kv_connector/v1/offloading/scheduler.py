@@ -13,7 +13,7 @@ from collections.abc import (
 )
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
@@ -53,7 +53,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boun
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
@@ -75,6 +77,8 @@ from vllm.v1.kv_offload.base import (
     StepResult,
     StoreTrigger,
     TierFilter,
+    get_offload_block_hash,
+    get_offload_group_idx,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -82,6 +86,9 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
+
+# Request-ID prefix of a device claim's store job, which has no local request.
+_DEVICE_JOB_PREFIX = "device:"
 
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
@@ -111,19 +118,53 @@ class _LookupProbe:
     readable_full_attention_boundary: int | None = None
 
 
-def _manager_lookup(
-    scheduler,
-    key: OffloadKey,
+def _ensure_results(
+    manager: OffloadingManager,
+    results: dict[OffloadKey, LookupResult],
+    keys: Iterable[OffloadKey],
     req_context: ReqContext,
     *,
-    probe: _LookupProbe,
-) -> LookupResult:
-    # Off-step refreshes do not block the scheduler, so keep them out of the
-    # blocking-lookup metrics. Omitting the argument on the normal path also
-    # keeps simple manager doubles working.
-    if probe.scheduling:
-        return scheduler.manager.lookup(key, req_context)
-    return scheduler.manager.lookup(key, req_context, record_sync=False)
+    record_sync: bool = True,
+) -> None:
+    """Fetch any keys the walk has not learned yet, in one manager call.
+
+    Off-step refreshes pass `record_sync=False` so they stay out of the
+    blocking-lookup metrics; omitting the argument on the normal path keeps
+    simple manager doubles working.
+    """
+    missing = [key for key in keys if key not in results]
+    if not missing:
+        return
+    if record_sync:
+        fetched = manager.lookup(missing, req_context)
+    else:
+        fetched = manager.lookup(missing, req_context, record_sync=False)
+    assert len(fetched) == len(missing), "lookup must answer every key"
+    results.update(zip(missing, fetched))
+
+
+def _probe_samples(num_keys: int) -> list[int]:
+    """Slice positions the one-call miss test checks: the first key, powers of
+    two, and the last. A prefix-shaped hit then costs at most twice its length
+    plus a logarithmic number of extra keys."""
+    indices = [0]
+    step = 1
+    while step < num_keys:
+        indices.append(step)
+        step *= 2
+    if num_keys > 1 and indices[-1] != num_keys - 1:
+        indices.append(num_keys - 1)
+    return indices
+
+
+class _GroupScan(NamedTuple):
+    """The keys one walk step scans for a group, and the group's bounds."""
+
+    keys: Sequence[OffloadKey]
+    start_chunk_idx: int
+    end_chunk_idx: int
+    # The walk's max hit size after this group's chunk and load caps.
+    max_hit_size_tokens: int
 
 
 def _create_req_context(req: Request) -> ReqContext:
@@ -238,6 +279,15 @@ class _StoreJobSink:
         )
 
 
+@dataclass(slots=True)
+class _DeviceClaim:
+    """Device keys a peer claimed, queued for a store into the primary."""
+
+    keys: list[OffloadKey]
+    block_ids: list[int]
+    req_context: ReqContext
+
+
 class OffloadingConnectorScheduler(OffloadingParent):
     """Implementation of Scheduler side methods"""
 
@@ -307,6 +357,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._sliding_window_groups: tuple[int, ...] = tuple(sliding_window_groups)
         # Bound by the connector once the scheduler's KV cache manager exists.
         self._core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None = None
+        # The device a peer can claim chunks from, the groups it may serve,
+        # and the chunks claimed but not stored yet.
+        self._gpu_block_pool: BlockPool | None = None
+        self._device_lookup_group_ids: frozenset[int] = frozenset()
+        self._device_claims: list[_DeviceClaim] = []
         self._lookup_groups = self._full_attention_groups + self._sliding_window_groups
         self._mamba_align_size: int | None = resolve_mamba_align_size(
             spec, kv_cache_config
@@ -488,116 +543,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for handler in self._store_handlers.values():
             handler.on_request_removed(req_id)
 
-    def _maximal_prefix_lookup(
-        self,
-        keys: Iterable[OffloadKey],
-        req_context: ReqContext,
-        req: Request,
-        group_config: GroupOffloadConfig,
-        start_chunk_idx: int,
-        *,
-        probe: _LookupProbe,
-    ) -> int | None:
-        """Return the number of consecutive offloaded chunks from the start,
-        or None if the backend deferred a lookup."""
-        hit_count = 0
-        # Leading readable hits; a pending key does not confirm the junction.
-        num_readable_prefix = 0
-        in_readable_prefix = True
-        defer_lookup = False
-        for local_idx, key in enumerate(keys):
-            result = _manager_lookup(self, key, req_context, probe=probe)
-            match result:
-                case LookupResult.HIT | LookupResult.HIT_PENDING:
-                    # HIT_PENDING is present, just not readable yet (a store or
-                    # promotion is in flight). It counts as a hit, and the
-                    # request defers until the committed set is readable.
-                    if probe.scheduling:
-                        self._events_tracker.record_lookup(
-                            req,
-                            group_config,
-                            start_chunk_idx + local_idx,
-                            key,
-                        )
-                    if result is LookupResult.HIT_PENDING:
-                        # A rescan sees the latest state of a key.
-                        probe.readable_keys.discard(key)
-                        in_readable_prefix = False
-                    else:
-                        probe.readable_keys.add(key)
-                        if in_readable_prefix:
-                            num_readable_prefix += 1
-                    hit_count += 1
-                case LookupResult.RETRY:
-                    # Not converged. Don't break: keep scanning to let the
-                    # manager kick off async lookups (until a miss is seen).
-                    in_readable_prefix = False
-                    defer_lookup = True
-                case LookupResult.MISS:
-                    break
-        probe.num_readable_prefix_chunks = num_readable_prefix
-        return hit_count if not defer_lookup else None
-
-    def _sliding_window_lookup(
-        self,
-        keys: Sequence[OffloadKey],
-        sliding_window_size: int,
-        req_context: ReqContext,
-        initial_window_size: int | None = None,
-        *,
-        probe: _LookupProbe,
-    ) -> int | None:
-        """Return the end index (in `keys`) of the last run of
-        `sliding_window_size` consecutive hits, scanning from the end.
-        The first run may need a larger window for a partial rightmost chunk.
-        Returns 0 on miss, None if a lookup has not converged."""
-        defer_lookup = False
-        consecutive_hits = 0
-        required_window = initial_window_size or sliding_window_size
-        for idx in range(len(keys) - 1, -1, -1):
-            match _manager_lookup(self, keys[idx], req_context, probe=probe):
-                case LookupResult.HIT:
-                    probe.readable_keys.add(keys[idx])
-                    consecutive_hits += 1
-                case LookupResult.HIT_PENDING:
-                    # Present, just not readable yet; it counts as a hit.
-                    probe.readable_keys.discard(keys[idx])
-                    # Don't break: keep scanning to let the manager kick off
-                    # async lookups.
-                    consecutive_hits += 1
-                case LookupResult.RETRY:
-                    # Lookup has not converged — does not count as hit.
-                    # Don't break: keep scanning to let manager kick off
-                    # async lookups.
-                    defer_lookup = True
-                    consecutive_hits = 0
-                    required_window = sliding_window_size
-                case LookupResult.MISS:
-                    consecutive_hits = 0
-                    # This gap rules out the incomplete window to its right.
-                    required_window = sliding_window_size
-            if consecutive_hits == required_window:
-                return None if defer_lookup else idx + required_window
-        return None if defer_lookup else consecutive_hits
-
-    def _lookup_complete_chunks(
-        self,
-        req_status: RequestOffloadState,
-        max_num_new_tokens: int | None = None,
-        *,
-        probe: _LookupProbe,
-    ) -> tuple[int | None, int | None]:
-        """Find how many tokens beyond num_locally_computed_tokens can be loaded.
-
-        Iterates full-attention groups first (prefix lookup), then sliding-window
-        groups (suffix lookup). Each group may tighten max_hit_size_tokens, which
-        can invalidate an earlier group's result, so the loop re-runs when that
-        happens until num_hit_tokens converges.
-
-        Returns the number of hit tokens (None to defer) and the hit boundary
-        the full-attention groups reached, pending chunks included, before
-        any sliding-window/Mamba group narrowed it (None if not reached).
-        """
+    def _initial_max_hit_size_tokens(
+        self, req_status: RequestOffloadState, max_num_new_tokens: int | None
+    ) -> int:
         num_computed_tokens = req_status.num_locally_computed_tokens
         max_hit_size_tokens: int = req_status.req.num_tokens
         if self._sliding_window_groups:
@@ -620,6 +568,373 @@ class OffloadingConnectorScheduler(OffloadingParent):
             max_hit_size_tokens = round_down(
                 max_hit_size_tokens, self._mamba_align_size
             )
+        return max_hit_size_tokens
+
+    def _group_scan_slice(
+        self,
+        req_status: RequestOffloadState,
+        group_idx: int,
+        max_hit_size_tokens: int,
+    ) -> _GroupScan:
+        """The group's keys this walk step scans, and the bounds it applies."""
+        group_config = self.config.kv_group_configs[group_idx]
+        group_state = req_status.group_states[group_idx]
+        tokens_per_chunk = group_config.tokens_per_chunk
+        offload_keys = group_state.offload_keys
+        max_for_group = min(max_hit_size_tokens, len(offload_keys) * tokens_per_chunk)
+        if req_status.max_load_tokens is not None:
+            max_for_group = round_down(max_for_group, tokens_per_chunk)
+        start_chunk_idx = req_status.num_locally_computed_tokens // tokens_per_chunk
+        if max_for_group - req_status.num_locally_computed_tokens < tokens_per_chunk:
+            # Less than a whole chunk remains: the walk loads nothing here.
+            return _GroupScan(
+                offload_keys[:0], start_chunk_idx, start_chunk_idx, max_for_group
+            )
+        num_chunks = min(cdiv(max_for_group, tokens_per_chunk), len(offload_keys))
+        return _GroupScan(
+            offload_keys[start_chunk_idx:num_chunks],
+            start_chunk_idx,
+            num_chunks,
+            max_for_group,
+        )
+
+    def _prefetch_lookup(
+        self,
+        req_status: RequestOffloadState,
+        max_num_new_tokens: int | None,
+        req_context: ReqContext,
+        results: dict[OffloadKey, LookupResult],
+        *,
+        probe: _LookupProbe,
+    ) -> None:
+        """Probe the miss test and the full-hit guess, plus any fallback.
+
+        Returns early if the first uncomputed full-attention chunk missed: the
+        complete-chunk prefix is then zero, and the cached miss makes the scan
+        stop there without another manager call.
+        """
+        max_hit_size_tokens = self._initial_max_hit_size_tokens(
+            req_status, max_num_new_tokens
+        )
+        if not self._lookup_groups:
+            return
+
+        def scan_groups(cap: int) -> dict[int, _GroupScan]:
+            return {
+                group_idx: self._group_scan_slice(req_status, group_idx, cap)
+                for group_idx in self._lookup_groups
+            }
+
+        scans = scan_groups(max_hit_size_tokens)
+        # The walk skips groups with no whole chunk left, and it sees the
+        # first group first: nothing below it is reachable. Sliding-only models
+        # reach the tail windows in call 2, so they still need this test.
+        first_keys = scans[self._lookup_groups[0]].keys
+        if not first_keys:
+            return
+        group_cap = scans[self._lookup_groups[0]].max_hit_size_tokens
+        stop_idx = len(first_keys)
+        deferred = False
+        statuses: list[LookupResult | None] = []
+
+        def sliding_tail_keys(group_idx: int) -> Sequence[OffloadKey]:
+            scan = scans[group_idx]
+            group_config = self.config.kv_group_configs[group_idx]
+            candidate_end = min(
+                max_hit_size_tokens,
+                scan.end_chunk_idx * group_config.tokens_per_chunk,
+            )
+            window = group_config.load_window_size_in_chunks(candidate_end)
+            assert window is not None
+            return scan.keys[-window:]
+
+        # Call 1: a miss on the first uncomputed full-attention chunk settles
+        # the complete prefix. The slice is sampled geometrically, so a short
+        # hit costs a few probes instead of a whole-slice guess. Sliding-only
+        # models have no such sentinel: their last run can sit anywhere, so
+        # their tail windows are the first guess below.
+        if self._full_attention_groups:
+            first_config = self.config.kv_group_configs[self._lookup_groups[0]]
+            first_scan = scans[self._lookup_groups[0]]
+            samples = _probe_samples(len(first_keys))
+            _ensure_results(
+                self.manager,
+                results,
+                [first_keys[i] for i in samples],
+                req_context,
+                record_sync=probe.scheduling,
+            )
+            if results[first_keys[0]] is LookupResult.MISS:
+                return
+            stop_idx = next(
+                (i for i in samples if results[first_keys[i]] is LookupResult.MISS),
+                len(first_keys),
+            )
+            # Call 2: guess a full hit up to the first sampled miss.
+            max_hit_size_tokens = min(
+                group_cap,
+                first_config.tokens_per_chunk * (first_scan.start_chunk_idx + stop_idx),
+            )
+            first_scan = scan_groups(max_hit_size_tokens)[self._lookup_groups[0]]
+            _ensure_results(
+                self.manager,
+                results,
+                first_scan.keys,
+                req_context,
+                record_sync=probe.scheduling,
+            )
+            statuses = list(map(results.get, first_scan.keys))
+            deferred = LookupResult.RETRY in statuses
+            if deferred:
+                max_hit_size_tokens = group_cap
+            else:
+                try:
+                    hit_chunks = statuses.index(LookupResult.MISS)
+                except ValueError:
+                    hit_chunks = len(statuses)
+                max_hit_size_tokens = min(
+                    group_cap,
+                    first_config.tokens_per_chunk
+                    * (first_scan.start_chunk_idx + hit_chunks),
+                )
+            # The walk caps a sliding scan at the full-attention hit, or at
+            # the group cap when it defers. Place the sliding scans there.
+            scans = scan_groups(max_hit_size_tokens)
+
+        guess: list[OffloadKey] = [
+            key
+            for group_idx in self._full_attention_groups
+            for key in scans[group_idx].keys
+        ]
+        for group_idx in self._sliding_window_groups:
+            guess.extend(sliding_tail_keys(group_idx))
+        _ensure_results(
+            self.manager,
+            results,
+            guess,
+            req_context,
+            record_sync=probe.scheduling,
+        )
+
+        if not self._sliding_window_groups:
+            return
+
+        # Call 3: if the guess was not a full hit, one fallback covers every
+        # unsettled sliding group's whole slice, so its last-run scan settles
+        # without further calls.
+        full_attention_miss = (
+            deferred or LookupResult.MISS in statuses or stop_idx < len(first_keys)
+        )
+        fallback: list[OffloadKey] = []
+        for group_idx in self._sliding_window_groups:
+            if full_attention_miss or any(
+                results[key] not in (LookupResult.HIT, LookupResult.HIT_PENDING)
+                for key in sliding_tail_keys(group_idx)
+            ):
+                fallback.extend(scans[group_idx].keys)
+        _ensure_results(
+            self.manager,
+            results,
+            fallback,
+            req_context,
+            record_sync=probe.scheduling,
+        )
+
+    def _maximal_prefix_lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+        req: Request,
+        group_config: GroupOffloadConfig,
+        start_chunk_idx: int,
+        *,
+        probe: _LookupProbe,
+        results: dict[OffloadKey, LookupResult] | None = None,
+    ) -> int | None:
+        """Return the number of consecutive offloaded chunks from the start,
+        or None if the backend deferred a lookup."""
+        if results is None:
+            results = {}
+            _ensure_results(
+                self.manager,
+                results,
+                keys,
+                req_context,
+                record_sync=probe.scheduling,
+            )
+
+        def known_prefix() -> list[LookupResult] | None:
+            """Statuses up to the first miss; None on a gap in the cache."""
+            statuses: list[LookupResult] = []
+            for key in keys:
+                result = results.get(key)
+                if result is None:
+                    return None
+                if result is LookupResult.MISS:
+                    break
+                statuses.append(result)
+            return statuses
+
+        prefix = known_prefix()
+        if prefix is None:
+            # The prefetch missed a key: fetch the rest of the slice once.
+            _ensure_results(
+                self.manager,
+                results,
+                keys,
+                req_context,
+                record_sync=probe.scheduling,
+            )
+            prefix = known_prefix()
+            assert prefix is not None
+        # Common case: a run of readable hits. The loop below keeps the
+        # pending/retry bookkeeping for everything else.
+        if prefix.count(LookupResult.HIT) == len(prefix):
+            if prefix:
+                probe.readable_keys.update(keys[: len(prefix)])
+                if probe.scheduling:
+                    self._events_tracker.record_lookups(
+                        req, group_config, start_chunk_idx, keys[: len(prefix)]
+                    )
+            probe.num_readable_prefix_chunks = len(prefix)
+            return len(prefix)
+        hit_count = 0
+        # Leading readable hits; a pending key does not confirm the junction.
+        num_readable_prefix = 0
+        in_readable_prefix = True
+        defer_lookup = False
+        for offset, key in enumerate(keys):
+            result = results.get(key)
+            if result is None:
+                # The prefetch missed a key: fetch the rest of the slice once.
+                _ensure_results(
+                    self.manager,
+                    results,
+                    keys,
+                    req_context,
+                    record_sync=probe.scheduling,
+                )
+                result = results[key]
+            match result:
+                case LookupResult.HIT | LookupResult.HIT_PENDING:
+                    # HIT_PENDING is present, just not readable yet (a store
+                    # or promotion is in flight). It counts as a hit, and the
+                    # request defers until the committed set is readable.
+                    if probe.scheduling:
+                        self._events_tracker.record_lookup(
+                            req,
+                            group_config,
+                            start_chunk_idx + offset,
+                            key,
+                        )
+                    if result is LookupResult.HIT_PENDING:
+                        # A rescan sees the latest state of a key.
+                        probe.readable_keys.discard(key)
+                        in_readable_prefix = False
+                    else:
+                        probe.readable_keys.add(key)
+                        if in_readable_prefix:
+                            num_readable_prefix += 1
+                    hit_count += 1
+                case LookupResult.RETRY:
+                    # Not converged. Don't break: keep scanning to let the
+                    # manager kick off async lookups (until a miss is seen).
+                    in_readable_prefix = False
+                    defer_lookup = True
+                case LookupResult.MISS:
+                    probe.num_readable_prefix_chunks = num_readable_prefix
+                    return hit_count if not defer_lookup else None
+        probe.num_readable_prefix_chunks = num_readable_prefix
+        return hit_count if not defer_lookup else None
+
+    def _sliding_window_lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        sliding_window_size: int,
+        req_context: ReqContext,
+        initial_window_size: int | None = None,
+        *,
+        probe: _LookupProbe,
+        results: dict[OffloadKey, LookupResult] | None = None,
+    ) -> int | None:
+        """Return the end index (in `keys`) of the last run of
+        `sliding_window_size` consecutive hits, scanning from the end.
+        The first run may need a larger window for a partial rightmost chunk.
+        Returns 0 on miss, None if a lookup has not converged."""
+        if results is None:
+            results = {}
+            _ensure_results(
+                self.manager,
+                results,
+                keys,
+                req_context,
+                record_sync=probe.scheduling,
+            )
+        defer_lookup = False
+        consecutive_hits = 0
+        required_window = initial_window_size or sliding_window_size
+        for idx in range(len(keys) - 1, -1, -1):
+            key = keys[idx]
+            result = results.get(key)
+            if result is None:
+                # The prefetch missed a key: fetch the rest of the slice once.
+                _ensure_results(
+                    self.manager,
+                    results,
+                    keys,
+                    req_context,
+                    record_sync=probe.scheduling,
+                )
+                result = results[key]
+            match result:
+                case LookupResult.HIT:
+                    probe.readable_keys.add(key)
+                    consecutive_hits += 1
+                case LookupResult.HIT_PENDING:
+                    # Present, just not readable yet; it counts as a hit.
+                    probe.readable_keys.discard(key)
+                    # Don't break: keep scanning to let the manager kick off
+                    # async lookups.
+                    consecutive_hits += 1
+                case LookupResult.RETRY:
+                    # Lookup has not converged — does not count as hit.
+                    # Don't break: keep scanning to let manager kick off
+                    # async lookups.
+                    defer_lookup = True
+                    consecutive_hits = 0
+                    required_window = sliding_window_size
+                case LookupResult.MISS:
+                    consecutive_hits = 0
+                    # This gap rules out the incomplete window to its right.
+                    required_window = sliding_window_size
+            if consecutive_hits == required_window:
+                return None if defer_lookup else idx + required_window
+        return None if defer_lookup else consecutive_hits
+
+    def _lookup_complete_chunks(
+        self,
+        req_status: RequestOffloadState,
+        max_num_new_tokens: int | None,
+        results: dict[OffloadKey, LookupResult],
+        req_context: ReqContext,
+        *,
+        probe: _LookupProbe,
+    ) -> tuple[int | None, int | None]:
+        """Find how many tokens beyond num_locally_computed_tokens can be loaded.
+
+        Iterates full-attention groups first (prefix lookup), then sliding-window
+        groups (suffix lookup). Each group may tighten max_hit_size_tokens, which
+        can invalidate an earlier group's result, so the loop re-runs when that
+        happens until num_hit_tokens converges.
+
+        Returns the number of hit tokens (None to defer) and the hit boundary
+        the full-attention groups reached, pending chunks included, before
+        any sliding-window/Mamba group narrowed it (None if not reached).
+        """
+        num_computed_tokens = req_status.num_locally_computed_tokens
+        max_hit_size_tokens = self._initial_max_hit_size_tokens(
+            req_status, max_num_new_tokens
+        )
 
         num_hit_tokens: int = 0
         defer_lookup = False
@@ -628,7 +943,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
             state.lookup_hit_end_chunk_idx = 0
 
         full_attention_hit_boundary: int | None = None
-        req_context = req_status.make_req_context(probe.load_tier_filter)
         while lookup_groups:
             looked_up_sliding_window: bool = False
             full_attention_deferred = False
@@ -643,24 +957,22 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     config_group_idx
                 ]
                 tokens_per_chunk = group_config.tokens_per_chunk
-                offload_keys = group_state.offload_keys
 
                 num_keyed_tokens = (
                     len(req_status.req.block_hashes) * self.config.tokens_per_hash
                 )
-                assert len(offload_keys) >= num_keyed_tokens // tokens_per_chunk
-
-                # Constrain to a chunk-aligned boundary for this group.
-                max_hit_size_tokens = min(
-                    max_hit_size_tokens, len(offload_keys) * tokens_per_chunk
+                assert (
+                    len(group_state.offload_keys)
+                    >= num_keyed_tokens // tokens_per_chunk
                 )
-                if req_status.max_load_tokens is not None:
-                    max_hit_size_tokens = round_down(
-                        max_hit_size_tokens, tokens_per_chunk
-                    )
-                if max_hit_size_tokens - num_computed_tokens < tokens_per_chunk:
+
+                scan = self._group_scan_slice(
+                    req_status, config_group_idx, max_hit_size_tokens
+                )
+                if not scan.keys:
                     # We can only load less than a chunk, so skip.
                     return 0, full_attention_hit_boundary
+                max_hit_size_tokens = scan.max_hit_size_tokens
 
                 sliding_window_size_in_chunks = (
                     group_config.sliding_window_size_in_chunks
@@ -677,27 +989,22 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         max_hit_size_tokens if self._full_attention_groups else 0
                     )
 
-                num_chunks = min(
-                    cdiv(max_hit_size_tokens, tokens_per_chunk), len(offload_keys)
-                )
-                start_chunk_idx = num_computed_tokens // tokens_per_chunk
-                offload_keys = offload_keys[start_chunk_idx:num_chunks]
-
                 # end index (in the sliced offload_keys) up to which we
                 # have backend-confirmed hits
                 num_hit_chunks: int | None
                 if sliding_window_size_in_chunks is None:
                     looked_up_full_attention = True
                     num_hit_chunks = self._maximal_prefix_lookup(
-                        offload_keys,
+                        scan.keys,
                         req_context,
                         req_status.req,
                         group_config,
-                        start_chunk_idx,
+                        scan.start_chunk_idx,
                         probe=probe,
+                        results=results,
                     )
                     full_attention_deferred |= num_hit_chunks is None
-                    group_state.lookup_hit_end_chunk_idx = start_chunk_idx + (
+                    group_state.lookup_hit_end_chunk_idx = scan.start_chunk_idx + (
                         num_hit_chunks or 0
                     )
                     # Set by the first pass only: a re-scan after a deferral is
@@ -705,7 +1012,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     # A pending chunk must not extend the shared-prefix junction.
                     if not full_attention_hit_boundary:
                         readable_end_chunk = (
-                            start_chunk_idx + probe.num_readable_prefix_chunks
+                            scan.start_chunk_idx + probe.num_readable_prefix_chunks
                         )
                         readable_tokens = min(
                             tokens_per_chunk * readable_end_chunk,
@@ -719,18 +1026,19 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     required_window = sliding_window_size_in_chunks
                     candidate_end = min(
                         max_hit_size_tokens,
-                        num_chunks * tokens_per_chunk,
+                        scan.end_chunk_idx * tokens_per_chunk,
                     )
                     initial_window = group_config.load_window_size_in_chunks(
                         candidate_end
                     )
                     assert initial_window is not None
                     num_hit_chunks = self._sliding_window_lookup(
-                        offload_keys,
+                        scan.keys,
                         required_window,
                         req_context,
                         initial_window,
                         probe=probe,
+                        results=results,
                     )
                 if num_hit_chunks == 0:
                     return 0, full_attention_hit_boundary
@@ -740,7 +1048,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 else:
                     max_hit_size_tokens = min(
                         max_hit_size_tokens,
-                        tokens_per_chunk * (start_chunk_idx + num_hit_chunks),
+                        tokens_per_chunk * (scan.start_chunk_idx + num_hit_chunks),
                     )
 
                 new_num_hit_tokens = max_hit_size_tokens - num_computed_tokens
@@ -811,8 +1119,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
         *,
         probe: _LookupProbe,
     ) -> int | None:
+        req_context = req_status.make_req_context(probe.load_tier_filter)
+        results: dict[OffloadKey, LookupResult] = {}
+        self._prefetch_lookup(
+            req_status, max_num_new_tokens, req_context, results, probe=probe
+        )
         complete_hit, full_attention_hit_boundary = self._lookup_complete_chunks(
-            req_status, max_num_new_tokens, probe=probe
+            req_status,
+            max_num_new_tokens,
+            results,
+            req_context,
+            probe=probe,
         )
         num_hit_tokens = self._lookup_partial_tail_hit(
             req_status,
@@ -820,6 +1137,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             full_attention_hit_boundary,
             max_num_new_tokens,
             probe=probe,
+            results=results,
+            req_context=req_context,
         )
         if probe.scheduling:
             # The tail search may look past the readable prefix; the junction
@@ -843,8 +1162,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
         max_num_new_tokens: int | None,
         *,
         probe: _LookupProbe,
+        results: dict[OffloadKey, LookupResult] | None = None,
+        req_context: ReqContext | None = None,
     ) -> int | None:
         """Extend a complete-chunk hit with a partial tail, if supported."""
+        if results is None:
+            results = {}
+        if req_context is None:
+            req_context = req_status.make_req_context(probe.load_tier_filter)
         req_status.partial_tail_boundary = None
         if complete_hit is None or not self.config.supports_partial_tail:
             return complete_hit
@@ -890,12 +1215,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return complete_hit
 
         # A boundary past the block of anchor_boundary also loads that
-        # block's complete chunk. Look it up once, and only if it is needed.
-        # Partial tails use one block per chunk, so a block index is a chunk
-        # index.
+        # block's complete chunk. Probe it together with every candidate
+        # boundary, so the tail scan costs one manager call. Partial tails use
+        # one block per chunk, so a block index is a chunk index.
         bridge_chunk_idx = anchor_boundary // block_size
         bridge_boundary = (bridge_chunk_idx + 1) * block_size
         # Bridge keys that the complete-chunk lookup did not confirm.
+        bridge_keys: list[OffloadKey] = []
         unconfirmed_bridge_keys: list[tuple[GroupOffloadConfig, OffloadKey]] = []
         pending = anchor_pending
         if max_boundary >= bridge_boundary:
@@ -908,100 +1234,116 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 pending |= key in (self._chunks_being_loaded or ())
                 if group_state.lookup_hit_end_chunk_idx <= bridge_chunk_idx:
                     unconfirmed_bridge_keys.append((group_config, key))
-            if unconfirmed_bridge_keys:
-                req_context = req_status.make_req_context(probe.load_tier_filter)
-                for group_config, key in unconfirmed_bridge_keys:
-                    result = _manager_lookup(self, key, req_context, probe=probe)
-                    if result is LookupResult.MISS:
-                        max_boundary = bridge_boundary - tokens_per_hash
-                        break
-                    if (
-                        result
-                        in (
-                            LookupResult.HIT,
-                            LookupResult.HIT_PENDING,
-                        )
-                        and probe.scheduling
-                    ):
-                        self._events_tracker.record_lookup(
-                            req_status.req, group_config, bridge_chunk_idx, key
-                        )
-                    if result is LookupResult.HIT:
-                        probe.readable_keys.add(key)
-                    else:
-                        probe.readable_keys.discard(key)
-                    pending |= result is LookupResult.RETRY
-        bridge_pending = pending
+            bridge_keys = [key for _, key in unconfirmed_bridge_keys]
         # A tail of this request may lie below a sibling's longer full-attention
         # prefix. A block-aligned boundary there is a complete chunk, which the
         # complete-chunk lookup already missed.
-        for boundary in range(max_boundary, complete_boundary, -tokens_per_hash):
-            if boundary <= anchor_boundary and boundary % block_size == 0:
-                continue
-            loads_bridge = boundary >= bridge_boundary
-            hit, boundary_pending = self._lookup_partial_tail(
-                req_status,
-                boundary,
-                loads_bridge and bridge_pending,
-                probe=probe,
-            )
-            if hit:
-                req_status.partial_tail_boundary = boundary
-                return boundary - local_tokens
-            pending |= boundary_pending
-
-        if pending and complete_hit == 0:
-            return None
-        return complete_hit
-
-    def _lookup_partial_tail(
-        self,
-        req_status: RequestOffloadState,
-        boundary: int,
-        bridge_pending: bool,
-        *,
-        probe: _LookupProbe,
-    ) -> tuple[bool, bool]:
-        """Look up every key a partial-tail hit at `boundary` loads.
-
-        `bridge_pending` is True if a complete chunk that the hit also loads
-        has an unconverged lookup or is still being loaded by another request.
-        Returns `(hit, pending)`. `hit` is True if no required key missed; a
-        key that is present but not readable yet counts as a hit. `pending`
-        is True if no required key missed and a lookup has not converged, or
-        another request is still loading a required key or bridge chunk.
-        """
-        req = req_status.req
-        req_context = req_status.make_req_context(probe.load_tier_filter)
-        pending = bridge_pending
-        for group_config in self.config.kv_group_configs:
-            key = req_status.register_boundary_key(group_config.group_idx, boundary)
-            # The offload manager can report HIT as soon as the source chunk
-            # is ready, while its earlier GPU load is still in flight.  Do
-            # not schedule the same partial-tail transfer twice.
-            pending |= key in (self._chunks_being_loaded or ())
-            result = _manager_lookup(self, key, req_context, probe=probe)
-            if result is LookupResult.MISS:
-                return False, False
-            if (
-                result in (LookupResult.HIT, LookupResult.HIT_PENDING)
-                and probe.scheduling
-            ):
-                self._events_tracker.record_partial_lookup(
-                    req, group_config, boundary, key
+        candidate_boundaries = [
+            boundary
+            for boundary in range(max_boundary, complete_boundary, -tokens_per_hash)
+            if boundary > anchor_boundary or boundary % block_size != 0
+        ]
+        boundary_keys = [
+            [
+                (
+                    group_config,
+                    req_status.boundary_key(group_config.group_idx, boundary),
                 )
-            # HIT_PENDING is present and counts as a hit; only an unconverged
-            # lookup or another request's in-flight load means "wait for more
-            # information".
+                for group_config in self.config.kv_group_configs
+            ]
+            for boundary in candidate_boundaries
+        ]
+        _ensure_results(
+            self.manager,
+            results,
+            [
+                *bridge_keys,
+                *(key for keys in boundary_keys for _, key in keys),
+            ],
+            req_context,
+            record_sync=probe.scheduling,
+        )
+
+        for group_config, key in unconfirmed_bridge_keys:
+            result = results[key]
+            if result is LookupResult.MISS:
+                max_boundary = bridge_boundary - tokens_per_hash
+                break
+            if result in (LookupResult.HIT, LookupResult.HIT_PENDING) and (
+                probe.scheduling
+            ):
+                self._events_tracker.record_lookup(
+                    req_status.req, group_config, bridge_chunk_idx, key
+                )
             if result is LookupResult.HIT:
                 probe.readable_keys.add(key)
             else:
                 probe.readable_keys.discard(key)
             pending |= result is LookupResult.RETRY
+        bridge_pending = pending
+        # Candidates were probed with the pre-bridge bound; the bridge may
+        # have tightened it, so boundaries above it are skipped.
+        for boundary, keys_for_boundary in zip(candidate_boundaries, boundary_keys):
+            if boundary > max_boundary:
+                continue
+            # A complete chunk this boundary also loads must be pending too.
+            hit, boundary_pending = self._apply_partial_tail_candidate(
+                req_status,
+                boundary,
+                keys_for_boundary,
+                [results[key] for _, key in keys_for_boundary],
+                boundary >= bridge_boundary and bridge_pending,
+                probe=probe,
+            )
+            if not hit:
+                pending |= boundary_pending
+                continue
+            for group_config in self.config.kv_group_configs:
+                req_status.register_boundary_key(group_config.group_idx, boundary)
+            req_status.partial_tail_boundary = boundary
+            return boundary - local_tokens
 
-        if pending:
-            return False, True
-        return True, False
+        if pending and complete_hit == 0:
+            return None
+        return complete_hit
+
+    def _apply_partial_tail_candidate(
+        self,
+        req_status: RequestOffloadState,
+        boundary: int,
+        keys_for_boundary: Sequence[tuple[GroupOffloadConfig, OffloadKey]],
+        results: Sequence[LookupResult],
+        pending: bool,
+        *,
+        probe: _LookupProbe,
+    ) -> tuple[bool, bool]:
+        """Record one probed partial-tail candidate.
+
+        `pending` is True if a complete chunk the hit also loads is still
+        pending. Returns `(hit, pending)`; `hit` is True if no required key
+        missed, and `pending` is True only if no required key missed and
+        something still holds the candidate back.
+        """
+        req = req_status.req
+        for (group_config, key), result in zip(keys_for_boundary, results):
+            if result is LookupResult.MISS:
+                return False, False
+            # The offload manager can report HIT as soon as the source chunk
+            # is ready, while its earlier GPU load is still in flight. Do not
+            # schedule the same transfer twice.
+            pending |= key in (self._chunks_being_loaded or ())
+            if result in (LookupResult.HIT, LookupResult.HIT_PENDING) and (
+                probe.scheduling
+            ):
+                self._events_tracker.record_partial_lookup(
+                    req, group_config, boundary, key
+                )
+            if result is LookupResult.HIT:
+                probe.readable_keys.add(key)
+            else:
+                probe.readable_keys.discard(key)
+            pending |= result is LookupResult.RETRY
+        return not pending, pending
 
     def _maybe_register_shared_prefix_junction(
         self, req_status: RequestOffloadState, boundary: int, num_hit_tokens: int
@@ -1071,6 +1413,137 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
         if num_hit_tokens == 0:
             self._release_plan(req_status)
+
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> Sequence[LookupResult]:
+        """Whether this engine's device holds each key cached, as advice."""
+        return [
+            LookupResult.MISS if self._device_block(key) is None else LookupResult.HIT
+            for key in keys
+        ]
+
+    def claim_hits(self, keys: Sequence[OffloadKey], req_context: ReqContext) -> None:
+        """Stage the device copies of `keys` to store into the primary.
+
+        A block cached this step is claimed, but its store waits: the copy
+        must run after the forward that writes its bytes.
+        """
+        keys = list(dict.fromkeys(keys))
+        block_ids: list[int] = []
+        for key in keys:
+            block = self._device_block(key)
+            if block is None:
+                block_hash = get_offload_block_hash(key)[:8].hex()
+                raise ValueError(
+                    "Device claim of a key the device does not cache: "
+                    f"block {block_hash} group {get_offload_group_idx(key)}, "
+                    f"request {req_context.req_id}"
+                )
+            block_ids.append(block.block_id)
+        if block_ids:
+            self._device_claims.append(_DeviceClaim(keys, block_ids, req_context))
+
+    def _device_block(self, key: OffloadKey) -> KVCacheBlock | None:
+        """The pool's cached block of `key`, or None if this engine cannot
+        serve it: offloading off, a one-way connector, an unsupported group,
+        or no cached block. `lookup` and `claim_hits` share this gate."""
+        pool = self._gpu_block_pool
+        group_idx = get_offload_group_idx(key)
+        if (
+            pool is None
+            or not self._offloading_enabled
+            or not self.access_mode.can_read
+            or not self.access_mode.can_write
+            or group_idx not in self._device_lookup_group_ids
+        ):
+            return None
+        blocks = pool.get_cached_block(
+            BlockHash(get_offload_block_hash(key)), [group_idx]
+        )
+        return None if blocks is None else blocks[0]
+
+    def _submit_device_claims(self) -> dict[int, TransferJob]:
+        """Turn the claims staged by claim_hits() into store jobs."""
+        claims, self._device_claims = self._device_claims, []
+        jobs: dict[int, TransferJob] = {}
+        if not claims:
+            return jobs
+        # claim_hits only stages while this engine can read and store, and
+        # _offloading_enabled never turns off again.
+        assert self._offloading_enabled and self.access_mode.can_write
+        pool = self._gpu_block_pool
+        assert pool is not None
+        config_group_idx_by_group = {
+            group.group_idx: config_group_idx
+            for config_group_idx, group in enumerate(self.config.kv_group_configs)
+        }
+        num_groups = len(self.config.kv_group_configs)
+        for claim in claims:
+            # The pool changed since the claim: keep only keys whose block
+            # still caches them, so a reallocated block never stores another
+            # request's bytes under this key.
+            keys: list[OffloadKey] = []
+            block_ids: list[int] = []
+            for key, block_id in zip(claim.keys, claim.block_ids):
+                block = self._device_block(key)
+                if block is None or block.block_id != block_id:
+                    logger.debug(
+                        "KV offloading: dropping a device claim whose block "
+                        "no longer holds request %s's key",
+                        claim.req_context.req_id,
+                    )
+                    continue
+                keys.append(key)
+                block_ids.append(block_id)
+            if not keys:
+                continue
+            if any(
+                pool.is_block_unmaterialized(pool.blocks[block_id])
+                for block_id in block_ids
+            ):
+                # These bytes come from a forward that has not run yet, and a
+                # flush of this step's job would copy them before it. Hold the
+                # claim one step; by then its blocks are materialized or gone.
+                self._device_claims.append(
+                    _DeviceClaim(keys, block_ids, claim.req_context)
+                )
+                continue
+            block_id_by_key = dict(zip(keys, block_ids))
+            keys_by_group: dict[int, list[OffloadKey]] = {}
+            for key in keys:
+                keys_by_group.setdefault(get_offload_group_idx(key), []).append(key)
+            # One offer per group: a job's blocks are ordered by group.
+            for group_idx, group_keys in keys_by_group.items():
+                store_output = self.manager.prepare_store(
+                    group_keys, claim.req_context, trigger=StoreTrigger.ON_DEMAND
+                )
+                if store_output is None or not store_output.keys_to_store:
+                    logger.debug(
+                        "KV offloading: %d device-claimed chunk(s) of request "
+                        "%s were not stored",
+                        len(group_keys),
+                        claim.req_context.req_id,
+                    )
+                    continue
+                src_block_ids = [
+                    block_id_by_key[key] for key in store_output.keys_to_store
+                ]
+                group_sizes = [0] * num_groups
+                group_sizes[config_group_idx_by_group[group_idx]] = len(src_block_ids)
+                job_id, job_req_id = self._track_device_store_job(
+                    store_output.keys_to_store, claim.req_context, src_block_ids
+                )
+                jobs[job_id] = TransferJob(
+                    req_id=job_req_id,
+                    src_spec=GPULoadStoreSpec(
+                        src_block_ids,
+                        group_sizes=group_sizes,
+                        block_indices=[0] * num_groups,
+                    ),
+                    dst_spec=store_output.store_spec,
+                )
+        return jobs
 
     def get_num_new_matched_tokens(
         self,
@@ -1311,28 +1784,38 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """Return whether every key a load to the chunk-aligned
         `num_cached_tokens` reads is readable, looking up the keys the walks
         have not seen readable."""
-        req_context = req_status.make_req_context()
-        readable = True
+        req_context = req_status.make_req_context(probe.load_tier_filter)
+        missing: list[tuple[GroupOffloadConfig, int, OffloadKey]] = []
         for group_config, group_state, start_chunk_idx in self._load_ranges(
             req_status, num_cached_tokens
         ):
             end_chunk_idx = num_cached_tokens // group_config.tokens_per_chunk
             for chunk_idx in range(start_chunk_idx, end_chunk_idx):
                 key = group_state.offload_keys[chunk_idx]
-                if key in probe.readable_keys:
-                    continue
-                result = _manager_lookup(self, key, req_context, probe=probe)
-                if probe.scheduling and result in (
-                    LookupResult.HIT,
-                    LookupResult.HIT_PENDING,
-                ):
-                    self._events_tracker.record_lookup(
-                        req_status.req, group_config, chunk_idx, key
-                    )
-                if result is LookupResult.HIT:
-                    probe.readable_keys.add(key)
-                else:
-                    readable = False
+                if key not in probe.readable_keys:
+                    missing.append((group_config, chunk_idx, key))
+        results: dict[OffloadKey, LookupResult] = {}
+        _ensure_results(
+            self.manager,
+            results,
+            [key for _, _, key in missing],
+            req_context,
+            record_sync=probe.scheduling,
+        )
+        readable = True
+        for group_config, chunk_idx, key in missing:
+            result = results[key]
+            if probe.scheduling and result in (
+                LookupResult.HIT,
+                LookupResult.HIT_PENDING,
+            ):
+                self._events_tracker.record_lookup(
+                    req_status.req, group_config, chunk_idx, key
+                )
+            if result is LookupResult.HIT:
+                probe.readable_keys.add(key)
+            else:
+                readable = False
         return readable
 
     def _load_ranges(
@@ -1800,6 +2283,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
                             if group_state.block_ids[j] in write_candidates:
                                 group_state.block_ids[j] = 0
 
+    def _register_store_job(self, job_status: TransferJobStatus) -> int:
+        """Give a store job an ID, track it, and return the ID."""
+        job_id = self._generate_job_id()
+        self._job_statuses[job_id] = job_status
+        logger.debug(
+            "Request %s offloading %d chunks (job %d)",
+            job_status.req_id,
+            len(job_status.keys),
+            job_id,
+        )
+        return job_id
+
     def _track_store_job(
         self,
         req_id: ReqId,
@@ -1819,7 +2314,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             fenced_block_ids=fenced_block_ids,
             trigger=trigger,
         )
-        job_id = self._generate_job_id()
+        job_id = self._register_store_job(job_status)
         req_status = self._req_status[req_id]
         # a store can only be issued when no load is pending.
         if req_status.transfer_jobs:
@@ -1833,14 +2328,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for bid in job_status.fenced_block_ids or ():
             self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
 
-        self._job_statuses[job_id] = job_status
-        logger.debug(
-            "Request %s offloading %d chunks (job %d)",
-            job_status.req_id,
-            len(job_status.keys),
-            job_id,
-        )
-
         if trigger is StoreTrigger.ON_PREEMPTION:
             # Flush before this step's forward can overwrite the freed GPU blocks.
             self._current_batch_jobs_to_flush.add(job_id)
@@ -1852,6 +2339,32 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 if bid in self._current_batch_write_candidate_block_ids:
                     self._current_batch_jobs_to_flush.add(job_id)
         return job_id
+
+    def _track_device_store_job(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        src_block_ids: list[int],
+    ) -> tuple[int, ReqId]:
+        """Track the store job of a device claim, which has no scheduler-side
+        request, and return its ID and namespaced request ID.
+
+        Every source block is fenced until the transfer reports, so a block
+        reused in a later step flushes the copy.
+        """
+        job_status = TransferJobStatus(
+            req_id=_DEVICE_JOB_PREFIX + req_context.req_id,
+            pending_count=self.config.num_workers,
+            keys=tuple(dict.fromkeys(keys)),
+            is_store=True,
+            deferred_fence_block_ids=src_block_ids,
+            trigger=StoreTrigger.ON_DEMAND,
+            req_context=req_context,
+        )
+        job_id = self._register_store_job(job_status)
+        for bid in src_block_ids:
+            self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
+        return job_id, job_status.req_id
 
     def _live_plan_req_ids(self, scheduler_output: SchedulerOutput) -> set[str]:
         """Requests whose committed plan must keep its pins this step.
@@ -1920,6 +2433,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             assert any_job.is_store or any_job.is_sync_load
             self._current_batch_jobs_to_flush.update(jobs_to_flush)
 
+        # Device claims staged at the previous step's end become store jobs
+        # before the fence pass, so a source block reused this step flushes
+        # them.
+        store_jobs = self._submit_device_claims()
+
         # Fence stores whose source blocks may be written in this step.
         if (
             self._block_id_to_pending_jobs
@@ -1934,7 +2452,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 for jid in self._block_id_to_pending_jobs[bid]
             )
 
-        store_jobs: dict[int, TransferJob] = {}
         if self._offloading_enabled and self.access_mode.can_write:
             # Chunks skipped while offloading was off are still offered:
             # stored indices have not moved. A manager that cannot write is
@@ -2011,10 +2528,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         A drain keeps it stepping when a transfer completed while it was
         pending, since a completion can free room for it.
+
+        A staged device claim needs one more step to become a store job.
         """
         return (
             bool(self._job_statuses)
             or bool(self._reset_fence)
+            or bool(self._device_claims)
             or self._retry_drains
             or self._manager_results.pending
         )
@@ -2112,7 +2632,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 continue
             assert job_status.pending_count == 0
 
-            req_status = self._req_status[job_status.req_id]
+            req_status = (
+                None
+                if job_status.req_context is not None
+                else self._req_status[job_status.req_id]
+            )
             if job_status.is_store:
                 if job_status.failed:
                     logger.warning(
@@ -2121,17 +2645,22 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         job_id,
                         len(job_status.keys),
                     )
+                req_context = job_status.req_context
+                if req_context is None:
+                    assert req_status is not None
+                    req_context = req_status.make_req_context()
                 assert job_status.trigger is not None
                 transfers.append(
                     CompletedTransfer(
                         keys=job_status.keys,
-                        req_context=req_status.make_req_context(),
+                        req_context=req_context,
                         trigger=job_status.trigger,
                         success=not job_status.failed,
                         fatal=job_status.fatal,
                     )
                 )
             else:
+                assert req_status is not None
                 if job_status.failed:
                     logger.warning(
                         "KV offload load job %d failed; request %s will not "
@@ -2157,15 +2686,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 self._remove_pending_job(job_id, job_status.fenced_block_ids)
                 # Non-sliding-window blocks are only tracked after
                 # request_finished, so only clean up for finished requests.
-                if req_status.req.is_finished():
+                # A device claim's store job tracks them from creation.
+                if req_status is None or req_status.req.is_finished():
                     self._remove_pending_job(
                         job_id, job_status.deferred_fence_block_ids
                     )
 
             del self._job_statuses[job_id]
-            req_status.transfer_jobs.remove(job_id)
-            if req_status.finished_signaled and not req_status.transfer_jobs:
-                done_req_ids.append(job_status.req_id)
+            if req_status is not None:
+                req_status.transfer_jobs.remove(job_id)
+                if req_status.finished_signaled and not req_status.transfer_jobs:
+                    done_req_ids.append(job_status.req_id)
 
         if transfers and self._draining_req_ids:
             # A completion can free tier room for a drain a pass declined.
@@ -2293,6 +2824,31 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """
         self._core_block_ids = core_block_ids
 
+    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
+        """Bind the GPU block pool, the device source a peer claims from."""
+        self._gpu_block_pool = gpu_block_pool
+        tokens_per_hash = self.config.tokens_per_hash
+        supported = self.config.blocks_per_chunk == 1 and (
+            gpu_block_pool.hash_block_size == tokens_per_hash
+        )
+        # One key names one complete GPU block, and only for groups the prefix
+        # cache holds whole: not a windowed or recurrent state.
+        self._device_lookup_group_ids = frozenset(
+            group.group_idx
+            for group in self.config.kv_group_configs
+            if supported
+            and group.tokens_per_block == tokens_per_hash
+            and group.sliding_window_size_in_chunks is None
+            and not group.requires_cow_source
+        )
+        if not self._device_lookup_group_ids:
+            logger.info(
+                "KV offloading: peer device lookup is off for this layout "
+                "(blocks_per_chunk=%d, tokens_per_hash=%d)",
+                self.config.blocks_per_chunk,
+                tokens_per_hash,
+            )
+
     def reset_cache(self) -> None:
         """Reset the offloading manager cache, evicting all stored chunks."""
         # reset_cache cannot be called in the middle of a schedule step.
@@ -2306,6 +2862,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         core_block_ids = self._core_block_ids
         if self._sliding_window_groups:
             assert core_block_ids is not None, "bind_core_block_ids was not called"
+        # Staged claims would store into a manager that no longer holds them.
+        self._device_claims.clear()
 
         # Held for the whole reset. manager.reset_cache() drains tiers by
         # polling them itself, so a tier-poll thread locked out here loses

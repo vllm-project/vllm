@@ -315,15 +315,23 @@ class FakeParent:
         self.calls.append(("on_new_request", ctx.req_id))
         return RequestOffloadingContext()
 
-    def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
-        self.calls.append(("lookup", key, ctx.req_id))
-        if key in self.pending:
-            return LookupResult.HIT_PENDING
-        if key in self.retry:
-            return LookupResult.RETRY
-        if key in self.stored:
-            return LookupResult.HIT
-        return LookupResult.MISS
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        ctx: ReqContext,
+    ) -> Sequence[LookupResult]:
+        results: list[LookupResult] = []
+        for key in keys:
+            self.calls.append(("lookup", key, ctx.req_id))
+            if key in self.pending:
+                results.append(LookupResult.HIT_PENDING)
+            elif key in self.retry:
+                results.append(LookupResult.RETRY)
+            elif key in self.stored:
+                results.append(LookupResult.HIT)
+            else:
+                results.append(LookupResult.MISS)
+        return results
 
     def claim_hits(
         self,
@@ -2069,8 +2077,12 @@ class TestServerLookupHandling:
         key = OffloadKey(b"hA")
 
         class RejectedAtClaim(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
-                return LookupResult.HIT
+            def lookup(
+                self,
+                keys: Sequence[OffloadKey],
+                ctx: ReqContext,
+            ) -> Sequence[LookupResult]:
+                return [LookupResult.HIT] * len(keys)
 
         cb = RejectedAtClaim(rejected={key})
         session, conn, _ = _make_session()
@@ -2092,8 +2104,12 @@ class TestServerLookupHandling:
         key = OffloadKey(b"hA")
 
         class EvictedAfterLookup(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
-                return LookupResult.HIT
+            def lookup(
+                self,
+                keys: Sequence[OffloadKey],
+                ctx: ReqContext,
+            ) -> Sequence[LookupResult]:
+                return [LookupResult.HIT] * len(keys)
 
         cb = EvictedAfterLookup(pending={key})
         session, conn, _ = _make_session()
@@ -2125,8 +2141,12 @@ class TestServerLookupHandling:
         h_a, h_b = OffloadKey(b"hA"), OffloadKey(b"hB")
 
         class EvictedAfterLookup(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
-                return LookupResult.HIT
+            def lookup(
+                self,
+                keys: Sequence[OffloadKey],
+                ctx: ReqContext,
+            ) -> Sequence[LookupResult]:
+                return [LookupResult.HIT] * len(keys)
 
         cb = EvictedAfterLookup(stored={h_a: 7}, pending={h_b})
         session, conn, transport = _make_session()
@@ -2221,8 +2241,12 @@ class TestServerLookupHandling:
         key = OffloadKey(b"hA")
 
         class ReadyAtClaim(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
-                return LookupResult.HIT_PENDING
+            def lookup(
+                self,
+                keys: Sequence[OffloadKey],
+                ctx: ReqContext,
+            ) -> Sequence[LookupResult]:
+                return [LookupResult.HIT_PENDING] * len(keys)
 
         cb = ReadyAtClaim(stored={key: 3})
         session, conn, _ = _make_session()
