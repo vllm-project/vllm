@@ -424,8 +424,10 @@ def parse_chat_input_to_harmony_message(
         for call in tool_calls:
             func = call.get("function", {})
             name = func.get("name", "")
-            arguments = func.get("arguments", "") or ""
-            if not isinstance(arguments, str):
+            arguments = func.get("arguments")
+            if arguments is None:
+                arguments = ""
+            elif not isinstance(arguments, str):
                 arguments = json.dumps(arguments, ensure_ascii=False)
             msg = Message.from_role_and_content(Role.ASSISTANT, arguments)
             msg = msg.with_channel("commentary")

@@ -15,7 +15,10 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
-from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
+from vllm.entrypoints.openai.parser.harmony_utils import (
+    get_encoding,
+    parse_chat_input_to_harmony_message,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import ChatParams, TokenizeParams, renderer_from_config
 from vllm.renderers.hf import HfRenderer
@@ -297,5 +300,73 @@ def test_harmony_renderer_respects_max_model_len_and_truncation(
         )
         _, truncated = renderer.render_chat([msgs], ChatParams(), tok_params)
         assert len(truncated[0]["prompt_token_ids"]) == 16
+    finally:
+        renderer.shutdown()
+
+
+def test_harmony_empty_dict_tool_call_arguments_matches_json_string(
+    gpt_oss_model_dir: str, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("VLLM_SYSTEM_START_DATE", "2025-01-01")
+    cfg = _make_vllm_config(gpt_oss_model_dir)
+    renderer = renderer_from_config(cfg)
+    try:
+        tool_dict = {
+            "type": "function",
+            "function": {
+                "name": "get_time",
+                "description": "Get the current time.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+        chat_params = ChatParams(chat_template_kwargs={"tools": [tool_dict]})
+
+        def _render_with_args(func_payload: dict[str, typing.Any]) -> list[int]:
+            msgs = [
+                {"role": "user", "content": "What time is it?"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call_time",
+                            "type": "function",
+                            "function": func_payload,
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_time",
+                    "content": "12:00",
+                },
+            ]
+            _, rendered = renderer.render_chat([msgs], chat_params)
+            return rendered[0]["prompt_token_ids"]
+
+        dict_ids = _render_with_args({"name": "get_time", "arguments": {}})
+        str_ids = _render_with_args({"name": "get_time", "arguments": "{}"})
+        assert dict_ids == str_ids
+        assert "<|message|>{}<|call|>" in get_encoding().decode(dict_ids)
+
+        for func_payload, expected_text in [
+            ({"name": "get_time", "arguments": {}}, "{}"),
+            ({"name": "get_time", "arguments": "{}"}, "{}"),
+            ({"name": "get_time", "arguments": None}, ""),
+            ({"name": "get_time"}, ""),
+        ]:
+            parsed = parse_chat_input_to_harmony_message(
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call_time",
+                            "type": "function",
+                            "function": func_payload,
+                        }
+                    ],
+                }
+            )
+            assert len(parsed) == 1
+            assert parsed[0].content[0].text == expected_text
     finally:
         renderer.shutdown()
