@@ -435,7 +435,7 @@ def test_sliding_window_clip_covers_record_tail(kv_connector):
     assert isinstance(connector, (NixlConnector, MooncakeConnector))
     assert connector.connector_scheduler is not None
     blocks_per_sw = connector.connector_scheduler.blocks_per_sw
-    assert blocks_per_sw == [0, cdiv(128 + tail, bs) + 1]
+    assert blocks_per_sw == [0, cdiv(128 - 1 + tail, bs) + 1]
 
 
 def test_sliding_window_carrier_hands_over_record_blocks():
@@ -471,7 +471,7 @@ def test_sliding_window_carrier_hands_over_record_blocks():
     assert params is not None
     (remote_block_ids,) = params["remote_block_ids"]
     # The window's last blocks, ending with the one holding the record's end.
-    n_sw = cdiv(window + TAIL_TOKENS, bs) + 1
+    n_sw = cdiv(window - 1 + TAIL_TOKENS, bs) + 1
     assert len(remote_block_ids) == n_sw
     blocks = scheduler.kv_cache_manager.get_block_ids(request.request_id)[0]
     last_record_block = (num_tokens + TAIL_TOKENS - 1) // bs

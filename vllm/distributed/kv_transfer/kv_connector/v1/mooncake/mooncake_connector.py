@@ -85,7 +85,6 @@ from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
-from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
@@ -1979,11 +1978,6 @@ class MooncakeConnectorScheduler:
             self._pending_layerwise_sends: set[str] = set()
             self._aborted_layerwise_reqs: dict[ReqId, TransferId] = {}
             self._completed_layerwise_sends: set[str] = set()
-            for index, group in enumerate(self.kv_cache_config.transfer_groups):
-                if issubclass(group.manager_cls, SlidingWindowManager):
-                    self.blocks_per_sw[index] = (
-                        cdiv(group.sliding_window_reach, group.block_size) + 1
-                    )
 
     def get_sw_clipped_blocks(
         self,
@@ -5276,6 +5270,13 @@ class MooncakeConnectorWorker:
 
     def _physical_blocks_for_group(self, group: "KVCacheGroup") -> int:
         if issubclass(group.manager_cls, (MambaManager, CircularBufferManager)):
+            return 1
+        # Block-outer cache views keep the manager's pages intact, even when
+        # another group has a different block size.
+        if (
+            current_platform.is_cuda()
+            and self.cache_config.get_resolved_kv_cache_layout().is_block_outermost
+        ):
             return 1
         if group.block_size % self.block_size:
             raise ValueError("Group block size must divide into kernel blocks")
