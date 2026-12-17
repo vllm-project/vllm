@@ -1030,6 +1030,30 @@ class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
         if ERGO_STRICT_THINKING not in processors:
             model_config.logits_processors = [*processors, ERGO_STRICT_THINKING]
 
+    # Largest prefill CUDA graph on ROCm, where only breakable CUDA graphs
+    # capture Ergo's prefill batches: wider ones gain little and take KV cache.
+    ROCM_MAX_PREFILL_GRAPH_TOKENS = 1536
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.platforms import current_platform
+
+        compilation_config = vllm_config.compilation_config
+        if current_platform.is_rocm() and all(
+            getattr(compilation_config, name) is None
+            for name in (
+                "cudagraph_capture_sizes",
+                "max_cudagraph_capture_size",
+                "prefill_cudagraph_capture_token_sizes",
+                "max_prefill_cudagraph_capture_tokens",
+                "decode_cudagraph_capture_request_sizes",
+                "max_decode_cudagraph_capture_requests",
+            )
+        ):
+            compilation_config.max_prefill_cudagraph_capture_tokens = (
+                ErgoForCausalLMConfig.ROCM_MAX_PREFILL_GRAPH_TOKENS
+            )
+
 
 class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
     """Route MXFP4-checkpointed Kimi-K3 MoE experts to the MXFP4 interface.
