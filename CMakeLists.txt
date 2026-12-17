@@ -926,8 +926,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       )
     endif()
 
-    # RDNA4 Octave ops: bindings here, kernels in the octave_rdna4 object
-    # library below.
+    # RDNA4 Octave ops: bindings and host code here, kernels in the
+    # octave_rdna4 object library below.
     set(VLLM_OCTAVE_RDNA4_ARCHES)
     foreach(_arch IN LISTS VLLM_GPU_ARCHES)
       if(_arch STREQUAL "gfx1200" OR _arch STREQUAL "gfx1201")
@@ -936,7 +936,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     endforeach()
     if(VLLM_OCTAVE_RDNA4_ARCHES)
       list(APPEND VLLM_STABLE_EXT_SRC
-        "csrc/attention/octave_rdna4/torch_bindings.cpp")
+        "csrc/attention/octave_rdna4/torch_bindings.cpp"
+        "csrc/attention/octave_rdna4/ops.cu")
     endif()
 
     # The paged attention instantiations are split over one generated translation
