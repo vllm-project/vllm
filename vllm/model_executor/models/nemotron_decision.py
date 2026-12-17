@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Bidirectional Ministral backbone for NemotronForDecision checkpoints, and
 its packed read: FlashAttention over the sequences of `nemotron_packed_layout`
-and the model state that feeds it. A block-causal checkpoint reads over the
-KV cache instead, in the attention sequences of `nemotron_block_causal`."""
+and the model state that feeds it."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
 import numpy as np
@@ -22,9 +22,7 @@ from vllm.model_executor.models.llama import (
 from vllm.model_executor.models.mistral import MistralAttention
 from vllm.model_executor.models.nemotron_block_causal import (
     BlockCausalSpec,
-    BlockLayout,
     request_layout,
-    split_segments,
 )
 from vllm.model_executor.models.nemotron_packed_layout import (
     MAX_KEY_ROWS,
@@ -36,16 +34,25 @@ from vllm.model_executor.models.nemotron_packed_layout import (
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
+from vllm.v1.attention.backend import (
+    AttentionCGSupport,
+    AttentionType,
+    CommonAttentionMetadata,
+    subclass_attention_backend,
+)
 from vllm.v1.attention.backends import flash_attn
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionBackend,
     FlashAttentionImpl,
     FlashAttentionMetadata,
 )
+from vllm.v1.attention.backends.triton_attn import (
+    TritonAttentionBackend,
+    TritonAttentionMetadata,
+    TritonAttentionMetadataBuilder,
+)
+from vllm.v1.attention.backends.utils import build_doc_range_segments
 from vllm.v1.core.sched.output import NewRequestData
-from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.encoder_only import EncoderOnlyModelState
@@ -232,96 +239,46 @@ class NemotronPackedReadModelState(EncoderOnlyModelState):
         return attn_metadata
 
 
+class NemotronTritonBuilder(TritonAttentionMetadataBuilder):
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> TritonAttentionMetadata:
+        # Splitting dense blocks avoids scanning every range for every tile.
+        segments = build_doc_range_segments(common_attn_metadata)
+        return super().build(
+            common_prefix_len, segments or common_attn_metadata, fast_build
+        )
+
+
+NemotronTritonBackend = subclass_attention_backend(
+    "Nemotron", TritonAttentionBackend, NemotronTritonBuilder
+)
+
+
 class NemotronBlockCausalModelState(DefaultModelState):
-    """Block-causal reads over the KV cache: one non-causal attention
-    sequence per block of a prefill chunk, whose keys end with its block."""
+    """Use inclusive PrefixLM ranges for the state blocks and final question."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         spec = BlockCausalSpec.from_config(self.model_config.hf_config)
         assert spec is not None
         self.block_causal = spec
-        # req_index -> the layout of its prompt
-        self.layouts: dict[int, BlockLayout] = {}
-        self.req_indices: dict[str, int] = {}
+        self.mm_prefix_ranges = {}
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
-        assert new_req_data.prompt_token_ids is not None
-        self.req_indices[new_req_data.req_id] = req_index
-        self.layouts[req_index] = request_layout(
-            self.block_causal, new_req_data.prompt_token_ids
-        )
-
-    def remove_request(self, req_id: str) -> None:
-        super().remove_request(req_id)
-        if (req_index := self.req_indices.pop(req_id, None)) is not None:
-            self.layouts.pop(req_index, None)
+        ids = new_req_data.prompt_token_ids
+        assert ids is not None and self.mm_prefix_ranges is not None
+        layout = request_layout(self.block_causal, ids)
+        self.mm_prefix_ranges[new_req_data.req_id] = [
+            (start, end - 1) for start, end in pairwise([0, *layout.ends, len(ids)])
+        ]
 
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
-        # The sequences of a prefill step vary; a step of one token per
-        # request reads the same with or without a causal mask.
-        return (
-            AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE,
-            NemotronBlockCausalModelState.__name__,
-        )
-
-    def prepare_attn(
-        self,
-        input_batch: InputBatch,
-        cudagraph_mode: CUDAGraphMode,
-        block_tables: tuple[torch.Tensor, ...],
-        slot_mappings: torch.Tensor,
-        attn_groups: Any,
-        kv_cache_config: KVCacheConfig,
-        for_capture: bool = False,
-        ubatch_idx: int = 0,
-        model_specific_attn_metadata: Any = None,
-    ) -> dict[str, Any]:
-        if for_capture or cudagraph_mode == CUDAGraphMode.FULL:
-            # One token per request (get_additional_cg_support).
-            return super().prepare_attn(
-                input_batch,
-                cudagraph_mode,
-                block_tables,
-                slot_mappings,
-                attn_groups,
-                kv_cache_config,
-                for_capture=for_capture,
-                ubatch_idx=ubatch_idx,
-                model_specific_attn_metadata=model_specific_attn_metadata,
-            )
-        num_reqs = input_batch.num_reqs
-        segments = split_segments(
-            input_batch.query_start_loc_np[: num_reqs + 1],
-            input_batch.num_computed_prefill_tokens_np[:num_reqs],
-            [self.layouts.get(int(i)) for i in input_batch.idx_mapping_np[:num_reqs]],
-        )
-        rows = np.asarray(segments.rows, dtype=np.intp)
-        query_start_loc = np.asarray(segments.query_start_loc, dtype=np.int32)
-        seq_lens = np.asarray(segments.seq_lens, dtype=np.int32)
-        rows_gpu = async_tensor_h2d(rows, self.device)
-        return build_attn_metadata(
-            attn_groups=attn_groups,
-            num_reqs=len(rows),
-            num_tokens=input_batch.num_tokens,
-            query_start_loc_gpu=async_tensor_h2d(query_start_loc, self.device),
-            query_start_loc_cpu=torch.from_numpy(query_start_loc),
-            max_query_len=int(np.diff(query_start_loc).max()),
-            seq_lens=async_tensor_h2d(seq_lens, self.device),
-            max_seq_len=int(seq_lens.max()),
-            block_tables=tuple(
-                table.index_select(0, rows_gpu) for table in block_tables
-            ),
-            slot_mappings=slot_mappings,
-            kv_cache_config=kv_cache_config,
-            seq_lens_cpu_upper_bound=torch.from_numpy(seq_lens),
-            positions=input_batch.positions,
-            is_prefilling=torch.from_numpy(input_batch.is_prefilling_np[rows]),
-            causal=False,
-            req_idx=input_batch.idx_mapping_np[rows],
-            ubatch_idx=ubatch_idx,
-        )
+        return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE, type(self).__name__
 
 
 class NemotronDecisionAttention(MistralAttention):
@@ -365,6 +322,13 @@ class NemotronForDecision(LlamaForCausalLM):
         )
         if BlockCausalSpec.from_config(vllm_config.model_config.hf_config):
             self.get_model_state_cls = self._block_causal_model_state_cls
+            for module in self.modules():
+                if not isinstance(module, NemotronDecisionAttention):
+                    continue
+                if module.attn.attn_backend is TritonAttentionBackend:
+                    module.attn.attn_backend = NemotronTritonBackend
+                else:
+                    module.attn.doc_range_segments = True
         elif cannot_pack(vllm_config) is None:
             # Otherwise the model runner resolves the stock encoder-only state.
             self.get_model_state_cls = self._packed_read_model_state_cls

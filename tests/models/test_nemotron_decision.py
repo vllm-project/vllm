@@ -4,7 +4,6 @@
 
 import json
 
-import numpy as np
 import pytest
 import regex as re
 import torch
@@ -22,8 +21,6 @@ from vllm.model_executor.models.nemotron_block_causal import (
     BlockCausalSpec,
     BlockLayout,
     request_layout,
-    split_segments,
-    state_end,
 )
 from vllm.model_executor.models.nemotron_packed_layout import (
     ALL_QUESTIONS,
@@ -879,59 +876,6 @@ def test_block_causal_spec_is_checked_at_startup(tmp_path, spec, server, refusal
                 enable_chunked_prefill=True,
             ),
         )
-
-
-def block_causal_mask(prompt_len: int, ends: list[int]) -> np.ndarray:
-    """The block-causal mask: a closed block sees itself and the
-    blocks before it, the final block sees the whole prompt."""
-    mask = np.zeros((prompt_len, prompt_len), dtype=bool)
-    starts = [0, *ends]
-    for start, end in zip(starts, ends):
-        mask[start:end, :end] = True
-    mask[starts[-1] :] = True
-    return mask
-
-
-def segment_mask(layout: BlockLayout, total: int, steps: list[tuple[int, int]]):
-    """The (query, key) pairs the attention sequences of `steps` allow."""
-    mask = np.zeros((total, total), dtype=bool)
-    for start, num_tokens in steps:
-        segments = split_segments([0, num_tokens], [start], [layout])
-        bounds = segments.query_start_loc
-        for q_start, q_end, seq_len in zip(bounds, bounds[1:], segments.seq_lens):
-            mask[start + q_start : start + q_end, :seq_len] = True
-    return mask
-
-
-def test_block_causal_segments_give_the_block_causal_mask_in_one_step_or_chunked():
-    """The attention sequences of a prompt read in one step, or in the chunks
-    the scheduler cuts, give the block-causal mask; tokens after the prompt attend
-    causally."""
-    spec = BlockCausalSpec.from_config(Ministral3Config(**BLOCK_CAUSAL_CONFIG))
-    assert spec is not None
-    rng = np.random.default_rng(0)
-    for _ in range(200):
-        prompt = rng.integers(20, 31, int(rng.integers(2, 60))).tolist() + [31]
-        layout = request_layout(spec, prompt)
-        n = len(prompt)
-        # Cuts after 27 and at 8 tokens, at most 3, the last at the state end.
-        limit = state_end(prompt[:-1], 30)
-        assert all(e <= limit for e in layout.ends) and len(layout.ends) <= 3
-        assert layout.ends[-1:] == ([limit] if limit else [])
-        want = block_causal_mask(n, layout.ends)
-        assert (segment_mask(layout, n, [(0, n)]) == want).all()
-        budget = layout.largest_block() + int(rng.integers(0, 6))
-        steps, start = [], 0
-        while start < n:
-            end = layout.chunk_end(start, min(n, start + budget))
-            assert end in (*layout.ends, n)
-            steps.append((start, end - start))
-            start = end
-        assert (segment_mask(layout, n, steps) == want).all()
-        # A resumed request prefills its outputs with its prompt.
-        with_outputs = segment_mask(layout, n + 3, [(0, n + 3)])
-        assert (with_outputs[:n, :n] == want).all()
-        assert (with_outputs[n:] == np.tri(n + 3, dtype=bool)[n:]).all()
 
 
 def test_block_causal_state_does_not_depend_on_the_question():
