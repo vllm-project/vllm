@@ -339,9 +339,10 @@ class Sampler:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if use_fused_sampler:
             if self.use_flashinfer:
-                sampled = flashinfer_sample(processed_logits, top_k, top_p).to(
-                    torch.int64
-                )
+                top_k_max = self.sampling_states.max_top_k(idx_mapping_np)
+                sampled = flashinfer_sample(
+                    processed_logits, top_k, top_p, top_k_max=top_k_max
+                ).to(torch.int64)
             else:  # Use XPU sampler
                 sampled, _ = xpu_sample(processed_logits, top_k, top_p)
         else:

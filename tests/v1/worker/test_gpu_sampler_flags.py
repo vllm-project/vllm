@@ -199,3 +199,43 @@ def test_logits_processing_cache_only_checks_active_requests():
 
     assert not np.any(sampler.needs_logits_processing[sampling_only])
     assert np.any(sampler.needs_logits_processing[with_processing])
+
+
+@pytest.mark.parametrize(
+    ("top_ks", "top_k_max"),
+    [([20, 20], 20), ([20, 50], 50), ([20, 0], VOCAB_SIZE)],
+    ids=["shared", "mixed", "one-without-top-k"],
+)
+def test_flashinfer_gets_max_top_k(monkeypatch, top_ks: list[int], top_k_max: int):
+    """FlashInfer takes its fast top-k/top-p path only with a top_k_max bound."""
+    pytest.importorskip("flashinfer")
+    received = []
+
+    def fake_sampling(logits, k, p, **kwargs):
+        received.append(kwargs["top_k_max"])
+        return torch.zeros(logits.shape[0], dtype=torch.int32, device=logits.device)
+
+    monkeypatch.setattr(
+        "flashinfer.sampling.top_k_top_p_sampling_from_logits", fake_sampling
+    )
+    sampler = _make_sampler()
+    sampler.use_flashinfer = True
+    for req_idx, top_k in enumerate(top_ks):
+        params = SamplingParams(temperature=0.7, top_k=top_k, top_p=0.9)
+        sampler.add_request(req_idx, params)
+    sampler.apply_staged_writes()
+
+    n = len(top_ks)
+    idx_mapping = torch.arange(n, dtype=torch.int32, device=DEVICE)
+    zeros = torch.zeros(n, dtype=torch.int32, device=DEVICE)
+    sampler.sample(
+        torch.randn(n, VOCAB_SIZE, device=DEVICE),
+        expanded_idx_mapping=idx_mapping,
+        idx_mapping=idx_mapping,
+        idx_mapping_np=np.arange(n, dtype=np.int32),
+        pos=zeros.long(),
+        input_ids=zeros,
+        expanded_local_pos=zeros,
+        seq_lens_upper_bound_np=np.ones(n, dtype=np.int64),
+    )
+    assert received == [top_k_max]

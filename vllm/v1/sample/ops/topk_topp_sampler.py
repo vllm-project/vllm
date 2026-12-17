@@ -354,12 +354,16 @@ def flashinfer_sample(
     k: torch.Tensor | None,
     p: torch.Tensor | None,
     generators: dict[int, torch.Generator] = {},  # noqa
+    top_k_max: int | None = None,
 ) -> torch.Tensor:
     """Sample from the logits using FlashInfer.
 
     Statistically, this function is equivalent to top-k/top-p filtering followed by
     weighted random sampling. However, this function is faster because it avoids
     sorting the logits tensor via rejection sampling.
+
+    top_k_max, if given, must bound every value of k. FlashInfer uses it to select
+    a faster top-k/top-p path.
     """
     import flashinfer
 
@@ -379,7 +383,7 @@ def flashinfer_sample(
     else:
         # Both top-k and top-p.
         next_token_ids = flashinfer.sampling.top_k_top_p_sampling_from_logits(
-            logits, k, p, deterministic=True
+            logits, k, p, deterministic=True, top_k_max=top_k_max
         )
 
     return next_token_ids.view(-1)

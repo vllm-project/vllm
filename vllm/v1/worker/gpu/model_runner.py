@@ -1165,8 +1165,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Warmup-param pass: warmup_kernels (run after the KV cache is sized)
         # pays for the fp32 logits pipeline, so the profiled peak must too.
         warmup_params = SamplingParams.for_sampler_warmup()
+        # Requests without top-k make FlashInfer take its slower per-row top-k
+        # path, which needs more memory than the path for a small shared top-k.
+        no_top_k_params = warmup_params.clone()
+        no_top_k_params.top_k = 0
         for req_idx in range(num_reqs):
-            self.sampler.add_request(req_idx, warmup_params)
+            params = no_top_k_params if req_idx % 2 else warmup_params
+            self.sampler.add_request(req_idx, params)
         self.sampler.apply_staged_writes()
         self.sampler(logits, dummy_input_batch)
 
