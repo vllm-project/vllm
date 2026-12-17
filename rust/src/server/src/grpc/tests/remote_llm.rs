@@ -653,8 +653,11 @@ async fn request_ends_with_the_worker_stop_string_finish(serve_control: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_engine_error_finishes_with_usage() {
-    let (llm, server_task, engine_task) =
-        remote_llm(FakeTextBackend::default(), true, |dealer, push| {
+    let (llm, server_task, engine_task) = remote_llm(
+        FakeTextBackend::default(),
+        default_ready_response(),
+        true,
+        |dealer, push| {
             boxed_test_future(async move {
                 let request = decode_add_request(&recv_engine_message(dealer).await);
                 let outputs = vec![
@@ -667,8 +670,9 @@ async fn remote_llm_engine_error_finishes_with_usage() {
                 )
                 .await;
             })
-        })
-        .await;
+        },
+    )
+    .await;
     let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
     let mut request = TextRequest::for_test();
     request.prompt = Prompt::Text("hello".to_string());
@@ -1260,9 +1264,6 @@ fn h_then_engine_error<'a>(
 /// An engine error after the first token is a 500 for a non-streaming request
 /// and an error event after the first chunk for a streaming one, as with a
 /// local engine.
-///
-/// Unlike a local engine, which answers "Internal server error", the message
-/// carries the worker's status message. Pinned here as the current behavior.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_engine_error_reaches_the_client() {
@@ -1295,7 +1296,7 @@ async fn remote_llm_engine_error_reaches_the_client() {
           {
             "status": 500,
             "error": {
-              "message": "failed to collect chat completion response: remote error: code: 'Internal error', message: \"engine failed during generation\"",
+              "message": "Internal server error",
               "type": "InternalServerError",
               "param": null,
               "code": 500
@@ -1305,7 +1306,7 @@ async fn remote_llm_engine_error_reaches_the_client() {
             "status": 200,
             "event_count": 3,
             "error": {
-              "message": "chat stream failed: remote error: code: 'Internal error', message: \"engine failed during generation\"",
+              "message": "Internal server error",
               "type": "InternalServerError",
               "param": null,
               "code": 500
@@ -1316,13 +1317,10 @@ async fn remote_llm_engine_error_reaches_the_client() {
 }
 
 /// An engine error mid-stream ends a streaming `/v1/responses` with
-/// `response.failed`. A local engine reports the usage and that the model
-/// failed. Over `GrpcLlm` the worker turns the error into a gRPC status, so
-/// the usage never arrives and the message differs. Pinned here as the current
-/// behavior.
+/// `response.failed` carrying the usage, as with a local engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn remote_llm_responses_stream_engine_error_differs_from_local() {
+async fn remote_llm_responses_stream_engine_error_matches_local() {
     let body = json!({"model": "test-model", "input": "hello", "stream": true});
     let (app, server_task, engine_task) = remote_llm_app(
         FakeTextBackend::default(),
@@ -1346,44 +1344,34 @@ async fn remote_llm_responses_stream_engine_error_differs_from_local() {
             "error": response["error"],
         })
     });
+    assert_eq!(remote, local);
     expect![[r#"
         {
-          "remote": {
-            "type": "response.failed",
-            "status": "failed",
-            "usage": null,
-            "error": {
-              "code": "server_error",
-              "message": "The response stream failed before generation completed."
-            }
-          },
-          "local": {
-            "type": "response.failed",
-            "status": "failed",
-            "usage": {
-              "input_tokens": 5,
-              "input_tokens_details": {
-                "cached_tokens": 2,
-                "cache_write_tokens": 3,
-                "input_tokens_per_turn": [],
-                "cached_tokens_per_turn": []
-              },
-              "output_tokens": 1,
-              "output_tokens_details": {
-                "reasoning_tokens": 0,
-                "tool_output_tokens": 0,
-                "output_tokens_per_turn": [],
-                "tool_output_tokens_per_turn": []
-              },
-              "total_tokens": 6
+          "type": "response.failed",
+          "status": "failed",
+          "usage": {
+            "input_tokens": 5,
+            "input_tokens_details": {
+              "cached_tokens": 2,
+              "cache_write_tokens": 3,
+              "input_tokens_per_turn": [],
+              "cached_tokens_per_turn": []
             },
-            "error": {
-              "code": "server_error",
-              "message": "The model failed to generate a response."
-            }
+            "output_tokens": 1,
+            "output_tokens_details": {
+              "reasoning_tokens": 0,
+              "tool_output_tokens": 0,
+              "output_tokens_per_turn": [],
+              "tool_output_tokens_per_turn": []
+            },
+            "total_tokens": 6
+          },
+          "error": {
+            "code": "server_error",
+            "message": "The model failed to generate a response."
           }
         }"#]]
-    .assert_eq(&pretty(&json!({"remote": remote, "local": local})));
+    .assert_eq(&pretty(&remote));
 }
 
 /// What `ScriptedInference` answers `GenerateStream` with: a status before the
