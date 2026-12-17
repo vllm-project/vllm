@@ -57,15 +57,13 @@ Adaptive verification limits how many draft tokens are verified, but the drafter
 
 ```bash
 vllm serve deepseek-ai/DeepSeek-V4-Flash \
-  --tokenizer-mode deepseek_v4 --trust-remote-code \
-  --tensor-parallel-size 4 --enable-expert-parallel \
-  --speculative-config '{
-    "method": "mtp",
-    "num_speculative_tokens": 7,
-    "draft_sample_method": "probabilistic",
-    "enable_adaptive_verification": true,
-    "draft_early_exit": true
-  }'
+...
+--speculative-config '{
+  "method": "mtp",
+  "num_speculative_tokens": 7,
+  "enable_adaptive_verification": true,
+  "draft_early_exit": true
+}'
 ```
 
 `num_speculative_tokens` is then the maximum draft length. At least one token is always drafted.
