@@ -24,7 +24,9 @@ from tests.models.nemotron_shortcut.utils import (
 )
 from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
+from vllm.config import KVTransferConfig
 from vllm.platforms import current_platform
+from vllm.v1.metrics.reader import Counter
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda()
@@ -159,17 +161,8 @@ def _turns(
         return outputs, prompts, cached, block_size, (warm, served)
 
 
-@pytest.mark.parametrize(
-    "prefix_match_unit", [None, MATCH_UNIT], ids=["block", "match_unit"]
-)
-def test_later_requests_prefill_from_the_states_the_first_saved(
-    tmp_path, monkeypatch, prefix_match_unit: int | None
-) -> None:
-    pytest.importorskip("flashinfer.gdp_conv_replay_decode")
-    # The skip check above initialized CUDA in this process.
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-    # apply_model sends realistic_weights to the engine core by pickle.
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+def _save_checkpoint(path) -> None:
+    """The tiny checkpoint every test here serves."""
     # No MoE layers in the target: router near-ties would flip experts
     # between the two runs. The MTP head's MoE only changes drafts.
     layers = ["linear_attention", "mlp", "full_attention", "mlp"]
@@ -196,7 +189,21 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
         num_nextn_predict_layers=1,
         mtp_use_repeated_layer=True,
     )
-    save_checkpoint_config(tmp_path, text, image_token_id=VOCAB - 1)
+    save_checkpoint_config(path, text, image_token_id=VOCAB - 1)
+
+
+@pytest.mark.parametrize(
+    "prefix_match_unit", [None, MATCH_UNIT], ids=["block", "match_unit"]
+)
+def test_later_requests_prefill_from_the_states_the_first_saved(
+    tmp_path, monkeypatch, prefix_match_unit: int | None
+) -> None:
+    pytest.importorskip("flashinfer.gdp_conv_replay_decode")
+    # The skip check above initialized CUDA in this process.
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    # apply_model sends realistic_weights to the engine core by pickle.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    _save_checkpoint(tmp_path)
 
     cached_turns, prompts, cached, block_size, launches = _turns(
         tmp_path, True, prefix_match_unit=prefix_match_unit
@@ -228,3 +235,93 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
     # prompt's checkpoint inside the second.
     shared = len(prompts[2]) - MARGIN if prefix_match_unit else block_size
     assert cached[2:] == [0, shared], (cached, block_size)
+
+
+def test_a_finished_decode_state_resumes_from_cpu(tmp_path, monkeypatch) -> None:
+    """With the offloading connector storing finished decode states, a second
+    turn that misses the GPU prefix cache reloads, from CPU, the block the
+    first turn's decode published, and decodes as the same turn does with
+    nothing cached."""
+    pytest.importorskip("flashinfer.gdp_conv_replay_decode")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    _save_checkpoint(tmp_path)
+    transfer = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 30,
+            "offload_prompt_only": False,
+        },
+    )
+    with VllmRunner(
+        str(tmp_path),
+        trust_remote_code=True,
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        max_model_len=4096,
+        block_size=None,  # type: ignore[arg-type]
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        use_replayssm=True,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+        # A KV consumer accepts image embeddings unless it is text-only.
+        language_model_only=True,
+        kv_transfer_config=transfer,
+        disable_log_stats=False,
+    ) as vllm:
+        llm = vllm.llm
+        llm.apply_model(realistic_weights)
+        (block_size,) = set(llm.collective_rpc(_mamba_block_size))
+        rng = random.Random(0)
+        prompt = [rng.randrange(VOCAB - 1) for _ in range(2 * block_size - MARGIN)]
+
+        def generate(ids: list[int], max_tokens: int = DECODE_TOKENS):
+            params = SamplingParams(
+                temperature=0, max_tokens=max_tokens, logprobs=5, ignore_eos=True
+            )
+            (out,) = llm.generate([{"prompt_token_ids": ids}], params)
+            return out
+
+        def reset(connector: bool) -> None:
+            # Fails while the connector's stores still hold GPU blocks; a
+            # step lets them finish.
+            for _ in range(100):
+                if llm.reset_prefix_cache(reset_connector=connector):
+                    return
+                generate([0], max_tokens=1)
+            raise AssertionError("the prefix cache did not reset")
+
+        def external_hits() -> float:
+            return sum(
+                metric.value
+                for metric in llm.get_metrics()
+                if isinstance(metric, Counter)
+                and metric.name.removesuffix("_total")
+                == "vllm:external_prefix_cache_hits"
+            )
+
+        first = generate(prompt)
+        reset(connector=False)
+        second = [*prompt, *first.outputs[0].token_ids, *prompt[:16]]
+        before = external_hits()
+        from_cpu = generate(second)
+        reloaded = external_hits() - before
+        reset(connector=True)
+        cold = generate(second)
+
+    # The reload reaches past the first prompt: into the block its decode saved.
+    assert from_cpu.num_cached_tokens == reloaded >= 2 * block_size > len(prompt)
+    assert not cold.num_cached_tokens
+    check_logprobs_close(
+        outputs_0_lst=[_completion(cold)],
+        outputs_1_lst=[_completion(from_cpu)],
+        name_0="nothing_cached",
+        name_1="cpu_offload",
+    )
+
+
+def _completion(out) -> tuple:
+    completion = out.outputs[0]
+    return completion.token_ids, "", completion.logprobs
