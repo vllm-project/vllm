@@ -31,7 +31,9 @@ FIELDS = tl.constexpr(6)
 BLOCK_SIZE = 128
 
 
-@triton.jit(do_not_specialize=["num_reqs"])
+@triton.jit(
+    do_not_specialize=["num_reqs", "num_query_per_req", "num_speculative_steps"]
+)
 def _prepare_dflash_inputs_groups_kernel(
     table_ptr,
     out_input_ids_ptr,
@@ -54,6 +56,7 @@ def _prepare_dflash_inputs_groups_kernel(
     num_rejected_ptr,
     temperature_ptr,
     seeds_ptr,
+    sample_capacity,
     parallel_drafting_token_id,
     num_query_per_req,
     num_speculative_steps,
@@ -98,6 +101,7 @@ def _prepare_dflash_inputs_groups_kernel(
         seeds_ptr,
         tl.load(row + 2).to(tl.pointer_type(tl.int32)),
         tl.load(row + 3),
+        sample_capacity,
         parallel_drafting_token_id,
         tl.load(row + 4),
         tl.load(row + 5),
@@ -184,6 +188,7 @@ def prepare_groups(shared: dict[str, Any], groups: list[dict[str, Any]]) -> bool
         shared["num_rejected"],
         shared["input_temperature"],
         shared["input_seeds"],
+        shared["sample_idx_mapping"].numel(),
         shared["parallel_drafting_token_id"],
         shared["num_query_per_req"],
         shared["num_speculative_steps"],
