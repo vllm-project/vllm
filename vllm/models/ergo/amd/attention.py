@@ -178,7 +178,7 @@ def _to_heads(x: torch.Tensor) -> torch.Tensor:
     `[tp * rows, cols]`: every token's columns of the current rank, padding last."""
     tp = get_tensor_model_parallel_world_size()
     send = x.view(x.shape[0], tp, -1).transpose(0, 1).contiguous()
-    return get_tp_group().device_communicator.all_to_all_single(send).flatten(0, 1)
+    return _all_to_all(send).flatten(0, 1)
 
 
 def _to_tokens(x: torch.Tensor, rows: int) -> torch.Tensor:
@@ -187,5 +187,11 @@ def _to_tokens(x: torch.Tensor, rows: int) -> torch.Tensor:
     tp = get_tensor_model_parallel_world_size()
     x = torch.nn.functional.pad(x, (0, 0, 0, rows * tp - x.shape[0]))
     send = x.view(tp, rows, -1).contiguous()
-    recv = get_tp_group().device_communicator.all_to_all_single(send)
+    recv = _all_to_all(send)
     return recv.transpose(0, 1).reshape(rows, -1)
+
+
+def _all_to_all(x: torch.Tensor) -> torch.Tensor:
+    comm = get_tp_group().device_communicator
+    assert comm is not None
+    return comm.all_to_all_single(x)
