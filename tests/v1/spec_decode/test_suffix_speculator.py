@@ -63,6 +63,7 @@ def _make(k, depth, max_reqs, max_len, corpus_tokens, adaptive=False):
         )
 
     req_states = SimpleNamespace(
+        vocab_size=1024,
         all_token_ids=buf(max_reqs, max_len),
         total_len=buf(max_reqs),
         prompt_len=SimpleNamespace(np=np.zeros(max_reqs, dtype=np.int32)),
@@ -276,6 +277,21 @@ def test_vote_prefers_longer_supported_match():
     drafts, num_valid = _propose(spec, rs, [1])
     assert num_valid[0] == 2
     assert drafts[0].tolist() == [70, 71]
+
+
+def test_draft_prefix_stops_at_out_of_vocab_token():
+    spec, rs = _make(3, 8, 3, 64, corpus_tokens=1024, adaptive=True)
+    vocab = rs.vocab_size
+    # A corpus match can also continue into the stored prompt tail.
+    _set(rs, 2, [7, 8, vocab], [9])
+    _finish(spec, rs, {"done": 2})
+    _set(rs, 0, [1, 2, vocab - 1, vocab, 5], [1, 2])
+    _set(rs, 1, [1, 2, -1, 4, 5], [1, 2])
+    _set(rs, 2, [], [7, 8])
+    drafts, num_valid = _propose(spec, rs, [0, 1, 2])
+    assert drafts.tolist() == [[vocab - 1, 2, 2], [2, 2, 2], [8, 8, 8]]
+    assert num_valid.tolist() == [1, 0, 0]
+    assert spec.draft_token_confidence_probs[0].tolist() == [0.5, 0.0, 0.0]
 
 
 def test_no_draft_without_sampled_token():

@@ -365,6 +365,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 last_token_indices=self.last_token_indices,
                 max_num_reqs=self.max_num_reqs,
                 max_model_len=self.max_model_len,
+                vocab_size=self.vocab_size,
             )
             max_query_len = int(input_batch.num_scheduled_tokens.max())
             uniform_token_count = get_uniform_decode_token_count(
@@ -467,6 +468,7 @@ def _prepare_prefill_inputs_kernel(
     num_rejected_ptr,  # [num_reqs] int32
     max_num_reqs,
     max_model_len,
+    vocab_size,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Per-request step-0 input preparation for the standalone AR speculator.
@@ -503,6 +505,8 @@ def _prepare_prefill_inputs_kernel(
         is_correction = j == num_valid
         src_idx = q_start + j
         token_ids = tl.load(target_input_ids_ptr + src_idx, mask=is_valid, other=0)
+        # The draft model embeds target placeholders as text.
+        token_ids = tl.where((token_ids >= 0) & (token_ids < vocab_size), token_ids, 0)
         positions = tl.minimum(start_pos + j, max_model_len - 1)
         token_ids = tl.where(is_correction, correction_token, token_ids)
 
@@ -546,6 +550,7 @@ def prepare_prefill_inputs(
     last_token_indices: torch.Tensor,  # [max_num_reqs] int64
     max_num_reqs: int,
     max_model_len: int,
+    vocab_size: int,
 ) -> int:
     """Call _prepare_prefill_inputs_kernel and return total_expanded tokens.
 
@@ -577,6 +582,7 @@ def prepare_prefill_inputs(
         num_rejected.int(),
         max_num_reqs,
         max_model_len,
+        vocab_size,
         BLOCK_SIZE=BLOCK_SIZE,
     )
     return src_tokens + num_reqs
