@@ -20,7 +20,6 @@ if not current_platform.is_rocm():
 from tests.v1.attention.utils import create_vllm_config
 from vllm.config import SpeculativeConfig
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
-from vllm.utils import jit_monitor
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla import rocm_paged_mxfp4_indexer
 from vllm.v1.attention.backends.mla.indexer import (
@@ -469,7 +468,9 @@ def test_decode_metadata_matches_torch_path(monkeypatch, cls, ratio, adaptive):
     ],
     ids=["v41-r2", "v4-r4"],
 )
-def test_topk_warmup_compiles_the_prefill_shapes(monkeypatch, cls, ratio, candidate):
+def test_topk_warmup_compiles_the_prefill_shapes(
+    monkeypatch, tmp_path, cls, ratio, candidate
+):
     """The builder registers aiter's top-k for the indexer (and V4.1's candidate
     blocks), and after the startup warmup a prefill chunk at any warmed shape
     compiles nothing."""
@@ -511,22 +512,38 @@ def test_topk_warmup_compiles_the_prefill_shapes(monkeypatch, cls, ratio, candid
     if candidate:
         expected.append(((), dict(k=32, max_width=width // 8, max_rows=256)))
     assert registry._registrations[_ROCM_MXFP4_TOPK_KERNEL] == expected
-    registry.warmup()
+    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path / "flydsl"))
+    # A child process, as the JIT monitor's hooks are process-global.
+    torch.multiprocessing.spawn(
+        _topk_warmup_compiles_nothing, args=(expected,), nprocs=1
+    )
+
+
+def _topk_warmup_compiles_nothing(rank: int, registrations) -> None:
+    from vllm.utils import jit_monitor
 
     compiled: list[str] = []
-    monkeypatch.setattr(
-        jit_monitor,
-        "_handle_jit_event",
-        lambda *, backend, event, fn_name, detail=None: compiled.append(fn_name),
-    )
+
+    def record(*, backend: str, fn_name: str, **_) -> None:
+        compiled.append(f"{backend}: {fn_name}")
+
+    jit_monitor._handle_jit_event = record
     jit_monitor.activate()
-    for _, kwargs in expected:
-        for key in _ROCM_MXFP4_TOPK_KERNEL.get_warmup_keys(**kwargs):
-            logits = torch.randn(key.rows, key.width, device=device)
-            lengths = torch.full((key.rows,), key.width, dtype=torch.int32)
-            out = torch.empty(key.rows, key.k, dtype=torch.int32, device=device)
-            _topk(logits, lengths.to(device), out, key.k)
-    torch.accelerator.synchronize()
+    for _, kwargs in registrations:
+        _ROCM_MXFP4_TOPK_KERNEL.warmup(**kwargs)
+    assert compiled, "the JIT monitor saw no build during warmup"
+    compiled.clear()
+
+    with torch.inference_mode():
+        for _, kwargs in registrations:
+            for key in _ROCM_MXFP4_TOPK_KERNEL.get_warmup_keys(**kwargs):
+                logits = torch.randn(key.rows, key.width, device="cuda")
+                lengths = torch.full(
+                    (key.rows,), key.width, dtype=torch.int32, device="cuda"
+                )
+                out = torch.empty(key.rows, key.k, dtype=torch.int32, device="cuda")
+                _topk(logits, lengths, out, key.k)
+        torch.accelerator.synchronize()
     assert not compiled, compiled
 
 
