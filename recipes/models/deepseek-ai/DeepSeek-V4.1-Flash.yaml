@@ -1470,7 +1470,7 @@ presets:
     variants: [fp8, default, fp8_1214]
     workload: "Agentic (InferenceX AgentX)"
     description: "TP8 and TP4 at concurrency 1 with resident Engram tables, and TP2 at 4 to 16 with host Engram tables; mono decode on every point, with per-point sequence caps, prefill budgets and graph sizes tuned for AgentX interactivity."
-    source: { label: "InferenceX #5603", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5603", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark", revision: b89e4774af6605d6bb52f7270865c323310a70e4 }
+    source: { label: "InferenceX #5603", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5603", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark", revision: 03ccf02f0e1c41470aaf9a0b1d8cc21791d1781c }
     # One image, the vLLM main nightly 124544149, for every MI355X AgentX preset.
     image: &mi355x_dsv41f_image "vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d"
     select:
@@ -1557,7 +1557,7 @@ presets:
     variants: [fp8, default, fp8_1214]
     workload: "Agentic (InferenceX AgentX)"
     description: "DEP8 at concurrency 256 and 512 with MoRI all-to-all, AITER MegaMoE, the amd_kernels routes, dynamic lpt_2d EPLB and the cross-DP prefill hold. Per-tensor fp8 KV cache, behind a consistent-hash vLLM Router."
-    source: { label: "InferenceX #5603", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5603", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-dep8", revision: b89e4774af6605d6bb52f7270865c323310a70e4 }
+    source: { label: "InferenceX #5603", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5603", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-dep8", revision: 03ccf02f0e1c41470aaf9a0b1d8cc21791d1781c }
     image: *mi355x_dsv41f_image
     select:
       frontend: rust
@@ -1663,8 +1663,8 @@ presets:
     # checkpoint, and 1017 and 1214 share its format and memory layout.
     variants: [fp8, default, fp8_1214]
     workload: "Agentic (InferenceX AgentX)"
-    description: "Two or three DEP2 prefill workers (two DEP4 with MegaMoE at 2048), each DP rank its own server with a host-DRAM KV tier, feed one DEP8 decode server with MoRI all-to-all, AITER MegaMoE, the amd_kernels routes and dynamic lpt_2d EPLB, over Mooncake RDMA with a per-tensor FP8 KV cache, behind the ATOMesh router. Worker counts and the router are in the runbook."
-    source: { label: "InferenceX #5603", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5603", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg", revision: b89e4774af6605d6bb52f7270865c323310a70e4 }
+    description: "Two or three DEP2 prefill workers (two DEP4 at 2048), each DP rank its own server with a host-DRAM KV tier, feed one DEP8 decode server with MoRI all-to-all, AITER MegaMoE, the amd_kernels routes and dynamic lpt_2d EPLB, over Mooncake RDMA with a per-tensor FP8 KV cache, behind the ATOMesh router. Worker counts and the router are in the runbook."
+    source: { label: "InferenceX #5603", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5603", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg", revision: 03ccf02f0e1c41470aaf9a0b1d8cc21791d1781c }
     image: *mi355x_dsv41f_image
     select:
       pd_connector: mooncake
@@ -1805,10 +1805,6 @@ presets:
           prefill:
             # One worker is DEP4 (TP1, DP4, EP4) on four GPUs; a node holds two.
             devices: [0, 1, 2, 3]
-            # MegaMoE over MoRI (vllm-project/vllm#67584); 16384-token steps
-            # keep its route-major payload.
-            args: ["--all2all-backend", "mori", "--moe-backend", "aiter_mega_moe", "--max-num-batched-tokens", "16384", "--gpu-memory-utilization", "0.80"]
-            env: { MORI_SHMEM_HEAP_SIZE: "16G" }
           decode:
             args: ["--max-num-seqs", "128"]
             # Graphs up to 128 requests x (1 + 5 draft tokens).
@@ -1820,10 +1816,12 @@ presets:
       [SemiAnalysisAI/InferenceX#5603](https://github.com/SemiAnalysisAI/InferenceX/pull/5603)),
       on the 0909 launch checkpoint. KV moves from prefill to decode by
       `MooncakeConnector` over RDMA. Throughput runs use DSpark's synthetic golden
-      acceptance length; the commands above keep block verification. The lane's
-      results are not published yet. In an internal 3600 s AgentX run of the 2048 point
-      on vLLM main code (not an InferenceX sweep), P90 interactivity was 87.1 tokens/s/user
-      at 645.4K total tokens/s per GPU; the preset makes no other performance claim.
+      acceptance length; the commands above keep block verification. The lane has not been
+      measured on this image yet, so this preset makes no performance claim for it. On the
+      previous image (nightly `a7969e711`, static S49 decode placement),
+      [InferenceX run 48490069133](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/48490069133)
+      measured the 2048 point at 95.1 tokens/s/user P90 interactivity and 483.2K total
+      tokens/s per GPU (one 3600 s run).
 
       **Image.** The vLLM main nightly
       `vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f` (main
@@ -1840,7 +1838,7 @@ presets:
       libzmq's default allows at most 341 concurrent KV pulls per worker, which the 2048
       warm-up burst exceeds),
       [#67584](https://github.com/vllm-project/vllm/pull/67584) (MegaMoE routes picked from
-      the DP group's largest batch, for the DEP4 prefill at 2048) and
+      the DP group's largest batch) and
       [#74254](https://github.com/vllm-project/vllm/pull/74254) with
       [#74259](https://github.com/vllm-project/vllm/pull/74259) (the decode's `lpt_2d` EPLB).
       Its Mooncake transfer engine is the ROCm build.
@@ -1916,10 +1914,7 @@ presets:
 
       - **Prefill.** AITER MoE with the stock kernels (`amd_kernels` off), Engram tables in
         host memory, up to 128 sequences and 32768-token steps, and long prompts prefilled in
-        8192-token chunks. At 2048 the DEP4 prefill runs AITER MegaMoE
-        (`--moe-backend aiter_mega_moe`) over MoRI all-to-all with `MORI_SHMEM_HEAP_SIZE=16G`,
-        16384-token steps, which keep MegaMoE's route-major payload, and
-        `--gpu-memory-utilization 0.80`.
+        8192-token chunks, on every point (DEP4 at 2048).
       - **Decode.** MoRI all-to-all, AITER MegaMoE, the `amd_kernels` routes, dynamic EPLB
         (`--enable-eplb` with `{"policy":"lpt_2d","num_redundant_experts":8,"window_size":1000,"step_interval":1000}`: the `lpt_2d` policy with 8 redundant experts, rearranged
         asynchronously over NIXL) and GPU-resident Engram tables shared across the DP ranks.
