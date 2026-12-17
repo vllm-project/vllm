@@ -27,7 +27,11 @@ def test_cpu_w8a8(vllm_runner, model, dtype):
     # asymmetric activations take the oneDNN int8 linear kernel on every CPU
     ["nm-testing/tinyllama-oneshot-w8a8-channel-dynamic-token-v2-asym"],
 )
-def test_cpu_w8a8_reload_weights(vllm_runner, model):
+def test_cpu_w8a8_reload_weights(vllm_runner, monkeypatch, model):
+    # Direct reload keeps the weight scales the oneDNN handler points to; only
+    # a layerwise reload frees them: reload layerwise.
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "layerwise")
+
     def outputs(llm):
         prompts = ["The capital of France is", "def fibonacci(n):"]
         return llm.generate_greedy_logprobs(
