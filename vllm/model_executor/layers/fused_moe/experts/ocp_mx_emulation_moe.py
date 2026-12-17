@@ -67,11 +67,13 @@ def activation_quant_dtype(
     elif ocp_mx_scheme in {
         OCP_MX_Scheme.w_mxfp4_a_mxfp6_e3m2,
         OCP_MX_Scheme.w_mxfp6_e3m2_a_mxfp6_e3m2,
+        OCP_MX_Scheme.w_mxfp6_e2m3_a_mxfp6_e3m2,
     }:
         return "mxfp6_e3m2"
     elif ocp_mx_scheme in {
         OCP_MX_Scheme.w_mxfp4_a_mxfp6_e2m3,
         OCP_MX_Scheme.w_mxfp6_e2m3_a_mxfp6_e2m3,
+        OCP_MX_Scheme.w_mxfp6_e3m2_a_mxfp6_e2m3,
     }:
         return "mxfp6_e2m3"
     elif ocp_mx_scheme in {

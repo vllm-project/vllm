@@ -609,6 +609,7 @@ class FusedMoEQuantConfig:
             "mxfp6_e3m2",
             "mxfp6_e2m3",
             "mxfp8",
+            "mxfp8_e4m3",
         }
         assert not isinstance(weight_dtype, str) or weight_dtype in {
             "nvfp4",
