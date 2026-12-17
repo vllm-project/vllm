@@ -78,6 +78,17 @@ schedule (`wide/stages/moe.py`, `experts`) adapts to the step's distribution:
   their GDN state slot is the null block);
 - HC sequence parallelism (`--enable-hc-sp`): stock steps keep their sharded
   layout; specialized steps run every row, including the PLE, on every rank;
+- MTP (`--speculative-config '{"method": "mtp", "num_speculative_tokens": N}'`):
+  pure verify steps of whole requests, N + 1 consecutive tokens each, at the
+  capture sizes in the TP's widths that are multiples of N + 1 (at N = 3, up
+  to 48 requests at TP2, 32 at TP1 on MI350P, 16 at TP1 on MI355X). A GDN layer runs as two launches, `gdn_front` (attn mix → x)
+  and `gdn_back` (out_proj onwards), around vLLM's in_proj, GDN core (on the
+  spec-decode metadata) and gated norm; at TP2 a QSA layer runs vLLM's
+  prepare (the fused one pools a group from keys the request's other rows
+  write in the same launch) and attends causally within the request (at TP1
+  vLLM's QSA runs the whole verify step). The drafter
+  reads the state before the final mixer, which the step leaves where the
+  stock forward does;
 - the checkpoint's shapes (`wide/layout.py`, `SHAPES`) and formats: online
   MXFP4 GDN projections (`--quantization-config.targets` for
   `linear_attn.in_proj_qkv`, `in_proj_z`, `out_proj`) on either AITER FP4
@@ -93,8 +104,11 @@ schedule (`wide/stages/moe.py`, `experts`) adapts to the step's distribution:
 ### Refusals
 
 Default-deny, in three stages, each reporting every reason in one error
-(`runtime/__init__.py`, `runtime/guards.py`): the config (TP other than 1, PP, DP, EP, EPLB, DCP, PCP, DBO, MoE sequence parallelism, LoRA, KV
-connectors, routed-expert capture, speculative decoding, sleep mode, CPU
+(`runtime/__init__.py`, `runtime/guards.py`): the config (TP other than 1, PP,
+DP, EP, EPLB, DCP, PCP, DBO, MoE sequence parallelism, LoRA, KV
+connectors, routed-expert capture, speculative decoding other than MTP, more
+speculative tokens than the TP's widest step less one, adaptive verification,
+dynamic speculative decoding, MTP without AITER's Triton GDN kernels, sleep mode, CPU
 weight offload, weight updates, other GDN cache dtypes,
 an unfused shared expert, `STOCK_TORCH_COMPILE`, batch-invariant mode
 (`VLLM_BATCH_INVARIANT=1`), other model shapes, no capture size in 1-192

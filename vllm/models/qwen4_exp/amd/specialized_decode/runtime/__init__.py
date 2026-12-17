@@ -48,20 +48,32 @@ sizes the kernels are built for."""
 class DecodeConfig:
     """`widths`: the step widths (rows) the wide kernels are built for, the
     deployment's CUDA graph capture sizes in [MIN_TOKENS, `Shard.MAX_TOKENS`]
-    at its TP; a step of another width runs vLLM's decode."""
+    at its TP (with MTP, the multiples of `q`); a step of another width runs
+    vLLM's decode. `q`: the rows a request decodes a step, 1, or with MTP
+    num_speculative_tokens + 1 (every planned step is then a verify step)."""
 
     widths: tuple[int, ...]
+    q: int = 1
 
 
-def decode_widths(vllm_config) -> tuple[int, ...]:
-    """The capture sizes the kernels are built for; () at a TP outside
-    `L.TPS` (`unsupported` reports it)."""
+def decode_widths(vllm_config, q: int = 1) -> tuple[int, ...]:
+    """The capture sizes the kernels are built for (with MTP, the multiples of
+    `q`); () at a TP outside `L.TPS` (`unsupported` reports it)."""
     tp = vllm_config.parallel_config.tensor_parallel_size
     if tp not in L.TPS:
         return ()
     cap = L.shard(tp).MAX_TOKENS
     sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
-    return tuple(sorted(s for s in set(sizes) if L.MIN_TOKENS <= s <= cap))
+    return tuple(
+        sorted(s for s in set(sizes) if L.MIN_TOKENS <= s <= cap and s % q == 0)
+    )
+
+
+def verify_rows(vllm_config) -> int:
+    """Rows a request decodes a step: num_speculative_tokens + 1 with
+    speculative decoding, else 1."""
+    spec = vllm_config.speculative_config
+    return 1 if spec is None else spec.num_speculative_tokens + 1
 
 
 def serves_wide(vllm_config) -> bool:
@@ -84,12 +96,15 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     if not serves_wide(vllm_config):
         return None
     reasons = unsupported(vllm_config)
-    widths = decode_widths(vllm_config)
+    q = verify_rows(vllm_config)
+    widths = decode_widths(vllm_config, q)
     tp = vllm_config.parallel_config.tensor_parallel_size
     if not widths and tp in SERVED_TPS:
         reasons.append(
             f"no CUDA graph capture size in {L.MIN_TOKENS}-{L.shard(tp).MAX_TOKENS} "
-            f"at TP{tp}: the wide kernels serve FULL decode graphs of those widths"
+            f"at TP{tp}"
+            + (f" divisible by {q}" if q > 1 else "")
+            + ": the wide kernels serve FULL decode graphs of those widths"
         )
     if reasons:
         raise ValueError(
@@ -102,7 +117,7 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
             "use FULL decode graphs",
             NAME,
         )
-    return DecodeConfig(widths=widths)
+    return DecodeConfig(widths=widths, q=q)
 
 
 def unsupported(vllm_config) -> list[str]:
@@ -123,8 +138,10 @@ def unsupported(vllm_config) -> list[str]:
         vllm_config.parallel_config,
         vllm_config.cache_config,
     )
-    oc = vllm_config.offload_config
+    spec, oc = vllm_config.speculative_config, vllm_config.offload_config
     tps = " or ".join(f"TP{tp}" for tp in SERVED_TPS)
+    tp = pc.tensor_parallel_size
+    cap = L.shard(tp).MAX_TOKENS if tp in L.TPS else L.MAX_TOKENS
     checks = (
         (
             pc.tensor_parallel_size not in SERVED_TPS,
@@ -156,8 +173,29 @@ def unsupported(vllm_config) -> list[str]:
             "CPU weight offload",
         ),
         (vllm_config.weight_transfer_config is not None, "weight updates"),
-        # the GDN phase runs plain decode rows, one token a request
-        (vllm_config.speculative_config is not None, "speculative decoding"),
+        # a verify step runs whole uniform requests of num_speculative_tokens + 1
+        # rows; the drafter reads the pre-mixer state the MTP method keeps
+        (
+            spec is not None and spec.method != "mtp",
+            f"speculative decoding method {getattr(spec, 'method', None)!r} (MTP only)",
+        ),
+        (
+            spec is not None and spec.num_speculative_tokens + 1 > cap,
+            f"more than {cap - 1} speculative tokens at TP{tp}",
+        ),
+        (
+            spec is not None and spec.enable_adaptive_verification,
+            "adaptive verification",
+        ),
+        (
+            spec is not None and spec.uses_dynamic_speculative_decoding(),
+            "dynamic speculative decoding",
+        ),
+        # a verify step's GDN layers run vLLM's GDN core on AITER's Triton path
+        (
+            spec is not None and not gdn_aiter_triton_available(),
+            "MTP without AITER's Triton GDN kernels",
+        ),
         # The GDN phase reads and writes one state slot a request in place, the
         # slot `non_spec_state_indices_tensor` names. With GDN prefix caching that
         # is the slot of the request's current block: the GDN builder fills the
@@ -213,6 +251,14 @@ def unsupported(vllm_config) -> list[str]:
     if layers > L.MAX_LAYERS:
         reasons.append(f"{layers} decoder layers (at most {L.MAX_LAYERS})")
     return reasons + platform_reasons(pc.tensor_parallel_size)
+
+
+def gdn_aiter_triton_available() -> bool:
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        GDN_AITER_TRITON_AVAILABLE,
+    )
+
+    return GDN_AITER_TRITON_AVAILABLE
 
 
 def text_shapes(text) -> tuple:

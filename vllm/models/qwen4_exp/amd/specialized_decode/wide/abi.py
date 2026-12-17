@@ -43,7 +43,7 @@ SITE_NAMES = {
     SITE_FOLD: "fold",
 }
 
-LAUNCH_KINDS = ("gdn", "qsa_front", "qsa_back")
+LAUNCH_KINDS = ("gdn", "qsa_front", "qsa_back", "gdn_front", "gdn_back")
 LAUNCH_ROWS = 256  # above any build's rows
 
 
