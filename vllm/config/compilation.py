@@ -958,6 +958,8 @@ class CompilationConfig:
         "vllm::zaya_single_forward_attention",
         "vllm::zaya_single_forward_attend",
         "vllm::zaya_ar_decode_attention",
+        "vllm::zaya_cca_xpu",
+        "vllm::zaya_single_forward_attend_xpu",
         "vllm::linear_attention",
         "vllm::qwen_gdn_attention_core",
         "vllm::qwen_gdn_attention_core_fused_norm_packed",
