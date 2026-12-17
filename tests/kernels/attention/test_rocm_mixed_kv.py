@@ -210,7 +210,7 @@ def test_mixed_attention_matches_reconstructed_cache(
     fused = fused_attention(*args, num_splits=4, block_kv=8, query_tile_tokens=3)
     if head_dim == 128 and torch.cuda.get_device_properties(
         device
-    ).gcnArchName.startswith("gfx1201"):
+    ).gcnArchName.startswith(("gfx1151", "gfx1201")):
         decode_queries = query[[0, 6]].contiguous()
         decode_offsets = torch.arange(3, dtype=torch.int32, device=device)
         lse = torch.empty_like(expected_lse[:2])

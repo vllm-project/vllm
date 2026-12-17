@@ -114,12 +114,17 @@ class RocmMixedKVAttentionBackend(AttentionBackend):
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
         if not current_platform.is_rocm():
             return False
-        from vllm.platforms.rocm import on_gfx1201
+        from vllm.platforms.rocm import on_gfx1151, on_gfx1201
 
-        return on_gfx1201()
+        return on_gfx1151() or on_gfx1201()
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx1151
+
+            if on_gfx1151():
+                return [128]
         return [128, 256]
 
     @staticmethod
