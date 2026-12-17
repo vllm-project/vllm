@@ -4488,7 +4488,9 @@ class rocm_aiter_ops:
         topk_group: int,
         need_renorm: bool,
         routed_scaling_factor: float = 1.0,
+        is_padding: torch.Tensor | None = None,
     ) -> None:
+        """Rows set in the optional boolean `is_padding` get expert id -1."""
         if _flat_sigmoid_bias_topk_is_profitable(
             gating_output,
             correction_bias,
@@ -4508,6 +4510,7 @@ class rocm_aiter_ops:
                 topk_ids,
                 need_renorm,
                 routed_scaling_factor,
+                is_padding,
             )
             return
         # AITER's grouped kernel needs the bias in the gating dtype: promote
@@ -4526,6 +4529,8 @@ class rocm_aiter_ops:
             need_renorm,
             routed_scaling_factor,
         )
+        if is_padding is not None:
+            topk_ids.masked_fill_(is_padding.unsqueeze(1), -1)
 
     @staticmethod
     def grouped_topk(

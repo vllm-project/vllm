@@ -649,6 +649,52 @@ def test_flat_topk_honours_routed_scaling(scale_factor):
 
 
 @pytest.mark.parametrize("path", ["aiter", "flat"])
+@pytest.mark.parametrize("token", [1, 7, 14, 28, 56, 112, 224, 448])
+def test_biased_topk_padding_routes_only_live_rows(path, token):
+    """Padded rows get expert id -1 (the flat kernel also zeroes their weight);
+    live rows are the unmasked call's, which selects the fp32 reference's
+    experts with its renormalized, scaled weights."""
+    gating, bias, weights, ids = _routing_inputs(
+        token, 256, 8, torch.bfloat16, torch.float32, seed=token
+    )
+    # Trailing padding in an unaligned view; a single row is fully padded.
+    padding = torch.zeros(token + 1, dtype=torch.bool, device="cuda")[1:]
+    padding[(3 * token) // 4 :] = True
+    live = ~padding
+
+    def route(is_padding):
+        w, i = torch.empty_like(weights), torch.empty_like(ids)
+        if path == "aiter":
+            rocm_aiter_ops.biased_grouped_topk(
+                gating, bias, w, i, 8, 8, True, 2.827, is_padding
+            )
+        else:
+            sigmoid_bias_flat_topk(gating, bias, w, i, True, 2.827, is_padding)
+        return w, i
+
+    w, i = route(padding)
+    w0, i0 = route(None)
+    torch.accelerator.synchronize()
+
+    assert (i[padding] == -1).all()
+    if path == "flat":
+        assert (w[padding] == 0).all()
+    assert torch.equal(i[live], i0[live])
+    torch.testing.assert_close(w[live], w0[live])
+
+    scores = gating.float().sigmoid()
+    ref_ids = (scores + bias).topk(8, dim=-1).indices
+    ref_weights = scores.gather(1, ref_ids)
+    ref_weights = 2.827 * ref_weights / ref_weights.sum(-1, keepdim=True)
+    i0, order = i0.long().sort(-1)
+    ref_ids, ref_order = ref_ids.sort(-1)
+    assert torch.equal(i0, ref_ids)
+    torch.testing.assert_close(
+        w0.gather(1, order), ref_weights.gather(1, ref_order), atol=1e-6, rtol=1e-6
+    )
+
+
+@pytest.mark.parametrize("path", ["aiter", "flat"])
 @pytest.mark.parametrize("expert", [8, 256])
 @pytest.mark.parametrize("winner", [3, 4])
 def test_biased_topk_keeps_the_fp32_bias_on_bf16_logits(path, expert, winner):
