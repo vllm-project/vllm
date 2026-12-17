@@ -8,7 +8,7 @@ GPU copy plumbing. An ec_both instance reuses encoder outputs it has already
 offloaded to CPU instead of recomputing them.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -21,15 +21,13 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
 )
-from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.ec_transfer.ec_events import ECCacheEvent
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
     from vllm.v1.request import Request
-
-logger = init_logger(__name__)
 
 
 class ECCPUConnector(ECConnectorBase):
@@ -98,15 +96,41 @@ class ECCPUConnector(ECConnectorBase):
         )
 
     # Scheduler-side forwarders.
+    def on_new_request(self, request: "Request") -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.on_new_request(request)
+
     def bind_encoder_cache_query(
         self, query: Callable[["Request", int], int | None]
     ) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.bind_encoder_cache_query(query)
 
+    def set_waiting_lora_blocked(self, is_blocked: Callable[["Request"], bool]) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.set_waiting_lora_blocked(is_blocked)
+
+    def set_waiting_kv_lookup_blocked(self, request: "Request", blocked: bool) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.set_waiting_kv_lookup_blocked(request, blocked)
+
     def has_cache_item(self, identifier: str) -> bool:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.has_cache_item(identifier)
+
+    def get_cache_publication_rows(
+        self, request: "Request", input_id: int
+    ) -> int | None:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_cache_publication_rows(request, input_id)
+
+    def commit_cache_publication(
+        self, request: "Request", input_ids: list[int], start: int, end: int
+    ) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.commit_cache_publication(
+            request, input_ids, start, end
+        )
 
     def ensure_cache_available(
         self,
@@ -133,6 +157,21 @@ class ECCPUConnector(ECConnectorBase):
     def update_state_after_alloc(self, request: "Request", index: int) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_state_after_alloc(request, index)
+
+    def on_encoder_cache_allocated(
+        self, request: "Request", index: int, *, external_load: bool
+    ) -> None:
+        assert self.connector_scheduler is not None
+        if external_load:
+            self.connector_scheduler.reserve_load(request, index)
+
+    def commit_local_encode(self, request: "Request", index: int) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.prepare_local_save(request, index)
+
+    def cancel_pending_load(self, identifier: str) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.cancel_pending_load(identifier)
 
     def build_connector_meta(
         self, scheduler_output: "SchedulerOutput"
@@ -167,7 +206,22 @@ class ECCPUConnector(ECConnectorBase):
             return self.connector_scheduler.has_pending_push_work()
         return False
 
+    def request_shutdown(self) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.request_shutdown()
+
+    def take_events(self) -> Iterable["ECCacheEvent"]:
+        if self.connector_scheduler is not None:
+            return self.connector_scheduler.take_events()
+        return ()
+
     # Shared.
+    def reset(self) -> None:
+        # The scheduler delegate owns the region's bookkeeping; the worker
+        # keeps no residency state of its own.
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.reset()
+
     def shutdown(self) -> None:
         if self.connector_scheduler is not None:
             self.connector_scheduler.shutdown()

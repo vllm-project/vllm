@@ -203,21 +203,6 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
         return self.create_streaming_error_response(e)
 
     @staticmethod
-    def _get_data_parallel_rank(raw_request: Request | None) -> int | None:
-        """Pulls the data parallel rank from a header, if provided."""
-        if raw_request is None:
-            return None
-
-        rank_str = raw_request.headers.get("X-data-parallel-rank")
-        if rank_str is None:
-            return None
-
-        try:
-            return int(rank_str)
-        except ValueError:
-            return None
-
-    @staticmethod
     def _get_session_id_from_headers(raw_request: Request | None) -> str | None:
         if raw_request is None:
             return None
