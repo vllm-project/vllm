@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -118,13 +119,19 @@ class LoRAModel:
     def _validate_lora_modules(
         cls,
         module_names: Iterable[str],
-        expected_lora_modules: set[str],
+        expected_lora_modules: set[str] | None,
         peft_helper: PEFTHelper,
         weights_mapper: WeightsMapper | None,
         skip_prefixes: list[str] | None,
         unsupported_lora_modules: set[str] | None,
+        moe_ep_spec: MoEEPLoadSpec | None,
     ) -> None:
         unexpected_modules: list[str] = []
+        # Check both factors before EP drops remote keys. An absent projection
+        # is valid, but a targeted projection must cover every expert in its layer.
+        coverage: dict[tuple[str, str], tuple[set[str], set[str]]] = defaultdict(
+            lambda: (set(), set())
+        )
         for lora_module in module_names:
             if is_base_embedding_weights(lora_module):
                 continue
@@ -135,15 +142,29 @@ class LoRAModel:
             # Skip modules based on model-defined prefixes
             if skip_prefixes and cls._should_skip_module(lora_module, skip_prefixes):
                 continue
-            module_name, _ = parse_fine_tuned_lora_name(lora_module, weights_mapper)
+            module_name, is_lora_a = parse_fine_tuned_lora_name(
+                lora_module, weights_mapper
+            )
             base_name = module_name.rsplit(".", 1)[-1]
             # Case for expert lora weights
             if ".experts" in module_name:
                 expert_idx = module_name.find(".experts")
                 expert_suffix = module_name[expert_idx + 1 :]
-                if expert_suffix not in expected_lora_modules:
+                if (
+                    expected_lora_modules is not None
+                    and expert_suffix not in expected_lora_modules
+                ):
                     unexpected_modules.append(module_name)
+                    continue
+                # Only numbered 2D experts, not fused or shared-outer weights.
+                parts = expert_suffix.split(".", 2)
+                if len(parts) == 3 and parts[1].isdigit():
+                    _, expert, projection = parts
+                    a, b = coverage[module_name[:expert_idx], projection]
+                    (a if is_lora_a else b).add(expert)
 
+            elif expected_lora_modules is None:
+                continue
             elif base_name not in expected_lora_modules and base_name not in (
                 peft_helper.modules_to_save or ()
             ):
@@ -159,6 +180,23 @@ class LoRAModel:
                 f" but received {unexpected_modules}."
                 f" Please verify that the loaded LoRA module is correct"
             )
+
+        if not coverage:
+            return
+        if moe_ep_spec is not None:
+            expected_experts = {str(i) for i in range(moe_ep_spec.global_num_experts)}
+        else:
+            expected_experts = set()
+            for name in expected_lora_modules or ():
+                parts = name.split(".", 2)
+                if len(parts) == 3 and parts[0] == "experts" and parts[1].isdigit():
+                    expected_experts.add(parts[1])
+        for (layer, projection), (a, b) in coverage.items():
+            if a != expected_experts or b != expected_experts:
+                raise ValueError(
+                    f"Incomplete 2D MoE LoRA for {layer}.experts.{projection}: "
+                    f"{len(a & b)} of {len(expected_experts)} experts have A/B pairs."
+                )
 
     @classmethod
     def from_lora_tensors(
@@ -177,7 +215,7 @@ class LoRAModel:
         moe_ep_spec: MoEEPLoadSpec | None = None,
     ) -> "LoRAModel":
         """Create a LoRAModel from a dictionary of tensors."""
-        if expected_lora_modules is not None:
+        if expected_lora_modules is not None or moe_ep_spec is not None:
             cls._validate_lora_modules(
                 tensors,
                 expected_lora_modules,
@@ -185,6 +223,7 @@ class LoRAModel:
                 weights_mapper,
                 skip_prefixes,
                 unsupported_lora_modules,
+                moe_ep_spec,
             )
         pin_memory = str(device) == "cpu" and PIN_MEMORY
 
@@ -323,6 +362,7 @@ class LoRAModel:
                     weights_mapper,
                     skip_prefixes,
                     unsupported_lora_modules,
+                    moe_ep_spec,
                 )
                 for module in f.keys():  # noqa
                     if moe_ep_spec is not None and _is_remote_expert_key(
@@ -344,6 +384,7 @@ class LoRAModel:
                 weights_mapper,
                 skip_prefixes,
                 unsupported_lora_modules,
+                moe_ep_spec,
             )
             if moe_ep_spec is not None:
                 # `.bin`/`.pt` adapters can't be lazy-loaded, but pruning

@@ -9,6 +9,8 @@ import torch
 from safetensors.torch import save_file
 from transformers import GptOssConfig, Qwen3MoeConfig
 
+from tests.models.utils import check_logprobs_close
+from vllm import SamplingParams
 from vllm.lora.lora_model import LoRAModel, MoEEPLoadSpec
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
@@ -233,9 +235,68 @@ def test_tensor_adapter_matches_checkpoint(tmp_path, ep_rank):
         assert weights.scaling == disk.loras[name].scaling
 
 
-def _write_expert_adapter(
-    path: Path, config: Qwen3MoeConfig | GptOssConfig, expert_rank: int
-) -> LoRARequest:
+@pytest.mark.parametrize("source", ["memory", "safetensors", "bin"])
+@pytest.mark.parametrize("ep_rank", [None, 0, 1])
+def test_reject_partial_expert_projection_before_slicing(tmp_path, source, ep_rank):
+    """Only the second EP rank has down_proj, so both ranks must reject it."""
+    prefix = "base_model.model.model.layers.0.mlp.experts"
+    projections = ("gate_proj", "up_proj", "down_proj")
+    expected = {f"experts.{e}.{proj}" for e in range(4) for proj in projections}
+    tensors = {
+        f"{prefix}.{e}.{proj}.lora_{side}.weight": torch.ones(4, 4)
+        for e in range(4)
+        for proj in projections
+        if proj != "down_proj" or e >= 2
+        for side in ("A", "B")
+    }
+    kwargs = dict(
+        peft_helper=PEFTHelper(r=4, lora_alpha=8, target_modules=list(projections)),
+        device="cpu",
+        moe_ep_spec=None if ep_rank is None else MoEEPLoadSpec(ep_rank, 2, 4),
+    )
+    if source == "safetensors":
+        save_file(tensors, tmp_path / "adapter_model.safetensors")
+    elif source == "bin":
+        torch.save(tensors, tmp_path / "adapter_model.bin")
+    with pytest.raises(ValueError, match=r"layers\.0\.mlp\.experts.*down_proj.*2 of 4"):
+        if source == "memory":
+            LoRAModel.from_lora_tensors(
+                1, tensors, expected_lora_modules=expected, **kwargs
+            )
+        else:
+            LoRAModel.from_local_checkpoint(str(tmp_path), expected, **kwargs)
+
+
+@pytest.mark.parametrize("ep_rank", [0, 1])
+def test_expert_projection_coverage_is_per_layer(ep_rank):
+    """Layers may target different projections, but each needs complete A/B pairs."""
+    tensors = {
+        f"model.layers.{layer}.mlp.experts.{e}.{proj}.lora_{side}.weight": torch.ones(
+            4, 4
+        )
+        for layer, proj in enumerate(("down_proj", "up_proj"))
+        for e in range(4)
+        for side in ("A", "B")
+    }
+    kwargs = dict(
+        peft_helper=PEFTHelper(
+            r=4, lora_alpha=8, target_modules=["down_proj", "up_proj"]
+        ),
+        device="cpu",
+        moe_ep_spec=MoEEPLoadSpec(ep_rank, 2, 4),
+    )
+    model = LoRAModel.from_lora_tensors(1, tensors, **kwargs)
+    assert set(model.loras) == {
+        f"model.layers.{layer}.mlp.experts.{e}.{proj}"
+        for layer, proj in enumerate(("down_proj", "up_proj"))
+        for e in range(ep_rank * 2, ep_rank * 2 + 2)
+    }
+    del tensors["model.layers.1.mlp.experts.0.up_proj.lora_B.weight"]
+    with pytest.raises(ValueError, match=r"layers\.1\.mlp\.experts.*up_proj.*3 of 4"):
+        LoRAModel.from_lora_tensors(2, tensors, **kwargs)
+
+
+def _expert_lora_weights(config: Qwen3MoeConfig | GptOssConfig, expert_rank: int):
     prefix = "base_model.model.model.layers.0.mlp.experts"
     hidden = config.hidden_size
     is_3d = isinstance(config, GptOssConfig)
@@ -262,6 +323,14 @@ def _write_expert_adapter(
     for module, input_dim, output_dim in projections:
         weights[f"{module}.lora_A.weight"] = torch.ones(rank_dim, input_dim)
         weights[f"{module}.lora_B.weight"] = torch.ones(output_dim, rank_dim)
+    return weights
+
+
+def _write_expert_adapter(
+    path: Path, config: Qwen3MoeConfig | GptOssConfig, expert_rank: int
+) -> LoRARequest:
+    is_3d = isinstance(config, GptOssConfig)
+    weights = _expert_lora_weights(config, expert_rank)
     path.mkdir()
     save_file(weights, path / "adapter_model.safetensors")
     # Both adapters declare the same global rank. Only the expert tensors differ.
@@ -271,8 +340,7 @@ def _write_expert_adapter(
     return LoRARequest(path.name, expert_rank, str(path), is_3d_lora_weight=is_3d)
 
 
-@pytest.mark.parametrize("is_3d", [False, True], ids=["qwen3moe-2d", "gptoss-3d"])
-def test_expert_lora_slot_rank_admission(tmp_path, vllm_runner, is_3d):
+def _tiny_moe_config(is_3d: bool):
     common = dict(
         num_hidden_layers=1,
         vocab_size=256,
@@ -294,6 +362,12 @@ def test_expert_lora_slot_rank_admission(tmp_path, vllm_runner, is_3d):
             moe_intermediate_size=128,
             **common,
         )
+    return config
+
+
+@pytest.mark.parametrize("is_3d", [False, True], ids=["qwen3moe-2d", "gptoss-3d"])
+def test_expert_lora_slot_rank_admission(tmp_path, vllm_runner, is_3d):
+    config = _tiny_moe_config(is_3d)
     model_dir = tmp_path / "model"
     config.save_pretrained(model_dir)
     valid = _write_expert_adapter(tmp_path / "valid", config, 4)
@@ -320,3 +394,78 @@ def test_expert_lora_slot_rank_admission(tmp_path, vllm_runner, is_3d):
         assert oversized.lora_int_id not in engine.list_loras()
         assert engine.add_lora(valid)
         assert set(engine.list_loras()) == {valid.lora_int_id}
+
+
+def test_partial_expert_projections_reuse_slot(tmp_path, vllm_runner):
+    """An omitted projection must act like explicit zeros after slot reuse."""
+    from transformers import Qwen3MoeForCausalLM
+
+    config = _tiny_moe_config(is_3d=False)
+    model_dir = tmp_path / "model"
+    rank = 8
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(0)
+        Qwen3MoeForCausalLM(config).save_pretrained(model_dir)
+        weights = _expert_lora_weights(config, rank)
+        for tensor in weights.values():
+            tensor.normal_(std=0.1)
+
+    def adapter(name, adapter_id, tensors):
+        path = tmp_path / name
+        path.mkdir()
+        save_file(tensors, path / "adapter_model.safetensors")
+        targets = sorted({key.split(".")[-3] for key in tensors})
+        (path / "adapter_config.json").write_text(
+            json.dumps({"r": rank, "lora_alpha": rank, "target_modules": targets})
+        )
+        return LoRARequest(name, adapter_id, str(path), is_3d_lora_weight=False)
+
+    down = {k: v for k, v in weights.items() if ".down_proj." in k}
+    gate_up = {k: v for k, v in weights.items() if k not in down}
+    params = SamplingParams(
+        temperature=0, max_tokens=2, ignore_eos=True, detokenize=False, logprobs=8
+    )
+    with vllm_runner(
+        str(model_dir),
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+        max_model_len=64,
+        max_num_seqs=1,
+        dtype="bfloat16",
+        enable_lora=True,
+        max_loras=1,
+        max_lora_rank=rank,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        gpu_memory_utilization=0.3,
+    ) as runner:
+
+        def generate(request=None):
+            outputs = runner.generate_w_logprobs(
+                [[1, 12, 27, 33, 46, 50, 89, 77]], params, lora_request=request
+            )
+            assert len(outputs[0][0]) == 2
+            return outputs
+
+        base = generate()
+        full = generate(adapter("full", 1, weights))
+        # Each partial adapter must clear a nonzero projection from its predecessor.
+        down_out = generate(adapter("down", 2, down))
+        gate_up_out = generate(adapter("gate_up", 3, gate_up))
+        for i, (name, partial, actual) in enumerate(
+            [("down", down, down_out), ("gate_up", gate_up, gate_up_out)], start=4
+        ):
+            padded = {
+                k: v if k in partial else torch.zeros_like(v)
+                for k, v in weights.items()
+            }
+            reference = generate(adapter(f"{name}_padded", i, padded))
+            assert actual[0][2] != base[0][2]
+            assert actual[0][2] != full[0][2]
+            check_logprobs_close(
+                outputs_0_lst=reference,
+                outputs_1_lst=actual,
+                name_0=f"{name}_padded",
+                name_1=name,
+                always_check_logprobs=True,
+            )
