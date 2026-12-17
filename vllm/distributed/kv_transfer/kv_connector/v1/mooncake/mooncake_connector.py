@@ -99,6 +99,7 @@ from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
+    KVCacheViews,
     MambaSpec,
     MLAAttentionSpec,
 )
@@ -1483,6 +1484,7 @@ class MooncakeLayerwiseRequestHandler:
     ) -> None:
         """Register D-ready and release the listener worker immediately."""
         worker = self._worker
+        groups = worker.kv_cache_config.transfer_groups
         local_ratios = worker._physical_blocks_per_logical_kv_block
         if (
             meta.logical_block_size != worker.logical_block_size
@@ -1490,7 +1492,7 @@ class MooncakeLayerwiseRequestHandler:
             or any(
                 ratio and local_ratios[index] != ratio
                 for index, ratio in enumerate(meta.physical_blocks_per_group)
-                if index in worker._resolved_kernel_splits
+                if groups[index].kv_cache_specs
             )
         ):
             raise ValueError(
@@ -1782,7 +1784,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         extra_config = kv_transfer_config.kv_connector_extra_config
         return extra_config.get("mooncake_protocol", "rdma") == "rdma"
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: KVCacheViews):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 
@@ -2620,9 +2622,6 @@ class MooncakeConnectorWorker:
         self._physical_blocks_per_logical_kv_block = [1] * len(
             kv_cache_config.transfer_groups
         )
-        # Groups whose split this worker could actually observe. A PP stage
-        # holds no layers of the other groups and cannot compare their split.
-        self._resolved_kernel_splits: set[int] = set()
 
         self.attn_backends = get_current_attn_backends(vllm_config)
         logger.debug(
@@ -3574,48 +3573,25 @@ class MooncakeConnectorWorker:
             for base_addr, length in zip(base_addrs, lengths, strict=True)
         ]
 
-    def _resolve_physical_blocks_per_group(
-        self, kv_caches: dict[str, torch.Tensor]
-    ) -> tuple[list[int], list[int], set[int]]:
-        """Read each group's logical-to-kernel block split off the caches.
+    def _resolve_physical_blocks_per_group(self, kv_caches: KVCacheViews) -> list[int]:
+        """Resolve each transfer group's logical-to-kernel block split.
 
-        `allocate_kv_cache` already encodes the split in `cache.shape[0]`, so
-        the connector consumes that result instead of re-deriving the backend's
-        kernel block size.
+        Core selects a kernel block size per cache group and allocates the views
+        with it, so the split is `group.block_size // kernel_block_sizes[gid]`.
         """
         config = self.kv_cache_config
-        groups = config.transfer_groups
-        group_num_blocks = [
-            config.pool_num_blocks(int(group.host_resident)) for group in groups
-        ]
-        ratios = [1] * len(groups)
-        seen: set[int] = set()
-        for layer_name, cache in kv_caches.items():
-            group_index = config.transfer_group_index_by_layer.get(layer_name)
-            if (
-                group_index is None
-                or layer_name not in self._layer_specs
-                or cache.ndim <= 1
-            ):
-                continue
-            blocks = group_num_blocks[group_index]
-            if blocks <= 0:
-                # A pool without allocated blocks cannot report a split.
-                continue
-            assert cache.shape[0] % blocks == 0, (
-                f"{layer_name}: {cache.shape[0]} kernel blocks is not a "
-                f"multiple of the group's {blocks} logical blocks."
+        kernel_sizes = kv_caches.kernel_block_sizes
+        ratios: list[int] = []
+        for group_id, group in zip(
+            config.transfer_group_ids, config.transfer_groups, strict=True
+        ):
+            kernel_size = kernel_sizes[group_id]
+            assert group.block_size % kernel_size == 0, (
+                f"Kernel block size {kernel_size} does not divide the block "
+                f"size {group.block_size} of KV cache group {group_id}."
             )
-            ratio = cache.shape[0] // blocks
-            if group_index in seen:
-                assert ratios[group_index] == ratio, (
-                    f"KV cache group {group_index} reports conflicting kernel "
-                    f"block splits {ratios[group_index]} and {ratio}."
-                )
-            else:
-                ratios[group_index] = ratio
-                seen.add(group_index)
-        for group, ratio in zip(groups, ratios, strict=True):
+            ratios.append(group.block_size // kernel_size)
+        for group, ratio in zip(config.transfer_groups, ratios, strict=True):
             if ratio > 1 and any(
                 isinstance(spec, AttentionSpec) and spec.tokens_per_state > 1
                 for spec in group.kv_cache_specs.values()
@@ -3623,9 +3599,9 @@ class MooncakeConnectorWorker:
                 raise NotImplementedError(
                     "Compressed KV caches cannot be split into kernel blocks."
                 )
-        return group_num_blocks, ratios, seen
+        return ratios
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: KVCacheViews):
         """Register the KV Cache data in mooncake."""
         if self._layerwise and self._kv_layout_id:
             raise RuntimeError(
@@ -3654,11 +3630,12 @@ class MooncakeConnectorWorker:
         packed_storage_to_region: dict[int, int] = {}
         packed_view_to_region: dict[tuple[int, int, int, str], int] = {}
         collapsed_views = 0
-        group_num_blocks, ratios, resolved = self._resolve_physical_blocks_per_group(
-            kv_caches
-        )
+        group_num_blocks = [
+            self.kv_cache_config.pool_num_blocks(int(group.host_resident))
+            for group in self.kv_cache_config.transfer_groups
+        ]
+        ratios = self._resolve_physical_blocks_per_group(kv_caches)
         self._physical_blocks_per_logical_kv_block = ratios
-        self._resolved_kernel_splits = resolved
         skip_host = self.kv_cache_config.hisparse_shared_host_pool and (
             self.tp_rank != get_hisparse_host_leader_rank(self.vllm_config)
         )
@@ -4748,8 +4725,12 @@ class MooncakeConnectorWorker:
         # 0 marks a group this PP stage holds no layers of; the receiver
         # compares only the groups both sides can see.
         return [
-            ratio if index in self._resolved_kernel_splits else 0
-            for index, ratio in enumerate(self._physical_blocks_per_logical_kv_block)
+            ratio if group.kv_cache_specs else 0
+            for group, ratio in zip(
+                self.kv_cache_config.transfer_groups,
+                self._physical_blocks_per_logical_kv_block,
+                strict=True,
+            )
         ]
 
     def _build_xfer_metadata(

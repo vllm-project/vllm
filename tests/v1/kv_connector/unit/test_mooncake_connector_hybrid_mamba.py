@@ -55,6 +55,7 @@ from .utils import (
     create_request,
     create_scheduler,
     create_vllm_config,
+    kv_cache_views,
     maybe_update_block_size,
     set_mtp_config,
 )
@@ -366,10 +367,13 @@ def test_register_kv_caches_emits_fa_and_gdn_regions(monkeypatch):
         gdn_cache = gdn_raw[:, : gdn_spec.page_size_bytes]
 
         worker.register_kv_caches(
-            {
-                "model.layers.0.self_attn": fa_cache,
-                "model.layers.1.linear_attn": gdn_cache,
-            }
+            kv_cache_views(
+                worker.kv_cache_config,
+                {
+                    "model.layers.0.self_attn": fa_cache,
+                    "model.layers.1.linear_attn": gdn_cache,
+                },
+            )
         )
 
         assert worker.transfer_topo.is_mamba is True
@@ -421,7 +425,16 @@ def test_register_kv_caches_scales_attention_len_to_kernel_block(monkeypatch):
             dtype=torch.uint8,
         )
 
-        worker.register_kv_caches({"model.layers.0.self_attn": fa_cache})
+        worker.register_kv_caches(
+            kv_cache_views(
+                worker.kv_cache_config,
+                {"model.layers.0.self_attn": fa_cache},
+                (
+                    fa_spec.block_size // factor,
+                    kv_cache_config.kv_cache_groups[1].block_size,
+                ),
+            )
+        )
 
         assert worker._physical_blocks_per_logical_kv_block == [factor, 1]
         assert worker.block_len_per_layer == [physical_page_bytes]
@@ -470,7 +483,16 @@ async def test_build_transfer_params_uses_non_overlapping_physical_pages(block_o
         physical_page_bytes,
         dtype=torch.uint8,
     )
-    worker.register_kv_caches({"model.layers.0.self_attn": fa_cache})
+    worker.register_kv_caches(
+        kv_cache_views(
+            worker.kv_cache_config,
+            {"model.layers.0.self_attn": fa_cache},
+            (
+                fa_spec.block_size // ratio,
+                kv_cache_config.kv_cache_groups[1].block_size,
+            ),
+        )
+    )
 
     local_regions = worker._get_transfer_regions(
         worker.kv_caches_base_addr,
@@ -624,10 +646,13 @@ def test_register_kv_caches_deduplicates_shared_backing_memory(monkeypatch):
             worker.transfer_backend, "register_regions", return_value=None
         ) as register_regions:
             worker.register_kv_caches(
-                {
-                    "model.layers.0.self_attn": fa_cache,
-                    "model.layers.1.linear_attn": gdn_cache,
-                }
+                kv_cache_views(
+                    worker.kv_cache_config,
+                    {
+                        "model.layers.0.self_attn": fa_cache,
+                        "model.layers.1.linear_attn": gdn_cache,
+                    },
+                )
             )
 
         assert worker.kv_caches_base_addr == [

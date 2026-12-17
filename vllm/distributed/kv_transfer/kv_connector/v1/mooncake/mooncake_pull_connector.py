@@ -1106,12 +1106,13 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         self, meta: MooncakeXferMetadata
     ) -> tuple[str | None, list[TransferRegion], list[TransferRegion]]:
         """Prepare this peer's regions and say why they cannot describe a read."""
+        groups = self.kv_cache_config.transfer_groups
         local_ratios = self._physical_blocks_per_logical_kv_block
         remote_ratios = meta.physical_blocks_per_group
         if len(remote_ratios) != len(local_ratios) or any(
             ratio and local_ratios[index] != ratio
             for index, ratio in enumerate(remote_ratios)
-            if index in self._resolved_kernel_splits
+            if groups[index].kv_cache_specs
         ):
             return (
                 (

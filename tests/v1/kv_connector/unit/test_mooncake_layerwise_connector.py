@@ -48,7 +48,12 @@ from .test_mooncake_connector import (
     _remote_prefill_request,
     patch_worker_dependencies,
 )
-from .utils import create_model_runner_output, create_request, create_scheduler
+from .utils import (
+    create_model_runner_output,
+    create_request,
+    create_scheduler,
+    kv_cache_views,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -125,10 +130,15 @@ def _layerwise_copy_worker(
         try:
             if register:
                 worker.register_kv_caches(
-                    {
-                        name: torch.zeros((64, spec.page_size_bytes), dtype=torch.uint8)
-                        for name in names
-                    }
+                    kv_cache_views(
+                        worker.kv_cache_config,
+                        {
+                            name: torch.zeros(
+                                (64, spec.page_size_bytes), dtype=torch.uint8
+                            )
+                            for name in names
+                        },
+                    )
                 )
             assert isinstance(
                 worker.transfer_backend, mooncake_connector.TransferEngineBackend
@@ -505,7 +515,9 @@ async def test_layerwise_ready_at_bootstrap_publication_copies_registered_cache(
             return httpx.Response(200, request=httpx.Request("POST", url))
 
         with patch.object(_BootstrapClientStub, "post", side_effect=publish):
-            worker.register_kv_caches({name: source})
+            worker.register_kv_caches(
+                kv_cache_views(worker.kv_cache_config, {name: source})
+            )
         count = worker.logical_block_size
         metadata = MooncakeConnectorMetadata()
         metadata.requests = (

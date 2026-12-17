@@ -81,6 +81,7 @@ from .utils import (
     create_request,
     create_scheduler,
     create_vllm_config,
+    kv_cache_views,
     maybe_update_block_size,
 )
 
@@ -1676,13 +1677,19 @@ def test_mooncake_compressed_kernel_split(ratio, raises):
             spec.page_size_bytes // ratio,
             dtype=torch.uint8,
         )
-        worker.register_kv_caches({"summary": cache})
+        worker.register_kv_caches(
+            kv_cache_views(
+                kv_cache_config,
+                {"summary": cache},
+                (spec.block_size // ratio,),
+            )
+        )
         assert worker._physical_blocks_per_logical_kv_block == [ratio]
         worker.shutdown()
 
 
 def test_register_kv_caches_resolves_kernel_split_per_group():
-    """Each group's split comes off the cache shape the allocator produced."""
+    """Each group's split comes off the kernel block size core selected."""
     from vllm.v1.worker.utils import allocate_kv_cache
 
     kv_cache_config = _make_two_attention_group_kv_cache_config()
@@ -1801,7 +1808,9 @@ def test_request_pcp_replica_reports_completion_without_pending_sends():
             spec = kv_cache_config.kv_cache_groups[0].kv_cache_specs[name]
             raw = torch.zeros(2 * spec.page_size_bytes, dtype=torch.int8)
             (cache,) = dense_kv_cache_views(raw, spec, 2, 1, KVCacheLayout.LBHNC)
-            worker.register_kv_caches({name: cache})
+            worker.register_kv_caches(
+                kv_cache_views(worker.kv_cache_config, {name: cache})
+            )
             assert worker.registered_layer_names == [name]
             assert worker.side_channel_port == 0
             for blocks, finished in (([], None), ([[1]], {"p-req"})):
@@ -2922,7 +2931,7 @@ def test_register_kv_caches(layout: KVCacheLayout, separate_kv_head_groups: bool
         raw = torch.zeros(2 * 2 * spec.page_size_bytes, dtype=torch.int8)
         tensor1, tensor2 = dense_kv_cache_views(raw, spec, 2, 2, layout)
         kv_caches = dict(zip(layer_names, (tensor1, tensor2)))
-        worker.register_kv_caches(kv_caches)
+        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, kv_caches))
 
         reg.assert_called_once()
         registered_ptrs, registered_lens = reg.call_args[0]
@@ -2999,7 +3008,11 @@ def test_register_noncontiguous_packed_allows_matching_pp():
         raw = torch.zeros(2 * 2 * spec.page_size_bytes, dtype=torch.int8)
         tensor1, tensor2 = dense_kv_cache_views(raw, spec, 2, 2, KVCacheLayout.BHLNC)
         assert not tensor1[0].is_contiguous()
-        worker.register_kv_caches(dict(zip(layer_names, (tensor1, tensor2))))
+        worker.register_kv_caches(
+            kv_cache_views(
+                worker.kv_cache_config, dict(zip(layer_names, (tensor1, tensor2)))
+            )
+        )
         assert worker.kv_caches_base_addr == [raw.data_ptr()]
         assert worker.region_row_offsets == [0]
 
@@ -3016,7 +3029,7 @@ def test_register_kv_caches_supports_mixed_mla_and_eagle_shapes():
             "model.layers.0.mla_attn": mla_cache,
             "model.layers.1.eagle_attn": eagle_cache,
         }
-        worker.register_kv_caches(kv_caches)
+        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, kv_caches))
 
     reg.assert_called_once()
     registered_ptrs, registered_lens = reg.call_args[0]
@@ -3097,9 +3110,11 @@ def test_register_kv_caches_shared_mla_storage(
         )
         if transfer_mode == "layerwise" and num_groups == 1:
             with pytest.raises(ValueError, match="aliased cache writers"):
-                worker.register_kv_caches(caches)
+                worker.register_kv_caches(
+                    kv_cache_views(worker.kv_cache_config, caches)
+                )
             return
-        worker.register_kv_caches(caches)
+        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, caches))
 
     reg.assert_called_once()
     registered_ptrs, registered_lens = reg.call_args[0]
@@ -3521,7 +3536,7 @@ def test_prepare_transfer_regions_reuses_success_and_error():
     # The first register built a producer. Its thread patch is already gone,
     # so stay on the consumer path and return before the sender thread starts.
     with patch.object(FakeMooncakeWrapper, "batch_register_memory", return_value=0):
-        worker.register_kv_caches(kv_caches)
+        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, kv_caches))
     assert worker._prepared_transfer_regions == {}
     worker._prepare_transfer_regions(meta)
     assert calls == 6
@@ -3921,7 +3936,7 @@ def _register_sliced_packed_mla(
         worker,
         _,
     ):
-        worker.register_kv_caches(kv_caches)
+        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, kv_caches))
     regions = worker._get_transfer_regions(
         worker.kv_caches_base_addr,
         worker.block_len_per_layer,
@@ -3958,10 +3973,13 @@ def test_sliced_packed_mla_registers_each_layer_view():
     ) as (worker, reg):
         backing = torch.zeros((4, page * len(layer_idxs)), dtype=torch.uint8)
         worker.register_kv_caches(
-            {
-                _layer_name(idx): backing[:, i * page : (i + 1) * page]
-                for i, idx in enumerate(layer_idxs)
-            }
+            kv_cache_views(
+                worker.kv_cache_config,
+                {
+                    _layer_name(idx): backing[:, i * page : (i + 1) * page]
+                    for i, idx in enumerate(layer_idxs)
+                },
+            )
         )
     reg.assert_called_once()
     assert reg.call_args[0][0] == [backing.data_ptr()]
@@ -4248,7 +4266,11 @@ def test_sleep_unregisters_and_restores_kv_caches():
             worker._layer_specs[layer_name] = spec
         raw = torch.zeros(2 * 2 * spec.page_size_bytes, dtype=torch.int8)
         views = dense_kv_cache_views(raw, spec, 2, 2, KVCacheLayout.LBHNC)
-        worker.register_kv_caches(dict(zip(layer_names, views)))
+        worker.register_kv_caches(
+            kv_cache_views(
+                worker.kv_cache_config, dict(zip(layer_names, views))
+            )
+        )
         reg.reset_mock()
         with patch.object(
             FakeMooncakeWrapper, "batch_unregister_memory", return_value=0
