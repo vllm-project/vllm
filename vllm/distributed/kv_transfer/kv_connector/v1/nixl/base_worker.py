@@ -2699,8 +2699,8 @@ class NixlBaseConnectorWorker:
         """Return NIXL transfer telemetry, or None when it is unavailable.
 
         Telemetry is optional. Some NIXL builds are compiled without it and
-        raise from ``get_xfer_telemetry`` even though the agent was created
-        with ``capture_telemetry=True`` -- NIXL logs "telemetry is disabled;
+        raise from `get_xfer_telemetry` even though the agent was created
+        with `capture_telemetry=True` -- NIXL logs "telemetry is disabled;
         ignoring telemetry requested through agent config" and carries on.
 
         A metrics failure must never fail a transfer that NIXL already

@@ -2710,8 +2710,8 @@ def test_hisparse_dram_rank0_only_dram_only_read_completes(recv_worker):
 def test_telemetry_exception_does_not_fail_completed_transfer(recv_worker):
     """A DONE transfer must survive a NIXL build whose telemetry raises.
 
-    ``get_xfer_telemetry`` is called inside the ``DONE`` branch, so without a
-    guard the enclosing ``except Exception`` reclassifies a transfer that NIXL
+    `get_xfer_telemetry` is called inside the `DONE` branch, so without a
+    guard the enclosing `except Exception` reclassifies a transfer that NIXL
     already completed as a failure.
     """
     worker = recv_worker
