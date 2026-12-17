@@ -1997,7 +1997,8 @@ mod tests {
     /// Generated tokens without their requested logprobs are an engine
     /// failure, echoed or not.
     #[tokio::test]
-    async fn collect_completion_rejects_echoed_generated_tokens_without_logprobs() {        let stream = stream::iter(vec![
+    async fn collect_completion_rejects_echoed_generated_tokens_without_logprobs() {
+        let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![b'H'.into(), b'i'.into()].into(),
                 prompt_cache_usage: Default::default(),
