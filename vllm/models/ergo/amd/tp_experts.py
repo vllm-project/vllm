@@ -429,9 +429,10 @@ class HsplitExperts:
         )  # fmt: skip
 
     def _stage1_mxfp8(self, x, topk_ids, ones) -> tuple[torch.Tensor, torch.Tensor]:
-        """The MXFP8 chain's stage-1 rows of this rank's slice as codes and
-        e8m0 (`_quant`'s layout): route `tp_stage1` where it serves the call,
-        else AITER's stage 1 + quant."""
+        """A copy-engine chunk's MXFP8 stage-1 rows of this rank's slice as
+        codes and e8m0 (`_quant`'s layout): route `tp_stage1` where it serves
+        the call, else AITER's stage 1 + quant. Steps on the RCCL path keep
+        AITER's: there the route's per-call cost outweighs its GEMM."""
         w1, w1_scale = self.routed.w13_weight, self.experts.quant_config.w1_scale
         rows, top_k = topk_ids.shape
         if self.mxfp8_stage1 and covered(
@@ -468,7 +469,8 @@ class HsplitExperts:
             (codes, sh_codes), (scales, sh_scales) = (
                 self._gather_rows(a, b)
                 for a, b in zip(
-                    self._stage1_mxfp8(x, topk_ids, ones), self._quant(shared_act)
+                    self._quant(self._stage1(x, topk_ids, ones)),
+                    self._quant(shared_act),
                 )
             )
             act, act_scale, block_m = codes, scales, MXFP8_BLOCK_M

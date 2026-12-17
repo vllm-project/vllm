@@ -180,12 +180,11 @@ def _check_layer(tp: int, rank: int, device, routes: tuple[str, ...] = ()) -> No
     # the copy engines serve the CE_MIN_TOKENS rows (MXFP8 activations)
     assert moe.mxfp8_activations and moe.ce_gathers is not None
     exchanges = moe.ce_gathers[0].exchanges
-    # with a route on, the rows that reach it only: stage 1 those of an MXFP8
-    # intermediate, stage 2 the copy-engine steps. Each route's calls are
-    # counted: stage 1 decides the reference per step and must serve at least
-    # one, stage 2 must serve every copy-engine chunk.
-    rows = [s for s in ROWS if not tp_stage1 or s * L.TOPK >= MXFP8_MIN_ROUTES]
-    rows = [s for s in rows if not tp_stage2 or s >= CE_MIN_TOKENS]
+    # with a route on, the steps that reach it only: both routes serve
+    # copy-engine steps, the RCCL steps keep AITER's stages. Each route's calls
+    # are counted: stage 1 decides the reference per step and must serve at
+    # least one, stage 2 must serve every copy-engine chunk.
+    rows = [s for s in ROWS if not routes or s >= CE_MIN_TOKENS]
     entries = (tp_experts.relu2_tp_stage1_mxfp8, tp_experts.relu2_tp_stage2_mxfp8)
     calls: tuple[list, list] = ([], [])
     tp_experts.relu2_tp_stage1_mxfp8 = lambda *a: calls[0].append(1) or entries[0](*a)
@@ -200,10 +199,12 @@ def _check_layer(tp: int, rank: int, device, routes: tuple[str, ...] = ()) -> No
                 out, shared = moe(x)
             assert shared is None
             mxfp8 = moe.mxfp8_activations and s * L.TOPK >= MXFP8_MIN_ROUTES
-            # stage 1 serves every call of the step (the step, or each
-            # copy-engine chunk) or none of them
+            # stage 1 serves every copy-engine chunk of the step or none
             served = len(calls[0]) - before
-            assert served in (0, 1 if s < CE_MIN_TOKENS else CE_CHUNKS), (s, served)
+            assert served in ((0,) if s < CE_MIN_TOKENS else (0, CE_CHUNKS)), (
+                s,
+                served,
+            )
             a8 = mxfp8 and served > 0
             served_steps += a8
             want, clear = _reference(x, moe, experts[i], tp, rank, mxfp8, a8)

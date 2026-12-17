@@ -123,7 +123,7 @@ about expert parallelism's speed.
 | `moe_router` | gate GEMM, sigmoid top-8, expert sort and MXFP8 rows in one launch | 1-288 | `moe_experts` |
 | `shared_ffn` / `dense_ffn` | shared expert / layer-0 dense ReLU² MLP | 1-72 | `ergo_ffn_packed_weights` |
 | `shared_overlap` | shared expert GEMMs on the aux stream beside the routed experts | | `moe_experts` |
-| `tp_stage1` | the TP-sharded experts' BF16-activation stage 1 + intermediate quant, on MXFP8 hidden rows | 1024-16384 | TP-sharded experts, MXFP8 activations |
+| `tp_stage1` | the TP-sharded experts' BF16-activation stage 1 + intermediate quant on copy-engine steps, on MXFP8 hidden rows | 1024-16384 a chunk | TP-sharded experts, MXFP8 activations, copy-engine gathers |
 | `tp_stage2` | the TP-sharded experts' intermediate gather into rows, sorts and stage 2 on copy-engine steps: stage 2 reads every rank's intermediate where it landed | 1024-16384 a chunk | TP-sharded experts, MXFP8 activations, copy-engine gathers |
 | `ergo_boundary_attn` / `ergo_boundary_ffn` | TP all-reduce + residual / sandwich norms (+ next input norm) in one launch | 1-16384 (without a shared-expert term: 4-112, 4096-16384) | |
 | `ergo_vocab_embed` | vocab-parallel embedding + all-reduce + layer-0 input norm | all | `ergo_replicated_vocab_table` |

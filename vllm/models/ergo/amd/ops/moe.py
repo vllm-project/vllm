@@ -25,9 +25,9 @@ so one all-reduce yields whole rows for the per-expert norm; and the
 - `shared_overlap`: under `moe_experts`, the shared expert's GEMMs on the aux
   stream beside the routing and the experts.
 - `tp_stage1`: under TP-sharded experts, stage 1 of the MXFP8 prefill chain on
-  MXFP8 rows, with the GEMM1 epilogue writing the MXFP8 intermediate
-  (`moe.relu2_gemm1_mxfp8`), in place of AITER's BF16-activation stage 1 and
-  the separate quant.
+  copy-engine steps on MXFP8 rows, with the GEMM1 epilogue writing the MXFP8
+  intermediate (`moe.relu2_gemm1_mxfp8`), in place of AITER's BF16-activation
+  stage 1 and the separate quant.
 - `tp_stage2`: under TP-sharded experts with the intermediate gathered on the
   copy engines, stage 2 reads every rank's MXFP8 intermediate where it landed
   (`moe.relu2_gemm2_mxfp8`), in place of the gather into rows, the sorts and
