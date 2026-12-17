@@ -257,6 +257,9 @@ impl Error {
                 ErrorKind::invalid_request()
             }
             Self::OutputGrammar { error } => match error.downcast_ref() {
+                Some(vllm_parser::output_grammar::OutputGrammarError::ToolSchemaTooComplex) => {
+                    ErrorKind::invalid_param("tools")
+                }
                 Some(vllm_parser::output_grammar::OutputGrammarError::UnsupportedRequest(_)) => {
                     ErrorKind::invalid_request()
                 }
