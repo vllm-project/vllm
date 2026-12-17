@@ -2034,7 +2034,8 @@ class EngineArgs:
             "--shutdown-timeout",
             type=int,
             default=0,
-            help="Shutdown timeout in seconds. 0 = abort, >0 = wait.",
+            help="Shutdown timeout in seconds. 0 = abort in-flight requests, "
+            ">0 = wait up to this long for them, then abort the rest.",
         )
 
         parser.add_argument(
