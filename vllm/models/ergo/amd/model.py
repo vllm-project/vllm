@@ -80,8 +80,8 @@ def sequence_parallel_supported(vllm_config: VllmConfig) -> bool:
 
 
 def ulysses_prefill_enabled(vllm_config: VllmConfig) -> bool:
-    """Whether the sequence-parallel steps run Ulysses attention: two
-    all-to-alls swap tokens for heads, and full QKV and O weights replace the
+    """Whether the sequence-parallel steps run Ulysses attention: two all-to-all
+    exchanges swap tokens for heads, and full QKV and O weights replace the
     all-gather and reduce-scatter around attention."""
     extra = vllm_config.additional_config
     mode = extra.get("ulysses_prefill", "off") if isinstance(extra, dict) else "off"
