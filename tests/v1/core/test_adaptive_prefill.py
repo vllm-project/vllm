@@ -54,6 +54,18 @@ class TestAdaptivePrefill(unittest.TestCase):
         )
         self.assertTrue(budget.force_progress)
 
+    def test_waiting_escape_only_applies_to_budget_deferred_request(self):
+        controller = AdaptivePrefillController(target_ms=40, token_ms=41)
+        controller.record_waiting_grant("deferred", 0, 0)
+        prefill = {"deferred", "other"}
+        budget = controller.begin(0.3, 1, 64, prefill, running_prefill_ids=set())
+        self.assertEqual(budget.limit("other", 32, 0), 0)
+        self.assertEqual(budget.limit("deferred", 32, 0), 1)
+
+        controller.record_waiting_grant("deferred", 1, 0.3)
+        budget = controller.begin(0.4, 1, 64, prefill, running_prefill_ids=set())
+        self.assertFalse(budget.force_progress)
+
     def test_context_and_token_limit(self):
         b = PrefillBudget(10, 0.1, 80)
         self.assertEqual(b.limit("a", 1000, 0), 80)

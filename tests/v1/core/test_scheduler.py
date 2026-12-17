@@ -176,6 +176,98 @@ def test_adaptive_prefill_preserves_fcfs_preemption_order():
     assert output.num_scheduled_tokens == {"older": 16}
 
 
+def test_adaptive_prefill_preemption_only_caches_executed_prefix():
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        max_model_len=256,
+        long_prefill_token_threshold=16,
+        enable_prefix_caching=True,
+        adaptive_prefill=True,
+    )
+    older, newer = create_requests(
+        num_requests=2, num_tokens=128, req_ids=["older", "newer"]
+    )
+    for request in (older, newer):
+        scheduler.add_request(request)
+
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"older": 16, "newer": 16}
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(req_ids=["older", "newer"], sampled_token_ids=[[], []]),
+    )
+    controller = scheduler.adaptive_prefill
+    assert controller is not None
+    controller.last_progress["newer"] = controller.last_progress["older"] - 1
+
+    allocate_slots = scheduler.kv_cache_manager.allocate_slots
+    attempts = []
+
+    def allocate_with_pressure(request, *args, **kwargs):
+        attempts.append(request.request_id)
+        if attempts == ["newer", "older"]:
+            return None
+        return allocate_slots(request, *args, **kwargs)
+
+    with patch.object(
+        scheduler.kv_cache_manager, "allocate_slots", side_effect=allocate_with_pressure
+    ):
+        output = scheduler.schedule()
+
+    assert attempts[:2] == ["newer", "older"]
+    assert newer.status == RequestStatus.PREEMPTED
+    assert output.num_scheduled_tokens == {"older": 16}
+    _, cached_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(newer)
+    assert cached_tokens == 16
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["older"], sampled_token_ids=[[]])
+    )
+    resumed = next(
+        req for req in scheduler.schedule().scheduled_new_reqs if req.req_id == "newer"
+    )
+    assert resumed.num_computed_tokens == 16
+
+
+def test_adaptive_prefill_budget_deferred_waiter_can_make_progress():
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        max_model_len=128,
+        adaptive_prefill=True,
+        adaptive_prefill_token_ms=41,
+    )
+    (waiting,) = create_requests(num_requests=1, num_tokens=32, req_ids=["waiting"])
+    scheduler.add_request(waiting)
+    controller = scheduler.adaptive_prefill
+    assert controller is not None
+
+    with patch("vllm.v1.core.sched.scheduler.time.monotonic", return_value=0):
+        assert not scheduler.schedule().num_scheduled_tokens
+
+    # An aged budget-deferred request still has to pass KV admission.
+    real_allocate = scheduler.kv_cache_manager.allocate_slots
+    with (
+        patch("vllm.v1.core.sched.scheduler.time.monotonic", return_value=0.3),
+        patch.object(
+            scheduler.kv_cache_manager, "allocate_slots", return_value=None
+        ) as allocate,
+    ):
+        assert not scheduler.schedule().num_scheduled_tokens
+        allocate.assert_called_once()
+        assert allocate.call_args.args[0] is waiting
+
+    with (
+        patch("vllm.v1.core.sched.scheduler.time.monotonic", return_value=0.4),
+        patch.object(
+            scheduler.kv_cache_manager, "allocate_slots", wraps=real_allocate
+        ) as allocate,
+    ):
+        assert not scheduler.schedule().num_scheduled_tokens
+        allocate.assert_not_called()
+
+    with patch("vllm.v1.core.sched.scheduler.time.monotonic", return_value=0.7):
+        assert scheduler.schedule().num_scheduled_tokens == {"waiting": 1}
+
+
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("num_long,late_short", [(3, True), (4, False)])
 def test_adaptive_prefill_progress_with_fixed_step_overhead(

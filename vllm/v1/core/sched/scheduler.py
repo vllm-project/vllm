@@ -954,6 +954,7 @@ class Scheduler(SchedulerInterface):
                         request,
                         num_new_tokens,
                         num_lookahead_tokens=self.num_lookahead_tokens,
+                        delay_cache_blocks=adaptive_budget is not None,
                     )
 
                     if new_blocks is not None:
@@ -1103,6 +1104,18 @@ class Scheduler(SchedulerInterface):
                 if req.lora_request and req.lora_request.lora_int_id > 0
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
+
+        if adaptive_budget is not None and self.kv_cache_manager.enable_caching:
+            # Only publish blocks for running requests that survived preemption.
+            for request in scheduled_running_reqs:
+                self.kv_cache_manager.cache_blocks(
+                    request,
+                    min(
+                        request.num_computed_tokens
+                        + num_scheduled_tokens[request.request_id],
+                        request.num_tokens,
+                    ),
+                )
 
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
@@ -1453,6 +1466,10 @@ class Scheduler(SchedulerInterface):
                     ):
                         num_new_tokens = adaptive_budget.limit(
                             request_id, num_new_tokens, num_computed_tokens
+                        )
+                        assert self.adaptive_prefill is not None
+                        self.adaptive_prefill.record_waiting_grant(
+                            request_id, num_new_tokens, scheduled_timestamp
                         )
                         if num_new_tokens == 0:
                             skip_request(request_queue)
