@@ -16,6 +16,7 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     marlin_permute_bias,
     marlin_permute_scales,
     marlin_repacked_nk,
+    marlin_transform_bias,
     marlin_unpad_output,
     should_use_atomic_add_reduce,
 )
@@ -250,11 +251,7 @@ def prepare_fp4_layer_for_marlin(layer: torch.nn.Module) -> None:
     else:
         weight_scale = mxfp4_marlin_process_scales(weight_scale)
         replace_parameter(layer, "weight_scale", weight_scale)
-
-    if hasattr(layer, "bias") and layer.bias is not None:
-        assert layer.bias.shape == (part_size_n,)
-        bias = marlin_permute_bias(marlin_pad_dim(layer.bias, part_size_n, padded_n))
-        replace_parameter(layer, "bias", bias)
+    marlin_transform_bias(layer, part_size_n, padded_n)
 
     return
 

@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType, scalar_types
 from vllm.utils.math_utils import round_up
@@ -534,6 +535,18 @@ def marlin_permute_bias(s: torch.Tensor) -> torch.Tensor:
     _, scale_perm_single = get_scale_perms()
     s = s.reshape((-1, len(scale_perm_single)))[:, scale_perm_single]
     return s.reshape(*origin_shape).contiguous()
+
+
+def marlin_transform_bias(layer: torch.nn.Module, size_n: int, padded_n: int) -> None:
+    """Pad and permute `layer.bias` to the Marlin output layout.
+
+    A `skip_bias_add` layer returns its bias as loaded: the kernel gets none.
+    """
+    if getattr(layer, "bias", None) is None or getattr(layer, "skip_bias_add", False):
+        return
+    assert layer.bias.shape == (size_n,)
+    bias = marlin_permute_bias(marlin_pad_dim(layer.bias, size_n, padded_n))
+    replace_parameter(layer, "bias", bias)
 
 
 def marlin_moe_permute_scales(
