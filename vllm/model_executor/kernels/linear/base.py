@@ -142,6 +142,11 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
         raise NotImplementedError
 
     @classmethod
+    def _supports_disagg_quant(cls) -> bool:
+        """Whether the selected kernel can switch activation precision."""
+        return False
+
+    @classmethod
     def supports_batch_invariance(cls) -> bool:
         """Whether a row's output is independent of the other rows in the batch."""
         return False

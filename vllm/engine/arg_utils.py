@@ -636,8 +636,8 @@ class EngineArgs:
     shorthand when `quantization` is one of the values in
     `ONLINE_QUANT_SHORTHAND_NAMES`."""
     allow_deprecated_quantization: bool = ModelConfig.allow_deprecated_quantization
-    enable_disaggregated_quantization: bool = (
-        ModelConfig.enable_disaggregated_quantization
+    allow_disaggregated_quantization: bool = (
+        ModelConfig.allow_disaggregated_quantization
     )
     enforce_eager: bool = ModelConfig.enforce_eager
     disable_custom_all_reduce: bool = ParallelConfig.disable_custom_all_reduce
@@ -1031,8 +1031,8 @@ class EngineArgs:
             **model_kwargs["allow_deprecated_quantization"],
         )
         model_group.add_argument(
-            "--enable-disaggregated-quantization",
-            **model_kwargs["enable_disaggregated_quantization"],
+            "--allow-disaggregated-quantization",
+            **model_kwargs["allow_disaggregated_quantization"],
         )
         model_group.add_argument("--enforce-eager", **model_kwargs["enforce_eager"])
         model_group.add_argument(
@@ -2132,7 +2132,7 @@ class EngineArgs:
             quantization=self.quantization,
             quantization_config=quantization_config,
             allow_deprecated_quantization=self.allow_deprecated_quantization,
-            enable_disaggregated_quantization=self.enable_disaggregated_quantization,
+            allow_disaggregated_quantization=self.allow_disaggregated_quantization,
             enforce_eager=self.enforce_eager,
             return_sampling_mask=self.return_sampling_mask,
             max_logprobs=self.max_logprobs,
