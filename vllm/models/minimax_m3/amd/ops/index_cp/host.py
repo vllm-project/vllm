@@ -67,9 +67,11 @@ class IndexCP:
         width: int,
         grid: int = 0,
         query_len: int = 4,
+        owned: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Score this rank's blocks of every head from its index-q rows `iq`,
-        `query_len` (4 or 8) rows a request of `block_table` / `seq_lens`.
+        `query_len` (4 or 8) rows a request of `block_table` / `seq_lens`;
+        `owned` for a block-owned cache (see the push scorer).
 
         Returns this rank's head over every block, [1, rows, width]: a view of
         the receive buffer, valid until the next call.
@@ -97,6 +99,7 @@ class IndexCP:
             self.max_rows,
             grid=grid,
             query_len=query_len,
+            owned=owned,
         )
         return self.score_rcv[: rows * width].view(1, rows, width)
 

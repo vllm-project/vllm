@@ -241,11 +241,40 @@ def test_index_decode_graph_replays_new_lengths(num_heads, query_len):
         _check_decode(out, q, keys, table, lens, query_len, 1, 2)
 
 
-def _check_cp_push(lens, page_step, init_blocks, local_blocks, grid):
+def _owned(cache, table, seq_lens, rank, query_len, width):
+    """Rank `rank`'s share of a block-owned cache (page p at slot p // 4, copied
+    so that any other page read differs), its score columns and its blocks per
+    row."""
+    num_reqs, nb = table.shape
+    cols = torch.empty(num_reqs, width + cp.OWNED_PAD, dtype=torch.int32, device="cuda")
+    owned = decode_host.minimax_m3_nvfp4_owned_blocks(
+        table, seq_lens, rank, nb, query_len, cols,
+        *torch.empty(2, num_reqs, dtype=torch.int32, device="cuda"),
+    )  # fmt: skip
+    mine = torch.zeros(num_reqs * query_len, width, dtype=torch.bool, device="cuda")
+    mine[:, :nb] = (table % cp.WORLD == rank).repeat_interleave(query_len, 0)
+    return cache[rank :: cp.WORLD].contiguous(), owned, mine
+
+
+def _by_block(raw, owned, query_len, width):
+    """Scores in an owned plan's columns back in block order; nothing may be
+    past the columns."""
+    cols, ncols, _ = owned
+    req = torch.arange(raw.shape[1], device="cuda") // query_len
+    c = torch.arange(raw.shape[2], device="cuda")
+    assert raw[:, c >= ncols[req, None]].isnan().all()
+    row, col = ((c < ncols[req, None]) & (cols[req] < width)).nonzero(as_tuple=True)
+    out = torch.full((*raw.shape[:2], width), float("nan"), device="cuda")
+    out[:, row, cols[req[row], col].long()] = raw[:, row, col]
+    return out
+
+
+def _check_cp_push(lens, page_step, init_blocks, local_blocks, grid, owned=False):
     """The context-parallel scorer on one GPU, the other ranks' index-q rows
     and flags pre-set locally: per rank, the single-head scorer's bits on its
     blocks, -inf past the length inside its last run, nothing elsewhere; the
-    four ranks cover every block once."""
+    four ranks cover every block once. `owned`: a block-owned cache, scored
+    into the plan's columns."""
     num_reqs = len(lens)
     table, num_blocks = _block_table(lens, share=True)
     seq_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
@@ -276,21 +305,30 @@ def _check_cp_push(lens, page_step, init_blocks, local_blocks, grid):
                 iq_buf[p] = q[:, p]
                 w = cp.SC_IQ + p * cp.SC_MAX_REQS
                 flags[w : w + cp.SC_MAX_REQS] = 1 << 30
+        rank_cache, own, mine = cache, None, (blocks // cp.CP_CH) % cp.WORLD == rank
+        in_runs = mine & (blocks // cp.CP_CH * cp.CP_CH < nblk)
+        if owned:
+            rank_cache, own, mine = _owned(
+                cache, table, seq_lens, rank, query_len, width
+            )
+            in_runs = mine & (blocks < nblk)
+        ow = width + cp.OWNED_PAD if owned else width
         outs = []
         for _ in range(2):
-            actual = torch.full_like(expected, float("nan"))
+            actual = torch.full((heads, rows, ow), float("nan"), device="cuda")
             dests = [actual[h].data_ptr() for h in range(heads)]
             decode_host.minimax_m3_nvfp4_index_score_push_cp(
-                q[:, rank].contiguous(), cache, dests, width, rows * width * 4,
+                q[:, rank].contiguous(), rank_cache, dests, ow, rows * ow * 4,
                 table, seq_lens, init_blocks, local_blocks, rank, counts,
                 [flags.data_ptr()] * 4, [iq_buf.data_ptr()] * 4, rows, grid=grid,
+                owned=None if own is None else own[::2],
             )  # fmt: skip
             outs.append(actual)
         torch.accelerator.synchronize()
         actual = outs[0]
         assert torch.equal(actual.view(torch.int32), outs[1].view(torch.int32))
-        mine = (blocks // cp.CP_CH) % cp.WORLD == rank
-        in_runs = mine & (blocks // cp.CP_CH * cp.CP_CH < nblk)
+        if owned:
+            actual = _by_block(actual, own, query_len, width)
         inside = in_runs & (blocks < nblk)
         assert actual[:, ~in_runs].isnan().all(), rank
         assert (actual[:, in_runs & ~inside] == float("-inf")).all(), rank
@@ -311,6 +349,15 @@ def test_index_decode_cp_push_matches_single_head(
     """Grid 3: many runs and requests per workgroup."""
     torch.manual_seed(num_reqs)
     _check_cp_push(_lens(num_reqs, 9000), page_step, init_blocks, local_blocks, grid)
+
+
+@pytest.mark.parametrize("num_reqs", [1, 5, 17, 45])
+@pytest.mark.parametrize("grid", [3, 768])
+def test_index_decode_cp_push_owned(num_reqs, grid):
+    """A block-owned cache: every block scored once, by the rank that keeps its
+    page, bit for bit."""
+    torch.manual_seed(num_reqs)
+    _check_cp_push(_lens(num_reqs, 9000), 2, 1, 2, grid, owned=True)
 
 
 @pytest.mark.parametrize("grid", [3, 768])
@@ -398,13 +445,16 @@ def test_index_decode_cp_push_split_requests(num_reqs, grid):
 @pytest.mark.parametrize("page_step", [1, 2])
 @pytest.mark.parametrize(("init_blocks", "local_blocks"), [(0, 1), (1, 2)])
 @pytest.mark.parametrize("grid", [3, 512, 768])
+@pytest.mark.parametrize("owned", [False, True])
 def test_index_decode_cp_push_8row_requests(
-    num_reqs, page_step, init_blocks, local_blocks, grid
+    num_reqs, page_step, init_blocks, local_blocks, grid, owned
 ):
     """DSpark 7's 8-row requests scored directly (both 4-row column groups per
     page read, the host's 8-row build): per rank, the single-head scorer's bits
     on every block of its runs, -inf past the length inside its last run,
-    nothing elsewhere; the four ranks cover every block once; top-k ids equal."""
+    nothing elsewhere; the four ranks cover every block once; top-k ids equal.
+    `owned`: a block-owned cache, scored into the plan's columns, whose top-k
+    walks them through its column map."""
     from vllm.models.minimax_m3.amd.indexer_msa import _score_width
 
     torch.manual_seed(1000 + num_reqs + grid)
@@ -430,6 +480,7 @@ def test_index_decode_cp_push_8row_requests(
     nblk = ((seq_lens + BLOCK - 1) // BLOCK).repeat_interleave(query_len)[:, None]
     seen = torch.zeros(heads, rows, width, dtype=torch.int32, device="cuda")
     gathered = torch.full_like(expected, float("nan"))
+    raw = torch.full((heads, rows, width + cp.OWNED_PAD), float("nan"), device="cuda")
     for rank in range(cp.WORLD):
         counts = torch.zeros(cp.CNT_WORDS, dtype=torch.int32, device="cuda")
         flags = torch.zeros(cp.FLAG_BYTES // 4, dtype=torch.int32, device="cuda")
@@ -442,22 +493,31 @@ def test_index_decode_cp_push_8row_requests(
                 iq_buf[p] = q[:, p]
                 w = cp.SC_IQ + p * cp.SC_MAX_REQS
                 flags[w : w + cp.SC_MAX_REQS] = 1 << 30
+        rank_cache, own, mine = cache, None, (blocks // ch) % cp.WORLD == rank
+        in_runs = mine & (blocks // ch * ch < nblk)
+        if owned:
+            rank_cache, own, mine = _owned(
+                cache, table, seq_lens, rank, query_len, width
+            )
+            in_runs = mine & (blocks < nblk)
+        ow = raw.shape[2] if owned else width
         outs = []
         for _ in range(2):
-            actual = torch.full_like(expected, float("nan"))
+            actual = torch.full((heads, rows, ow), float("nan"), device="cuda")
             dests = [actual[h].data_ptr() for h in range(heads)]
             decode_host.minimax_m3_nvfp4_index_score_push_cp(
-                q[:, rank].contiguous(), cache, dests, width, rows * width * 4,
+                q[:, rank].contiguous(), rank_cache, dests, ow, rows * ow * 4,
                 table, seq_lens, init_blocks, local_blocks, rank, counts,
                 [flags.data_ptr()] * 4, [iq_buf.data_ptr()] * 4, rows, grid=grid,
-                query_len=query_len,
+                query_len=query_len, owned=None if own is None else own[::2],
             )  # fmt: skip
             outs.append(actual)
         torch.accelerator.synchronize()
         actual = outs[0]
         assert torch.equal(actual.view(torch.int32), outs[1].view(torch.int32))
-        mine = (blocks // ch) % cp.WORLD == rank
-        in_runs = mine & (blocks // ch * ch < nblk)
+        if owned:
+            raw = torch.where(actual.isnan(), raw, actual)
+            actual = _by_block(actual, own, query_len, width)
         inside = in_runs & (blocks < nblk)
         assert actual[:, ~in_runs].isnan().all(), rank
         assert (actual[:, in_runs & ~inside] == float("-inf")).all(), rank
@@ -465,13 +525,16 @@ def test_index_decode_cp_push_8row_requests(
             actual[:, inside].view(torch.int32), expected[:, inside].view(torch.int32)
         ), rank
         seen += inside.int()
-        gathered[:, :, mine] = actual[:, :, mine]
+        mine = mine.expand(rows, -1)
+        gathered[:, mine] = actual[:, mine]
     assert torch.equal(seen, (~expected.isnan()).int())
     ids = [torch.empty(heads, rows, 16, dtype=torch.int32, device="cuda") for _ in "ab"]
-    for score, out in zip((expected, gathered), ids):
+    got, mapped = (gathered, None) if own is None else (raw, own[:2])
+    for score, out, m in zip((expected, got), ids, (None, mapped)):
         minimax_m3_index_topk_decode_indices(
-            score, out, seq_lens, max_seq_len=max_seq_len, query_len=query_len
-        )
+            score, out, seq_lens, max_seq_len=max_seq_len, query_len=query_len,
+            mapped=m,
+        )  # fmt: skip
     assert torch.equal(ids[0], ids[1])
 
 
@@ -616,6 +679,135 @@ def test_decode_cp_gate(monkeypatch, num_decodes, query_len, scores_with_cp):
     impl.num_index_heads = 1
     expected = cp if scores_with_cp else None
     assert impl._decode_cp(num_decodes, query_len) is expected
+
+
+@pytest.mark.parametrize(
+    ("query_lens", "num_decodes", "max_context"),
+    [
+        ([4] * 5, 5, 9000),
+        ([4, 4, 4, 1, 7, 13], 3, 9000),
+        ([1, 1, 1, 300, 40], 3, 2000),
+        ([4, 4, 40, 9000], 2, 9000),
+    ],
+)
+def test_owned_index_step(monkeypatch, dist_init, query_lens, num_decodes, max_context):
+    """A block-owned step, uniform decode or decode requests cut into pieces
+    next to prefill requests, planned and scored without host syncs: decode
+    rows in calls of `max_rows` rows, the last one partial, and prefill rows
+    over their pages gathered from the four ranks' caches, one gather or more
+    by the planner's cap, into a top-k buffer longer than the step. Each call's
+    scores come from the single-head scorer in place of the four ranks, moved
+    to the plan's columns, and every token's top-k is that of the token scored
+    alone. Each block a prefill table names is its own page in the gather."""
+    from types import SimpleNamespace
+
+    import vllm.models.minimax_m3.amd.indexer_owned as indexer_owned
+    import vllm.utils.gpu_sync_debug as gsd
+    from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
+    from vllm.models.minimax_m3.amd.indexer_owned import OwnedIndexPlanner
+    from vllm.models.minimax_m3.amd.ops.index_cp import host as index_cp
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    torch.manual_seed(0)
+    ql, dev = 4, torch.device("cuda")
+    contexts = _lens(len(query_lens), max_context)
+    seq_lens = [c + n for c, n in zip(contexts, query_lens)]
+    max_len, tokens = max(seq_lens), sum(query_lens)
+    nd = sum(query_lens[:num_decodes])
+    cm = create_common_attn_metadata(
+        BatchSpec(seq_lens, query_lens), BLOCK, dev, max_block_idx=400
+    )
+    cache = _index_cache(400)
+    q = (torch.randn(tokens, D, device=dev) * 0.5).to(torch.float8_e4m3fn)
+    kv = [s - n + i + 1 for s, n in zip(seq_lens, query_lens) for i in range(n)]
+    kv = torch.tensor(kv, dtype=torch.int32, device=dev)
+    gathered = []
+
+    def owned_pages(_, slots):
+        gathered.append(torch.cat([cache[r::4][s] for r, s in enumerate(slots)]))
+        return gathered[-1]
+
+    monkeypatch.setattr(indexer_owned, "owned_pages", owned_pages)
+
+    def score(iq, kv, bt, sl, init, local, width, query_len, owned=None):
+        bw = indexer_nvfp4._score_width(max_len, BLOCK)
+        out = torch.full((1, iq.shape[0], bw), float("nan"), device=dev)
+        minimax_m3_nvfp4_index_score_decode(
+            iq[:, None], kv, out, bt, sl, init, local, query_len, max_len
+        )
+        if owned is None:
+            return out
+        cols = owned[0][:, :width].repeat_interleave(query_len, 0)
+        moved = out.gather(2, cols.clamp(0, bw - 1)[None])
+        return torch.where((cols >= 0) & (cols < bw), moved, float("nan"))
+
+    monkeypatch.setattr(
+        index_cp, "get", lambda: SimpleNamespace(max_rows=2 * ql, score_push=score)
+    )
+    planner = OwnedIndexPlanner(
+        AttentionSpec(
+            block_size=BLOCK,
+            num_kv_heads=1,
+            head_size=D,
+            dtype=torch.uint8,
+            owned_block_world=4,
+        ),
+        SimpleNamespace(
+            speculative_config=SimpleNamespace(num_speculative_tokens=ql - 1),
+            scheduler_config=SimpleNamespace(
+                max_num_seqs=8, max_num_batched_tokens=max(64, tokens)
+            ),
+            model_config=SimpleNamespace(max_model_len=16384),
+        ),
+        dev,
+    )
+    impl = object.__new__(indexer_nvfp4.MiniMaxM3IndexerRocmNvfp4Impl)
+    impl.index_cache = SimpleNamespace(kv_cache=cache)
+    impl.init_blocks, impl.local_blocks, impl.block_size = 1, 2, BLOCK
+    impl.num_index_heads = 1
+    buf = torch.full((1, tokens + 9, 16), -7, dtype=torch.int32, device=dev)
+
+    prefill = SimpleNamespace(
+        cu_seqlens_q=cm.query_start_loc[num_decodes:] - nd,
+        seq_lens=cm.seq_lens[num_decodes:], max_query_len=max(query_lens),
+        max_seq_len=max_len,
+    )  # fmt: skip
+
+    def step():
+        plan = planner.build(
+            cm, uniform_decode=nd == tokens == ql * len(query_lens),
+            num_decodes=num_decodes,
+        )  # fmt: skip
+        md = SimpleNamespace(
+            owned=plan, num_actual_tokens=tokens, num_decode_tokens=nd,
+            num_decodes=num_decodes, num_prefills=len(seq_lens) - num_decodes,
+            max_seq_len=max_len, prefill=prefill,
+            prefill_num_valid_pages=((kv + BLOCK - 1) // BLOCK)[nd:],
+        )  # fmt: skip
+        impl._forward_owned(md, q[:, None], buf)
+        return plan
+
+    monkeypatch.setattr(gsd, "_SYNC_CHECK_MODE", "error")
+    monkeypatch.setattr(gsd, "_sync_check_enabled", True)
+    monkeypatch.setattr(torch.Tensor, "to", gsd._checked_to)
+    monkeypatch.setattr(torch.Tensor, "copy_", gsd._checked_copy_)
+    plan = gsd.with_gpu_sync_check(step)()
+
+    req = torch.repeat_interleave(torch.tensor(query_lens, device=dev))
+    want = torch.empty(1, tokens, 16, dtype=torch.int32, device=dev)
+    width = indexer_nvfp4._score_width(max_len, BLOCK)
+    minimax_m3_index_topk_decode_indices(
+        score(q, cache, cm.block_table_tensor[req], kv, 1, 2, width, 1), want, kv,
+        max_seq_len=max_len, query_len=1,
+    )  # fmt: skip
+    assert torch.equal(buf[:, :tokens], want)
+    assert (buf[:, tokens:] == -7).all()
+    assert len(gathered) == len(plan.prefill_groups)
+    for g, (a, b, _, _) in enumerate(plan.prefill_groups):
+        r, table = slice(num_decodes + a, num_decodes + b), plan.prefill_table[g]
+        valid = torch.arange(table.shape[1], device=dev) * BLOCK < cm.seq_lens[r, None]
+        named = cache[cm.block_table_tensor[r, : table.shape[1]]]
+        assert torch.equal(gathered[g][table[: b - a].long()][valid], named[valid])
 
 
 @pytest.mark.parametrize("kind", KINDS)
