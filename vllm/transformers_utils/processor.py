@@ -30,6 +30,7 @@ from vllm.transformers_utils.repo_utils import (
     get_hf_file_to_dict,
     get_non_weight_snapshot_path,
 )
+from vllm.transformers_utils.tokenizer import InvalidTokenizerConfig
 from vllm.transformers_utils.utils import convert_model_repo_to_path
 from vllm.utils.func_utils import get_allowed_kwarg_only_overrides
 
@@ -311,6 +312,8 @@ def get_processor(
         else:
             # Processors that are standalone classes unrelated to HF
             processor = processor_cls(*args, **kwargs)
+    except InvalidTokenizerConfig:
+        raise
     except ValueError as e:
         # If the error pertains to the processor class not existing or not
         # currently being imported, suggest using the --trust-remote-code flag.
