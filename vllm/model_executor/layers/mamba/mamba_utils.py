@@ -450,6 +450,15 @@ def create_conv_temporal_state_spec(
     )
 
 
+def create_gdn_state_spec(spec: MambaSpec) -> MambaSpec:
+    """Describe the materialized GDN state at the start of a page."""
+    conv, temporal = spec.shapes
+    # Conv stores Q | K | V with equally sized Q and K partitions.
+    value = temporal[0] * temporal[1]
+    key = (conv[0 if is_conv_state_dim_first() else 1] - value) // 2
+    return create_conv_temporal_state_spec(spec, {"q": key, "k": key, "v": value})
+
+
 @dataclass(slots=True)
 class MambaCopySpec:
     """Data class specifying the memory-copy parameters for Mamba states used for

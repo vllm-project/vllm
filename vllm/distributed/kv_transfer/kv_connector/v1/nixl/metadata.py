@@ -109,6 +109,9 @@ class NixlAgentMetadata:
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
     )
+    # A plain GDN producer can supply materialized checkpoints. The byte
+    # views alone cannot distinguish e.g. float16 from bfloat16.
+    gdn_checkpoint_dtypes: dict[str, tuple[str, str]] | None = None
 
 
 @dataclass(slots=True)

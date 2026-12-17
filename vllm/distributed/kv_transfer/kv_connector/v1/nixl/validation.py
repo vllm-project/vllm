@@ -190,10 +190,13 @@ def validate_remote_agent_handshake(
             "Different NIXL cache-group layouts with DCP require matching "
             "logical and physical block sizes"
         )
+    # GDN ReplaySSM pairs attention intervals by token position even
+    # when a local prefix hit removes some whole decode blocks.
     if (
         worker._has_mamba
         and remote_physical_per_logical != worker._physical_blocks_per_logical_kv_block
         and worker.vllm_config.cache_config.enable_prefix_caching
+        and worker._gdn_replay is None
     ):
         raise RuntimeError(
             "Prefix caching with heterogeneous physical_blocks_per_logical "

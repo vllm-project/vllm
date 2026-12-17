@@ -409,6 +409,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 ):
                     return
 
+        if self._gdn_replay is not None and local_block_ids:
+            # READs never touch the trackers. Queue their reset on the model
+            # stream before completion can release the request for pre-copy.
+            self._gdn_replay.reset_trackers(reads)
+
         # Remote ranks we handshook with but read nothing from (e.g. replicas of
         # replicated KV) still need to hear that we have the blocks we need, so
         # they can update the request state. Every PP stage of a chosen rank
