@@ -54,12 +54,29 @@ from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.norm import AllReduceBoundary, residual_norm
-from .token_shard import token_sharded_stream_supported
 
 logger = init_logger(__name__)
 
 # From this many rows the FlyDSL aux store beats a strided `copy_`.
 AUX_STORE_KERNEL_MIN_ROWS = 1024
+
+
+def sequence_parallel_supported(vllm_config: VllmConfig) -> bool:
+    """Whether large forwards may shard the residual stream by token across
+    the TP ranks."""
+    pc = vllm_config.parallel_config
+    return (
+        envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
+        and pc.enable_expert_parallel
+        and pc.tensor_parallel_size > 1
+        and pc.data_parallel_size == 1
+        and pc.pipeline_parallel_size == 1
+        and pc.prefill_context_parallel_size == 1
+        and pc.decode_context_parallel_size == 1
+        and not pc.use_sequence_parallel_moe
+        # QuickReduce only implements all-reduce.
+        and envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION == "NONE"
+    )
 
 
 class ErgoDecoderLayer(nn.Module):
@@ -213,9 +230,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         self.max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         attn, ffn = (ROUTES.on(f"ergo_boundary_{r}") for r in ("attn", "ffn"))
         multi_rank = parallel_config.tensor_parallel_size > 1
-        # A token-sharded step reduce-scatters the sublayers' TP partials, so
-        # every boundary receives them; unsharded steps reduce them there.
-        self.sequence_parallel = token_sharded_stream_supported(vllm_config)
+        self.sequence_parallel = sequence_parallel_supported(vllm_config)
         if multi_rank and (attn or ffn or self.sequence_parallel):
             for layer in self.layers:
                 layer.defer_reductions(
@@ -253,7 +268,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                     ROUTES.fail("ergo_boundary_ffn", "the experts reduce their output")
                 if self.sequence_parallel:
                     logger.warning_once(
-                        "Ergo token-sharded residual stream disabled: the "
+                        "Ergo sequence parallelism disabled: the "
                         "experts reduce their output"
                     )
                     self.sequence_parallel = False
@@ -269,7 +284,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             )
         ]
         if not layers:
-            return  # only the token-sharded stream defers the reductions
+            return  # only sequence parallelism defers the reductions
         from amd_kernels.norm import prepare_ergo_boundary_comm
 
         tp = get_tp_group()

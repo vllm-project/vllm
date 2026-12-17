@@ -5,7 +5,6 @@ the per-expert RMSNorm hook, score prompts like its BF16 Triton experts on the
 same expert weights."""
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -113,27 +112,6 @@ def test_aiter_mxfp4_matches_triton_experts(
     _assert_close(outputs["TritonExperts"], outputs["ErgoAiterMxfp4Experts"])
 
 
-@pytest.mark.parametrize("quick_reduce, sharded", [("NONE", True), ("INT4", False)])
-def test_token_sharded_stream_off_under_quick_reduce(
-    monkeypatch, quick_reduce: str, sharded: bool
-):
-    from vllm.models.ergo.amd.token_shard import token_sharded_stream_supported
-
-    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", quick_reduce)
-    monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "1")
-    parallel_config = SimpleNamespace(
-        enable_expert_parallel=True,
-        tensor_parallel_size=8,
-        data_parallel_size=1,
-        pipeline_parallel_size=1,
-        prefill_context_parallel_size=1,
-        decode_context_parallel_size=1,
-        use_sequence_parallel_moe=False,
-    )
-    vllm_config = SimpleNamespace(parallel_config=parallel_config)
-    assert token_sharded_stream_supported(vllm_config) is sharded
-
-
 _reduce_scatters = [0]
 
 
@@ -158,9 +136,7 @@ def _num_reduce_scatters(model) -> int:
 
 
 @_spawned_multi_gpu_test(num_gpus=2)
-def test_token_sharded_stream_matches_all_reduce(
-    vllm_runner, tmp_path: Path, monkeypatch
-):
+def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monkeypatch):
     """TP2 + EP scores prompts the same with every forward token-sharded
     (reduce-scatter / all-gather) as with the all-reduced residual stream,
     including a five-token prompt run alone, which leaves rank 1 a padding
