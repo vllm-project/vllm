@@ -58,6 +58,7 @@ from vllm.v1.kv_cache_interface import (
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+        KVConnectorBase_V1,
         KVConnectorTransferResults,
     )
 
@@ -812,14 +813,23 @@ def create_kv_checksum_worker(
     vllm_config: "VllmConfig",
     kv_cache_config: KVCacheConfig,
     kv_caches: dict[str, torch.Tensor],
+    connector: "KVConnectorBase_V1",
 ) -> KVChecksumWorker | None:
-    """This worker's KV checksum worker, or None if KV checksums are off."""
+    """Create the shared checksum worker and pass it to enabled stores."""
     if not kv_checksum_enabled(vllm_config):
         return None
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+        SupportsKVStoreChecksum,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+
     pcp = get_pcp_group()
     dcp_size, dcp_rank = get_dcp_world_size_and_rank()
     interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
-    return KVChecksumWorker(
+    worker = KVChecksumWorker(
         kv_cache_config,
         kv_caches,
         tp_rank=get_tensor_model_parallel_rank(),
@@ -831,6 +841,9 @@ def create_kv_checksum_worker(
         uniform_kv_heads=_uniform_kv_heads(vllm_config),
         draft_layer_names=draft_layer_names(vllm_config),
     )
+    if isinstance(connector, (SupportsKVStoreChecksum, MultiConnector)):
+        connector.set_kv_checksum_worker(worker)
+    return worker
 
 
 def _uniform_kv_heads(vllm_config: "VllmConfig") -> int | None:

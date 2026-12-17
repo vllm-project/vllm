@@ -16,7 +16,6 @@ from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     CopyBlocksOp,
-    KVChecksumMismatchCallback,
     KVConnectorBase_V1,
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
@@ -25,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorWorkerMetadata,
     KVLoadRange,
     SupportsHMA,
+    SupportsKVStoreChecksum,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -237,12 +237,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError(f"Unknown MultiConnector load_policy: {load_policy!r}")
 
         self._connectors: list[KVConnectorBase_V1] = []
-        self._ktc_kv_transfer_config = []
         for connector_cls, temp_config in self._get_connector_classes_and_configs(
             vllm_config
         ):
             self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
-            self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
         self._range_load = load_policy == "range_aware"
         self._scheduler_block_size = None
@@ -403,9 +401,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     def set_kv_checksum_worker(self, kv_checksum_worker: "KVChecksumWorker") -> None:
         for c in self._connectors:
-            c.set_kv_checksum_worker(kv_checksum_worker)
+            if isinstance(c, MultiConnector) or (
+                isinstance(c, SupportsKVStoreChecksum)
+                and c._kv_transfer_config.enable_kv_checksum
+            ):
+                c.set_kv_checksum_worker(kv_checksum_worker)
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: "KVCacheViews"):
         for c in self._connectors:
             c.register_kv_caches(kv_caches)
 
@@ -932,23 +934,22 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def sends_kv_checksums(self) -> bool:
         return any(c.sends_kv_checksums for c in self._connectors)
 
-    def get_kv_checksum_policy(
-        self, request: "Request"
-    ) -> tuple[bool, KVChecksumMismatchCallback | None]:
-        req_id = request.request_id
+    def get_kv_checksum_source(
+        self, request: "Request", num_tokens: int
+    ) -> KVConnectorBase_V1 | None:
         indices = (
-            self._load_plans[req_id].connector_indices
+            self._resolve_plan_for_prefix(request, num_tokens).connector_indices
             if self._range_load
-            else (self._requests_to_connector[req_id],)
+            else (self._requests_to_connector[request.request_id],)
         )
         for i in indices:
-            enabled, on_mismatch = self._connectors[i].get_kv_checksum_policy(request)
-            if not enabled:
+            source = self._connectors[i].get_kv_checksum_source(request, num_tokens)
+            if source is None:
                 continue
             if len(indices) > 1:
                 raise ValueError("KV checksums require a single load source")
-            return True, on_mismatch
-        return False, None
+            return source
+        return None
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
