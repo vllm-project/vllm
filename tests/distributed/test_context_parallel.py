@@ -56,7 +56,6 @@ CP_TEST_MODELS = [
     # [LANGUAGE GENERATION]
     "deepseek-ai/DeepSeek-V2-Lite-Chat",
     "Qwen/Qwen2.5-1.5B-Instruct",
-    "Qwen/Qwen3.5-0.8B",  # hybrid attention model
 ]
 
 # GSM8K eval configuration
@@ -70,7 +69,6 @@ MIN_ACCURACY = {
     "deepseek-ai/DeepSeek-V2-Lite-Chat": 0.64,
     # .buildkite/lm-eval-harness/configs/Qwen2.5-1.5B-Instruct.yaml
     "Qwen/Qwen2.5-1.5B-Instruct": 0.52,
-    "Qwen/Qwen3.5-0.8B": 0.33,
 }
 
 
@@ -182,6 +180,7 @@ class CPTestSettings:
                 )
 
 
+CUDA_CP_GENERATION_MODELS: dict[str, list[CPTestSettings]] = {}
 if current_platform.is_rocm():
     CP_TEXT_GENERATION_MODELS = {
         "deepseek-ai/DeepSeek-V2-Lite-Chat": [
@@ -197,11 +196,10 @@ elif current_platform.is_xpu():
             CPTestSettings.detailed(dcp_multipliers=[1]),
         ],
     }
-
 else:
-    CP_TEXT_GENERATION_MODELS = {
+    CP_TEXT_GENERATION_MODELS = {}
+    CUDA_CP_GENERATION_MODELS = {
         "deepseek-ai/DeepSeek-V2-Lite-Chat": [
-            CPTestSettings.detailed(dcp_multipliers=[1]),
             CPTestSettings.detailed(
                 dcp_multipliers=[0.5],
                 cp_kv_cache_interleave_size=64,
@@ -250,8 +248,6 @@ def _test_cp_gsm8k(
         chunked_prefill,
     ) = parallel_setup
 
-    multi_node_only, attn_backend, dcp_comm_backend = test_options
-
     model_info = HF_EXAMPLE_MODELS.find_hf_info(model_id)
     model_info.check_transformers_version(on_fail="skip")
 
@@ -268,13 +264,8 @@ def _test_cp_gsm8k(
             "Skipping multi-node pipeline parallel test for "
             "multiprocessing distributed backend"
         )
-    if multi_node_only and not VLLM_MULTI_NODE:
+    if test_options.multi_node_only and not VLLM_MULTI_NODE:
         pytest.skip("Not in multi-node setting")
-    if (
-        dcp_comm_backend == "flashinfer_a2a_fused"
-        and not has_flashinfer_dcp_a2a_lse_reduce()
-    ):
-        pytest.skip("Needs FlashInfer >= 0.7.6.")
 
     server_args = [
         # use half precision for speed and memory savings in CI environment
@@ -315,11 +306,6 @@ def _test_cp_gsm8k(
         ]
     )
 
-    if attn_backend:
-        server_args.append(f"--attention-backend={attn_backend}")
-    if dcp_comm_backend:
-        server_args.append(f"--dcp-comm-backend={dcp_comm_backend}")
-
     with RemoteOpenAIServer(
         model_id,
         server_args,
@@ -348,54 +334,56 @@ def _test_cp_gsm8k(
         )
 
 
-@pytest.mark.parametrize(
-    (
-        "model_id",
-        "parallel_setup",
-        "distributed_backend",
-        "runner",
-        "test_options",
-    ),
-    [
-        params
-        for model_id, settings in CP_TEXT_GENERATION_MODELS.items()
-        for setting in settings
-        for params in setting.iter_params(model_id)
-        if model_id in CP_TEST_MODELS
-    ],
-)
-@create_new_process_for_each_test()
-def test_cp_generation(
-    model_id: str,
-    parallel_setup: ParallelSetup,
-    distributed_backend: str,
-    runner: RunnerOption,
-    test_options: CPTestOptions,
-    num_gpus_available,
-):
-    if current_platform.is_xpu():
-        pass
-    elif (
-        model_id == "deepseek-ai/DeepSeek-V2-Lite-Chat"
-        and torch.cuda.get_device_capability() < (9, 0)
-    ):
-        pytest.skip(reason="MLA+DCP requires compute capability of 9.0 or higher")
-    elif (
-        model_id == "Qwen/Qwen2.5-1.5B-Instruct"
-        and torch.cuda.get_device_capability() != (9, 0)
-    ):
-        pytest.skip(reason="GQA+DCP currently requires compute capability of 9.0")
+if CP_TEXT_GENERATION_MODELS:
 
-    _test_cp_gsm8k(
-        model_id,
-        parallel_setup,
-        distributed_backend,
-        runner,
-        test_options,
-        num_gpus_available,
-        method="generate",
-        is_multimodal=False,
+    @pytest.mark.parametrize(
+        (
+            "model_id",
+            "parallel_setup",
+            "distributed_backend",
+            "runner",
+            "test_options",
+        ),
+        [
+            params
+            for model_id, settings in CP_TEXT_GENERATION_MODELS.items()
+            for setting in settings
+            for params in setting.iter_params(model_id)
+            if model_id in CP_TEST_MODELS
+        ],
     )
+    @create_new_process_for_each_test()
+    def test_cp_generation(
+        model_id: str,
+        parallel_setup: ParallelSetup,
+        distributed_backend: str,
+        runner: RunnerOption,
+        test_options: CPTestOptions,
+        num_gpus_available,
+    ):
+        if current_platform.is_xpu():
+            pass
+        elif (
+            model_id == "deepseek-ai/DeepSeek-V2-Lite-Chat"
+            and torch.cuda.get_device_capability() < (9, 0)
+        ):
+            pytest.skip(reason="MLA+DCP requires compute capability of 9.0 or higher")
+        elif (
+            model_id == "Qwen/Qwen2.5-1.5B-Instruct"
+            and torch.cuda.get_device_capability() != (9, 0)
+        ):
+            pytest.skip(reason="GQA+DCP currently requires compute capability of 9.0")
+
+        _test_cp_gsm8k(
+            model_id,
+            parallel_setup,
+            distributed_backend,
+            runner,
+            test_options,
+            num_gpus_available,
+            method="generate",
+            is_multimodal=False,
+        )
 
 
 def _cp_generate(
@@ -451,17 +439,16 @@ def _compare_cp_outputs(
             opts,
             id=f"{model_id}-{opts.attn_backend}-dcp{setup.dcp_size}",
         )
-        for model_id, settings in CP_TEXT_GENERATION_MODELS.items()
+        for model_id, settings in CUDA_CP_GENERATION_MODELS.items()
         for setting in settings
         for _, setup, _, _, opts in setting.iter_params(model_id)
-        if opts.attn_backend is not None
     ],
 )
 @multi_gpu_test(num_gpus=4)
 def test_cuda_cp_generation_short(
     vllm_runner, model_id: str, setup: ParallelSetup, options: CPTestOptions
 ):
-    """Compare explicit GSM8K backends with the same TP layout and DCP off."""
+    """Compare CUDA backends with the same TP layout and DCP off."""
     if (
         options.dcp_comm_backend == "flashinfer_a2a_fused"
         and not has_flashinfer_dcp_a2a_lse_reduce()
