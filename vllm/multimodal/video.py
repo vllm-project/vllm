@@ -19,6 +19,7 @@ from vllm.multimodal.video_decoders import (
     resolve_video_backend_kwargs,
 )
 from vllm.utils.import_utils import PlaceholderModule
+from vllm.utils.math_utils import is_non_negative_number
 from vllm.utils.registry import ExtensionManager
 
 try:
@@ -32,6 +33,11 @@ logger = init_logger(__name__)
 DecodedFrames: TypeAlias = npt.NDArray | torch.Tensor
 """Decoded video frames: a host `np.ndarray`, or a device `torch.Tensor`
 when a GPU decoding codec is used (e.g. torchcodec with `device="cuda"`)."""
+
+
+def _is_positive_number(x: int | float) -> bool:
+    """Return whether `x` is a finite, positive int or float (excluding bool)."""
+    return is_non_negative_number(x) and x > 0
 
 
 def _frame_nbytes(frames: DecodedFrames) -> int:
@@ -740,16 +746,9 @@ class DynamicVideoBackend(VideoBackend):
         fps = target.fps
         max_frame_idx = total_frames_num - 1
 
-        if (
-            total_frames_num <= 0
-            or not math.isfinite(original_fps)
-            or original_fps <= 0
-            or not math.isfinite(duration)
-            or duration <= 0
-            or not math.isfinite(fps)
-            or fps <= 0
-            or not math.isfinite(max_duration)
-            or max_duration <= 0
+        if not all(
+            _is_positive_number(value)
+            for value in (total_frames_num, original_fps, duration, fps, max_duration)
         ):
             raise ValueError(
                 "video sampling inputs must be positive and finite: "
@@ -1546,11 +1545,9 @@ class ClefOmniVideoBackend(VideoBackend):
         target: VideoTargetMetadata,
         **kwargs,
     ) -> list[int]:
-        if not math.isfinite(source.original_fps) or source.original_fps <= 0:
+        if not _is_positive_number(source.original_fps):
             raise ValueError("video has an unknown frame rate")
-        if not math.isfinite(target.fps):
-            raise ValueError(f"fps must be a finite number, got {target.fps}")
-        if target.fps <= 0:
+        if not _is_positive_number(target.fps):
             raise ValueError(f"fps must be positive, got {target.fps}")
         step = source.original_fps / target.fps
         indices = []
