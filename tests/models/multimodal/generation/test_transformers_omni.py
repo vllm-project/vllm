@@ -78,7 +78,7 @@ def test_transformers_omni_generation(
 ):
     """Every modality the model takes in one request, against the same model on HF."""
     # TODO: Remove once huggingface/transformers#51077 is released
-    gemma3n_syncs = Version(transformers.__version__) < Version("5.25.0.dev0")
+    gemma3n_syncs = Version(transformers.__version__) < Version("5.26.0.dev0")
     if model_id == "google/gemma-3n-E2B-it" and gemma3n_syncs:
         monkeypatch.setenv("VLLM_GPU_SYNC_CHECK", "warn")
     settings = OMNI_MODEL_SETTINGS[model_id]

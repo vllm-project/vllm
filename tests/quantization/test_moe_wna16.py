@@ -137,6 +137,34 @@ def test_moe_wna16_accepts_channelwise_gptq_activation_order():
             False,
             "group-wise scales",
         ),
+        (
+            WNA16MoEBackend.RDNA_HYBRID,
+            QuantizationArgs(
+                num_bits=4,
+                type=QuantizationType.INT,
+                strategy=QuantizationStrategy.GROUP,
+                symmetric=False,
+                dynamic=False,
+                group_size=128,
+            ),
+            True,
+            False,
+            "asymmetric",
+        ),
+        (
+            WNA16MoEBackend.RDNA_HYBRID,
+            QuantizationArgs(
+                num_bits=4,
+                type=QuantizationType.INT,
+                strategy=QuantizationStrategy.GROUP,
+                symmetric=True,
+                dynamic=False,
+                group_size=32,
+            ),
+            False,
+            False,
+            "group size",
+        ),
     ],
 )
 def test_wna16_oracle_rejects_incompatible_quant_structures(
@@ -235,7 +263,12 @@ def test_moe_wna16_setup_forwards_selected_backend(monkeypatch):
     )
     layer = SimpleNamespace(_expert_routing_tables=lambda: (None, None, None))
     captured = {}
-    kernel = object()
+    processed_layers: list[object] = []
+    kernel = SimpleNamespace(
+        fused_experts=SimpleNamespace(
+            process_weights_after_loading=processed_layers.append
+        )
+    )
 
     def fake_make_wna16_moe_kernel(**kwargs):
         captured.update(kwargs)
@@ -247,6 +280,7 @@ def test_moe_wna16_setup_forwards_selected_backend(monkeypatch):
 
     assert method.moe_kernel is kernel
     assert captured["backend"] == WNA16MoEBackend.HUMMING
+    assert processed_layers == [layer]
 
 
 def test_moe_wna16_humming_adapter_repacks_uint8_tensors():
