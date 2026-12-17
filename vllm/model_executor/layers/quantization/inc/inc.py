@@ -366,7 +366,14 @@ class INCConfig(QuantizationConfig):
 
     def _is_checkpoint_unquantized(self, prefix: str) -> bool:
         modules = self.checkpoint_unquantized_modules
-        return bool(modules) and (prefix in modules or f"model.{prefix}" in modules)
+        proj_name = prefix.rpartition(".")[2]
+        # Any shard decides, as fused layers may not store every shard (Gemma 4's
+        # `attention_k_eq_v` layers have no `v_proj`).
+        names = [prefix] + [
+            prefix.replace(proj_name, shard)
+            for shard in self.packed_modules_mapping.get(proj_name, [])
+        ]
+        return any(name in modules or f"model.{name}" in modules for name in names)
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
         from .schemes.factory import resolve_scheme
