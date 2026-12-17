@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NVIDIA HyperConnection kernels for Qwen4Exp."""
 
+import functools
 from dataclasses import dataclass
 from typing import TypeAlias
 
@@ -770,12 +771,336 @@ def hc_combine_norm(
     return out, y
 
 
+# ---------------------------------------------------------------------------
+# Fused HyperConnection kernels (float16 / bfloat16)
+# ---------------------------------------------------------------------------
+_HC_FUSED_HIDDEN = 2048
+_HC_FUSED_HC = 4
+_HC_FUSED_RANK = 256
+_HC_FUSED_K = 8192
+_HC_FUSED_PARTIAL_FLOATS = 24 * 32 * 272
+_HC_FUSED_MIN_CAPABILITY = (7, 5)
+_HC_FUSED_OPS = (
+    "qwen4_exp_hc_down_silu_fused",
+    "qwen4_exp_hc_up_gate_mix_fused",
+    "qwen4_exp_hc_up_gate_mix_large_fused",
+)
+
+
+def _hc_fused_ops_available() -> bool:
+    return all(hasattr(torch.ops._C, op) for op in _HC_FUSED_OPS)
+
+
+def hc_fused_available(device_index: int | None = None) -> bool:
+    """Whether the fused HC ops are built and supported on this device."""
+    if not current_platform.is_cuda():
+        return False
+    if device_index is not None and device_index < 0:
+        return False
+    if device_index is None:
+        try:
+            device_index = torch.accelerator.current_device_index()
+        except RuntimeError:
+            return False
+    return (
+        current_platform.has_device_capability(_HC_FUSED_MIN_CAPABILITY, device_index)
+        and _hc_fused_ops_available()
+    )
+
+
+def _hc_fused_aligned(tensor: torch.Tensor, alignment: int = 16) -> bool:
+    return tensor.data_ptr() % alignment == 0
+
+
+def _hc_fused_stream_id(device_index: int) -> int:
+    return torch.cuda.current_stream(device_index).cuda_stream
+
+
+def _hc_fused_new_partial(device_index: int) -> torch.Tensor:
+    return torch.empty(
+        (_HC_FUSED_PARTIAL_FLOATS,),
+        dtype=torch.float32,
+        device=torch.device("cuda", device_index),
+    )
+
+
+_HC_FUSED_STREAM_WORKSPACE_CACHE_SIZE = 16
+
+
+@functools.lru_cache(maxsize=_HC_FUSED_STREAM_WORKSPACE_CACHE_SIZE)
+def _hc_fused_stream_workspace(device_index: int, stream_id: int) -> torch.Tensor:
+    """Split-K partial buffer for eager launches, one per device and stream."""
+    return _hc_fused_new_partial(device_index)
+
+
+def _hc_fused_partial_workspace(
+    device_index: int, stream_id: int | None = None
+) -> torch.Tensor:
+    """Reusable split-K partial-sum buffer for the current launch.
+
+    Eager launches use a per-stream buffer so concurrent streams never share
+    one. During capture, allocate in the graph's memory pool so independent
+    graphs do not share a partial buffer across replays.
+    """
+    if stream_id is None:
+        stream_id = _hc_fused_stream_id(device_index)
+    with torch.accelerator.device_index(device_index):
+        if torch.cuda.is_current_stream_capturing():
+            return _hc_fused_new_partial(device_index)
+    return _hc_fused_stream_workspace(device_index, stream_id)
+
+
+def hc_down_silu_fused_supported(
+    xn: torch.Tensor,
+    w_down: torch.Tensor,
+    rank: int,
+    hc_count: int,
+    *,
+    combine: bool,
+) -> bool:
+    """Whether the fused down+SiLU kernel can consume this call."""
+    if envs.VLLM_BATCH_INVARIANT:
+        return False
+    if rank != _HC_FUSED_RANK or hc_count != _HC_FUSED_HC:
+        return False
+    if not (xn.is_cuda and w_down.is_cuda):
+        return False
+    if xn.device != w_down.device:
+        return False
+    if not hc_fused_available(xn.get_device()):
+        return False
+    if xn.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if w_down.dtype != xn.dtype:
+        return False
+    if xn.ndim != 2 or w_down.ndim != 2:
+        return False
+    num_tokens = xn.shape[0]
+    if num_tokens < 1 or num_tokens > 32:
+        return False
+    n_eff = rank + hc_count if combine else rank
+    if xn.shape[1] != _HC_FUSED_K:
+        return False
+    if w_down.shape[1] != _HC_FUSED_K or w_down.shape[0] < n_eff:
+        return False
+    if not (xn.is_contiguous() and w_down.is_contiguous()):
+        return False
+    return _hc_fused_aligned(xn) and _hc_fused_aligned(w_down)
+
+
+def hc_down_silu_fused(
+    xn: torch.Tensor,
+    w_down: torch.Tensor,
+    rank: int,
+    hc_count: int,
+    *,
+    combine: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fused down projection + SiLU + injection split."""
+    if not hc_down_silu_fused_supported(xn, w_down, rank, hc_count, combine=combine):
+        raise ValueError("hc_down_silu_fused: unsupported tensors or shapes")
+    num_tokens = xn.shape[0]
+    lowrank = xn.new_empty((num_tokens, rank))
+    injection = xn.new_empty((num_tokens, hc_count)) if combine else None
+    device_index = xn.get_device()
+    partial = _hc_fused_partial_workspace(
+        device_index, _hc_fused_stream_id(device_index)
+    )
+    torch.ops._C.qwen4_exp_hc_down_silu_fused(lowrank, injection, xn, w_down, partial)
+    return lowrank, injection
+
+
+def _hc_fused_up_tensors_supported(
+    lowrank: torch.Tensor,
+    xn: torch.Tensor,
+    w_up: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+    *,
+    allow_strided_xn: bool,
+) -> bool:
+    if envs.VLLM_BATCH_INVARIANT:
+        return False
+    if hc_count != _HC_FUSED_HC or hidden_size != _HC_FUSED_HIDDEN:
+        return False
+    if not (lowrank.is_cuda and xn.is_cuda and w_up.is_cuda):
+        return False
+    device = xn.device
+    if lowrank.device != device or w_up.device != device:
+        return False
+    if not hc_fused_available(xn.get_device()):
+        return False
+    if xn.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if lowrank.dtype != xn.dtype or w_up.dtype != xn.dtype:
+        return False
+    if lowrank.ndim != 2 or xn.ndim != 2 or w_up.ndim != 2:
+        return False
+    num_tokens = xn.shape[0]
+    if xn.shape[1] != hc_count * hidden_size or lowrank.shape != (
+        num_tokens,
+        _HC_FUSED_RANK,
+    ):
+        return False
+    if w_up.shape != (_HC_FUSED_K, _HC_FUSED_RANK):
+        return False
+    if not lowrank.is_contiguous() or not w_up.is_contiguous():
+        return False
+    if not (_hc_fused_aligned(lowrank) and _hc_fused_aligned(w_up)):
+        return False
+    if allow_strided_xn:
+        return xn.stride(1) == 1 and xn.stride(0) % 8 == 0 and _hc_fused_aligned(xn)
+    return xn.is_contiguous() and xn.stride(0) % 8 == 0 and _hc_fused_aligned(xn)
+
+
+def hc_up_gate_mix_fused_supported(
+    lowrank: torch.Tensor,
+    xn: torch.Tensor,
+    w_up: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+) -> bool:
+    """Whether the small-M fused up+gate-mix kernel can run this call."""
+    m = xn.shape[0] if xn.ndim >= 1 else 0
+    if m < 1 or m > 32:
+        return False
+    return _hc_fused_up_tensors_supported(
+        lowrank, xn, w_up, hc_count, hidden_size, allow_strided_xn=False
+    )
+
+
+def hc_up_gate_mix_fused(
+    lowrank: torch.Tensor,
+    xn: torch.Tensor,
+    w_up: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+) -> torch.Tensor:
+    """Fused up projection + sigmoid gate mix (1 <= M <= 32)."""
+    if not hc_up_gate_mix_fused_supported(lowrank, xn, w_up, hc_count, hidden_size):
+        raise ValueError("hc_up_gate_mix_fused: unsupported tensors or shapes")
+    out = xn.new_empty((xn.shape[0], _HC_FUSED_HIDDEN))
+    torch.ops._C.qwen4_exp_hc_up_gate_mix_fused(out, lowrank, xn, w_up)
+    return out
+
+
+def _hc_fused_large_m_supported(num_tokens: int) -> bool:
+    """Row-count eligibility of the prefill-size fused up+gate-mix kernel."""
+    return num_tokens >= 33
+
+
+def hc_up_gate_mix_large_fused_supported(
+    lowrank: torch.Tensor,
+    xn: torch.Tensor,
+    w_up: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+) -> bool:
+    """Whether the prefill-size fused up+gate-mix kernel can run."""
+    if xn.ndim < 1 or not _hc_fused_large_m_supported(xn.shape[0]):
+        return False
+    return _hc_fused_up_tensors_supported(
+        lowrank, xn, w_up, hc_count, hidden_size, allow_strided_xn=True
+    )
+
+
+def hc_up_gate_mix_large_fused(
+    lowrank: torch.Tensor,
+    xn: torch.Tensor,
+    w_up: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+) -> torch.Tensor:
+    """Fused up projection + sigmoid gate mix for supported prefill sizes.
+
+    Requires M >= 33; callers select sizes through
+    `hc_up_gate_mix_large_fused_supported`.
+    """
+    if not hc_up_gate_mix_large_fused_supported(
+        lowrank, xn, w_up, hc_count, hidden_size
+    ):
+        raise ValueError("hc_up_gate_mix_large_fused: unsupported tensors or shapes")
+    out = xn.new_empty((xn.shape[0], _HC_FUSED_HIDDEN))
+    torch.ops._C.qwen4_exp_hc_up_gate_mix_large_fused(out, lowrank, xn, w_up)
+    return out
+
+
+def warmup_hc_fused(
+    device_index: int | None = None,
+    *,
+    model_dtype: torch.dtype | None = None,
+    hidden_size: int | None = None,
+    hc_lowrank: int | None = None,
+    hc_count: int | None = None,
+) -> None:
+    """Create the eager split-K workspace and touch every kernel specialization.
+
+    Runs before CUDA-graph capture so no module loading or kernel launch
+    happens for the first time inside a capture. Optional model attributes
+    skip work that the loaded model cannot use.
+    """
+    if envs.VLLM_BATCH_INVARIANT or not current_platform.is_cuda():
+        return
+    if model_dtype is not None and model_dtype not in (torch.float16, torch.bfloat16):
+        return
+    if hidden_size is not None and hidden_size != _HC_FUSED_HIDDEN:
+        return
+    if hc_lowrank is not None and hc_lowrank != _HC_FUSED_RANK:
+        return
+    if hc_count is not None and hc_count != _HC_FUSED_HC:
+        return
+    if device_index is None:
+        device_index = torch.accelerator.current_device_index()
+    if not hc_fused_available(device_index):
+        return
+    device = torch.device("cuda", device_index)
+    with torch.accelerator.device_index(device_index):
+        _hc_fused_stream_workspace(device_index, _hc_fused_stream_id(device_index))
+        dtypes = (
+            (model_dtype,)
+            if model_dtype is not None
+            else (torch.float16, torch.bfloat16)
+        )
+        for dtype in dtypes:
+            w_down_combine = torch.zeros((272, _HC_FUSED_K), dtype=dtype, device=device)
+            w_down_plain = torch.zeros(
+                (_HC_FUSED_RANK, _HC_FUSED_K), dtype=dtype, device=device
+            )
+            w_up = torch.zeros(
+                (_HC_FUSED_K, _HC_FUSED_RANK), dtype=dtype, device=device
+            )
+            for m in (1, 16, 17, 24, 25, 32):
+                xn = torch.zeros((m, _HC_FUSED_K), dtype=dtype, device=device)
+                lowrank, _ = hc_down_silu_fused(
+                    xn, w_down_combine, _HC_FUSED_RANK, _HC_FUSED_HC, combine=True
+                )
+                hc_down_silu_fused(
+                    xn, w_down_plain, _HC_FUSED_RANK, _HC_FUSED_HC, combine=False
+                )
+                hc_up_gate_mix_fused(lowrank, xn, w_up, _HC_FUSED_HC, _HC_FUSED_HIDDEN)
+            for m in (33, 64, 65, 128, 129, 192, 193, 256, 288):
+                xn = torch.zeros((m, _HC_FUSED_K), dtype=dtype, device=device)
+                lowrank = torch.zeros((m, _HC_FUSED_RANK), dtype=dtype, device=device)
+                hc_up_gate_mix_large_fused(
+                    lowrank, xn, w_up, _HC_FUSED_HC, _HC_FUSED_HIDDEN
+                )
+    torch.accelerator.synchronize(device)
+
+
 __all__ = [
     "grouped_gemma_rmsnorm",
     "hc_combine",
     "hc_combine_norm",
     "hc_down_silu_sm100",
     "hc_down_silu_sm100_supported",
+    "hc_down_silu_fused",
+    "hc_down_silu_fused_supported",
     "hc_gate_mix",
     "hc_silu",
+    "hc_fused_available",
+    "hc_up_gate_mix_large_fused",
+    "hc_up_gate_mix_large_fused_supported",
+    "hc_up_gate_mix_fused",
+    "hc_up_gate_mix_fused_supported",
+    "warmup_hc_fused",
 ]

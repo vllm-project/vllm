@@ -45,17 +45,32 @@ from .ops.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
+    hc_down_silu_fused,
+    hc_down_silu_fused_supported,
     hc_down_silu_sm100,
     hc_down_silu_sm100_supported,
     hc_down_silu_triton,
     hc_gate_mix,
     hc_silu,
+    hc_up_gate_mix_fused,
+    hc_up_gate_mix_fused_supported,
+    hc_up_gate_mix_large_fused,
+    hc_up_gate_mix_large_fused_supported,
     hc_up_gate_mix_small_m_supported,
     hc_up_gate_mix_tcgen05,
     hc_up_gate_mix_tcgen05_supported,
     hc_up_gate_mix_triton,
     hc_up_gate_mix_triton_supported,
 )
+
+
+def _large_fused_shape_preferred(num_tokens: int) -> bool:
+    """Skip narrow 128-row tails where the partially filled block erases the
+    fusion gain."""
+    if num_tokens < 257:
+        return True
+    rem = num_tokens % 128
+    return not (rem and rem < 32)
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +147,7 @@ class GatedResidual(nn.Module):
             self._use_hc_down_silu_triton = (
                 not envs.VLLM_BATCH_INVARIANT
                 and current_platform.is_device_capability_family(80)
+                and weight.dtype in (torch.bfloat16, torch.float16)
                 and weight.shape[1] % 1024 == 0  # BLOCK_K 128 x split-K 8
             )
             # Measured on A100, A10, L40S, L4 and RTX 3080: the Triton path is
@@ -195,10 +211,19 @@ class GatedResidual(nn.Module):
         self, xn: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Down projection + SiLU; also returns injection logits if combined."""
-        if not self.use_combine:
-            return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
-
         num_tokens = xn.shape[0]
+        if not self.use_combine:
+            down_linear = self.input_mix_weight_down
+            if isinstance(down_linear, ReplicatedLinear):
+                weight = down_linear.weight
+                if hc_down_silu_fused_supported(
+                    xn, weight, self.hc_lowrank, self.hc_count, combine=False
+                ):
+                    return hc_down_silu_fused(
+                        xn, weight, self.hc_lowrank, self.hc_count, combine=False
+                    )
+            return hc_silu(down_linear(xn), self.hc_count), None
+
         # LoRA wraps the module after __init__; its delta must not be skipped.
         is_plain_linear = isinstance(
             self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
@@ -222,7 +247,8 @@ class GatedResidual(nn.Module):
                 self.hc_count,
             )
         if (
-            self._use_hc_down_silu_triton
+            is_plain_linear
+            and self._use_hc_down_silu_triton
             and 1 <= num_tokens <= self._hc_down_triton_max_m
         ):
             return hc_down_silu_triton(
@@ -231,6 +257,14 @@ class GatedResidual(nn.Module):
                 self.hc_lowrank,
                 self.hc_count,
             )
+        if is_plain_linear:
+            weight = self.input_mix_weight_down_block_inject.weight
+            if hc_down_silu_fused_supported(
+                xn, weight, self.hc_lowrank, self.hc_count, combine=True
+            ):
+                return hc_down_silu_fused(
+                    xn, weight, self.hc_lowrank, self.hc_count, combine=True
+                )
         down_and_injection = self.input_mix_weight_down_block_inject(xn)
         split_sizes = [self.hc_lowrank, self.hc_count, self.pad_size]
         lowrank, injection, _ = down_and_injection.split(split_sizes, dim=-1)
@@ -278,6 +312,22 @@ class GatedResidual(nn.Module):
                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)
             if self._use_hc_up_gate_mix_triton and num_tokens >= 32:
                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
+
+        # Existing specialized tensor-core paths above keep priority; fused
+        # WMMA kernels fill the remaining shape/device combinations.
+        if not lora:
+            if hc_up_gate_mix_fused_supported(
+                lowrank, xn, w_up, self.hc_count, self.hidden_size
+            ):
+                return hc_up_gate_mix_fused(
+                    lowrank, xn, w_up, self.hc_count, self.hidden_size
+                )
+            if hc_up_gate_mix_large_fused_supported(
+                lowrank, xn, w_up, self.hc_count, self.hidden_size
+            ) and _large_fused_shape_preferred(num_tokens):
+                return hc_up_gate_mix_large_fused(
+                    lowrank, xn, w_up, self.hc_count, self.hidden_size
+                )
 
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
         return hc_gate_mix(xn, gate, self.hc_count)
