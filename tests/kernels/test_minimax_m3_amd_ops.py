@@ -383,12 +383,7 @@ def test_swiglu_oai_split(m, inter, limit, dtype):
 
 @torch.inference_mode()
 def test_swiglu_oai_row_offset_past_int32_boundary():
-    """Regression test for int32 row-offset overflow in both SwiGLU-OAI kernels.
-
-    Uses a single strided backing buffer with only 4-5 logical rows so rows sit
-    on both sides of 2**31 (and past 2**32 for 1-byte FP8 output to catch
-    wrap-around aliasing back into row 0), avoiding a multi-GiB dense output.
-    """
+    """Check both SwiGLU-OAI kernels with strided rows past 2**31 and 2**32."""
     from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
         MXFP8_BLOCK_SIZE,
         MXFP8_SCALE_DTYPE,
