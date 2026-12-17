@@ -108,16 +108,28 @@ Each family key overrides a group of related histograms:
 | --- | --- |
 | `request_latency` | `vllm:e2e_request_latency_seconds`, `vllm:request_queue_time_seconds`, `vllm:request_inference_time_seconds`, `vllm:request_prefill_time_seconds`, `vllm:request_decode_time_seconds` |
 | `time_to_first_token` | `vllm:time_to_first_token_seconds` |
-| `inter_token_latency` | `vllm:inter_token_latency_seconds`, `vllm:request_time_per_output_token_seconds` |
+| `inter_token_latency` | `vllm:inter_token_latency_seconds` |
+| `request_time_per_output_token` | `vllm:request_time_per_output_token_seconds` |
 | `iteration_tokens` | `vllm:iteration_tokens_total` |
 | `request_params_n` | `vllm:request_params_n` |
 | `request_num_preemptions` | `vllm:request_num_preemptions` |
 | `request_tokens` | `vllm:request_prompt_tokens`, `vllm:request_generation_tokens`, `vllm:request_max_num_generation_tokens`, `vllm:request_params_max_tokens`, `vllm:request_prefill_kv_computed_tokens` |
 | `kv_cache_residency` | `vllm:kv_block_lifetime_seconds`, `vllm:kv_block_idle_before_evict_seconds`, `vllm:kv_block_reuse_gap_seconds` |
 
-Bucket values must be positive, finite, and strictly increasing; unknown
-family keys are rejected at startup. Families you do not list keep their
-default boundaries. The `request_tokens` defaults normally scale with
+The default time per output token (TPOT) buckets include boundaries at
+1, 2.5, 5, and 7.5 ms for fast decoding. These four boundaries add four
+TPOT bucket series per label combination. TPOT inherits an explicit
+`inter_token_latency` override when `request_time_per_output_token` is
+omitted. Set `request_time_per_output_token` to tune TPOT resolution
+around your latency target.
+
+```bash
+vllm serve Qwen/Qwen3-0.6B \
+    --custom-histogram-buckets '{"request_time_per_output_token": [0.001, 0.002, 0.005, 0.008, 0.01, 0.02, 0.05, 0.1, 1.0]}'
+```
+
+Bucket values must be positive, finite, and strictly increasing. Unknown
+family keys are rejected at startup. The `request_tokens` defaults scale with
 `--max-model-len`; an override replaces that computed list. The
 `kv_cache_residency` family only takes effect when `--kv-cache-metrics` is
 enabled.

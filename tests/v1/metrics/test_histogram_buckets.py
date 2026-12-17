@@ -91,6 +91,31 @@ DEFAULT_BUCKET_SNAPSHOTS: dict[str, list[float]] = {
         40.0,
         80.0,
     ],
+    "request_time_per_output_token": [
+        0.001,
+        0.0025,
+        0.005,
+        0.0075,
+        0.01,
+        0.025,
+        0.05,
+        0.075,
+        0.1,
+        0.15,
+        0.2,
+        0.3,
+        0.4,
+        0.5,
+        0.75,
+        1.0,
+        2.5,
+        5.0,
+        7.5,
+        10.0,
+        20.0,
+        40.0,
+        80.0,
+    ],
     "iteration_tokens": [
         1,
         8,
@@ -141,7 +166,7 @@ METRIC_FAMILIES: dict[str, str] = {
     "vllm:request_decode_time_seconds": "request_latency",
     "vllm:time_to_first_token_seconds": "time_to_first_token",
     "vllm:inter_token_latency_seconds": "inter_token_latency",
-    "vllm:request_time_per_output_token_seconds": "inter_token_latency",
+    "vllm:request_time_per_output_token_seconds": "request_time_per_output_token",
     "vllm:iteration_tokens_total": "iteration_tokens",
     "vllm:request_params_n": "request_params_n",
     "vllm:request_num_preemptions": "request_num_preemptions",
@@ -218,6 +243,7 @@ def test_bucket_family_keys():
         "request_latency",
         "time_to_first_token",
         "inter_token_latency",
+        "request_time_per_output_token",
         "iteration_tokens",
         "request_params_n",
         "request_num_preemptions",
@@ -316,6 +342,35 @@ def test_prometheus_logger_applies_overrides():
         assert set(found) == set(METRIC_FAMILIES)
         for metric_name, family in METRIC_FAMILIES.items():
             assert found[metric_name] == overridden[family], metric_name
+    finally:
+        unregister_vllm_metrics()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_itl", "expected_tpot"),
+    [
+        ({"inter_token_latency": [0.02, 0.1]}, [0.02, 0.1], [0.02, 0.1]),
+        (
+            {"request_time_per_output_token": [0.001, 0.005, 0.01]},
+            DEFAULT_BUCKET_SNAPSHOTS["inter_token_latency"],
+            [0.001, 0.005, 0.01],
+        ),
+    ],
+    ids=["legacy-itl-override", "tpot-only-override"],
+)
+def test_prometheus_logger_tpot_bucket_fallback(
+    overrides: dict[str, list[float]],
+    expected_itl: list[float],
+    expected_tpot: list[float],
+):
+    config = build_logger_config(
+        ObservabilityConfig(custom_histogram_buckets=overrides)
+    )
+    try:
+        PrometheusStatLogger(config)
+        found = collect_histogram_buckets()
+        assert found["vllm:inter_token_latency_seconds"] == expected_itl
+        assert found["vllm:request_time_per_output_token_seconds"] == expected_tpot
     finally:
         unregister_vllm_metrics()
 

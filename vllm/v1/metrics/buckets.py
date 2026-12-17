@@ -16,6 +16,7 @@ BucketFamilyKey = Literal[
     "request_latency",
     "time_to_first_token",
     "inter_token_latency",
+    "request_time_per_output_token",
     "iteration_tokens",
     "request_params_n",
     "request_num_preemptions",
@@ -104,6 +105,33 @@ INTER_TOKEN_LATENCY_BUCKETS: tuple[float, ...] = (
 )
 """Per-decode-step latencies: 10 ms fast decode up to multi-second stalls."""
 
+REQUEST_TIME_PER_OUTPUT_TOKEN_BUCKETS: tuple[float, ...] = (
+    0.001,
+    0.0025,
+    0.005,
+    0.0075,
+    0.01,
+    0.025,
+    0.05,
+    0.075,
+    0.1,
+    0.15,
+    0.2,
+    0.3,
+    0.4,
+    0.5,
+    0.75,
+    1.0,
+    2.5,
+    5.0,
+    7.5,
+    10.0,
+    20.0,
+    40.0,
+    80.0,
+)
+"""Per-request TPOT boundaries down to 1 ms."""
+
 ITERATION_TOKENS_BUCKETS: tuple[float, ...] = (
     1,
     8,
@@ -162,6 +190,7 @@ _STATIC_FAMILY_DEFAULTS: dict[str, tuple[float, ...]] = {
     "request_latency": REQUEST_LATENCY_BUCKETS,
     "time_to_first_token": TIME_TO_FIRST_TOKEN_BUCKETS,
     "inter_token_latency": INTER_TOKEN_LATENCY_BUCKETS,
+    "request_time_per_output_token": REQUEST_TIME_PER_OUTPUT_TOKEN_BUCKETS,
     "iteration_tokens": ITERATION_TOKENS_BUCKETS,
     "request_params_n": REQUEST_PARAMS_N_BUCKETS,
     "request_num_preemptions": REQUEST_NUM_PREEMPTIONS_BUCKETS,
@@ -216,8 +245,9 @@ def histogram_buckets(
             `request_tokens` family; required for that family and ignored
             otherwise.
         overrides: Mapping from family key to replacement bucket bounds.
-            A present key replaces the family's defaults verbatim. Values
-            must already be validated; the single validation point is
+            A present key replaces the family's defaults verbatim. Without
+            its own override, `request_time_per_output_token` inherits an
+            explicit `inter_token_latency` override. Values must be validated by
             `ObservabilityConfig.custom_histogram_buckets`.
 
     Returns:
@@ -229,8 +259,12 @@ def histogram_buckets(
 
 
     """
-    if overrides is not None and (custom := overrides.get(family)) is not None:
-        return list(custom)
+    if overrides is not None:
+        custom = overrides.get(family)
+        if custom is None and family == "request_time_per_output_token":
+            custom = overrides.get("inter_token_latency")
+        if custom is not None:
+            return list(custom)
     if family == "request_tokens":
         if max_model_len is None:
             raise ValueError(
