@@ -144,6 +144,36 @@ impl ValueOption<'_> {
     }
 }
 
+/// A value whose text carries no type marker: string options as raw text that
+/// ends before any of `terminators`, every other option as JSON, or `None`
+/// when none of `options` can be rendered.
+///
+/// When the schema constrains nothing there (every option takes any value of
+/// its type, a string among them) and `terminators` are all among the
+/// request's excludes, the value is the raw text alone: the JSON options then
+/// exclude the same substrings, so their text is a subset of the raw text.
+pub fn untyped_value(options: &[ValueOption<'_>], terminators: &[&str]) -> Option<Format> {
+    let excludes = &options.first()?.cx.options.excludes;
+    let unconstrained = options.iter().all(|option| matches!(option.source, OptionSource::Any));
+    let same_excludes = terminators
+        .iter()
+        .all(|terminator| excludes.iter().any(|exclude| exclude == terminator));
+    if unconstrained
+        && same_excludes
+        && let Some(string) = options.iter().find(|option| option.ty == JsonType::String)
+    {
+        return string.raw_string(terminators);
+    }
+    let values = options
+        .iter()
+        .filter_map(|option| match option.ty {
+            JsonType::String => option.raw_string(terminators),
+            _ => Some(option.json()),
+        })
+        .collect::<Vec<_>>();
+    (!values.is_empty()).then(|| one_of(values))
+}
+
 /// Request options that also apply to nested JSON schema regions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArgumentOptions {
@@ -439,15 +469,8 @@ mod tests {
         }
 
         fn parameter(&self, key: ParameterKey<'_>, options: &[ValueOption<'_>]) -> Option<Format> {
-            let values = options
-                .iter()
-                .filter_map(|option| match option.ty {
-                    JsonType::String => option.raw_string(&["</parameter>"]),
-                    _ => Some(option.json()),
-                })
-                .collect::<Vec<_>>();
-            (!values.is_empty())
-                .then(|| key.tag("<parameter=", ">", one_of(values), "</parameter>"))
+            let value = untyped_value(options, &["</parameter>"])?;
+            Some(key.tag("<parameter=", ">", value, "</parameter>"))
         }
     }
 
@@ -806,6 +829,73 @@ mod tests {
                         `</parameter>`
                       `\n`
             "#]],
+        );
+    }
+
+    #[test]
+    fn untyped_values_collapse_to_raw_text_only_when_it_covers_every_option() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "any": {},
+                "id": { "anyOf": [{ "type": "string" }, { "type": "integer" }] },
+                "nothing": { "type": "unknown", "nullable": true }
+            },
+            "required": ["any", "id", "nothing"]
+        });
+        // The terminator is among the excludes, so the JSON options exclude
+        // it too.
+        check_with(
+            schema.clone(),
+            &Untyped,
+            &ArgumentOptions {
+                excludes: vec!["</parameter>".to_string()],
+                ..Default::default()
+            },
+            expect![[r#"
+                sequence
+                  `\n`
+                  sequence
+                    tag `<parameter=any>` text excluding [`</parameter>`, `</parameter>`] `</parameter>`
+                    `\n`
+                  sequence
+                    tag `<parameter=id>` .. `</parameter>`
+                      or
+                        text excluding [`</parameter>`, `</parameter>`]
+                        json(integer) excluding [`</parameter>`]
+                    `\n`
+                  sequence
+                    tag `<parameter=nothing>` json(null) excluding [`</parameter>`] `</parameter>`
+                    `\n`
+            "#]],
+        );
+        // JSON options may contain the terminator, which the raw text excludes.
+        check(
+            schema,
+            &Untyped,
+            expect![[r#"
+            sequence
+              `\n`
+              sequence
+                tag `<parameter=any>` .. `</parameter>`
+                  or
+                    text excluding [`</parameter>`]
+                    json(number)
+                    json(boolean)
+                    json(null)
+                    json({ ... })
+                    json(any[])
+                `\n`
+              sequence
+                tag `<parameter=id>` .. `</parameter>`
+                  or
+                    text excluding [`</parameter>`]
+                    json(integer)
+                `\n`
+              sequence
+                tag `<parameter=nothing>` json(null) `</parameter>`
+                `\n`
+        "#]],
         );
     }
 
