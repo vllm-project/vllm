@@ -196,7 +196,10 @@ TPX_REGIONS = ("tssqe", "tinter", "tinters", "tshs")
 def peer_layout(tp: int = L.TP):
     """One parity's peer regions at the widest width: every rank's wo, shared
     and routed partials, `[src rank][token][hidden]` bf16 pairs; the column
-    owners' row sums (`B.push_stats`, tagged pairs); then TPX's."""
+    owners' row sums (`B.push_stats`, or the owner units' `B._push_stat_entry`;
+    tagged pairs); then TPX's."""
+    # ar2 / ar3 also hold the own-column sums at slot [TP] (`AR.owner_shot`):
+    # (tp + 1) S_MAX H / 2 words, within these tp S_MAX H / 2 pairs
     ar = tp * S_MAX * H // 2
     st = NRED * S_MAX * B.STAT_SLOTS
     picks = S_MAX * L.TOPK

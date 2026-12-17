@@ -201,16 +201,17 @@ BOUNDS = {"res_out": (0.9999, 6e-3), "out": (0.999, 6e-3)}
 
 # (tp, routed experts, MXFP8 shared up / down, widths). The experts: "ep"
 # whole by rank; "tp" every expert's rows as the layers load them without EP.
-# Widths 1, 2, 3, the D1 / D2 verify steps (7, 14) and the edges of
-# `runtime.MAX_ROWS` (16, one MFMA token tile).
+# Widths 1, 2, 3, the D1 / D2 verify steps (7, 14), the edges of
+# `runtime.MAX_ROWS` (16, one MFMA token tile) and of the two-shot widths (5),
+# and TPX's owner units at 1 to 4 a boundary task (TP8 5; TP4 7, 12, 16).
 CASES = {
     "tp8-ep": (8, "ep", (False, False), (1, 2, 3, 8, 15, 16)),
-    "tp8-tp": (8, "tp", (False, False), (1, 2, 7, 14, 16)),
+    "tp8-tp": (8, "tp", (False, False), (1, 2, 5, 7, 14, 16)),
     "tp8-tp-mxfp8-down": (8, "tp", (False, True), (7,)),
     "tp8-ep-mxfp8": (8, "ep", (True, True), (7,)),
     "tp8-ep-mxfp8-down": (8, "ep", (False, True), (15,)),
     "tp4-ep": (4, "ep", (False, False), (1, 16)),
-    "tp4-tp": (4, "tp", (False, False), (7, 16)),
+    "tp4-tp": (4, "tp", (False, False), (7, 12, 16)),
     "tp8-ep-kv-past-4gib": (8, "ep", (False, False), (7,)),
     "tp8-ep-packed-proj": (8, "ep", (False, False), (1, 16)),
 }

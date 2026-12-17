@@ -36,6 +36,7 @@ from vllm.models.ergo.amd.mono.ops import (
     lds_signal,
     lds_wait_ge,
     rsrc,
+    sched_barrier,
     traced,
     uniform,
     wave_sum,
@@ -116,12 +117,24 @@ def xq_to_lds(c):
     s, tid, xl = c["S"], c["tid"], c["xq_lds"]
     n4 = s * H // 16
     r_x = rsrc(c["xq"], s * H)
+    # TPX: every load in flight before the first store; the scheduler would
+    # otherwise sink each load to its store under the TPX build's pressure
+    pin = c["tpx"]
+    vs = []
     for i in range_constexpr((n4 + THREADS - 1) // THREADS):
         e = fx.min(tid + THREADS * i, n4 - 1)
         t, q = e // (H // 16), e % (H // 16)
         v = _ld4(r_x, t * (H // 4) + 4 * q, CM_DEV)
-        if tid + THREADS * i < n4:
-            fx.ptr_store(v, xl + (t * XQ_PITCH // 4 + 4 * q))
+        vs.append((t, q, v))
+        if const_expr(not pin):  # noqa: SIM102
+            if tid + THREADS * i < n4:
+                fx.ptr_store(v, xl + (t * XQ_PITCH // 4 + 4 * q))
+    if const_expr(pin):
+        sched_barrier()
+        for i in range_constexpr(len(vs)):
+            t, q, v = vs[i]
+            if tid + THREADS * i < n4:
+                fx.ptr_store(v, xl + (t * XQ_PITCH // 4 + 4 * q))
     ns = s * H // 32 // 4
     for i in range_constexpr((ns + THREADS - 1) // THREADS):
         e = fx.min(tid + THREADS * i, ns - 1)

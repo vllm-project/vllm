@@ -314,7 +314,7 @@ steps:
   # the stock routed experts without EP (output-sharded w2) against a float64
   # reference
   - pytest -v -s tests/models/ergo/amd/test_tp_experts.py
-  # the SDMA all-gather of the TP experts' prefill chain, on 8 ranks
+  # the SDMA all-gather of the TP experts' prefill chain, on 2, 4 and 8 ranks
   - pytest -v -s tests/distributed/test_rocm_sdma_all_gather.py
 
 - label: ":amd: (MI355) MiniMax M3 MonoKernel"
