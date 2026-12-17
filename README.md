@@ -78,6 +78,21 @@ Visit our [documentation](https://docs.vllm.ai/en/latest/) to learn more.
 - [Quickstart](https://docs.vllm.ai/en/latest/getting_started/quickstart.html)
 - [List of Supported Models](https://docs.vllm.ai/en/latest/models/supported_models.html)
 
+## 8×B200 End-to-End Integration Results (`Static EP` vs `#73053 + #73582`)
+
+We compared **Static EP** with [#73053](https://github.com/vllm-project/vllm/pull/73053) and [#73582](https://github.com/vllm-project/vllm/pull/73582) together on eight NVIDIA B200 GPUs with disaggregated prefill and decode. Both configurations used `CompilationMode.NONE`, `custom_ops=["all"]`, `vllm_c` RMSNorm, frozen autotune caches and `num_redundant_experts=0`. We observed zero preemptions and no external GPU contention. The covariance runs used standard per-layer asynchronous migration. Packed zero-SM Copy Engine transfers are a separate follow-up.
+
+| Model | Workload | Metric | Static EP | `#73053 + #73582` | Speedup |
+| --- | --- | --- | ---: | ---: | ---: |
+| **DeepSeek-V4.1-Flash** (`DP8 TP1 EP8`) | Prefill (`C1–C3`, 6,055 requests) | 3-suite mean (`med5`) | `30.434 s` | **`29.736 s`** | **`+2.35%`** (`C1 +6.64%`, `C2 +0.68%`, `C3 +0.19%`) |
+| **DeepSeek-V4.1-Flash** | Pure decode (`B=768`, DSpark `K=3`, 4,608 requests) | Pure TPOT / body `tok/s` | `7.281 ms` / `100,740` | **`7.118 ms`** / **`103,525`** | **`+2.29%`** / **`+2.76%`** (`+0.85%` including `173 ms` settle) |
+| **Inkling-FP8** (`TP8 EP8 DP1`)\* | Prefill (`C1–C3`, 695 requests) | 3-suite mean (`med5`) | `41.606 s` | **`40.177 s`** | **`+3.56%`** (`C1 +5.43%`, `C2 +4.51%`, `C3 +0.86%`) |
+| **Inkling-FP8**\* | Pure decode (`B=512`, MTP `K=3`, 3,072 requests) | Pure TPOT / body `tok/s` | `28.686 ms` / `17,283` | **`28.577 ms`** / **`17,377`** | **`+0.38%`** / **`+0.54%`** (`+0.30%` including `428 ms` settle) |
+
+\* Inkling-FP8 used experimental EPLB wiring. The results measure the combined effect of both PRs.
+
+For prefill time and time per output token (TPOT), speedup is `Static EP / combined - 1`. For throughput, it is `combined / Static EP - 1`. Body throughput excludes the wave-tail settling interval. The parenthetical decode gains include it.
+
 ## Contributing
 
 We welcome and value any contributions and collaborations.
