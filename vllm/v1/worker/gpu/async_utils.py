@@ -237,6 +237,14 @@ class AsyncOutput(AsyncModelRunnerOutput):
 
         if self.logprobs_tensors is not None:
             self.model_runner_output.logprobs = self.logprobs_tensors.tolists()
+            if self.logprobs_tensors.grammar_log_z is not None:
+                self.model_runner_output.grammar_log_z = (
+                    self.logprobs_tensors.grammar_log_z.numpy()
+                )
+            if self.logprobs_tensors.grammar_allowed_count is not None:
+                self.model_runner_output.grammar_allowed_count = (
+                    self.logprobs_tensors.grammar_allowed_count.numpy()
+                )
         self.model_runner_output.prompt_logprobs_dict = self.prompt_logprobs_dict
         self.model_runner_output.prompt_token_id_logprobs_dict = (
             self.prompt_token_id_logprobs_dict

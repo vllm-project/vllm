@@ -131,6 +131,8 @@ class ChatCompletionLogProbsContent(ChatCompletionLogProb):
     # shared with the super class.
     field_names: ClassVar[set[str] | None] = None
     top_logprobs: list[ChatCompletionLogProb] = Field(default_factory=list)
+    grammar_log_z: float | None = None
+    grammar_allowed_count: int | None = None
 
 
 class ChatCompletionLogProbs(OpenAIBaseModel):

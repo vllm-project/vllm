@@ -411,6 +411,8 @@ class EngineCoreOutputs(
     # each output's rows in output order, with its first row in
     # cu_num_generated_tokens; slice_request(i) gives output i's rows.
     packed_logprobs: LogprobsLists | None = None
+    packed_grammar_log_z: np.ndarray | None = None
+    packed_grammar_allowed_count: np.ndarray | None = None
 
     def __post_init__(self):
         if self.timestamp == 0.0:

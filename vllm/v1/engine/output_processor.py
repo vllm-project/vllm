@@ -771,6 +771,8 @@ class OutputProcessor:
         weight_version: str | None = None,
         packed_logprobs: LogprobsLists | None = None,
         first_output_idx: int = 0,
+        packed_grammar_log_z: np.ndarray | None = None,
+        packed_grammar_allowed_count: np.ndarray | None = None,
     ) -> OutputProcessorOutput:
         """Process the EngineCoreOutputs:
         1) Compute stats for logging
@@ -876,7 +878,11 @@ class OutputProcessor:
                 # 3) Compute sample and prompt logprobs for request,
                 # if required.
                 req_state.logprobs_processor.update_from_output(
-                    engine_core_output, packed_logprobs, output_idx
+                    engine_core_output,
+                    packed_logprobs,
+                    output_idx,
+                    packed_grammar_log_z=packed_grammar_log_z,
+                    packed_grammar_allowed_count=packed_grammar_allowed_count,
                 )
 
             streaming_chunk_boundary = req_state.streaming_input and (

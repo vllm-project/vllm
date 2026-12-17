@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -9,6 +11,9 @@ import vllm.envs as envs
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.structured_outputs import PremaskGrammarStats
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
 
 # Upper bound on the topk kernel's per-iteration gather width.
@@ -37,16 +42,16 @@ def _topk_log_softmax_kernel(
         max_val = tl.max(tl.maximum(logits, max_val))
     max_val = max_val.to(tl.float32)
 
-    se = 0.0
+    se = tl.zeros((), dtype=tl.float64)
     for i in range(0, vocab_size, BLOCK_SIZE):
         block = i + tl.arange(0, BLOCK_SIZE)
         logits = tl.load(row_ptr + block, mask=block < vocab_size, other=0.0)
-        # NOTE(woosuk): Make sure that logits and all following operations use FP32.
+        # Shifted FP32 exp + FP64 scalar sum prevents FP32 logsumexp cancellation.
         logits = logits.to(tl.float32)
         e = tl.exp(logits - max_val)
         e = tl.where(block < vocab_size, e, 0.0)
-        se += tl.sum(e)
-    lse = tl.log(se)
+        se += tl.sum(e).to(tl.float64)
+    lse = tl.log(se).to(tl.float32)
 
     for j in range(0, topk, TOPK_BLOCK_SIZE):
         k_offset = j + tl.arange(0, TOPK_BLOCK_SIZE)
@@ -58,6 +63,32 @@ def _topk_log_softmax_kernel(
         logits = logits.to(tl.float32)
         o = logits - max_val - lse
         tl.store(output_ptr + req_idx * topk + k_offset, o, mask=k_mask)
+
+
+@triton.jit
+def _apply_premask_sampled_logprobs_kernel(
+    scores_ptr,
+    scores_stride,
+    logits_ptr,
+    logits_stride,
+    sampled_ids_ptr,
+    raw_max_ptr,
+    raw_log_se_ptr,
+    masked_rows_ptr,
+    vocab_size,
+):
+    row = tl.program_id(0).to(tl.int64)
+    is_masked = tl.load(masked_rows_ptr + row)
+    if is_masked == 0:
+        return
+    tok = tl.load(sampled_ids_ptr + row).to(tl.int64)
+    if tok < 0 or tok >= vocab_size:
+        return
+    raw_logit = tl.load(logits_ptr + row * logits_stride + tok).to(tl.float32)
+    raw_max = tl.load(raw_max_ptr + row)
+    raw_log_se = tl.load(raw_log_se_ptr + row)
+    # Sampled token is guaranteed grammar-allowed, so its raw logit is intact.
+    tl.store(scores_ptr + row * scores_stride, (raw_logit - raw_max) - raw_log_se)
 
 
 @triton.jit
@@ -127,6 +158,7 @@ def compute_topk_scores(
     expanded_idx_mapping: torch.Tensor | None = None,
     max_per_req_token_ids: int = 0,
     logits_mode: bool = False,
+    premask_stats: "PremaskGrammarStats | None" = None,
 ) -> LogprobsTensors:
     assert num_logprobs >= 0
     batch_size, vocab_size = logits.shape
@@ -190,12 +222,25 @@ def compute_topk_scores(
         BLOCK_SIZE=8192,
     )
     is_tensor = isinstance(cu_num_logits, torch.Tensor)
+    if premask_stats is not None and not logits_mode:
+        _apply_premask_sampled_logprobs_kernel[(batch_size,)](
+            scores,
+            scores.stride(0),
+            logits,
+            logits.stride(0),
+            sampled_token_ids,
+            premask_stats.raw_max,
+            premask_stats.raw_log_se,
+            premask_stats.masked_rows,
+            logits.shape[-1],
+        )
     return LogprobsTensors(
         logprob_token_ids=logprob_token_ids,
         logprobs=scores,
         selected_token_ranks=token_ranks,
         cu_num_generated_tokens=None if is_tensor else cu_num_logits,
         cu_num_generated_tokens_tensor=cu_num_logits if is_tensor else None,
+        grammar_log_z=None if premask_stats is None else premask_stats.grammar_log_z,
     )
 
 

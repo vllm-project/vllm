@@ -375,6 +375,8 @@ class LLMEngine:
                 iteration_stats=iteration_stats,
                 weight_version=outputs.weight_version,
                 packed_logprobs=outputs.packed_logprobs,
+                packed_grammar_log_z=outputs.packed_grammar_log_z,
+                packed_grammar_allowed_count=outputs.packed_grammar_allowed_count,
             )
 
             mm_processor_cache = self.renderer.mm_processor_cache

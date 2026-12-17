@@ -35,7 +35,7 @@ class MonoSampler(Sampler):
         super().add_request(req_idx, sampling_params)
         self.mono_req_ok[req_idx] = request_supported(self, req_idx, sampling_params)
 
-    def __call__(self, logits, input_batch):
+    def __call__(self, logits, input_batch, premask_stats=None):
         head = self.mono_head
         served = head.take(input_batch) if head is not None else None
         if served is None:
@@ -48,7 +48,7 @@ class MonoRejectionSampler(RejectionSampler):
         self.__dict__ = base.__dict__
         self.mono_head: MonoLmHead | None = None
 
-    def __call__(self, logits, input_batch, draft_logits=None):
+    def __call__(self, logits, input_batch, draft_logits=None, premask_stats=None):
         head = self.mono_head
         served = head.take(input_batch) if head is not None else None
         if served is None:

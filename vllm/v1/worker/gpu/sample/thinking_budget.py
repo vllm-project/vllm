@@ -110,7 +110,12 @@ class ThinkingBudgetState:
             self.thinking_token_budget.copy_to_uva()
             self._budget_dirty = False
 
-    def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> None:
+    def apply(
+        self,
+        logits: torch.Tensor,
+        ctx: LogitsContext,
+        allowed_count: torch.Tensor | None = None,
+    ) -> None:
         idx_mapping_np = ctx.idx_mapping_np
         if not self.enabled or not np.any(self.use_thinking_budget[idx_mapping_np]):
             return
@@ -130,6 +135,7 @@ class ThinkingBudgetState:
             self.reasoning_start_token_ids,
             self.natural_reasoning_end_token_ids,
             self.reasoning_end_token_ids,
+            allowed_count=allowed_count,
         )
 
 
@@ -266,6 +272,8 @@ def _thinking_budget_kernel(
     reasoning_start_token_ids_ptr,
     natural_reasoning_end_token_ids_ptr,
     reasoning_end_token_ids_ptr,
+    allowed_count_ptr,
+    HAS_ALLOWED_COUNT: tl.constexpr,
     START_LEN: tl.constexpr,
     NATURAL_END_LEN: tl.constexpr,
     END_LEN: tl.constexpr,
@@ -363,6 +371,8 @@ def _thinking_budget_kernel(
 
     force_token_id = tl.load(reasoning_end_token_ids_ptr + end_prefix_len)
     tl.store(logits_ptr + token_idx * logits_stride + force_token_id, 1.0e9)
+    if HAS_ALLOWED_COUNT:
+        tl.store(allowed_count_ptr + token_idx, 1)
 
 
 def apply_thinking_budget(
@@ -380,6 +390,7 @@ def apply_thinking_budget(
     reasoning_start_token_ids: torch.Tensor,
     natural_reasoning_end_token_ids: torch.Tensor,
     reasoning_end_token_ids: torch.Tensor,
+    allowed_count: torch.Tensor | None = None,
 ) -> None:
     num_tokens = logits.shape[0]
     start_len = reasoning_start_token_ids.shape[0]
@@ -418,6 +429,8 @@ def apply_thinking_budget(
         reasoning_start_token_ids,
         natural_reasoning_end_token_ids,
         reasoning_end_token_ids,
+        allowed_count if allowed_count is not None else logits,
+        HAS_ALLOWED_COUNT=allowed_count is not None,
         START_LEN=start_len,
         NATURAL_END_LEN=natural_end_len,
         END_LEN=end_len,
