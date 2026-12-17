@@ -595,10 +595,7 @@ class MistralConfigParser(ConfigParserBase):
             )
             config_dict["max_position_embeddings"] = max_position_embeddings
 
-        from vllm.transformers_utils.configs.mistral import (
-            adapt_config_dict,
-            drop_trunk_quantization_without_scales,
-        )
+        from vllm.transformers_utils.configs.mistral import adapt_config_dict
 
         # Get missing fields from HF config if available
         try:
@@ -611,7 +608,6 @@ class MistralConfigParser(ConfigParserBase):
         except OSError:  # Not found
             hf_config_dict = {}
 
-        param_mt: dict[str, Any] | None = None
         if config_dict.get("dtype") is None:
             with _mistral_patch_hf_hub_constants():
                 model_str = model if isinstance(model, str) else model.as_posix()
@@ -630,17 +626,6 @@ class MistralConfigParser(ConfigParserBase):
                         "Inferred from consolidated*.safetensors files "
                         f"{config_dict['dtype']} dtype."
                     )
-
-        # Trust the stored tensors over a params.json `quantization`
-        # block that a BF16-trunk, packed-MXFP4 checkpoint may carry.
-        if (config_dict.get("converted") or {}).get("PackMxfp4RoutedExperts"):
-            if param_mt is None:
-                with _mistral_patch_hf_hub_constants():
-                    model_str = model if isinstance(model, str) else model.as_posix()
-                    param_mt = get_safetensors_params_metadata(
-                        model_str, revision=revision
-                    )
-            drop_trunk_quantization_without_scales(config_dict, param_mt or {})
 
         config = adapt_config_dict(config_dict, defaults=hf_config_dict)
 

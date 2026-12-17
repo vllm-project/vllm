@@ -2088,12 +2088,7 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        from vllm.models.mistral.mistral_large5.nvidia.fp8_scales import (
-            exclude_ml5_modules_without_fp8_scales,
-        )
-
         HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
-        exclude_ml5_modules_without_fp8_scales(vllm_config)
 
         # FlashInfer's autotuner picks MoE tactics with every SM, but the routed
         # experts can run in a green context holding fewer SMs (see

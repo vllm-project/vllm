@@ -725,7 +725,6 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         self.v_dim = self.num_v_heads * self.num_householder * self.head_v_dim
         self.output_dim = self.num_v_heads * self.head_v_dim
         hidden_size = config.hidden_size
-        quant_config = vllm_config.quant_config
 
         # q, k, v and the output gate read the same input, and so do the decay and
         # beta logits: one GEMM per group quantizes and reads the input once.
@@ -733,7 +732,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             hidden_size,
             [self.q_dim, self.k_dim, self.v_dim, self.output_dim],
             bias=False,
-            quant_config=quant_config,
+            quant_config=None,
             prefix=f"{prefix}.wqkv_gate",
         )
         # Per-head decay/beta projections stay BF16: a few dozen outputs per rank
@@ -770,7 +769,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             bias=False,
             input_is_parallel=True,
             reduce_results=reduce_results,
-            quant_config=quant_config,
+            quant_config=None,
             prefix=f"{prefix}.o_proj",
         )
 

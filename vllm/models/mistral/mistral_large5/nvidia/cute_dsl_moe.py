@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tactics and warm-up shared by ML5's CuTe-DSL routed experts (MXFP8 and W4A8).
+"""Tactics and warm-up of ML5's CuTe-DSL routed experts.
 
 Calls `flashinfer.fused_moe.cute_dsl_fused_moe`, whose tactic is picked per
 token count in one of three ways:

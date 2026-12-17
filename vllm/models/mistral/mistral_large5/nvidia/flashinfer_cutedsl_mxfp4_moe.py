@@ -55,6 +55,14 @@ def _flashinfer_version() -> str:
     return __version__
 
 
+def _mma_scales(scales: torch.Tensor) -> torch.Tensor:
+    """Block scales (E, N, K/32) as (32, 4, N/128, 4, K/128, E) over contiguous
+    per-expert 128x4 tiles, the layout CuTe-DSL reads."""
+    experts, rows, blocks = scales.shape
+    tiles = scales.reshape(experts, rows // 128, 4, 32, blocks // 4, 4)
+    return tiles.permute(0, 1, 4, 3, 2, 5).contiguous().permute(3, 4, 1, 5, 2, 0)
+
+
 class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
     """Standard routed experts; CuTe owns activation and top-k reduction."""
 
@@ -68,6 +76,26 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
         self._tactics: dict[int, tuple] | None = None
         self.clamped_relu2_limit: torch.Tensor | None = None
         self.alpha: torch.Tensor | None = None
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        return (
+            w13_weight.data,
+            w2_weight.data,
+            _mma_scales(w13_weight_scale.data),
+            _mma_scales(w2_weight_scale.data),
+            w13_bias,
+            w2_bias,
+        )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self._run_moe is not None:
