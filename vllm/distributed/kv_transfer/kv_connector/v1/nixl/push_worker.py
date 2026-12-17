@@ -51,6 +51,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HB_NOTIF_PREFIX,
     KV_CHECKSUM_NOTIF_PREFIX,
+    PUSH_ABORT_NOTIF_PREFIX,
     PUSH_REG_NOTIF_PREFIX,
     NixlConnectorMetadata,
     RemoteMeta,
@@ -102,9 +103,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._hb_handshake_notif_only = True
 
         # TTL (seconds) for unmatched D-side PUSH_REG registrations stashed on P.
-        # Matches the scheduler's ``push_registration_timeout`` (defaulting to
-        # ``decoder_kv_blocks_ttl``) so P never drops an in-flight registration
-        # before D's own watchdog expires.
+        # Use the same default as the D-side registration watchdog.
         decoder_kv_blocks_ttl = self.kv_transfer_config.get_from_extra_config(
             "decoder_kv_blocks_ttl", 480
         )
@@ -140,6 +139,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # kept in non-decreasing insertion order so expired entries can be
         # evicted in O(k) without scanning the whole dict.
         self._pending_d_registration_deadlines: dict[TransferId, float] = {}
+        # Multiple D ranks can register the same transfer. Never abort a
+        # duplicate while its matched WRITE or handshake is still pending.
+        self._matched_push_ids: dict[ReqId, TransferId] = {}
         # Requests being submitted or with WRITEs in flight -> destination
         # engine. Guarded by ``_sending_transfers_lock``.
         self._inflight_pushes: dict[ReqId, EngineId] = {}
@@ -150,7 +152,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._finished_blocks_inbox = queue.Queue[
             tuple[str, BlockIds, TransferId, bytes | None]
         ]()
-        self._pending_completion_notifs: queue.Queue[bytes] = queue.Queue()
+        self._pending_completion_notifs: queue.Queue[tuple[str, bytes]] = queue.Queue()
+        # D-side: one terminal status per producer agent for multi-writer loads.
+        self._push_recv_status: dict[ReqId, dict[str, bool]] = {}
+        self._abort_notif_inbox: queue.Queue[tuple[EngineId, ReqId]] = queue.Queue()
         # D-side, main thread: KV checksums received on completion notifs,
         # reported by the get_transfer_results that drains the notifs.
         self._received_kv_checksums: dict[ReqId, bytes] = {}
@@ -325,6 +330,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     except queue.Empty:
                         break
                     self._push_finished_blocks.pop(rid, None)
+                    self._matched_push_ids.pop(rid, None)
                     self._push_kv_checksums.pop(rid, None)
 
                 # 3c. Evict pending D registrations for P requests that ended
@@ -334,20 +340,27 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         aborted_tid = self._evict_pending_reg_inbox.get_nowait()
                     except queue.Empty:
                         break
-                    self._pending_d_registrations.pop(aborted_tid, None)
-                    self._pending_d_registration_deadlines.pop(aborted_tid, None)
+                    self._evict_pending_registration(aborted_tid)
 
                 # 3d. Drop unmatched D registrations whose TTL has elapsed
                 # (e.g. PUSH_REG arrived after P's lease expired or after abort).
                 self._evict_expired_pending_registrations()
 
+                # Abort notifs whose reverse handshake just finished.
+                while True:
+                    try:
+                        engine_id, rid = self._abort_notif_inbox.get_nowait()
+                    except queue.Empty:
+                        break
+                    self._send_push_abort(engine_id, rid)
+
                 # 4. NIXL notifs: route PUSH_REG; forward the rest.
-                for notifs in self.nixl_wrapper.get_new_notifs().values():
+                for agent, notifs in self.nixl_wrapper.get_new_notifs().items():
                     for notif in notifs:
                         if notif.startswith(PUSH_REG_NOTIF_PREFIX):
                             self._handle_push_reg_notif(notif)
                         else:
-                            self._pending_completion_notifs.put(notif)
+                            self._pending_completion_notifs.put((agent, notif))
             except Exception:
                 logger.exception("nixl-push-writer error; continuing")
 
@@ -359,7 +372,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             elif self._pending_d_registration_deadlines:
                 earliest = next(iter(self._pending_d_registration_deadlines.values()))
                 wait_s = max(0.0, earliest - time.perf_counter())
-                self._push_writer_wake.wait(timeout=wait_s)
+                self._push_writer_wake.wait(timeout=min(wait_s, threading.TIMEOUT_MAX))
                 self._push_writer_wake.clear()
             else:
                 self._push_writer_wake.wait()
@@ -379,6 +392,16 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         if not isinstance(transfer_id, str):
             logger.warning("PUSH_REG notif for %s missing transfer_id; dropping", rid)
             return
+
+        # With D TP > P TP, several D ranks send the same block IDs. Use one
+        # sender so a late copy cannot start a WRITE after we reported an abort.
+        if (rank := reg_data.get("decode_tp_rank")) is not None:
+            assert self.transfer_topo is not None
+            targets = self.transfer_topo.handshake_target_ranks(
+                reg_data["decode_tp_size"], self.dcp_size
+            )
+            if rank != targets[0]:
+                return
 
         match = self._pop_matching_finished_blocks(transfer_id)
         if match is not None:
@@ -404,16 +427,56 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 break
             expired.append(transfer_id)
         for transfer_id in expired:
-            self._pending_d_registration_deadlines.pop(transfer_id, None)
-            reg_data = self._pending_d_registrations.pop(transfer_id, None)
-            rid = reg_data.get("request_id") if reg_data else None
+            self._evict_pending_registration(transfer_id)
             logger.warning(
                 "NixlPushConnector: dropping unmatched PUSH_REG for "
-                "transfer_id=%s (request %s) after %.1fs",
+                "transfer_id=%s after %.1fs",
                 transfer_id,
-                rid,
                 self._push_registration_timeout,
             )
+
+    def _evict_pending_registration(self, transfer_id: TransferId) -> None:
+        self._pending_d_registration_deadlines.pop(transfer_id, None)
+        reg = self._pending_d_registrations.pop(transfer_id, None)
+        if not reg or not reg.get("supports_push_abort"):
+            return
+        if transfer_id in self._matched_push_ids.values():
+            return
+        engine_id, rid = reg["decode_engine_id"], reg["request_id"]
+        # An unmatched registration may be our first contact with D. Use
+        # the WRITE handshake to discover exactly which D ranks expect us.
+        fut = self._ensure_handshake(
+            engine_id,
+            reg["decode_host"],
+            reg["decode_port"],
+            reg["decode_tp_size"],
+            dcp_size=self.dcp_size,
+        )
+        if fut is None:
+            self._send_push_abort(engine_id, rid)
+            return
+
+        def on_handshake(f: Future) -> None:
+            if not f.cancelled() and f.exception() is None:
+                self._abort_notif_inbox.put((engine_id, rid))
+                self._push_writer_wake.set()
+
+        fut.add_done_callback(on_handshake)
+
+    def _send_push_abort(self, engine_id: EngineId, rid: ReqId) -> None:
+        with self._handshake_lock:
+            agents = self._remote_agents.get(engine_id, {})
+            ranks = set().union(*self.source_ranks.get(engine_id, []))
+            targets = [agent for (_, rank), agent in agents.items() if rank in ranks]
+        notif = PUSH_ABORT_NOTIF_PREFIX + rid.encode()
+        for agent in targets:
+            try:
+                self.nixl_wrapper.send_notif(agent, notif_msg=notif)
+            except Exception as e:
+                self._log_failure(
+                    failure_type="push_abort_notif_failed", req_id=rid, error=e
+                )
+                self.xfer_stats.record_failed_notification()
 
     def _handle_finished_blocks(
         self, request_id: str, blocks: BlockIds, transfer_id: TransferId
@@ -476,6 +539,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
     def _do_send_reg_notif(self, req_id: str, reg_data: dict[str, Any]) -> None:
         engine_id = reg_data["remote_engine_id"]
+        if self.world_size > reg_data["remote_tp_size"]:
+            reg_data = dict(reg_data, decode_tp_rank=self.tp_rank)
         notif_msg = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg_data)
         # _remote_agents is mutated on other threads; snapshot under the lock.
         with self._handshake_lock:
@@ -569,6 +634,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 logger.warning("Not pushing KV for %s: already released.", request_id)
                 return
             self._inflight_pushes[request_id] = registration_data["decode_engine_id"]
+            if registration_data.get("supports_push_abort"):
+                self._matched_push_ids[request_id] = registration_data["transfer_id"]
         try:
             self._start_push_kv(request_id, local_block_ids, registration_data)
         finally:
@@ -833,11 +900,14 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         """
         while True:
             try:
-                notif = self._pending_completion_notifs.get_nowait()
+                agent, notif = self._pending_completion_notifs.get_nowait()
             except queue.Empty:
                 break
 
-            if notif.startswith(KV_CHECKSUM_NOTIF_PREFIX):
+            aborted = notif.startswith(PUSH_ABORT_NOTIF_PREFIX)
+            if aborted:
+                req_id = notif[len(PUSH_ABORT_NOTIF_PREFIX) :].decode()
+            elif notif.startswith(KV_CHECKSUM_NOTIF_PREFIX):
                 try:
                     req_id, _tp_size, checksums = msgspec.msgpack.decode(
                         notif[len(KV_CHECKSUM_NOTIF_PREFIX) :],
@@ -866,10 +936,18 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             # One notif per producer rank writing here, in every PP stage.
             assert meta.remote is not None
             expected_notifs = sum(self._push_senders[meta.remote.engine_id].values())
-            self.consumer_notification_counts_by_req[req_id] += 1
-            if self.consumer_notification_counts_by_req[req_id] < expected_notifs:
+            if req_id in self._recving_transfers:
                 continue
-            del self.consumer_notification_counts_by_req[req_id]
+            if expected_notifs > 1:
+                # Never release D's blocks while another P rank can still WRITE.
+                status = self._push_recv_status.setdefault(req_id, {})
+                status.setdefault(agent, aborted)
+                if len(status) < expected_notifs:
+                    continue
+                aborted = any(self._push_recv_status.pop(req_id).values())
+            if aborted:
+                self._failed_recv_reqs.put(req_id)
+                continue
             # P drove the transfer (we own no NIXL handle), so
             # materialise an empty ``_recving_transfers`` entry for
             # ``_pop_done_transfers`` to report done.
@@ -883,6 +961,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._push_writer_wake.set()
 
         results = super().get_transfer_results()
+        for req_id in results.failed_recving:
+            self._push_recv_status.pop(req_id, None)
+            self._received_kv_checksums.pop(req_id, None)
         done_sending = results.finished_sending
 
         # ``_pop_done_transfers`` mutates ``_sending_transfers``; the

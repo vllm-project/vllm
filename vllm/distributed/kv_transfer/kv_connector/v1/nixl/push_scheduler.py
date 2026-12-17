@@ -198,6 +198,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             "request_id": request.request_id,
             "transfer_id": params["transfer_id"],
             "decode_engine_id": self.engine_id,
+            "supports_push_abort": True,
             "decode_host": self.side_channel_host,
             "decode_port": self.side_channel_port,
             "decode_tp_size": (self.vllm_config.parallel_config.tensor_parallel_size),
@@ -344,11 +345,8 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         meta = super().build_connector_meta(scheduler_output)
         assert isinstance(meta, NixlConnectorMetadata)
 
-        # Watchdog: any D-side registration whose deadline has passed without
-        # a corresponding push completion is treated as failed and cleaned up.
-        # The corresponding request is already tracked via _reqs_need_recv;
-        # the engine layer will eventually time it out via the lease, but we
-        # at least drop the stale registration so we don't keep retrying.
+        # Stop retrying expired registrations. Only the workers know when
+        # all producers have finished writing or reported an abort.
         now = time.perf_counter()
         # Deadlines are inserted in non-decreasing order (monotonic clock +
         # constant timeout, armed once per request), and dict insertion order

@@ -30,6 +30,9 @@ GET_META_MSG = b"get_meta_msg"
 # Sent worker-to-worker over NIXL: D worker -> P worker, encoded as
 # PUSH_REG_NOTIF_PREFIX + msgpack(registration_data).
 PUSH_REG_NOTIF_PREFIX = b"PUSH_REG:"
+# Only sent to decoders advertising supports_push_abort. The non-UTF-8 byte
+# distinguishes an abort from a normal completion with a user-supplied ID.
+PUSH_ABORT_NOTIF_PREFIX = b"PUSH_ABORT:\xff"
 
 # Lease renewal notification, D worker -> P worker: HB_NOTIF_PREFIX + "req1,req2".
 HB_NOTIF_PREFIX = "HB:"
