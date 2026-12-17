@@ -658,7 +658,8 @@ def test_encoder_budget_uses_declared_maximum_without_a_smaller_measured_item(
 
 @pytest.mark.parametrize(
     ("measured", "expected"),
-    [(10173, 16384), (66948, 66948)],  # one step's worth, or one larger item
+    # whole items covering one step, or one item larger than a step
+    [(10173, 2 * 10173), (8192, 16384), (66948, 66948)],
 )
 def test_encoder_budget_sized_from_the_largest_accepted_item(measured, expected):
     config = _scheduler_config(max_num_batched_tokens=16384)
@@ -669,6 +670,6 @@ def test_encoder_budget_sized_from_the_largest_accepted_item(measured, expected)
 def test_encoder_budget_keeps_a_larger_requested_cache():
     config = _scheduler_config(max_num_batched_tokens=16384, encoder_cache_size=48000)
     assert compute_mm_encoder_budget(config, {"video": 1048576}, 10173) == (
-        16384,
+        2 * 10173,
         48000,
     )

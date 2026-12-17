@@ -15,6 +15,7 @@ from vllm.distributed.ec_transfer.ec_events import (
 )
 from vllm.distributed.kv_events import MEDIUM_GPU
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.request import Request
 
 if TYPE_CHECKING:
@@ -515,7 +516,11 @@ def compute_mm_encoder_budget(
 
     max_tokens_per_mm_item = max(mm_max_toks_per_item.values())
     largest_modality = max(mm_max_toks_per_item, key=lambda m: mm_max_toks_per_item[m])
-    if max_accepted_item_embeds and max_accepted_item_embeds < max_tokens_per_mm_item:
+    min_budget = scheduler_config.max_num_encoder_input_tokens
+    sized = bool(max_accepted_item_embeds) and (
+        max_accepted_item_embeds < max_tokens_per_mm_item
+    )
+    if sized:
         logger.info_once(
             "Sizing the multimodal encoder budget for the largest item the server "
             "accepts at its media limits (%d embeddings) instead of the largest "
@@ -525,6 +530,9 @@ def compute_mm_encoder_budget(
             largest_modality,
         )
         max_tokens_per_mm_item = max_accepted_item_embeds
+        # Profiling runs whole dummy items, so round the budget up to whole
+        # items: the reserved memory then covers any step within the budget.
+        min_budget = cdiv(min_budget, max_tokens_per_mm_item) * max_tokens_per_mm_item
 
     if (
         scheduler_config.disable_chunked_mm_input
@@ -537,14 +545,15 @@ def compute_mm_encoder_budget(
             "max_num_batched_tokens."
         )
 
-    encoder_compute_budget = max(
-        scheduler_config.max_num_encoder_input_tokens, max_tokens_per_mm_item
-    )
+    encoder_compute_budget = max(min_budget, max_tokens_per_mm_item)
     # None when a config was built without `__post_init__` resolution.
     requested_cache_size = (
         scheduler_config.encoder_cache_size or scheduler_config.max_num_batched_tokens
     )
-    encoder_cache_size = max(requested_cache_size, max_tokens_per_mm_item)
+    encoder_cache_size = max(
+        requested_cache_size,
+        encoder_compute_budget if sized else max_tokens_per_mm_item,
+    )
     if encoder_cache_size > requested_cache_size:
         logger.warning(
             "Raising encoder_cache_size from %d to %d tokens so one %s item fits.",
