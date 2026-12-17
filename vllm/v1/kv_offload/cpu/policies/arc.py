@@ -95,11 +95,8 @@ class ARCCachePolicy(CachePolicy):
     def _push_evictable(self, key: OffloadKey) -> None:
         """Index an evictable key using its current partition and lease state."""
         self._unindex(key)
-        chunk = self.t1.get(key)
-        in_t2 = chunk is None
-        if chunk is None:
-            chunk = self.t2[key]
-        retained = chunk.retained
+        in_t2 = key not in self.t1
+        retained = (self.t2 if in_t2 else self.t1)[key].retained
         self._evictable[key] = (in_t2, retained)
         self._indexes[in_t2][retained].add(key, self._ranks[key])
 
