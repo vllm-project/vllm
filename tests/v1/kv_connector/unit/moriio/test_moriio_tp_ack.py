@@ -14,7 +14,6 @@ import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio import (
     moriio_common,
-    moriio_connector,
     moriio_engine,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
@@ -505,7 +504,7 @@ def test_failed_read_reports_blocks_only_for_one_group(
 
 _COMPLETION_ERROR = "transport retry counter exceeded"
 _POST_ERROR = "ibv_post_send failed with 12: Cannot allocate memory (posted 3/8 WRs)"
-_XGMI_COMPLETION_ERROR = "XGMI: hipEventSynchronize failed: unspecified launch failure"
+_XGMI_COMPLETION_ERROR = "XGMI: hipEventQuery failed: invalid resource handle"
 _XGMI_LAUNCH_ERROR = "XGMI: memcpy failed: invalid argument"
 
 
@@ -515,8 +514,9 @@ _XGMI_LAUNCH_ERROR = "XGMI: memcpy failed: invalid argument"
         (True, False, 1, _COMPLETION_ERROR, False),
         (True, True, 1, _COMPLETION_ERROR, False),
         (False, False, 1, _COMPLETION_ERROR, False),
-        (True, False, 4, _XGMI_COMPLETION_ERROR, False),
-        # MoRI-IO may copy over xGMI whatever the configured backend.
+        # An xGMI failure never shows the copies finished, and MoRI-IO may copy
+        # over xGMI whatever the configured backend.
+        (True, False, 1, _XGMI_COMPLETION_ERROR, True),
         (True, False, 1, _XGMI_LAUNCH_ERROR, True),
         (True, False, 4, _COMPLETION_ERROR, True),
         (False, False, 4, _COMPLETION_ERROR, True),
@@ -530,13 +530,13 @@ _XGMI_LAUNCH_ERROR = "XGMI: memcpy failed: invalid argument"
     ],
 )
 def test_terminal_read_failure_fails_the_step_only_while_dma_may_continue(
-    monkeypatch, has_mamba, single_group, qps, message, fails_step
+    has_mamba, single_group, qps, message, fails_step
 ):
     """Once every READ is terminal the failure is reported instead of killing
     the engine, unless request-level recovery would free blocks that the
-    failed transfer may still write into: through another QP, or through work
-    requests posted before a post failure. Block-level recovery for a single
-    KV cache group is unchanged."""
+    failed transfer may still write into: through another QP, an xGMI copy, or
+    work requests posted before a post failure. Block-level recovery for a
+    single KV cache group is unchanged."""
 
     class FailingWrapper:
         def waiting_for_transfer_complete(self, _statuses, fail_fast=True):
@@ -545,13 +545,6 @@ def test_terminal_read_failure_fails_the_step_only_while_dma_may_continue(
         def shutdown(self):
             pass
 
-    cleared = []
-
-    class FakeCudaRT:
-        def cudaGetLastError(self):
-            cleared.append(True)
-
-    monkeypatch.setattr(moriio_connector, "CudaRTLibrary", FakeCudaRT)
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
     worker._has_mamba = has_mamba
     worker._single_kv_cache_group = single_group
@@ -565,8 +558,6 @@ def test_terminal_read_failure_fails_the_step_only_while_dma_may_continue(
     else:
         worker._await_reads_issued_this_step()
     assert worker._reads_issued_this_step == []
-    # A failed xGMI copy leaves its HIP error set for the next torch call.
-    assert cleared == ([True] if message.startswith("XGMI:") and not fails_step else [])
 
 
 @pytest.mark.parametrize(

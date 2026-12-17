@@ -23,7 +23,6 @@ import zmq
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
-from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     clip_ssm_state_blocks,
@@ -615,10 +614,6 @@ _MORI_PRE_COMPLETION_FAILURES = (
     "submission rejected",
     "verbs async event",
 )
-
-
-def _failed_read_messages(statuses: list[Any]) -> list[str]:
-    return [status.Message() or "" for status in statuses if status.Failed()]
 
 
 def _split_kv_cache_group_kinds(
@@ -3602,13 +3597,10 @@ class MoRIIOConnectorWorker:
                 logger.exception(
                     "MoRIIO READ failed before the forward; failing the step "
                     "because a failed transfer may still be writing into its "
-                    "blocks (qp_per_transfer > 1, or a failure while posting)."
+                    "blocks (qp_per_transfer > 1, xGMI, or a failure while "
+                    "posting)."
                 )
                 raise
-            if any(m.startswith("XGMI:") for m in _failed_read_messages(statuses)):
-                # MoRI-IO leaves a failed copy's HIP error set; the next torch
-                # call that checks it would raise it.
-                CudaRTLibrary().cudaGetLastError()
             logger.exception(
                 "MoRIIO reads did not complete before the forward; proceeding "
                 "to transfer cleanup."
@@ -3622,23 +3614,15 @@ class MoRIIOConnectorWorker:
         single QP, later work requests are flushed without DMA; with several QPs
         per transfer, the others may still be writing. A failure reported before
         completion (while posting, or an endpoint or port failure) leaves work
-        requests posted before it free to keep writing. On xGMI only a failure
-        reported at completion means every queued copy has finished. MoRI-IO
-        picks the transport per memory pair, so each failure is classified by
-        its message: xGMI ones start with "XGMI:".
+        requests posted before it free to keep writing. An xGMI failure never
+        shows that the queued copies finished: MoRI-IO picks the transport per
+        memory pair, and its xGMI messages start with "XGMI:".
         """
-        for message in _failed_read_messages(statuses):
-            if message.startswith("XGMI:"):
-                if not (
-                    "hipEventSynchronize failed" in message
-                    or "hipEventQuery failed" in message
-                ):
-                    return False
-            elif self._qp_per_transfer != 1 or any(
-                marker in message for marker in _MORI_PRE_COMPLETION_FAILURES
-            ):
-                return False
-        return True
+        return self._qp_per_transfer == 1 and not any(
+            message.startswith("XGMI:")
+            or any(marker in message for marker in _MORI_PRE_COMPLETION_FAILURES)
+            for message in (s.Message() or "" for s in statuses if s.Failed())
+        )
 
     @property
     def _qp_per_transfer(self) -> int:
