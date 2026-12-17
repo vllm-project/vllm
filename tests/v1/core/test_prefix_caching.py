@@ -685,14 +685,14 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
     end = 1 + max(1, available_tokens // HISPARSE_BLOCK_SIZE)
     keys = [make_offload_key(h, 1) for h in original.block_hashes[:end]]
     trigger = StoreTrigger.ON_COMPUTE
-    assert store.prepare_store(keys, ctx, trigger=trigger) is not None
+    assert store.prepare_store(keys, None, ctx, trigger=trigger) is not None
 
     blocks, local, _, diverged = Scheduler._get_local_prefix_cache_hit(
         scheduler, resumed
     )
     assert local == 16 and not diverged
     assert connector.get_num_new_matched_tokens(resumed, local) == (None, False)
-    transfer = CompletedTransfer(keys, ctx, trigger, success=available_tokens > 0)
+    transfer = CompletedTransfer(keys, None, ctx, trigger, success=available_tokens > 0)
     store.on_step_end(StepEndContext(transfers=[transfer]))
 
     blocks, local, _, diverged = Scheduler._get_local_prefix_cache_hit(

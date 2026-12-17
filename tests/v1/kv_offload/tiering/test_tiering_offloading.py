@@ -181,7 +181,7 @@ def test_request_only_uses_tiers_ready_at_admission(
         assert started.wait(5)
         with manager.lock:
             output = manager.prepare_store(
-                old_keys, old, trigger=StoreTrigger.ON_COMPUTE
+                old_keys, None, old, trigger=StoreTrigger.ON_COMPUTE
             )
             assert output is not None and tuple(output.keys_to_store) == tuple(old_keys)
             assert not tier.is_ready()
@@ -189,17 +189,17 @@ def test_request_only_uses_tiers_ready_at_admission(
         tier._finish_background_init()
         assert tier.is_ready()
         with manager.lock:
-            manager.complete_store(old_keys, old, trigger=StoreTrigger.ON_COMPUTE)
+            manager.complete_store(old_keys, None, old, trigger=StoreTrigger.ON_COMPUTE)
             assert tier.lookup(old_keys[0], old) is LookupResult.MISS
             assert ready.lookup(old_keys[0], old) is LookupResult.HIT
             assert not agent._pending and not agent._stored_obj_keys
             manager.on_new_request(new)
             assert tier.lookup(new_keys[0], new) is LookupResult.RETRY
             output = manager.prepare_store(
-                new_keys, new, trigger=StoreTrigger.ON_COMPUTE
+                new_keys, None, new, trigger=StoreTrigger.ON_COMPUTE
             )
             assert output is not None and tuple(output.keys_to_store) == tuple(new_keys)
-            manager.complete_store(new_keys, new, trigger=StoreTrigger.ON_COMPUTE)
+            manager.complete_store(new_keys, None, new, trigger=StoreTrigger.ON_COMPUTE)
             for _ in range(2):
                 manager.on_schedule_end(
                     ScheduleEndContext(
@@ -209,11 +209,13 @@ def test_request_only_uses_tiers_ready_at_admission(
             assert tier.lookup(new_keys[0], new) is LookupResult.HIT
             evicting_keys = to_keys([300, 400])
             output = manager.prepare_store(
-                evicting_keys, new, trigger=StoreTrigger.ON_COMPUTE
+                evicting_keys, None, new, trigger=StoreTrigger.ON_COMPUTE
             )
             assert output is not None
             assert tuple(output.keys_to_store) == tuple(evicting_keys)
-            manager.complete_store(evicting_keys, new, trigger=StoreTrigger.ON_COMPUTE)
+            manager.complete_store(
+                evicting_keys, None, new, trigger=StoreTrigger.ON_COMPUTE
+            )
             manager.on_schedule_end(
                 ScheduleEndContext(
                     new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
@@ -221,7 +223,7 @@ def test_request_only_uses_tiers_ready_at_admission(
             )
             assert manager.lookup(new_keys[0], old) is LookupResult.MISS
             assert manager.lookup(new_keys[0], new) is LookupResult.HIT_PENDING
-            assert manager.commit_hits(new_keys[:1], new) is not None
+            assert manager.commit_hits(new_keys[:1], None, new) is not None
             for _ in range(2):
                 manager.on_schedule_end(
                     ScheduleEndContext(
@@ -256,9 +258,11 @@ def test_failed_deferred_tier_setup_preserves_cpu_stores(
     keys = to_keys([100])
     with manager.lock:
         manager.on_new_request(_CTX)
-        output = manager.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        output = manager.prepare_store(
+            keys, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert output is not None and tuple(output.keys_to_store) == tuple(keys)
-        manager.complete_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store(keys, None, _CTX, trigger=StoreTrigger.ON_COMPUTE)
         assert manager.lookup(keys[0], _CTX) is LookupResult.HIT
         assert not tier.is_ready()
         manager.on_request_finished(_CTX)
@@ -279,7 +283,9 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
     manager = create(tier)
     with manager.lock:
         manager.on_new_request(_CTX)
-        output = manager.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        output = manager.prepare_store(
+            keys, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert output is not None and list(output.keys_to_store) == keys
         manager.on_request_finished(_CTX)
         if not ready_before_reset:
@@ -308,7 +314,7 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
         assert primary.lookup(keys[0], new) is LookupResult.MISS
         manager.on_reset_flushed()
         assert manager.lookup(keys[0], new) is LookupResult.HIT_PENDING
-        assert manager.commit_hits(keys, new) is not None
+        assert manager.commit_hits(keys, None, new) is not None
         for _ in range(2):
             manager.on_schedule_end(
                 ScheduleEndContext(
@@ -599,7 +605,9 @@ class TestTieringTransferJobPromotion:
         keys = to_keys([1, 2])
         chunk_ids = np.array([3, 7], dtype=np.int32)
 
-        job = _make_deferred_promotion_job(lambda keys, ctx: (list(keys), chunk_ids))
+        job = _make_deferred_promotion_job(
+            lambda keys, _positions, ctx: (list(keys), chunk_ids)
+        )
         assert not job.is_materialized()
         with pytest.raises(ValueError):
             _ = job.keys
@@ -616,7 +624,7 @@ class TestTieringTransferJobPromotion:
         keys = to_keys([10, 20])
         received = {}
 
-        def capturing_alloc(k, ctx):
+        def capturing_alloc(k, _positions, ctx):
             received["keys"] = list(k)
             received["ctx"] = ctx
             return (list(k), np.array([0, 1], dtype=np.int32))
@@ -631,7 +639,7 @@ class TestTieringTransferJobPromotion:
         """A second materialize() fails an assert; alloc_fn ran once."""
         call_count = [0]
 
-        def counting_alloc(keys, ctx):
+        def counting_alloc(keys, _positions, ctx):
             call_count[0] += 1
             return (list(keys), np.array([0, 1], dtype=np.int32))
 
@@ -801,7 +809,7 @@ class TestTieringOffloadingManager:
         queues their promotion."""
         for key in keys:
             assert self.manager.lookup(key, req_context) is LookupResult.HIT_PENDING
-        assert self.manager.commit_hits(keys, req_context) is not None
+        assert self.manager.commit_hits(keys, None, req_context) is not None
 
     def test_failed_promotion_finalizes_primary_with_failure(self, manager_setup):
         """A failed promotion still finalizes the primary slots with
@@ -814,7 +822,7 @@ class TestTieringOffloadingManager:
         # Register an in-flight promotion job for tier1 by hand.
         job_id = self.manager._next_job_id()
 
-        def alloc_fn_impl(keys, ctx):
+        def alloc_fn_impl(keys, _positions, ctx):
             self.manager._metrics.on_promotion_allocated(0, 2)
             return keys, np.array([0, 1], dtype=np.int32)
 
@@ -837,7 +845,7 @@ class TestTieringOffloadingManager:
             patch.object(self.primary_tier, "complete_write") as completed,
         ):
             self.manager._process_finished_jobs()
-        completed.assert_called_once_with(set(to_keys([1, 2])), _CTX, False)
+        completed.assert_called_once_with(set(to_keys([1, 2])), {}, _CTX, False)
 
     def test_promotion_failure_flags_request_while_live(self, manager_setup):
         """A promotion that fails while its request is still live marks the
@@ -847,7 +855,7 @@ class TestTieringOffloadingManager:
             job_id=self.manager._next_job_id(),
             req_context=_CTX,
             keys=to_keys([1, 2]),
-            alloc_fn=lambda keys, ctx: None,
+            alloc_fn=lambda keys, _positions, ctx: None,
             is_promotion=True,
         )
         self.manager._register_job(job, 0)
@@ -867,7 +875,7 @@ class TestTieringOffloadingManager:
             job_id=self.manager._next_job_id(),
             req_context=_CTX,
             keys=to_keys([1, 2]),
-            alloc_fn=lambda keys, ctx: None,
+            alloc_fn=lambda keys, _positions, ctx: None,
             is_promotion=True,
         )
         self.manager._register_job(job, 0)
@@ -896,16 +904,18 @@ class TestTieringOffloadingManager:
         self._start_request()
         job_id = self.manager._next_job_id()
 
-        def alloc_fn_impl(keys, ctx):
+        def alloc_fn_impl(keys, _positions, ctx):
             self.manager._metrics.on_promotion_allocated(0, 1)
             return (keys, np.array([0], dtype=np.int32))
 
+        positions = {to_keys([1])[0]: 16}
         job = TieringTransferJob(
             is_promotion=True,
             job_id=job_id,
             req_context=_CTX,
             keys=to_keys([1]),
             alloc_fn=alloc_fn_impl,
+            positions=positions,
         )
 
         self.manager._register_job(job, 0)
@@ -917,7 +927,7 @@ class TestTieringOffloadingManager:
             patch.object(self.primary_tier, "complete_write") as completed,
         ):
             self.manager._process_finished_jobs()
-        completed.assert_called_once_with(to_keys([1]), _CTX, True)
+        completed.assert_called_once_with(to_keys([1]), positions, _CTX, True)
 
     def test_on_step_end_reports_tier_events_and_stats(
         self, manager_setup, monkeypatch
@@ -936,18 +946,26 @@ class TestTieringOffloadingManager:
 
     def test_on_step_end_completes_loads_and_failed_stores(self, manager_setup):
         loaded, failed = to_keys([0]), to_keys([1])
-        self.primary_tier.prepare_store(loaded, _CTX, trigger=StoreTrigger.ON_COMPUTE)
-        self.primary_tier.complete_store(loaded, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.primary_tier.prepare_store(
+            loaded, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        self.primary_tier.complete_store(
+            loaded, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
         self._start_request()
-        self.manager.prepare_load(loaded, _CTX)
-        self.manager.prepare_store(failed, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_load(loaded, None, _CTX)
+        self.manager.prepare_store(failed, None, _CTX, trigger=StoreTrigger.ON_COMPUTE)
 
         self.manager.on_step_end(
             StepEndContext(
                 [
-                    CompletedTransfer(loaded, _CTX, trigger=None),
+                    CompletedTransfer(loaded, None, _CTX, trigger=None),
                     CompletedTransfer(
-                        failed, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=False
+                        failed,
+                        None,
+                        _CTX,
+                        trigger=StoreTrigger.ON_COMPUTE,
+                        success=False,
                     ),
                 ]
             )
@@ -986,14 +1004,14 @@ class TestTieringOffloadingManager:
         # Prepare store
         self._start_request()
         result = self.manager.prepare_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert result is not None
         assert len(result.keys_to_store) == 3
 
         # Complete store
         self.manager.complete_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
 
         # Chunks should be in primary tier
@@ -1011,13 +1029,13 @@ class TestTieringOffloadingManager:
         # Store to primary
         self._start_request()
         result = self.manager.prepare_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert result is not None
 
         # Complete store (triggers cascade via submit_store on each tier)
         self.manager.complete_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
 
         # submit_store was called once per secondary tier
@@ -1046,11 +1064,11 @@ class TestTieringOffloadingManager:
 
         self._start_request()
         result = self.manager.prepare_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert result is not None
         self.manager.complete_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
 
         tier1_submit_store.assert_not_called()
@@ -1084,11 +1102,11 @@ class TestTieringOffloadingManager:
         # Store to primary
         self._start_request()
         result = self.manager.prepare_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert result is not None
         self.manager.complete_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
 
         # After complete_store, chunks should have ref_cnt > 0
@@ -1133,24 +1151,24 @@ class TestTieringOffloadingManager:
     def test_drain_stores_tail_after_prefix_reaches_secondary(self, manager_setup):
         """A request larger than primary drains all chunks once prefixes cascade."""
         chunks = to_keys(range(12))
-        ctx = ReqContext(
-            req_id="drain-to-secondary",
-            _offload_key_positions={
-                key: (idx + 1) * 16 for idx, key in enumerate(chunks)
-            },
-        )
+        positions = [(idx + 1) * 16 for idx in range(len(chunks))]
+        ctx = ReqContext(req_id="drain-to-secondary")
         self._start_request(ctx)
 
         for start in range(0, len(chunks), 4):
             offer = chunks[start : start + 4]
+            offer_positions = positions[start : start + 4]
             result = self.manager.prepare_store(
-                offer, ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+                offer, offer_positions, ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
             )
             assert result is not None
             assert result.keys_to_store == offer
             assert result.keys_to_retry == []
             self.manager.complete_store(
-                result.keys_to_store, ctx, trigger=StoreTrigger.ON_COMPUTE
+                result.keys_to_store,
+                offer_positions,
+                ctx,
+                trigger=StoreTrigger.ON_COMPUTE,
             )
             self._simulate_on_schedule_end()
         self._simulate_on_schedule_end()
@@ -1182,13 +1200,13 @@ class TestTieringOffloadingManager:
         tail = to_keys([5])
         self._start_request(ctx)
         result = self.manager.prepare_store(
-            prefix, ctx, trigger=StoreTrigger.ON_COMPUTE
+            prefix, None, ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         assert result is not None
-        self.manager.complete_store(prefix, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.complete_store(prefix, None, ctx, trigger=StoreTrigger.ON_COMPUTE)
 
         result = self.manager.prepare_store(
-            tail, ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+            tail, None, ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
         )
         assert result is not None
         assert result.keys_to_store == []
@@ -1204,9 +1222,9 @@ class TestTieringOffloadingManager:
 
         # Store chunks
         self._start_request()
-        self.manager.prepare_store(chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store(chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE)
         self.manager.complete_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
 
         # Lookup should find all chunks in primary
@@ -1228,9 +1246,9 @@ class TestTieringOffloadingManager:
         # Lookup only discovers.
         assert not self.manager._pending_load_submissions
 
-        assert self.manager.commit_hits(keys, _CTX) is None
+        assert self.manager.commit_hits(keys, None, _CTX) is None
         assert not self.manager._pending_load_submissions
-        assert self.manager.commit_hits(keys[:5], _CTX) is not None
+        assert self.manager.commit_hits(keys[:5], None, _CTX) is not None
 
         self._simulate_on_schedule_end()
         assert count_hits(self.manager, keys[:5]) == 5
@@ -1245,9 +1263,9 @@ class TestTieringOffloadingManager:
         self._start_request()
         self._start_request(other)
 
-        assert self.manager.commit_hits(first, _CTX) is not None
-        assert self.manager.commit_hits(second, other) is None
-        assert self.manager.commit_hits(second[:2], other) is not None
+        assert self.manager.commit_hits(first, None, _CTX) is not None
+        assert self.manager.commit_hits(second, None, other) is None
+        assert self.manager.commit_hits(second[:2], None, other) is not None
 
     def test_refused_recommit_drops_the_plans_queued_promotions(self, manager_setup):
         """A refused re-commit drops the promotions the plan queued, so their
@@ -1259,9 +1277,9 @@ class TestTieringOffloadingManager:
         self._start_request()
         self._start_request(other)
 
-        assert self.manager.commit_hits(first, _CTX) is not None
-        assert self.manager.commit_hits([*first, *more], _CTX) is None
-        assert self.manager.commit_hits(more[:5], other) is not None
+        assert self.manager.commit_hits(first, None, _CTX) is not None
+        assert self.manager.commit_hits([*first, *more], None, _CTX) is None
+        assert self.manager.commit_hits(more[:5], None, other) is not None
 
     def test_shrinking_recommit_drops_the_promotions_of_dropped_keys(
         self, manager_setup
@@ -1274,9 +1292,9 @@ class TestTieringOffloadingManager:
         self._start_request()
         self._start_request(other)
 
-        assert self.manager.commit_hits(first, _CTX) is not None
-        assert self.manager.commit_hits(more[:2], _CTX) is not None
-        assert self.manager.commit_hits(more[2:], other) is not None
+        assert self.manager.commit_hits(first, None, _CTX) is not None
+        assert self.manager.commit_hits(more[:2], None, _CTX) is not None
+        assert self.manager.commit_hits(more[2:], None, other) is not None
 
     def test_refused_recommit_keeps_a_promotion_another_plan_waits_on(
         self, manager_setup
@@ -1290,9 +1308,9 @@ class TestTieringOffloadingManager:
         self._start_request()
         self._start_request(other)
 
-        assert self.manager.commit_hits(first, _CTX) is not None
-        assert self.manager.commit_hits(first[:1], other) is not None
-        assert self.manager.commit_hits([*first, *more], _CTX) is None
+        assert self.manager.commit_hits(first, None, _CTX) is not None
+        assert self.manager.commit_hits(first[:1], None, other) is not None
+        assert self.manager.commit_hits([*first, *more], None, _CTX) is None
         self._simulate_on_schedule_end()
         assert self.primary_tier.lookup(first[0], other) is not LookupResult.MISS
 
@@ -1306,10 +1324,10 @@ class TestTieringOffloadingManager:
         self._start_request()
         self._start_request(other)
 
-        assert self.manager.commit_hits(queued, _CTX) is not None
+        assert self.manager.commit_hits(queued, None, _CTX) is not None
         trigger = StoreTrigger.ON_COMPUTE
-        assert self.manager.prepare_store(queued, other, trigger=trigger)
-        assert self.manager.commit_hits(wanted, other) is not None
+        assert self.manager.prepare_store(queued, None, other, trigger=trigger)
+        assert self.manager.commit_hits(wanted, None, other) is not None
 
     def test_failed_promotion_submit_frees_its_room(self, manager_setup, monkeypatch):
         """A promotion whose submit raises gives back the room it held."""
@@ -1324,10 +1342,10 @@ class TestTieringOffloadingManager:
             raise RuntimeError("submit failed")
 
         monkeypatch.setattr(self.secondary_tier1, "submit_load", submit_raising)
-        assert self.manager.commit_hits(first, _CTX) is not None
+        assert self.manager.commit_hits(first, None, _CTX) is not None
         with pytest.raises(RuntimeError, match="submit failed"):
             self._simulate_on_schedule_end()
-        assert self.manager.commit_hits(second, other) is not None
+        assert self.manager.commit_hits(second, None, other) is not None
 
     def test_lookups_reserve_no_room_for_promotions(self, manager_setup):
         """Lookups reserve nothing: evictable chunks the walk saw outside the
@@ -1338,8 +1356,8 @@ class TestTieringOffloadingManager:
 
         self._start_request()
         trigger = StoreTrigger.ON_COMPUTE
-        self.manager.prepare_store(resident, _CTX, trigger=trigger)
-        self.manager.complete_store(resident, _CTX, trigger=trigger, success=True)
+        self.manager.prepare_store(resident, None, _CTX, trigger=trigger)
+        self.manager.complete_store(resident, None, _CTX, trigger=trigger, success=True)
         # Let the cascade copies finish so they hold no primary references.
         self._simulate_on_schedule_end()
         self.manager._process_finished_jobs()
@@ -1349,7 +1367,9 @@ class TestTieringOffloadingManager:
         results = [self.manager.lookup(key, _CTX) for key in walk]
         assert results[4] is LookupResult.HIT_PENDING
         # A sliding-window group loads only the tail of what it walked.
-        assert self.manager.commit_hits([secondary, resident[4]], _CTX) is not None
+        assert (
+            self.manager.commit_hits([secondary, resident[4]], None, _CTX) is not None
+        )
 
     @pytest.mark.parametrize(
         "source",
@@ -1404,7 +1424,9 @@ class TestTieringOffloadingManager:
         assert count_hits(self.manager, chunks) == 3
 
         # The request that caused the promotion retains the secondary origin.
-        assert self.manager.commit_hits(chunks, _CTX) == dict.fromkeys(chunks, source)
+        assert self.manager.commit_hits(chunks, None, _CTX) == dict.fromkeys(
+            chunks, source
+        )
 
         # A later request sees the chunks as ordinary host-memory primary hits.
         later_context = ReqContext(req_id="later")
@@ -1413,7 +1435,7 @@ class TestTieringOffloadingManager:
             self.manager.lookup(chunk, later_context) is LookupResult.HIT
             for chunk in chunks
         )
-        assert self.manager.commit_hits(chunks, later_context) == dict.fromkeys(
+        assert self.manager.commit_hits(chunks, None, later_context) == dict.fromkeys(
             chunks, CacheHitSource.HOST
         )
 
@@ -1610,11 +1632,11 @@ class TestTieringOffloadingManager:
         events = self._promote_with_deferred_release(monkeypatch, chunk)
         ((held,),) = (d.chunk_ids for d in self.manager._deferred_releases.values())
 
-        output = self.primary_tier.prepare_write(chunk, _CTX)
+        output = self.primary_tier.prepare_write(chunk, {}, _CTX)
         assert output is not None
         assert isinstance(output.store_spec, CPULoadStoreSpec)
         assert list(output.store_spec.chunk_ids) != [held]
-        self.primary_tier.complete_write(chunk, _CTX, True)
+        self.primary_tier.complete_write(chunk, {}, _CTX, True)
 
         self._release(events)
         assert self.primary_tier.lookup(chunk[0], _CTX) is LookupResult.HIT
@@ -1645,11 +1667,10 @@ class TestTieringOffloadingManager:
         ctx = ReqContext(
             "leaser",
             kv_hints=KvHintsEnvelope("0.1", "m1", [retain]),
-            _offload_key_positions={leased[0]: 16},
         )
         self.manager.on_new_request(ctx)
-        self.manager.prepare_store(leased, ctx, trigger=StoreTrigger.ON_COMPUTE)
-        self.manager.complete_store(leased, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store(leased, [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.complete_store(leased, [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
         self.manager.on_request_finished(ctx)
         self._simulate_on_schedule_end()
         assert self._reduced_stats()[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] > 0
@@ -1657,11 +1678,11 @@ class TestTieringOffloadingManager:
         # Filling the pool evicts the leased key; the lease still names it.
         self._start_request()
         output = self.manager.prepare_store(
-            to_keys(range(5)), _CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys(range(5)), None, _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert output is not None and output.evicted_keys == leased
         self.manager.complete_store(
-            to_keys(range(5)), _CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys(range(5)), None, _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         self._simulate_on_schedule_end()
 
@@ -1682,8 +1703,8 @@ class TestTieringOffloadingManager:
         means a chunk the tier may still write to would go unheld."""
         self._start_request()
         chunk = to_keys([5])
-        assert self.primary_tier.prepare_write(chunk, _CTX) is not None
-        self.primary_tier.complete_write(chunk, _CTX, True)
+        assert self.primary_tier.prepare_write(chunk, {}, _CTX) is not None
+        self.primary_tier.complete_write(chunk, {}, _CTX, True)
         with pytest.raises(AssertionError, match="is not a pending write"):
             self.primary_tier.defer_write_release(chunk)
         with pytest.raises(AssertionError, match="is not a pending write"):
@@ -1751,7 +1772,7 @@ class TestTieringOffloadingManager:
         # First lookup finds the chunk in a secondary tier; the commit
         # promotes it.
         assert self.manager.lookup(chunk, _CTX) is LookupResult.HIT_PENDING
-        assert self.manager.commit_hits([chunk], _CTX) is not None
+        assert self.manager.commit_hits([chunk], None, _CTX) is not None
 
         # Promotion is not treated as unresolved secondary lookup time.
         self._simulate_on_schedule_end(new_req_ids=[_CTX.req_id])
@@ -1840,9 +1861,11 @@ class TestTieringOffloadingManager:
 
         # Store first 3 chunks to primary
         self._start_request()
-        self.manager.prepare_store(chunks[:3], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store(
+            chunks[:3], None, _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
         self.manager.complete_store(
-            chunks[:3], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks[:3], None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
 
         # Lookup all 5 chunks should return 3 (first 3 found)
@@ -1855,12 +1878,12 @@ class TestTieringOffloadingManager:
         chunks = to_keys(range(5))
         self._start_request()
         result = self.manager.prepare_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert result is not None
         assert len(result.keys_to_store) == 5
         self.manager.complete_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
 
         # End of step: release ref_cnt from cascade
@@ -1869,7 +1892,7 @@ class TestTieringOffloadingManager:
         # Now try to store 2 more chunks (should trigger eviction)
         more_chunks = to_keys(range(5, 7))
         result = self.manager.prepare_store(
-            more_chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            more_chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
 
         # Should evict 2 chunks from primary tier
@@ -1884,26 +1907,27 @@ class TestTieringOffloadingManager:
         retry, which offers them again, does not cascade them twice."""
         trigger = StoreTrigger.ON_COMPUTE
         self._start_request()
-        self.manager.prepare_store(to_keys(range(3)), _CTX, trigger=trigger)
-        self.manager.complete_store(to_keys(range(3)), _CTX, trigger=trigger)
+        self.manager.prepare_store(to_keys(range(3)), None, _CTX, trigger=trigger)
+        self.manager.complete_store(to_keys(range(3)), None, _CTX, trigger=trigger)
         self._simulate_on_schedule_end()
         offer = to_keys([0, 3, 4, 5, 1, 2])
-        ctx = self._make_request_level_request(
-            monkeypatch,
-            "req_partial",
-            positions={key: i * 16 for i, key in enumerate(offer, start=1)},
-        )
+        positions = [16, 32, 48, 64, 80, 96]
+        ctx = self._make_request_level_request(monkeypatch, "req_partial")
 
         # 2 free chunks, and the offered resident chunks are not evicted.
-        result = self.manager.prepare_store(offer, ctx, trigger=trigger)
+        result = self.manager.prepare_store(offer, positions, ctx, trigger=trigger)
 
         assert result is not None
         assert result.keys_to_store == to_keys([3, 4])
         assert result.keys_to_retry == to_keys([5, 1, 2])
         assert self._cascaded_keys_for("req_partial") == [set(to_keys([0]))]
 
-        self.manager.complete_store(result.keys_to_store, ctx, trigger=trigger)
-        result = self.manager.prepare_store(to_keys([5, 1, 2]), ctx, trigger=trigger)
+        self.manager.complete_store(
+            result.keys_to_store, positions[1:3], ctx, trigger=trigger
+        )
+        result = self.manager.prepare_store(
+            to_keys([5, 1, 2]), positions[3:], ctx, trigger=trigger
+        )
 
         assert result is not None
         assert result.keys_to_store == to_keys([5])
@@ -1916,11 +1940,11 @@ class TestTieringOffloadingManager:
         chunks = to_keys(range(5))
         self._start_request()
         output = self.manager.prepare_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert output is not None
         self.manager.complete_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
 
         # Finalize while both secondary-tier cascades still pin primary chunks.
@@ -1931,7 +1955,7 @@ class TestTieringOffloadingManager:
         evict_ctx = ReqContext(req_id="evict")
         self._start_request(evict_ctx)
         output = self.manager.prepare_store(
-            to_keys([5]), evict_ctx, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([5]), None, evict_ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         assert output is not None
         assert output.evicted_keys == [chunks[-1]]
@@ -1945,7 +1969,7 @@ class TestTieringOffloadingManager:
         self._start_request(old_ctx)
         assert (
             self.manager.prepare_store(
-                old_blocks, old_ctx, trigger=StoreTrigger.ON_COMPUTE
+                old_blocks, None, old_ctx, trigger=StoreTrigger.ON_COMPUTE
             )
             is not None
         )
@@ -1956,19 +1980,19 @@ class TestTieringOffloadingManager:
         self._start_request(new_ctx)
         assert (
             self.manager.prepare_store(
-                new_blocks, new_ctx, trigger=StoreTrigger.ON_COMPUTE
+                new_blocks, None, new_ctx, trigger=StoreTrigger.ON_COMPUTE
             )
             is not None
         )
         self.manager.complete_store(
-            new_blocks, new_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+            new_blocks, None, new_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         self.manager.on_request_finished(new_ctx)
 
         # The old GPU->primary write lands after the newer request finished.
         # Its cascade pins must not turn it into the more recent request.
         self.manager.complete_store(
-            old_blocks, old_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+            old_blocks, None, old_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         self._simulate_on_schedule_end()
         self._simulate_on_schedule_end()
@@ -1976,7 +2000,7 @@ class TestTieringOffloadingManager:
         evict_ctx = ReqContext(req_id="evict")
         self._start_request(evict_ctx)
         output = self.manager.prepare_store(
-            to_keys([5]), evict_ctx, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([5]), None, evict_ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         assert output is not None
         assert output.evicted_keys == [old_blocks[-1]]
@@ -1993,13 +2017,13 @@ class TestTieringOffloadingManager:
         # Prepare store
         self._start_request()
         result = self.manager.prepare_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert result is not None
 
         # Complete store with failure — cascade must not happen
         self.manager.complete_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=False
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=False
         )
 
         # submit_store was never called on either secondary tier
@@ -2009,9 +2033,11 @@ class TestTieringOffloadingManager:
     def test_held_promotions_keep_primary_hits(self, manager_setup):
         chunks = to_keys(range(2))
         self._start_request()
-        self.manager.prepare_store(chunks[:1], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store(
+            chunks[:1], None, _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
         self.manager.complete_store(
-            chunks[:1], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks[:1], None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         self.secondary_tier1.chunks[chunks[1]] = True
 
@@ -2093,10 +2119,10 @@ class TestTieringOffloadingManager:
         # Both lookups find the shared_chunk on the secondary tier.
         assert result_a is LookupResult.HIT_PENDING
         assert result_b is LookupResult.HIT_PENDING
-        assert self.manager.commit_hits([shared_chunk], ctx_a) is not None
+        assert self.manager.commit_hits([shared_chunk], None, ctx_a) is not None
         # The second request sees the promotion queued.
         assert self.manager.lookup(shared_chunk, ctx_b) is LookupResult.HIT_PENDING
-        assert self.manager.commit_hits([shared_chunk], ctx_b) is not None
+        assert self.manager.commit_hits([shared_chunk], None, ctx_b) is not None
 
         self._simulate_on_schedule_end()
 
@@ -2109,26 +2135,26 @@ class TestTieringOffloadingManager:
     def test_commit_accepts_residents_while_promotions_held(self, manager_setup):
         resident, secondary = to_keys([45, 46])
         self._start_request()
-        assert self.primary_tier.prepare_write([resident], _CTX) is not None
-        self.primary_tier.complete_write([resident], _CTX, success=True)
+        assert self.primary_tier.prepare_write([resident], {}, _CTX) is not None
+        self.primary_tier.complete_write([resident], {}, _CTX, success=True)
         self.secondary_tier1.chunks[secondary] = True
         self.manager._promotions_held = True
 
-        sources = self.manager.commit_hits([resident], _CTX)
+        sources = self.manager.commit_hits([resident], None, _CTX)
 
         assert sources == {resident: CacheHitSource.HOST}
         assert resident in self.manager._req_state[_CTX.req_id].commit_pins
-        assert self.manager.commit_hits([secondary], _CTX) is None
+        assert self.manager.commit_hits([secondary], None, _CTX) is None
 
     def test_recommit_repins_readable_keys(self, manager_setup):
         chunk = to_keys([47])[0]
         self._start_request()
-        self.manager.prepare_store([chunk], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store([chunk], None, _CTX, trigger=StoreTrigger.ON_COMPUTE)
         self.manager.complete_store(
-            [chunk], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            [chunk], None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         self._simulate_on_schedule_end()
-        assert self.manager.commit_hits([chunk], _CTX) is not None
+        assert self.manager.commit_hits([chunk], None, _CTX) is not None
 
         state = self.manager._req_state[_CTX.req_id]
         chunk_state = self.primary_tier._policy.get(chunk)
@@ -2147,7 +2173,7 @@ class TestTieringOffloadingManager:
         assert chunk_state.ref_cnt == 0
 
         # A repeat commit re-pins the readable key.
-        sources = self.manager.commit_hits([chunk], _CTX)
+        sources = self.manager.commit_hits([chunk], None, _CTX)
         assert sources == {chunk: CacheHitSource.HOST}
         assert state.commit_pins == {chunk}
         assert chunk_state.ref_cnt == 1
@@ -2155,12 +2181,12 @@ class TestTieringOffloadingManager:
     def test_on_schedule_end_keeps_pins_for_live_plans(self, manager_setup):
         chunk = to_keys([49])[0]
         self._start_request()
-        self.manager.prepare_store([chunk], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store([chunk], None, _CTX, trigger=StoreTrigger.ON_COMPUTE)
         self.manager.complete_store(
-            [chunk], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            [chunk], None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         self._simulate_on_schedule_end()
-        assert self.manager.commit_hits([chunk], _CTX) is not None
+        assert self.manager.commit_hits([chunk], None, _CTX) is not None
         state = self.manager._req_state[_CTX.req_id]
 
         self.manager.on_schedule_end(
@@ -2184,12 +2210,12 @@ class TestTieringOffloadingManager:
         gives its commit pins back when the request finishes."""
         chunk = to_keys([50])[0]
         self._start_request()
-        self.manager.prepare_store([chunk], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store([chunk], None, _CTX, trigger=StoreTrigger.ON_COMPUTE)
         self.manager.complete_store(
-            [chunk], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            [chunk], None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         self._simulate_on_schedule_end()
-        assert self.manager.commit_hits([chunk], _CTX) is not None
+        assert self.manager.commit_hits([chunk], None, _CTX) is not None
         chunk_state = self.primary_tier._policy.get(chunk)
         assert chunk_state is not None
         assert chunk_state.ref_cnt == 1
@@ -2200,8 +2226,8 @@ class TestTieringOffloadingManager:
 
     def _store_ready(self, keys: list[OffloadKey], ctx: ReqContext = _CTX) -> None:
         trigger = StoreTrigger.ON_COMPUTE
-        self.manager.prepare_store(keys, ctx, trigger=trigger)
-        self.manager.complete_store(keys, ctx, trigger=trigger, success=True)
+        self.manager.prepare_store(keys, None, ctx, trigger=trigger)
+        self.manager.complete_store(keys, None, ctx, trigger=trigger, success=True)
 
     def test_load_releases_every_commit_pin(self, manager_setup):
         """Commit, prepare_load and complete_load leave no reference behind:
@@ -2214,9 +2240,9 @@ class TestTieringOffloadingManager:
         # Copies to the secondary tiers may still hold references of their own.
         base = chunk_state.ref_cnt
 
-        assert self.manager.commit_hits([chunk], _CTX) is not None
+        assert self.manager.commit_hits([chunk], None, _CTX) is not None
         assert chunk_state.ref_cnt == base + 1
-        self.manager.prepare_load([chunk], _CTX)
+        self.manager.prepare_load([chunk], None, _CTX)
         assert chunk_state.ref_cnt == base + 1
         self.manager.complete_load([chunk], _CTX)
 
@@ -2230,7 +2256,7 @@ class TestTieringOffloadingManager:
         chunk = to_keys([70])[0]
         self._start_request()
         self._store_ready([chunk])
-        assert self.manager.commit_hits([chunk], _CTX) is not None
+        assert self.manager.commit_hits([chunk], None, _CTX) is not None
 
         other = ReqContext(req_id="other")
         self._start_request(other)
@@ -2238,13 +2264,13 @@ class TestTieringOffloadingManager:
             self._store_ready([key], other)
 
         assert self.primary_tier._policy.get(chunk) is not None
-        self.manager.prepare_load([chunk], _CTX)
+        self.manager.prepare_load([chunk], None, _CTX)
         self.manager.complete_load([chunk], _CTX)
 
     def _write_primary(self, keys: list[OffloadKey], ctx: ReqContext = _CTX) -> None:
         """Make `keys` resident in the primary tier only, with no copies."""
-        assert self.primary_tier.prepare_write(keys, ctx) is not None
-        self.primary_tier.complete_write(keys, ctx, success=True)
+        assert self.primary_tier.prepare_write(keys, {}, ctx) is not None
+        self.primary_tier.complete_write(keys, {}, ctx, success=True)
 
     def test_promotion_does_not_evict_its_own_residents(self, manager_setup):
         """A promotion pins its plan's residents before it claims a slot, so
@@ -2259,7 +2285,7 @@ class TestTieringOffloadingManager:
         # The five chunks fill the primary, so the claim must evict one.
         self.secondary_tier1.chunks[secondary] = True
 
-        assert self.manager.commit_hits([*residents, secondary], _CTX) is not None
+        assert self.manager.commit_hits([*residents, secondary], None, _CTX) is not None
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
         self._simulate_on_schedule_end()
 
@@ -2279,10 +2305,10 @@ class TestTieringOffloadingManager:
         self._start_request(writer)
         self.secondary_tier1.chunks[secondary] = True
 
-        assert self.manager.commit_hits([*residents, secondary], _CTX) is not None
+        assert self.manager.commit_hits([*residents, secondary], None, _CTX) is not None
         # A write after admission takes the free slot; only the residents
         # could make room.
-        assert self.primary_tier.prepare_write(to_keys([91]), writer) is not None
+        assert self.primary_tier.prepare_write(to_keys([91]), {}, writer) is not None
         self._simulate_on_schedule_end()
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
         for key in residents:
@@ -2302,10 +2328,10 @@ class TestTieringOffloadingManager:
         self._write_primary(residents)
         writer = ReqContext(req_id="writer")
         self._start_request(writer)
-        assert self.primary_tier.prepare_write(to_keys([91]), writer) is not None
+        assert self.primary_tier.prepare_write(to_keys([91]), {}, writer) is not None
         self.secondary_tier1.chunks[secondary] = True
 
-        assert self.manager.commit_hits([*residents, secondary], _CTX) is None
+        assert self.manager.commit_hits([*residents, secondary], None, _CTX) is None
         assert not self.manager._pending_load_submissions
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
 
@@ -2321,17 +2347,17 @@ class TestTieringOffloadingManager:
         held_jobs: list[TransferJob] = []
         monkeypatch.setattr(self.secondary_tier1, "submit_load", held_jobs.append)
 
-        assert self.manager.commit_hits([resident, secondary], _CTX) is not None
+        assert self.manager.commit_hits([resident, secondary], None, _CTX) is not None
         self._simulate_on_schedule_end()
         [job] = held_jobs
         # The next plan reads only the resident, so it pins it now.
-        assert self.manager.commit_hits([resident], _CTX) is not None
+        assert self.manager.commit_hits([resident], None, _CTX) is not None
         state = self.manager._req_state[_CTX.req_id]
         assert state.commit_pins == {resident}
 
         writer = ReqContext(req_id="writer")
         self._start_request(writer)
-        assert self.primary_tier.prepare_write(to_keys(range(94, 98)), writer)
+        assert self.primary_tier.prepare_write(to_keys(range(94, 98)), {}, writer)
         assert not job.materialize()
         assert state.commit_pins == {resident}
 
@@ -2341,13 +2367,13 @@ class TestTieringOffloadingManager:
         are not evicted and re-promoted every step."""
         resident, secondary = to_keys([42, 43])
         self._start_request()
-        assert self.primary_tier.prepare_write([resident], _CTX) is not None
-        self.primary_tier.complete_write([resident], _CTX, success=True)
+        assert self.primary_tier.prepare_write([resident], {}, _CTX) is not None
+        self.primary_tier.complete_write([resident], {}, _CTX, success=True)
         self.secondary_tier1.chunks[secondary] = True
         # The walk finds the secondary copy; the commit promotes it and
         # reserves both.
         assert self.manager.lookup(secondary, _CTX) is LookupResult.HIT_PENDING
-        assert self.manager.commit_hits([resident, secondary], _CTX) is not None
+        assert self.manager.commit_hits([resident, secondary], None, _CTX) is not None
         state = self.manager._req_state[_CTX.req_id]
         assert state.commit_pins == set()
 
@@ -2375,15 +2401,16 @@ class TestTieringOffloadingManager:
         its other pins, and gives them back once nothing it needs is pending."""
         resident, in_flight = to_keys([44, 45])
         self._start_request()
-        assert self.primary_tier.prepare_write([resident], _CTX) is not None
-        self.primary_tier.complete_write([resident], _CTX, success=True)
+        assert self.primary_tier.prepare_write([resident], {}, _CTX) is not None
+        self.primary_tier.complete_write([resident], {}, _CTX, success=True)
         writer = ReqContext(req_id="writer")
         self._start_request(writer)
         trigger = StoreTrigger.ON_COMPUTE
         assert (
-            self.manager.prepare_store([in_flight], writer, trigger=trigger) is not None
+            self.manager.prepare_store([in_flight], None, writer, trigger=trigger)
+            is not None
         )
-        assert self.manager.commit_hits([resident, in_flight], _CTX) is not None
+        assert self.manager.commit_hits([resident, in_flight], None, _CTX) is not None
         state = self.manager._req_state[_CTX.req_id]
         assert state.commit_pins == {resident}
         not_live = ScheduleEndContext(
@@ -2395,7 +2422,7 @@ class TestTieringOffloadingManager:
 
         # The landing pins the key for the waiting plan; with nothing left
         # pending, the unscheduled plan gives its pins back.
-        self.manager.complete_store([in_flight], writer, trigger=trigger)
+        self.manager.complete_store([in_flight], None, writer, trigger=trigger)
         assert state.commit_pins == {resident, in_flight}
         self.manager.on_schedule_end(not_live)
         assert state.commit_pins == set()
@@ -2411,12 +2438,14 @@ class TestTieringOffloadingManager:
         self._start_request()
 
         def write(keys: list[OffloadKey]) -> None:
-            assert self.primary_tier.prepare_write(keys, _CTX) is not None
-            self.primary_tier.complete_write(keys, _CTX, success=True)
+            assert self.primary_tier.prepare_write(keys, {}, _CTX) is not None
+            self.primary_tier.complete_write(keys, {}, _CTX, success=True)
 
         write([relanded, gone, *filler[:2]])
         write([resident])
-        assert self.manager.commit_hits([relanded, gone, resident], _CTX) is not None
+        assert (
+            self.manager.commit_hits([relanded, gone, resident], None, _CTX) is not None
+        )
         state = self.manager._req_state[_CTX.req_id]
         not_live = ScheduleEndContext(
             new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
@@ -2435,8 +2464,8 @@ class TestTieringOffloadingManager:
         writer = ReqContext(req_id="writer")
         self._start_request(writer)
         trigger = StoreTrigger.ON_COMPUTE
-        assert self.manager.prepare_store([relanded], writer, trigger=trigger)
-        self.manager.complete_store([relanded], writer, trigger=trigger)
+        assert self.manager.prepare_store([relanded], None, writer, trigger=trigger)
+        self.manager.complete_store([relanded], None, writer, trigger=trigger)
         assert state.commit_pins == {relanded}
         assert self.primary_tier.lookup(resident, _CTX) is LookupResult.HIT
 
@@ -2466,7 +2495,9 @@ class TestTieringOffloadingManager:
         tier1_submit_load.assert_not_called()
 
         # The whole primary is still free for another request's stores.
-        out = self.manager.prepare_store(new_keys, r2, trigger=StoreTrigger.ON_COMPUTE)
+        out = self.manager.prepare_store(
+            new_keys, None, r2, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert out is not None
         assert out.keys_to_store == new_keys
         assert out.evicted_keys == []
@@ -2500,7 +2531,7 @@ class TestTieringOffloadingManager:
         assert self.manager.lookup(k2, _CTX) is LookupResult.HIT_PENDING
         assert not self.manager._inflight_promotion_keys
 
-        sources = self.manager.commit_hits([k1, k2], _CTX)
+        sources = self.manager.commit_hits([k1, k2], None, _CTX)
         assert sources == {
             k1: CacheHitSource.DISK,
             k2: CacheHitSource.P2P,
@@ -2532,7 +2563,9 @@ class TestTieringOffloadingManager:
         self._start_request()
         self._store_ready([chunk])
         self._simulate_on_schedule_end()
-        assert self.manager.commit_hits([chunk], _CTX) == {chunk: CacheHitSource.HOST}
+        assert self.manager.commit_hits([chunk], None, _CTX) == {
+            chunk: CacheHitSource.HOST
+        }
 
         # Unscheduled: drops commit pins while keeping plan_sources[chunk]=HOST.
         self._simulate_on_schedule_end()
@@ -2546,7 +2579,9 @@ class TestTieringOffloadingManager:
 
         # Re-commit promotes from tier1: source updates from HOST to DISK.
         assert self.manager.lookup(chunk, _CTX) is LookupResult.HIT_PENDING
-        assert self.manager.commit_hits([chunk], _CTX) == {chunk: CacheHitSource.DISK}
+        assert self.manager.commit_hits([chunk], None, _CTX) == {
+            chunk: CacheHitSource.DISK
+        }
 
     def test_peer_lookup_and_claim_hits_do_not_leak_commit_pin(self, manager_setup):
         """A secondary tier serving an external peer via parent.lookup() and
@@ -2585,12 +2620,12 @@ class TestTieringOffloadingManager:
     def test_claim_serves_residents_while_promotions_held(self, manager_setup):
         resident, secondary = to_keys([40, 41])
         self._start_request()
-        assert self.primary_tier.prepare_write([resident], _CTX) is not None
-        self.primary_tier.complete_write([resident], _CTX, success=True)
+        assert self.primary_tier.prepare_write([resident], {}, _CTX) is not None
+        self.primary_tier.complete_write([resident], {}, _CTX, success=True)
         self.secondary_tier1.chunks[secondary] = True
         self.manager._promotions_held = True
 
-        claim = self.manager._claim([resident, secondary], _CTX, 0)
+        claim = self.manager._claim([resident, secondary], {}, _CTX, 0)
 
         assert claim.job is not None
         assert list(claim.job.keys) == [resident]
@@ -2611,8 +2646,8 @@ class TestTieringOffloadingManager:
         prepare_write = MagicMock(wraps=self.primary_tier.prepare_write)
         monkeypatch.setattr(self.primary_tier, "prepare_write", prepare_write)
 
-        first = self.manager._claim([chunk], _CTX, 0)
-        second = self.manager._claim([chunk], _CTX, 0)
+        first = self.manager._claim([chunk], {}, _CTX, 0)
+        second = self.manager._claim([chunk], {}, _CTX, 0)
 
         assert first.pending_keys == [chunk]
         assert second.pending_keys == [chunk]
@@ -2629,9 +2664,9 @@ class TestTieringOffloadingManager:
         self.secondary_tier2.chunks[second] = True
         # Leave one free primary chunk; in-flight writes cannot be evicted.
         for key in to_keys(range(70, 74)):
-            assert self.primary_tier.prepare_write([key], _CTX) is not None
+            assert self.primary_tier.prepare_write([key], {}, _CTX) is not None
 
-        claim = self.manager._claim([first, second], _CTX, 0)
+        claim = self.manager._claim([first, second], {}, _CTX, 0)
 
         assert claim.pending_keys == [first]
         assert claim.rejected_keys == [second]
@@ -2642,7 +2677,7 @@ class TestTieringOffloadingManager:
         prepare_write = MagicMock(wraps=self.primary_tier.prepare_write)
         monkeypatch.setattr(self.primary_tier, "prepare_write", prepare_write)
 
-        claim = self.manager._claim([chunk], _CTX, 0, promote=False)
+        claim = self.manager._claim([chunk], {}, _CTX, 0, promote=False)
 
         assert claim.job is None
         assert claim.missing_keys == [chunk]
@@ -2671,7 +2706,7 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert self.primary_tier.lookup(chunk, _CTX) is LookupResult.MISS
 
-        claim = self.manager._claim([chunk], _CTX, 0)
+        claim = self.manager._claim([chunk], {}, _CTX, 0)
 
         assert claim.rejected_keys == [chunk]
 
@@ -2686,11 +2721,11 @@ class TestTieringOffloadingManager:
         self.manager._promotion_failed_requests.add(_CTX.req_id)
 
         assert self.manager.lookup(chunk, _CTX) is LookupResult.MISS
-        assert self.manager.commit_hits([resident, chunk], _CTX) is None
+        assert self.manager.commit_hits([resident, chunk], None, _CTX) is None
         assert not self.manager._pending_load_submissions
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
         # Residents need no promotion and still commit.
-        assert self.manager.commit_hits([resident], _CTX) == {
+        assert self.manager.commit_hits([resident], None, _CTX) == {
             resident: CacheHitSource.HOST
         }
 
@@ -2708,15 +2743,15 @@ class TestTieringOffloadingManager:
         # cannot be evicted.
         other = ReqContext(req_id="other")
         self._start_request(other)
-        assert self.primary_tier.prepare_write(to_keys([60]), other) is not None
+        assert self.primary_tier.prepare_write(to_keys([60]), {}, other) is not None
 
         assert self.manager.lookup(resident, _CTX) is LookupResult.HIT
-        assert self.manager.commit_hits([resident, *secondary], _CTX) is None
+        assert self.manager.commit_hits([resident, *secondary], None, _CTX) is None
         assert not self.manager._pending_load_submissions
         assert not self.manager._inflight_promotion_keys
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
 
-        sources = self.manager.commit_hits([resident, *secondary[:3]], _CTX)
+        sources = self.manager.commit_hits([resident, *secondary[:3]], None, _CTX)
         assert sources is not None
         assert set(self.manager._inflight_promotion_keys) == set(secondary[:3])
 
@@ -2732,9 +2767,9 @@ class TestTieringOffloadingManager:
         ctx = ReqContext(req_id="req_ctx", kv_transfer_params={"key": "value"})
 
         self._start_request(ctx)
-        self.manager.prepare_store(chunks, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store(chunks, None, ctx, trigger=StoreTrigger.ON_COMPUTE)
         self.manager.complete_store(
-            chunks, ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks, None, ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
 
         assert tier1_submit_store.call_count == 1
@@ -2794,7 +2829,7 @@ class TestTieringOffloadingManager:
         )
 
         self._start_request(ctx)
-        self.manager.prepare_store(chunks, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store(chunks, None, ctx, trigger=StoreTrigger.ON_COMPUTE)
         self.manager.on_request_finished(ctx)
 
         assert calls == [("primary_finish", ctx.req_id)]
@@ -2802,7 +2837,7 @@ class TestTieringOffloadingManager:
         tier2_on_request_finished.assert_not_called()
 
         self.manager.complete_store(
-            chunks, ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks, None, ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
 
         assert calls == [
@@ -2836,14 +2871,14 @@ class TestTieringOffloadingManager:
         )
 
         self._start_request(ctx)
-        self.manager.prepare_store(chunks, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store(chunks, None, ctx, trigger=StoreTrigger.ON_COMPUTE)
         self.manager.on_request_finished(ctx)
 
         tier1_on_request_finished.assert_not_called()
         tier2_on_request_finished.assert_not_called()
 
         self.manager.complete_store(
-            chunks, ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
+            chunks, None, ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
         )
 
         tier1_submit_store.assert_not_called()
@@ -2897,7 +2932,7 @@ class TestTieringOffloadingManager:
         )
 
         self._start_request(ctx)
-        self.manager.prepare_store(chunks, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store(chunks, None, ctx, trigger=StoreTrigger.ON_COMPUTE)
         self.manager.on_request_finished(ctx)
 
         tier1_on_request_finished.assert_not_called()
@@ -2938,13 +2973,13 @@ class TestTieringOffloadingManager:
         self._start_request(start_ctx)
         if mode != "immediate":
             self.manager.prepare_store(
-                chunks, start_ctx, trigger=StoreTrigger.ON_COMPUTE
+                chunks, None, start_ctx, trigger=StoreTrigger.ON_COMPUTE
             )
         self.manager.on_request_finished(finish_ctx)
 
         if mode == "deferred":
             self.manager.complete_store(
-                chunks, finish_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+                chunks, None, finish_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
             )
         elif mode == "reset":
             self.manager.reset_cache()
@@ -2974,7 +3009,9 @@ class TestTieringOffloadingManager:
         )
 
         self._start_request(ctx)
-        self.manager.prepare_store(initial_chunks, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store(
+            initial_chunks, None, ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert self.manager._req_state[ctx.req_id].pending_primary_stores == 1
 
         self.manager.reset_cache()
@@ -2984,9 +3021,11 @@ class TestTieringOffloadingManager:
         tier1_on_request_finished.assert_not_called()
         tier2_on_request_finished.assert_not_called()
 
-        self.manager.prepare_store(resumed_chunks, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store(
+            resumed_chunks, None, ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         self.manager.complete_store(
-            resumed_chunks, ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+            resumed_chunks, None, ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         self.manager.on_request_finished(ctx)
 
@@ -3038,11 +3077,11 @@ class TestTieringOffloadingManager:
         existing_chunks = to_keys(range(3))
         self._start_request()
         result = self.manager.prepare_store(
-            existing_chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            existing_chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert result is not None
         self.manager.complete_store(
-            existing_chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            existing_chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         # Drain cascade completions
         self._simulate_on_schedule_end()
@@ -3069,7 +3108,7 @@ class TestTieringOffloadingManager:
         new_chunks = to_keys(new_ids)
         all_chunks = existing_chunks + new_chunks
         result = self.manager.prepare_store(
-            all_chunks, ctx, trigger=StoreTrigger.ON_COMPUTE
+            all_chunks, None, ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         assert result is not None
         assert set(result.keys_to_store) == set(new_chunks)
@@ -3087,7 +3126,6 @@ class TestTieringOffloadingManager:
         self,
         monkeypatch: pytest.MonkeyPatch,
         req_id: str,
-        positions: dict[OffloadKey, int] | None = None,
     ) -> ReqContext:
         """Start a request for which tier1 asks for request-level offloading,
         with tier1's submit_store wrapped so the cascade can be observed."""
@@ -3098,9 +3136,7 @@ class TestTieringOffloadingManager:
                 policy=OffloadPolicy.REQUEST_LEVEL
             ),
         )
-        ctx = ReqContext(
-            req_id=req_id, _offload_key_positions={} if positions is None else positions
-        )
+        ctx = ReqContext(req_id=req_id)
         self.manager.on_new_request(ctx)
         monkeypatch.setattr(
             self.secondary_tier1,
@@ -3127,11 +3163,13 @@ class TestTieringOffloadingManager:
         keys = to_keys(range(3))
         self._start_request()
         assert (
-            self.manager.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+            self.manager.prepare_store(
+                keys, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
         self.manager.complete_store(
-            keys, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            keys, None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         self._simulate_on_schedule_end()
 
@@ -3143,7 +3181,9 @@ class TestTieringOffloadingManager:
         )
 
         with pytest.raises(AssertionError):
-            self.manager._cascade_existing_chunks_to_request_level_tiers(keys, ctx, {0})
+            self.manager._cascade_existing_chunks_to_request_level_tiers(
+                keys, {}, ctx, {0}
+            )
 
     def _start_in_flight_primary_write(self, keys: list[OffloadKey]) -> ReqContext:
         """Leave a GPU->primary write for `keys` open, so they look present to
@@ -3152,7 +3192,7 @@ class TestTieringOffloadingManager:
         self._start_request(writer_ctx)
         assert (
             self.manager.prepare_store(
-                keys, writer_ctx, trigger=StoreTrigger.ON_COMPUTE
+                keys, None, writer_ctx, trigger=StoreTrigger.ON_COMPUTE
             )
             is not None
         )
@@ -3168,13 +3208,15 @@ class TestTieringOffloadingManager:
         writer_ctx = self._start_in_flight_primary_write(keys)
 
         ctx = self._make_request_level_request(monkeypatch, "req_cascade")
-        result = self.manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        result = self.manager.prepare_store(
+            keys, None, ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert result is not None
         assert not result.keys_to_store
         assert not self._cascaded_keys_for(ctx.req_id)
 
         self.manager.complete_store(
-            keys, writer_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+            keys, None, writer_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         self._simulate_on_schedule_end()
 
@@ -3184,8 +3226,7 @@ class TestTieringOffloadingManager:
     def test_deferred_cascade_forwards_the_latest_context(
         self, manager_setup, monkeypatch, latest_call
     ):
-        """A cascade the manager sends later carries the counts of the
-        request's latest call, not the ones it started with."""
+        """A deferred cascade keeps the store's positions and the latest counts."""
         keys = to_keys(range(3))
         writer_ctx = self._start_in_flight_primary_write(keys)
         ctx = self._make_request_level_request(monkeypatch, "req_cascade")
@@ -3193,24 +3234,26 @@ class TestTieringOffloadingManager:
 
         store_ctx = later if latest_call == "prepare_store" else ctx
         result = self.manager.prepare_store(
-            keys, store_ctx, trigger=StoreTrigger.ON_COMPUTE
+            keys, [16, 32, 48], store_ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         assert result is not None
         assert not result.keys_to_store
         if latest_call == "lookup":
             assert self.manager.lookup(keys[0], later) is LookupResult.HIT_PENDING
         self.manager.complete_store(
-            keys, writer_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+            keys, None, writer_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         self._simulate_on_schedule_end()
 
         submit_store = self.secondary_tier1.submit_store
         assert isinstance(submit_store, MagicMock)
-        assert [
-            call.args[0].req_context.num_computed_tokens
+        [job] = [
+            call.args[0]
             for call in submit_store.call_args_list
             if call.args[0].req_context.req_id == ctx.req_id
-        ] == [48]
+        ]
+        assert job.req_context.num_computed_tokens == 48
+        assert job.positions == {keys[0]: 16, keys[1]: 32, keys[2]: 48}
 
     def test_deferred_cascade_holds_request_from_finalization(
         self, manager_setup, monkeypatch
@@ -3221,7 +3264,9 @@ class TestTieringOffloadingManager:
         writer_ctx = self._start_in_flight_primary_write(keys)
 
         ctx = self._make_request_level_request(monkeypatch, "req_cascade")
-        result = self.manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        result = self.manager.prepare_store(
+            keys, None, ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert result is not None
         assert not result.keys_to_store
         self.manager.on_request_finished(ctx)
@@ -3230,7 +3275,7 @@ class TestTieringOffloadingManager:
         assert self.manager.has_pending_work()
 
         self.manager.complete_store(
-            keys, writer_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+            keys, None, writer_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         self._simulate_on_schedule_end()
 
@@ -3246,13 +3291,15 @@ class TestTieringOffloadingManager:
         writer_ctx = self._start_in_flight_primary_write(keys)
 
         ctx = self._make_request_level_request(monkeypatch, "req_cascade")
-        result = self.manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        result = self.manager.prepare_store(
+            keys, None, ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert result is not None
         assert not result.keys_to_store
         self.manager.on_request_finished(ctx)
 
         self.manager.complete_store(
-            keys, writer_ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
+            keys, None, writer_ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
         )
         self._simulate_on_schedule_end()
 
@@ -3269,9 +3316,9 @@ class TestTieringOffloadingManager:
         # queued completions); reset_cache's drain loop will pick them up.
         chunks = to_keys(range(3))
         self._start_request()
-        self.manager.prepare_store(chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store(chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE)
         self.manager.complete_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         assert self.manager._jobs
 
@@ -3282,7 +3329,7 @@ class TestTieringOffloadingManager:
         pending_ctx = ReqContext(req_id="pending")
         self.manager.on_new_request(pending_ctx)
         assert self.manager.lookup(promo_chunk, pending_ctx) is LookupResult.HIT_PENDING
-        assert self.manager.commit_hits([promo_chunk], pending_ctx) is not None
+        assert self.manager.commit_hits([promo_chunk], None, pending_ctx) is not None
         assert self.manager._pending_load_submissions
 
         # Request-level tier registration.
@@ -3340,9 +3387,9 @@ class TestTieringOffloadingManager:
         # Drive a cascade so a job lands in _jobs.
         chunks = to_keys(range(3))
         self._start_request()
-        self.manager.prepare_store(chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store(chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE)
         self.manager.complete_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         assert self.manager._jobs
 
@@ -3368,9 +3415,11 @@ class TestTieringOffloadingManager:
         chunks = to_keys(range(2))
         # Put one chunk in primary, one only in secondary
         self._start_request()
-        self.manager.prepare_store(chunks[:1], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store(
+            chunks[:1], None, _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
         self.manager.complete_store(
-            chunks[:1], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks[:1], None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         self.secondary_tier1.chunks[chunks[1]] = True
 
@@ -3410,9 +3459,11 @@ class TestTieringOffloadingManager:
     def test_commit_hits_reports_the_recorded_provenance(self, manager_setup):
         resident, secondary = to_keys([30, 31])
         self._start_request()
-        self.manager.prepare_store([resident], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store(
+            [resident], None, _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
         self.manager.complete_store(
-            [resident], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            [resident], None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         self._simulate_on_schedule_end()
         self.secondary_tier1.chunks[secondary] = True
@@ -3420,7 +3471,7 @@ class TestTieringOffloadingManager:
         # records its origin.
         assert self.manager.lookup(secondary, _CTX) is LookupResult.HIT_PENDING
 
-        sources = self.manager.commit_hits([resident, secondary], _CTX)
+        sources = self.manager.commit_hits([resident, secondary], None, _CTX)
 
         assert sources == {
             resident: CacheHitSource.HOST,
@@ -3430,40 +3481,46 @@ class TestTieringOffloadingManager:
     def test_commit_hits_refuses_the_set_when_a_key_is_missing(self, manager_setup):
         resident, missing = to_keys([32, 33])
         self._start_request()
-        self.manager.prepare_store([resident], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store(
+            [resident], None, _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
         self.manager.complete_store(
-            [resident], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            [resident], None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         self._simulate_on_schedule_end()
 
-        assert self.manager.commit_hits([resident, missing], _CTX) is None
+        assert self.manager.commit_hits([resident, missing], None, _CTX) is None
         assert self.manager._req_state[_CTX.req_id].plan_sources == {}
 
     def test_commit_hits_empty_set_releases_the_plan(self, manager_setup):
         chunk = to_keys([34])[0]
         self._start_request()
-        self.manager.prepare_store([chunk], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.prepare_store([chunk], None, _CTX, trigger=StoreTrigger.ON_COMPUTE)
         self.manager.complete_store(
-            [chunk], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            [chunk], None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         self._simulate_on_schedule_end()
-        assert self.manager.commit_hits([chunk], _CTX) is not None
+        assert self.manager.commit_hits([chunk], None, _CTX) is not None
 
-        assert self.manager.commit_hits((), _CTX) is None
+        assert self.manager.commit_hits((), None, _CTX) is None
         assert self.manager._req_state[_CTX.req_id].plan_sources == {}
 
     def test_commit_hits_repeat_reconciles_the_plan(self, manager_setup):
         kept, dropped = to_keys([35, 36])
         self._start_request()
         for key in (kept, dropped):
-            self.manager.prepare_store([key], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+            self.manager.prepare_store(
+                [key], None, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            )
             self.manager.complete_store(
-                [key], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+                [key], None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
             )
         self._simulate_on_schedule_end()
 
-        assert self.manager.commit_hits([kept, dropped], _CTX) is not None
-        assert self.manager.commit_hits([kept], _CTX) == {kept: CacheHitSource.HOST}
+        assert self.manager.commit_hits([kept, dropped], None, _CTX) is not None
+        assert self.manager.commit_hits([kept], None, _CTX) == {
+            kept: CacheHitSource.HOST
+        }
         assert set(self.manager._req_state[_CTX.req_id].plan_sources) == {kept}
 
     def _commit_then_evict(self, chunk: OffloadKey, cascade: bool) -> None:
@@ -3473,13 +3530,15 @@ class TestTieringOffloadingManager:
         self._start_request()
         if cascade:
             trigger = StoreTrigger.ON_COMPUTE
-            self.manager.prepare_store([chunk], _CTX, trigger=trigger)
-            self.manager.complete_store([chunk], _CTX, trigger=trigger, success=True)
+            self.manager.prepare_store([chunk], None, _CTX, trigger=trigger)
+            self.manager.complete_store(
+                [chunk], None, _CTX, trigger=trigger, success=True
+            )
             self._simulate_on_schedule_end()
         else:
-            assert self.primary_tier.prepare_write([chunk], _CTX) is not None
-            self.primary_tier.complete_write([chunk], _CTX, success=True)
-        assert self.manager.commit_hits([chunk], _CTX) is not None
+            assert self.primary_tier.prepare_write([chunk], {}, _CTX) is not None
+            self.primary_tier.complete_write([chunk], {}, _CTX, success=True)
+        assert self.manager.commit_hits([chunk], None, _CTX) is not None
         self.manager.on_schedule_end(
             ScheduleEndContext(
                 new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
@@ -3487,8 +3546,8 @@ class TestTieringOffloadingManager:
         )
         # Evict the key by filling the primary tier.
         for key in to_keys(range(60, 65)):
-            assert self.primary_tier.prepare_write([key], _CTX) is not None
-            self.primary_tier.complete_write([key], _CTX, success=True)
+            assert self.primary_tier.prepare_write([key], {}, _CTX) is not None
+            self.primary_tier.complete_write([key], {}, _CTX, success=True)
         assert self.primary_tier.lookup(chunk, _CTX) is LookupResult.MISS
 
     def test_repeat_commit_repromotes_an_evicted_recorded_key(self, manager_setup):
@@ -3498,7 +3557,7 @@ class TestTieringOffloadingManager:
         chunk = to_keys([47])[0]
         self._commit_then_evict(chunk, cascade=True)
 
-        assert self.manager.commit_hits([chunk], _CTX) is not None
+        assert self.manager.commit_hits([chunk], None, _CTX) is not None
         assert chunk in self.manager._inflight_promotion_keys
 
     def test_repeat_commit_refuses_an_evicted_key_held_nowhere(self, manager_setup):
@@ -3507,7 +3566,7 @@ class TestTieringOffloadingManager:
         chunk = to_keys([48])[0]
         self._commit_then_evict(chunk, cascade=False)
 
-        assert self.manager.commit_hits([chunk], _CTX) is None
+        assert self.manager.commit_hits([chunk], None, _CTX) is None
         assert chunk not in self.manager._inflight_promotion_keys
 
     def test_promotion_keys_lifecycle(self, manager_setup):
@@ -3577,10 +3636,12 @@ class TestTieringOffloadingWithoutSecondaryTiers:
 
         # Should work like a regular OffloadingManager
         manager.on_new_request(_CTX)
-        result = manager.prepare_store(chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        result = manager.prepare_store(
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert result is not None
         manager.complete_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks, None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
 
         assert count_hits(manager, chunks) == 3
@@ -3699,7 +3760,7 @@ class TestPromotionAllocation:
 
         # Fill the single primary chunk so prepare_write returns None
         out = manager.primary_tier.prepare_store(
-            [key], req_ctx, trigger=StoreTrigger.ON_COMPUTE
+            [key], None, req_ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         assert out is not None
 
@@ -3707,13 +3768,13 @@ class TestPromotionAllocation:
         assert manager._metrics._stats._values.get(failure_key, {}).get((), 0) == 0
 
         # Trigger a failure.
-        result = manager._promotion_allocation(0, to_keys([2]), req_ctx)
+        result = manager._promotion_allocation(0, to_keys([2]), {}, req_ctx)
         assert result is None
         assert manager._metrics._stats._values.get(failure_key, {}).get((), 0) == 1
 
         # Release blocks by completing the store
         manager.primary_tier.complete_store(
-            [key], req_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+            [key], None, req_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
 
     def test_allocation_records_chunk_count_metric(self, manager_lock):
@@ -3728,7 +3789,7 @@ class TestPromotionAllocation:
         tier_state = manager._metrics._tier_states[0]
         assert tier_state.primary_write_chunk_count == 0
 
-        result = manager._promotion_allocation(0, [key], req_ctx)
+        result = manager._promotion_allocation(0, [key], {}, req_ctx)
 
         assert result is not None
         keys_out, chunk_ids_out = result
@@ -4142,8 +4203,10 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
         manager.on_new_request(_CTX)
         trigger = StoreTrigger.ON_COMPUTE
         for keys in (to_keys([1, 2]), to_keys([3, 4]), to_keys([5, 6])):
-            assert manager.prepare_store(keys, _CTX, trigger=trigger) is not None
-            manager.complete_store(keys, _CTX, trigger=trigger)  # cascades to fs tier
+            assert manager.prepare_store(keys, None, _CTX, trigger=trigger) is not None
+            manager.complete_store(
+                keys, None, _CTX, trigger=trigger
+            )  # cascades to fs tier
             tier.drain_jobs()
             manager._process_finished_jobs()
             stats = manager.get_stats()
@@ -4201,32 +4264,32 @@ def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch, manager
             payload["ttl_s"] = ttl_s
         return KvHintsEnvelope("0.1", msg, [KvHintAction("a1", kind, "1.0", payload)])
 
-    def store(keys, ctx):
+    def store(key, ctx):
         manager.on_new_request(ctx)
-        out = manager.prepare_store(keys, ctx, trigger=trigger)
+        out = manager.prepare_store([key], [16], ctx, trigger=trigger)
         assert out is not None
         if out.keys_to_store:
-            manager.complete_store(out.keys_to_store, ctx, trigger=trigger)
+            manager.complete_store(out.keys_to_store, [16], ctx, trigger=trigger)
             secondary.drain_jobs()
         manager.on_request_finished(ctx)
         manager.on_schedule_end(step)
         return out.evicted_keys
 
     r1_hints = env("m1", "cpu.retain", "L1", 30.0)
-    store([k1], ReqContext("r1", kv_hints=r1_hints, _offload_key_positions={k1: 16}))
-    store([k2], ReqContext("r2", _offload_key_positions={k2: 16}))
-    assert store([k3], ReqContext("r3", _offload_key_positions={k3: 16})) == [k2]
+    store(k1, ReqContext("r1", kv_hints=r1_hints))
+    store(k2, ReqContext("r2"))
+    assert store(k3, ReqContext("r3")) == [k2]
 
     # on_new_request forwards the release immediately.
     rel_env = env("m2", "cpu.release", "L1")
-    r4 = ReqContext("r4", kv_hints=rel_env, _offload_key_positions={k4: 16})
-    assert store([k4], r4) == [k1]
+    r4 = ReqContext("r4", kv_hints=rel_env)
+    assert store(k4, r4) == [k1]
 
     # on_schedule_end forwards TTL expiry to primary.
     r5 = ReqContext("r5", kv_hints=env("m3", "cpu.retain", "L2", 10.0))
     manager.on_new_request(r5)
     assert manager.lookup(k3, r5) is LookupResult.HIT
-    manager.prepare_load([k3], r5)
+    manager.prepare_load([k3], None, r5)
     manager.complete_load([k3], r5)
     manager.on_request_finished(r5)
     assert retention_events[-1] == (k3, True)
@@ -4276,12 +4339,11 @@ def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
                     )
                 ],
             ),
-            _offload_key_positions={k: 16},
         )
         mgr.on_new_request(ctx)
-        out = mgr.prepare_store([k], ctx, trigger=trigger)
+        out = mgr.prepare_store([k], [16], ctx, trigger=trigger)
         assert out is not None
-        mgr.complete_store(out.keys_to_store, ctx, trigger=trigger)
+        mgr.complete_store(out.keys_to_store, [16], ctx, trigger=trigger)
         mgr.on_request_finished(ctx)
         sec.finished_jobs.extend(
             JobResult(job_id=j.job_id, success=True) for j in sec.submitted_stores
@@ -4306,7 +4368,7 @@ def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
     promo = ReqContext("promo")
     mgr.on_new_request(promo)
     assert mgr.lookup(k1, promo) is LookupResult.HIT_PENDING
-    assert mgr.commit_hits([k1], promo) is not None
+    assert mgr.commit_hits([k1], None, promo) is not None
     mgr.on_schedule_end(step)
     job = sec.submitted_loads.pop()
     assert job.materialize()
@@ -4316,9 +4378,9 @@ def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
 
     evict_ctx = ReqContext("evict")
     mgr.on_new_request(evict_ctx)
-    out = mgr.prepare_store(to_keys([4]), evict_ctx, trigger=trigger)
+    out = mgr.prepare_store(to_keys([4]), None, evict_ctx, trigger=trigger)
     assert out is not None and out.evicted_keys == [k3]
-    mgr.complete_store(out.keys_to_store, evict_ctx, trigger=trigger)
+    mgr.complete_store(out.keys_to_store, None, evict_ctx, trigger=trigger)
     mgr.on_schedule_end(step)
     sec.finished_jobs.extend(
         JobResult(job_id=j.job_id, success=True) for j in sec.submitted_stores
@@ -4327,7 +4389,7 @@ def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
     mgr.on_schedule_end(step)
 
     # k1 is now older than k4, but the promotion restored its lease.
-    out = mgr.prepare_store(to_keys([5]), evict_ctx, trigger=trigger)
+    out = mgr.prepare_store(to_keys([5]), None, evict_ctx, trigger=trigger)
     assert out is not None and out.evicted_keys == to_keys([4])
 
 
@@ -4346,17 +4408,57 @@ def _make_hint_tiering(num_chunks: int):
     ), sec
 
 
-def _invalidate_request_ctx(
-    req_id: str, positions: dict[OffloadKey, int]
-) -> ReqContext:
+def _invalidate_request_ctx(req_id: str) -> ReqContext:
     from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 
     action = KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "request"})
     return ReqContext(
         req_id,
         kv_hints=KvHintsEnvelope("0.1", req_id, [action]),
-        _offload_key_positions=positions,
     )
+
+
+def test_shrinking_plan_drops_cancelled_promotion_positions():
+    mgr, sec = _make_hint_tiering(2)
+    head, tail = to_keys([1, 2])
+    sec.lookup_result = LookupResult.HIT
+    ctx = ReqContext("promotion")
+    mgr.on_new_request(ctx)
+    assert mgr.commit_hits([head, tail], [16, 32], ctx) is not None
+    assert mgr.commit_hits([head], [16], ctx) is not None
+    mgr.on_schedule_end(ScheduleEndContext((), (), ()))
+    job = sec.submitted_loads.pop()
+    assert job.materialize()
+    assert list(job.keys) == [head]
+    assert job.positions == {head: 16}
+
+
+def test_promotion_preserves_prefix_under_pressure():
+    """A promotion must rank the tail for eviction before the head."""
+    mgr, sec = _make_hint_tiering(2)
+    step = ScheduleEndContext(
+        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+    )
+    head, tail = to_keys([1, 2])
+    sec.lookup_result = LookupResult.HIT
+    ctx = ReqContext("promotion")
+    mgr.on_new_request(ctx)
+    assert mgr.lookup(head, ctx) is LookupResult.HIT_PENDING
+    assert mgr.lookup(tail, ctx) is LookupResult.HIT_PENDING
+    assert mgr.commit_hits([head, tail], [16, 32], ctx) is not None
+    mgr.on_schedule_end(step)
+    job = sec.submitted_loads.pop()
+    assert job.materialize()
+    sec.finished_jobs.append(JobResult(job_id=job.job_id, success=True))
+    mgr.on_schedule_end(step)
+    # Release the plan's pins so both promoted chunks are evictable.
+    mgr.commit_hits((), None, ctx)
+
+    new = ReqContext("new")
+    mgr.on_new_request(new)
+    out = mgr.prepare_store(to_keys([3]), [16], new, trigger=StoreTrigger.ON_COMPUTE)
+    assert out is not None
+    assert out.evicted_keys == [tail]
 
 
 def test_tiering_request_invalidate_keeps_promoted_keys():
@@ -4367,22 +4469,23 @@ def test_tiering_request_invalidate_keeps_promoted_keys():
     trigger = StoreTrigger.ON_COMPUTE
     k1, k2 = to_keys([1, 2])
     sec.lookup_result = LookupResult.HIT
-    req = _invalidate_request_ctx("r1", {k1: 16, k2: 32})
+    req = _invalidate_request_ctx("r1")
     mgr.on_new_request(req)
     assert mgr.lookup(k1, req) is LookupResult.HIT_PENDING
-    assert mgr.commit_hits([k1], req) is not None
+    assert mgr.commit_hits([k1], [16], req) is not None
     mgr.on_schedule_end(step)
     job = sec.submitted_loads.pop()
     assert job.materialize()
+    assert job.positions == {k1: 16}
     sec.finished_jobs.append(JobResult(job_id=job.job_id, success=True))
     mgr.on_schedule_end(step)
     assert mgr.lookup(k1, req) is LookupResult.HIT
-    mgr.prepare_load([k1], req)
+    mgr.prepare_load([k1], [16], req)
     mgr.complete_load([k1], req)
     # The request also stores k2 from the GPU, which it drops on finish.
-    out = mgr.prepare_store([k2], req, trigger=trigger)
+    out = mgr.prepare_store([k2], [32], req, trigger=trigger)
     assert out is not None and out.keys_to_store == [k2]
-    mgr.complete_store([k2], req, trigger=trigger)
+    mgr.complete_store([k2], [32], req, trigger=trigger)
     mgr.on_request_finished(req)
 
     other = ReqContext("r2")
@@ -4398,9 +4501,9 @@ def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
     )
     trigger = StoreTrigger.ON_COMPUTE
     (k1,) = to_keys([1])
-    req = _invalidate_request_ctx("r1", {k1: 16})
+    req = _invalidate_request_ctx("r1")
     mgr.on_new_request(req)
-    out = mgr.prepare_store([k1], req, trigger=trigger)
+    out = mgr.prepare_store([k1], [16], req, trigger=trigger)
     assert out is not None and out.keys_to_store == [k1]
     # The request finishes while k1 is still being written.
     mgr.on_request_finished(req)
@@ -4409,11 +4512,11 @@ def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
     other = ReqContext("r2")
     mgr.on_new_request(other)
     assert mgr.lookup(k1, other) is LookupResult.MISS
-    assert mgr.commit_hits([k1], other) is None
+    assert mgr.commit_hits([k1], None, other) is None
     mgr.on_schedule_end(step)
     assert sec.submitted_loads == []
 
-    mgr.complete_store([k1], req, trigger=trigger)
+    mgr.complete_store([k1], [16], req, trigger=trigger)
     assert sec.submitted_stores == []
 
 
@@ -4424,11 +4527,11 @@ def test_tiering_committed_load_reads_chunk_invalidated_after_commit():
     )
     trigger = StoreTrigger.ON_COMPUTE
     (k1,) = to_keys([1])
-    writer = _invalidate_request_ctx("r1", {k1: 16})
+    writer = _invalidate_request_ctx("r1")
     mgr.on_new_request(writer)
-    out = mgr.prepare_store([k1], writer, trigger=trigger)
+    out = mgr.prepare_store([k1], [16], writer, trigger=trigger)
     assert out is not None and out.keys_to_store == [k1]
-    mgr.complete_store([k1], writer, trigger=trigger)
+    mgr.complete_store([k1], [16], writer, trigger=trigger)
     sec.finished_jobs.extend(
         JobResult(job_id=j.job_id, success=True) for j in sec.submitted_stores
     )
@@ -4438,12 +4541,12 @@ def test_tiering_committed_load_reads_chunk_invalidated_after_commit():
     reader = ReqContext("r2")
     mgr.on_new_request(reader)
     assert mgr.lookup(k1, reader) is LookupResult.HIT
-    assert mgr.commit_hits([k1], reader) is not None
+    assert mgr.commit_hits([k1], None, reader) is not None
     # Only the reader's commit pin holds k1 when the writer drops it.
     mgr.on_request_finished(writer)
     assert mgr.primary_tier.is_invalidated(k1)
 
-    mgr.prepare_load([k1], reader)
+    mgr.prepare_load([k1], None, reader)
     mgr.complete_load([k1], reader)
     assert not mgr.primary_tier.is_invalidated(k1)
 
@@ -4672,7 +4775,7 @@ class TestTieringOffloadingManagerWithFsTier:
         for k in keys:
             r = manager.lookup(k, req_ctx)
             assert r == LookupResult.HIT_PENDING
-        assert manager.commit_hits(keys, req_ctx) is not None
+        assert manager.commit_hits(keys, None, req_ctx) is not None
 
         self._wait_fs_tier(manager, fs_tier)
 
@@ -4721,7 +4824,7 @@ class TestTieringOffloadingManagerWithFsTier:
         for k in keys0 + keys1:
             assert manager.lookup(k, req_ctx) == LookupResult.HIT_PENDING
         # Promotions initiate here.
-        assert manager.commit_hits(keys0 + keys1, req_ctx) is not None
+        assert manager.commit_hits(keys0 + keys1, None, req_ctx) is not None
 
         self._wait_fs_tier(manager, fs_tier0, fs_tier1)
 
@@ -4758,7 +4861,7 @@ class TestTieringOffloadingManagerWithFsTier:
         with self._gate_fs_load_materialization(fs_tier, monkeypatch):
             # req1's chunk is submitted for promotion below.
             assert manager.lookup(req1_chunk, req1_ctx) is LookupResult.HIT_PENDING
-            assert manager.commit_hits([req1_chunk], req1_ctx) is not None
+            assert manager.commit_hits([req1_chunk], None, req1_ctx) is not None
             manager.on_schedule_end(
                 ScheduleEndContext(
                     new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
@@ -4766,7 +4869,7 @@ class TestTieringOffloadingManagerWithFsTier:
             )
             # req2's chunk enters pending_load_submissions
             assert manager.lookup(req2_chunk, req2_ctx) is LookupResult.HIT_PENDING
-            assert manager.commit_hits([req2_chunk], req2_ctx) is not None
+            assert manager.commit_hits([req2_chunk], None, req2_ctx) is not None
 
             # finalize both requests
             manager.on_request_finished(req1_ctx)
@@ -4818,7 +4921,7 @@ class TestTieringOffloadingManagerWithFsTier:
         ):
             for k in keys:
                 assert manager.lookup(k, req_ctx) is LookupResult.HIT_PENDING
-            assert manager.commit_hits(keys, req_ctx) is not None
+            assert manager.commit_hits(keys, None, req_ctx) is not None
             # Flush the pending promotion into the fs tier's thread pool.
             manager.on_schedule_end(
                 ScheduleEndContext(
@@ -4881,7 +4984,7 @@ class TestTieringOffloadingManagerWithFsTier:
         ):
             for k in keys:
                 assert manager.lookup(k, req_ctx) is LookupResult.HIT_PENDING
-            assert manager.commit_hits(keys, req_ctx) is not None
+            assert manager.commit_hits(keys, None, req_ctx) is not None
             # Flush the pending promotion into the fs tier's thread pool.
             manager.on_schedule_end(
                 ScheduleEndContext(

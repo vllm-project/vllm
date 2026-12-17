@@ -121,7 +121,7 @@ def _lookup_and_promote(
             ), f"Unexpected lookup results during promotion: {results}"
             # Lookup only discovers; commit_hits() starts the promotion.
             if LookupResult.RETRY not in results:
-                assert manager.commit_hits(keys, req_ctx) is not None
+                assert manager.commit_hits(keys, None, req_ctx) is not None
             manager.on_schedule_end(sched_ctx)
         time.sleep(0.01)
     raise AssertionError(f"Timed out promoting keys {keys}")
@@ -162,13 +162,13 @@ def run_eviction_and_cross_tp_restart_promotion(
         with manager1.lock:
             manager1.on_new_request(store_ctx)
             store_out = manager1.prepare_store(
-                target_keys, store_ctx, trigger=StoreTrigger.ON_COMPUTE
+                target_keys, None, store_ctx, trigger=StoreTrigger.ON_COMPUTE
             )
             assert store_out is not None
             assert isinstance(store_out.store_spec, CPULoadStoreSpec)
             tensor1[store_out.store_spec.block_ids] = expected
             manager1.complete_store(
-                target_keys, store_ctx, trigger=StoreTrigger.ON_COMPUTE
+                target_keys, None, store_ctx, trigger=StoreTrigger.ON_COMPUTE
             )
         _wait_tiering_idle(manager1)
         with manager1.lock:
@@ -179,13 +179,13 @@ def run_eviction_and_cross_tp_restart_promotion(
         with manager1.lock:
             manager1.on_new_request(evict_ctx)
             evict_out = manager1.prepare_store(
-                evict_keys, evict_ctx, trigger=StoreTrigger.ON_COMPUTE
+                evict_keys, None, evict_ctx, trigger=StoreTrigger.ON_COMPUTE
             )
             assert evict_out is not None
             assert isinstance(evict_out.store_spec, CPULoadStoreSpec)
             tensor1[evict_out.store_spec.block_ids] = 0xAA
             manager1.complete_store(
-                evict_keys, evict_ctx, trigger=StoreTrigger.ON_COMPUTE
+                evict_keys, None, evict_ctx, trigger=StoreTrigger.ON_COMPUTE
             )
         _wait_tiering_idle(manager1)
         with manager1.lock:
@@ -199,7 +199,7 @@ def run_eviction_and_cross_tp_restart_promotion(
             manager1.on_new_request(probe_ctx)
         _lookup_and_promote(manager1, target_keys, probe_ctx)
         with manager1.lock:
-            load_spec1 = manager1.prepare_load(target_keys, probe_ctx)
+            load_spec1 = manager1.prepare_load(target_keys, None, probe_ctx)
             assert isinstance(load_spec1, CPULoadStoreSpec)
             assert torch.equal(tensor1[load_spec1.block_ids], expected)
             manager1.complete_load(target_keys, probe_ctx)
@@ -218,7 +218,7 @@ def run_eviction_and_cross_tp_restart_promotion(
             manager2.on_new_request(restart_ctx)
         _lookup_and_promote(manager2, target_keys, restart_ctx)
         with manager2.lock:
-            load_spec2 = manager2.prepare_load(target_keys, restart_ctx)
+            load_spec2 = manager2.prepare_load(target_keys, None, restart_ctx)
             assert isinstance(load_spec2, CPULoadStoreSpec)
             assert torch.equal(tensor2[load_spec2.block_ids], expected)
             manager2.complete_load(target_keys, restart_ctx)

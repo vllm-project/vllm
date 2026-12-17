@@ -306,9 +306,7 @@ class FileSystemTierManager(SecondaryTierManager):
                             removed=False,
                             locality=self.locality,
                             req_id=req_ctx.req_id,
-                            positions=[
-                                req_ctx.get_offload_key_position(k) for k in store_keys
-                            ],
+                            positions=[record.job.positions.get(k) for k in store_keys],
                         )
                     )
 

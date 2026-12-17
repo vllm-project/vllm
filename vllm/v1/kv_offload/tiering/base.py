@@ -5,7 +5,7 @@
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
@@ -88,10 +88,18 @@ class TransferJob(ABC):
     tier.
     """
 
-    def __init__(self, job_id: JobId, req_context: ReqContext, is_promotion: bool):
+    def __init__(
+        self,
+        job_id: JobId,
+        req_context: ReqContext,
+        is_promotion: bool,
+        positions: Mapping[OffloadKey, int],
+    ):
         self.job_id = job_id
         self.req_context = req_context
         self.is_promotion = is_promotion
+        # End-token positions of the job's keys, for those the request has.
+        self.positions = positions
         self.submit_time = time.monotonic()
 
     @abstractmethod
