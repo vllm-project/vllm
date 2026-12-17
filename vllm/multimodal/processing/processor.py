@@ -1513,6 +1513,17 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
         mm_missing_items = self.info.parse_mm_data(mm_missing_data, validate=False)
 
+        # Re-parsing unwrapped videos drops side metadata; restore it on misses.
+        for modality, idxs in mm_missing_idxs.items():
+            src_items = mm_data_items[modality]
+            dst_items = mm_missing_items.get(modality)
+            if (
+                isinstance(src_items, VideoProcessorItems)
+                and isinstance(dst_items, VideoProcessorItems)
+                and isinstance(src_items.metadata, list)
+            ):
+                dst_items.metadata = [src_items.metadata[idx] for idx in idxs]
+
         return mm_is_cached, mm_missing_items
 
     def _recompute_cached_prompt_update(
