@@ -53,7 +53,8 @@ applies, else [layerwise reload](layerwise.md).
 | [NCCL](engines/nccl.md) | Training and inference use separate GPUs | The trainer broadcasts weights to all workers. `packed=True` batches small tensors. |
 | [sparse_nccl](engines/nccl.md#sparse-nccl) | Only some checkpoint coordinates change | The trainer broadcasts sparse patches over NCCL. |
 | [sparse_disk](engines/sparse_disk.md) | Workers can share storage but cannot form an NCCL group | Workers read patch files, update their host copies and reload their full shards. |
-| [sharded_rdt](engines/sharded_rdt.md) | Each Ray worker needs a fraction of a large model | Workers pull their slices over NIXL via Ray Direct Transport, with full reads for fallback tensors. |
+| [sharded_rdt](engines/sharded.md#sharded_rdt) | Each Ray worker needs only its shard of a large model | Workers pull their slices over NIXL. Ray Direct Transport coordinates each pull. |
+| [sharded_nixl](engines/sharded.md#sharded_nixl) | Workers need the same sharded transfer without Ray | Workers pull their slices over NIXL and coordinate each pull with NIXL notifications. |
 | [nccl_m2n](engines/m2n.md) | Trainer and inference use different sharding layouts | NCCL M2N redistributes shards between the two GPU meshes. |
 | [ModelExpress](engines/modelexpress.md) | Workers install immutable published versions by ID | Workers fetch checkpoints or deltas, including from object storage. |
 | [Connex](engines/connex.md) | Engines can join or leave the rollout pool during updates | Workers pull a published version from the trainer or peers using one-sided RDMA reads. |
@@ -71,7 +72,7 @@ from vllm.config import WeightTransferConfig
 
 llm = LLM(
     model="my-model",
-    # Other backends: "ipc", "inproc", "sparse_nccl", "sharded_rdt", "nccl_m2n", "modelexpress".
+    # Other backends: "ipc", "inproc", "sparse_nccl", "sharded_rdt", "sharded_nixl", "nccl_m2n", "modelexpress".
     weight_transfer_config=WeightTransferConfig(backend="nccl"),
 )
 ```
@@ -199,7 +200,7 @@ parameter is usually itself a collective among its owners (an FSDP
 `full_tensor()` all-gather, a Megatron export) that would deadlock if some of
 them skipped it. Which ranks own which parameter is declared in
 [`ParamMeta.owners`](engines/base.md#parammeta-ownership-and-layout).
-Only [sharded RDT](engines/sharded_rdt.md) and [NCCL](engines/nccl.md#broadcasting-ranks)
+Only the [sharded engine](engines/sharded.md) and [NCCL](engines/nccl.md#broadcasting-ranks)
 accept ranks that own different parameters, such as pipeline stages.
 Pipeline-parallel support for IPC is in progress; until then it, like NCCL M2N,
 needs every parameter owned by rank 0 or by every rank (see each backend's
