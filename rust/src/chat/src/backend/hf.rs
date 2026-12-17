@@ -665,6 +665,8 @@ mod tests {
         const TEMPLATE: &str = "{{ messages[0].content }}!";
 
         load_backend(Auto, HF_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)).unwrap();
+        let hy_v4 = "hy_v4".parse().unwrap();
+        load_backend(hy_v4, HF_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)).unwrap();
         let Err(error) = load_backend(Auto, NATIVE_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)) else {
             panic!("native renderers should reject --chat-template");
         };
