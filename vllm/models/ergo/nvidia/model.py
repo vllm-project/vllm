@@ -33,6 +33,7 @@ from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     MixtureOfExperts,
     SupportsEagle3,
+    SupportsLoRA,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.models.common.ops.sequence_parallel import (
@@ -306,13 +307,37 @@ class ErgoModel(nn.Module, EagleModelMixin):
         return hidden_states
 
 
-class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
-    hf_to_vllm_mapper = WeightsMapper(
+class _ErgoWeightsMapper(WeightsMapper):
+    def map_name(self, key: str) -> str | None:
+        if any(
+            marker in key for marker in (".mlp.experts.", ".feed_forward.experts.")
+        ) and key.endswith((".lora_A.weight", ".lora_B.weight")):
+            raise ValueError(
+                "Ergo routed-expert LoRA adapters are not supported. "
+                "Target attention, dense or shared-expert modules, or merge the "
+                "adapter into the base model before serving."
+            )
+        return super().map_name(key)
+
+
+class ErgoForCausalLM(nn.Module, SupportsEagle3, SupportsLoRA, MixtureOfExperts):
+    is_non_gated_moe = True
+    packed_modules_mapping = {"wqkv": ["wqkv"]}
+
+    hf_to_vllm_mapper = _ErgoWeightsMapper(
         orig_to_new_prefix={
             "tok_embeddings.": "model.embed_tokens.",
             "layers.": "model.layers.",
             "norm.": "model.norm.",
             "output.": "lm_head.",
+        },
+        orig_to_new_substr={
+            ".self_attn.qkv_proj.": ".attention.wqkv.",
+            ".self_attn.o_proj.": ".attention.wo.",
+            ".mlp.shared_experts.up_proj.": ".feed_forward.shared_expert.up_proj.",
+            ".mlp.shared_experts.down_proj.": ".feed_forward.shared_expert.down_proj.",
+            ".mlp.up_proj.": ".feed_forward.up.",
+            ".mlp.down_proj.": ".feed_forward.down.",
         },
         orig_to_new_suffix={
             ".gate_kernel": ".gate.weight",
