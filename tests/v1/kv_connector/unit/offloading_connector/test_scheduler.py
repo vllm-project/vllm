@@ -3,6 +3,7 @@
 import mmap
 import threading
 import weakref
+from array import array
 from collections.abc import Callable, Iterable
 from dataclasses import FrozenInstanceError, replace
 from itertools import chain, repeat
@@ -566,7 +567,7 @@ def _schedule_new_request(
             mm_features=[],
             sampling_params=request.sampling_params,
             pooling_params=None,
-            block_ids=block_ids,
+            packed_block_ids=tuple(array("i", g) for g in block_ids),
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=request.prompt_token_ids,
@@ -2986,10 +2987,13 @@ def test_partial_tail_round_trip_serves_mamba_checkpoint(cow_on_completion_step)
     )
 
 
-def _make_tiering_engine_scheduler(secondary_tiers: list[dict[str, Any]]):
+def _make_tiering_engine_scheduler(
+    secondary_tiers: list[dict[str, Any]], num_workers: int = 1
+):
     """A real engine scheduler whose OffloadingConnector runs the real
     TieringOffloadingSpec manager; tests play the workers' reports."""
     vllm_config = create_vllm_config(block_size=4, max_num_batched_tokens=64)
+    vllm_config.parallel_config.world_size = num_workers
     vllm_config.scheduler_config.async_scheduling = False
     vllm_config.kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
@@ -3034,13 +3038,16 @@ def _report_raw_events(manager: MagicMock, raw_events: list[OffloadingEvent]) ->
     manager.on_step_end.side_effect = on_step_end
 
 
-def _report_jobs(scheduler, output, job_ids: set[int]) -> None:
+def _report_jobs(scheduler, output, job_ids: set[int], *, fatal: bool = False) -> None:
+    failed_jobs = job_ids if fatal else set()
     scheduler.update_from_output(
         output,
         create_model_runner_output(
             [],
             kv_connector_worker_meta=OffloadingWorkerMetadata(
-                completed_jobs=dict.fromkeys(job_ids, 1)
+                completed_jobs=dict.fromkeys(job_ids, 1),
+                failed_jobs=failed_jobs,
+                fatal_jobs=failed_jobs,
             ),
         ),
     )
@@ -3078,6 +3085,40 @@ def test_cache_reset_holds_promotions_until_flushed_jobs_report(promotes):
         assert not scheduler.has_requests()
         promoted = manager.lookup(key, ctx) is not LookupResult.MISS
         assert promoted is promotes
+        manager.on_request_finished(ctx)
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("fatal_before_reset", [False, True])
+def test_cache_reset_never_promotes_after_a_flushed_job_fails_fatally(
+    fatal_before_reset: bool,
+):
+    scheduler, manager = _make_tiering_engine_scheduler(
+        [{"type": "example"}], num_workers=2
+    )
+    try:
+        flushed = _store_in_flight(scheduler)
+        ctx = ReqContext(req_id="peer")
+        manager.on_new_request(ctx)
+        key = make_offload_key(b"secondary-only", 0)
+        secondary = manager.secondary_tiers[0]
+        assert isinstance(secondary, ExampleSecondaryTierManager)
+        secondary.chunks[key] = True
+
+        if fatal_before_reset:
+            _report_jobs(scheduler, scheduler.schedule(), flushed, fatal=True)
+        assert scheduler.reset_prefix_cache(reset_connector=True)
+        if not fatal_before_reset:
+            _report_jobs(scheduler, scheduler.schedule(), flushed, fatal=True)
+        assert scheduler.has_requests()
+        _report_jobs(scheduler, scheduler.schedule(), flushed)
+
+        assert not scheduler.has_requests()
+        assert manager.lookup(key, ctx) is LookupResult.MISS
+        assert scheduler.reset_prefix_cache(reset_connector=True)
+        assert not scheduler.has_requests()
+        assert manager.lookup(key, ctx) is LookupResult.MISS
         manager.on_request_finished(ctx)
     finally:
         scheduler.shutdown()
@@ -7790,6 +7831,61 @@ def test_swa_alignment_skip(request_runner, async_scheduling: bool, extra_retain
     )
 
 
+@pytest.mark.parametrize(
+    ("sliding_window", "expected_window_chunks"),
+    [(8, 2), (9, 2), (12, 3), (13, 3)],
+)
+def test_swa_lookup_matches_stored_replay_tail(
+    request_runner, sliding_window: int, expected_window_chunks: int
+):
+    """Replay hits the stored SWA tail when sliding_window is k * chunk + 1.
+
+    Attention includes the query token, so the store path keeps
+    cdiv(sliding_window - 1, tokens_per_chunk) chunks at the replay boundary.
+    The lookup window must match that tail rather than demanding one extra
+    chunk.
+    """
+    full_attn_block_size = 16
+    swa_block_size = 4
+    prompt_tokens = 65  # 4 full-attention blocks (64 tokens) + 1 query token
+
+    runner = request_runner(
+        block_size=swa_block_size,
+        num_gpu_blocks=200,
+        async_scheduling=False,
+        kv_cache_groups=_full_and_swa_groups(
+            full_attn_block_size, swa_block_size, sliding_window
+        ),
+        retention_interval=0,
+    )
+
+    num_swa_blocks = (prompt_tokens - 1) // swa_block_size
+    expected_swa_tail = tuple(
+        (1, idx)
+        for idx in range(num_swa_blocks - expected_window_chunks, num_swa_blocks)
+    )
+    expected_blocks = ((0, 0), (0, 1), (0, 2), (0, 3), *expected_swa_tail)
+
+    runner.new_request(token_ids=[0] * prompt_tokens)
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[0])
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=expected_blocks)
+
+    runner.scheduler.reset_prefix_cache()
+    runner.new_request(token_ids=[0] * prompt_tokens)
+    runner.manager.lookup.side_effect = lambda key, ctx: (
+        LookupResult.HIT if (key, 0) in runner.offloaded else LookupResult.MISS
+    )
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=expected_blocks)
+    swa_config = runner.connector_scheduler.config.kv_group_configs[1]
+    assert swa_config.sliding_window_size_in_chunks == expected_window_chunks
+
+
 def _full_and_swa_groups(
     full_attn_block_size: int, swa_block_size: int, sliding_window: int
 ) -> list[KVCacheGroup]:
@@ -8696,7 +8792,10 @@ class TestEagle:
                 mm_features=[],
                 sampling_params=None,
                 pooling_params=None,
-                block_ids=(full_block_ids, swa_block_ids),
+                packed_block_ids=(
+                    array("i", full_block_ids),
+                    array("i", swa_block_ids),
+                ),
                 num_computed_tokens=0,
                 lora_request=None,
                 prefill_token_ids=[],
