@@ -263,6 +263,7 @@ class CompletionRequest(OpenAIBaseModel):
             "ECTransfer parameters used for encoder-cache disaggregated serving."
         ),
     )
+    return_activation_scores: bool = False
 
     vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
         default=None,
@@ -440,6 +441,7 @@ class CompletionRequest(OpenAIBaseModel):
             repetition_detection=self.repetition_detection,
             thinking_token_budget=self.thinking_token_budget,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
+            return_activation_scores=self.return_activation_scores,
         )
 
     @model_validator(mode="before")
@@ -553,6 +555,17 @@ class CompletionRequest(OpenAIBaseModel):
                 "`logprob_token_ids` is not supported when `echo=True` and "
                 "`max_tokens=0` because no output tokens are generated.",
                 parameter="logprob_token_ids",
+            )
+        if (
+            data.get("return_activation_scores")
+            and data.get("echo")
+            and data.get("max_tokens") == 0
+        ):
+            # Echo-only drops its internally sampled token; avoid a ghost score row.
+            raise VLLMValidationError(
+                "`return_activation_scores` is not supported when `echo=True` "
+                "and `max_tokens=0` because no output tokens are generated.",
+                parameter="return_activation_scores",
             )
 
         if data.get("logprob_token_ids") and data.get("logprobs") is None:
@@ -694,6 +707,7 @@ class CompletionResponseChoice(OpenAIBaseModel):
         ),
     )
     token_ids: list[int] | None = None  # For response
+    activation_scores: list[list[float]] | None = None
     prompt_logprobs: list[dict[int, Logprob] | None] | None = None
     prompt_token_ids: list[int] | None = None  # For prompt
     # Per-token expert routing decisions, base64-encoded ``.npy`` bytes
@@ -747,6 +761,7 @@ class CompletionResponseStreamChoice(OpenAIBaseModel):
     # prompt tokens is put into choice to align with CompletionResponseChoice
     prompt_token_ids: list[int] | None = None
     token_ids: list[int] | None = None
+    activation_scores: list[list[float]] | None = None
     # Set on the final chunk only; covers the whole output.
     weight_versions: list[WeightVersionSpan] | None = None
 

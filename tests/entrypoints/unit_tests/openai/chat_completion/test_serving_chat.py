@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import pytest
 from starlette.requests import Request
 
@@ -1817,6 +1818,66 @@ async def test_beam_search_preserves_data_parallel_rank(header, expected_rank):
     assert isinstance(response, ChatCompletionResponse)
     assert len(response.choices) == 2
     assert ranks == [expected_rank] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("include_reasoning", [True, False])
+async def test_activation_scores_follow_token_ids(stream, include_reasoning):
+    chat = _build_serving_chat(_build_mock_engine(), reasoning_parser="qwen3")
+    tok = get_tokenizer("Qwen/Qwen3-0.6B")
+    ids = tok.encode("<think>\nOne.\n</think>\n\n2.")
+    scores = np.arange(len(ids), dtype=np.float32).reshape(-1, 1)
+    req = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "1+1?"}],
+        include_reasoning=include_reasoning,
+        return_activation_scores=True,
+        stream=stream,
+    )
+    meta = RequestResponseMetadata(request_id=req.request_id)
+    args = (req.request_id, MODEL_NAME, [], tok, meta)
+
+    def out(s: int, e: int) -> RequestOutput:
+        t = ids[s:e]
+        fin = "stop" if e == len(ids) else None
+        res = _reasoning_lifecycle_output(0, tuple(t), tok.decode(t), fin)
+        res.outputs[0].activation_scores = scores[s:e]
+        return res
+
+    if stream:
+        gen = _stream_request_outputs(*(out(i, i + 1) for i in range(len(ids))))
+        choices = [
+            ch
+            async for line in chat.chat_completion_stream_generator(req, gen, *args)
+            if line.strip() != "data: [DONE]"
+            for ch in json.loads(line.removeprefix("data: "))["choices"]
+        ]
+        rows = [r for ch in choices for r in ch.get("activation_scores", [])]
+        assert include_reasoning or all("activation_scores" not in ch for ch in choices)
+    else:
+        gen = _single_request_output(out(0, len(ids)))
+        parser = chat._make_parser(req, tok, None)
+        resp = await chat.chat_completion_full_generator(req, gen, *args, parser=parser)
+        rows = resp.choices[0].activation_scores or []
+    assert rows == (scores.tolist() if include_reasoning else [])
+
+
+@pytest.mark.asyncio
+async def test_chat_activation_scores_stream_rejected_before_headers_without_monitor():
+    engine = _build_mock_engine()
+    engine.vllm_config.activation_monitor_config = None
+    chat = _build_serving_chat(engine)
+    req = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        return_activation_scores=True,
+    )
+    res = await chat.create_chat_completion(req)
+    assert isinstance(res, ErrorResponse)
+    assert res.error.code == 400
+    assert res.error.param == "return_activation_scores"
 
 
 async def _render_chat_prompt_token_ids(
