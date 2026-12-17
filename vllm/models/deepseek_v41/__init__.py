@@ -23,9 +23,15 @@ def __getattr__(name: str) -> Any:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     from vllm.platforms import current_platform
 
-    impl = "amd" if current_platform.is_rocm() else "nvidia"
-    module = {
-        "DSparkDeepseekV4ForCausalLM": f".{impl}.dspark",
-        "DeepseekV41ForCausalLM": f".{impl}.vl_model",
-    }[name]
+    if current_platform.is_xpu():
+        module = {
+            "DSparkDeepseekV4ForCausalLM": ".xpu.dspark",
+            "DeepseekV41ForCausalLM": ".xpu.model",
+        }[name]
+    else:
+        impl = "amd" if current_platform.is_rocm() else "nvidia"
+        module = {
+            "DSparkDeepseekV4ForCausalLM": f".{impl}.dspark",
+            "DeepseekV41ForCausalLM": f".{impl}.vl_model",
+        }[name]
     return getattr(importlib.import_module(module, __name__), name)
