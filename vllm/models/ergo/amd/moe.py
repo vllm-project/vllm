@@ -678,21 +678,6 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             router_logits, _ = self.gate(x)
             router_logits = sp_all_gather(router_logits)
             x_full = sp_all_gather(x)
-            if self.replicated_shared is not None:
-                # every rank holds the whole shared expert: no shared collective
-                shared = self.replicated_shared(x, self.shared_act_fn)
-                if self.akr_experts is not None and self.akr_experts.serves(x_full):
-                    rows, scales, topk_weights, topk_ids = self._routing(
-                        x_full, router_logits
-                    )
-                    routed = self.akr_experts(
-                        rows, scales, topk_weights, topk_ids, self.eps
-                    )
-                else:
-                    routed = self.experts(
-                        hidden_states=x_full, router_logits=router_logits
-                    )
-                return sp_reduce_scatter(routed), shared
             if self.akr_experts is not None and self.akr_experts.serves(x_full):
                 routed, shared = self._forward_amd_kernels(x_full, router_logits)
             else:
