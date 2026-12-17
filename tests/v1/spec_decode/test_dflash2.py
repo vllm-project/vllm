@@ -19,7 +19,11 @@ from vllm.v1.watermarking.gumbel import GumbelWatermarker
 from vllm.v1.watermarking.spec_decode import DraftWatermarker
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
-from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
+    CandidateSampler,
+    DFlash2Speculator,
+)
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 
 @pytest.mark.parametrize("block_size", [5, 8])
@@ -382,6 +386,7 @@ def _stub_base(monkeypatch, draft_logits):
         self.vocab_size = 17
         self.draft_tokens = torch.empty((2, 4), dtype=torch.int64, device=device)
         self.draft_logits = draft_logits
+        self.speculative_config = SimpleNamespace(match_draft_top_p=False)
 
     monkeypatch.setattr(DFlashSpeculator, "__init__", init_base)
 
@@ -1099,3 +1104,59 @@ def test_dflash2_candidate_walk_matches_dense_step_loop_on_cuda(deduplicate_cont
         ),
     ):
         torch.testing.assert_close(actual[valid], expected[valid], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Triton walk kernel")
+@pytest.mark.parametrize("temperature", [1.0, 0.0])
+def test_candidate_walk_samples_the_top_p_nucleus(temperature):
+    """With a top_p buffer the walk keeps only the nucleus candidates, and the
+    cached draft distribution is the same masked scores."""
+    device = torch.device("cuda")
+    num_reqs, top_k, vocab = 64, 4, 32
+    sampler = CandidateSampler(num_reqs, 1, top_k, device)
+    # softmax([3, 2, 1, -5]) = [0.665, 0.245, 0.090, ~0]: top_p 0.8 keeps two.
+    row = torch.tensor([3.0, 2.0, 1.0, -5.0], device=device)
+    scores = row.expand(num_reqs, 1, top_k, top_k).contiguous()
+    candidate_ids = torch.tensor([5, 6, 7, 8], device=device).expand(num_reqs, 1, top_k)
+    idx_mapping = torch.arange(num_reqs, device=device)
+
+    def walk(top_p):
+        draft_tokens = torch.zeros(num_reqs, 1, dtype=torch.int64, device=device)
+        draft_logits = DraftLogitsCache(
+            num_reqs, 1, vocab, dtype=torch.float32, fill=-float("inf"), device=device
+        )
+        sampler.sample(
+            candidate_ids,
+            scores,
+            num_reqs,
+            torch.full((num_reqs,), 7, dtype=torch.int64, device=device),
+            idx_mapping,
+            torch.full((num_reqs,), temperature, device=device),
+            torch.arange(num_reqs, dtype=torch.int64, device=device),
+            draft_tokens,
+            draft_logits,
+            False,
+            top_p=top_p,
+        )
+        cached = draft_logits.values[:, 0, 5:9]
+        assert torch.equal(cached, sampler.scores[:num_reqs, 0])
+        return draft_tokens, cached
+
+    _, stock_scores = walk(None)
+    assert torch.equal(stock_scores, scores[:, 0, 0])
+    # A buffer of ones masks nothing: same walk as without the buffer.
+    stock_tokens, _ = walk(None)
+    ones_tokens, ones_scores = walk(torch.ones(num_reqs, device=device))
+    assert torch.equal(ones_tokens, stock_tokens)
+    assert torch.equal(ones_scores, stock_scores)
+
+    top_p = torch.full((num_reqs,), 0.8, device=device)
+    tokens, realized = walk(top_p)
+    if temperature == 0.0:
+        # A greedy draft has no nucleus to match.
+        assert torch.equal(realized, stock_scores)
+        return
+    inf = float("inf")
+    assert torch.equal(realized[:, :2], stock_scores[:, :2])
+    assert (realized[:, 2:] == -inf).all()
+    assert torch.isin(tokens, torch.tensor([5, 6], device=device)).all()

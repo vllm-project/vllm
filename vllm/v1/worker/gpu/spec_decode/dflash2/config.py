@@ -17,6 +17,7 @@ class DFlash2SpeculatorConfig(DFlashSpeculatorConfig):
 
 class K3DFlash2SpeculatorConfig(DFlash2SpeculatorConfig):
     supports_watermarking = False
+    supported_options = frozenset({"match_draft_top_p"})
     uses_separate_workspace_lane = True
 
     @classmethod

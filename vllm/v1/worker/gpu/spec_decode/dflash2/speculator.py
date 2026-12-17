@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -9,12 +9,44 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
 from vllm.v1.watermarking.spec_decode import DraftWatermarker
+from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     DraftLogitsCache,
     draft_logits_row,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+
+
+@triton.jit
+def _nucleus_keep(scores, valid, temperature, top_p, BLOCK_K: tl.constexpr):
+    """Keep mask of the top_p nucleus of softmax(scores / temperature).
+
+    The nucleus is taken over the top-k selector candidates: that set is the
+    support of the cached draft distribution, so the sampled and the cached q
+    agree. It is computed inside the walk because the candidate row depends on
+    the token chosen at the previous step, which the host-side
+    ``apply_top_k_top_p`` over ``[rows, vocab]`` logits cannot see within the
+    drafter's CUDA graph.
+
+    A candidate is kept iff the probability mass strictly ahead of it, in
+    descending order with ties broken by the lower index, is below top_p. The
+    top candidate is always kept and the kept set is the smallest prefix whose
+    mass reaches top_p.
+    """
+    t = tl.where(temperature > 0.0, temperature, 1.0)
+    x = tl.where(valid, scores / t, float("-inf"))
+    e = tl.where(valid, tl.exp(x - tl.max(x, axis=0)), 0.0)
+    prob = e / tl.sum(e, axis=0)
+    idx = tl.arange(0, BLOCK_K)
+    p_i = prob[:, None]
+    p_j = prob[None, :]
+    ahead = (p_j > p_i) | ((p_j == p_i) & (idx[None, :] < idx[:, None]))
+    mass_ahead = tl.sum(tl.where(ahead, p_j, 0.0), axis=1)
+    return valid & (mass_ahead < top_p)
 
 
 @triton.jit
@@ -24,6 +56,7 @@ def _selector_walk_kernel(
     sample_pos_ptr,
     req_state_ptr,
     temperature_ptr,
+    top_p_ptr,
     seeds_ptr,
     tokens_ptr,
     realized_scores_ptr,
@@ -32,6 +65,7 @@ def _selector_walk_kernel(
     BLOCK_K: tl.constexpr,
     SAMPLE_PROBABILISTIC: tl.constexpr,
     USE_FP64: tl.constexpr,
+    APPLY_TOP_P: tl.constexpr,
 ):
     row = tl.program_id(0)
     offsets = tl.arange(0, BLOCK_K)
@@ -40,6 +74,8 @@ def _selector_walk_kernel(
     valid = req_state >= 0
     temperature = tl.load(temperature_ptr + req_state, mask=valid, other=0.0)
     seed = tl.load(seeds_ptr + req_state, mask=valid, other=0)
+    if APPLY_TOP_P:
+        top_p = tl.load(top_p_ptr + req_state, mask=valid, other=1.0)
     previous = 0
     for step in range(num_steps):
         flat = row * num_steps + step
@@ -49,6 +85,11 @@ def _selector_walk_kernel(
             mask=mask & valid,
             other=float("-inf"),
         ).to(tl.float64 if USE_FP64 else tl.float32)
+        if APPLY_TOP_P:
+            # Sample from, and cache, the nucleus the target verifies against.
+            keep = _nucleus_keep(scores, mask & valid, temperature, top_p, BLOCK_K)
+            use_top_p = (temperature != 0.0) & (top_p > 0.0) & (top_p < 1.0)
+            scores = tl.where(use_top_p, tl.where(keep, scores, float("-inf")), scores)
         candidate_base = flat * top_k
         candidates = tl.load(
             candidate_ptr + candidate_base + offsets,
@@ -141,11 +182,15 @@ class CandidateSampler:
         draft_logits: DraftLogitsCache | None,
         use_fp64: bool,
         draft_watermarker: DraftWatermarker | None = None,
+        top_p: torch.Tensor | None = None,
     ) -> None:
         candidate_ids = candidate_ids.contiguous()
         sample_pos = sample_pos.contiguous()
         idx_mapping = idx_mapping.contiguous()
         if draft_logits is not None and draft_watermarker is not None:
+            assert top_p is None, (
+                "match_draft_top_p is not supported with draft watermarking"
+            )
             draft_watermarker.sample_candidates(
                 candidate_ids,
                 scores.contiguous(),
@@ -164,6 +209,7 @@ class CandidateSampler:
                 sample_pos,
                 idx_mapping,
                 temperature,
+                top_p,
                 seeds,
                 draft_tokens,
                 self.scores,
@@ -172,6 +218,7 @@ class CandidateSampler:
                 BLOCK_K=triton.next_power_of_2(self.top_k),
                 SAMPLE_PROBABILISTIC=draft_logits is not None,
                 USE_FP64=use_fp64,
+                APPLY_TOP_P=top_p is not None and draft_logits is not None,
                 num_warps=1,
             )
 
@@ -218,6 +265,24 @@ class DFlash2Speculator(DFlashSpeculator):
         self.candidate_sampler = CandidateSampler(
             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
         )
+        self.top_p: torch.Tensor | None = None
+        if self.speculative_config.match_draft_top_p:
+            # Static buffer read by the drafter's CUDA graph; 1.0 masks nothing.
+            self.top_p = torch.ones(
+                self.max_num_reqs, dtype=torch.float32, device=device
+            )
+
+    def prepare_propose(
+        self,
+        input_batch: InputBatch,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        sampler: "Sampler",
+    ) -> None:
+        super().prepare_propose(input_batch, num_sampled, num_rejected, sampler)
+        if self.top_p is not None:
+            # Request-state indexed, like the temperature the walk reads.
+            self.top_p.copy_(sampler.sampling_states.top_p.gpu)
 
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         # fp32 so the walk and the rejection that checks it read the same
@@ -254,6 +319,7 @@ class DFlash2Speculator(DFlashSpeculator):
             self.draft_logits,
             self.use_fp64_gumbel,
             self.draft_watermarker,
+            self.top_p,
         )
         if self.enable_adaptive_verification:
             num_sample = num_reqs * self.num_speculative_steps
