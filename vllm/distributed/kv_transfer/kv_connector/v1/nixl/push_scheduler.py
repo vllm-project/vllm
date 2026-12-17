@@ -396,7 +396,9 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 scheduler_output.kv_checksums_to_send or {}
             )
 
-        for req, prompt_blocks in self.far.arm(scheduler_output):
+        for req, prompt_blocks in self.far.arm(
+            scheduler_output, getattr(self, "_kv_cache_manager", None)
+        ):
             assert req.kv_transfer_params is not None
             transfer_id = get_transfer_id(req.kv_transfer_params)
             assert transfer_id is not None

@@ -445,6 +445,8 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._received_kv_checksums = {}
         w._pending_d_registrations = {}
         w._armed_pushes = set()
+        w._armed_done = set()
+        w._pcp_armed_reqs = set()
         w._kv_ready_events = {}
         w._reg_send_inbox = queue.Queue()
         w._finished_blocks_inbox = queue.Queue()
@@ -2401,21 +2403,60 @@ class TestFarPush:
         assert order == ["record", "sync", "write"]
         cuda.set_device.assert_called_once_with(2)
 
-    def test_armed_push_commit_and_cancel_release(self):
+        # Stop set during event.synchronize() aborts before WRITE submission.
+        order.clear()
+        ev_stop = SimpleNamespace(
+            record=lambda: None,
+            synchronize=lambda: w._push_writer_stop.set(),
+        )
+        monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda blocking: ev_stop)
+        meta2 = NixlConnectorMetadata()
+        meta2.push_armed_blocks = {"req-b": (([1, 2],), "xfer-b")}
+        w.wait_for_save(meta2)
+        _real_do_start_push_kv(w, "req-b", ([1, 2],), _registration_data("req-b"))
+        assert order == []
+
+    def test_armed_push_commit_cancel_and_replicated_pcp(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         pw = TestPushWriterNotifs._pollable_worker()
         pw._send_heartbeats = MagicMock()  # type: ignore[method-assign]
-        for rid, h in (("req", 101), ("req2", 102)):
-            pw._reqs_to_process.add(rid)
-            pw._armed_pushes.add(rid)
-            pw._sending_transfers[rid], pw._inflight_pushes[rid] = [h], "decode-engine"
+        ev = SimpleNamespace(record=lambda: None, synchronize=lambda: None)
+        monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda blocking: ev)
+
+        arm = NixlConnectorMetadata()
+        arm.reqs_in_batch = {"req", "req2"}
+        arm.push_armed_blocks = {
+            "req": (([1],), "xfer-1"),
+            "req2": (([2],), "xfer-2"),
+        }
+        pw.start_load_kv(arm)
+        pw.wait_for_save(arm)
+        pw._sending_transfers["req"], pw._inflight_pushes["req"] = [101], "d"
+        pw._sending_transfers["req2"], pw._inflight_pushes["req2"] = [102], "d"
         pw.nixl_wrapper.check_xfer_state.side_effect = lambda h: (
             "DONE" if h == 101 else "PROC"
         )
         assert pw.get_transfer_results().finished_sending == set()
+        assert pw._armed_done == {"req"} and "req" not in pw._sending_transfers
+
         settle = NixlConnectorMetadata()
         settle.reqs_to_send = {"req": time.perf_counter() + 30}
         settle.reqs_not_processed = {"req2"}
         pw.start_load_kv(settle)
         assert pw.get_transfer_results().finished_sending == {"req"}
+        assert pw._armed_done == set()
         pw.nixl_wrapper.check_xfer_state.side_effect = lambda h: "ERR"
         assert pw.get_transfer_results().finished_sending == {"req2"}
+
+        # Replicated-KV PCP replica reports cancelled armed pushes, not unarmed.
+        rep = _StubWriterWorker.fresh()
+        rep.pcp_rank, rep.pcp_dcp_sharded = 1, False
+        rep._send_heartbeats = MagicMock()  # type: ignore[method-assign]
+        rep.start_load_kv(arm)
+        rep_cancel = NixlConnectorMetadata()
+        rep_cancel.reqs_to_send = {"req": time.perf_counter() + 30}
+        rep_cancel.reqs_not_processed = {"req2", "unarmed"}
+        rep.start_load_kv(rep_cancel)
+        assert rep._replicated_pcp_done_sending == {"req", "req2"}
+        assert rep._pcp_armed_reqs == set()
