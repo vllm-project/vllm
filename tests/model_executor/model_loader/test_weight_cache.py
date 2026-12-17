@@ -1024,6 +1024,42 @@ def test_ipc_cache_nvfp4_cutlass(vllm_runner, tmp_path, monkeypatch):
     run_cold_start_and_warm_restart(vllm_runner, NVFP4_CASE, tmp_path)
 
 
+# GPUs without a native NVFP4 MoE kernel (pre-Blackwell, and Jetson Thor's
+# SM110) run the experts on Marlin, which keeps its padding inside the weights.
+# Sized for a 24 GB GPU, with a BF16 KV cache: Triton has no FP8 one below SM89.
+_MARLIN_KERNEL_CONFIG = {"moe_backend": "marlin", "linear_backend": "marlin"}
+NVFP4_MARLIN_CASE = replace(
+    NVFP4_CASE,
+    llm_kwargs={
+        **NVFP4_CASE.llm_kwargs,
+        "gpu_memory_utilization": 0.9,
+        "kv_cache_dtype": "bfloat16",
+        "kernel_config": _MARLIN_KERNEL_CONFIG,
+    },
+    daemon_args=[
+        "--dtype",
+        "bfloat16",
+        "--kv-cache-dtype",
+        "bfloat16",
+        "--attention-backend",
+        "TRITON_ATTN",
+        "--kernel-config",
+        json.dumps(_MARLIN_KERNEL_CONFIG),
+    ],
+)
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.has_device_capability(80)),
+    reason="Marlin NVFP4 MoE requires SM80+",
+)
+def test_ipc_cache_nvfp4_marlin(vllm_runner, tmp_path):
+    """Marlin NVFP4 experts rebuild their kernel from the cached weights."""
+    # Marlin MoE refuses VLLM_BATCH_INVARIANT; one sequence at a time and its
+    # default reduction (no atomics) keep greedy outputs repeatable anyway.
+    run_cold_start_and_warm_restart(vllm_runner, NVFP4_MARLIN_CASE, tmp_path)
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
 )

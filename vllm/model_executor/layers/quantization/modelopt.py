@@ -1145,13 +1145,21 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         """Convert NVFP4 MoE weights into kernel format and setup the kernel."""
         if is_weights_pre_processed():
+            if self.nvfp4_backend == NvFp4MoeBackend.MARLIN:
+                # Marlin pads only inside its weights (its kernel reads the
+                # padded sizes from their shapes) and takes no input scales.
+                self.uses_input_scales = False
+                retire_parameter(layer, "w13_input_scale")
+                retire_parameter(layer, "w2_input_scale")
+                self._build_moe_kernel(layer)
+                return
             if self.nvfp4_backend not in (
                 NvFp4MoeBackend.FLASHINFER_TRTLLM,
                 NvFp4MoeBackend.VLLM_CUTLASS,
             ):
                 raise RuntimeError(
-                    "pre-processed weights require FLASHINFER_TRTLLM or "
-                    f"VLLM_CUTLASS MoE backend, got {self.nvfp4_backend}"
+                    "pre-processed weights require FLASHINFER_TRTLLM, "
+                    f"VLLM_CUTLASS or MARLIN MoE backend, got {self.nvfp4_backend}"
                 )
             self._restore_padded_moe_dims(layer)
             self._build_moe_kernel(layer)
