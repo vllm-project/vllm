@@ -183,6 +183,9 @@ from vllm.model_executor.kernels.linear.mxfp4.rdna3_hip import (
 from vllm.model_executor.kernels.linear.mxfp4.xpu import (
     XPUMxFp4LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mxfp4.zentorch import (
+    ZentorchMxFp4LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mxfp6 import (
     MxFp6LinearKernel,
     MxFp6LinearLayerConfig,
@@ -528,6 +531,7 @@ _POSSIBLE_FP8_KERNELS: dict[PlatformEnum, list[type[Fp8LinearKernel]]] = {
         XPUW8A16Fp8LinearKernel,
         XPUW8A8Fp8LinearKernel,
         PerTensorTorchFp8LinearKernel,
+        RowWiseTorchFp8LinearKernel,
         ChannelWiseTorchFp8LinearKernel,
     ],
 }
@@ -687,6 +691,7 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
         EmulationMxfp4LinearKernel,
     ],
     PlatformEnum.CPU: [
+        ZentorchMxFp4LinearKernel,
         CPUMxFp4LinearKernel,
     ],
     PlatformEnum.XPU: [

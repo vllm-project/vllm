@@ -1422,7 +1422,10 @@ class VllmConfig:
             return
         if self.model_config.runner_type != "generate":
             raise ValueError("AuxOutput Connector only supports generate runners.")
-        if not self.model_config.is_moe:
+        if (
+            self.aux_output_config.enable_return_routed_experts
+            and not self.model_config.is_moe
+        ):
             raise ValueError("AuxOutput Connector only supports MoE models.")
         if not self.cache_config.enable_prefix_caching:
             raise ValueError("AuxOutput Connector requires prefix caching.")
@@ -1431,21 +1434,24 @@ class VllmConfig:
             and self.speculative_config.enable_adaptive_verification
         ):
             raise ValueError(
-                "--enable-return-routed-experts is incompatible with "
+                "AuxOutput Connector is incompatible with "
                 "adaptive speculative verification."
             )
-        if self.parallel_config.pipeline_parallel_size > 1:
+        if (
+            self.aux_output_config.enable_return_routed_experts
+            and self.parallel_config.pipeline_parallel_size > 1
+        ):
             raise ValueError(
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
         # DCP shards only the KV cache: every DCP rank routes the full batch, and
         # rows are keyed by logical token position and DCP-scaled block hashes.
-        # PCP shards the tokens themselves, which the capturer cannot restore.
+        # PCP shards the tokens themselves, which capture cannot restore.
         if self.parallel_config.prefill_context_parallel_size > 1:
             raise ValueError(
-                "--enable-return-routed-experts is incompatible with "
-                "prefill context parallelism (PCP > 1): routed-expert capture "
+                "AuxOutput Connector is incompatible with "
+                "prefill context parallelism (PCP > 1): auxiliary capture "
                 "does not gather PCP-sharded token rows."
             )
 
@@ -3638,7 +3644,7 @@ class VllmConfig:
             unsupported.append("expert parallel load balancing")
 
         if self.aux_output_config.enabled:
-            unsupported.append("routed-expert auxiliary outputs")
+            unsupported.append("auxiliary outputs")
 
         if self.lora_config and self.lora_config.enable_tower_connector_lora:
             unsupported.append("multimodal tower and connector LoRA")
@@ -3703,9 +3709,10 @@ class VllmConfig:
             # and hsa_amd_portable_export_dmabuf accepts VMM ranges.
             platform_name = "ROCm" if current_platform.is_rocm() else "XPU"
             unsupported = (
-                f"on {platform_name}, UCX and RDMA cannot yet register "
+                f"on {platform_name}, UCX, RDMA and hipFile cannot yet register "
                 "driver-mapped memory, which connectors that register the KV "
-                "cache (e.g. NIXL, Mooncake, MoRIIO, UMBP) require"
+                "cache (e.g. NIXL, Mooncake, MoRIIO, UMBP, OffloadingConnector's "
+                "hipfile backend) require"
             )
         exports_fd = KVCacheAccess.EXPORTS_FD in kv_cache_access
         if exports_fd and (requested is False or unsupported is not None):
@@ -4123,20 +4130,66 @@ class VllmConfig:
 
     @model_validator(mode="after")
     def validate_nvfp4_kv_cache_with_mla(self) -> "VllmConfig":
-        if self.model_config is None:
+        if self.model_config is None or not self.model_config.use_mla:
             return self
-        # The ds_mla layouts are MLA-only by construction; the plain nvfp4
-        # layout (head_size//2 + head_size//16) does not apply to MLA.
+        cache_dtype = self.cache_config.cache_dtype
+        spec_config = self.speculative_config
+        draft_dtype = spec_config.kv_cache_dtype if spec_config else None
+        draft_model_config = spec_config.draft_model_config if spec_config else None
+        # Draft loaders rebuild this config with the draft's kv_cache_dtype as
+        # cache_dtype but keep the target's model config, so check that dtype
+        # against the draft model.
+        cache_model_config = (
+            draft_model_config
+            if draft_model_config is not None and cache_dtype == draft_dtype
+            else self.model_config
+        )
+        # The ds_mla layouts are MLA-only by construction and plain nvfp4 is
+        # the dense (FlashInfer MLA) layout; the other nvfp4 layouts
+        # (head_size//2 + head_size//16) do not apply to MLA.
+        sparse_mla = (
+            getattr(cache_model_config.hf_text_config, "index_topk", None) is not None
+        )
         if (
-            self.cache_config.cache_dtype.startswith("nvfp4")
-            and not self.cache_config.cache_dtype.endswith("_ds_mla")
-            and self.model_config.use_mla
+            cache_model_config.use_mla
+            and cache_dtype.startswith("nvfp4")
+            and not cache_dtype.endswith("_ds_mla")
+            and (cache_dtype != "nvfp4" or sparse_mla)
+        ):
+            if cache_model_config is self.model_config:
+                model, flag = "model", "--kv-cache-dtype"
+            else:
+                model, flag = "draft model", "speculative_config.kv_cache_dtype"
+            raise ValueError(
+                f"{cache_dtype} KV cache is not supported with this MLA "
+                f"(Multi-head Latent Attention) {model}. Please use a different "
+                f"{flag} (e.g., 'nvfp4' for dense MLA, 'fp8', 'auto', "
+                "or 'nvfp4_ds_mla' with a sparse MLA backend)."
+            )
+        if (
+            "nvfp4" in (cache_dtype, draft_dtype)
+            and self.model_config.is_hybrid
+            and self.cache_config.kv_cache_dtype_skip_layers
         ):
             raise ValueError(
-                "nvfp4 KV cache is not supported with MLA (Multi-head Latent "
-                "Attention) backends. Please use a different --kv-cache-dtype "
-                "(e.g., 'fp8', 'auto', or 'nvfp4_ds_mla' with a sparse MLA "
-                "backend) for MLA models such as DeepSeek."
+                "nvfp4 KV cache does not support --kv-cache-dtype-skip-layers on "
+                "hybrid MLA models: their page sizes cannot be unified."
+            )
+        # MLA draft layers gather context into a workspace typed by the target's
+        # KV dtype: BF16 for nvfp4, FP8 for fp8 under FP8 prefill.
+        if (
+            self.attention_config.use_prefill_query_quantization
+            and draft_model_config is not None
+            and draft_model_config.use_mla
+            and draft_dtype is not None
+            and "nvfp4" in (cache_dtype, draft_dtype)
+            and any(d.startswith("fp8") for d in (cache_dtype, draft_dtype))
+        ):
+            raise ValueError(
+                "FP8 prefill (use_prefill_query_quantization) does not support a "
+                f"{cache_dtype} KV cache with a {draft_dtype} draft KV cache; leave "
+                "speculative_config.kv_cache_dtype unset or set it to "
+                f"{cache_dtype!r}."
             )
         return self
 
