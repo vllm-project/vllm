@@ -495,17 +495,17 @@ mod tests {
                 })
                 .collect(),
         );
-        let clip = VideoClip::new_rgb_with_sample_fps(
+        let mut clip = VideoClip::new_rgb(
             video,
             bytes::Bytes::new(),
             VideoSource::InlineBytes,
             "<hash>".to_string(),
-            1.0,
         )
         .with_sampling(Some(VideoSamplingInfo {
             source_fps: 30.0,
             frame_indices: vec![0, 30, 60, 90],
         }));
+        clip.sample_fps = 1.0;
         // The same clip as decoded image frames, the decoder's last fallback.
         let image_clip = VideoClip::new_with_sample_fps(
             clip.materialized_frames().unwrap().into_owned(),

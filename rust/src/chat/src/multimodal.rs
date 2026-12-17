@@ -62,6 +62,7 @@ pub use self::registry::MultimodalRegistry;
 use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
 use self::tracker::{AsyncMultiModalTracker, RawMediaInput, TrackedRawMedia};
+pub use self::tracker::{MAX_SAMPLE_FPS, MIN_SAMPLE_FPS};
 
 /// SHM sender with the prompt replacement owned by each cached media entry.
 pub type MmProcessorCache = MmProcessorShmCache<MmCacheItem>;
@@ -1093,6 +1094,7 @@ fn extract_media_parts(
             }),
             ChatContentPart::VideoUrl { video_url, uuid } => Ok(MediaContentPart::VideoUrl {
                 url: Arc::new(video_url.clone()),
+                detail: None,
                 uuid: uuid.clone(),
                 fps: None,
                 max_long_side_pixel: None,
@@ -1839,6 +1841,7 @@ mod tests {
     fn request_video_fps_scopes_the_uuid_and_needs_a_rate_based_sampling() {
         let part = |fps| MediaContentPart::VideoUrl {
             url: "https://example.com/clip.mp4".to_owned().into(),
+            detail: None,
             uuid: Some("clip".to_owned()),
             fps,
             max_long_side_pixel: None,
@@ -1861,6 +1864,7 @@ mod tests {
                 Ok(
                     VideoUrl {
                         url: "https://example.com/clip.mp4",
+                        detail: None,
                         uuid: Some(
                             "clip",
                         ),
@@ -1871,6 +1875,7 @@ mod tests {
                 Ok(
                     VideoUrl {
                         url: "https://example.com/clip.mp4",
+                        detail: None,
                         uuid: Some(
                             "clip@fps=1",
                         ),
@@ -2269,6 +2274,7 @@ mod tests {
         ));
         let video = MediaContentPart::VideoUrl {
             url: "https://example.com/clip.mp4".to_owned().into(),
+            detail: None,
             uuid: None,
             fps: None,
             max_long_side_pixel: None,
@@ -2616,12 +2622,11 @@ mod tests {
                 })
                 .collect(),
         );
-        let clip = Arc::new(VideoClip::new_rgb_with_sample_fps(
+        let clip = Arc::new(VideoClip::new_rgb(
             video,
             bytes::Bytes::new(),
             VideoSource::InlineBytes,
             "video".to_owned(),
-            2.0,
         ));
         let (replacement, _) = info
             .preprocess_video_item(
@@ -3140,6 +3145,7 @@ mod tests {
     fn video_url_part() -> MediaContentPart {
         MediaContentPart::VideoUrl {
             url: "https://example.com/clip.mp4".to_string().into(),
+            detail: None,
             uuid: None,
             fps: None,
             max_long_side_pixel: None,
@@ -3361,7 +3367,7 @@ mod tests {
         let fused = |byte: u8, mean: f64, std: f64| {
             (f32::from(byte) - mean as f32 * 255.0) / (std as f32 * 255.0)
         };
-        let stats = PreProcessorConfig::CLIP_MEAN.iter().zip(PreProcessorConfig::CLIP_STD);
+        let stats = models::CLIP_MEAN.iter().zip(models::CLIP_STD);
         let min = stats.clone().map(|(&m, s)| fused(0, m, s)).fold(f32::INFINITY, f32::min);
         let max = stats.map(|(&m, s)| fused(255, m, s)).fold(f32::NEG_INFINITY, f32::max);
         assert!(
