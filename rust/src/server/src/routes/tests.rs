@@ -19804,21 +19804,32 @@ mod beam_search {
                 supports_beam_allowlist: false,
                 ..default_ready_response()
             },
-            |llm| ChatLlm::from_shared_backend(llm, Arc::new(FakeChatBackend::new())),
+            |llm| {
+                ChatLlm::from_shared_backend(
+                    llm,
+                    Arc::new(FakeChatBackend::with_multimodal_model_info(
+                        qwen_multimodal_model_info(),
+                    )),
+                )
+            },
             |_| panic!("an unsupported beam request reached the engine"),
         )
         .await;
-        let (status, body) = post_json(
-            &mut app,
-            "/v1/completions",
-            json!({
-                "model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hi",
-                "max_tokens": 1, "use_beam_search": true, "allowed_token_ids": [97],
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(body["error"]["param"], "allowed_token_ids", "{body}");
+        // An unreadable image must not mask the engine capability error.
+        for (route, mut request) in [
+            ("/v1/completions", json!({"prompt": "hi"})),
+            (
+                "/v1/chat/completions",
+                render_image_request("data:image/png;base64,AAAA"),
+            ),
+        ] {
+            request["model"] = json!("Qwen/Qwen1.5-0.5B-Chat");
+            request["use_beam_search"] = json!(true);
+            request["allowed_token_ids"] = json!([97]);
+            let (status, body) = post_json(&mut app, route, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"]["param"], "allowed_token_ids", "{body}");
+        }
         engine_task.abort_and_join().await;
     }
 

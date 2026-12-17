@@ -638,7 +638,7 @@ fn position_to_generate_logprobs_content(
     Ok(GenerateLogProbsContent {
         token_id: chosen.token_id,
         logprob: clamp_logprob(chosen.logprob),
-        rank: chosen.known_rank(),
+        rank: wire_rank(chosen.rank),
         top_logprobs: position
             .entries
             .iter()
@@ -647,10 +647,17 @@ fn position_to_generate_logprobs_content(
             .map(|(_, entry)| GenerateLogProb {
                 token_id: entry.token_id,
                 logprob: clamp_logprob(entry.logprob),
-                rank: entry.known_rank(),
+                rank: wire_rank(entry.rank),
             })
             .collect(),
     })
+}
+
+/// The engine reports rank 0 for a sampled token whose logprob is NaN (no value
+/// compares >= NaN). That is not a rank, so it goes on the wire as `None`, the
+/// way `clamp_logprob` handles the logprob itself.
+fn wire_rank(rank: u32) -> Option<u32> {
+    (rank > 0).then_some(rank)
 }
 
 #[cfg(test)]

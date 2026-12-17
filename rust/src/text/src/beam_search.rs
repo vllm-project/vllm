@@ -600,14 +600,29 @@ impl TextLlm {
         self.beam_search_prepared(prepared).await
     }
 
-    /// Check a request with [`validate_beam_search_request`], lower it with
+    /// Validate the request against the connected engine before rendering its prompt.
+    pub fn validate_beam_search_request(
+        &self,
+        sampling_params: &SamplingParams,
+        decode_options: &TextDecodeOptions,
+    ) -> Result<()> {
+        validate_beam_search_request(sampling_params, decode_options)?;
+        if sampling_params.allowed_token_ids.is_some() && !self.llm.info().supports_beam_allowlist {
+            return Err(Error::UnsupportedWithBeamSearch {
+                param: "allowed_token_ids",
+            });
+        }
+        Ok(())
+    }
+
+    /// Check a request with [`Self::validate_beam_search_request`], lower it with
     /// the per-step sampling parameters, and resolve its token budget.
     pub fn prepare_beam_search(
         &self,
         mut request: TextRequest,
         params: BeamSearchParams,
     ) -> Result<PreparedBeamSearch> {
-        validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
+        self.validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
         let BeamSearchParams {
             beam_width,
             length_penalty,
@@ -653,11 +668,6 @@ impl TextLlm {
         );
         let step_params = &mut step_template.sampling_params;
         if let Some(mut ids) = step_params.allowed_token_ids.take() {
-            if !self.llm.info().supports_beam_allowlist {
-                return Err(Error::UnsupportedWithBeamSearch {
-                    param: "allowed_token_ids",
-                });
-            }
             ids.sort_unstable();
             ids.dedup();
             // Read scores from the original distribution; masking the logits

@@ -602,10 +602,15 @@ mod tests {
             ],
         };
         let render = |as_token_ids| {
-            let content = decoded_logprobs_to_openai_chat(&logprobs, -1, as_token_ids)
-                .unwrap()
-                .content
-                .unwrap();
+            let content = decoded_logprobs_to_openai_chat(
+                &logprobs,
+                -1,
+                as_token_ids,
+                super::TopLogprobSource::SampledFirst,
+            )
+            .unwrap()
+            .content
+            .unwrap();
             content
                 .iter()
                 .map(|content| {
