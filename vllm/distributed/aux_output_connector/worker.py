@@ -427,7 +427,9 @@ class AuxOutputWorkerConnector(ABC):
     def _close_output_storage(self) -> Callable[[], None] | None: ...
 
     def prepare_output(
-        self, input_batch: InputBatch, *, hidden_states: torch.Tensor | None = None
+        self,
+        input_batch: InputBatch,
+        capture_ctx: FieldCaptureContext | None = None,
     ) -> PendingAuxOutput | None:
         """Snapshot one step's auxiliary tensors for asynchronous CPU transfer."""
         if not self._owns_output() or self._step_metadata is None:
@@ -445,7 +447,7 @@ class AuxOutputWorkerConnector(ABC):
         extra_metadata: dict[str, str] = {}
         if self._field_capturer is not None:
             field_tensors_gpu, extra_metadata = self._field_capturer.snapshot(
-                FieldCaptureContext(num_rows=num_rows, hidden_states=hidden_states)
+                num_rows, capture_ctx
             )
         pending_output = PendingAuxOutput(
             connector=self,

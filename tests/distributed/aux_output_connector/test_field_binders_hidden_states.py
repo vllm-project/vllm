@@ -56,7 +56,7 @@ def test_field_binders_snapshot_bfloat16_and_extensibility(monkeypatch):
     assert capturer.fields == (HIDDEN_STATES,)
 
     hs = torch.randn((10, 8), dtype=torch.bfloat16)
-    tensors, meta = capturer.snapshot(FieldCaptureContext(num_rows=6, hidden_states=hs))
+    tensors, meta = capturer.snapshot(6, FieldCaptureContext(hidden_states=hs))
     assert meta == {"hidden_states_dtype": "bfloat16"}
     assert tensors[HIDDEN_STATES].dtype == torch.int16
     assert tensors[HIDDEN_STATES].shape == (6, 8)
@@ -68,7 +68,7 @@ def test_field_binders_snapshot_bfloat16_and_extensibility(monkeypatch):
     assert torch.equal(tensors[HIDDEN_STATES].view(torch.bfloat16), expected)
 
     with pytest.raises(ValueError, match="requires LM-head hidden_states"):
-        capturer.snapshot(FieldCaptureContext(num_rows=6, hidden_states=None))
+        capturer.snapshot(6, FieldCaptureContext(hidden_states=None))
 
     # Registering a new custom field requires zero changes to AuxFieldCapturer.
     custom_data = torch.arange(24, dtype=torch.int32).reshape(6, 4)
@@ -76,8 +76,8 @@ def test_field_binders_snapshot_bfloat16_and_extensibility(monkeypatch):
         FIELD_BINDERS,
         "custom_probe",
         lambda _model, _cfg: (
-            lambda ctx: (
-                custom_data[: ctx.num_rows].clone(),
+            lambda num_rows, _ctx: (
+                custom_data[:num_rows].clone(),
                 {"tag": "v1"},
             )
         ),
@@ -88,7 +88,7 @@ def test_field_binders_snapshot_bfloat16_and_extensibility(monkeypatch):
         )
     )
     cap2 = AuxFieldCapturer(torch.nn.Linear(4, 4), custom_cfg)  # type: ignore[arg-type]
-    t2, m2 = cap2.snapshot(FieldCaptureContext(num_rows=4, hidden_states=expected))
+    t2, m2 = cap2.snapshot(4, FieldCaptureContext(hidden_states=expected))
     assert set(t2) == {HIDDEN_STATES, "custom_probe"}
     assert m2 == {"hidden_states_dtype": "bfloat16", "tag": "v1"}
     assert torch.equal(t2["custom_probe"], custom_data[:4])
@@ -151,7 +151,9 @@ def test_worker_standalone_hidden_states_end_to_end_and_cp_read(monkeypatch):
         num_computed_tokens_np=np.array([0], dtype=np.int32),
         input_ids=token_ids,
     )
-    pending = worker.prepare_output(input_batch, hidden_states=hidden)  # type: ignore[arg-type]
+    pending = worker.prepare_output(
+        input_batch, FieldCaptureContext(hidden_states=hidden)
+    )  # type: ignore[arg-type]
     assert pending is not None
     pending.enqueue_cpu_copy(
         num_sampled=np.array([1], dtype=np.int32),

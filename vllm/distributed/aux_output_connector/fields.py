@@ -29,27 +29,29 @@ HIDDEN_STATES = "hidden_states"
 
 @dataclass(frozen=True, slots=True)
 class FieldCaptureContext:
-    """Per-step inputs passed to every registered `FieldSnapshot` callable."""
+    """Per-step model outputs passed to every registered `FieldSnapshot`."""
 
-    num_rows: int
     hidden_states: torch.Tensor | None = None
 
 
-FieldSnapshot = Callable[[FieldCaptureContext], tuple[torch.Tensor, dict[str, str]]]
+FieldSnapshot = Callable[
+    [int, FieldCaptureContext], tuple[torch.Tensor, dict[str, str]]
+]
 FieldBinder = Callable[[torch.nn.Module, "VllmConfig"], FieldSnapshot]
 
 
 def _snapshot_hidden_states(
+    num_rows: int,
     ctx: FieldCaptureContext,
 ) -> tuple[torch.Tensor, dict[str, str]]:
-    """Copy the step's first `ctx.num_rows` LM-head input rows on the GPU.
+    """Copy the step's first `num_rows` LM-head input rows on the GPU.
 
     NumPy has no native bfloat16 dtype, so bfloat16 rows travel as contiguous
     int16 bit patterns paired with `hidden_states_dtype="bfloat16"` metadata.
     """
     if ctx.hidden_states is None:
         raise ValueError("enable_return_hidden_states requires LM-head hidden_states.")
-    hs = ctx.hidden_states[: ctx.num_rows]
+    hs = ctx.hidden_states[:num_rows]
     dtype_name = str(hs.dtype).removeprefix("torch.")
     if hs.dtype == torch.bfloat16:
         hs = hs.view(torch.int16)
@@ -78,13 +80,16 @@ class AuxFieldCapturer:
         return tuple(self._snapshots)
 
     def snapshot(
-        self, ctx: FieldCaptureContext
+        self,
+        num_rows: int,
+        ctx: FieldCaptureContext | None = None,
     ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
         """Capture stable GPU snapshots and metadata for all enabled fields."""
+        capture_ctx = ctx if ctx is not None else FieldCaptureContext()
         tensors: dict[str, torch.Tensor] = {}
         metadata: dict[str, str] = {}
         for name, take in self._snapshots.items():
-            tensors[name], meta = take(ctx)
+            tensors[name], meta = take(num_rows, capture_ctx)
             if meta:
                 metadata.update(meta)
         return tensors, metadata
