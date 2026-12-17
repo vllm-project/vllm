@@ -513,7 +513,8 @@ class KernelConfig:
     block size (32) the copied experts follow the traffic (re-chosen every
     1000 steps); at 32 they are the whole block.
     Memory against speed: the copies take H + 1 slots (32 at H >= 31), each
-    one expert of every MoE layer, from the KV cache. 0: off."""
+    one expert of every MoE layer, from the KV cache. Not with
+    `amd_kernels.ergo_fused_ep_prefill`. 0: off."""
 
     amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
     """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see
