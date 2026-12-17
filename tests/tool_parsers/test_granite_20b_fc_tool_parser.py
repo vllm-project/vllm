@@ -7,6 +7,7 @@ from tests.tool_parsers.common_tests import (
     ToolParserTestConfig,
     ToolParserTests,
 )
+from tests.tool_parsers.utils import run_tool_extraction_streaming
 
 
 class TestGranite20bFcToolParser(ToolParserTests):
@@ -43,6 +44,7 @@ class TestGranite20bFcToolParser(ToolParserTests):
             empty_arguments_output=(
                 '<function_call> {"name": "refresh", "arguments": {}}'
             ),
+            allow_empty_or_json_empty_args=False,
             surrounding_text_output="""Let me check the weather for you.
 <function_call> {"name": "get_weather", "arguments": {"city": "Tokyo"}}""",
             escaped_strings_output="""<function_call> {
@@ -74,3 +76,17 @@ class TestGranite20bFcToolParser(ToolParserTests):
             },
             xfail_nonstreaming={},
         )
+
+    def test_streaming_empty_arguments_closing_with_next_call(self, tool_parser):
+        """`{}` closing in the chunk that starts the next call is still streamed."""
+        chunks = [
+            '<function_call> {"name": "re',
+            'fresh", ',
+            '"arguments": {}} <function_call> {"name": "get_weather", ',
+            '"arguments": {"city": "Tokyo"}}',
+        ]
+        result = run_tool_extraction_streaming(
+            tool_parser, chunks, assert_one_tool_per_delta=False
+        )
+        assert result.tool_calls[0].function.name == "refresh"
+        assert result.tool_calls[0].function.arguments == "{}"
