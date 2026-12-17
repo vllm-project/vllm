@@ -632,6 +632,55 @@ async def test_request_rejection_during_shutdown():
 
 
 @pytest.mark.asyncio
+async def test_request_reaching_draining_engine_is_retryable():
+    """A request that the frontend accepts but that reaches an already draining
+    engine fails with a 503, not a successful response that was aborted."""
+    server_args = [
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "8192",
+        "--enforce-eager",
+        "--gpu-memory-utilization",
+        "0.05",
+        "--max-num-seqs",
+        "4",
+        "--shutdown-timeout",
+        "60",
+    ]
+
+    with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
+        client = remote_server.get_async_client(timeout=60)
+        [engine_core] = [
+            child
+            for child in psutil.Process(remote_server.proc.pid).children(recursive=True)
+            if "EngineCore" in " ".join(child.cmdline())
+        ]
+
+        # Keeps the drain open while the new request arrives.
+        inflight_request = asyncio.create_task(
+            client.completions.create(
+                model=MODEL_NAME,
+                prompt="Write a story: ",
+                max_tokens=8000,
+                extra_body={"ignore_eos": True},
+            )
+        )
+        await _wait_for_running_request(remote_server.url_for("metrics"))
+
+        # Signal only the engine, so that the frontend still accepts requests.
+        engine_core.send_signal(signal.SIGTERM)
+        with pytest.raises(openai.InternalServerError) as exc_info:
+            await client.completions.create(
+                model=MODEL_NAME, prompt="Hello", max_tokens=1
+            )
+        assert exc_info.value.status_code == 503
+
+        assert not inflight_request.done()
+        inflight_request.cancel()
+
+
+@pytest.mark.asyncio
 async def test_multi_api_server_shutdown():
     """Verify shutdown works with multiple API servers."""
     server_args = [

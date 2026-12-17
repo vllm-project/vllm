@@ -2114,7 +2114,14 @@ class EngineCoreProc(EngineCore):
             "[shutdown] EngineCore: rejecting new request request_id=%s",
             request.request_id,
         )
-        self._send_abort_outputs_to_client([request.request_id], request.client_index)
+        error = RequestError(
+            code="engine_shutting_down",
+            message="Server is shutting down. Please retry on another instance.",
+            retryable=True,
+        )
+        self._send_finish_outputs_to_client(
+            [request.request_id], request.client_index, FinishReason.ERROR, error
+        )
         return True
 
     def _reject_add_while_paused(self, request: Request) -> bool:
