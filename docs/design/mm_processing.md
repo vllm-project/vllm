@@ -86,6 +86,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `deepseek-ocr`             | `DeepseekOCRForCausalLM`                      | `deepseek-ai/DeepSeek-OCR`                            |
 | `deepseek-v4`              | `DeepseekV4ForConditionalGeneration`          | `deepseek-ai/DeepSeek-V4-Flash-Vision-Exp`            |
 | `deepseek-v4.1`            | `DeepseekV41ForCausalLM`                      | `deepseek-ai/DeepSeek-V4.1-Flash`                     |
+| `deepseek-vl2`             | `DeepseekVLV2ForCausalLM`                     | `deepseek-ai/deepseek-vl2-tiny`, etc.                 |
 | `diffusiongemma`           | `DiffusionGemmaForConditionalGeneration`      | `google/diffusiongemma-26B-A4B-it`                    |
 | `dots-ocr`                 | `DotsOCRForCausalLM`                          | `rednote-hilab/dots.ocr`                              |
 | `eagle2.5-vl`              | `Eagle2_5_VLForConditionalGeneration`         | `nvidia/Eagle2.5-8B`                                  |
@@ -102,6 +103,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `kimi-k2.5`                | `KimiK25ForConditionalGeneration`             | `moonshotai/Kimi-K2.5`, etc.                          |
 | `kimi-k3`                  | `KimiK3ForConditionalGeneration`              | `moonshotai/Kimi-K3`                                  |
 | `lfm3-vl`                  | `Lfm3VlForConditionalGeneration`              | `LiquidAI/LFM3-VL-2B`                                 |
+| `llama-4`                  | `Llama4ForConditionalGeneration`              | `meta-llama/Llama-4-Scout-17B-16E-Instruct`, etc.     |
 | `llama-nemotron-nano-vl`   | `Llama_Nemotron_Nano_VL`                      | `nvidia/Llama-3.1-Nemotron-Nano-VL-8B-V1`             |
 | `llama-nemotron-vl-embed`  | `LlamaNemotronVLForEmbedding`                 | `nvidia/llama-nemotron-embed-vl-1b-v2`                |
 | `llama-nemotron-vl-rerank` | `LlamaNemotronVLForSequenceClassification`    | `nvidia/llama-nemotron-rerank-vl-1b-v2`               |
@@ -127,6 +129,9 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `siglip`                   | `SiglipModel`                                 | `google/siglip-base-patch16-224`, etc.                |
 | `skyworkr1v`               | `SkyworkR1VChatModel`                         | `Skywork/Skywork-R1V-38B`                             |
 | `smolvlm`                  | `SmolVLMForConditionalGeneration`             | `HuggingFaceTB/SmolVLM2-2.2B-Instruct`, etc.          |
+| `step-vl`                  | `StepVLForConditionalGeneration`              | `stepfun-ai/Step3-VL-10B`                             |
+| `step3-vl`                 | `Step3VLForConditionalGeneration`             | `stepfun-ai/step3`                                    |
+| `step3p7`                  | `Step3p7ForConditionalGeneration`             | `stepfun-ai/Step-3.7-Flash`                           |
 | `unlimited-ocr`            | `UnlimitedOCRForCausalLM`                     | `baidu/Unlimited-OCR`, etc.                           |
 
 #### Key Properties and Gains

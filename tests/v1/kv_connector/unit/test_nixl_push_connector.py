@@ -68,6 +68,8 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
 
 from .utils import (
+    allocate_kv_caches,
+    as_single_stage,
     create_model_runner_output,
     create_request,
     create_vllm_config,
@@ -2345,6 +2347,12 @@ class TestPushShutdown:
         config = create_vllm_config(
             kv_connector="NixlPushConnector", kv_role="kv_producer"
         )
+        kv_cache_config, kv_caches = allocate_kv_caches(
+            config,
+            make_kv_cache_config(16).kv_cache_groups,
+            num_blocks=100,
+            device="cpu",
+        )
         with (
             patch.object(parallel_state, "get_tp_group") as group,
             patch.object(
@@ -2355,18 +2363,13 @@ class TestPushShutdown:
         ):
             group.return_value.broadcast_object.side_effect = lambda obj, src: obj
             kv_transfer_state.ensure_kv_transfer_initialized(
-                config, make_kv_cache_config(16)
+                config, as_single_stage(kv_cache_config)
             )
         connector = kv_transfer_state.get_kv_transfer_group()
         assert isinstance(connector, NixlPushConnector)
         worker = connector.connector_worker
         assert worker is not None
-        worker.register_kv_caches(
-            {
-                name: torch.empty((100, 16, 4, 32), dtype=torch.float16).transpose(1, 2)
-                for name in ("layer0", "layer2")
-            }
-        )
+        worker.register_kv_caches(kv_caches)
         payload = worker.xfer_handshake_metadata
         assert payload is not None
         peer = msgspec.msgpack.decode(
