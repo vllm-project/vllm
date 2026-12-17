@@ -344,16 +344,22 @@ def test_bmm_matches_dequantized_matmul(
     elif _is_rocm:
         out = bmm_module.bmm(act, swizzle(act_scale), weight, weight_scale, tiles, plan)
     else:
+        operands = [act, swizzle(act_scale), row_scale]
         if use_sm100_kernels():
             bmm = bmm_module.bmm
             weight_in = shuffle_rows(weight)
             scale_in = swizzle_block_scales(shuffle_rows(weight_scale))
+            # Backed like production's operands (see test_gemm_operands_span_128kib).
+            operands = [
+                x
+                if x is None
+                else bmm_module.operand(*x.shape, dtype=x.dtype, device="cuda").copy_(x)
+                for x in operands
+            ]
         else:
             bmm, weight_in, scale_in = moe_sm120.bmm, weight, weight_scale
         out = bmm(
-            act,
-            swizzle(act_scale),
-            row_scale,
+            *operands,
             weight_in,
             scale_in,
             torch.ones(len(counts), device="cuda"),
