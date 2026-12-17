@@ -119,10 +119,14 @@ def _mxfp8_quant_triton_kernel():
     Fuses what `_mxfp8_e4m3_quantize_torch` does in several elementwise passes
     into one launch. Each program handles `[BLOCK_M, BLOCK_K]`, i.e.
     BLOCK_K / 32 MX blocks of BLOCK_M rows, so rows are read in long runs.
+    With DEQUANT the E4M3 values are scaled back and stored in the output
+    dtype instead, and no scales are written.
     """
     from vllm.triton_utils import tl, triton
 
-    @triton.jit
+    # M only bounds the masks: specializing it (M % 16, M == 1) would
+    # recompile on the first odd row count during inference.
+    @triton.jit(do_not_specialize=["M"])
     def _kernel(
         x_ptr,
         xq_ptr,
@@ -139,6 +143,7 @@ def _mxfp8_quant_triton_kernel():
         BLOCK_K: tl.constexpr,
         FP8_MAX: tl.constexpr,
         TINY: tl.constexpr,
+        DEQUANT: tl.constexpr,
     ):
         offs_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
         offs_k = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -163,17 +168,25 @@ def _mxfp8_quant_triton_kernel():
         # reachable sb, and both forms are exact powers of two, so nothing
         # else changes.
         rescale = tl.exp2(127.0 - sb)
-        xq = tl.reshape(x * rescale[:, :, None], (BLOCK_M, BLOCK_K))
+        xq = x * rescale[:, :, None]
+        if DEQUANT:
+            # 2**(sb - 127) from its bits: exp2 flushes the subnormal 2**-127
+            # (sb == 0) to zero.
+            sbi = sb.to(tl.int32)
+            descale = tl.where(sbi > 0, sbi << 23, 1 << 22).to(tl.float32, bitcast=True)
+            xq = xq.to(tl.float8e4nv).to(tl.float32) * descale[:, :, None]
+        xq = tl.reshape(xq, (BLOCK_M, BLOCK_K))
         tl.store(
             xq_ptr + offs_m[:, None] * sqm + offs_k[None, :] * sqk,
             xq.to(xq_ptr.dtype.element_ty),
             mask=mask,
         )
-        tl.store(
-            s_ptr + offs_m[:, None] * ssm + offs_b[None, :] * ssk,
-            sb.to(tl.uint8),
-            mask=(offs_m[:, None] < M) & (offs_b[None, :] < K // 32),
-        )
+        if not DEQUANT:
+            tl.store(
+                s_ptr + offs_m[:, None] * ssm + offs_b[None, :] * ssk,
+                sb.to(tl.uint8),
+                mask=(offs_m[:, None] < M) & (offs_b[None, :] < K // 32),
+            )
 
     return _kernel
 
@@ -215,9 +228,56 @@ def _mxfp8_e4m3_quantize_triton(
         BLOCK_K=BLOCK_K,
         FP8_MAX=float(torch.finfo(MXFP8_VALUE_DTYPE).max),
         TINY=float(torch.finfo(torch.float32).tiny),
+        DEQUANT=False,
         num_warps=2,
     )
     return xq, scales
+
+
+def mxfp8_e4m3_quant_dequant(
+    x: torch.Tensor, out: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Round `x` to MXFP8 values in one pass, returned in `x.dtype`.
+
+    Same values as `_mxfp8_e4m3_quantize_torch` followed by dequantization.
+    `out` may alias `x`.
+    """
+    from vllm.triton_utils import triton
+
+    global _MXFP8_QUANT_KERNEL
+    if _MXFP8_QUANT_KERNEL is None:
+        _MXFP8_QUANT_KERNEL = _mxfp8_quant_triton_kernel()
+
+    assert x.shape[-1] % MXFP8_BLOCK_SIZE == 0
+    rows = x.reshape(-1, x.shape[-1])
+    if out is None:
+        out = torch.empty_like(x)
+    out_rows = out.view(rows.shape)
+    M, K = rows.shape
+    if M == 0:
+        return out
+    BLOCK_M, BLOCK_K = 4, 512
+    grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(K, BLOCK_K))
+    _MXFP8_QUANT_KERNEL[grid](
+        rows,
+        out_rows,
+        rows,
+        M,
+        K,
+        rows.stride(0),
+        rows.stride(1),
+        out_rows.stride(0),
+        out_rows.stride(1),
+        0,
+        0,
+        BLOCK_M=BLOCK_M,
+        BLOCK_K=BLOCK_K,
+        FP8_MAX=float(torch.finfo(MXFP8_VALUE_DTYPE).max),
+        TINY=float(torch.finfo(torch.float32).tiny),
+        DEQUANT=True,
+        num_warps=2,
+    )
+    return out
 
 
 @functools.cache

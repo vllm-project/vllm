@@ -54,21 +54,11 @@ try:
 except ImportError as e:
     logger.warning("Failed to import from amdsmi with %r", e)
 
-try:
-    import vllm._C  # noqa: F401
-except ImportError as e:
-    logger.warning("Failed to import from vllm._C with %r", e)
-
 # import custom ops, trigger op registration
 try:
     import vllm._C_stable_libtorch  # noqa: F401
 except ImportError as e:
     logger.warning("Failed to import from vllm._C_stable_libtorch with %r", e)
-
-try:
-    import vllm._rocm_C  # noqa: F401
-except ImportError as e:
-    logger.warning("Failed to import from vllm._rocm_C with %r", e)
 
 # Models not supported by ROCm.
 _ROCM_UNSUPPORTED_MODELS: list[str] = []
@@ -388,12 +378,21 @@ def get_cdna_version() -> int:
     return 0
 
 
-def get_rdna_version() -> int:
+def get_rdna_version() -> float:
+    """RDNA generation of the current GPU: 3.5 (gfx115x), 3.0 (other gfx11),
+    4.0 (gfx12) or 0.0 when the GPU is not RDNA.
+
+    Compare against ranges, e.g. `3 <= get_rdna_version() < 4` for RDNA3 and
+    RDNA3.5, not `== 3`; and do not format the value into a name, since
+    `f"rdna{4.0}"` is `"rdna4.0"`.
+    """
     if on_rdna4():
-        return 4
+        return 4.0
+    if on_gfx115x():
+        return 3.5
     if on_gfx11():
-        return 3
-    return 0
+        return 3.0
+    return 0.0
 
 
 def _maybe_default_dsv4_mxfp4_indexer(vllm_config: "VllmConfig") -> None:
@@ -529,11 +528,15 @@ def _get_backend_priorities(
             ]
 
     backends = []
+    if on_gfx115x():
+        backends.append(AttentionBackendEnum.ROCM_RDNA_ATTN)
     # Keep ROCM_ATTN disabled for KV connectors until connector transfer
     # semantics are validated for its asymmetric native K/V cache views.
     if not use_kv_connector:
         backends.append(AttentionBackendEnum.ROCM_ATTN)
     if rocm_aiter_ops.is_mha_enabled():
+        if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
+            backends.insert(0, AttentionBackendEnum.ROCM_AITER_FA_GLUON)
         backends.append(AttentionBackendEnum.ROCM_AITER_FA)
     if is_aiter_found_and_supported():
         backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
@@ -655,6 +658,7 @@ class RocmPlatform(Platform):
         "fp8",
         "deepseek_v4_fp8",
         "compressed-tensors",
+        "experts_int8",
         "fbgemm_fp8",
         "inc",
         "quark",
@@ -671,24 +675,34 @@ class RocmPlatform(Platform):
         "fp8_per_channel",
         "mxfp4_hadamard32",
         "lut_b_moe",
+        "nvfp4_per_token",
         "online",
         "gpt_oss_mxfp4",
+        "inkling2",
     ]
+
+    @classmethod
+    def kv_cache_transient_reserve_bytes(cls, vllm_config: "VllmConfig") -> int:
+        from vllm.model_executor.amd_kernels_routes import serving_transient_bytes
+
+        return serving_transient_bytes(vllm_config.kernel_config.amd_kernels)
 
     @classmethod
     def import_kernels(cls) -> None:
         """Import ROCm-specific kernels."""
-        super().import_kernels()
-
         import contextlib
 
-        # Import ROCm-specific extension
+        # Not super().import_kernels(): vllm._C isn't built on ROCm.
         with contextlib.suppress(ImportError):
-            import vllm._rocm_C  # noqa: F401
+            import vllm._moe_C_stable_libtorch  # noqa: F401
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
         pass
+
+    @classmethod
+    def get_hisparse_backend_cls(cls) -> str | None:
+        return "vllm.v1.hisparse.backend.ROCmHiSparseBackend"
 
     @classmethod
     def is_pin_memory_available(cls) -> bool:
@@ -1145,6 +1159,9 @@ class RocmPlatform(Platform):
         if model_config is not None and model_config.quantization is None:
             compilation_config.enable_custom_op_by_default("rms_norm_gated")
 
+        if vllm_config.attention_config.sparse_mla_shard_q_min_avg_context is None:
+            vllm_config.attention_config.sparse_mla_shard_q_min_avg_context = 4096
+
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
         from vllm.config.compilation import CUDAGraphMode
@@ -1332,6 +1349,10 @@ class RocmPlatform(Platform):
         return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
 
     @classmethod
+    def is_current_stream_capturing(cls) -> bool:
+        return torch.cuda.is_current_stream_capturing()
+
+    @classmethod
     def stateless_init_device_torch_dist_pg(
         cls,
         backend: str,
@@ -1501,3 +1522,9 @@ class RocmPlatform(Platform):
         except Exception as e:
             logger.warning("Failed to get NUMA nodes for GPUs: %s", e)
             return None
+
+    @classmethod
+    def get_accelerator_view_from_cpu_tensor(
+        cls, cpu_tensor: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.ops._C.get_cuda_view_from_cpu_tensor(cpu_tensor)
