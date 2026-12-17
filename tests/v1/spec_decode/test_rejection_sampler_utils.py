@@ -9,7 +9,10 @@ import pytest
 import torch
 
 from vllm import SamplingParams
+from vllm.config import SpeculativeConfig, VllmConfig
+from vllm.config.model import LogprobsMode
 from vllm.platforms import current_platform
+from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.watermarking import GumbelWatermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.watermarking.spec_decode import (
@@ -17,6 +20,7 @@ from vllm.v1.watermarking.spec_decode import (
     watermarked_rejection_sample,
 )
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.sample.states import SamplingStates
 from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -29,6 +33,12 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     rejection_sample,
 )
+from vllm.v1.worker.gpu.spec_decode.topk_rejection_sampler import (
+    MAX_TOPK,
+    get_topk_first_n_keep,
+    topk_rejection_sample,
+)
+from vllm.v1.worker.gpu.states import RequestState
 
 VOCAB_SIZE = 4096
 
@@ -2205,3 +2215,278 @@ def test_nan_draft_logits_rejected_and_resampled_from_target(
     else:
         assert num_sampled.tolist() == [1] * num_trials
         assert set(sampled[:, 0].tolist()) == {tok_tile0, tok_tile1}
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("use_fp64", [False, True])
+@pytest.mark.parametrize("vocab_size", [5, 513, 4097])
+def test_topk_rejection_sample_matches_reference(
+    dtype: torch.dtype, use_fp64: bool, vocab_size: int
+):
+    """Top-k-first rejection sampling matches apply_top_k_top_p + rejection_sample
+    bit-for-bit across dtypes, tie/NaN/-inf edge rows, and mixed greedy/sampling
+    batches without host-device synchronization."""
+    torch.manual_seed(42)
+    num_reqs = 10
+    num_spec = 4
+    num_logits = num_reqs * (num_spec + 1)
+    logits = torch.randn(num_logits, vocab_size, device=DEVICE, dtype=dtype)
+    # Edge rows: all-equal ties, all -inf, all NaN, -0.0/+0.0 ties, cross-SG ties.
+    step = num_spec + 1
+    logits[0 * step].fill_(1.5)
+    logits[1 * step].fill_(float("-inf"))
+    logits[2 * step].fill_(float("nan"))
+    logits[3 * step].fill_(-0.0)
+    if vocab_size > 3:
+        logits[3 * step, 2] = 0.0
+        logits[4 * step].fill_(float("-inf"))
+        logits[4 * step, 0] = 2.0
+        logits[4 * step, vocab_size - 1] = 2.0
+
+    cu_num_logits = torch.arange(
+        0, num_logits + 1, num_spec + 1, device=DEVICE, dtype=torch.int32
+    )
+    idx_mapping = torch.arange(num_reqs, device=DEVICE, dtype=torch.int32)
+    expanded_idx_mapping = idx_mapping.repeat_interleave(num_spec + 1)
+    expanded_local_pos = torch.arange(
+        num_spec + 1, device=DEVICE, dtype=torch.int32
+    ).repeat(num_reqs)
+    pos = torch.arange(num_logits, device=DEVICE, dtype=torch.int64) % 13
+
+    temps = torch.tensor(
+        [0.0, 1.0, 0.7, 0.3, 1.5, 0.0, 0.8, 0.9, 1.0, 0.5],
+        device=DEVICE,
+        dtype=torch.float32,
+    )
+    top_ks = torch.tensor(
+        [vocab_size, 1, 5, 16, 20, vocab_size, 32, 64, 128, min(3, vocab_size)],
+        device=DEVICE,
+        dtype=torch.int32,
+    )
+    top_ps = torch.tensor(
+        [1.0, 1.0, 0.9, 0.5, 0.95, 1.0, 0.01, 0.8, 0.99, 0.7],
+        device=DEVICE,
+        dtype=torch.float32,
+    )
+    seeds = torch.arange(100, 100 + num_reqs, device=DEVICE, dtype=torch.int64)
+    draft_sampled = torch.randint(
+        0, vocab_size, (num_logits,), device=DEVICE, dtype=torch.int64
+    )
+    # Force placeholder slots and one guaranteed all-accepted greedy bonus row.
+    draft_sampled[2] = -1
+    draft_sampled[7] = -1
+    for step in range(num_spec):
+        row = 5 * (num_spec + 1) + step
+        draft_sampled[row + 1] = int(logits[row].float().argmax().item())
+
+    ref_logits = logits.float().clone()
+    non_greedy = temps[expanded_idx_mapping] != 0.0
+    t_exp = temps[expanded_idx_mapping]
+    ref_logits[non_greedy] /= t_exp[non_greedy].unsqueeze(-1)
+    ref_logits = torch.where(
+        torch.isnan(ref_logits),
+        torch.tensor(float("-inf"), device=DEVICE),
+        ref_logits,
+    )
+    ng_idx = torch.nonzero(non_greedy, as_tuple=False).squeeze(-1)
+    ref_logits[ng_idx] = apply_top_k_top_p(
+        ref_logits[ng_idx],
+        top_ks[expanded_idx_mapping][ng_idx],
+        top_ps[expanded_idx_mapping][ng_idx],
+    )
+    ref_sampled, ref_num = rejection_sample(
+        ref_logits,
+        None,
+        draft_sampled,
+        cu_num_logits,
+        pos,
+        idx_mapping,
+        expanded_idx_mapping,
+        expanded_local_pos,
+        temps,
+        seeds,
+        num_spec,
+        use_fp64=use_fp64,
+    )
+
+    n_keep = min(int(top_ks[temps != 0.0].max().item()), vocab_size)
+    if DEVICE.type == "cuda":
+        torch.cuda.set_sync_debug_mode("error")
+    try:
+        fast_sampled, fast_num = topk_rejection_sample(
+            logits,
+            draft_sampled,
+            cu_num_logits,
+            pos,
+            idx_mapping,
+            expanded_idx_mapping,
+            temps,
+            top_ks,
+            top_ps,
+            seeds,
+            num_spec,
+            n_keep,
+            use_fp64=use_fp64,
+        )
+    finally:
+        if DEVICE.type == "cuda":
+            torch.cuda.set_sync_debug_mode("default")
+
+    assert torch.equal(fast_num, ref_num)
+    for r in range(num_reqs):
+        n = int(ref_num[r].item())
+        assert torch.equal(fast_sampled[r, :n], ref_sampled[r, :n])
+
+
+def _make_real_rejection_sampler(
+    vocab_size: int = VOCAB_SIZE,
+    num_spec: int = 4,
+    max_num_reqs: int = 8,
+    logprobs_mode: LogprobsMode = "raw_logprobs",
+    return_sampling_mask: bool = False,
+    rejection_sample_method: str = "standard",
+) -> RejectionSampler:
+    spec_cfg = SpeculativeConfig(
+        method="ngram",
+        num_speculative_tokens=num_spec,
+        rejection_sample_method=rejection_sample_method,
+    )
+    vllm_cfg = VllmConfig(speculative_config=spec_cfg)
+    req_states = RequestState(
+        max_num_reqs=max_num_reqs,
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        num_speculative_steps=num_spec,
+        vocab_size=vocab_size,
+        device=DEVICE,
+    )
+    sampler = Sampler(
+        vllm_config=vllm_cfg,
+        max_num_reqs=max_num_reqs,
+        vocab_size=vocab_size,
+        device=DEVICE,
+        req_states=req_states,
+        logprobs_mode=logprobs_mode,
+        return_sampling_mask=return_sampling_mask,
+    )
+    return RejectionSampler(sampler, spec_cfg, DEVICE)
+
+
+def test_rejection_sampler_topk_first_end_to_end_and_fallbacks():
+    """Verify RejectionSampler._verify selects the top-k-first path on eligible
+    batches, matches the full-vocab fallback bit-for-bit, and falls back
+    whenever unsupported sampling features are active."""
+    torch.manual_seed(7)
+    num_spec = 4
+    num_reqs = 4
+    num_logits = num_reqs * (num_spec + 1)
+    rej = _make_real_rejection_sampler(num_spec=num_spec)
+    params = [
+        SamplingParams(temperature=0.0, seed=1),
+        SamplingParams(temperature=0.8, top_k=20, top_p=0.9, seed=2),
+        SamplingParams(temperature=1.0, top_k=64, top_p=0.95, seed=3),
+        SamplingParams(temperature=0.6, top_k=1, top_p=1.0, seed=4),
+    ]
+    for i, sp in enumerate(params):
+        rej.sampler.add_request(i, sp)
+    rej.sampler.apply_staged_writes()
+
+    idx_np = np.arange(num_reqs, dtype=np.int32)
+    logits = torch.randn(num_logits, VOCAB_SIZE, device=DEVICE, dtype=torch.bfloat16)
+    assert get_topk_first_n_keep(rej, logits, None, idx_np) == 64
+
+    cu_num_logits = torch.arange(
+        0, num_logits + 1, num_spec + 1, device=DEVICE, dtype=torch.int32
+    )
+    idx_mapping = torch.from_numpy(idx_np).to(DEVICE)
+    expanded_idx_mapping = idx_mapping.repeat_interleave(num_spec + 1)
+    expanded_local_pos = torch.arange(
+        num_spec + 1, device=DEVICE, dtype=torch.int32
+    ).repeat(num_reqs)
+    pos = torch.arange(num_logits, device=DEVICE, dtype=torch.int64)
+    draft_sampled = torch.randint(
+        0, VOCAB_SIZE, (num_logits,), device=DEVICE, dtype=torch.int64
+    )
+    seq_lens_ub = np.full(num_reqs, 32, dtype=np.int32)
+
+    _, fast_sampled, fast_num = rej._verify(
+        logits,
+        None,
+        draft_sampled,
+        pos,
+        cu_num_logits,
+        idx_mapping,
+        idx_np,
+        expanded_idx_mapping,
+        expanded_local_pos,
+        seq_lens_ub,
+    )
+
+    # Compare directly against the full-vocab fallback path it replaces.
+    ref_processed = rej.sampler.apply_sampling_params(
+        logits,
+        expanded_idx_mapping,
+        idx_mapping,
+        idx_np,
+        pos,
+        draft_sampled,
+        expanded_local_pos,
+        seq_lens_ub,
+    )
+    ref_sampled, ref_num = rejection_sample(
+        ref_processed,
+        None,
+        draft_sampled,
+        cu_num_logits,
+        pos,
+        idx_mapping,
+        expanded_idx_mapping,
+        expanded_local_pos,
+        rej.sampler.sampling_states.temperature.gpu,
+        rej.sampler.sampling_states.seeds.gpu,
+        num_spec,
+        use_fp64=rej.sampler.use_fp64_gumbel,
+    )
+    assert torch.equal(fast_num, ref_num)
+    for r in range(num_reqs):
+        n = int(ref_num[r].item())
+        assert torch.equal(fast_sampled[r, :n], ref_sampled[r, :n])
+
+    # Fallback checks on disqualifying sampling params and sampler modes.
+    disqualifying = [
+        SamplingParams(temperature=0.8, top_k=0, top_p=0.9),
+        SamplingParams(temperature=0.8, top_k=MAX_TOPK + 1, top_p=0.9),
+        SamplingParams(temperature=0.8, top_k=20, min_p=0.05),
+        SamplingParams(temperature=0.8, top_k=20, repetition_penalty=1.1),
+        SamplingParams(temperature=0.8, top_k=20, logit_bias={0: 1.0}),
+        SamplingParams(temperature=0.0),
+    ]
+    one_idx = np.array([0], dtype=np.int32)
+    for sp in disqualifying:
+        rej.sampler.add_request(0, sp)
+        rej.sampler.apply_staged_writes()
+        assert get_topk_first_n_keep(rej, logits[:5], None, one_idx) == 0
+
+    # Re-enable eligible request at slot 0, then verify mode-level fallbacks.
+    rej.sampler.add_request(0, SamplingParams(temperature=0.8, top_k=20, top_p=0.9))
+    rej.sampler.apply_staged_writes()
+    assert get_topk_first_n_keep(rej, logits[:5], None, one_idx) == 20
+    draft_cache = _draft_logits(torch.zeros((1, num_spec, VOCAB_SIZE), device=DEVICE))
+    assert get_topk_first_n_keep(rej, logits[:5], draft_cache, one_idx) == 0
+
+    rej_mask = _make_real_rejection_sampler(return_sampling_mask=True)
+    rej_mask.sampler.add_request(0, SamplingParams(temperature=0.8, top_k=20))
+    rej_mask.sampler.apply_staged_writes()
+    assert get_topk_first_n_keep(rej_mask, logits[:5], None, one_idx) == 0
+
+    rej_proc_lp = _make_real_rejection_sampler(logprobs_mode="processed_logprobs")
+    rej_proc_lp.sampler.add_request(
+        0, SamplingParams(temperature=0.8, top_k=20, logprobs=5)
+    )
+    rej_proc_lp.sampler.apply_staged_writes()
+    assert get_topk_first_n_keep(rej_proc_lp, logits[:5], None, one_idx) == 0
+
+    rej_block = _make_real_rejection_sampler(rejection_sample_method="block")
+    rej_block.sampler.add_request(0, SamplingParams(temperature=0.8, top_k=20))
+    rej_block.sampler.apply_staged_writes()
+    assert get_topk_first_n_keep(rej_block, logits[:5], None, one_idx) == 0
