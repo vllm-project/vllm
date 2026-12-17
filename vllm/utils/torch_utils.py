@@ -855,7 +855,12 @@ def new_unpooled_stream(
     runs the forward pass or another side stream. Work on the two "independent"
     streams then runs in submission order, and CUDA graph capture records that
     order as a dependency. On NVIDIA GPUs this creates the stream outside the
-    pool; other platforms get `torch.Stream(device=device)`.
+    pool; other platforms get `torch.Stream(device=device)`. ROCm (HIP) and XPU
+    streams also come from 32-stream pools, so callers there can still share a
+    stream.
+
+    Each call creates a new stream, and the stream is never destroyed: create
+    them once per process (at model or connector initialization).
     """
     from vllm.platforms import current_platform
 
