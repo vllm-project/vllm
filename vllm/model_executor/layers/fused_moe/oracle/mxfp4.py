@@ -721,7 +721,22 @@ class Mxfp4MoEKernelOracle(MoEKernelOracle[Mxfp4MoeBackend]):
     def backend_to_kernel_cls(
         self, backend: Mxfp4MoeBackend
     ) -> list[type[mk.FusedMoEExperts]]:
-        return backend_to_kernel_cls(backend)
+        kernel_classes = backend_to_kernel_cls(backend)
+        if (
+            backend == Mxfp4MoeBackend.EMULATION
+            and self.activation_key == kMxfp4Dynamic
+            and current_platform.is_rocm()
+        ):
+            from vllm.platforms.rocm import on_rdna4
+
+            if on_rdna4():
+                # W4A4 MXFP4 has native kernels on RDNA4.
+                from vllm.model_executor.layers.fused_moe.experts import (
+                    rdna4_mxfp4_w4a4_moe,
+                )
+
+                return [rdna4_mxfp4_w4a4_moe.RDNA4Mxfp4W4A4Experts, *kernel_classes]
+        return kernel_classes
 
 
 def _requested_kernel_cls(
