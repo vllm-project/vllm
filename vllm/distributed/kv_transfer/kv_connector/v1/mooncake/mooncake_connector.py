@@ -148,7 +148,7 @@ def _load_transfer_engine() -> type | None:
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
     from vllm.v1.request import Request
 
 WorkerKey = tuple[str, int, int, int]
@@ -691,28 +691,60 @@ class TransferRequest:
     dst_block_ids: list[list[int]]
 
 
+def _region_group_ids(region: TransferRegion) -> tuple[int, ...]:
+    if region.group_index == _SHARED_REGION_GROUP_ID:
+        return region.shared_group_ids
+    return (region.group_index,)
+
+
+def _kernel_split_error(
+    local_regions: Sequence[TransferRegion],
+    remote_regions: Sequence[TransferRegion],
+    local_splits: Sequence[int],
+    remote_splits: Sequence[int],
+) -> str | None:
+    """Verify every aligned region pair uses the same kernel block split."""
+    for local_region, remote_region in zip(local_regions, remote_regions, strict=True):
+        local_gids = _region_group_ids(local_region)
+        remote_gids = _region_group_ids(remote_region)
+        if not local_gids or len(local_gids) != len(remote_gids):
+            return (
+                f"Mooncake transfer group mismatch for {local_region.layer_name}: "
+                f"local={local_gids}, remote={remote_gids}."
+            )
+        for local_gid, remote_gid in zip(local_gids, remote_gids, strict=True):
+            if not (0 <= local_gid < len(local_splits)) or not (
+                0 <= remote_gid < len(remote_splits)
+            ):
+                return (
+                    f"Mooncake missing kernel block split for "
+                    f"{local_region.layer_name}: local={list(local_splits)}, "
+                    f"remote={list(remote_splits)}."
+                )
+            local_split = local_splits[local_gid]
+            remote_split = remote_splits[remote_gid]
+            if local_split <= 0 or remote_split <= 0 or local_split != remote_split:
+                return (
+                    f"Mooncake requires matching kernel block splits for "
+                    f"{local_region.layer_name}: local={local_split}, "
+                    f"remote={remote_split}."
+                )
+    return None
+
+
 def _kernel_block_ids(
     block_ids: list[list[int]],
     blocks_per_logical: Sequence[int],
 ) -> list[list[int]]:
-    """Expand logical block ids to the kernel blocks that serve them.
-
-    A logical block backed by several attention kernel blocks expands to all of
-    them; a Mamba state block is not split and keeps its logical id.
-    """
-    if all(blocks == 1 for blocks in blocks_per_logical):
-        return block_ids
-
-    expanded: list[list[int]] = []
-    for blocks, group in zip(blocks_per_logical, block_ids, strict=True):
-        if blocks == 1:
-            expanded.append(group)
-            continue
-        block_arange = np.arange(blocks).reshape(1, -1)
-        expanded.append(
-            (np.array(group)[:, None] * blocks + block_arange).reshape(-1).tolist()
-        )
-    return expanded
+    """Expand logical block ids to the kernel blocks that serve them."""
+    return [
+        group
+        if blocks == 1 or not group
+        else (np.array(group)[:, None] * blocks + np.arange(blocks).reshape(1, -1))
+        .reshape(-1)
+        .tolist()
+        for blocks, group in zip(blocks_per_logical, block_ids, strict=True)
+    ]
 
 
 def _drop_mamba_placeholders(
@@ -1014,8 +1046,7 @@ class MooncakeXferMetadata(
     cache_specs: dict[str, str] = msgspec.field(default_factory=dict)
     logical_block_size: int = 0
     # Kernel blocks per logical block, per transfer group, as this worker's
-    # cache packs them. 0 marks a group the sender holds no layers of, so its
-    # split cannot be compared.
+    # cache packs them.
     physical_blocks_per_group: list[int] = msgspec.field(default_factory=list)
     protocol_version: int = 0
     # Per-request token counts assigned to this connector by D's scheduler.
@@ -1484,21 +1515,8 @@ class MooncakeLayerwiseRequestHandler:
     ) -> None:
         """Register D-ready and release the listener worker immediately."""
         worker = self._worker
-        groups = worker.kv_cache_config.transfer_groups
-        local_ratios = worker._physical_blocks_per_logical_kv_block
-        if (
-            meta.logical_block_size != worker.logical_block_size
-            or len(meta.physical_blocks_per_group) != len(local_ratios)
-            or any(
-                ratio and local_ratios[index] != ratio
-                for index, ratio in enumerate(meta.physical_blocks_per_group)
-                if groups[index].kv_cache_specs
-            )
-        ):
-            raise ValueError(
-                "Layerwise peers require equal logical block sizes and kernel "
-                "block splits"
-            )
+        if meta.logical_block_size != worker.logical_block_size:
+            raise ValueError("Layerwise peers require equal logical block sizes")
         if meta.remote_tp_rank not in worker.transfer_topo.handshake_target_ranks(
             meta.remote_tp_size
         ):
@@ -2618,7 +2636,7 @@ class MooncakeConnectorWorker:
         self.cache_config = vllm_config.cache_config
         self.kv_cache_config = kv_cache_config
         self.use_mla = self.model_config.use_mla
-        # Filled in by `register_kv_caches` from the allocated cache shapes.
+        # Filled in by `register_kv_caches` from `KVCacheViews.kernel_block_sizes`.
         self._physical_blocks_per_logical_kv_block = [1] * len(
             kv_cache_config.transfer_groups
         )
@@ -3318,9 +3336,7 @@ class MooncakeConnectorWorker:
     def _logical_to_kernel_block_ids(
         self, block_ids: list[list[int]]
     ) -> list[list[int]]:
-        return _kernel_block_ids(
-            block_ids, self._physical_blocks_per_logical_kv_block
-        )
+        return _kernel_block_ids(block_ids, self._physical_blocks_per_logical_kv_block)
 
     def _validate_region_mapped_layout(
         self,
@@ -3590,8 +3606,7 @@ class MooncakeConnectorWorker:
                 f"Kernel block size {kernel_size} does not divide the block "
                 f"size {group.block_size} of KV cache group {group_id}."
             )
-            ratios.append(group.block_size // kernel_size)
-        for group, ratio in zip(config.transfer_groups, ratios, strict=True):
+            ratio = group.block_size // kernel_size
             if ratio > 1 and any(
                 isinstance(spec, AttentionSpec) and spec.tokens_per_state > 1
                 for spec in group.kv_cache_specs.values()
@@ -3599,6 +3614,7 @@ class MooncakeConnectorWorker:
                 raise NotImplementedError(
                     "Compressed KV caches cannot be split into kernel blocks."
                 )
+            ratios.append(ratio)
         return ratios
 
     def register_kv_caches(self, kv_caches: KVCacheViews):
@@ -3630,12 +3646,9 @@ class MooncakeConnectorWorker:
         packed_storage_to_region: dict[int, int] = {}
         packed_view_to_region: dict[tuple[int, int, int, str], int] = {}
         collapsed_views = 0
-        group_num_blocks = [
-            self.kv_cache_config.pool_num_blocks(int(group.host_resident))
-            for group in self.kv_cache_config.transfer_groups
-        ]
-        ratios = self._resolve_physical_blocks_per_group(kv_caches)
-        self._physical_blocks_per_logical_kv_block = ratios
+        self._physical_blocks_per_logical_kv_block = (
+            self._resolve_physical_blocks_per_group(kv_caches)
+        )
         skip_host = self.kv_cache_config.hisparse_shared_host_pool and (
             self.tp_rank != get_hisparse_host_leader_rank(self.vllm_config)
         )
@@ -3662,12 +3675,8 @@ class MooncakeConnectorWorker:
                 kv_data_lens.append(storage.nbytes())
 
             is_mla_region = isinstance(layer_spec, MLAAttentionSpec)
-            tensor_blocks = (
-                cache.shape[0]
-                if cache.ndim > 1
-                else group_num_blocks[group_index] * ratios[group_index]
-            )
             if cache.ndim == 1:
+                tensor_blocks = self.kv_cache_config.pool_num_blocks(int(host_group))
                 # A flat buffer is block-major only when it is an integral run
                 # of this layer's pages. NIXL uses the same remainder check.
                 hnc_contiguous = False
@@ -3688,6 +3697,7 @@ class MooncakeConnectorWorker:
                     block_stride = 0
                     storage_is_block_major = False
             else:
+                tensor_blocks = cache.shape[0]
                 block_stride = cache.stride(0) * cache.element_size()
                 # Like NIXL, tolerate a sub-block tail: ROCm pads the shared
                 # allocation to a page boundary.
@@ -4551,6 +4561,7 @@ class MooncakeConnectorWorker:
             tuple(meta.registered_group_indices),
             tuple(tuple(groups) for groups in meta.registered_shared_group_ids),
             tuple(meta.registered_row_offsets),
+            tuple(meta.physical_blocks_per_group),
             is_pull,
             producer_replicated,
         )
@@ -4612,6 +4623,14 @@ class MooncakeConnectorWorker:
             )
             if layout_err is not None:
                 return finish([], [], layout_err)
+        split_err = _kernel_split_error(
+            local_regions,
+            remote_regions,
+            self._physical_blocks_per_logical_kv_block,
+            meta.physical_blocks_per_group,
+        )
+        if split_err is not None:
+            return finish([], [], split_err)
         # Head checks must see every layer name. Coalesce keeps only the first.
         head_err = self._validate_head_resharding_layout(
             meta.remote_tp_size, local_regions
@@ -4653,6 +4672,7 @@ class MooncakeConnectorWorker:
             meta.remote_pp_size,
             meta.remote_tp_size,
             meta.layout_id,
+            tuple(meta.physical_blocks_per_group),
         )
 
     def _remember_peer_layout(
@@ -4721,18 +4741,6 @@ class MooncakeConnectorWorker:
                 meta.cache_specs = self._cache_specs
         return meta
 
-    def _physical_blocks_per_group_to_send(self) -> list[int]:
-        # 0 marks a group this PP stage holds no layers of; the receiver
-        # compares only the groups both sides can see.
-        return [
-            ratio if group.kv_cache_specs else 0
-            for group, ratio in zip(
-                self.kv_cache_config.transfer_groups,
-                self._physical_blocks_per_logical_kv_block,
-                strict=True,
-            )
-        ]
-
     def _build_xfer_metadata(
         self,
         req_blocks: dict[ReqId, tuple[TransferId, list[list[int]]]],
@@ -4746,7 +4754,7 @@ class MooncakeConnectorWorker:
             remote_tp_size=self.tp_size,
             remote_tp_rank=self.tp_rank,
             remote_pp_size=self.pp_size,
-            physical_blocks_per_group=self._physical_blocks_per_group_to_send(),
+            physical_blocks_per_group=list(self._physical_blocks_per_logical_kv_block),
             producer_cache_replicated=self._producer_cache_is_replicated(),
             layout_id=self._kv_layout_id,
             req_blocks=req_blocks,
@@ -5042,12 +5050,6 @@ class MooncakeConnectorWorker:
             raise ValueError(
                 "Layerwise requires individually attributable cache regions"
             )
-        for index, region in enumerate(remote):
-            if region.layer_name in self._layer_specs:
-                group = self.get_group_from_layer_name(region.layer_name)
-                remote[index] = replace(
-                    region, group_index=group, shared_group_ids=(group,)
-                )
         for kv_cache_name in set(self._layer_specs) & set(meta.registered_layer_names):
             cache_group = self.kv_cache_config.transfer_groups[
                 self.get_group_from_layer_name(kv_cache_name)
@@ -5063,6 +5065,22 @@ class MooncakeConnectorWorker:
         )
         if error:
             raise ValueError(error)
+        error = _kernel_split_error(
+            local,
+            remote,
+            self._physical_blocks_per_logical_kv_block,
+            meta.physical_blocks_per_group,
+        )
+        if error:
+            raise ValueError(error)
+        remote = [
+            replace(
+                region,
+                group_index=local_region.group_index,
+                shared_group_ids=(local_region.group_index,),
+            )
+            for local_region, region in zip(local, remote, strict=True)
+        ]
         if (self.tp_size == meta.remote_tp_size or self.use_mla) and any(
             p.kv_block_len != d.kv_block_len for p, d in zip(local, remote)
         ):

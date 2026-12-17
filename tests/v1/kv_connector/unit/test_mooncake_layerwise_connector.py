@@ -1125,3 +1125,27 @@ def test_layerwise_rejects_hisparse(role):
     cache.hisparse_host_num_blocks = 64
     with pytest.raises(ValueError, match="HiSparse"):
         MooncakeConnector(config, KVConnectorRole.SCHEDULER, cache)
+
+
+def test_layerwise_validates_kernel_split_on_remapped_remote_group():
+    """Layerwise checks splits using each layer's original remote group index."""
+    name = "model.layers.0.self_attn"
+    with _layerwise_copy_worker(names=(name,)) as worker:
+        destination = torch.zeros_like(worker.device_kv_caches[name])
+        remote = _copy_destination_metadata(worker, [destination], {"a": (1,)})
+        # Peer places the layer in group 1 while local places it in group 0.
+        remapped_ok = msgspec.structs.replace(
+            remote,
+            registered_group_indices=[1],
+            registered_shared_group_ids=[[1]],
+            physical_blocks_per_group=[2, 1],
+        )
+        local_regions, remote_regions = worker._prepare_layerwise_regions(remapped_ok)
+        assert len(local_regions) == len(remote_regions) == 1
+        assert remote_regions[0].group_index == 0
+
+        remapped_mismatch = msgspec.structs.replace(
+            remapped_ok, physical_blocks_per_group=[1, 2]
+        )
+        with pytest.raises(ValueError, match="kernel block splits"):
+            worker._prepare_layerwise_regions(remapped_mismatch)
