@@ -384,7 +384,7 @@ void compress_norm_rope_store_impl(
 // all 128 dims are FP8 in one combined quant block (no separate bf16 rope
 // region, single raw fp32 scale per token) instead of 7 UE8M0 blocks over
 // nope alone -- matching the paged indexer K-cache layout
-// fp8_paged_mqa_logits_cpu/topk_transform_512_cpu (paged_mqa_logits.cpp/
+// paged_mqa_logits_cpu/topk_transform_512_cpu (paged_mqa_logits.cpp/
 // topk.cpp) read, and the GPU/Triton reference
 // (`_fused_kv_compress_norm_rope_insert_indexer_attn`,
 // common/ops/fused_compress_quant_cache.py) exactly.
@@ -543,7 +543,7 @@ void compress_norm_rope_store_indexer_impl(
         }
       }
       // Raw fp32 scale (not UE8M0-encoded) -- single quant block, matches
-      // fp8_paged_mqa_logits_cpu's (paged_mqa_logits.cpp) read-side expectations.
+      // paged_mqa_logits_cpu's (paged_mqa_logits.cpp) read-side expectations.
       *reinterpret_cast<float*>(token_scale_ptr) = scale;
     }
   });
