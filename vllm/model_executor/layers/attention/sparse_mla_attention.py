@@ -28,7 +28,9 @@ from vllm.model_executor.layers.attention.mla_attention import (
     align_mla_chunked_context_workspace_size,
     build_mla_chunked_context_metadata,
     get_mla_dims,
+    get_mla_workspace_dtype,
     init_mla_context_partial,
+    should_align_mla_indptr,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -385,36 +387,37 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             layer_names[0]
         ]
         layer_prefill_backend = attention_layer.prefill_backend
-        kv_cache_dtype = (
-            getattr(kv_cache_spec, "cache_dtype_str", None)
-            or getattr(attention_layer, "kv_cache_dtype", None)
-            or vllm_config.cache_config.cache_dtype
-        )
+        kv_cache_dtype = attention_layer.kv_cache_dtype
         self.q_data_type = self.model_config.dtype
+        self._align_chunked_context_indptr = False
         # Only a prefill backend (and the DCP gather it drives) writes the
         # workspace; without one, chunked-context planning needs only its size.
         workspace_rows = 0
         if layer_prefill_backend is not None:
             workspace_rows = self.chunked_prefill_workspace_size
+            prefill_backend_name = layer_prefill_backend.get_name()
             self.q_data_type = (
                 MLACommonMetadataBuilder.determine_prefill_query_data_type(
                     vllm_config,
                     self.model_config.dtype,
                     kv_cache_dtype=kv_cache_dtype,
-                    prefill_backend_name=layer_prefill_backend.get_name(),
+                    prefill_backend_name=prefill_backend_name,
                 )
+            )
+            self._align_chunked_context_indptr = should_align_mla_indptr(
+                vllm_config, prefill_backend_name
             )
         if workspace_rows and self.dcp_world_size > 1:
             # DCP gathers each rank's local KV shard into the workspace, so it
             # needs an extra 1/DCP rows beyond the TP allocation.
             assert self.chunked_prefill_workspace_size % self.dcp_world_size == 0
             workspace_rows += self.chunked_prefill_workspace_size // self.dcp_world_size
-        # Packed caches are upconverted, and DCP gathers dequantized shards.
-        workspace_dtype = self.q_data_type
-        if kv_cache_dtype in ("fp8_ds_mla", "nvfp4_ds_mla"):
-            workspace_dtype = torch.bfloat16
-        elif self.dcp_world_size > 1:
-            workspace_dtype = self.model_config.dtype
+        workspace_dtype = get_mla_workspace_dtype(
+            kv_cache_dtype,
+            self.q_data_type,
+            self.model_config.dtype,
+            self.dcp_world_size,
+        )
         self.chunked_prefill_workspace = torch.empty(
             (workspace_rows, workspace_head_size),
             dtype=workspace_dtype,
@@ -452,11 +455,6 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 )
         self._prefill_backend = (
             layer_prefill_backend.clone() if layer_prefill_backend is not None else None
-        )
-        self._align_chunked_context_indptr = (
-            self._prefill_backend is not None
-            and self._prefill_backend.get_name() == "TRTLLM_RAGGED"
-            and vllm_config.attention_config.trtllm_ragged_backend == "cute-dsl"
         )
         layers = vllm_config.compilation_config.static_forward_context
         self.use_shardq = any(
@@ -530,8 +528,6 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         num_decodes: int,
         num_prefills: int,
         prefill_query_lens_cpu: torch.Tensor | None,
-        *,
-        align_indptr: bool = False,
     ) -> "MLACommonPrefillMetadata.ChunkedContextMetadata | None":
         if num_prefills == 0 or prefill_query_lens_cpu is None:
             return None
@@ -559,7 +555,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             dcp_local_block_size=self.dcp_local_block_size,
             dcp_virtual_block_size=self.dcp_virtual_block_size,
             dcp_manager=self.dcp_manager,
-            align_indptr=align_indptr,
+            align_indptr=self._align_chunked_context_indptr,
         )
 
     def build(
@@ -624,7 +620,6 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 num_decodes,
                 num_prefills,
                 prefill_query_lens_cpu,
-                align_indptr=self._align_chunked_context_indptr,
             )
             staging_plan = None
             if self.vllm_config.attention_config.hisparse_config is not None:
@@ -653,11 +648,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 max_query_len=prefill_max_query_len,
                 query_lens_cpu=prefill_query_lens_cpu,
                 chunked_context=chunked_context,
-                q_data_type=(
-                    self.q_data_type
-                    if route is SparseMLAPrefillRoute.DENSE_MHA
-                    else self.model_config.dtype
-                ),
+                q_data_type=self.q_data_type,
                 output_dtype=self.model_config.dtype,
                 prefill_backend=self._prefill_backend,
                 topk_mask_workspace=self.topk_mask_workspace,

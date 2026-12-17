@@ -615,7 +615,7 @@ def _configure_fp8_cute_dsl(attention_config):
     attention_config.use_prefill_query_quantization = True
 
 
-def _build_sparse_mla_batch(
+def _build_mla_batch(
     backend, cache_dtype, batch_spec, *, fp8_cute_dsl=False, workspace_size=None
 ):
     vllm_config = create_vllm_config(
@@ -640,8 +640,12 @@ def _build_sparse_mla_batch(
             cache_config=CacheConfig(block_size=64, cache_dtype=cache_dtype),
             prefix="placeholder",
             attn_backend=backend,
-            use_sparse=True,
-            topk_indices_buffer=torch.empty((4096, 2048), dtype=torch.int32),
+            use_sparse=backend.is_sparse(),
+            topk_indices_buffer=(
+                torch.empty((4096, 2048), dtype=torch.int32)
+                if backend.is_sparse()
+                else None
+            ),
         )
         builder = backend.get_builder_cls()(
             layer.get_kv_cache_config(vllm_config).spec,
@@ -672,7 +676,7 @@ def test_masked_route_needs_layer_masked_mha(
     """A quantized layer cache rules out masked MHA despite the global workspace."""
     if not _is_masked_mha_available(128, 512, 128, 64, 128, "auto"):
         pytest.skip("masked MHA needs SM100 and FA4")
-    builder, metadata = _build_sparse_mla_batch(
+    builder, metadata = _build_mla_batch(
         FlashMLASparseBackend,
         cache_dtype,
         BatchSpec(seq_lens=[4096], query_lens=[4096]),
@@ -686,21 +690,30 @@ def test_masked_route_needs_layer_masked_mha(
     not current_platform.is_device_capability_family(100),
     reason="CuTe DSL context prefill requires SM100-family kernels",
 )
-def test_sparse_mla_fp8_cute_dsl_metadata(
-    default_vllm_config, dist_init, workspace_init
+@pytest.mark.parametrize("sparse", [True, False], ids=["sparse", "dense"])
+def test_mla_fp8_cute_dsl_metadata(
+    default_vllm_config, dist_init, workspace_init, sparse
 ):
-    """Short extends stay on MQA. Cached dense rows need FP8 and aligned indptrs."""
+    """Both builders need layer-local FP8 queries and aligned context chunks."""
+    from vllm.v1.attention.backends.mla.flashinfer_mla import FlashInferMLABackend
+
     # Keep the global cache dtype at auto. Only this layer uses FP8.
-    _, metadata = _build_sparse_mla_batch(
-        FlashInferMLASparseTRTLLMBackend,
+    decode_len = 1024 if sparse else 1
+    _, metadata = _build_mla_batch(
+        FlashInferMLASparseTRTLLMBackend if sparse else FlashInferMLABackend,
         "fp8",
-        BatchSpec(seq_lens=[1536, 1537, 1792], query_lens=[1024, 1025, 1280]),
+        BatchSpec(
+            seq_lens=[512 + decode_len, 1537, 1792],
+            query_lens=[decode_len, 1025, 1280],
+        ),
         fp8_cute_dsl=True,
         workspace_size=512,
     )
-    assert metadata.num_decode_tokens == 1024
+    assert metadata.num_decode_tokens == decode_len
     prefill = metadata.prefill
-    assert prefill is not None and prefill.route is _DENSE
+    assert prefill is not None
+    if sparse:
+        assert prefill.route is _DENSE
     assert prefill.q_data_type == current_platform.fp8_dtype()
     context = prefill.chunked_context
     assert context is not None and context.workspace.dtype == prefill.q_data_type
@@ -1299,6 +1312,7 @@ def test_sparse_backend_decode_correctness(
     )
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
+            kv_cache_dtype=kv_cache_dtype,
             prefill_backend=prefill_backend,
             impl=SimpleNamespace(
                 masked_mha_available=True,
@@ -2499,6 +2513,7 @@ def test_sparse_backend_prefill_correctness(
     # The sparse builder clones the layer's prefill backend.
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
+            kv_cache_dtype=kv_cache_dtype,
             prefill_backend=make_prefill_backend(),
             impl=SimpleNamespace(
                 masked_mha_available=True,
@@ -4454,6 +4469,7 @@ def test_hisparse_mixed_batch_bf16_row_split(
     )
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
+            kv_cache_dtype="auto",
             prefill_backend=prefill_backend,
             impl=SimpleNamespace(
                 masked_mha_available=True,
@@ -5960,6 +5976,7 @@ def _build_sparse_dcp_vllm_config(
     # static_forward_context; the guard tests never run prefill.
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
+            kv_cache_dtype=cache_dtype,
             prefill_backend=None,
             impl=SimpleNamespace(
                 fp8_use_mixed_batch=use_fp8_mixed_batch(local_heads, False, False)
@@ -6391,6 +6408,7 @@ def test_hisparse_prefill_staging_plan_without_dense_prefill_backend(
     # The layer dropped its dense-MHA prefill path (as fp8_ds_mla NoPE does).
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
+            kv_cache_dtype="fp8_ds_mla",
             prefill_backend=None,
             impl=SimpleNamespace(masked_mha_available=False, fp8_use_mixed_batch=False),
             get_attn_backend=lambda: FlashMLASparseBackend,
