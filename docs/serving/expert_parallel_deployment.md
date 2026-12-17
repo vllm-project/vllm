@@ -609,14 +609,13 @@ membership. `initial_dp_size` is the number of DP rank IDs (`0` to
 changes it. `removed_dp_ranks` lists, in ascending order, the DP rank IDs that
 successful `scale_down` rounds have removed so far. It is `[]` before the first
 one. These are DP rank IDs; the `mask` of an `unhealthy` entry is indexed by EP
-rank instead. An engine adds a round's ranks only after the round succeeds, so
-the list only grows, and the longest list that any engine reports is the current
-one. Removed, `dead`, or still recovering engines may report an older list. If
-two lists are not nested, or two entries report different `initial_dp_size`
-values, the engines disagree about membership. A rank missing from the list has
-not been removed so far; a queued or running `scale_down` may still remove it.
-An elastic EP resize does not update these fields. Older vLLM versions omit both
-fields. For example, after rank 0 of 4 is removed, rank 1 reports:
+rank instead. Each engine reports only its own view. An engine adds a round's
+ranks only after that round succeeds on it, so a removed, `dead`, or still
+recovering engine may report a different list from its peers. A rank missing from
+the list has not been removed on that engine so far; a queued or running
+`scale_down` may still remove it. An elastic EP resize does not update these
+fields. Older vLLM versions omit both fields. For example, after rank 0 of 4 is
+removed, rank 1 reports:
 
 ```json
 {"id": 1, "status": "healthy", "removed_dp_ranks": [0], "initial_dp_size": 4}

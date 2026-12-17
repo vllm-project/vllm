@@ -178,6 +178,62 @@ def test_status_reports_committed_membership(collective_rpc, after_round):
     ]
 
 
+def test_status_accumulates_removed_ranks_across_scale_downs(monkeypatch):
+    """Back-to-back scale_downs accumulate: DP4 removes rank 2, then rank 1, and
+    a rejected third round leaves both in place. A sentinel that kept only the
+    last round's ranks would report [1] instead of [1, 2]."""
+    store = HashStore()
+    engine = SimpleNamespace(
+        engine_index=0,
+        model_executor=SimpleNamespace(collective_rpc=lambda *args, **kwargs: []),
+        scheduler=SimpleNamespace(
+            running=[], kv_cache_manager=None, finish_requests=lambda *_: []
+        ),
+        _send_abort_outputs=lambda _: None,
+        batch_queue=None,
+        output_queue=queue.Queue(),
+        dp_store=store,
+        dp_group=init_gloo_process_group(
+            PrefixStore("dp", store), 0, 1, timedelta(seconds=30)
+        ),
+        ignore_start_dp_wave=False,
+    )
+    sentinel = EngineCoreSentinel(engine, ParallelConfig(data_parallel_size=4))
+    # Peers are not running: keep the one-member gloo group for the vote and
+    # check the other survivors into each round by hand.
+    monkeypatch.setattr(sentinel, "_reinit_engine_groups", lambda *args: None)
+
+    def scale_down(request_id: str, removed: list[int], peers: int) -> None:
+        for peer in range(1, peers + 1):
+            store.set(f"ft_round_member_{request_id}_{peer}", b"1")
+        sentinel.on_fault(FaultTolerancePause())
+        order = {
+            "instruction": "scale_down",
+            "params": {"removed_dp_ranks": removed},
+            "request_id": request_id,
+        }
+        sentinel.handle_command(0, 1, order)
+
+    scale_down("r1", [2], peers=2)  # survivors 0, 1, 3
+    scale_down("r2", [1], peers=1)  # survivors 0, 3
+    scale_down("r3", [2], peers=1)  # rejected: rank 2 is already removed
+
+    queued = engine.output_queue
+    outputs = [queued.get_nowait()[1].utility_output for _ in range(queued.qsize())]
+    pushes = [u.result.result for u in outputs if u.call_id == FT_STATUS_CALL_ID]
+    assert [(p["status"], p["removed_dp_ranks"]) for p in pushes] == [
+        ("diagnosing", []),
+        ("unhealthy", []),
+        ("healthy", [2]),
+        ("diagnosing", [2]),
+        ("unhealthy", [2]),
+        ("healthy", [1, 2]),
+        ("diagnosing", [1, 2]),
+        ("unhealthy", [1, 2]),
+    ]
+    assert {p["initial_dp_size"] for p in pushes} == {4}
+
+
 def test_status_reports_membership_before_first_push():
     """A new front end reports both fields before its engine pushes a status."""
     parallel_config = ParallelConfig(
