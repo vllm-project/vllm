@@ -3,15 +3,67 @@
 """Ergo sublayer boundary: shared-expert add, post-norm, gated residual mix and
 the next projection's input norm in one kernel."""
 
+import os
+from typing import Any
+
 import torch
 
+from vllm.distributed import get_tp_group
 from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
+from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import covered
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+from vllm.v1.worker.ubatching import (
+    dbo_current_ubatch_id,
+    dbo_enabled,
+    dbo_switch_to_comm_sync,
+    dbo_yield_and_switch_from_comm_to_compute,
+)
 
 from ..akr_glue import step_rows
+
+logger = init_logger(__name__)
+
+_SDMA_COMMS: dict[int, Any] = {}
+
+
+def init_sdma_comm(device: torch.device, hidden: int) -> None:
+    """Initialize 0-CU 8-rank SDMA boundary communicator for DBO prefill."""
+    if os.environ.get("VLLM_ROCM_ERGO_SDMA_PREFILL", "1") != "1":
+        return
+    tp = get_tp_group()
+    if tp.world_size != 8 or hidden != 8192 or device.index in _SDMA_COMMS:
+        return
+    try:
+        from ..ergo_sdma_boundary import ErgoSdmaBoundary8
+
+        _SDMA_COMMS[device.index] = ErgoSdmaBoundary8(
+            tp.rank_in_group, tp.cpu_group, device
+        )
+    except Exception as exc:
+        logger.warning_once(
+            "ErgoSdmaBoundary8 disabled (falling back to stock boundary): %s", exc
+        )
+
+
+def get_sdma_comm(device: torch.device) -> Any | None:
+    return _SDMA_COMMS.get(device.index)
+
+
+def sdma_dbo_active(tensor: torch.Tensor) -> bool:
+    if not dbo_enabled("all-reduce-overlap"):
+        return False
+    sdma = _SDMA_COMMS.get(tensor.device.index)
+    if sdma is None:
+        return False
+    m = tensor.shape[0]
+    return (
+        not torch.cuda.is_current_stream_capturing()
+        and 64 <= m <= 8192
+        and tensor.ndim == 2
+        and tensor.shape[1] == 8192
+    )
 
 
 @triton.jit
@@ -176,6 +228,54 @@ class AllReduceBoundary:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         args = (branch, residual, post_weight, branch_coef, residual_coef)
         args += (next_weight, eps, shared, shared_scale)
+        if dbo_enabled("all-reduce-overlap"):
+            sdma = _SDMA_COMMS.get(branch.device.index)
+            if sdma is not None and sdma.can_handle(branch, residual):
+                residual_out = torch.empty_like(residual)
+                if next_input is None:
+                    next_input = torch.empty_like(branch)
+                dbo_switch_to_comm_sync("all-reduce-overlap")
+                sdma.allreduce_residual_norm(
+                    dbo_current_ubatch_id(),
+                    branch,
+                    residual,
+                    post_weight,
+                    branch_coef,
+                    residual_coef,
+                    next_weight,
+                    eps,
+                    shared,
+                    shared_scale,
+                    residual_out,
+                    next_input,
+                )
+                dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
+                return residual_out, next_input
+            # Keep DBO comm/compute yield points symmetric if fallback runs.
+            if self.comms and step_rows(branch.shape[0], shared is not None):
+                from amd_kernels.norm import allreduce_residual_norm_blocker
+
+                comm = self.comms[dbo_current_ubatch_id()]
+                reason = allreduce_residual_norm_blocker(
+                    comm, *args, next_input=next_input
+                )
+                if covered(self.route, reason):
+                    dbo_switch_to_comm_sync("all-reduce-overlap")
+                    out = comm.allreduce_residual_norm(*args, next_input=next_input)
+                    dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
+                    return out
+            dbo_switch_to_comm_sync("all-reduce-overlap")
+            branch = tensor_model_parallel_all_reduce(branch)
+            if shared is not None:
+                shared = tensor_model_parallel_all_reduce(shared)
+            dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
+            return residual_norm(
+                branch,
+                *args[1:7],
+                shared=shared,
+                shared_scale=shared_scale,
+                next_input=next_input,
+            )
         if self.comms and step_rows(branch.shape[0], shared is not None):
             from amd_kernels.norm import allreduce_residual_norm_blocker
 
