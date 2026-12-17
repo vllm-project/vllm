@@ -137,24 +137,22 @@ async def _concurrent_request_loop(
                 t.cancel()
 
 
-def _num_requests(metrics_text: str, state: str) -> float:
-    """Sum `vllm:num_requests_{state}` across the server's label sets."""
-    name = f"vllm:num_requests_{state}"
+def _num_running_requests(metrics_text: str) -> float:
+    """Sum `vllm:num_requests_running` across the server's label sets."""
     total = 0.0
     for family in text_string_to_metric_families(metrics_text):
-        if family.name == name:
+        if family.name == "vllm:num_requests_running":
             for sample in family.samples:
-                if sample.name == name:
+                if sample.name == "vllm:num_requests_running":
                     total += sample.value
     return total
 
 
-async def _wait_for_request(
+async def _wait_for_running_request(
     metrics_url: str,
     timeout: float = _INFLIGHT_REQUEST_START_TIMEOUT,
-    state: str = "running",
 ) -> float:
-    """Wait until the server reports a request in `state`, returning the delay.
+    """Wait until the server reports a running request, returning the delay.
 
     `ShutdownState.inflight_requests` is incremented before the HTTP call is
     awaited, so it only shows that a client coroutine started. Draining can
@@ -167,10 +165,10 @@ async def _wait_for_request(
         while time.monotonic() < deadline:
             response = await metrics_client.get(metrics_url)
             response.raise_for_status()
-            if _num_requests(response.text, state) > 0:
+            if _num_running_requests(response.text) > 0:
                 return time.monotonic() - start
             await asyncio.sleep(_INFLIGHT_REQUEST_POLL_INTERVAL)
-    raise AssertionError(f"No request reached the {state} state within {timeout}s")
+    raise AssertionError(f"No request reached the running state within {timeout}s")
 
 
 @pytest.mark.skip_rust_frontend(
@@ -293,7 +291,9 @@ async def test_wait_timeout_completes_requests():
         try:
             # Drain can only complete requests the engine already admitted, so
             # wait for the server to report one instead of guessing with a sleep.
-            admission_delay = await _wait_for_request(remote_server.url_for("metrics"))
+            admission_delay = await _wait_for_running_request(
+                remote_server.url_for("metrics")
+            )
             proc.send_signal(signal.SIGTERM)
             sigterm_sent.set()
 
@@ -442,10 +442,10 @@ async def test_wait_timeout_with_short_duration():
     "closes in-flight connections at the drain deadline instead of returning aborts"
 )
 @pytest.mark.asyncio
-async def test_wait_timeout_aborts_requests_past_deadline():
-    """Verify that at the drain deadline a request with output ends with
-    finish_reason='abort', one still queued gets a 503, and the server exits
-    within the budget."""
+async def test_wait_timeout_fails_requests_past_deadline():
+    """Verify requests still running at the drain deadline get a 503, sent as an
+    error event after the text of a stream, and the server exits within the
+    budget."""
     wait_timeout = 2
     server_args = [
         "--dtype",
@@ -456,7 +456,7 @@ async def test_wait_timeout_aborts_requests_past_deadline():
         "--gpu-memory-utilization",
         "0.05",
         "--max-num-seqs",
-        "1",
+        "4",
         "--shutdown-timeout",
         str(wait_timeout),
     ]
@@ -479,26 +479,27 @@ async def test_wait_timeout_aborts_requests_past_deadline():
                 extra_body={"ignore_eos": True},
             )
         )
-        metrics_url = remote_server.url_for("metrics")
-        await _wait_for_request(metrics_url)
-        queued_request = asyncio.create_task(
-            client.completions.create(model=MODEL_NAME, prompt="Hello", max_tokens=1)
+        stream = await client.completions.create(
+            model=MODEL_NAME,
+            prompt="Write a story: ",
+            max_tokens=8000,
+            stream=True,
+            extra_body={"ignore_eos": True},
         )
-        await _wait_for_request(metrics_url, state="waiting")
+        chunk = await anext(stream)
+        assert chunk.choices[0].finish_reason is None
+        await _wait_for_running_request(remote_server.url_for("metrics"))
 
         start_time = time.time()
         proc.send_signal(signal.SIGTERM)
 
-        response, queued_error = await asyncio.wait_for(
-            asyncio.gather(request, queued_request, return_exceptions=True),
-            timeout=wait_timeout + _SHUTDOWN_DETECTION_TIMEOUT,
-        )
-        assert isinstance(queued_error, openai.InternalServerError), queued_error
-        assert queued_error.status_code == 503
-        assert response.choices[0].finish_reason == "abort", (
-            f"Expected the request to be aborted at the drain deadline, got "
-            f"finish_reason={response.choices[0].finish_reason!r}"
-        )
+        async with asyncio.timeout(wait_timeout + _SHUTDOWN_DETECTION_TIMEOUT):
+            with pytest.raises(openai.APIError, match="shutting down"):
+                async for chunk in stream:
+                    assert chunk.choices[0].finish_reason is None
+            with pytest.raises(openai.InternalServerError) as exc_info:
+                await request
+        assert exc_info.value.status_code == 503
 
         # The drain timeout plus EngineCore teardown, with room for slow CI.
         max_wait = wait_timeout + 15
@@ -561,8 +562,7 @@ async def test_abort_timeout_fails_inflight_requests():
                 request_task.cancel()
             await asyncio.gather(request_task, return_exceptions=True)
 
-        # With abort timeout (0), requests should be aborted (finish_reason='abort')
-        # or rejected (connection errors or API errors)
+        # With abort timeout (0), requests should fail (API or connection errors)
         assert (
             state.aborted_requests > 0
             or state.connection_errors > 0
@@ -672,7 +672,7 @@ async def test_request_reaching_draining_engine_is_retryable():
             )
         )
         try:
-            await _wait_for_request(remote_server.url_for("metrics"))
+            await _wait_for_running_request(remote_server.url_for("metrics"))
 
             # Signal only the engine, so that the frontend still accepts requests.
             engine_core.send_signal(signal.SIGTERM)

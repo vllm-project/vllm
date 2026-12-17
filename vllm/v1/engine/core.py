@@ -2023,19 +2023,19 @@ class EngineCoreProc(EngineCore):
                     "[shutdown] EngineCore: aborting in-flight requests count=%d",
                     len(aborted_reqs),
                 )
-                with_output = []
+                sessions = []
                 for request in aborted_reqs:
-                    # A streaming session may have sent output for earlier inputs.
-                    if request.num_output_tokens or request.streaming_queue is not None:
-                        with_output.append(request)
-                    else:
-                        self._send_finish_outputs_to_client(
-                            [request.request_id],
-                            request.client_index,
-                            FinishReason.ERROR,
-                            ENGINE_SHUTTING_DOWN_ERROR,
-                        )
-                self._send_abort_outputs(with_output)
+                    if request.streaming_queue is not None:
+                        # Let a streaming-input session end with its partial output.
+                        sessions.append(request)
+                        continue
+                    self._send_finish_outputs_to_client(
+                        [request.request_id],
+                        request.client_index,
+                        FinishReason.ERROR,
+                        ENGINE_SHUTTING_DOWN_ERROR,
+                    )
+                self._send_abort_outputs(sessions)
 
         # Exit when no work remaining
         if not self.has_work():
