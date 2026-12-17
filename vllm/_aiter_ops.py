@@ -3052,15 +3052,19 @@ class rocm_aiter_ops:
         if dtype not in [torch.float16, torch.bfloat16]:
             return False
         try:
-            from aiter.tuned_gemm import (
-                get_GEMM_A16W16_config,
-                is_flydsl_decode_config,
+            from aiter.ops.flydsl.gemm_kernels import (
+                SMALL_M_POLICIES,
+                get_flydsl_hgemm_kernel_params,
             )
+            from aiter.tuned_gemm import get_GEMM_A16W16_config
 
             cfg = get_GEMM_A16W16_config(n, m, k, has_bias, str(dtype), str(dtype))
         except ImportError:  # aiter absent, or too old to have decode rows
             return False
-        return is_flydsl_decode_config(cfg)
+        if cfg.get("libtype") != "flydsl":
+            return False
+        params = get_flydsl_hgemm_kernel_params(str(cfg.get("kernelName")))
+        return params is not None and params["policy"] in SMALL_M_POLICIES
 
     @classmethod
     def get_aiter_allreduce(cls):

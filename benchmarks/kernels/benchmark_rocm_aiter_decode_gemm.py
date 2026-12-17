@@ -28,7 +28,15 @@ ROTATE, WARMUP, LAUNCHES, SAMPLES, NULL_LIMIT = 4, 20, 100, 5, 0.02
 def decode_shapes() -> list[tuple[int, int, int]]:
     """(M, N, K) of every aiter decode row for this GPU, bias-free, BF16."""
     from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-    from aiter.tuned_gemm import get_GEMM_A16W16_config_, is_flydsl_decode_config
+    from aiter.ops.flydsl.gemm_kernels import (
+        SMALL_M_POLICIES,
+        get_flydsl_hgemm_kernel_params,
+    )
+    from aiter.tuned_gemm import get_GEMM_A16W16_config_
+
+    def is_small_m_row(row) -> bool:
+        params = get_flydsl_hgemm_kernel_params(str(row.get("kernelName")))
+        return params is not None and params["policy"] in SMALL_M_POLICIES
 
     gfx, cu_num = get_gfx_runtime(), get_cu_num()
     return sorted(
@@ -38,7 +46,8 @@ def decode_shapes() -> list[tuple[int, int, int]]:
         and int(key[1]) == cu_num
         and key[5] is False
         and key[6] == "torch.bfloat16"
-        and is_flydsl_decode_config(row)
+        and row.get("libtype") == "flydsl"
+        and is_small_m_row(row)
     )
 
 

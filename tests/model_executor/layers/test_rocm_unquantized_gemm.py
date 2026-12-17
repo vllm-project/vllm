@@ -505,3 +505,40 @@ def test_rocm_unquantized_gemm_eager_keeps_wvsplitk(monkeypatch):
 
     tgemm.mm.assert_not_called()
     wvsplitk_mock.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "libtype,kernel_name,expected",
+    [
+        (
+            "flydsl",
+            "flydsl_hgemm_abf16_wbf16_bf16_t4x1x8x1_ks1_w1x12x2_bias0_ktail0_gm1_bnt_eu2_psmbm_gfx942",
+            True,
+        ),
+        (
+            "flydsl",
+            "flydsl_hgemm_abf16_wbf16_bf16_t64x64x64x8_ks8_w4x2x1_bias0_ktail0_gm0_pft_gfx950",
+            False,
+        ),
+        ("hipblaslt", "", False),
+    ],
+)
+def test_has_tuned_decode_gemm_matches_aiter_small_m_rows(
+    monkeypatch, libtype, kernel_name, expected
+):
+    """Only FlyDSL small-M rows, as aiter's kernel-name parser reads them, count."""
+    gemm_kernels = pytest.importorskip("aiter.ops.flydsl.gemm_kernels")
+    if not hasattr(gemm_kernels, "SMALL_M_POLICIES"):
+        pytest.skip("aiter has no small-M FlyDSL kernels")
+    tuned_gemm = pytest.importorskip("aiter.tuned_gemm")
+    monkeypatch.setattr(utils.rocm_aiter_ops, "is_linear_enabled", lambda: True)
+    monkeypatch.setattr(
+        tuned_gemm,
+        "get_GEMM_A16W16_config",
+        lambda *args: {"libtype": libtype, "kernelName": kernel_name},
+    )
+
+    has_row = utils.rocm_aiter_ops.has_tuned_decode_gemm(
+        1, 2048, 4096, torch.bfloat16, False
+    )
+    assert has_row is expected
