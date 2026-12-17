@@ -169,6 +169,8 @@ def support_torch_compile(
     - if it is `IntermediateTensors`, all the tensors in the intermediate
         tensors will be marked as dynamic.
     - if it is a tuple of tensors, all of them will be marked as dynamic.
+    - if it is `**kwargs`, its tensors (or tuples of them) which have all of the
+        dynamic dimensions will be marked as dynamic, and the rest ignored.
     - otherwise, it will raise an error.
 
     NOTE: if an argument is `None`, it should always be passed as `None` during
@@ -479,6 +481,14 @@ def _support_torch_compile(
             if arg is not None:
                 if isinstance(arg, IntermediateTensors):
                     tensors = tuple(arg.tensors.values())
+                elif isinstance(arg, dict):  # `**kwargs`
+                    tensors = tuple(
+                        t
+                        for v in arg.values()
+                        for t in (v if isinstance(v, tuple) else (v,))
+                        if isinstance(t, torch.Tensor)
+                        and all(-t.ndim <= d < t.ndim for d in dim_to_shape_id)
+                    )
                 else:
                     tensors = arg if isinstance(arg, tuple) else (arg,)
                 if not all(isinstance(tensor, torch.Tensor) for tensor in tensors):

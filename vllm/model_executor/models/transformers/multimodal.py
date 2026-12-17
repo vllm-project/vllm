@@ -1472,7 +1472,9 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                     dynamic_arg_dims = infer_dynamic_arg_dims(encoder_cls)
                 else:
                     # The sequence is dim -2 whether or not there is a batch dimension
-                    dynamic_arg_dims = infer_dynamic_arg_dims(block_cls, dim=-2)
+                    dynamic_arg_dims = infer_dynamic_arg_dims(
+                        block_cls, dim=-2, var_keyword=True
+                    )
                     dynamic_arg_dims["cu_seqlens"] = 0
                 self._decorate_cls_for_torch_compile(
                     cls=block_cls or encoder_cls,
