@@ -54,6 +54,7 @@ Example out-of-tree tier configuration:
 
 import threading
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from typing_extensions import override
@@ -66,6 +67,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingMetricMetadata,
+    OffloadingParent,
     StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
@@ -149,8 +151,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         )
         metrics[TieringOffloadingMetrics.LOOKUP_SYNC_TIME] = OffloadingCounterMetadata(
             documentation=(
-                "Total blocking time spent in tier lookup calls, whatever their "
-                "result, in seconds, labeled by tier."
+                "Total blocking time spent in tier lookup calls, whatever "
+                "their result, in seconds, labeled by tier."
             ),
             labelnames=(TIER_LABEL,),
         )
@@ -335,7 +337,15 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         )
 
         for tier_config, tier_cls in cls._get_secondary_tiers(extra_config):
-            metrics.update(tier_cls.build_metric_definitions(tier_config))
+            for name, metric in tier_cls.build_metric_definitions(tier_config).items():
+                if TIER_LABEL in metric.labelnames:
+                    raise ValueError(
+                        f"{tier_cls.__name__} must not declare the reserved label "
+                        f"{TIER_LABEL!r}"
+                    )
+                metrics[name] = replace(
+                    metric, labelnames=(TIER_LABEL, *metric.labelnames)
+                )
 
         metrics[TieringOffloadingMetrics.BACKPRESSURE_STORE_LATENCY_EMA] = (
             OffloadingGaugeMetadata(
@@ -434,7 +444,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         self._engine_id = config.engine_id
 
     @override
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(
+        self, offloading_parent: OffloadingParent | None
+    ) -> OffloadingManager:
         """Get the TieringOffloadingManager.
 
         Creates a TieringOffloadingManager with:
@@ -500,6 +512,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
+                    offloading_parent=offloading_parent,
                 )
                 self._manager = tiering_manager
             except Exception:

@@ -28,7 +28,7 @@ from vllm.logger import init_logger
 from .eplb_communicator import EplbCommunicator
 from .eplb_utils import device_stream
 from .migration_scheduler import MigrationFlow, schedule_migration_batches_for_layers
-from .policy import AbstractEplbPolicy, EplbStats
+from .policy import AbstractEplbPolicy, EplbStats, PhasedEplbStats
 from .rebalance_execute import TransferMetadata, transfer_layer
 
 if TYPE_CHECKING:
@@ -391,6 +391,10 @@ def _plan(
         eplb_stats.global_expert_load_window = (
             eplb_stats.global_expert_load_window.cpu()
         )
+        if isinstance(eplb_stats, PhasedEplbStats):
+            eplb_stats.prefill_expert_load_window = (
+                eplb_stats.prefill_expert_load_window.cpu()
+            )
     new_physical_to_logical_map = policy.rebalance_experts(
         eplb_stats, physical_to_logical_map_cpu
     )
