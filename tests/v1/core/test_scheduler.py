@@ -78,6 +78,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     MambaManager,
+    RSWAManager,
     SlidingWindowManager,
 )
 from vllm.v1.engine import CheckpointState, FinishReason
@@ -11444,3 +11445,154 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+@pytest.mark.parametrize(
+    ("async_scheduling", "enable_prefix_caching", "queued_continuation"),
+    [
+        (False, False, False),
+        (False, True, False),
+        (False, True, True),
+        (True, False, False),
+        (True, True, False),
+    ],
+)
+def test_rswa_resumable_evicted_gap_resets_before_turn2(
+    async_scheduling: bool,
+    enable_prefix_caching: bool,
+    queued_continuation: bool,
+):
+    """When Turn 1 of a resumable R-SWA session evicts gap blocks to null_block,
+    Turn 2 extends num_prompt_tokens (rswa_prefix_lens) across Turn 1's output.
+    The scheduler must reset the request so Turn 2 either revives cached blocks
+    or recomputes the evicted gap cleanly instead of exposing null_block inside
+    the Turn-2 reference prefix.
+    """
+    init_none_hash(sha256)
+    block_size = 16
+    rswa_window = 16
+    rswa_layer = RSWAManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
+        rswa_window=rswa_window,
+    )
+    scheduler = create_scheduler(
+        async_scheduling=async_scheduling,
+        enable_prefix_caching=enable_prefix_caching,
+        max_num_batched_tokens=64,
+        block_size=block_size,
+        num_blocks=64,
+        kv_cache_layer_config=rswa_layer,
+    )
+    block_hasher = get_request_block_hasher(block_size, sha256)
+    req = Request(
+        request_id="r1",
+        prompt_token_ids=list(range(1, 17)),
+        sampling_params=SamplingParams(max_tokens=35, ignore_eos=True),
+        pooling_params=None,
+        block_hasher=block_hasher,
+        resumable=True,
+    )
+    scheduler.add_request(req)
+
+    # Decode Turn 1 past prompt_len(16) + rswa_window(16) + block_size(16) = 48
+    # so gap block 1 (tokens 16..31) is evicted to null_block.
+    evicted_seen = False
+    for step in range(45):
+        so = scheduler.schedule()
+        if not so.num_scheduled_tokens:
+            break
+        blks = scheduler.kv_cache_manager.get_block_ids("r1")[0]
+        if len(blks) > 1 and blks[1] == 0:
+            evicted_seen = True
+            if queued_continuation and not req.streaming_queue:
+                scheduler.add_request(
+                    Request(
+                        request_id="r1",
+                        prompt_token_ids=list(range(500, 510)),
+                        sampling_params=SamplingParams(max_tokens=2, ignore_eos=True),
+                        pooling_params=None,
+                        block_hasher=block_hasher,
+                        resumable=True,
+                    )
+                )
+        scheduler.update_from_output(
+            so, ModelRunnerOutput(req_ids=["r1"], sampled_token_ids=[[100 + step]])
+        )
+        if req.status != RequestStatus.RUNNING:
+            break
+
+    assert evicted_seen
+    assert req.num_computed_tokens == 0
+    assert "r1" in scheduler.reset_preempted_req_ids
+    assert scheduler.kv_cache_manager.get_block_ids("r1") == ([],)
+
+    if not queued_continuation:
+        assert req.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        scheduler.add_request(
+            Request(
+                request_id="r1",
+                prompt_token_ids=list(range(500, 510)),
+                sampling_params=SamplingParams(max_tokens=2, ignore_eos=True),
+                pooling_params=None,
+                block_hasher=block_hasher,
+                resumable=True,
+            )
+        )
+    else:
+        assert req.status == RequestStatus.WAITING
+
+    so_t2 = scheduler.schedule()
+    [nrd] = so_t2.scheduled_new_reqs
+    assert nrd.prompt_len == req.num_prompt_tokens == 60
+    assert 0 not in nrd.block_ids[0]
+    if enable_prefix_caching:
+        # Cached full blocks (including the freed gap block if still in pool)
+        # are restored cleanly with real block IDs.
+        assert nrd.num_computed_tokens == 48
+    else:
+        assert nrd.num_computed_tokens == 0
+
+
+def test_rswa_resumable_without_evicted_gap_preserves_resident_blocks():
+    """If Turn 1 of a resumable R-SWA session did not evict any gap blocks,
+    resident blocks are preserved across the turn boundary without recompute.
+    """
+    init_none_hash(sha256)
+    block_size = 16
+    rswa_layer = RSWAManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
+        rswa_window=32,
+    )
+    scheduler = create_scheduler(
+        async_scheduling=False,
+        enable_prefix_caching=True,
+        max_num_batched_tokens=64,
+        block_size=block_size,
+        num_blocks=64,
+        kv_cache_layer_config=rswa_layer,
+    )
+    block_hasher = get_request_block_hasher(block_size, sha256)
+    req = Request(
+        request_id="r1",
+        prompt_token_ids=list(range(1, 17)),
+        sampling_params=SamplingParams(max_tokens=4, ignore_eos=True),
+        pooling_params=None,
+        block_hasher=block_hasher,
+        resumable=True,
+    )
+    scheduler.add_request(req)
+    for step in range(4):
+        so = scheduler.schedule()
+        scheduler.update_from_output(
+            so, ModelRunnerOutput(req_ids=["r1"], sampled_token_ids=[[100 + step]])
+        )
+
+    assert req.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert req.num_computed_tokens == 19
+    assert "r1" not in scheduler.reset_preempted_req_ids
+    blks = scheduler.kv_cache_manager.get_block_ids("r1")[0]
+    assert blks and 0 not in blks

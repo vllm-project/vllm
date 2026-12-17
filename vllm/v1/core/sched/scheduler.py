@@ -3312,13 +3312,33 @@ class Scheduler(SchedulerInterface):
         request.num_output_placeholders = 0
         request.num_output_placeholder_steps = 0
 
+        # R-SWA gap eviction replaces blocks between Turn 1's prompt tail and
+        # the decode window with null_block. On Turn 2, _update_request_as_session
+        # extends num_prompt_tokens (and thus rswa_prefix_lens) across Turn 1's
+        # output, making those evicted gap blocks visible again. Reset the
+        # request so Turn 2 recomputes any evicted gap cleanly (still reusing
+        # cached prefix blocks) rather than attending to null_block KV.
+        has_evicted_prefix = self.kv_cache_manager.has_evicted_prefix_blocks(
+            request.request_id, safe_frontier
+        )
+
         while request.streaming_queue:
             update = request.streaming_queue.popleft()
             if update is None:
                 # Streaming request finished.
                 return True
             if self._update_request_as_session(request, update):
+                if has_evicted_prefix:
+                    request.num_computed_tokens = 0
+                    self._free_request_blocks(request)
+                    self.reset_preempted_req_ids.add(request.request_id)
+                    self._refresh_queued_workload(request)
                 return False
+
+        if has_evicted_prefix:
+            request.num_computed_tokens = 0
+            self._free_request_blocks(request)
+            self.reset_preempted_req_ids.add(request.request_id)
 
         request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
         self.num_waiting_for_streaming_input += 1
