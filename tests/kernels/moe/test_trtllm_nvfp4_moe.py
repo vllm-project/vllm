@@ -341,16 +341,16 @@ def test_trtllm_fp4_moe_no_graph(
             assert len(seen) == 1 and torch.equal(seen.pop().long(), topk_ids.long())
 
             if not per_token_activation:
-                # Ergo's MiniMax2 routing; the bias changes every token's
-                # selection and leaves a clear top-k margin.
+                # Ergo's MiniMax2 routing. Each token favors a 16-expert window
+                # whose even experts lead on logits; the bias on odd experts
+                # flips the winners to the window's 8 odd experts.
                 j = torch.arange(e, device=a.device)
-                t = torch.arange(m, device=a.device)[:, None]
-                logits = ((j * 37 + t * 11) % e).float() / 32 - 2
-                bias = (j % 4).float() * 0.1
-                scores = logits.sigmoid() + bias
-                top = scores.topk(topk + 1).values
-                assert (top[:, -2] - top[:, -1]).min() > 1e-3
-                expected = scores.topk(topk).indices.sort().values
+                start = torch.arange(m, device=a.device)[:, None] * 16 % e
+                window = (j >= start) & (j < start + 16)
+                odd = j % 2 == 1
+                logits = torch.where(window, 3.0 - odd.float(), -2.0)
+                bias = odd.float()
+                expected = start + 1 + 2 * torch.arange(topk, device=a.device)
                 mono = TrtLlmNvFp4ExpertsMonolithic(
                     replace(moe_config, routing_method=RoutingMethodType.MiniMax2),
                     quant_config,
