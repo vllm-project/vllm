@@ -78,11 +78,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def fused_ep_shared_mxfp8_enabled(vllm_config: VllmConfig) -> bool:
-    """Whether replicated prefill shared-expert weights prefer MXFP8."""
-    return vllm_config.kernel_config.amd_kernels.ergo_fused_ep_shared_mxfp8
-
-
 def non_expert_linear_quant_config(
     quant_config: QuantizationConfig | None,
 ) -> QuantizationConfig | None:
@@ -433,7 +428,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self.replicated_shared: ReplicatedSharedExpert | None = None
         self.akr_shared_weights = ffn_packed_weights() and ROUTES.on("shared_ffn")
         self.plan = plan
-        self.use_fused_ep_shared_mxfp8 = fused_ep_shared_mxfp8_enabled(vllm_config)
+        self.use_fused_ep_shared_mxfp8 = (
+            vllm_config.kernel_config.amd_kernels.ergo_fused_ep_shared_mxfp8
+        )
         self.overlap_shared = False
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -516,17 +513,22 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             )
         if not run_fused_ep:
             return
-        if reason is None and isinstance(experts, ErgoAiterMxfp4Experts):
+        if reason is None:
             self.akr_fused_ep = AkrFusedEp.prepare(self, experts)
-        if self.akr_fused_ep is None:
-            self.plan.decline_fused_ep(reason or "the fused-EP kernel did not prepare")
-            return
-        self.replicated_shared = ReplicatedSharedExpert.prepare(
-            self.shared_up_proj,
-            self.shared_down_proj,
-            self.shared_act_fn,
-            prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
-        )
+            if self.akr_fused_ep is None:
+                reason = "the fused-EP kernel did not prepare"
+        if reason is None:
+            self.replicated_shared = ReplicatedSharedExpert.prepare(
+                self.shared_up_proj,
+                self.shared_down_proj,
+                self.shared_act_fn,
+                prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
+            )
+            if self.replicated_shared is None:
+                reason = "no replicated copy of the shared expert's weights"
+        if reason is not None:
+            self.release_fused_ep()
+            self.plan.decline_fused_ep(reason)
 
     def release_fused_ep(self) -> None:
         self.akr_fused_ep = self.replicated_shared = None
@@ -642,11 +644,10 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         return routed, shared
 
     def _forward_fused_ep(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fused-EP MoE on this rank's `sp_shard` rows: no TP collective for
-        the routed experts, and none for the shared expert when it is
-        replicated. Padding rows are routed like any row; their outputs are
-        dropped with the stream's padding."""
-        assert self.akr_fused_ep is not None
+        """Fused-EP MoE with the replicated shared expert on this rank's
+        `sp_shard` rows: no TP collective. Padding rows are routed like any
+        row; their outputs are dropped with the stream's padding."""
+        assert self.akr_fused_ep is not None and self.replicated_shared is not None
         x = x.contiguous()
         router_logits, _ = self.gate(x)
         topk_weights, topk_ids = self.experts.router.select_experts(
@@ -655,11 +656,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             topk_indices_dtype=torch.int32,
         )
         routed = self.akr_fused_ep(x, topk_weights, topk_ids, self.eps)
-        if self.replicated_shared is not None:
-            shared = self.replicated_shared(x, self.shared_act_fn)
-        else:
-            shared = sp_reduce_scatter(self._shared_partial(sp_all_gather(x)))
-        return routed, shared
+        return routed, self.replicated_shared(x, self.shared_act_fn)
 
     def forward(
         self,
