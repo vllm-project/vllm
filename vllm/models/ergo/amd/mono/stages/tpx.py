@@ -18,12 +18,12 @@ r H/TP .. (its hidden columns), both whole along K:
             group b // P (the reduce sums the TP groups' partials)
 
 The per-pick norm needs only the partial sums of squares across ranks. The
-shared expert takes the same split: its down projection is this rank's H/TP
-rows whole along the shared intermediate (every rank's HS columns, pushed to
-every rank's HSX by the shared up). CTA b computes its row-group pair over K
-chunk b // P (rank b // P's HS) -> fp32 partials (SPART2); slot group 0 sums
-the chunks, pushes each row's partial sum of squares as pick S TOPK + t, and
-adds the normed shared row to its AR3 partial."""
+shared down projection holds this rank's H/TP rows whole along the shared
+intermediate (every rank's HS columns, pushed to every rank's HSX by the
+shared up): CTA b computes its row-group pair over K chunk b // P (rank
+b // P's HS) -> bf16 partials -> AR2 slot b // P, the K chunk the partial
+covers, so AR2 sums the same partials in the same order as with W_down split
+along K; the boundary norms the shared row."""
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -38,7 +38,6 @@ from vllm.models.ergo.amd.mono.ops import (
     CM_NT,
     CM_SYS,
     bf2_f32,
-    bf16_pair,
     bf16_round,
     hw_rsq,
     mfma_bf16,
@@ -351,12 +350,11 @@ def run_down(c, nu, w0, fin):
 
 @traced
 def stage_enorm(c):
-    """Pick p < S (TOPK + 1) on CTA BLOCKS - 1 - p (one of the last slot
-    groups, which finish down first; picks S TOPK + t are the shared rows): its
-    256 partials -> its rstd -> RSTD p."""
+    """Pick p < S TOPK on CTA BLOCKS - 1 - p (one of the last slot groups,
+    which finish down first): its 256 partials -> its rstd -> RSTD p."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     p = BLOCKS - 1 - c["bid"]
-    if p < s * (TOPK + 1):
+    if p < s * TOPK:
         v = fx.Float32(0.0)
         if tid < BLOCKS:
             v = c["poll"]([(c["ssqe"], p * BLOCKS + tid, 1)])[0][0].bitcast(fx.Float32)
@@ -376,9 +374,8 @@ def stage_enorm(c):
 
 @traced
 def stage_combine(c):
-    """The CTA's rows of its slot group's picks (slot group 0: plus the normed
-    shared row, `stage_shared_reduce`) -> AR3 partial (src = the slot
-    group)."""
+    """The CTA's rows of its slot group's picks -> AR3 partial (src = the
+    slot group)."""
     s, tid, bid, rt, sp, tp = (
         c["S"],
         c["tid"],
@@ -419,18 +416,7 @@ def stage_combine(c):
                 for d in range(2)
             ]
         )
-    ss = [
-        fx.Float32(
-            bo.buffer_load(
-                rsrc(a["shared_scale"], H * 4),
-                (act & (sg == 0)).select(col0 + 2 * rp + d, fx.Int32(0x1FFFFFFF)),
-                vec_width=1,
-                dtype=T.f32,
-            )
-        )
-        for d in range(2)
-    ]
-    if tid < s * (TOPK + 1):
+    if tid < s * TOPK:
         r = c["poll"]([(c["rstd"], tid, 1)])[0][0]
         fx.ptr_store(r.bitcast(fx.Float32), c["rstd_lds"] + tid)
     gpu.barrier()
@@ -449,11 +435,6 @@ def stage_combine(c):
                 ys = bf2_f32(yw)
                 for d in range_constexpr(2):
                     acc[d] = acc[d] + bf16_round(ys[d] * r * scs[k][d]) * wt
-        if sg == 0:
-            r = fx.ptr_load(c["rstd_lds"] + (s * TOPK + t))
-            sh = bf2_f32(fx.ptr_load(c["shv_lds"] + tc))
-            for d in range_constexpr(2):
-                acc[d] = acc[d] + bf16_round(sh[d] * r * ss[d])
         v0, v1 = bf16_round(acc[0]), bf16_round(acc[1])
         AR.push(c, "ar3", t, col0 + 2 * rp, [v0, v1], src=sg)
     gpu.barrier()
@@ -475,8 +456,8 @@ def shared_down_loads(c):
 @traced
 def stage_shared_down(c, dops):
     """CTA b's two output row groups over K chunk b // P: rank b // P's HS
-    columns of HSX (re-loaded until written) x the weights `dops` -> fp32
-    partials -> SPART2 (chunk, token, column of this rank's H / TP)."""
+    columns of HSX (re-loaded until written) x the weights `dops` -> bf16
+    partials -> every rank's AR2 at slot b // P."""
     s, tid, lane, wave, red, si, tp = (
         c["S"],
         c["tid"],
@@ -532,61 +513,12 @@ def stage_shared_down(c, dops):
     fx.ptr_store(accs[1], red + (red_stride + (wave * 64 + lane) * 4))
     gpu.barrier()
     half_thr = s * (ROWS // 2)
-    hs_ = hslice(tp)
     if tid < 2 * half_thr:
         j = tid // half_thr
         rem = tid % half_thr
         tt, rp = rem // (ROWS // 2), rem % (ROWS // 2)
         rptr = red + j * red_stride
-        col = (2 * rp0 + j) * ROWS + 2 * rp
-        for d in range_constexpr(2):
-            c["put"](
-                c["spart2"],
-                (kc * s + tt) * hs_ + col + d,
-                row_sum(rptr, 2 * rp + d, tt),
-            )
-    gpu.barrier()
-
-
-@traced
-def stage_shared_reduce(c):
-    """CTA b < P (slot group 0), its row-group pair's columns of this rank's
-    shared output: the TP chunks' partials summed in chunk order, rounded once
-    -> SHV (combine's thread mapping); each token's sum of squares over them
-    -> every rank's SSQE as pick S TOPK + t at (rank, pair)."""
-    s, tid, red, tp = c["S"], c["tid"], c["red"], c["tp"]
-    np_ = pairs(tp)
-    rp0 = c["bid"]
-    hs_ = hslice(tp)
-    half_thr = (ROWS // 2) * s
-    act = tid < 2 * half_thr
-    tc = fx.min(tid, 2 * half_thr - 1)
-    part = tc // half_thr
-    rem = tc % half_thr
-    t, rp = rem // (ROWS // 2), rem % (ROWS // 2)
-    col = (2 * rp0 + part) * ROWS + 2 * rp
-    got = c["poll"](
-        [
-            (c["spart2"], (k * s + t) * hs_ + col + d, 1)
-            for k in range(tp)
-            for d in range(2)
-        ]
-    )
-    acc = [fx.Float32(0.0), fx.Float32(0.0)]
-    for k in range_constexpr(tp):
-        for d in range_constexpr(2):
-            acc[d] = acc[d] + got[2 * k + d][0].bitcast(fx.Float32)
-    v0, v1 = bf16_round(acc[0]), bf16_round(acc[1])
-    fx.ptr_store(bf16_pair(v0, v1).bitcast(fx.Int32), c["shv_lds"] + tc)
-    fx.ptr_store(act.select(v0 * v0 + v1 * v1, fx.Float32(0.0)), red + tid)
-    gpu.barrier()
-    if tid < s:
-        tot = fx.Float32(0.0)
-        for q in range_constexpr(2):
-            for r in range_constexpr(ROWS // 2):
-                tot = tot + fx.ptr_load(red + (q * half_thr + tid * (ROWS // 2) + r))
-        tssqe = _treg(c, "tssqe")
-        part_id = c["rank"] * np_ + rp0
-        for p in range_constexpr(tp):
-            c["put"](tssqe[p], (s * TOPK + tid) * BLOCKS + part_id, tot)
+        col = c["rank"] * hslice(tp) + (2 * rp0 + j) * ROWS + 2 * rp
+        vs = [bf16_round(row_sum(rptr, 2 * rp + d, tt)) for d in range(2)]
+        AR.push(c, "ar2", tt, col, vs, src=kc)
     gpu.barrier()

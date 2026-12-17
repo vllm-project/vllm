@@ -235,7 +235,6 @@ class _Rank:
 
         self.L, self.tp, self.rank, self.device = L, tp, rank, device
         self.h, self.local = L.HIDDEN, L.local(tp)
-        self.w_sd_rows: torch.Tensor | None = None
         self.qh, self.kvh = L.qh(tp), L.kvh(tp)
 
     def randn(self, seed, shape, scale=1.0, dtype=torch.float32):
@@ -330,15 +329,13 @@ class _Rank:
             torch.distributed.all_to_all(recv, send)
             return torch.cat(recv, dim=1)
 
-        # the values the reference multiplies (MXFP8: dequantized; its 32-wide
-        # blocks lie within one rank's columns, so they match EP's), and the
-        # weight as the layer packs it
-        self.w_sd_rows = rows_of(self.w_sd)
-        w_sd = self.w_sd_rows
+        # the weight as the layer packs it (MXFP8: its 32-wide blocks lie
+        # within one rank's columns, so its values match EP's)
+        w_sd = rows_of(self.w_sd_bf16)
         if self.mxfp8[1]:
             from vllm.models.ergo.amd.mono.stages.shared import pack_mxfp8
 
-            w_sd = pack_mxfp8(rows_of(self.w_sd_bf16))
+            w_sd = pack_mxfp8(w_sd)
         return {
             "w_sd": w_sd,
             "w13": shuffle_weight_a16w4(w1, 16, False).contiguous(),
@@ -351,12 +348,6 @@ class _Rank:
             ).contiguous(),
             "enorm": torch.cat(enorm),
         }
-
-    def gather_last(self, t: torch.Tensor) -> torch.Tensor:
-        """Every rank's `t` side by side along the last dim, in rank order."""
-        parts = [torch.empty_like(t) for _ in range(self.tp)]
-        torch.distributed.all_gather(parts, t.contiguous())
-        return torch.cat(parts, dim=-1)
 
     def gather_sum(self, part: torch.Tensor) -> torch.Tensor:
         """Every rank's `part` as the bf16 partial it pushes, summed over the
@@ -403,12 +394,7 @@ class _Rank:
         weights = weights / weights.sum(-1, keepdim=True) * L.ROUTED_SCALE
         up = bf16_rne(xb @ self.w_su.to(F64).t())
         hs = bf16_rne(torch.relu(up).square())
-        if self.w_sd_rows is None:
-            shared = self.gather_sum(hs @ self.w_sd.to(F64).t())
-        else:
-            # whole along K on this rank's rows, rounded once
-            hs = self.gather_last(hs)
-            shared = self.gather_last(bf16_rne(hs @ self.w_sd_rows.to(F64).t()))
+        shared = self.gather_sum(hs @ self.w_sd.to(F64).t())
         shared = bf16_rne(shared * _rstd(shared) * w["shared_scale"])
         routed = self.gather_sum(self.routed_part(_mxfp8_values(xb), ids, weights))
         branch = bf16_rne(routed + shared)
