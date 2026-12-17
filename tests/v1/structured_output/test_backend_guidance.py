@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+import threading
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import pytest
 from transformers import AutoTokenizer
@@ -14,9 +15,10 @@ from vllm.config.speculative import SpeculativeConfig
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.tokenizers import get_tokenizer
 from vllm.v1.request import Request
-from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.structured_output import StructuredOutputManager, backend_guidance
 from vllm.v1.structured_output.backend_guidance import (
     GuidanceBackend,
+    GuidanceGrammar,
     process_for_additional_properties,
 )
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
@@ -361,3 +363,69 @@ def test_disable_additional_properties_accepts_literal_with_properties_key(
 
     assert grammar.validate_tokens(valid_tokens) == valid_tokens
     assert grammar.validate_tokens(rewritten_tokens) != rewritten_tokens
+
+
+def test_compile_grammar_thread_safe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Concurrent compile_grammar calls must not clobber each other's grammar."""
+    backend = object.__new__(GuidanceBackend)
+    backend.disable_any_whitespace = False
+    backend.disable_additional_properties = False
+    backend.ll_tokenizer = object()
+    backend.vocab_size = 16
+
+    a_ready = threading.Event()
+    b_done = threading.Event()
+    thread_state = threading.local()
+
+    def fake_serialize(
+        request_type: StructuredOutputOptions,
+        grammar_spec: str,
+        disable_any_whitespace: bool,
+        disable_additional_properties: bool,
+    ) -> str:
+        thread_state.spec = grammar_spec
+        if grammar_spec == "spec_b":
+            assert a_ready.wait(timeout=5)
+        return f"serialized:{grammar_spec}"
+
+    class FakeLLMatcher:
+        def __init__(
+            self,
+            ll_tokenizer: object,
+            serialized_grammar: str,
+            log_level: int = 1,
+        ) -> None:
+            self.serialized_grammar = serialized_grammar
+
+        def get_error(self) -> str:
+            return ""
+
+    class FakeLLGuidance:
+        @property
+        def LLMatcher(self):
+            # Interleave Thread B between Thread A's serialization and matcher creation.
+            if getattr(thread_state, "spec", None) == "spec_a":
+                a_ready.set()
+                assert b_done.wait(timeout=5)
+            elif getattr(thread_state, "spec", None) == "spec_b":
+                b_done.set()
+            return FakeLLMatcher
+
+    monkeypatch.setattr(backend_guidance, "serialize_guidance_grammar", fake_serialize)
+    monkeypatch.setattr(backend_guidance, "llguidance", FakeLLGuidance())
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future_a = pool.submit(
+            backend.compile_grammar, StructuredOutputOptions.JSON, "spec_a"
+        )
+        future_b = pool.submit(
+            backend.compile_grammar, StructuredOutputOptions.JSON, "spec_b"
+        )
+        grammar_a = future_a.result()
+        grammar_b = future_b.result()
+
+    assert isinstance(grammar_a, GuidanceGrammar)
+    assert isinstance(grammar_b, GuidanceGrammar)
+    assert grammar_a.ll_matcher.serialized_grammar == "serialized:spec_a"
+    assert grammar_b.ll_matcher.serialized_grammar == "serialized:spec_b"
+    assert not hasattr(backend, "serialized_grammar")
