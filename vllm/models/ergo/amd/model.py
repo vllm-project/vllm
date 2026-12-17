@@ -119,9 +119,10 @@ class ErgoShardingPlan:
     features serve them.
 
     A step shards when a feature serves it (fused-EP MoE from `fused_ep_min`
-    tokens) or, when none does, from `sp_alone_min` tokens: above the rows the
-    fused all-reduce boundaries serve. A set `VLLM_RESIDUAL_SP_MIN_TOKENS`
-    replaces `sp_alone_min` and floors the feature minimums; 0 never shards.
+    tokens) or, when none does, from `sp_alone_min` tokens: 1024, and above the
+    rows the fused all-reduce boundaries serve. A set
+    `VLLM_RESIDUAL_SP_MIN_TOKENS` replaces `sp_alone_min` and floors the
+    feature minimums; 0 never shards.
     """
 
     def __init__(self, vllm_config: VllmConfig) -> None:

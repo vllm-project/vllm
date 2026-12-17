@@ -596,6 +596,9 @@ steps:
       - vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
       - tests/models/ergo/test_amd_markov_fp32.py
       - tests/models/ergo/test_amd_moe.py
+      - tests/models/ergo/amd/mono_reference.py
+      - vllm/config/kernel.py
+      - vllm/models/common/ops/sequence_parallel.py
       commands:
       - export NCCL_CUMEM_HOST_ENABLE=0
       # TODO(akaratza): drop NCCL_RAS_ENABLE once RCCL's RAS thread no longer
