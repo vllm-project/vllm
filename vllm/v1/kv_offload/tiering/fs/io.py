@@ -34,37 +34,49 @@ _MAX_IO_RETRIES = 10
 # path errors rather than corrupt on-disk block data. Keep in sync with
 # should_delete() in csrc/fs_io.cpp.
 _NON_DELETABLE_ERRNOS = frozenset(
-    {
+    err
+    for err in (
         errno.EACCES,
         errno.EAGAIN,
         errno.EBADF,
         errno.EBUSY,
+        errno.ECONNABORTED,
+        errno.ECONNREFUSED,
         errno.ECONNRESET,
         errno.EFAULT,
+        getattr(errno, "EHOSTDOWN", None),
         errno.EHOSTUNREACH,
         errno.EINTR,
         errno.EINVAL,
         errno.EISDIR,
+        getattr(errno, "EKEYEXPIRED", None),
         errno.ELOOP,
         errno.EMFILE,
         errno.ENAMETOOLONG,
+        errno.ENETDOWN,
         errno.ENETUNREACH,
         errno.ENFILE,
+        errno.ENOBUFS,
+        errno.ENODEV,
         errno.ENOENT,
+        errno.ENOLCK,
         errno.ENOMEM,
         errno.ENOTCONN,
         errno.ENOTDIR,
+        errno.ENXIO,
+        errno.EOPNOTSUPP,
         errno.EPERM,
         errno.EROFS,
         errno.ESTALE,
         errno.ETIMEDOUT,
-        getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
-    }
+        getattr(errno, "EWOULDBLOCK", None),
+    )
+    if err is not None
 )
 
 
 def should_delete(err: int | None) -> bool:
-    """Return whether a failed load with *err* should delete the block file.
+    """Return whether a failed read with *err* should delete the block file.
 
     Deletion is the default (for example EIO from checksum-validating
     filesystems or premature EOF with no errno); only known transient,
@@ -179,6 +191,8 @@ def _store_block(
                 try:
                     written = os.write(fd, remaining)
                 except OSError as exc:
+                    # PEP 475 retries EINTR inside os.write; kept for symmetry
+                    # with csrc/fs_io.cpp and monkeypatched tests.
                     if should_retry(exc.errno, retries):
                         retries += 1
                         continue
@@ -222,18 +236,19 @@ def _load_block(
 ) -> None:
     """Read one KV block from disk.
 
-    Deletes the file on failed load by default (e.g. premature EOF or EIO from
-    checksum-validating filesystems), escaping errnos for which
-    `should_delete` returns False.
+    Open failures return the errno without unlinking. Read failures delete the
+    file by default (e.g. premature EOF or EIO from checksum-validating
+    filesystems), escaping errnos for which `should_delete` returns False.
     """
-    fd: int | None = None
     view_slice = view.cast("B")[offset : offset + block_size]
     o_direct = O_DIRECT if use_o_direct else 0
     delete_file = False
 
+    # Open failures reflect host, mount, or path state rather than corrupt
+    # block contents, so return the errno without unlinking.
+    fd = os.open(source_path, os.O_RDONLY | o_direct)
     try:
         try:
-            fd = os.open(source_path, os.O_RDONLY | o_direct)
             remaining = view_slice
             total_read = 0
             retries = 0
@@ -241,6 +256,8 @@ def _load_block(
                 try:
                     bytes_read = os.readv(fd, [remaining])
                 except OSError as exc:
+                    # PEP 475 retries EINTR inside os.readv; kept for symmetry
+                    # with csrc/fs_io.cpp and monkeypatched tests.
                     if should_retry(exc.errno, retries):
                         retries += 1
                         continue
@@ -258,8 +275,7 @@ def _load_block(
                 delete_file = True
             raise
     finally:
-        if fd is not None:
-            os.close(fd)
+        os.close(fd)
         if delete_file:
             # A failure to remove must not mask the load error above.
             try:

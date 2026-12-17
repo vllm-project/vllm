@@ -45,10 +45,10 @@ constexpr int kShortWrite = -2;
 // per block. Keep in sync with _MAX_IO_RETRIES in fs/io.py.
 constexpr int kMaxIoRetries = 10;
 
-// Delete on failed load by default (e.g. EIO from checksum-validating
+// Delete on failed read by default (e.g. EIO from checksum-validating
 // filesystems or premature EOF); escape errnos that indicate transient host,
 // network, access, alignment/config, or path errors rather than corrupt
-// on-disk block data. Keep in sync with should_delete() in fs/io.py.
+// on-disk block data. Keep in sync with _NON_DELETABLE_ERRNOS in fs/io.py.
 inline bool should_delete(int err) {
   switch (err) {
     case EACCES:
@@ -58,21 +58,35 @@ inline bool should_delete(int err) {
 #endif
     case EBADF:
     case EBUSY:
+    case ECONNABORTED:
+    case ECONNREFUSED:
     case ECONNRESET:
     case EFAULT:
+#if defined(EHOSTDOWN)
+    case EHOSTDOWN:
+#endif
     case EHOSTUNREACH:
     case EINTR:
     case EINVAL:
     case EISDIR:
+#if defined(EKEYEXPIRED)
+    case EKEYEXPIRED:
+#endif
     case ELOOP:
     case EMFILE:
     case ENAMETOOLONG:
+    case ENETDOWN:
     case ENETUNREACH:
     case ENFILE:
+    case ENOBUFS:
+    case ENODEV:
     case ENOENT:
+    case ENOLCK:
     case ENOMEM:
     case ENOTCONN:
     case ENOTDIR:
+    case ENXIO:
+    case EOPNOTSUPP:
     case EPERM:
     case EROFS:
     case ESTALE:
@@ -155,21 +169,18 @@ inline int _store_block(const char* tmp_path, const char* dest_path,
 }
 
 // Core single-block load: dst/size are raw pointer + byte count. Returns 0
-// on success, or the errno of the failing step on failure. Deletes the source
-// file on failed load by default (e.g. premature EOF or EIO from
-// checksum-validating filesystems), escaping errnos for which should_delete()
-// returns false. A close failure after a full read is harmless and does not
-// fail the load.
+// on success, or the errno of the failing step on failure. Open failures
+// reflect host, mount, or path state and return the errno without unlinking.
+// Read failures delete the source file by default (e.g. premature EOF or EIO
+// from checksum-validating filesystems), escaping errnos for which
+// should_delete() returns false. A close failure after a full read is harmless
+// and does not fail the load.
 inline int _load_block(const char* source_path, char* dst, size_t size,
                        bool use_o_direct) {
   const int o_direct_flag = use_o_direct ? kODirectFlag : 0;
   const int fd = open(source_path, O_RDONLY | o_direct_flag, 0);
   if (fd < 0) {
-    const int err = errno;
-    if (should_delete(err)) {
-      unlink(source_path);
-    }
-    return err;
+    return errno;
   }
 
   size_t total_read = 0;
@@ -443,7 +454,23 @@ static PyObject* batch_load_block(PyObject* /*self*/, PyObject* args) {
   Py_RETURN_NONE;
 }
 
+static PyObject* py_should_delete(PyObject* /*self*/, PyObject* args) {
+  int err = 0;
+  if (!PyArg_ParseTuple(args, "i", &err)) {
+    return nullptr;
+  }
+  if (should_delete(err)) {
+    Py_RETURN_TRUE;
+  }
+  Py_RETURN_FALSE;
+}
+
 static PyMethodDef fs_io_C_methods[] = {
+    {"should_delete", py_should_delete, METH_VARARGS,
+     "should_delete(err: int) -> bool\n"
+     "\n"
+     "Return whether a failed read with errno err should delete the block "
+     "file."},
     {"batch_lookup", batch_lookup, METH_VARARGS,
      "batch_lookup(paths: list[str]) -> list[bool]\n"
      "\n"

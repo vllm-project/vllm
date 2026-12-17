@@ -10,6 +10,7 @@ data integrity throughout the process.
 import errno
 import mmap
 import os
+import re
 import signal
 import threading
 import time
@@ -858,39 +859,93 @@ def test_load_truncated_file_unlinks_on_eof(tmp_path, monkeypatch, use_c_ext):
 
 def test_should_delete_defaults_true_and_escapes_transient_errnos():
     """should_delete defaults to True (e.g. EIO, unknown errnos, None) and
-    escapes transient/resource/access/path errnos."""
+    escapes transient/resource/network/access/path errnos."""
     import vllm.v1.kv_offload.tiering.fs.io as io_mod
 
     assert io_mod.should_delete(errno.EIO) is True
     assert io_mod.should_delete(None) is True
     assert io_mod.should_delete(9999) is True
 
-    for escaped in (
-        errno.EACCES,
-        errno.EAGAIN,
-        errno.EBADF,
-        errno.EBUSY,
-        errno.ECONNRESET,
-        errno.EFAULT,
-        errno.EHOSTUNREACH,
-        errno.EINTR,
-        errno.EINVAL,
-        errno.EISDIR,
-        errno.ELOOP,
-        errno.EMFILE,
-        errno.ENAMETOOLONG,
-        errno.ENETUNREACH,
-        errno.ENFILE,
-        errno.ENOENT,
-        errno.ENOMEM,
-        errno.ENOTCONN,
-        errno.ENOTDIR,
-        errno.EPERM,
-        errno.EROFS,
-        errno.ESTALE,
-        errno.ETIMEDOUT,
-    ):
-        assert io_mod.should_delete(escaped) is False
+    escaped_names = (
+        "EACCES",
+        "EAGAIN",
+        "EBADF",
+        "EBUSY",
+        "ECONNABORTED",
+        "ECONNREFUSED",
+        "ECONNRESET",
+        "EFAULT",
+        "EHOSTDOWN",
+        "EHOSTUNREACH",
+        "EINTR",
+        "EINVAL",
+        "EISDIR",
+        "EKEYEXPIRED",
+        "ELOOP",
+        "EMFILE",
+        "ENAMETOOLONG",
+        "ENETDOWN",
+        "ENETUNREACH",
+        "ENFILE",
+        "ENOBUFS",
+        "ENODEV",
+        "ENOENT",
+        "ENOLCK",
+        "ENOMEM",
+        "ENOTCONN",
+        "ENOTDIR",
+        "ENXIO",
+        "EOPNOTSUPP",
+        "EPERM",
+        "EROFS",
+        "ESTALE",
+        "ETIMEDOUT",
+        "EWOULDBLOCK",
+    )
+    for name in escaped_names:
+        err = getattr(errno, name, None)
+        if err is not None:
+            assert io_mod.should_delete(err) is False, f"{name} should be escaped"
+
+
+def test_cpp_and_python_should_delete_in_sync():
+    """C++ should_delete / kMaxIoRetries in csrc/fs_io.cpp must stay in sync
+    with Python's _NON_DELETABLE_ERRNOS / _MAX_IO_RETRIES in fs/io.py."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    checked = False
+
+    fs_io_cpp = Path(__file__).resolve().parents[4] / "csrc" / "fs_io.cpp"
+    if fs_io_cpp.exists():
+        source = fs_io_cpp.read_text(encoding="utf-8")
+        fn_match = re.search(
+            r"inline bool should_delete\(int err\)\s*\{(.*?)\n\}",
+            source,
+            re.DOTALL,
+        )
+        assert fn_match is not None, "should_delete() not found in csrc/fs_io.cpp"
+        cpp_names = re.findall(r"case\s+(E[A-Z0-9_]+)\s*:", fn_match.group(1))
+        assert cpp_names, "No errno cases found in C++ should_delete()"
+        cpp_errnos = frozenset(
+            err for name in cpp_names if (err := getattr(errno, name, None)) is not None
+        )
+        assert cpp_errnos == io_mod._NON_DELETABLE_ERRNOS
+
+        retries_match = re.search(r"constexpr int kMaxIoRetries\s*=\s*(\d+);", source)
+        assert retries_match is not None, "kMaxIoRetries not found in csrc/fs_io.cpp"
+        assert int(retries_match.group(1)) == io_mod._MAX_IO_RETRIES
+        checked = True
+
+    if io_mod._HAS_FSIO_C:
+        from vllm.fs_io_C import should_delete as should_delete_C
+
+        for err in (*errno.errorcode, 0, 9999):
+            assert should_delete_C(err) == io_mod.should_delete(err), (
+                f"C++/Python should_delete mismatch for errno {err}"
+            )
+        checked = True
+
+    assert checked, "Neither csrc/fs_io.cpp nor fs_io_C was available to verify sync"
 
 
 def test_should_retry_bounds_eintr():
@@ -928,9 +983,44 @@ def test_load_eio_deletes_corrupt_file(tmp_path, monkeypatch):
     assert not src.exists()
 
 
+def test_load_open_failure_never_deletes_file(tmp_path, monkeypatch):
+    """Open failures reflect host, mount, or path state and must never unlink
+    the block file, even when the errno is not in _NON_DELETABLE_ERRNOS."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
+
+    def fail_open(path, flags, mode=0o777):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(os, "open", fail_open)
+
+    block = 4096
+    payload = b"m" * block
+    src = tmp_path / "open_eio.bin"
+    src.write_bytes(payload)
+    out = bytearray(block)
+    with pytest.raises(OSError) as exc_info:
+        io_mod.batch_load_block(
+            [str(src)], memoryview(out), [0], block, use_o_direct=False
+        )
+    assert exc_info.value.errno == errno.EIO
+    assert src.exists()
+    assert src.read_bytes() == payload
+
+
 @pytest.mark.parametrize(
     "err",
-    [errno.EMFILE, errno.EINVAL, errno.ESTALE, errno.EACCES],
+    [
+        errno.EMFILE,
+        errno.EINVAL,
+        errno.ESTALE,
+        errno.EACCES,
+        errno.ECONNREFUSED,
+        errno.ENODEV,
+        errno.ENOLCK,
+        errno.EOPNOTSUPP,
+    ],
 )
 def test_load_escaped_errno_preserves_file(tmp_path, monkeypatch, err):
     """Escaped non-corruption errnos fail the load without deleting the file."""
