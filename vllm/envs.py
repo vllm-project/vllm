@@ -309,6 +309,7 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
+    VLLM_STARTUP_TIMING_DIR: str | None = None
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
     VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT: bool = False
     VLLM_GPT_OSS_HARMONY_SYSTEM_INSTRUCTIONS: bool = False
@@ -350,7 +351,6 @@ if TYPE_CHECKING:
     VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS: int = 0
     VLLM_WSL2_ENABLE_PIN_MEMORY: bool = False
     VLLM_DISABLE_LOG_LOGO: bool = False
-    VLLM_LORA_DISABLE_PDL: bool = False
     VLLM_ENABLE_CUDA_COMPATIBILITY: bool = False
     VLLM_CUDA_COMPATIBILITY_PATH: str | None = None
     VLLM_SKIP_MODEL_NAME_VALIDATION: bool = False
@@ -363,7 +363,6 @@ if TYPE_CHECKING:
     VLLM_XPU_SUPPORT_FP8_QUERY: bool | None = None
     VLLM_XPU_USE_SAMPLER_KERNEL: bool = True
     VLLM_XPU_INC_WNA16_BACKEND: Literal["auto", "ark", "w4a16", "w4a8"] = "auto"
-    VLLM_LORA_ENABLE_DUAL_STREAM: bool = False
     VLLM_GPU_NIC_PCIE_MAPPING: str = ""
     VLLM_NIC_SELECTION_VARS: str = ""
     VLLM_ENABLE_HPC_OPS: bool = False
@@ -845,7 +844,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # used to control the visible devices in the distributed setting
     "CUDA_VISIBLE_DEVICES": lambda: os.environ.get("CUDA_VISIBLE_DEVICES", None),
     # Timeout in seconds for waiting for engine cores to become ready
-    # during startup. Default is 600 seconds (10 minutes).
+    # during startup. When unset, engine startup has no deadline, and the
+    # other waits that read it use 600 seconds.
     "VLLM_ENGINE_READY_TIMEOUT_S": lambda: int(
         os.environ.get("VLLM_ENGINE_READY_TIMEOUT_S", "600")
     ),
@@ -2223,6 +2223,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENABLE_STARTUP_PLAN": lambda: bool(
         int(os.getenv("VLLM_ENABLE_STARTUP_PLAN", "0"))
     ),
+    # If set, each worker writes its startup timing (phase durations and the
+    # kernel compile/autotune time inside them) as JSON to this directory.
+    "VLLM_STARTUP_TIMING_DIR": lambda: os.getenv("VLLM_STARTUP_TIMING_DIR", None),
     # Valid values are container,code_interpreter,web_search_preview
     # ex VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS=container,code_interpreter
     # If the server_label of your mcp tool is not in this list it will
@@ -2445,9 +2448,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Disable logging of vLLM logo at server startup time.
     "VLLM_DISABLE_LOG_LOGO": lambda: bool(int(os.getenv("VLLM_DISABLE_LOG_LOGO", "0"))),
-    # Disable PDL for LoRA, as enabling PDL with LoRA on SM100 causes
-    # Triton compilation to fail.
-    "VLLM_LORA_DISABLE_PDL": lambda: bool(int(os.getenv("VLLM_LORA_DISABLE_PDL", "0"))),
     # Enable CUDA compatibility mode for datacenter GPUs with older
     # driver versions than the CUDA toolkit major version of vLLM.
     "VLLM_ENABLE_CUDA_COMPATIBILITY": lambda: (
@@ -2519,12 +2519,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_USE_DIRECT_DCP_KV_GATHER": lambda: maybe_convert_bool(
         os.getenv("VLLM_USE_DIRECT_DCP_KV_GATHER")
-    ),
-    # Whether to enable dual cuda streams for LoRA computation
-    # (used by both BaseLinearLayerWithLoRA and FusedMoEWithLoRA to
-    # overlap the base layer compute with the LoRA fast path).
-    "VLLM_LORA_ENABLE_DUAL_STREAM": lambda: bool(
-        int(os.getenv("VLLM_LORA_ENABLE_DUAL_STREAM", "0"))
     ),
     # If set to 1, use Python spinloop extension to poll in a more efficient
     # way when using the mp backend.
@@ -2639,6 +2633,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_DSV41_EXPERT_COUNTS",
         "VLLM_PORT",
         "VLLM_CACHE_ROOT",
+        "VLLM_STARTUP_TIMING_DIR",
         # Runtime memory-plan persistence; does not affect compiled graphs.
         "VLLM_ENABLE_STARTUP_PLAN",
         # Location-only derived paths: where a cache/config directory lives
