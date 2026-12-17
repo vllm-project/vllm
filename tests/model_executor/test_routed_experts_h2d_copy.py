@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for _copy_h2d_dst_strided in routed_experts.py.
 
-The helper must be a drop-in replacement for ``dst.copy_(src)`` for every
+The helper must be a drop-in replacement for `dst.copy_(src)` for every
 source layout produced by fused-MoE checkpoint loading (see issue #31624):
 contiguous slabs, transpose views of memory-mapped tensors, and TP-narrowed
 transpose views with unit inner stride.
@@ -208,9 +208,9 @@ def test_bounded_copy_splits_wide_rows(monkeypatch):
 def test_bounded_copy_preserves_broadcasting():
     """A broadcasting copy_ must stay a single copy_.
 
-    Chunking both sides along dim 0 assumes matching shapes. When ``src`` is
-    broadcast into ``dst`` it has fewer rows, so the chunk lists differ in
-    length: with ``strict=True`` that raises, and without it only the first
+    Chunking both sides along dim 0 assumes matching shapes. When `src` is
+    broadcast into `dst` it has fewer rows, so the chunk lists differ in
+    length: with `strict=True` that raises, and without it only the first
     chunk would be written. The source here is large enough to need several
     chunks, which is what exposes it.
     """

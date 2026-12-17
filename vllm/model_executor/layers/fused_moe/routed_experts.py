@@ -77,10 +77,10 @@ _H2D_CHUNK_BYTES = 1 << 20
 
 
 def _copy_h2d_bounded(dst: torch.Tensor, src: torch.Tensor) -> None:
-    """Copy a dense CPU ``src`` into ``dst``, bounding any device temporary.
+    """Copy a dense CPU `src` into `dst`, bounding any device temporary.
 
-    When ``dst`` is a strided view, such as a padded TP slice, a single
-    ``copy_`` can stage the entire view on the device at once. Splitting along
+    When `dst` is a strided view, such as a padded TP slice, a single
+    `copy_` can stage the entire view on the device at once. Splitting along
     the outermost dimension caps that staging buffer, unless a single
     outermost slice is itself over the bound (few, wide rows), in which case
     the innermost dimension is split too.
@@ -116,17 +116,17 @@ def _copy_h2d_dst_strided(dst: torch.Tensor, src: torch.Tensor) -> None:
     """Copy src into dst, keeping the host->device memcpy contiguous.
 
     Fused-MoE checkpoints (e.g. ModelOpt Llama-4) store expert weights
-    transposed relative to the runtime layout, so ``src`` arrives here as
+    transposed relative to the runtime layout, so `src` arrives here as
     a non-contiguous CPU view of the memory-mapped checkpoint tensor.
-    ``dst.copy_(src)`` then materializes ``src.contiguous()`` on the CPU,
+    `dst.copy_(src)` then materializes `src.contiguous()` on the CPU,
     an elementwise strided gather that costs seconds per expert tensor
     (see https://github.com/vllm-project/vllm/issues/31624).
 
     Flipping the strided side to the destination keeps the H2D transfer
-    dense: ``src.transpose(-1, -2)`` recovers the contiguous on-disk slab
+    dense: `src.transpose(-1, -2)` recovers the contiguous on-disk slab
     at zero cost. That leaves the destination strided, which is the case
-    #54699 bounds, so the write goes through ``_copy_h2d_bounded`` rather
-    than a single ``copy_``.
+    #54699 bounds, so the write goes through `_copy_h2d_bounded` rather
+    than a single `copy_`.
     """
     if dst.device != src.device and src.device.type == "cpu" and src.ndim >= 2:
         if not src.is_contiguous():
