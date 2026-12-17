@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import contextlib
+import ctypes
 import itertools
 import json
 import logging
@@ -3715,6 +3716,41 @@ def _layout_keys(layout) -> list[str]:
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_rank_local_component_transfer(pp_stage_worker, ratio):
+    """Restoring an indexer must leave the other layer and page gaps intact."""
+    w = pp_stage_worker(1, 0, {"store_pp_size": 2})
+    w.store.register_buffer.return_value = 0
+    raw = torch.arange(10 * ratio * 16, dtype=torch.uint8).view(-1, 16)
+    caches = {
+        "model.layers.0.self_attn.attn": (raw[:, :8],),
+        "model.layers.1.self_attn.attn": [
+            raw[:, 8:12],
+            raw[:, 12:14].view(torch.float16),
+        ],
+    }
+    _register_with_mocked_threads(w, caches)
+    w.store.register_buffer.assert_called_once_with(raw.data_ptr(), raw.nbytes)
+
+    layout = w.token_dbs[0].store_layout
+    addrs, sizes, _ = layout.prepare_values([(0, 16), (16, 32)], [3, 1], [1, 1])
+    assert sum(sizes[0]) == sum(sizes[1]) == 6 * ratio
+    expected = raw.clone().view(10, ratio, 16)
+    expected[1, :, 8:14] = expected[3, :, 8:14]
+    for src, dst, size in zip(*addrs, sizes[0], strict=True):
+        ctypes.memmove(dst, src, size)
+    assert torch.equal(raw, expected.view_as(raw))
+
+
+@pytest.mark.cpu_test
+def test_sharded_store_rejects_components(pp_stage_worker):
+    w = pp_stage_worker(1, 0, {"store_tp_size": 2}, num_layers=1)
+    with pytest.raises(ValueError, match="rank-local"):
+        w.register_kv_caches({"model.layers.0.self_attn.attn": (torch.zeros(10, 4),)})
+    w.store.register_buffer.assert_not_called()
+
+
+@pytest.mark.cpu_test
 def test_pp_stage_keys_name_their_layers(pp_stage_layouts):
     """Keys name the layers each object holds. Without store_pp_size, a stage
     stores its own layers as one object, as with store_pp_size set to the
@@ -4837,7 +4873,7 @@ def _auto_set_ready_event(*args, **kwargs):
 
 def _register_with_mocked_threads(
     worker: mooncake_store_worker.MooncakeStoreWorker,
-    kv_caches: dict[str, torch.Tensor],
+    kv_caches: "mooncake_store_worker.KVCacheMapping",
 ) -> None:
     """Call register_kv_caches with the I/O transfer threads mocked out."""
     prefix = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker."
