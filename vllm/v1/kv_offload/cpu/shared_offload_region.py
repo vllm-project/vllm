@@ -445,7 +445,10 @@ class SharedOffloadRegion:
             else:
                 if os.path.basename(engine_id) != engine_id:
                     raise ValueError("engine_id must be a single path component")
-                _reclaim_orphaned_regions(SHM_PATH)
+                # A join-only opener maps a region its workers already hold;
+                # reclaiming is for the opener that may create one.
+                if not join_only:
+                    _reclaim_orphaned_regions(SHM_PATH)
             # The sweep reclaims unheld files under these names, so a custom
             # path there may join a vLLM-managed region but not create one
             # that the caller keeps for later openers.
