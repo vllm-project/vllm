@@ -489,6 +489,47 @@ def test_online_nvfp4_weight_only_linear_matches_dequantized_weight(
 
 
 @pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Marlin and Humming FP8 are CUDA-only."
+)
+@pytest.mark.parametrize("weight_only", [False, True], ids=["w8a8", "w8a16"])
+@pytest.mark.parametrize("linear_backend", ["auto", "marlin", "humming"])
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_online_fp8_per_channel_linear_matches_reference(
+    default_vllm_config, linear_backend: str, weight_only: bool
+) -> None:
+    """Each kernel the per-channel method selects, including the W8A16 ones a
+    W8A8 request falls back to, computes `x @ W.T`."""
+    default_vllm_config.model_config = SimpleNamespace(
+        quantization_config=None, dtype=torch.bfloat16
+    )
+    default_vllm_config.kernel_config.linear_backend = linear_backend
+    spec = {"weight": "fp8_per_channel_static"}
+    if weight_only:
+        spec["activation"] = None
+    config = OnlineQuantizationConfig(quant_config_args(linear=spec))
+    torch.manual_seed(0)
+    weight = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(8, 512, device="cuda", dtype=torch.bfloat16)
+    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+        layer = ReplicatedLinear(
+            512,
+            256,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            quant_config=config,
+            prefix="linear",
+        )
+    layer.weight.weight_loader(layer.weight, weight)
+
+    kernel = type(layer.quant_method.fp8_linear).__name__
+    assert linear_backend == "auto" or kernel.lower().startswith(linear_backend)
+    ref = x.float() @ weight.float().T
+    out = layer(x)[0].float()
+    assert ((out - ref).norm() / ref.norm()).item() < 0.1, kernel
+
+
+@pytest.mark.skipif(
     current_platform.is_xpu(),
     reason="MXFP4 linear kernels on XPU only support dynamic activation.",
 )
