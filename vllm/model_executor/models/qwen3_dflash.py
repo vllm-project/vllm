@@ -451,14 +451,16 @@ class DFlashQwen3Attention(nn.Module):
         rope = self.rotary_emb
         return (
             current_platform.is_rocm()
+            and self.q_norm.weight.dtype in (torch.float16, torch.bfloat16)
             and all(
                 type(norm) is RMSNorm and norm.has_weight
                 for norm in (self.q_norm, self.k_norm)
             )
             and isinstance(rope, RotaryEmbedding)
             and type(rope).forward_cuda is RotaryEmbedding.forward_cuda
-            and rope.rotary_dim % 8 == 0
             and self.head_dim in (64, 128, 256)
+            # Each lane holds head_dim / 32 elements; RoPE pairs whole lanes.
+            and rope.rotary_dim % (self.head_dim // 16) == 0
         )
 
     def forward(
@@ -484,9 +486,7 @@ class DFlashQwen3Attention(nn.Module):
             )
             output, _ = self.o_proj(self.attn(q, None, None))
             return output
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if self.fuse_qk_norm_rope:
-            # In place on qkv, so q and k (views of it) are normed and rotated.
             ops.fused_qk_norm_rope(
                 qkv,
                 self.num_heads,
@@ -500,7 +500,8 @@ class DFlashQwen3Attention(nn.Module):
                 self.rotary_emb.is_neox_style,
                 positions,
             )
-        else:
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        if not self.fuse_qk_norm_rope:
             # Per-head RMSNorm
             q_shape, k_shape = q.shape, k.shape
             q = self.q_norm(

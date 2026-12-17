@@ -27,9 +27,10 @@ class _CaptureAttention(torch.nn.Module):
 
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("is_neox_style", [True, False])
+@pytest.mark.parametrize("partial_rotary_factor", [1.0, 0.5])
 @torch.inference_mode()
 def test_fused_qk_norm_rope_matches_stock(
-    dist_init, default_vllm_config, head_dim, is_neox_style
+    dist_init, default_vllm_config, head_dim, is_neox_style, partial_rotary_factor
 ):
     """The fused in-place QK norm + RoPE hands attention the q/k/v of the
     layer's q-norm, k-norm and RoPE."""
@@ -41,7 +42,10 @@ def test_fused_qk_norm_rope_matches_stock(
             hidden_size=512,
             num_heads=8,
             num_kv_heads=2,
-            rope_parameters={"rope_theta": 1000000.0},
+            rope_parameters={
+                "rope_theta": 1000000.0,
+                "partial_rotary_factor": partial_rotary_factor,
+            },
             max_position=8192,
             head_dim=head_dim,
             is_neox_style=is_neox_style,
