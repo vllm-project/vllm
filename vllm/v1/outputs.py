@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorWorkerMetadata
     from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
     from vllm.distributed.kv_events import KVConnectorKVEvents
+    from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumRecord
     from vllm.distributed.kv_transfer.kv_connector.v1.base import (
         KVConnectorWorkerMetadata,
     )
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from vllm.v1.metrics.stats import SchedulerIterationDetails
 else:
     AuxRequestOutput = object
+    KVChecksumRecord = object
     KVConnectorStats = object
     KVConnectorWorkerMetadata = object
     KVConnectorKVEvents = object
@@ -266,6 +268,8 @@ class KVConnectorOutput:
     # It captures a static setup info and should almost always remain constant
     # for a given connector after discovery. Default value entails no change.
     expected_finished_count: int = 0
+    # KV checksum records produced this step, concatenated across workers.
+    kv_checksums: list[KVChecksumRecord] | None = None
 
     def is_empty(self):
         return (
@@ -277,6 +281,7 @@ class KVConnectorOutput:
             and not self.failed_recving
             and not self.kv_connector_worker_meta
             and not self.mrope_position_deltas
+            and not self.kv_checksums
         )
 
 
@@ -394,6 +399,9 @@ class ModelRunnerOutput:
             output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
         output.ec_connector_output = ec_connector_output
         return output
+
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self.kv_connector_output
 
 
 # ModelRunnerOutput wrapper for async scheduling.

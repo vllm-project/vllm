@@ -2,16 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """AITER MegaMoE experts (fused dispatch, MXFP4 GEMMs, combine) for DeepSeek V4."""
 
+import dataclasses
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.distributed import get_ep_group
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.eplb_triton import eplb_map_and_record
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.online.base import (
@@ -26,6 +30,8 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2, prev_power_of_2
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+
+logger = init_logger(__name__)
 
 
 @triton.jit
@@ -119,6 +125,52 @@ def _eplb_place_experts_kernel(
         )
 
 
+# AITER's tuned MegaMoE profile for DeepSeek-V4.1-Flash on EP8 is keyed on 48
+# experts per rank; one replica slot per rank (49, or 50 with the fused shared
+# expert slot) runs the same tuning.
+_AITER_PROFILE = "v41_flash_ep8"
+_AITER_PROFILE_EPR = (49, 50)
+
+
+def _register_aiter_profile(experts_per_rank: int, hidden: int, inter: int) -> bool:
+    """Give MegaMoE's replica-slot geometry (49 or 50 experts per rank) AITER's
+    tuned EP8 profile of DeepSeek-V4.1-Flash, which AITER keys on 48 experts
+    per rank only. Runs before the MegaMoE runtimes are built; a no-op for
+    other geometries or an AITER that already matches (ROCm/aiter#8453 adds
+    49 to the profile; drop this once the pinned AITER has it)."""
+    if experts_per_rank not in _AITER_PROFILE_EPR:
+        return False
+    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_config as mc
+
+    if not hasattr(mc, "_match_network") or not hasattr(mc, "_NETWORKS"):
+        logger.warning(
+            "MegaMoE: this AITER has no profile table to extend; %d experts per "
+            "rank run AITER's untuned MegaMoE configs",
+            experts_per_rank,
+        )
+        return False
+    if mc._match_network(experts_per_rank, hidden, inter) is not None:
+        return False
+    base = next((p for p in mc._NETWORKS if p.name == _AITER_PROFILE), None)
+    if base is None or (base.model_dim, base.inter_dim) != (hidden, inter):
+        return False
+    mc._NETWORKS = mc._NETWORKS + (
+        dataclasses.replace(
+            base,
+            name=f"{_AITER_PROFILE}_e{experts_per_rank}",
+            experts_per_rank=experts_per_rank,
+            family_experts_per_rank=(),
+        ),
+    )
+    mc.build_mega_moe_bundle_plan.cache_clear()
+    logger.info(
+        "MegaMoE: AITER profile %s registered for %d experts per rank",
+        _AITER_PROFILE,
+        experts_per_rank,
+    )
+    return True
+
+
 class DeepseekV4AiterMegaMoEExperts(nn.Module):
     # MegaMoEV2 owns large symmetric-heap buffers, so every layer shares one
     # instance and passes its own weights per call.
@@ -137,10 +189,14 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         swiglu_limit: float | None,
         fuse_shared_expert: bool = False,
         num_logical_experts: int | None = None,
+        phys2log: np.ndarray | None = None,
         prefix: str = "",
     ):
         """`num_experts` counts physical routed experts across EP ranks,
         EPLB redundant slots included; `num_logical_experts` the checkpoint's.
+        `phys2log`: the logical expert of every physical slot in the EPLB
+        initial placement the weights load in; None is the default placement
+        (physical `p` holds `p % num_logical`).
         """
         super().__init__()
         ep_group = get_ep_group()
@@ -169,6 +225,13 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         )
         self.prefix = prefix
         self.eplb_state = EplbLayerState()
+        self.phys2log = phys2log
+        # Keyed on the slots AITER sees, the fused shared expert's included.
+        if self.num_local_experts != self.num_logical_experts // self.ep_size:
+            _register_aiter_profile(
+                self.num_local_experts, hidden_size, intermediate_size
+            )
+        self._count_experts = bool(envs.VLLM_DSV41_EXPERT_COUNTS)
 
         def make_param(rows: int, cols: int) -> nn.Parameter:
             param = nn.Parameter(
@@ -211,13 +274,17 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
 
     def _map_global_expert_id(self, expert_id: int) -> list[int]:
         """Local slots that logical expert `expert_id` occupies on this rank
-        under EPLB's initial placement (physical `p` holds `p % num_logical`).
-        """
+        under EPLB's initial placement."""
         start = self.experts_start_idx
         return [
             p - start
             for p in range(start, start + self.num_routed_local_experts)
-            if p % self.num_logical_experts == expert_id
+            if (
+                self.phys2log[p]
+                if self.phys2log is not None
+                else p % self.num_logical_experts
+            )
+            == expert_id
         ]
 
     def load_shared_expert(self, shared_experts: nn.Module) -> None:
@@ -447,6 +514,10 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         x_quant: QuantizedActivation | None = None,
     ) -> torch.Tensor:
         assert self._runtimes
+        if self._count_experts:
+            from vllm.models.deepseek_v41.amd import expert_counts
+
+            expert_counts.count(self.prefix, self.num_logical_experts, topk_ids)
         if self.eplb_state.logical_to_physical_map is not None:
             topk_weights, topk_ids = self.place_experts(topk_weights, topk_ids)
         elif self.fuse_shared_expert:

@@ -82,6 +82,13 @@ def test_validate_config_rejects_full_graph_for_prefills():
         )
 
 
+def test_validate_config_defers_sparse_mla_cudagraph_check_to_layers():
+    config = _make_config(CUDAGraphMode.FULL_DECODE_ONLY)
+    config.model_config.hf_text_config.index_topk = 2048
+    config.model_config.hf_text_config.model_type = "custom_sparse_mla"
+    PCPManager.validate_config(config, supports_mm_inputs=False)
+
+
 @pytest.mark.parametrize("draft_uses_mla", [False, True])
 @pytest.mark.parametrize("dcp_size", [1, 2, 4])
 def test_validate_config_dcp_for_dspark(draft_uses_mla, dcp_size):

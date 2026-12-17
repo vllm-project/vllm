@@ -390,12 +390,17 @@ def _make_jpeg_b64_frames(n: int, width: int = 8, height: int = 8) -> list[str]:
     return frames
 
 
-def test_load_base64_jpeg_returns_metadata():
+@pytest.mark.parametrize(
+    "fps_kwargs", [{}, {"fps": 0}, {"fps": -1}], ids=["unset", "fps0", "fps-1"]
+)
+def test_load_base64_jpeg_returns_metadata(fps_kwargs: dict):
     """Regression test: load_base64 with video/jpeg must return metadata.
 
     Previously, base64 JPEG frame sequences returned an empty dict for
     metadata, which broke downstream consumers that rely on fields like
     total_num_frames and fps. See PR #37301.
+
+    fps <= 0 is treated as unset, so it must give the same metadata.
     """
     num_test_frames = 3
 
@@ -403,7 +408,7 @@ def test_load_base64_jpeg_returns_metadata():
     data = ",".join(b64_frames)
 
     imageio = ImageMediaIO()
-    videoio = VideoMediaIO(imageio, num_frames=num_test_frames)
+    videoio = VideoMediaIO(imageio, num_frames=num_test_frames, **fps_kwargs)
     frames, metadata = videoio.load_base64("video/jpeg", data)
 
     # Frames array shape: (num_frames, H, W, 3)
@@ -429,6 +434,40 @@ def test_load_base64_jpeg_returns_metadata():
     # Default fps=1 → duration == num_frames
     assert metadata["fps"] == 1.0
     assert metadata["duration"] == float(num_test_frames)
+
+
+def test_load_base64_jpeg_sets_io_config():
+    """Decode settings that altered the frames must travel with the item so
+    they participate in the processor cache key (see `MediaWithBytes`)."""
+    data = ",".join(_make_jpeg_b64_frames(2))
+
+    default = VideoMediaIO(ImageMediaIO(), num_frames=2)
+    default_item = default.load_base64("video/jpeg", data)
+    assert default_item.io_config is not None
+    assert default_item.io_config["num_frames"] == 2
+    assert default_item.io_config["video_backend"] == default.video_loader_backend
+    assert default_item.io_config["image_io"]["image_mode"] == "RGB"
+
+    # Same payload, different frame decoding options: the decoded frames may
+    # differ, so the item must not share a cache key with the default one.
+    no_convert = VideoMediaIO(ImageMediaIO(image_mode=None), num_frames=2)
+    assert no_convert.load_base64("video/jpeg", data).io_config != (
+        default_item.io_config
+    )
+
+
+def test_load_bytes_sets_io_config():
+    """The video loader's sampling options must be recorded on the item."""
+    videoio = VideoMediaIO(ImageMediaIO(), num_frames=4, fps=2.0)
+    videoio.video_loader = SimpleNamespace(
+        load_bytes=lambda data, **kwargs: np.zeros((4, 8, 8, 3), dtype=np.uint8)
+    )
+
+    item = videoio.load_bytes(b"encoded video")
+
+    assert item.io_config is not None
+    assert item.io_config["num_frames"] == 4
+    assert item.io_config["video_kwargs"] == {"fps": 2.0}
 
 
 def test_load_base64_jpeg_enforces_num_frames_limit():
@@ -477,6 +516,15 @@ def test_load_base64_jpeg_raises_on_zero_num_frames():
     videoio = VideoMediaIO(imageio, num_frames=0)
 
     with pytest.raises(ValueError, match="num_frames must be greater than 0 or -1"):
+        videoio.load_base64("video/jpeg", data)
+
+
+@pytest.mark.parametrize("fps", [float("nan"), float("inf"), float("-inf")])
+def test_load_base64_jpeg_raises_on_non_finite_fps(fps: float):
+    data = ",".join(_make_jpeg_b64_frames(3))
+    videoio = VideoMediaIO(ImageMediaIO(), num_frames=3, fps=fps)
+
+    with pytest.raises(ValueError, match="fps must be a finite number"):
         videoio.load_base64("video/jpeg", data)
 
 

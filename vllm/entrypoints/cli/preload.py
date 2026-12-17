@@ -298,7 +298,8 @@ class PreloadSubcommand(CLISubcommand):
         # Warmup context for flashinfer autotune.
         usage_context = (
             UsageContext.OPENAI_API_SERVER
-            if engine_args.kernel_config.enable_flashinfer_autotune is not False
+            if engine_args.enable_flashinfer_autotune is not False
+            and engine_args.kernel_config.enable_flashinfer_autotune is not False
             else None
         )
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)

@@ -12,6 +12,7 @@ from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
 if TYPE_CHECKING:
+    from vllm.config.speculative import SpeculativeConfig
     from vllm.v1.core.sched.interface import SchedulerInterface
 
 logger = init_logger(__name__)
@@ -204,12 +205,15 @@ class SchedulerConfig:
       of arrival.
     - "priority" means requests are handled based on given priority (lower
       value means earlier handling) and time of arrival deciding any ties).
-    - "shortest_prefill_first" handles requests with fewer prompt tokens left
-      to prefill (after prefix cache and KV connector hits) first. Applies to
-      prefill chunks in the running queue, requests holding KV blocks, and
-      the first waiting requests whose hit is known, each among their own
-      positions; other requests keep their place. Bounded by
-      `shortest_prefill_first_max_wait`."""
+    - "shortest_prefill_first" means requests with fewer prompt tokens left to
+      prefill are handled first: waiting requests by the tokens their prefix
+      cache hit leaves, and running prefill chunks by the tokens not yet
+      computed, in one order. With a KV connector, a waiting request's hit is
+      known once it has been looked up; until then it follows the others in
+      order of arrival. Requests waiting longer than
+      `shortest_prefill_first_max_wait` go first; preempted requests are
+      ordered as any other.
+      `cache_aware_admission_window` has no effect under this policy."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
@@ -305,7 +309,9 @@ class SchedulerConfig:
     shortest_prefill_first_max_wait: float = Field(default=120.0, ge=0.0)
     """Under the "shortest_prefill_first" policy, seconds since arrival after
     which a request is no longer passed over by shorter ones: such requests go
-    first, in arrival order. Lower values bound the worst-case TTFT more
+    first, in arrival order, except that a waiting one still goes ahead of a
+    running prefill chunk only with fewer tokens left. It is the only bound on
+    the wait of a preempted request. Lower values bound the worst-case TTFT more
     tightly but give up more of the policy's TTFT gain under load; compare
     TTFT p50 and p99 against "fcfs". 0 disables the bound."""
 
@@ -444,6 +450,33 @@ class SchedulerConfig:
             )
 
         self.verify_max_model_len(max_model_len)
+
+    def max_unchunked_prompt_len(
+        self,
+        speculative_config: "SpeculativeConfig | None" = None,
+        is_mm_encoder_only: bool = False,
+    ) -> int | None:
+        """Longest prompt that fits in one scheduling step, or None when
+        prompts may be split across steps.
+
+        The step also reserves the draft slots of speculative decoding.
+        `long_prefill_token_threshold` does not lower this limit: the scheduler
+        applies it only with chunked prefill. The scheduler does not hold back
+        multimodal encoder-only requests, so they have no limit.
+        """
+        if self.enable_chunked_prefill or is_mm_encoder_only:
+            return None
+        num_draft_slots = (
+            speculative_config.max_num_new_slots_for_drafting
+            if speculative_config is not None
+            else 0
+        )
+        budget = (
+            self.max_num_scheduled_tokens
+            if self.max_num_scheduled_tokens is not None
+            else self.max_num_batched_tokens
+        )
+        return min(budget, self.max_num_batched_tokens - num_draft_slots)
 
     def verify_max_model_len(self, max_model_len: int) -> Self:
         if (

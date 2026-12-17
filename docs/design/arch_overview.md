@@ -152,13 +152,16 @@ Three policies are supported via `--scheduling-policy`:
 - **Priority**: requests carry an integer `priority` field. When the KV cache
     is exhausted, the running request with the lowest priority (highest
     `priority` value, then latest arrival time) is preempted.
-- **Shortest prefill first**: before each step, requests are ordered by the
-    prompt tokens they have left to prefill, shortest first, within each queue:
-    running prefills, requests holding KV blocks, and waiting requests whose
-    prefix hit (local and KV connector) is known. Other requests keep their
-    positions. Requests waiting longer than
-    `--shortest-prefill-first-max-wait` go first. Preemption takes the last
-    running request, as under FCFS.
+- **Shortest prefill first**: requests with the fewest prompt tokens left to
+    prefill go first. For a waiting request this is what its prefix cache hit
+    leaves to compute; for a running prefill chunk, the tokens not yet
+    computed. The two take their turn in one order, so a short waiting request
+    goes ahead of a long running prefill. With a KV connector, waiting requests whose hit has not been
+    looked up yet follow the others in order of arrival. Requests that arrived
+    more than `--shortest-prefill-first-max-wait` seconds ago go ahead of the
+    others, except that a waiting one still goes ahead of a running prefill
+    only with fewer tokens left. Preemption takes the last running request, as
+    under FCFS.
 
 ### Preemption
 
@@ -169,7 +172,8 @@ blocks are free:
 1. The preempted request's KV cache blocks are freed.
 2. Its progress is reset and it returns to the waiting queue. Under FCFS it
     goes to the front of the queue; under Priority it is reinserted by
-    `(priority, arrival_time)`.
+    `(priority, arrival_time)`; under Shortest prefill first, by the tokens
+    it has left to prefill.
 3. When re-admitted, it is recomputed rather than swapped back from CPU
     memory. Prefix caching or a KV connector can restore part of its progress
     immediately.

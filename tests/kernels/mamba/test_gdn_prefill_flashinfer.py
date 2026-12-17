@@ -83,18 +83,25 @@ def test_flashinfer_gdn_prefill_passes_cu_seqlens_through(monkeypatch):
 def test_flashinfer_checkpoints_export_the_state_at_each_offset(
     use_cp, ssm_dtype, offsets, query_lens
 ):
-    """Each exported checkpoint is the state of the prefill stopped there.
+    """Each exported checkpoint is the state of the prefill stopped there, and
+    each prefill leaves its final state in its slot of the cache.
 
-    The leading decode row is outside the prefill kernel and the second
-    prefill takes no checkpoint. Both FlashInfer routes are covered because
-    `use_cp="auto"` may take either (slots: non-CP only). The conv cache has
-    MTP's spec slots after the window, which the conv kernels leave alone.
+    As in serving, the prefill reads and writes its states in place in the
+    cache: the CP route at the slots, which a fresh sequence has zeroed, and
+    the other route with separate write rows, where a fresh sequence reads
+    row -1 (its slot holds a stale state). The leading decode row is outside
+    the prefill kernel and the second prefill, here fresh, takes no
+    checkpoint. Both FlashInfer routes are covered because `use_cp="auto"`
+    may take either (slots: non-CP only). The conv cache has MTP's spec slots
+    after the window, which the conv kernels leave alone.
     """
     torch.manual_seed(0)
     device = "cuda"
     num_qk_heads, num_v_heads, head_dim, conv_dim, state_len = 2, 4, 128, 16, 3
     num_spec = 2
     state_indices = [NULL_BLOCK_ID, 3, NULL_BLOCK_ID, 5]
+    prefill_slots = [1, 2, 6]
+    fresh = 1
     num_blocks = 8
 
     num_tokens = sum(query_lens)
@@ -107,9 +114,20 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(
     v = torch.randn(1, num_tokens, num_v_heads, head_dim, device=device).bfloat16()
     g = F.logsigmoid(torch.randn(1, num_tokens, num_v_heads, device=device)).exp()
     beta = torch.sigmoid(torch.randn(1, num_tokens, num_v_heads, device=device))
-    initial_state = 0.1 * torch.randn(
-        len(query_lens), num_v_heads, head_dim, head_dim, device=device
+    ssm_state = torch.zeros(
+        num_blocks, num_v_heads, head_dim, head_dim, device=device, dtype=ssm_dtype
     )
+    ssm_state[prefill_slots] = (
+        0.1 * torch.randn(len(query_lens), num_v_heads, head_dim, head_dim)
+    ).to(device, ssm_dtype)
+    write_indices = torch.tensor(prefill_slots, device=device, dtype=torch.int32)
+    read_indices = write_indices.clone()
+    if use_cp:
+        ssm_state[prefill_slots[fresh]] = 0
+    else:
+        read_indices[fresh] = -1
+    initial_state = ssm_state[prefill_slots].float()
+    initial_state[fresh] = 0
     prefill_cu = [0]
     for query_len in query_lens:
         prefill_cu.append(prefill_cu[-1] + query_len)
@@ -122,14 +140,14 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(
     # NaN, so a missing write fails.
     state_checkpoints = torch.full(
         (2, num_v_heads, head_dim, head_dim), float("nan"), device=device
-    )
+    ).to(ssm_dtype)
     fi_chunk_gated_delta_rule(
         q=q,
         k=k,
         v=v,
         g=g,
         beta=beta,
-        initial_state=initial_state,
+        initial_state=ssm_state,
         output_final_state=True,
         cu_seqlens=torch.tensor(prefill_cu, device=device),
         use_qk_l2norm_in_kernel=False,
@@ -140,6 +158,8 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(
         checkpoint_state_indices=(
             None if slots is None else torch.tensor(slots, device=device)
         ),
+        state_indices=read_indices,
+        output_state_indices=None if use_cp else write_indices,
     )
 
     # The exporter sees the decode row's token in front of the prefills.
@@ -152,9 +172,6 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(
         device=device,
         dtype=torch.bfloat16,
     ).transpose(-1, -2)
-    ssm_state = torch.zeros(
-        num_blocks, num_v_heads, head_dim, head_dim, device=device, dtype=ssm_dtype
-    )
     MambaPrefillCheckpointExporter(state_len=state_len).export(
         MambaPrefillCheckpointMetadata(
             checkpoint_offsets=torch.tensor(offsets, device=device, dtype=torch.int32),
@@ -168,26 +185,31 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(
         recurrent_rows=torch.tensor(rows, device=device),
     )
 
+    def expected_state(seq: int, num_tokens: int) -> torch.Tensor:
+        start = prefill_cu[seq]
+        _, state = fi_chunk_gated_delta_rule(
+            q=q[:, start : start + num_tokens],
+            k=k[:, start : start + num_tokens],
+            v=v[:, start : start + num_tokens],
+            g=g[:, start : start + num_tokens],
+            beta=beta[:, start : start + num_tokens],
+            initial_state=initial_state[seq : seq + 1],
+            output_final_state=True,
+            cu_seqlens=torch.tensor([0, num_tokens], device=device),
+            use_qk_l2norm_in_kernel=False,
+        )
+        return state[0]
+
     written = []
     for row, (offset, block) in enumerate(zip(offsets, state_indices)):
         if not offset:
             continue
         written.append(block)
-        seq = row - 1
-        start = prefill_cu[seq]
-        _, expected_state = fi_chunk_gated_delta_rule(
-            q=q[:, start : start + offset],
-            k=k[:, start : start + offset],
-            v=v[:, start : start + offset],
-            g=g[:, start : start + offset],
-            beta=beta[:, start : start + offset],
-            initial_state=initial_state[seq : seq + 1],
-            output_final_state=True,
-            cu_seqlens=torch.tensor([0, offset], device=device),
-            use_qk_l2norm_in_kernel=False,
-        )
         torch.testing.assert_close(
-            ssm_state[block].float(), expected_state[0], atol=2e-2, rtol=2e-2
+            ssm_state[block].float(),
+            expected_state(row - 1, offset),
+            atol=2e-2,
+            rtol=2e-2,
         )
         end = cu_seqlens[row].item() + offset
         torch.testing.assert_close(
@@ -197,7 +219,14 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(
             rtol=0,
         )
         assert not conv_state[block, :, state_len:].any()
+    for seq, slot in enumerate(prefill_slots):
+        torch.testing.assert_close(
+            ssm_state[slot].float(),
+            expected_state(seq, query_lens[seq]),
+            atol=2e-2,
+            rtol=2e-2,
+        )
 
     untouched = [i for i in range(num_blocks) if i not in written]
-    assert not ssm_state[untouched].any()
+    assert not ssm_state[[i for i in untouched if i not in prefill_slots]].any()
     assert not conv_state[untouched].any()

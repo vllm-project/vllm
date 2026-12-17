@@ -80,3 +80,5 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "int max_query_len, float sm_scale, int fmt) -> ()");
   ops.impl("octave_prefill", torch::kCUDA, &octave_prefill);
 }
+
+REGISTER_EXTENSION(TORCH_EXTENSION_NAME)

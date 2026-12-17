@@ -98,6 +98,52 @@ def reduce_scatter_test_worker(
 
 
 @ray.remote(num_gpus=1, max_calls=1)
+def reduce_scatter_batch_invariant_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    pp_size: int,
+    rank: int,
+    distributed_init_port: str,
+):
+    from vllm.distributed import get_tp_group
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    device = torch.device(f"cuda:{rank}")
+    torch.accelerator.set_device_index(device)
+    init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+    group = get_tp_group()
+    contributions = torch.randn(
+        tp_size, 128, generator=torch.Generator().manual_seed(0)
+    )
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        row = contributions[rank].to(device=device, dtype=dtype)
+        ref = None
+        for dim, batch in ((0, 1), (0, 3), (0, 129), (1, 1), (1, 32)):
+            inp = row.expand(tp_size * batch, -1).contiguous()
+            inp = inp.T if dim == 1 else inp
+            out = group.reduce_scatter(inp, dim=dim)
+            if ref is None:
+                ref = out[0].clone()
+                torch.distributed.broadcast(ref, src=0, group=group.device_group)
+            expected = ref.expand(batch, -1)
+            expected = expected.T if dim == 1 else expected
+            assert torch.equal(out, expected), f"rank={rank}, batch={batch}, dim={dim}"
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = group.reduce_scatter(inp, dim=dim)
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert torch.equal(captured, expected)
+
+
+@multi_gpu_test(num_gpus=4)
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-specific dispatch")
+def test_reduce_scatter_batch_invariant_across_owners(monkeypatch):
+    multi_process_parallel(monkeypatch, 4, 1, reduce_scatter_batch_invariant_worker)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
 def all_gather_test_worker(
     monkeypatch: pytest.MonkeyPatch,
     tp_size: int,
