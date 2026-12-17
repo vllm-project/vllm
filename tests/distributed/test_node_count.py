@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from datetime import timedelta
 
+import torch
 import torch.distributed as dist
 
 from vllm.distributed.parallel_state import _node_count
@@ -10,7 +12,7 @@ from vllm.distributed.utils import StatelessProcessGroup
 from vllm.utils.network_utils import get_ip, get_open_port
 
 if __name__ == "__main__":
-    dist.init_process_group(backend="gloo")
+    dist.init_process_group(backend="gloo", timeout=timedelta(seconds=30))
 
     rank = dist.get_rank()
     world_size = dist.get_world_size()
@@ -35,6 +37,13 @@ if __name__ == "__main__":
         assert test_result == expected, f"Expected {expected} nodes, got {test_result}"
 
         if pg == dist.group.WORLD:
+            # Only the rank that needs to compile looks up the topology again.
+            # All ranks must still reach the next forward collective together.
+            if rank == 0:
+                assert _node_count(pg) == expected
+            value = torch.ones(1, device="cpu")
+            dist.all_reduce(value, group=pg)
+            assert value.item() == world_size
             print(
                 f"Node count test passed! Got {test_result} nodes "
                 f"when using torch distributed!"
