@@ -56,6 +56,7 @@ from vllm.v1.core.snapshot_prefix_cache import (
     SnapshotCache,
     SnapshotKVCacheCoordinator,
     SnapshotNode,
+    _holders,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
@@ -1185,7 +1186,10 @@ def test_pinned_tip_states_go_last():
     (tip,) = [n for n in cache.nodes.values() if n.pins]
     assert tip.position == 32 and tip.state is not None
     # The hit's states are retired: idle, still cached, held by the tip.
-    assert all(b.ref_cnt == 0 and len(cache.owner[b.block_id]) == 1 for b in tip.state)
+    assert all(
+        b.ref_cnt == 0 and len(_holders(cache.owner[b.block_id])) == 1
+        for b in tip.state
+    )
     (other,) = cache.lru
 
     held = _pop_uncached(scheduler)
@@ -1241,11 +1245,14 @@ def test_shared_window_blocks_are_reclaimed():
     assert list(cache.lru) == [n96, n112, n128]
     readers = [b for n in cache.lru for b in n.blocks[0]]
     readers += [
-        b for n in cache.lru for b in n.state or () if len(cache.owner[b.block_id]) == 1
+        b
+        for n in cache.lru
+        for b in n.state or ()
+        if len(_holders(cache.owner[b.block_id])) == 1
     ]
     pool.touch(readers)
     shared = {b.block_id for n in cache.lru for b in n.state or () if not b.ref_cnt}
-    assert shared and all(len(cache.owner[i]) > 1 for i in shared)
+    assert shared and all(len(_holders(cache.owner[i])) > 1 for i in shared)
 
     held = _pop_uncached(scheduler)
     held += pool.get_new_blocks(1)
