@@ -433,6 +433,16 @@ def kernel_unified_attention(
         KV_QUANT_MODE <= 3
     )
     USE_FP8_Q_DESCALE: tl.constexpr = KV_QUANT_MODE == 1 and Q_IS_FP8
+    # Apply a plain causal sliding window in the V load. At head size >= 256,
+    # masking the loaded V tile with tl.where keeps a second V tile in shared
+    # memory and lowers occupancy.
+    MASK_V_IN_LOAD: tl.constexpr = (
+        (SLIDING_WINDOW > 0)
+        and USE_CAUSAL
+        and not USE_PER_SEQ_CAUSAL
+        and not USE_TD
+        and HEAD_SIZE_PADDED >= 256
+    )
 
     if USE_TD:
         tl.static_assert(
@@ -631,9 +641,16 @@ def kernel_unified_attention(
                 other=0.0,
             )
             # V : (TILE_SIZE, HEAD_SIZE)
+            v_tile_mask = tile_mask
+            if MASK_V_IN_LOAD:
+                # P is 0 outside the window, but stale blocks may hold inf/NaN.
+                v_tile_mask = v_tile_mask & (
+                    context_len + q_block_local_idx * BLOCK_Q - seq_offset
+                    < SLIDING_WINDOW
+                )
             V_load = tl.load(
                 value_cache_ptr + v_offset,
-                mask=dim_mask[None, :] & tile_mask[:, None],
+                mask=dim_mask[None, :] & v_tile_mask[:, None],
                 other=0.0,
             )
         K = _cast_kv_tile(K_load, Q, k_scale, KV_QUANT_MODE)
@@ -708,7 +725,7 @@ def kernel_unified_attention(
         M, L, P, alpha = softmax_step(S, M, L)
         acc = acc * alpha[:, None]
 
-        if SLIDING_WINDOW:
+        if SLIDING_WINDOW and not MASK_V_IN_LOAD:
             qpos_lo = q_block_local_idx * BLOCK_Q
             dist = context_len + qpos_lo - seq_offset[:, None]
             if USE_PER_SEQ_CAUSAL:
@@ -1465,6 +1482,26 @@ def unified_attention(
         tile_size = TILE_SIZE_DECODE
 
     launch_kwargs: dict[str, int] = {}
+    # SM90 / SM100, window in the V load at head size 256 with BLOCK_M 16 and
+    # the default 4 warps: up to 196 registers per thread leave two CTAs per
+    # SM. Two stages and a 168-register cap keep three (168 * 128 * 3 <= 64K).
+    # Larger heads, BLOCK_M >= 32 and tuned launches keep their defaults.
+    if (
+        sliding_window_val > 0
+        and use_causal
+        and not use_per_seq_causal
+        and not use_td
+        and head_size_padded == 256
+        and BLOCK_M == 16
+        and launch_num_warps is None
+        and current_platform.is_cuda()
+        and (
+            current_platform.is_device_capability_family(90)
+            or current_platform.is_device_capability_family(100)
+        )
+    ):
+        launch_num_stages = 2
+        launch_kwargs["maxnreg"] = 168
     if launch_num_warps is not None:
         launch_kwargs["num_warps"] = launch_num_warps
     if launch_num_stages is not None:
