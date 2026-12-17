@@ -1035,18 +1035,8 @@ mod tests {
                 Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
                         entries: vec![
-                            DecodedTokenLogprob {
-                                token_id: 0,
-                                token: "h".to_string(),
-                                logprob: -0.1,
-                                rank: 1,
-                            },
-                            DecodedTokenLogprob {
-                                token_id: 0,
-                                token: "H".to_string(),
-                                logprob: -0.2,
-                                rank: 1,
-                            },
+                            DecodedTokenLogprob::from_text(0, "h", -0.1, 1),
+                            DecodedTokenLogprob::from_text(0, "H", -0.2, 1),
                         ],
                     }],
                 }),
@@ -1058,18 +1048,8 @@ mod tests {
                 Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
                         entries: vec![
-                            DecodedTokenLogprob {
-                                token_id: 0,
-                                token: "!".to_string(),
-                                logprob: -0.3,
-                                rank: 1,
-                            },
-                            DecodedTokenLogprob {
-                                token_id: 0,
-                                token: "?".to_string(),
-                                logprob: -0.4,
-                                rank: 1,
-                            },
+                            DecodedTokenLogprob::from_text(0, "!", -0.3, 1),
+                            DecodedTokenLogprob::from_text(0, "?", -0.4, 1),
                         ],
                     }],
                 }),
@@ -1224,12 +1204,7 @@ mod tests {
         fn single_token_logprobs(token: &str) -> DecodedLogprobs {
             DecodedLogprobs {
                 positions: vec![DecodedPositionLogprobs {
-                    entries: vec![DecodedTokenLogprob {
-                        token_id: 0,
-                        token: token.to_string(),
-                        logprob: -1.0,
-                        rank: 1,
-                    }],
+                    entries: vec![DecodedTokenLogprob::from_text(0, token, -1.0, 1)],
                 }],
             }
         }
@@ -1912,12 +1887,7 @@ mod tests {
                 vec![b'!'.into()],
                 Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: b'!'.into(),
-                            token: "!".to_string(),
-                            logprob: -0.5,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(b'!'.into(), "!", -0.5, 1)],
                     }],
                 }),
                 Some(Finished {
@@ -1971,12 +1941,7 @@ mod tests {
                     first_token_id: b'H'.into(),
                     first_token: "H".to_string(),
                     scored_positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: b'i'.into(),
-                            token: "i".to_string(),
-                            logprob: -1.0,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(b'i'.into(), "i", -1.0, 1)],
                     }],
                 }),
                 prompt_token_id_logprobs: None,
@@ -2066,12 +2031,7 @@ mod tests {
                     first_token_id: 1,
                     first_token: "he".to_string(),
                     scored_positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 2,
-                            token: "llo".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(2, "llo", -0.2, 1)],
                     }],
                 }),
                 prompt_token_id_logprobs: None,

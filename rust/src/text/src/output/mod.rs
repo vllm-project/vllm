@@ -181,12 +181,7 @@ mod tests {
                     first_token_id: 0,
                     first_token: "o".to_string(),
                     scored_positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "p".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "p", -0.1, 1)],
                     }],
                 }),
                 prompt_token_id_logprobs: None,
@@ -199,20 +194,10 @@ mod tests {
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![
                             DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "a".to_string(),
-                                    logprob: -0.2,
-                                    rank: 1,
-                                }],
+                                entries: vec![DecodedTokenLogprob::from_text(0, "a", -0.2, 1)],
                             },
                             DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "bc".to_string(),
-                                    logprob: -0.3,
-                                    rank: 1,
-                                }],
+                                entries: vec![DecodedTokenLogprob::from_text(0, "bc", -0.3, 1)],
                             },
                         ],
                     }),
@@ -245,12 +230,7 @@ mod tests {
                 first_token_id: 0,
                 first_token: "o".to_string(),
                 scored_positions: vec![DecodedPositionLogprobs {
-                    entries: vec![DecodedTokenLogprob {
-                        token_id: 0,
-                        token: "p".to_string(),
-                        logprob: -0.1,
-                        rank: 1,
-                    }],
+                    entries: vec![DecodedTokenLogprob::from_text(0, "p", -0.1, 1)],
                 }],
             })
         );
@@ -259,20 +239,10 @@ mod tests {
             Some(DecodedLogprobs {
                 positions: vec![
                     DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "a".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "a", -0.2, 1)],
                     },
                     DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "bc".to_string(),
-                            logprob: -0.3,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "bc", -0.3, 1)],
                     },
                 ],
             })
@@ -296,20 +266,10 @@ mod tests {
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![
                             DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "h".to_string(),
-                                    logprob: -0.1,
-                                    rank: 1,
-                                }],
+                                entries: vec![DecodedTokenLogprob::from_text(0, "h", -0.1, 1)],
                             },
                             DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "e".to_string(),
-                                    logprob: -0.2,
-                                    rank: 1,
-                                }],
+                                entries: vec![DecodedTokenLogprob::from_text(0, "e", -0.2, 1)],
                             },
                         ],
                     }),
@@ -326,28 +286,13 @@ mod tests {
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![
                             DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "l".to_string(),
-                                    logprob: -0.3,
-                                    rank: 1,
-                                }],
+                                entries: vec![DecodedTokenLogprob::from_text(0, "l", -0.3, 1)],
                             },
                             DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "l".to_string(),
-                                    logprob: -0.4,
-                                    rank: 1,
-                                }],
+                                entries: vec![DecodedTokenLogprob::from_text(0, "l", -0.4, 1)],
                             },
                             DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "o".to_string(),
-                                    logprob: -0.5,
-                                    rank: 1,
-                                }],
+                                entries: vec![DecodedTokenLogprob::from_text(0, "o", -0.5, 1)],
                             },
                         ],
                     }),
@@ -381,44 +326,19 @@ mod tests {
             Some(DecodedLogprobs {
                 positions: vec![
                     DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "h".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "h", -0.1, 1)],
                     },
                     DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "e".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "e", -0.2, 1)],
                     },
                     DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "l".to_string(),
-                            logprob: -0.3,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "l", -0.3, 1)],
                     },
                     DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "l".to_string(),
-                            logprob: -0.4,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "l", -0.4, 1)],
                     },
                     DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "o".to_string(),
-                            logprob: -0.5,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "o", -0.5, 1)],
                     },
                 ],
             })
