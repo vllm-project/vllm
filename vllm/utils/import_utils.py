@@ -668,6 +668,12 @@ def has_mori() -> bool:
     return _has_module("mori")
 
 
+def has_flydsl() -> bool:
+    """Whether the optional `flydsl` package and the APIs vLLM's FlyDSL
+    kernels use (`flydsl.compiler`, `flydsl.expr`) are available."""
+    return _has_module("flydsl.compiler") and _has_module("flydsl.expr")
+
+
 # First release with single-node CCO windows (ROCm/mori#704).
 MORI_EPV2_MIN_VERSION = "1.2.4"
 

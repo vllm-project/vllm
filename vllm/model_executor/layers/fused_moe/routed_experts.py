@@ -262,6 +262,13 @@ class RoutedExperts(PluggableLayer):
             if p is not None and p.ndim > 1 and p.numel() > 2 * p.shape[0]:
                 p.fill_on_reload = True
 
+    def process_weights_after_loading(self) -> None:
+        """Every weight load and update ends here (`finalize_model_weights`),
+        kernel-format updates included, which skip the quant method."""
+        kernel = getattr(self.quant_method, "moe_kernel", None)
+        if kernel is not None:
+            kernel.fused_experts.refresh_constants(self)
+
     # TODO(bnell): Temporary hack. Get rid of this.
     def _replace_quant_method(self, quant_method: FusedMoEMethodBase):
         self.quant_method = quant_method

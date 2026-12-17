@@ -1428,6 +1428,14 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/moe_w4a8_decode_rdna3.cu")
   endif()
 
+  # RDNA4 (gfx1200, gfx1201) kernels.
+  set(VLLM_ROCM_HAS_GFX12 OFF)
+  if(VLLM_GPU_ARCHES MATCHES "gfx120[01]")
+    set(VLLM_ROCM_HAS_GFX12 ON)
+    list(APPEND VLLM_ROCM_EXT_SRC
+      "csrc/rocm/moe_mxfp4_decode_rdna4.cu")
+  endif()
+
   # RDNA attention kernels (gfx1150, gfx1151, gfx1152, gfx1153; RDNA4: gfx1200,
   # gfx1201).
   set(VLLM_ROCM_HAS_RDNA_ATTN OFF)
@@ -1460,6 +1468,9 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   endif()
   if(VLLM_ROCM_HAS_GFX11)
     target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX11)
+  endif()
+  if(VLLM_ROCM_HAS_GFX12)
+    target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX12)
   endif()
 endif()
 

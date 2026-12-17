@@ -45,7 +45,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (  # noqa:
     kInt4StaticAsym,
     kInt8Static,
 )
-from vllm.platforms.rocm import on_gfx1100  # noqa: E402
+from vllm.platforms.rocm import on_gfx1100, on_rdna4  # noqa: E402
 
 gfx1100_only = pytest.mark.skipif(
     not on_gfx1100(),
@@ -72,6 +72,9 @@ RDNA3_CU_FILES = [
 # Built whenever any gfx11 target is requested, not only gfx1100.
 GFX11_OPS = ["moe_w4a8_decode_rdna3"]
 GFX11_CU_FILES = ["moe_w4a8_decode_rdna3.cu"]
+# Built whenever gfx1200 or gfx1201 is requested.
+GFX12_OPS = ["moe_mxfp4_decode_rdna4"]
+GFX12_CU_FILES = ["moe_mxfp4_decode_rdna4.cu"]
 # torch_bindings.cpp guards that keep RDNA ops out of CDNA builds: gfx1100
 # for the W4A16 kernels above, gfx115x for the RDNA3.5-only ones, gfx11 for
 # the kernels built for every gfx11 target.
@@ -80,6 +83,8 @@ RDNA_GUARDS = (
     "#ifdef VLLM_ROCM_GFX115X",
     "#ifdef VLLM_ROCM_GFX11",
 )
+# The gfx12 guard, apart from the RDNA3 ones: RDNA3 code under it is outside.
+GFX12_GUARD = "#ifdef VLLM_ROCM_GFX12"
 
 
 def _on_gfx11() -> bool:
@@ -187,6 +192,15 @@ def test_gfx11_op_registered_on_gfx11(op_name):
     )
 
 
+@pytest.mark.skipif(not on_rdna4(), reason="Requires gfx1200/gfx1201 hardware")
+@pytest.mark.parametrize("op_name", GFX12_OPS)
+def test_gfx12_op_registered_on_rdna4(op_name):
+    assert hasattr(torch.ops._rocm_C, op_name), (
+        f"_rocm_C.{op_name} not registered — check CMakeLists.txt "
+        "VLLM_ROCM_HAS_GFX12 and torch_bindings.cpp #ifdef VLLM_ROCM_GFX12"
+    )
+
+
 # ============================================================================
 # Part B: NEGATIVE — compile-level verification on non-gfx1100
 # ============================================================================
@@ -262,8 +276,9 @@ class TestCMakeGuards:
         [
             ('VLLM_GPU_ARCHES MATCHES "gfx1100"', RDNA3_CU_FILES),
             ('VLLM_GPU_ARCHES MATCHES "gfx11[0-9]+"', GFX11_CU_FILES),
+            ('VLLM_GPU_ARCHES MATCHES "gfx120[01]"', GFX12_CU_FILES),
         ],
-        ids=["gfx1100", "gfx11"],
+        ids=["gfx1100", "gfx11", "gfx12"],
     )
     def test_cu_files_inside_arch_conditional(self, arch_marker, cu_files):
         """RDNA .cu files must be listed inside their
@@ -290,8 +305,9 @@ class TestCMakeGuards:
         [
             ("VLLM_ROCM_HAS_GFX1100", "VLLM_ROCM_GFX1100"),
             ("VLLM_ROCM_HAS_GFX11", "VLLM_ROCM_GFX11"),
+            ("VLLM_ROCM_HAS_GFX12", "VLLM_ROCM_GFX12"),
         ],
-        ids=["gfx1100", "gfx11"],
+        ids=["gfx1100", "gfx11", "gfx12"],
     )
     def test_compile_definition_inside_conditional(self, has_flag, define):
         """The compile definition must only be set inside
@@ -353,20 +369,36 @@ class TestTorchBindingsGuards:
             + "\n".join(f"  L{n}: {s}" for n, s in rdna3_lines_outside)
         )
 
-    def test_gfx11_ops_inside_gfx11_ifdef(self):
+    @pytest.mark.parametrize(
+        "ops,expected_guard",
+        [
+            (GFX11_OPS, "#ifdef VLLM_ROCM_GFX11"),
+            (GFX12_OPS, GFX12_GUARD),
+        ],
+        ids=["gfx11", "gfx12"],
+    )
+    def test_gfx1x_ops_inside_their_ifdef(self, ops, expected_guard):
         """The gfx11 ops must be registered under #ifdef VLLM_ROCM_GFX11, not
-        the gfx1100 guard, so gfx1150/gfx1151-only builds register them."""
+        the gfx1100 guard, so gfx1150/gfx1151-only builds register them; the
+        gfx12 ops under #ifdef VLLM_ROCM_GFX12, so CDNA and gfx11 builds do
+        not."""
         src = self._read_bindings()
         guard = None
+        defined, implemented = set(), set()
         for i, line in enumerate(src.splitlines(), 1):
-            if line.strip() in RDNA_GUARDS:
+            if line.strip() in (*RDNA_GUARDS, GFX12_GUARD):
                 guard = line.strip()
             elif line.strip() == "#endif":
                 guard = None
-            if any(f'"{op}' in line for op in GFX11_OPS):
-                assert guard == "#ifdef VLLM_ROCM_GFX11", (
-                    f"L{i}: gfx11 op registered under {guard}: {line.strip()}"
-                )
+            for op in ops:
+                if f'"{op}' in line:
+                    assert guard == expected_guard, (
+                        f"L{i}: op registered under {guard}: {line.strip()}"
+                    )
+                    (implemented if f'.impl("{op}"' in line else defined).add(op)
+        assert defined == implemented == set(ops), (
+            f"defined {defined}, implemented {implemented}"
+        )
 
     def test_no_unconditional_rdna3_includes(self):
         """No #include of RDNA3-specific headers outside the guard."""
