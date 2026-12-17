@@ -167,6 +167,10 @@ vllm serve <model> \
 
 Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model and parallel configuration are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
 
+## ROCm Host Memory Limit
+
+On ROCm, the amdgpu driver charges every host memory registration, once per registering process, against a node-wide limit of about `RAM - RAM/64 - 1.5 GiB`. With the replicated layout every local worker registers the shared region, so the charge is `local_world_size` times the region. `CPUOffloadingSpec` uses the shared region only when that charge, for all DP engines, fits after leaving 10 GiB per worker for its other host allocations, and only when all workers are on one node (with the Ray backend, which vLLM sees as one node, give every node the same RAM and `amdgpu.no_system_mem_limit` setting); otherwise it falls back to a private buffer per worker (no deduplication) and logs the largest `cpu_bytes_to_use` that fits (as a number of offloaded blocks when the tier is sized by `default_num_blocks`). `TieringOffloadingSpec` has no fallback and fails at startup instead. Booting with `amdgpu.no_system_mem_limit=1` lifts the limit for every process on the node.
+
 ## `kv_connector_extra_config` Reference
 
 | Key | Required | Default | Scope | Notes |

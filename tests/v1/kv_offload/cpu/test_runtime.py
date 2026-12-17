@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for the CPU offload runtime factory."""
 
+from unittest.mock import MagicMock
+
 import pytest
 
 import vllm.v1.kv_offload.cpu.platforms.factory as platform_module
@@ -28,7 +30,9 @@ PAGE = 0x100
         (
             PlatformEnum.ROCM,
             RocmRuntime,
-            RuntimeCapabilities(cpu_offload=True),
+            RuntimeCapabilities(
+                cpu_offload=True, shared_region=True, host_registration_limit=True
+            ),
         ),
         (
             PlatformEnum.XPU,
@@ -83,3 +87,35 @@ def test_descriptor_buffers_use_platform_pointer_dtype() -> None:
     assert src.dtype == engine.ptr_dtype
     assert dst.dtype == engine.ptr_dtype
     assert sizes.dtype == engine.ptr_dtype
+
+
+@pytest.mark.parametrize(
+    ("mem_total", "no_system_mem_limit", "expected"),
+    [
+        # mem - mem/64 - 1.5 GiB.
+        pytest.param(
+            1536 << 30, "N\n", (1536 << 30) - (24 << 30) - (3 << 29), id="large-node"
+        ),
+        pytest.param(1536 << 30, "Y\n", None, id="limit-disabled"),
+        pytest.param(
+            1536 << 30, None, (1536 << 30) - (24 << 30) - (3 << 29), id="no-amdgpu"
+        ),
+    ],
+)
+def test_rocm_host_registration_budget(
+    monkeypatch, tmp_path, mem_total, no_system_mem_limit, expected
+):
+    import vllm.v1.kv_offload.cpu.platforms.rocm as rocm_platform
+
+    param = tmp_path / "no_system_mem_limit"
+    if no_system_mem_limit is not None:
+        param.write_text(no_system_mem_limit)
+    monkeypatch.setattr(rocm_platform, "_KFD_NO_SYSTEM_MEM_LIMIT", str(param))
+    monkeypatch.setattr(
+        rocm_platform.psutil, "virtual_memory", lambda: MagicMock(total=mem_total)
+    )
+
+    # 10 GiB of the limit is left for each worker's other host allocations.
+    budget = RocmRuntime().host_registration_budget(8)
+    assert budget == (None if expected is None else expected - 8 * (10 << 30))
+    assert CudaRuntime().host_registration_budget(8) is None
