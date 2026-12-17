@@ -11,6 +11,7 @@ import torch
 import vllm.device_allocator.cumem as cumem
 import vllm.envs as envs
 from vllm import LLM, AsyncEngineArgs, AsyncLLMEngine, SamplingParams
+from vllm.device_allocator import get_mem_allocator_instance
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
@@ -134,7 +135,7 @@ def _embed_tokens(worker) -> torch.Tensor:
 
 
 def _allocator_tag_for_tensor(tensor: torch.Tensor) -> str | None:
-    allocator = cumem.CuMemAllocator.get_instance()
+    allocator = get_mem_allocator_instance()
     ptr = tensor.untyped_storage().data_ptr()
     for base, data in allocator.pointer_to_data.items():
         if base <= ptr < base + data.handle[1]:

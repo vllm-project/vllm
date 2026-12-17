@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 import numpy as np
@@ -102,11 +102,14 @@ def _gather_draft_sampled_kernel(
     expanded_local_pos_ptr,
     # [max_num_reqs]
     prefill_len_ptr,
+    # [max_num_reqs]
+    num_drafts_ptr,
     # [max_num_reqs, num_speculative_steps] or None
     draft_tokens_ptr,
     draft_tokens_stride,
     num_draft_cols,
     num_logits,
+    HAS_NUM_DRAFTS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     block = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -122,6 +125,11 @@ def _gather_draft_sampled_kernel(
     # padded first step after a P/D remote KV load).
     is_draft = local_pos > 0
     is_placeholder = is_draft & (pos - local_pos < prefill_len)
+    if HAS_NUM_DRAFTS:
+        # So are the slots past the drafts a drafter that stopped early made:
+        # draft i sits at local position i + 1.
+        num_drafts = tl.load(num_drafts_ptr + req_state_idx, mask=mask)
+        is_placeholder |= local_pos > num_drafts
     if draft_tokens_ptr is not None:
         # combine_sampled_and_draft_tokens clamps -1 draft sentinels to 0 in
         # input_ids for embedding safety; check req_states.draft_tokens so
@@ -148,13 +156,16 @@ def gather_draft_sampled(
     expanded_idx_mapping: torch.Tensor,
     expanded_local_pos: torch.Tensor,
     prefill_len: torch.Tensor,
+    num_drafts: torch.Tensor | None = None,
     draft_tokens: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather the input token and position of each logits row.
 
     Draft rows of requests that have not yet sampled past their prefill, or
     whose draft slot in `draft_tokens` carries the `-1` unproposed sentinel,
-    are set to -1 so that the rejection kernels reject them.
+    are set to -1 so that the rejection kernels reject them, and with
+    `num_drafts` (per request state), so are the draft rows past each
+    request's count.
     """
     num_logits = logits_indices.shape[0]
     draft_sampled = input_ids.new_empty(num_logits)
@@ -173,10 +184,12 @@ def gather_draft_sampled(
         expanded_idx_mapping,
         expanded_local_pos,
         prefill_len,
+        num_drafts if num_drafts is not None else prefill_len,
         draft_tokens_ptr,
         draft_tokens_stride,
         num_draft_cols,
         num_logits,
+        HAS_NUM_DRAFTS=num_drafts is not None,
         BLOCK_SIZE=BLOCK_SIZE,
     )
     return draft_sampled, pos
@@ -316,32 +329,51 @@ class RejectionSampler:
             expanded_local_pos,
             seq_lens_upper_bound_np,
         )
-        sampled, num_sampled = rejection_sample(
-            processed_logits,
-            draft_logits,
-            draft_sampled,
-            cu_num_logits,
-            pos,
-            idx_mapping,
-            expanded_idx_mapping,
-            expanded_local_pos,
-            self.sampler.sampling_states.temperature.gpu,
-            self.sampler.sampling_states.seeds.gpu,
-            self.num_speculative_steps,
-            self.synthetic_conditional_rates,
-            draft_temperature=self.sampler.sampling_states.draft_temperature.gpu,
-            use_fp64=self.sampler.use_fp64_gumbel,
-            use_block_verification=self.use_block_verification,
-            fly_window_size=self.fly_window_size,
-            fly_entropy_threshold=self.fly_entropy_threshold,
-            fly_entropy_top_k=self.fly_entropy_top_k,
-            skip_masked_vocab_blocks=bool(
-                np.any(self.sampler.may_mask_logits[idx_mapping_np])
-            ),
-            **self._watermarking_kwargs(
+        temperature = self.sampler.sampling_states.temperature.gpu
+        restore_logits: Callable[[], None] | None = None
+        watermarking_kwargs: dict[str, Any] = {}
+        if draft_logits is not None:
+            watermarking_kwargs = self._watermarking_kwargs(
                 draft_sampled, expanded_idx_mapping, expanded_local_pos
-            ),
-        )
+            )
+        elif self.watermark_key is not None:
+            assert isinstance(self.sampler, GPUWatermarkSampler)
+            temperature, restore_logits = self.sampler.set_watermarked_sample_as_argmax(
+                processed_logits,
+                expanded_idx_mapping,
+                idx_mapping_np,
+                pos,
+                draft_sampled,
+                expanded_local_pos,
+            )
+        try:
+            sampled, num_sampled = rejection_sample(
+                processed_logits,
+                draft_logits,
+                draft_sampled,
+                cu_num_logits,
+                pos,
+                idx_mapping,
+                expanded_idx_mapping,
+                expanded_local_pos,
+                temperature,
+                self.sampler.sampling_states.seeds.gpu,
+                self.num_speculative_steps,
+                self.synthetic_conditional_rates,
+                draft_temperature=self.sampler.sampling_states.draft_temperature.gpu,
+                use_fp64=self.sampler.use_fp64_gumbel,
+                use_block_verification=self.use_block_verification,
+                fly_window_size=self.fly_window_size,
+                fly_entropy_threshold=self.fly_entropy_threshold,
+                fly_entropy_top_k=self.fly_entropy_top_k,
+                skip_masked_vocab_blocks=bool(
+                    np.any(self.sampler.may_mask_logits[idx_mapping_np])
+                ),
+                **watermarking_kwargs,
+            )
+        finally:
+            if restore_logits is not None:
+                restore_logits()
         if self.sampler.trace_replay_state is not None:
             self.sampler.trace_replay_state.apply_trace_to_verified(
                 sampled, num_sampled, draft_sampled, cu_num_logits, idx_mapping
@@ -468,7 +500,11 @@ class RejectionSampler:
         logits: torch.Tensor,
         input_batch: InputBatch,
         draft_logits: DraftLogitsCache | None = None,
+        num_drafts: torch.Tensor | None = None,
     ) -> SamplerOutput:
+        """`num_drafts`: per request state, the drafts its drafter made, if it
+        can stop before filling every draft slot. Verification treats the slots
+        past it as placeholders and samples the first from the target."""
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
@@ -480,6 +516,7 @@ class RejectionSampler:
             input_batch.expanded_idx_mapping,
             input_batch.expanded_local_pos,
             self.sampler.req_states.prefill_len.gpu,
+            num_drafts,
             getattr(self.sampler.req_states, "draft_tokens", None),
         )
 
