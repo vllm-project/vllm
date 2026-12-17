@@ -799,7 +799,6 @@ class HeldKeysStore(StoreLoadBackend):
         self.evictions: list[set[tuple[int, int]] | None] = []
         # The keys of the last lookup, as (group id, start, end).
         self.asked: list[tuple[int, int, int]] = []
-        self.discarded: list[str] = []
         self._loads: list[StoreLoadJob] = []
 
     def prefetch(self, request_id, keys):
@@ -831,9 +830,6 @@ class HeldKeysStore(StoreLoadBackend):
     def take_loads(self) -> list[StoreLoadJob]:
         loads, self._loads = self._loads, []
         return loads
-
-    def discard_lookup(self, request_id):
-        self.discarded.append(request_id)
 
 
 def make_store_load_planner(
