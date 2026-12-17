@@ -215,11 +215,13 @@ PARALLEL_SIZES = "tensor, pipeline, data and context parallel sizes of 1"
             "no sampling-mask output (return_sampling_mask)",
             id="return_sampling_mask",
         ),
+        # Routed experts or hidden states.
         pytest.param(
             "aux_output_config.enabled",
             True,
-            "no routed-expert output (--enable-return-routed-experts)",
-            id="routed_experts",
+            "no auxiliary outputs "
+            "(--enable-return-routed-experts, --aux-output-config)",
+            id="aux_outputs",
         ),
         pytest.param(
             "kv_transfer_config",

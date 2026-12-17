@@ -52,8 +52,9 @@ def check_requirements(vllm_config: VllmConfig) -> None:
         "no sampling-mask output (return_sampling_mask)": (
             not model_config.return_sampling_mask
         ),
-        # Routed-expert capture takes the accepted rows to be the first rows.
-        "no routed-expert output (--enable-return-routed-experts)": (
+        # The capture of an auxiliary output (routed experts, hidden states)
+        # takes the accepted rows to be the first rows.
+        "no auxiliary outputs (--enable-return-routed-experts, --aux-output-config)": (
             not vllm_config.aux_output_config.enabled
         ),
         # A connector that stores rows before the commit gets them in node

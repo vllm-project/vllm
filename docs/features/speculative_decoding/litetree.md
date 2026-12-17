@@ -229,11 +229,13 @@ reveal the next.
   modes `NONE` and `PIECEWISE` are refused; vLLM turns `FULL` into
   `FULL_AND_PIECEWISE` for a Mamba model.
 - No custom logits processors (`--logits-processors` or an installed plugin),
-  no `--return-sampling-mask`, no `--enable-return-routed-experts`, no KV
-  connector (`--kv-transfer-config`, `--kv-offloading-size`), no
-  `--watermark-config`, no trace replay (`--enable-trace-replay`), no
-  batch-sharded sampling (`--enable-batch-sharded-sampling`) and no
-  microbatching (`--enable-dbo`, or a `--ubatch-size` above 1).
+  no `--return-sampling-mask`, no auxiliary outputs
+  (`--enable-return-routed-experts`, or hidden states with
+  `--aux-output-config`), no KV connector (`--kv-transfer-config`,
+  `--kv-offloading-size`), no `--watermark-config`, no trace replay
+  (`--enable-trace-replay`), no batch-sharded sampling
+  (`--enable-batch-sharded-sampling`) and no microbatching (`--enable-dbo`,
+  or a `--ubatch-size` above 1).
 - A tree head in the drafter checkpoint that fits the target and the drafter;
   see [Checkpoint requirements](#checkpoint-requirements).
 - CuTe DSL (`nvidia-cutlass-dsl`) and FlashInfer, which vLLM's CUDA requirements
