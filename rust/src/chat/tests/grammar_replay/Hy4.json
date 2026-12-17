@@ -1,0 +1,654 @@
+{
+  "model_id": "tencent/Hy4",
+  "vocab_size": 120832,
+  "all_stop_token_ids": [120025],
+  "grammars": [
+    {
+      "grammar": {
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think:opensource>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think:opensource>"
+                }
+              ]
+            },
+            {
+              "type": "triggered_tags",
+              "triggers": [
+                "<tool_calls:opensource>"
+              ],
+              "tags": [
+                {
+                  "type": "tag",
+                  "begin": "<tool_calls:opensource>",
+                  "content": {
+                    "type": "tags_with_separator",
+                    "tags": [
+                      {
+                        "type": "tag",
+                        "begin": "<tool_call:opensource>get_weather",
+                        "content": {
+                          "type": "tag",
+                          "begin": "<arg_key:opensource>location</arg_key:opensource><arg_value:opensource>",
+                          "content": {
+                            "type": "any_text",
+                            "excludes": [
+                              "<tool_calls:opensource>",
+                              "</tool_calls:opensource>",
+                              "<tool_call:opensource>",
+                              "</tool_call:opensource>",
+                              "<arg_key:opensource>",
+                              "</arg_key:opensource>",
+                              "<arg_value:opensource>",
+                              "</arg_value:opensource>"
+                            ],
+                            "max_tokens": null,
+                            "max_chars": null
+                          },
+                          "end": "</arg_value:opensource>"
+                        },
+                        "end": "</tool_call:opensource>"
+                      },
+                      {
+                        "type": "tag",
+                        "begin": "<tool_call:opensource>add",
+                        "content": {
+                          "type": "sequence",
+                          "elements": [
+                            {
+                              "type": "tag",
+                              "begin": "<arg_key:opensource>y</arg_key:opensource><arg_value:opensource>",
+                              "content": {
+                                "type": "json_schema",
+                                "json_schema": {
+                                  "type": "number"
+                                },
+                                "style": "json",
+                                "any_order": false,
+                                "max_whitespace_cnt": null,
+                                "excludes": [
+                                  "<tool_calls:opensource>",
+                                  "</tool_calls:opensource>",
+                                  "<tool_call:opensource>",
+                                  "</tool_call:opensource>",
+                                  "<arg_key:opensource>",
+                                  "</arg_key:opensource>",
+                                  "<arg_value:opensource>",
+                                  "</arg_value:opensource>"
+                                ]
+                              },
+                              "end": "</arg_value:opensource>"
+                            },
+                            {
+                              "type": "tag",
+                              "begin": "<arg_key:opensource>x</arg_key:opensource><arg_value:opensource>",
+                              "content": {
+                                "type": "json_schema",
+                                "json_schema": {
+                                  "type": "number"
+                                },
+                                "style": "json",
+                                "any_order": false,
+                                "max_whitespace_cnt": null,
+                                "excludes": [
+                                  "<tool_calls:opensource>",
+                                  "</tool_calls:opensource>",
+                                  "<tool_call:opensource>",
+                                  "</tool_call:opensource>",
+                                  "<arg_key:opensource>",
+                                  "</arg_key:opensource>",
+                                  "<arg_value:opensource>",
+                                  "</arg_value:opensource>"
+                                ]
+                              },
+                              "end": "</arg_value:opensource>"
+                            },
+                            {
+                              "type": "tag",
+                              "begin": "<arg_key:opensource>items</arg_key:opensource><arg_value:opensource>",
+                              "content": {
+                                "type": "json_schema",
+                                "json_schema": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "style": "json",
+                                "any_order": false,
+                                "max_whitespace_cnt": null,
+                                "excludes": [
+                                  "<tool_calls:opensource>",
+                                  "</tool_calls:opensource>",
+                                  "<tool_call:opensource>",
+                                  "</tool_call:opensource>",
+                                  "<arg_key:opensource>",
+                                  "</arg_key:opensource>",
+                                  "<arg_value:opensource>",
+                                  "</arg_value:opensource>"
+                                ]
+                              },
+                              "end": "</arg_value:opensource>"
+                            }
+                          ]
+                        },
+                        "end": "</tool_call:opensource>"
+                      }
+                    ],
+                    "separator": "",
+                    "at_least_one": true,
+                    "stop_after_first": false
+                  },
+                  "end": "</tool_calls:opensource>"
+                }
+              ],
+              "at_least_one": false,
+              "stop_after_first": true,
+              "excludes": []
+            }
+          ]
+        },
+        "coverage": "from_token_zero"
+      },
+      "generations": {
+        "auto": {
+          "completion": "Need call the weather and add tools.</think:opensource>I will call the tools.<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>location</arg_key:opensource><arg_value:opensource>Shanghai</arg_value:opensource></tool_call:opensource><tool_call:opensource>add<arg_key:opensource>y</arg_key:opensource><arg_value:opensource>1.0</arg_value:opensource><arg_key:opensource>x</arg_key:opensource><arg_value:opensource>2</arg_value:opensource><arg_key:opensource>items</arg_key:opensource><arg_value:opensource>[\"left\", \"right\"]</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+          "generation_token_ids": [42603, 1971, 269, 13328, 303, 1147, 5885, 13, 120030, 40, 842, 1971, 269, 5885, 13, 120035, 120033, 998, 62, 49005, 120040, 23277, 120041, 120042, 83831, 120043, 120034, 120033, 2234, 120040, 88, 120041, 120042, 16, 13, 15, 120043, 120040, 87, 120041, 120042, 17, 120043, 120040, 13813, 120041, 120042, 7266, 1504, 1453, 549, 1272, 7081, 120043, 120034, 120036, 120025]
+        }
+      }
+    },
+    {
+      "grammar": {
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think:opensource>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think:opensource>"
+                }
+              ]
+            },
+            {
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "const_string",
+                  "value": "<tool_calls:opensource>"
+                },
+                {
+                  "type": "tags_with_separator",
+                  "tags": [
+                    {
+                      "type": "tag",
+                      "begin": "<tool_call:opensource>get_weather",
+                      "content": {
+                        "type": "tag",
+                        "begin": "<arg_key:opensource>location</arg_key:opensource><arg_value:opensource>",
+                        "content": {
+                          "type": "any_text",
+                          "excludes": [
+                            "<tool_calls:opensource>",
+                            "</tool_calls:opensource>",
+                            "<tool_call:opensource>",
+                            "</tool_call:opensource>",
+                            "<arg_key:opensource>",
+                            "</arg_key:opensource>",
+                            "<arg_value:opensource>",
+                            "</arg_value:opensource>"
+                          ],
+                          "max_tokens": null,
+                          "max_chars": null
+                        },
+                        "end": "</arg_value:opensource>"
+                      },
+                      "end": "</tool_call:opensource>"
+                    },
+                    {
+                      "type": "tag",
+                      "begin": "<tool_call:opensource>add",
+                      "content": {
+                        "type": "sequence",
+                        "elements": [
+                          {
+                            "type": "tag",
+                            "begin": "<arg_key:opensource>y</arg_key:opensource><arg_value:opensource>",
+                            "content": {
+                              "type": "json_schema",
+                              "json_schema": {
+                                "type": "number"
+                              },
+                              "style": "json",
+                              "any_order": false,
+                              "max_whitespace_cnt": null,
+                              "excludes": [
+                                "<tool_calls:opensource>",
+                                "</tool_calls:opensource>",
+                                "<tool_call:opensource>",
+                                "</tool_call:opensource>",
+                                "<arg_key:opensource>",
+                                "</arg_key:opensource>",
+                                "<arg_value:opensource>",
+                                "</arg_value:opensource>"
+                              ]
+                            },
+                            "end": "</arg_value:opensource>"
+                          },
+                          {
+                            "type": "tag",
+                            "begin": "<arg_key:opensource>x</arg_key:opensource><arg_value:opensource>",
+                            "content": {
+                              "type": "json_schema",
+                              "json_schema": {
+                                "type": "number"
+                              },
+                              "style": "json",
+                              "any_order": false,
+                              "max_whitespace_cnt": null,
+                              "excludes": [
+                                "<tool_calls:opensource>",
+                                "</tool_calls:opensource>",
+                                "<tool_call:opensource>",
+                                "</tool_call:opensource>",
+                                "<arg_key:opensource>",
+                                "</arg_key:opensource>",
+                                "<arg_value:opensource>",
+                                "</arg_value:opensource>"
+                              ]
+                            },
+                            "end": "</arg_value:opensource>"
+                          },
+                          {
+                            "type": "tag",
+                            "begin": "<arg_key:opensource>items</arg_key:opensource><arg_value:opensource>",
+                            "content": {
+                              "type": "json_schema",
+                              "json_schema": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
+                              },
+                              "style": "json",
+                              "any_order": false,
+                              "max_whitespace_cnt": null,
+                              "excludes": [
+                                "<tool_calls:opensource>",
+                                "</tool_calls:opensource>",
+                                "<tool_call:opensource>",
+                                "</tool_call:opensource>",
+                                "<arg_key:opensource>",
+                                "</arg_key:opensource>",
+                                "<arg_value:opensource>",
+                                "</arg_value:opensource>"
+                              ]
+                            },
+                            "end": "</arg_value:opensource>"
+                          }
+                        ]
+                      },
+                      "end": "</tool_call:opensource>"
+                    }
+                  ],
+                  "separator": "",
+                  "at_least_one": true,
+                  "stop_after_first": false
+                },
+                {
+                  "type": "const_string",
+                  "value": "</tool_calls:opensource>"
+                }
+              ]
+            }
+          ]
+        },
+        "coverage": "from_token_zero"
+      },
+      "generations": {
+        "required": {
+          "completion": "Need call the weather and add tools.</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>location</arg_key:opensource><arg_value:opensource>Shanghai</arg_value:opensource></tool_call:opensource><tool_call:opensource>add<arg_key:opensource>y</arg_key:opensource><arg_value:opensource>1.0</arg_value:opensource><arg_key:opensource>x</arg_key:opensource><arg_value:opensource>2</arg_value:opensource><arg_key:opensource>items</arg_key:opensource><arg_value:opensource>[\"left\", \"right\"]</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+          "generation_token_ids": [42603, 1971, 269, 13328, 303, 1147, 5885, 13, 120030, 120035, 120033, 998, 62, 49005, 120040, 23277, 120041, 120042, 83831, 120043, 120034, 120033, 2234, 120040, 88, 120041, 120042, 16, 13, 15, 120043, 120040, 87, 120041, 120042, 17, 120043, 120040, 13813, 120041, 120042, 7266, 1504, 1453, 549, 1272, 7081, 120043, 120034, 120036, 120025]
+        }
+      }
+    },
+    {
+      "grammar": {
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think:opensource>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think:opensource>"
+                }
+              ]
+            },
+            {
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "const_string",
+                  "value": "<tool_calls:opensource>"
+                },
+                {
+                  "type": "tags_with_separator",
+                  "tags": [
+                    {
+                      "type": "tag",
+                      "begin": "<tool_call:opensource>get_weather",
+                      "content": {
+                        "type": "tag",
+                        "begin": "<arg_key:opensource>location</arg_key:opensource><arg_value:opensource>",
+                        "content": {
+                          "type": "any_text",
+                          "excludes": [
+                            "<tool_calls:opensource>",
+                            "</tool_calls:opensource>",
+                            "<tool_call:opensource>",
+                            "</tool_call:opensource>",
+                            "<arg_key:opensource>",
+                            "</arg_key:opensource>",
+                            "<arg_value:opensource>",
+                            "</arg_value:opensource>"
+                          ],
+                          "max_tokens": null,
+                          "max_chars": null
+                        },
+                        "end": "</arg_value:opensource>"
+                      },
+                      "end": "</tool_call:opensource>"
+                    }
+                  ],
+                  "separator": "",
+                  "at_least_one": true,
+                  "stop_after_first": true
+                },
+                {
+                  "type": "const_string",
+                  "value": "</tool_calls:opensource>"
+                }
+              ]
+            }
+          ]
+        },
+        "coverage": "from_token_zero"
+      },
+      "generations": {
+        "named": {
+          "completion": "Need call the weather and add tools.</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>location</arg_key:opensource><arg_value:opensource>Shanghai</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+          "generation_token_ids": [42603, 1971, 269, 13328, 303, 1147, 5885, 13, 120030, 120035, 120033, 998, 62, 49005, 120040, 23277, 120041, 120042, 83831, 120043, 120034, 120036, 120025]
+        }
+      }
+    },
+    {
+      "grammar": {
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think:opensource>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think:opensource>"
+                }
+              ]
+            },
+            {
+              "type": "json_schema",
+              "json_schema": {
+                "type": "object",
+                "properties": {
+                  "answer": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "answer"
+                ]
+              },
+              "style": "json",
+              "any_order": false,
+              "max_whitespace_cnt": null,
+              "excludes": []
+            }
+          ]
+        },
+        "coverage": "from_token_zero"
+      },
+      "generations": {
+        "none_schema": {
+          "completion": "Need call the weather and add tools.</think:opensource>{\"answer\":\"sunny\"}",
+          "generation_token_ids": [42603, 1971, 269, 13328, 303, 1147, 5885, 13, 120030, 16249, 21533, 10969, 82, 28878, 46715, 120025]
+        }
+      }
+    },
+    {
+      "grammar": {
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think:opensource>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think:opensource>"
+                }
+              ]
+            },
+            {
+              "type": "or",
+              "elements": [
+                {
+                  "type": "sequence",
+                  "elements": [
+                    {
+                      "type": "const_string",
+                      "value": "<tool_calls:opensource>"
+                    },
+                    {
+                      "type": "tags_with_separator",
+                      "tags": [
+                        {
+                          "type": "tag",
+                          "begin": "<tool_call:opensource>get_weather",
+                          "content": {
+                            "type": "tag",
+                            "begin": "<arg_key:opensource>location</arg_key:opensource><arg_value:opensource>",
+                            "content": {
+                              "type": "any_text",
+                              "excludes": [
+                                "<tool_calls:opensource>",
+                                "</tool_calls:opensource>",
+                                "<tool_call:opensource>",
+                                "</tool_call:opensource>",
+                                "<arg_key:opensource>",
+                                "</arg_key:opensource>",
+                                "<arg_value:opensource>",
+                                "</arg_value:opensource>"
+                              ],
+                              "max_tokens": null,
+                              "max_chars": null
+                            },
+                            "end": "</arg_value:opensource>"
+                          },
+                          "end": "</tool_call:opensource>"
+                        },
+                        {
+                          "type": "tag",
+                          "begin": "<tool_call:opensource>add",
+                          "content": {
+                            "type": "sequence",
+                            "elements": [
+                              {
+                                "type": "tag",
+                                "begin": "<arg_key:opensource>y</arg_key:opensource><arg_value:opensource>",
+                                "content": {
+                                  "type": "json_schema",
+                                  "json_schema": {
+                                    "type": "number"
+                                  },
+                                  "style": "json",
+                                  "any_order": false,
+                                  "max_whitespace_cnt": null,
+                                  "excludes": [
+                                    "<tool_calls:opensource>",
+                                    "</tool_calls:opensource>",
+                                    "<tool_call:opensource>",
+                                    "</tool_call:opensource>",
+                                    "<arg_key:opensource>",
+                                    "</arg_key:opensource>",
+                                    "<arg_value:opensource>",
+                                    "</arg_value:opensource>"
+                                  ]
+                                },
+                                "end": "</arg_value:opensource>"
+                              },
+                              {
+                                "type": "tag",
+                                "begin": "<arg_key:opensource>x</arg_key:opensource><arg_value:opensource>",
+                                "content": {
+                                  "type": "json_schema",
+                                  "json_schema": {
+                                    "type": "number"
+                                  },
+                                  "style": "json",
+                                  "any_order": false,
+                                  "max_whitespace_cnt": null,
+                                  "excludes": [
+                                    "<tool_calls:opensource>",
+                                    "</tool_calls:opensource>",
+                                    "<tool_call:opensource>",
+                                    "</tool_call:opensource>",
+                                    "<arg_key:opensource>",
+                                    "</arg_key:opensource>",
+                                    "<arg_value:opensource>",
+                                    "</arg_value:opensource>"
+                                  ]
+                                },
+                                "end": "</arg_value:opensource>"
+                              },
+                              {
+                                "type": "tag",
+                                "begin": "<arg_key:opensource>items</arg_key:opensource><arg_value:opensource>",
+                                "content": {
+                                  "type": "json_schema",
+                                  "json_schema": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "style": "json",
+                                  "any_order": false,
+                                  "max_whitespace_cnt": null,
+                                  "excludes": [
+                                    "<tool_calls:opensource>",
+                                    "</tool_calls:opensource>",
+                                    "<tool_call:opensource>",
+                                    "</tool_call:opensource>",
+                                    "<arg_key:opensource>",
+                                    "</arg_key:opensource>",
+                                    "<arg_value:opensource>",
+                                    "</arg_value:opensource>"
+                                  ]
+                                },
+                                "end": "</arg_value:opensource>"
+                              }
+                            ]
+                          },
+                          "end": "</tool_call:opensource>"
+                        }
+                      ],
+                      "separator": "",
+                      "at_least_one": true,
+                      "stop_after_first": false
+                    },
+                    {
+                      "type": "const_string",
+                      "value": "</tool_calls:opensource>"
+                    }
+                  ]
+                },
+                {
+                  "type": "json_schema",
+                  "json_schema": {
+                    "type": "object",
+                    "properties": {
+                      "answer": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "answer"
+                    ]
+                  },
+                  "style": "json",
+                  "any_order": false,
+                  "max_whitespace_cnt": null,
+                  "excludes": []
+                }
+              ]
+            }
+          ]
+        },
+        "coverage": "from_token_zero"
+      },
+      "generations": {
+        "auto_schema_content": {
+          "completion": "Need call the weather and add tools.</think:opensource>{\"answer\":\"sunny\"}",
+          "generation_token_ids": [42603, 1971, 269, 13328, 303, 1147, 5885, 13, 120030, 16249, 21533, 10969, 82, 28878, 46715, 120025]
+        },
+        "auto_schema_calls": {
+          "completion": "Need call the weather and add tools.</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>location</arg_key:opensource><arg_value:opensource>Shanghai</arg_value:opensource></tool_call:opensource><tool_call:opensource>add<arg_key:opensource>y</arg_key:opensource><arg_value:opensource>1.0</arg_value:opensource><arg_key:opensource>x</arg_key:opensource><arg_value:opensource>2</arg_value:opensource><arg_key:opensource>items</arg_key:opensource><arg_value:opensource>[\"left\", \"right\"]</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+          "generation_token_ids": [42603, 1971, 269, 13328, 303, 1147, 5885, 13, 120030, 120035, 120033, 998, 62, 49005, 120040, 23277, 120041, 120042, 83831, 120043, 120034, 120033, 2234, 120040, 88, 120041, 120042, 16, 13, 15, 120043, 120040, 87, 120041, 120042, 17, 120043, 120040, 13813, 120041, 120042, 7266, 1504, 1453, 549, 1272, 7081, 120043, 120034, 120036, 120025]
+        }
+      }
+    }
+  ]
+}
