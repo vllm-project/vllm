@@ -840,6 +840,19 @@ def test_modelopt_mixed_precision_resolves_mistral_large_4_modules(host_prefix):
     }
 
 
+@pytest.mark.parametrize("projection", ["up_proj", "w1", "w2", "w3"])
+def test_routed_activation_recipe(projection):
+    """Shared expert recipes must never select the routed experts' format."""
+    parent = "model.layers.0.mlp"
+    config = _mixed_precision_config(
+        {f"{parent}.shared_experts.up_proj": {"quant_algo": "NVFP4"}}
+    )
+    prefix = f"{parent}.experts"
+    assert config._resolve_quant_algo(prefix) is None
+    config.quantized_layers[f"{parent}.{projection}"] = {"quant_algo": "W4A16_NVFP4"}
+    assert config._resolve_quant_algo(prefix) == "W4A16_NVFP4"
+
+
 def test_modelopt_mixed_precision_infers_fused_gate_up_projection():
     from vllm.model_executor.layers.linear import LinearBase
 
