@@ -1385,9 +1385,7 @@ def test_pipeline_stage_with_block_outermost_layout_needs_peer_strides(
             return_value=1,
         ),
     ):
-        worker = FakeMoRIIOConnectorWorker(
-            vllm_config, "engine0", hand_shake_latency=0
-        )
+        worker = FakeMoRIIOConnectorWorker(vllm_config, "engine0", hand_shake_latency=0)
     assert worker._block_stride_differs_from_peer
     peer = SimpleNamespace(attention_block_strides={"layer": 4096})
     assert worker._peer_block_stride("layer", peer) == 4096
