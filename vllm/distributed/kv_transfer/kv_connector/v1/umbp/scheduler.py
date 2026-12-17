@@ -92,26 +92,6 @@ def _decode_lazy_block_hash(
     return group_id, block_hash, codec.key(block_hash, group_id)
 
 
-def _free_to_cached_front(pool: BlockPool, block_ids: Sequence[int]) -> None:
-    """Free blocks so they are the first cached blocks the pool evicts.
-
-    Core keeps uncached blocks at the front of the free queue, to be reused
-    first. `evict_first` alone would put these blocks ahead of them and drop a
-    prefix-cache hit while empty blocks are still free.
-    """
-    queue = pool.free_block_queue
-    uncached = 0
-    for block in queue.iter_blocks_after(None):
-        if block.block_hash is not None:
-            break
-        uncached += 1
-    front = queue.popleft_n(uncached)
-    pool.free_blocks(
-        (pool.blocks[block_id] for block_id in block_ids), evict_first=True
-    )
-    queue.prepend_n(front)
-
-
 @dataclass(slots=True)
 class _StoreEvent:
     plan_groups: tuple[Sequence[BlockTransferPlan], ...]
@@ -266,7 +246,7 @@ class UMBPStoreConnectorScheduler:
                 isinstance(spec, MambaSpec)
                 or getattr(spec, "cache_role", None) == SparseCacheRole.INDEXER
                 for group in kv_cache_config.kv_cache_groups
-                for spec in group.distinct_specs
+                for spec in group.kv_cache_specs.values()
             )
         ):
             # Core accepts only request-level load failures for several cache
@@ -815,7 +795,7 @@ class UMBPStoreConnectorScheduler:
 
         block_state = getattr(scheduler_output, "kv_connector_block_state", None)
         cached_reqs = scheduler_output.scheduled_cached_reqs
-        for request_id in cached_reqs.req_ids:
+        for request_index, request_id in enumerate(cached_reqs.req_ids):
             load_plans = self._pending_loads.pop(request_id, [])
             self._load_specs.pop(request_id, None)
             if load_plans:
@@ -824,7 +804,6 @@ class UMBPStoreConnectorScheduler:
                 cached_request = self._requests.get(request_id)
                 cached_tracker = self._request_trackers.get(request_id)
                 if cached_request is not None and cached_tracker is not None:
-                    request_index = cached_reqs.req_ids.index(request_id)
                     num_computed_tokens = cached_reqs.num_computed_tokens[request_index]
                     # num_tokens counts sampled tokens, so a decode step is still
                     # short of it; only the prompt bounds the prefill.
@@ -1852,7 +1831,14 @@ class UMBPStoreConnectorScheduler:
                 )
                 if event.lazy_window_block_ids:
                     # These were picked because they were next to be evicted.
-                    _free_to_cached_front(pool, event.lazy_window_block_ids)
+                    window_blocks = [
+                        pool.blocks[block_id]
+                        for block_id in event.lazy_window_block_ids
+                    ]
+                    pool.free_blocks(window_blocks)
+                    pool.deprioritize_blocks(
+                        b for b in window_blocks if b.block_hash is not None
+                    )
             if self.enable_kv_cache_events:
                 self._queue_event_objects(event)
         self._reconcile_kv_events()
