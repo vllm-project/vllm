@@ -47,7 +47,6 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     _decode_logits_workspace,
     _max_decode_logits_rows,
     exchange_shardq_topk,
-    query_parallel_indexer_enabled,
     reserve_shardq_exchange,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -839,11 +838,20 @@ class SparseAttnIndexerKpool(CustomOp):
         attention head-sharded; with `scores_split`, also split this layer's
         prefill. A layer that only reads a split, like MTP, still gathers."""
         cfg = get_current_vllm_config_or_none()
-        if (
-            cfg is None
-            or self.index_kpool <= 1
-            or cfg.attention_config.hisparse_config is not None
-            or not query_parallel_indexer_enabled(cfg)
+        if cfg is None:
+            return False
+        parallel = cfg.parallel_config
+        cudagraph_mode = cfg.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
+        # The exchange is an all_gatherv, which needs PyNCCL.
+        if not (
+            cfg.attention_config.sparse_mla_shard_q
+            and self.index_kpool > 1
+            and cfg.attention_config.hisparse_config is None
+            and parallel.tensor_parallel_size > 1
+            and parallel.decode_context_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
+            and not envs.VLLM_DISABLE_PYNCCL
         ):
             return False
         self.k_cache.gather_shardq_topk = True

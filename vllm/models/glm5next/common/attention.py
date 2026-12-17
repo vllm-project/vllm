@@ -456,6 +456,7 @@ class Glm5NextMLAAttention(nn.Module):
         input_size: int | None = None,
         skip_rope: bool | None = False,
         shardq_eligible: bool = False,
+        indexer_scores_split: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -598,7 +599,7 @@ class Glm5NextMLAAttention(nn.Module):
             )
             if current_platform.is_rocm():
                 self.indexer.indexer_op.enable_query_parallel(
-                    scores_split=shardq_eligible
+                    scores_split=indexer_scores_split
                 )
 
         else:
@@ -640,9 +641,7 @@ class Glm5NextMLAAttention(nn.Module):
             prefix,
             skip_topk=False,
             fuse_qkv_rmsnorm=True,
-            # On ROCm only the indexer splits; it gathers the top-k back into
-            # token order, which full ShardQ attention does not read.
-            shardq_eligible=shardq_eligible and not current_platform.is_rocm(),
+            shardq_eligible=shardq_eligible,
         )
 
     def forward(
