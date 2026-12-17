@@ -27,9 +27,6 @@ from vllm.model_executor.kernels.linear.fp8 import (
 from vllm.model_executor.kernels.linear.fp8.cutlass import (
     CutlassFp8BlockLinearKernel,
 )
-from vllm.model_executor.kernels.linear.fp8.humming import (
-    HummingFp8LinearKernel,
-)
 from vllm.model_executor.kernels.linear.fp8.pytorch import (
     TorchW8A16Fp8LinearKernel,
 )
@@ -507,19 +504,6 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
                 out_dtype=self.out_dtype,
                 module_name=self.__class__.__name__,
             )
-            # PTPC requires per-token activation FP8; Marlin and Humming FP8
-            # are W8A16 and would silently produce a weight-only fp8 model.
-            if isinstance(
-                self.fp8_linear,
-                (MarlinFp8LinearKernel, HummingFp8LinearKernel),
-            ):
-                raise ValueError(
-                    "FP8 PTPC online quant requires a kernel that honors "
-                    "per-token activation quantization; "
-                    f"{type(self.fp8_linear).__name__} is W8A16 weight-only. "
-                    "Requires SM89+ for Cutlass FP8 or ROCm MI3xx "
-                    "for rowwise scaled_mm."
-                )
         else:
             # Weight-only (`activation: null`): the kernel table only holds
             # W8A16 kernels, so the activation key is a placeholder.
@@ -562,6 +546,8 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
         qweight = _fp8_quant_per_channel(weight, weight_scale)
 
         replace_parameter(layer, "weight", qweight.t())
+        # Transposed to (K, N); the param keeps its checkpoint dims.
+        layer.processed_weight_dims = (0, 1)
         replace_parameter(layer, "weight_scale", weight_scale)
 
         self.fp8_linear.process_weights_after_loading(layer)
