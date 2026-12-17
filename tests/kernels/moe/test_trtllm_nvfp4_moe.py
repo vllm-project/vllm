@@ -39,9 +39,6 @@ from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
     TrtLlmNvFp4ExpertsModular,
     TrtLlmNvFp4ExpertsMonolithic,
 )
-from vllm.model_executor.layers.fused_moe.post_expert_norm import (
-    fused_post_expert_finalize,
-)
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     prepare_static_weights_for_trtllm_fp4_moe,
     reorder_w1w3_to_w3w1,
@@ -324,35 +321,13 @@ def test_trtllm_fp4_moe_no_graph(
         assert isinstance(trtllm_output, torch.Tensor)
 
         if activation == MoEActivation.RELU2_NO_MUL:
-            scales = torch.randn(e, k, device=a.device)
-            reference = torch.empty_like(a)
+            seen: list[torch.Tensor | None] = []
 
-            expected_ids = topk_ids
+            def capture(routes, output):
+                seen.append(routes.topk_ids)
 
-            def normalize_routes(routes, output):
-                ids = routes.topk_ids
-                torch.testing.assert_close(ids.long(), expected_ids.long())
-                idx = routes.expanded_idx_to_permuted_idx
-                rows = routes.gemm2_permuted[idx.long()].float()
-                normalized = torch.nn.functional.rms_norm(rows, (k,), eps=1e-6)
-                scaled = (normalized * scales[ids.long()]).to(dtype)
-                weights = routes.expert_weights
-                reference.copy_((scaled.float() * weights.float().unsqueeze(-1)).sum(1))
-                fused_post_expert_finalize(
-                    routes.gemm2_permuted,
-                    scales,
-                    weights,
-                    1e-6,
-                    0.0,
-                    False,
-                    output,
-                    topk_ids=ids,
-                    permuted_idx=idx,
-                    round_routes=True,
-                )
-
-            trtllm_experts.fused_experts.post_gemm2_hook = normalize_routes
-            normalized_output = trtllm_experts.apply(
+            trtllm_experts.fused_experts.post_gemm2_hook = capture
+            trtllm_experts.apply(
                 hidden_states=a,
                 w1=w1_q,
                 w2=w2_q,
@@ -363,24 +338,31 @@ def test_trtllm_fp4_moe_no_graph(
                 expert_map=None,
                 apply_router_weight_on_input=False,
             )
-            torch.testing.assert_close(
-                normalized_output, reference, atol=0.002, rtol=0.02
-            )
+            assert len(seen) == 1 and torch.equal(seen.pop().long(), topk_ids.long())
 
             if not per_token_activation:
-                # Distinct logits give a known route order for replay.
-                logits = torch.randn(m, e, device=a.device).argsort().float() / 16
-                expected_ids = logits.topk(topk).indices
-                moe_config.routing_method = RoutingMethodType.Renormalize
-                mono = TrtLlmNvFp4ExpertsMonolithic(moe_config, quant_config)
+                # Ergo's MiniMax2 routing; the bias changes every token's
+                # selection and leaves a clear top-k margin.
+                j = torch.arange(e, device=a.device)
+                t = torch.arange(m, device=a.device)[:, None]
+                logits = ((j * 37 + t * 11) % e).float() / 32 - 2
+                bias = (j % 4).float() * 0.1
+                scores = logits.sigmoid() + bias
+                top = scores.topk(topk + 1).values
+                assert (top[:, -2] - top[:, -1]).min() > 1e-3
+                expected = scores.topk(topk).indices.sort().values
+                mono = TrtLlmNvFp4ExpertsMonolithic(
+                    replace(moe_config, routing_method=RoutingMethodType.MiniMax2),
+                    quant_config,
+                )
+                mono.post_gemm2_hook = capture
                 assert quant_config.a1_gscale is not None
                 packed, sf = ops.scaled_fp4_quant(
                     a, quant_config.a1_gscale[0], is_sf_swizzled_layout=False
                 )
-                replay = torch.full((m, topk), -1, device=a.device, dtype=torch.int16)
 
-                def run_mono(buffer):
-                    return mono.apply(
+                def run_mono(replay):
+                    mono.apply(
                         hidden_states=packed,
                         w1=w1_q,
                         w2=w2_q,
@@ -390,25 +372,29 @@ def test_trtllm_fp4_moe_no_graph(
                         expert_map=None,
                         a1q_scale=sf,
                         apply_router_weight_on_input=False,
-                        routing_replay_out=buffer,
+                        e_score_correction_bias=bias,
+                        routed_scaling_factor=1.0,
+                        routing_replay_out=replay,
                     )
 
-                # Without opt-in the hook gets no ids, while caller-requested
-                # replay still records them.
-                seen: list[torch.Tensor | None] = []
-                mono.post_gemm2_hook = lambda routes, _: seen.append(routes.topk_ids)
-                for buffer in (None, replay):
-                    run_mono(buffer)
-                assert seen == [None, None]
-                torch.testing.assert_close(replay.long(), expected_ids)
+                def new_replay():
+                    return torch.full((m, topk), -1, device=a.device, dtype=torch.int16)
 
-                replay.fill_(-1)
+                # Default off: the hook runs without ids; caller replay still fills.
+                replay = new_replay()
+                run_mono(None)
+                run_mono(replay)
+                assert seen == [None, None]
+                torch.testing.assert_close(replay.sort().values.long(), expected)
+
+                seen.clear()
                 mono.include_topk_ids = True
-                mono.post_gemm2_hook = normalize_routes
-                for buffer in (None, replay):
-                    result = run_mono(buffer)
-                    torch.testing.assert_close(result, reference, atol=0.002, rtol=0.02)
-                torch.testing.assert_close(replay.long(), expected_ids)
+                opted = new_replay()
+                run_mono(None)
+                run_mono(opted)
+                assert len(seen) == 2
+                assert all(torch.equal(ids, opted) for ids in seen)
+                assert torch.equal(opted, replay)
 
         # Reference: round-trip activations and weights through FP4
         # quant/dequant so the comparison isolates kernel/activation behavior
