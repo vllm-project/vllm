@@ -717,6 +717,7 @@ steps:
       models/transformers/test_layer_registry.py
       models/test_dory.py
       models/test_dory2.py::test_loop_table_reload_preserves_captured_storage
+      models/test_dory2.py::test_fold_loop_conditioning_matches_conditioned_sublayer
       transformers_utils/test_dory2_config.py
       models/test_alice_ai.py
       models/test_alice_ai_config.py
