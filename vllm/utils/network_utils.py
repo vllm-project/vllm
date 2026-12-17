@@ -11,6 +11,7 @@ import threading
 import warnings
 from collections.abc import (
     Generator,
+    Iterable,
     Sequence,
 )
 from dataclasses import dataclass
@@ -190,12 +191,58 @@ def _release_held_port(port: int) -> None:
         sock.close()
 
 
+def release_open_port(port: int) -> None:
+    """Drop the reservation for `port`.
+
+    The caller owns a reservation from `get_open_port` until the real
+    listener has bound the port or that listener shuts down. Releasing
+    while the listener is still open leaves the listener holding the port.
+    Calling this for a port that is not reserved does nothing.
+    """
+    _release_held_port(port)
+
+
+def release_open_ports(ports: Iterable[int | None]) -> None:
+    """Drop reservations for each port in `ports`. Duplicate entries are ignored."""
+    released: set[int] = set()
+    for port in ports:
+        if not port or port in released:
+            continue
+        released.add(port)
+        release_open_port(port)
+
+
+def release_all_open_ports() -> None:
+    """Drop every port reservation held in this process.
+
+    Engine and client shutdown use this. Ports handed to a listener earlier
+    are already gone; this closes spares and anything still reserved.
+    """
+    with _held_ports_lock:
+        ports = list(_held_ports)
+    for port in ports:
+        release_open_port(port)
+
+
+def _release_bound_tcp_reservation(sock: Any) -> None:
+    """Hand a reserved port to a ZMQ socket that has already bound it."""
+    endpoint = sock.getsockopt(zmq.LAST_ENDPOINT)
+    if isinstance(endpoint, bytes):
+        endpoint = endpoint.decode()
+    if not isinstance(endpoint, str) or not endpoint.startswith("tcp://"):
+        return
+    bound_port = split_zmq_path(endpoint)[2]
+    if bound_port.isdigit() and bound_port != "0":
+        release_open_port(int(bound_port))
+
+
 def get_open_port() -> int:
     """Get an open port for the vLLM process to listen on.
 
-    The returned port stays bound in this process. Bind it with
-    SO_REUSEADDR, as libzmq and TCPStore do. An exclusive bind sees it
-    as in use, including a later `get_open_port` call.
+    The returned port stays reserved until `release_open_port`, or until
+    `make_zmq_socket` binds it. Bind a reserved port with SO_REUSEADDR, as
+    libzmq and TCPStore do. An exclusive bind sees it as in use, including
+    a later `get_open_port` call.
 
     An edge case to handle, is when we run data parallel,
     we need to avoid ports that are potentially used by
@@ -432,6 +479,9 @@ def make_zmq_socket(
                 ):
                     raise
                 logger.info("ZMQ address %s is already in use, retrying bind", path)
+        if scheme == "tcp":
+            # libzmq is listening now, so the probe reservation can close.
+            _release_bound_tcp_reservation(socket)
     else:
         socket.connect(path)
 

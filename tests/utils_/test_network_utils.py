@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import errno
+import os
 import socket
 import threading
 
@@ -334,6 +335,8 @@ def test_consecutive_open_ports_stay_reserved(monkeypatch: pytest.MonkeyPatch):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind(("127.0.0.1", port))
+    for port in ports:
+        network_utils.release_open_port(port)
 
 
 def test_get_open_port_retries_address_in_use(monkeypatch: pytest.MonkeyPatch):
@@ -374,6 +377,7 @@ def test_get_open_port_retries_address_in_use(monkeypatch: pytest.MonkeyPatch):
     with pytest.raises(RuntimeError, match="Could not find open port"):
         network_utils._get_open_port(start_port=25000, max_attempts=2)
     assert binds == [25000, 25001]
+    network_utils.release_open_port(25002)
 
 
 def test_make_zmq_socket_retries_ephemeral_bind_conflict():
@@ -388,6 +392,9 @@ def test_make_zmq_socket_retries_ephemeral_bind_conflict():
             binds.append(path)
             if len(binds) == 1:
                 raise zmq.ZMQError(errno.EADDRINUSE)
+
+        def getsockopt(self, option):
+            return b"tcp://127.0.0.1:0"
 
     class FakeCtx:
         def socket(self, socket_type):
@@ -434,6 +441,64 @@ def test_make_zmq_socket_keeps_explicit_port_on_conflict():
     with pytest.raises(zmq.ZMQError):
         make_zmq_socket(FakeCtx(), "tcp://127.0.0.1:29550", zmq.PULL)
     assert binds == ["tcp://127.0.0.1:29550"]
+
+
+def _fd_count() -> int | None:
+    try:
+        return len(os.listdir("/proc/self/fd"))
+    except OSError:
+        return None
+
+
+def test_release_open_port_reuses_port_without_leaking_fds(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Releasing the reservation lets the same port be bound again."""
+    with monkeypatch.context() as m:
+        m.delenv("VLLM_PORT", raising=False)
+        m.delenv("VLLM_DP_MASTER_PORT", raising=False)
+        before = _fd_count()
+        for _ in range(32):
+            port = get_open_port()
+            with (
+                socket.socket(socket.AF_INET, socket.SOCK_STREAM) as contender,
+                pytest.raises(OSError) as exc_info,
+            ):
+                contender.bind(("127.0.0.1", port))
+            assert exc_info.value.errno == errno.EADDRINUSE
+            network_utils.release_open_port(port)
+            network_utils.release_open_port(port)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reused:
+                reused.bind(("127.0.0.1", port))
+        after = _fd_count()
+    if before is not None and after is not None:
+        assert after <= before + 4
+
+
+def test_zmq_bind_releases_reservation_for_reuse(monkeypatch: pytest.MonkeyPatch):
+    """After libzmq binds a reserved port, closing that socket frees it."""
+    with monkeypatch.context() as m:
+        m.delenv("VLLM_PORT", raising=False)
+        m.delenv("VLLM_DP_MASTER_PORT", raising=False)
+        before = _fd_count()
+        for _ in range(8):
+            port = get_open_port()
+            ctx = zmq.Context()
+            zsock = make_zmq_socket(ctx, f"tcp://127.0.0.1:{port}", zmq.PULL)
+            assert port not in network_utils._held_ports
+            with (
+                socket.socket(socket.AF_INET, socket.SOCK_STREAM) as contender,
+                pytest.raises(OSError) as exc_info,
+            ):
+                contender.bind(("127.0.0.1", port))
+            assert exc_info.value.errno == errno.EADDRINUSE
+            zsock.close(linger=0)
+            ctx.term()
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reused:
+                reused.bind(("127.0.0.1", port))
+        after = _fd_count()
+    if before is not None and after is not None:
+        assert after <= before + 4
 
 
 def test_zmq_socket_ctx_propagates_keyboard_interrupt():
