@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Correctness tests for the fused QSA prepare kernel."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -62,7 +64,10 @@ def assert_fp8_within_one_ulp(actual: torch.Tensor, expected: torch.Tensor) -> N
 
 
 def _make_main_inputs(
-    num_tokens: int, fp8_cache: bool, nvfp4_cache: bool = False
+    num_tokens: int,
+    fp8_cache: bool,
+    nvfp4_cache: bool = False,
+    activation_dtype: torch.dtype = torch.bfloat16,
 ) -> dict:
     """Random main-attention arguments with a paged cache in vLLM's layout."""
     num_blocks = num_tokens // MAIN_PAGE + 2
@@ -71,18 +76,18 @@ def _make_main_inputs(
         MAIN_HK,
         MAIN_PAGE,
         2 * (MAIN_D // 2 + MAIN_D // 16) if nvfp4_cache else 2 * MAIN_D,
-        dtype=torch.uint8 if fp8_cache or nvfp4_cache else torch.bfloat16,
+        dtype=torch.uint8 if fp8_cache or nvfp4_cache else activation_dtype,
         device="cuda",
     ).transpose(1, 2)
     slots = torch.randperm(num_blocks * MAIN_PAGE, device="cuda")[:num_tokens]
     slots[-1] = -1
-    norm_weights = torch.randn(2, MAIN_D, dtype=torch.bfloat16, device="cuda") * 0.2
+    norm_weights = torch.randn(2, MAIN_D, dtype=activation_dtype, device="cuda") * 0.2
     qkv_width = 2 * (MAIN_HQ + MAIN_HK) * MAIN_D
     return dict(
         main_qkv=torch.randn(
             num_tokens,
             qkv_width + (HQ + 1) * D,
-            dtype=torch.bfloat16,
+            dtype=activation_dtype,
             device="cuda",
         )[:, :qkv_width],
         main_q_norm_weight=norm_weights[0],
@@ -147,6 +152,8 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
         )
     assert torch.equal(gate_out.flatten(1), gate)
     if main["main_nvfp4"]:
+        assert q_out.dtype == main["main_qkv"].dtype
+        assert gate_out.dtype == main["main_qkv"].dtype
         torch.testing.assert_close(q_out.flatten(1), q, rtol=RTOL, atol=ATOL)
         torch.testing.assert_close(kv_cache, cache, rtol=0, atol=0)
     elif fp8_cache:
@@ -159,7 +166,19 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
 
 @requires_qsa_kernels
 @pytest.mark.usefixtures("default_vllm_config")
-@pytest.mark.parametrize("indexer_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "indexer_dtype",
+    [
+        torch.bfloat16,
+        pytest.param(
+            torch.float8_e4m3fn,
+            marks=pytest.mark.skipif(
+                not current_platform.supports_fp8(),
+                reason="Triton FP8 e4m3 requires FP8 support",
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize(
     "mrope,is_2d_positions,cache_rope_positions,state_size,seq_lens,query_lens,history_lens,nvfp4_cache",
     [
@@ -214,6 +233,54 @@ def test_qsa_fused_prepare_matches_unfused(
     history_lens,
     nvfp4_cache,
 ) -> None:
+    _run_fused_prepare_case(
+        torch.bfloat16,
+        indexer_dtype,
+        mrope,
+        is_2d_positions,
+        cache_rope_positions,
+        state_size,
+        seq_lens,
+        query_lens,
+        history_lens,
+        nvfp4_cache,
+    )
+
+
+@requires_qsa_kernels
+@pytest.mark.usefixtures("default_vllm_config")
+def test_qsa_fused_prepare_fp16_matches_unfused() -> None:
+    for indexer_dtype, mrope, is_2d, cache_rope_positions, nvfp4_cache in (
+        (torch.float16, True, True, True, True),
+        (torch.float16, False, False, False, False),
+        (torch.float8_e4m3fn, True, True, True, False),
+    ):
+        if indexer_dtype == torch.float8_e4m3fn and not current_platform.supports_fp8():
+            continue
+        _run_fused_prepare_case(
+            torch.float16,
+            indexer_dtype,
+            mrope,
+            is_2d,
+            cache_rope_positions,
+            4,
+            *MIXED_BATCH,
+            nvfp4_cache,
+        )
+
+
+def _run_fused_prepare_case(
+    activation_dtype,
+    indexer_dtype,
+    mrope,
+    is_2d_positions,
+    cache_rope_positions,
+    state_size,
+    seq_lens,
+    query_lens,
+    history_lens,
+    nvfp4_cache,
+) -> None:
     from flashinfer.norm import gemma_rmsnorm
 
     from vllm.model_executor.layers.rotary_embedding import get_rope
@@ -232,7 +299,7 @@ def test_qsa_fused_prepare_matches_unfused(
             head_size=256,
             max_position=32768,
             rope_parameters=rope_params,
-            dtype=torch.bfloat16,
+            dtype=activation_dtype,
         )
 
     token_to_req = torch.cat(
@@ -320,7 +387,7 @@ def test_qsa_fused_prepare_matches_unfused(
     fused_raw_storage = torch.zeros(
         num_raw_blocks,
         raw_page_elements + 16,
-        dtype=torch.bfloat16,
+        dtype=activation_dtype,
         device=device,
     )
     fused_raw = torch.as_strided(
@@ -333,7 +400,7 @@ def test_qsa_fused_prepare_matches_unfused(
         for position in range(history_end - history_len, history_end):
             block = int(raw_block_table[request, 0])
             row = fused_raw[block, position % state_size, 0]
-            row[:D] = torch.randn(D, dtype=torch.bfloat16, device=device)
+            row[:D] = torch.randn(D, dtype=activation_dtype, device=device)
             if cache_rope_positions:
                 row[ROPE_POS_OFFSET:].view(torch.int64).copy_(
                     torch.tensor(
@@ -361,15 +428,21 @@ def test_qsa_fused_prepare_matches_unfused(
     # projection. The exact width is unimportant; the larger stride is tested.
     main_qkvg_width = 3584
     projected_qk = torch.randn(
-        num_tokens, main_qkvg_width + (HQ + 1) * D, dtype=torch.bfloat16, device=device
+        num_tokens,
+        main_qkvg_width + (HQ + 1) * D,
+        dtype=activation_dtype,
+        device=device,
     )[:, main_qkvg_width:]
-    q_weight = torch.randn(D, dtype=torch.bfloat16, device=device) * 0.2
-    k_weight = torch.randn(D, dtype=torch.bfloat16, device=device) * 0.2
+    q_weight = torch.randn(D, dtype=activation_dtype, device=device) * 0.2
+    k_weight = torch.randn(D, dtype=activation_dtype, device=device) * 0.2
 
     fused_query = torch.empty(num_tokens, HQ, D, dtype=indexer_dtype, device=device)
     # The main-attention cache follows the recipe's pairing with the indexer.
     main = _make_main_inputs(
-        num_tokens, indexer_dtype == torch.float8_e4m3fn, nvfp4_cache
+        num_tokens,
+        indexer_dtype == torch.float8_e4m3fn,
+        nvfp4_cache,
+        activation_dtype=activation_dtype,
     )
     main_q_out, main_gate_out = qsa_prepare(
         projected_qk[:, : HQ * D],
@@ -432,10 +505,11 @@ def test_qsa_fused_prepare_matches_unfused(
         qsa_store_cache_rows(rope_positions, raw_slots, position_rows)
 
     if indexer_dtype == torch.float8_e4m3fn:
-        # Both paths round the same ~bf16 intermediates to e4m3. Bitwise
-        # equality (the dsv4 indexer test's bar) does not hold here: the 1D
-        # reference rope (forward_cuda) differs from _norm_rope by up to 1
-        # bf16 ulp, and even the MRoPE pair flips a code occasionally.
+        # Both paths round the same activation-dtype intermediates to e4m3.
+        # Bitwise equality (the dsv4 indexer test's bar) does not hold here:
+        # the 1D reference rope (forward_cuda) differs from _norm_rope by up
+        # to 1 activation-dtype ulp, and even the MRoPE pair flips a code
+        # occasionally.
         unfused_query = unfused_query.to(indexer_dtype)
         assert_fp8_within_one_ulp(fused_query, unfused_query)
     else:
@@ -446,4 +520,106 @@ def test_qsa_fused_prepare_matches_unfused(
     else:
         torch.testing.assert_close(
             fused_compressed, unfused_compressed, rtol=RTOL, atol=ATOL
+        )
+
+
+def _prepare_empty(main_qkv_dtype, cache_dtype, nvfp4):
+    head_dim, qkv_width = 128, 2 * 3 * 128
+    return qsa_prepare(
+        torch.empty(0, head_dim, dtype=main_qkv_dtype),
+        torch.empty(0, head_dim, dtype=main_qkv_dtype),
+        torch.empty(0, dtype=torch.int64),
+        torch.empty(0),
+        torch.empty(head_dim, dtype=main_qkv_dtype),
+        torch.empty(head_dim, dtype=main_qkv_dtype),
+        EPS,
+        torch.empty(0, 2, head_dim, dtype=torch.float16),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        compress_ratio=CR,
+        mrope_section=None,
+        rope_pos_offset=None,
+        main_qkv=torch.empty(0, qkv_width, dtype=main_qkv_dtype),
+        main_q_norm_weight=torch.empty(head_dim, dtype=torch.float16),
+        main_k_norm_weight=torch.empty(head_dim, dtype=torch.float16),
+        main_eps=EPS,
+        main_kv_cache=torch.empty(1, 1, 1, 1, dtype=cache_dtype),
+        main_slot_mapping=torch.empty(0, dtype=torch.int32),
+        main_k_scale=1.0,
+        main_v_scale=1.0,
+        main_nvfp4=nvfp4,
+    )
+
+
+def test_qsa_prepare_cache_dtype_contract() -> None:
+    for main_qkv_dtype, cache_dtype, nvfp4 in (
+        (torch.float16, torch.float16, False),
+        (torch.bfloat16, torch.bfloat16, False),
+        (torch.float16, torch.float8_e4m3fn, False),
+        (torch.bfloat16, torch.float8_e4m3fn, False),
+        (torch.float16, torch.uint8, True),
+        (torch.bfloat16, torch.uint8, True),
+    ):
+        qsa_out, gate_out = _prepare_empty(main_qkv_dtype, cache_dtype, nvfp4)
+        expected_q_dtype = (
+            torch.float8_e4m3fn
+            if cache_dtype == torch.float8_e4m3fn
+            else main_qkv_dtype
+        )
+        assert qsa_out.dtype == expected_q_dtype
+        assert gate_out.dtype == main_qkv_dtype
+        assert qsa_out.shape == (0, 2, 128)
+    for main_qkv_dtype, cache_dtype, nvfp4 in (
+        (torch.float32, torch.float16, False),
+        (torch.float16, torch.float32, False),
+        (torch.float16, torch.uint8, False),
+        (torch.float16, torch.bfloat16, False),
+    ):
+        with pytest.raises(AssertionError):
+            _prepare_empty(main_qkv_dtype, cache_dtype, nvfp4)
+
+
+def test_fused_prepare_fp8_cache_requires_fp8_support(monkeypatch) -> None:
+    from vllm.models.qwen4_exp.nvidia import qsa_indexer as qsa_indexer_model
+    from vllm.models.qwen4_exp.nvidia.qsa_indexer import QSAIndexer
+
+    monkeypatch.setattr(
+        qsa_indexer_model,
+        "current_platform",
+        SimpleNamespace(supports_fp8=lambda: False),
+    )
+    num_tokens = 1
+    index_n_heads, index_kv_heads, index_head_dim = 4, 1, 128
+    raw_metadata = SimpleNamespace(num_actual_tokens=num_tokens)
+    fake_self = SimpleNamespace(
+        _metadata=lambda: (raw_metadata, SimpleNamespace()),
+        index_n_heads=index_n_heads,
+        index_kv_heads=index_kv_heads,
+        index_head_dim=index_head_dim,
+        indexer_dtype=torch.float16,
+        raw_key_cache=SimpleNamespace(kv_cache=torch.empty(0)),
+        compressed_key_cache=SimpleNamespace(kv_cache=torch.empty(0)),
+    )
+    projected_qk = torch.empty(
+        num_tokens,
+        (index_n_heads + index_kv_heads) * index_head_dim,
+        dtype=torch.float16,
+    )
+    positions = torch.zeros(num_tokens, dtype=torch.int64)
+    attn = SimpleNamespace(use_fused_qsa_prepare=True, kv_cache_dtype="fp8")
+    with pytest.raises(RuntimeError, match="FP8 support"):
+        QSAIndexer.forward(
+            fake_self,
+            projected_qk,
+            positions,
+            attn=attn,
+            qkv=torch.empty(num_tokens, 1),
+            slot_mapping=torch.zeros(num_tokens, dtype=torch.int64),
+            main_kv_cache=torch.empty(1, 1, 1, 512, dtype=torch.uint8),
         )

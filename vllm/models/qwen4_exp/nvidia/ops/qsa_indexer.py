@@ -8,6 +8,11 @@ import vllm.envs as envs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
 )
+from vllm.models.qwen4_exp.nvidia.ops.qsa_native import (
+    has_small_shared_memory,
+    native_qsa_indexer_routed,
+    warmup_native_qsa,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
@@ -324,6 +329,21 @@ def _qsa_decode_warmup_profiles(
     return tuple(profiles)
 
 
+def _prefill_triton_config(k_cache: torch.Tensor) -> tuple[int, int, int]:
+    """TILE_R, STAGES, num_warps shared by prefill launch and warmup."""
+    if current_platform.is_device_capability_family(100):
+        # tuned on GB300
+        if k_cache.dtype == torch.float8_e4m3fn:
+            return 32, 2, 8
+        return 64, 2, 4
+    if has_small_shared_memory():
+        # With 64 KiB shared memory per block, the 64-row tile needs 160 KiB.
+        # The 16-row single-stage tile fits in exactly 64 KiB.
+        return 16, 1, 4
+    # Portable default: fits in 99 KiB shared memory without spills.
+    return 32, 2, 8
+
+
 def warmup_qsa_mqa_paged_decode(
     k_cache: torch.Tensor,
     page_table: torch.Tensor,
@@ -334,7 +354,21 @@ def warmup_qsa_mqa_paged_decode(
     max_num_reqs: int,
     max_num_batched_tokens: int,
 ) -> tuple[tuple[int, int], ...]:
-    """Compile every reachable decode specialization without launching it."""
+    """Warm every reachable decode specialization.
+
+    When the native backend serves this configuration its module is loaded
+    without launching; otherwise the Triton kernel is compiled without
+    launching.
+    """
+    if native_qsa_indexer_routed(
+        k_cache.dtype,
+        num_heads=num_heads,
+        num_kv_heads=k_cache.shape[2],
+        head_dim=head_dim,
+        cache_head_dim=k_cache.shape[3],
+    ):
+        warmup_native_qsa()
+        return ()
     page_size = k_cache.shape[1]
     page_table_width = page_table.shape[1]
     columns = page_table_width * page_size
@@ -415,21 +449,36 @@ def _prefill_logits(
     assert 0 < logits_width <= page_table.shape[1] * k_cache.shape[1]
     assert logits_workspace.is_contiguous()
     assert logits_workspace.numel() >= num_queries * logits_width
+    assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
 
     # slice from pre-allocated workspace
     logits = logits_workspace[: num_queries * logits_width].view(
         num_queries, logits_width
     )
 
-    if current_platform.is_device_capability_family(100):
-        # tuned on GB300
-        if k_cache.dtype == torch.float8_e4m3fn:
-            TILE_R, STAGES, num_warps = 32, 2, 8
-        else:
-            TILE_R, STAGES, num_warps = 64, 2, 4
-    else:
-        # safe default for non-SM100 GPUs (fits in 99 KiB smem without spills)
-        TILE_R, STAGES, num_warps = 32, 2, 8
+    if native_qsa_indexer_routed(
+        k_cache.dtype,
+        num_heads=q.shape[1],
+        num_kv_heads=k_cache.shape[2],
+        head_dim=q.shape[2],
+        cache_head_dim=k_cache.shape[3],
+    ):
+        from flashinfer import qsa_paged_mqa_prefill_logits
+
+        qsa_paged_mqa_prefill_logits(
+            q,
+            k_cache,
+            page_table,
+            query_start_loc,
+            visible_blocks,
+            logits,
+            max_query_len,
+            query_offset,
+            num_queries,
+        )
+        return logits
+
+    TILE_R, STAGES, num_warps = _prefill_triton_config(k_cache)
     BLOCK_N = 64
     K_TILES = 16
     grid = (
@@ -654,34 +703,52 @@ def qsa_select_paged_decode(
 
     columns = page_table.shape[1] * k_cache.shape[1]
     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
-    tiles_per_program = _decode_tiles_per_program(num_requests, columns)
-    use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
-    grid = (
-        num_requests,
-        triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
-    )
-    _qsa_mqa_paged_uniform_kernel[grid](
-        q,
-        k_cache,
-        page_table,
-        visible_blocks,
-        logits,
-        *q.stride()[:-1],
-        *k_cache.stride()[:2],
-        *page_table.stride()[:-1],
-        *logits.stride()[:-1],
-        PAGE_SIZE=k_cache.shape[1],
-        PAGE_TABLE_WIDTH=page_table.shape[1],
-        NUM_HEADS=q.shape[1],
-        HEAD_DIM=q.shape[2],
-        DECODE_QUERY_LEN=decode_query_len,
-        BLOCK_N=_DECODE_BLOCK_N,
-        TILES_PER_PROG=tiles_per_program,
-        STAGES=2,
-        launch_pdl=use_pdl,
-        # tuned on GB300
-        num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
-    )
+    if native_qsa_indexer_routed(
+        k_cache.dtype,
+        num_heads=q.shape[1],
+        num_kv_heads=k_cache.shape[2],
+        head_dim=q.shape[2],
+        cache_head_dim=k_cache.shape[3],
+    ):
+        from flashinfer import qsa_paged_mqa_logits
+
+        qsa_paged_mqa_logits(
+            q,
+            k_cache,
+            page_table,
+            visible_blocks,
+            logits,
+            decode_query_len,
+        )
+    else:
+        tiles_per_program = _decode_tiles_per_program(num_requests, columns)
+        use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
+        grid = (
+            num_requests,
+            triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
+        )
+        _qsa_mqa_paged_uniform_kernel[grid](
+            q,
+            k_cache,
+            page_table,
+            visible_blocks,
+            logits,
+            *q.stride()[:-1],
+            *k_cache.stride()[:2],
+            *page_table.stride()[:-1],
+            *logits.stride()[:-1],
+            PAGE_SIZE=k_cache.shape[1],
+            PAGE_TABLE_WIDTH=page_table.shape[1],
+            NUM_HEADS=q.shape[1],
+            HEAD_DIM=q.shape[2],
+            DECODE_QUERY_LEN=decode_query_len,
+            BLOCK_N=_DECODE_BLOCK_N,
+            TILES_PER_PROG=tiles_per_program,
+            STAGES=2,
+            launch_pdl=use_pdl,
+            # tuned on GB300
+            num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+        )
     _topk(
         logits,
         visible_blocks,

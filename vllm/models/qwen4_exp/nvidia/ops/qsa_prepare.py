@@ -71,39 +71,47 @@ def _norm_rope_preloaded(x, cos, sin, weight, eps):
         tl.broadcast_to(sin[:, None, :], (TILE_T, TILE_H, QUARTER)),
         (ROWS, QUARTER),
     )
-    x = tl.reshape(x, (ROWS, D)).to(tl.float32)
+    x_in = tl.reshape(x, (ROWS, D))
+    x = x_in.to(tl.float32)
     rrms = tl.rsqrt(tl.sum(x * x, axis=1) / D + eps)
-    y = (x * rrms[:, None] * weight[None, :]).to(cos.dtype)
+    y = (x * rrms[:, None] * weight[None, :]).to(x_in.dtype)
     rotated, passthrough = tl.split(
         tl.permute(tl.reshape(y, (ROWS, 2, HALF)), (0, 2, 1))
     )
     r0, r1 = tl.split(tl.permute(tl.reshape(rotated, (ROWS, 2, QUARTER)), (0, 2, 1)))
+    # The unfused RoPE multiplies rounded activation-dtype inputs in FP32 and
+    # stores the result back to the activation dtype before any FP8 cast.
+    r0 = r0.to(tl.float32)
+    r1 = r1.to(tl.float32)
+    cos = cos.to(tl.float32)
+    sin = sin.to(tl.float32)
     out0 = r0 * cos - r1 * sin
     out1 = r1 * cos + r0 * sin
     rotated = tl.reshape(tl.permute(tl.join(out0, out1), (0, 2, 1)), (ROWS, HALF))
+    rotated = rotated.to(x_in.dtype)
     result = tl.reshape(tl.permute(tl.join(rotated, passthrough), (0, 2, 1)), (ROWS, D))
     return tl.reshape(result, (TILE_T, TILE_H, D))
 
 
 @triton.jit
-def _to_dst_dtype(x, dst, scale):
-    """Round to BF16 like the unfused path, then scale for an FP8 destination."""
+def _to_dst_dtype(x, dst, scale, act_dtype: tl.constexpr):
+    """Round to the activation dtype like the unfused path, then cast for dst."""
     out_ty = dst.dtype.element_ty
-    x = x.to(tl.bfloat16)
+    x = x.to(act_dtype)
     if out_ty == tl.float8e4nv:
         x = x.to(tl.float32) / scale
     return x.to(out_ty)
 
 
 @triton.jit
-def _store_rotated(dst, y, o1, o2, scale):
+def _store_rotated(dst, y, o1, o2, scale, act_dtype: tl.constexpr):
     """Store a normalized head whose first `2 * len(o1)` dims are rotated."""
     HALF: tl.constexpr = o1.shape[0]
     dims = tl.arange(0, y.shape[0])
     rot = tl.arange(0, HALF)
-    tl.store(dst + dims, _to_dst_dtype(y, dst, scale), mask=dims >= 2 * HALF)
-    tl.store(dst + rot, _to_dst_dtype(o1, dst, scale))
-    tl.store(dst + HALF + rot, _to_dst_dtype(o2, dst, scale))
+    tl.store(dst + dims, _to_dst_dtype(y, dst, scale, act_dtype), mask=dims >= 2 * HALF)
+    tl.store(dst + rot, _to_dst_dtype(o1, dst, scale, act_dtype))
+    tl.store(dst + HALF + rot, _to_dst_dtype(o2, dst, scale, act_dtype))
 
 
 @triton.jit(
@@ -226,8 +234,9 @@ def _qsa_prepare_kernel(
         y = x * inv_rms * w
         x1 = tl.load(src + rot).to(tl.float32)
         x2 = tl.load(src + HALF + rot).to(tl.float32)
-        x1 = (x1 * inv_rms * w1).to(tl.bfloat16).to(tl.float32)
-        x2 = (x2 * inv_rms * w2).to(tl.bfloat16).to(tl.float32)
+        act_dtype: tl.constexpr = main_qkv_ptr.dtype.element_ty
+        x1 = (x1 * inv_rms * w1).to(act_dtype).to(tl.float32)
+        x2 = (x2 * inv_rms * w2).to(act_dtype).to(tl.float32)
         o1 = x1 * cos - x2 * sin
         o2 = x2 * cos + x1 * sin
         if is_k:
@@ -249,7 +258,7 @@ def _qsa_prepare_kernel(
                     )
                     _store_qat_row(
                         dst,
-                        key.to(tl.bfloat16).to(tl.float32),
+                        key.to(act_dtype).to(tl.float32),
                         MAIN_D,
                         NATIVE_E4M3,
                     )
@@ -260,12 +269,34 @@ def _qsa_prepare_kernel(
                         NATIVE_E4M3,
                     )
                 else:
-                    _store_rotated(dst, y, o1, o2, main_k_scale)
-                    tl.store(dst + MAIN_D + dims, _to_dst_dtype(v, dst, main_v_scale))
+                    _store_rotated(
+                        dst,
+                        y,
+                        o1,
+                        o2,
+                        main_k_scale,
+                        act_dtype,
+                    )
+                    tl.store(
+                        dst + MAIN_D + dims,
+                        _to_dst_dtype(
+                            v,
+                            dst,
+                            main_v_scale,
+                            act_dtype,
+                        ),
+                    )
         else:
             out = (token * MAIN_HQ + head) * MAIN_D
             # Unit scale for FP8: normalized Q is far inside e4m3's range.
-            _store_rotated(main_q_out_ptr + out, y, o1, o2, 1.0)
+            _store_rotated(
+                main_q_out_ptr + out,
+                y,
+                o1,
+                o2,
+                1.0,
+                act_dtype,
+            )
             gate = tl.load(src + MAIN_D + dims)
             tl.store(main_gate_out_ptr + out + dims, gate)
         return
@@ -404,9 +435,9 @@ def _qsa_prepare_kernel(
                 mask=valid & source_valid[:, None],
                 other=0.0,
             ).to(tl.float32)
-            # Match the unfused path's BF16 pooled tensor before RMSNorm.
-            pooled = (
-                (tl.sum(source, axis=0) / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
+            # Match the unfused path's activation-dtype pooled tensor before RMSNorm.
+            pooled = (tl.sum(source, axis=0) / COMPRESS_RATIO).to(
+                k_ptr.dtype.element_ty
             )
 
             first_position = end_position - (COMPRESS_RATIO - 1)
@@ -576,15 +607,24 @@ def qsa_prepare(
     """Normalize Q, compress K, then update the circular raw state.
 
     Also prepares the main attention (QK-norm/RoPE, gate copy, K/V cache write)
-    and returns its Q (in the cache's dtype, so FP8 with an FP8 cache; BF16 with
-    NVFP4) and gate.
+    and returns its Q (FP8 with an FP8 cache; otherwise the model activation
+    dtype, including for NVFP4) and gate.
     """
+    assert main_qkv.dtype in (torch.bfloat16, torch.float16)
+    if main_nvfp4:
+        assert main_kv_cache.dtype == torch.uint8
+    else:
+        assert main_kv_cache.dtype in (main_qkv.dtype, torch.float8_e4m3fn)
     num_tokens = q.shape[0]
     main_head_dim = main_q_norm_weight.numel()
     num_main_kv_heads = main_kv_cache.shape[2]
     num_main_q_heads = main_qkv.shape[1] // (2 * main_head_dim) - num_main_kv_heads
     main_gate_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
-    main_q_dtype = torch.bfloat16 if main_nvfp4 else main_kv_cache.dtype
+    main_q_dtype = (
+        torch.float8_e4m3fn
+        if main_kv_cache.dtype == torch.float8_e4m3fn
+        else main_qkv.dtype
+    )
     main_q_out = torch.empty_like(main_gate_out, dtype=main_q_dtype)
     if num_tokens == 0:
         return main_q_out, main_gate_out

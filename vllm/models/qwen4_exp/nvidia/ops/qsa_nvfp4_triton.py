@@ -242,7 +242,7 @@ def _qsa_nvfp4_splitk_kernel(
     output_odd = tl.where(has_values[:, None], acc_odd * inv_normalizer[:, None], 0.0)
     dim_offsets = tl.arange(0, HEAD_DIM)
     if NUM_SPLITS == 1:
-        # BF16 attention-output rounding before the FP32 gate, as the merge.
+        # Activation-dtype attention-output rounding before the FP32 gate, as the merge.
         normalized_output = tl.reshape(
             tl.join(
                 output_even.to(output_ptr.dtype.element_ty),
@@ -470,6 +470,7 @@ def warmup_qsa_nvfp4_triton(
     block_topk: int,
     compress_ratio: int,
     physical_indices: bool = False,
+    out_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[int, ...]:
     """Compile every split count qsa_nvfp4_triton can pick. With
     `physical_indices`, compile HiSparse's resolved-row variant instead."""
@@ -487,7 +488,7 @@ def warmup_qsa_nvfp4_triton(
     # Batch and pool sizes are runtime bounds (do_not_specialize); strides and
     # dtypes match serving.
     num_rows = 16
-    q = TritonWarmupTensor(torch.bfloat16, shape=(num_rows, num_query_heads, head_dim))
+    q = TritonWarmupTensor(out_dtype, shape=(num_rows, num_query_heads, head_dim))
     cache = TritonWarmupTensor(
         torch.uint8, shape=tuple(key_cache.shape), strides=tuple(key_cache.stride())
     )

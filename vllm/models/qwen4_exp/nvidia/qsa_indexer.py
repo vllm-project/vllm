@@ -109,8 +109,11 @@ class QSAIndexer(nn.Module):
         super().__init__()
         if vllm_config.cache_config is None:
             raise ValueError("QSA requires a paged KV cache")
-        if vllm_config.model_config.dtype != torch.bfloat16:
-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
+        if vllm_config.model_config.dtype not in (
+            torch.bfloat16,
+            torch.float16,
+        ):
+            raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16")
 
         self.layer_id = int(layer_id)
         self.index_n_heads = int(config.indexer_n_heads)
@@ -177,7 +180,9 @@ class QSAIndexer(nn.Module):
                 )
             indexer_dtype = torch.float8_e4m3fn
         elif self.indexer_kv_dtype == "bf16":
-            indexer_dtype = torch.bfloat16
+            # Keep the compressed cache in the model's native dtype so the
+            # indexer Triton dots stay native in the model's dtype.
+            indexer_dtype = vllm_config.model_config.dtype
         else:
             raise NotImplementedError(
                 f"indexer_kv_dtype={self.indexer_kv_dtype!r} is not supported "
@@ -186,7 +191,7 @@ class QSAIndexer(nn.Module):
         self.indexer_dtype = indexer_dtype
         self.raw_key_cache = QSARawKeyCache(
             head_size=self.index_head_dim,
-            dtype=torch.bfloat16,
+            dtype=vllm_config.model_config.dtype,
             cache_rope_positions=vllm_config.model_config.uses_mrope,
             prefix=f"{cache_prefix}raw_key_cache",
             cache_config=cache_config,
@@ -301,6 +306,10 @@ class QSAIndexer(nn.Module):
             )
             main_kv_cache = main_kv_cache.transpose(1, 2)
             if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+                if not current_platform.supports_fp8():
+                    raise RuntimeError(
+                        "Fused QSA prepare with an FP8 cache requires FP8 support"
+                    )
                 main_kv_cache = main_kv_cache.view(torch.float8_e4m3fn)
             main_outputs = qsa_prepare(
                 projected_q,
