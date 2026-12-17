@@ -91,7 +91,12 @@ from vllm.v1.metrics.stats import (
     RequestSpecDecodeMetrics,
     SchedulerStats,
 )
-from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import (
+    DraftTokenIds,
+    KVConnectorOutput,
+    KVLoadFailureReport,
+    ModelRunnerOutput,
+)
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
@@ -186,6 +191,11 @@ class Scheduler(SchedulerInterface):
         self.connector = None
         self.connector_prefix_cache_stats: PrefixCacheStats | None = None
         self.recompute_kv_load_failures = True
+        # Requests whose external transfer evidence failed closed at
+        # least once: the connector is not
+        # re-consulted for them -- the retry is a local
+        # recompute, never an unbounded external re-attempt loop.
+        self._untrusted_external_reqs: set[str] = set()
         self.defer_block_free = False
         self.defer_async_loads = False
         # Whether a preempted request's in-flight output must be dropped; see
@@ -1309,6 +1319,15 @@ class Scheduler(SchedulerInterface):
                             )
                         )
                         if request.skip_reading_external_kv:
+                            ext_tokens, load_kv_async = 0, False
+                        if request.request_id in self._untrusted_external_reqs:
+                            # The request's transfer evidence already
+                            # failed closed once: a
+                            # connector that re-offers the same hit
+                            # would start an unbounded external
+                            # re-attempt loop. The external source is
+                            # untrusted for this request's lifetime:
+                            # the retry is a local recompute.
                             ext_tokens, load_kv_async = 0, False
 
                         if self.ec_connector is not None and request.mm_features:
@@ -2707,6 +2726,17 @@ class Scheduler(SchedulerInterface):
         if kv_connector_output and self.kv_checksum is not None:
             # Adds the loads that fail verification to failed_recving.
             self.kv_checksum.update_from_output(kv_connector_output)
+        if kv_connector_output and kv_connector_output.load_failure_reports:
+            # Structured load-failure reports: consumed fail-safe. The
+            # reporting channel is transport-only until the repair
+            # policy interprets it; under the existing fail/recompute
+            # policies the affected requests join the same failure
+            # union the flat channels feed.
+            failed_kv_load_req_ids.update(
+                self._handle_load_failure_reports(
+                    kv_connector_output.load_failure_reports
+                )
+            )
         if kv_connector_output and kv_connector_output.failed_recving:
             failed_kv_load_req_ids.update(
                 self._handle_failed_recving(kv_connector_output.failed_recving)
@@ -3628,6 +3658,7 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         request_id = request.request_id
+        self._untrusted_external_reqs.discard(request_id)
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)
@@ -4127,6 +4158,14 @@ class Scheduler(SchedulerInterface):
                 self.kv_cache_manager.free(request)
 
             self.failed_recving_kv_req_ids.remove(request.request_id)
+            # A schedule-ahead step may already hold this request's queued
+            # output, computed over the KV whose load just failed closed.
+            # Arm the preemption path's stale-output machinery so those
+            # tokens are drained rather than emitted.
+            request.drop_stale_output = True
+            request.num_stale_output_tokens = request.num_in_flight_tokens
+            request.num_output_placeholders = 0
+            request.num_output_placeholder_steps = 0
         else:
             # Now that the blocks are ready, actually cache them.
             # This will cache the blocks iff caching is enabled.
@@ -4292,6 +4331,263 @@ class Scheduler(SchedulerInterface):
                 break
 
         return affected_req_ids, total_affected_tokens, blocks_to_evict
+
+    def _handle_load_failure_reports(
+        self, reports: list[KVLoadFailureReport]
+    ) -> set[str]:
+        """Consume the step's structured load-failure reports.
+
+        The structured reporting channel is transport-only until the
+        repair policy consumes it: under the default fail/recompute
+        policies a report cannot be interpreted as recovery evidence,
+        so every affected request fails closed to the existing policy's
+        conservative treatment and the engine stays alive. A reported
+        failure degrades the request -- never a silent ignore, and
+        never an engine-wide crash (a nonconforming connector is loud
+        but survivable). Reports for unknown or finished requests are
+        dropped loudly.
+        """
+        reports_by_req: dict[str, list[KVLoadFailureReport]] = {}
+        for report in reports:
+            reports_by_req.setdefault(report.request_id, []).append(report)
+        failed: set[str] = set()
+        for req_id in sorted(reports_by_req):
+            request = self.requests.get(req_id)
+            if request is None or request.is_finished():
+                logger.error(
+                    "KV connector reported load_failure_reports for req=%s "
+                    "which is unknown or finished; dropping the reports.",
+                    req_id,
+                )
+                continue
+            kv_transfer_config = self.vllm_config.kv_transfer_config
+            policy = (
+                kv_transfer_config.kv_load_failure_policy
+                if kv_transfer_config is not None
+                else None
+            )
+            if len(self.kv_cache_config.kv_cache_groups) > 1:
+                # Group-aware consumer invalidation is out of scope for
+                # this channel: reject the structured-report path itself
+                # as unsupported for the layout, up front, rather than
+                # running a single-group refusal that could be read as
+                # fail-closed coverage. The reporting request still
+                # fails closed to its policy's fallback; the flat
+                # per-block channel keeps its own multi-group guard.
+                consumers = self._reject_uninterpretable_reports(
+                    request,
+                    reports_by_req[req_id],
+                    "structured load-failure reports on a multi-group KV "
+                    "layout (group-aware consumer invalidation is not "
+                    "supported by this channel)",
+                    mark_external_untrusted=True,
+                )
+                failed.add(req_id)
+                failed.update(consumers)
+                continue
+            consumers = self._reject_uninterpretable_reports(
+                request,
+                reports_by_req[req_id],
+                "structured transfer evidence under "
+                f"kv_load_failure_policy={policy!r} (the fail/recompute "
+                "policies do not interpret reports; the request fails "
+                "closed to the policy's conservative fallback)",
+                mark_external_untrusted=True,
+            )
+            # The consumers were rewound below the failed blocks; their
+            # in-flight outputs of this step must be suppressed too, or
+            # a same-step token computed from the unconfirmed KV would
+            # still be emitted.
+            failed.update(consumers)
+            # An async attempt whose evidence failed closed must leave
+            # WAITING_FOR_REMOTE_KS through the promotion's FAILURE arm
+            # (the flat channels' treatment): that arm frees the claim's
+            # blocks and applies the failed-load zeroing bookkeeping,
+            # where the success arm would publish the untrusted claim.
+            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                self.failed_recving_kv_req_ids.add(req_id)
+            failed.add(req_id)
+        return failed
+
+    def _invalidate_failed_blocks_for_consumers(
+        self, failed_block_ids: set[int]
+    ) -> set[str]:
+        """A-4: rewind every OTHER request that attached a failed external
+        block. When a claim was already published (or its blocks shared)
+        before the attempt's failure report was judged, the refusal's
+        hash eviction cannot touch blocks other requests still reference
+        (ref_cnt > 1): a consumer that matched the published prefix would
+        keep attending over the corrupt region. This runs the flat
+        channel's consumer-invalidation walk over the same population it
+        scans (async waiting + running requests), rewinding each affected
+        consumer below the first failed block and evicting the failed
+        and downstream blocks so no future request matches them.
+        Unpublished-unshared shapes find no consumers -- a no-op.
+
+        Returns the affected consumer request IDs so the caller can
+        suppress their same-step outputs."""
+        if not failed_block_ids:
+            return set()
+        # A consumer's failed block may lie inside its in-flight span
+        # (upstream's #65159 walk treats in-flight tokens as computing,
+        # which is right for recompute steps but not for a prefix matched
+        # from the failed external claim), so this walk counts the full
+        # computed range, rewinds below the first failed block, and evicts
+        # downstream -- shared or not. Running consumers are then preempted
+        # with drop_stale_output (upstream's #65159 mechanism) so queued
+        # stale outputs drain rather than publish.
+        affected: list[str] = []
+        blocks_to_evict: set[int] = set()
+        candidates = [
+            req
+            for req in self.kv_holding_waiting
+            if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        ] + list(self.running)
+        for req in candidates:
+            req_block_ids_groups = self.kv_cache_manager.get_block_ids(
+                req.request_id
+            )
+            # Hybrid layouts cannot be walked per-group here; their hash
+            # entries were already cleared by the caller's eviction.
+            if len(req_block_ids_groups) != 1:
+                continue
+            (req_block_ids,) = req_block_ids_groups
+            num_computed_blocks = (
+                req.num_computed_tokens + self.block_size - 1
+            ) // self.block_size
+            for idx in range(num_computed_blocks):
+                if req_block_ids[idx] in failed_block_ids:
+                    req.num_computed_tokens = idx * self.block_size
+                    blocks_to_evict.update(req_block_ids[idx:])
+                    affected.append(req.request_id)
+                    break
+        if blocks_to_evict:
+            self.kv_cache_manager.evict_blocks(blocks_to_evict)
+        if not affected:
+            return set()
+        # Drain the consumers' queued stale outputs (upstream #65159's
+        # preemption machinery) so their in-flight results publish nothing.
+        timestamp = time.monotonic()
+        preempt_reqs = [
+            req for req in self.running if req.request_id in set(affected)
+        ]
+        self.running = [
+            req for req in self.running if req.request_id not in set(affected)
+        ]
+        for req in reversed(preempt_reqs):
+            self._preempt_request(req, timestamp, drop_stale_output=True)
+        for req_id in affected:
+            if req_id in self.requests:
+                self.requests[req_id].has_failed_kv_load = True
+        logger.warning(
+            "Rewound %d consumer request(s) over failed external "
+            "blocks %s (late failure evidence after publication)",
+            len(affected),
+            sorted(failed_block_ids),
+        )
+        return set(affected)
+
+    def _reject_uninterpretable_reports(
+        self,
+        request: Request,
+        reports: list[KVLoadFailureReport],
+        reason: str,
+        mark_external_untrusted: bool = False,
+    ) -> set[str]:
+        """Request-scoped fail-closed fallback for uninterpretable report
+        evidence (malformed, divergent across ranks, or arriving under a
+        policy that cannot consume it).
+
+        The reporting channel is transport-only until the repair policy
+        interprets it: without the repair policy's certification
+        evidence no prefix of an external claim whose failure was
+        reported can be trusted, so the request truncates to the
+        full-recompute floor (zero), everything from there to the
+        request's last block is evicted so no future request matches
+        untrusted content, and the ordinary rollback-recompute path owns
+        the request from here. The engine stays alive: broken evidence
+        invalidates the request's external claim, never the request
+        itself and never the engine.
+
+        Returns the OTHER requests rewound as consumers of the failed
+        blocks (empty when the single-group walk does not apply).
+        """
+        # Flatten across KV cache groups: hybrid layouts reach this path
+        # too (the battery refuses them per request, but the refusal
+        # itself must not crash on the single-group unpack).
+        consumers: set[str] = set()
+        req_block_ids_groups = self.kv_cache_manager.get_block_ids(request.request_id)
+        req_block_ids = [
+            block_id for group in req_block_ids_groups for block_id in group
+        ]
+        blocks_to_evict = set(req_block_ids)
+        self.kv_cache_manager.evict_blocks(blocks_to_evict)
+        request.num_computed_tokens = 0
+        # The failed blocks may already be attached to OTHER requests
+        # (the claim was published, or the blocks shared, before this
+        # evidence was judged). evict_blocks only clears hash entries; a
+        # consumer's reference keeps the corrupt region matchable and
+        # attended-over. Rewind every consumer below the failed blocks
+        # and evict them -- including the blocks a MALFORMED report
+        # names (bounded to the reporting request's own table, so a
+        # fabricated id cannot rewind an unrelated request). The walk is
+        # single-group, so hybrid layouts skip it; their hash entries
+        # were already cleared by the direct eviction above.
+        if len(req_block_ids_groups) != 1:
+            logger.warning(
+                "Consumer rewind skipped for req=%s: hybrid (multi-group) KV "
+                "layouts are outside the reporting channel's single-group "
+                "consumer walk (the flat per-block channel refuses them "
+                "outright); the hash entries were cleared by the eviction "
+                "above, but already-matched consumers are not rewound.",
+                request.request_id,
+            )
+        else:
+            table = set(req_block_ids)
+            failed_block_ids = {
+                block_id
+                for report in reports
+                for block_id in report.failed_block_ids
+                if block_id in table
+            }
+            consumers = self._invalidate_failed_blocks_for_consumers(
+                failed_block_ids
+            )
+        # The async schedule-ahead may have left placeholder accounting
+        # for in-flight steps whose outputs are computed over the failed
+        # claim: arm the preemption path's stale-output machinery so they
+        # are drained rather than emitted.
+        request.drop_stale_output = True
+        request.num_stale_output_tokens = request.num_in_flight_tokens
+        request.num_output_placeholders = 0
+        request.num_output_placeholder_steps = 0
+        if mark_external_untrusted:
+            # The transfer-evidence contract failed for this request:
+            # the external source is untrusted for its remaining
+            # lifetime (a re-offered hit would loop the re-attempt
+            # cycle).
+            self._untrusted_external_reqs.add(request.request_id)
+        logger.error(
+            "KV load-failure reports refused: %s for req=%s -- failing "
+            "closed to the recompute fallback (rollback=0, evicted=%d). "
+            "Reports: %s",
+            reason,
+            request.request_id,
+            len(blocks_to_evict),
+            [
+                {
+                    "source_rank": r.source_rank,
+                    "token_span": r.token_span,
+                    "rollback_boundary": r.rollback_boundary,
+                    "failed_block_ids": r.failed_block_ids,
+                    "restored_extent": r.restored_extent,
+                    "healthy_above_span": r.healthy_above_span,
+                    "observed_failed_layers": r.observed_failed_layers,
+                }
+                for r in reports
+            ],
+        )
+        return consumers
 
     def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
         """Fail closed for layouts whose block IDs are not globally unique."""
