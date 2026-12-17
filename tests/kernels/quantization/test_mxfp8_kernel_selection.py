@@ -37,7 +37,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Static,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.platforms import PlatformEnum, current_platform
+from vllm.platforms import PlatformEnum
 from vllm.platforms.interface import DeviceCapability
 
 pytestmark = pytest.mark.cpu_test
@@ -270,15 +270,23 @@ def _patch_xpu_platform(linear_backend: str = "auto"):
         yield
 
 
-@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU-only test.")
 @pytest.mark.parametrize(
-    ("linear_backend", "expected_kernel_cls"),
-    [("auto", XPUMxFp8LinearKernel), ("xpu_woq", XPUMxFp8W8A16LinearKernel)],
+    ("linear_backend", "activation_key", "expected_kernel_cls"),
+    [
+        ("auto", kMxfp8Dynamic, XPUMxFp8LinearKernel),
+        ("xpu_woq", kMxfp8Dynamic, XPUMxFp8W8A16LinearKernel),
+        ("auto", None, XPUMxFp8W8A16LinearKernel),
+        ("xpu_woq", None, XPUMxFp8W8A16LinearKernel),
+    ],
 )
-def test_init_mxfp8_linear_kernel_xpu(linear_backend, expected_kernel_cls):
-    """W8A8 is the XPU default; W8A16 is only selected with xpu_woq."""
+def test_init_mxfp8_linear_kernel_xpu(
+    linear_backend, activation_key, expected_kernel_cls
+):
+    """W8A8 is the XPU default; W8A16 runs with xpu_woq or weight-only configs."""
     with _patch_xpu_platform(linear_backend):
-        kernel = init_mxfp8_linear_kernel(weight_shape=_SUPPORTED_SHAPE)
+        kernel = init_mxfp8_linear_kernel(
+            weight_shape=_SUPPORTED_SHAPE, activation_quant_key=activation_key
+        )
 
     assert type(kernel) is expected_kernel_cls
 

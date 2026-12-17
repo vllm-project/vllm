@@ -6,6 +6,11 @@ import torch
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     xpu_mxfp8_quantize as quant_mxfp8,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kMxfp8Dynamic,
+    kMxfp8Static,
+)
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 
@@ -89,8 +94,21 @@ class XPUMxFp8W8A16LinearKernel(XPUMxFp8LinearKernel):
 
     It reuses the weight preparation of `XPUMxFp8LinearKernel` and skips the
     activation quantization. It is listed after `XPUMxFp8LinearKernel`, so it
-    is only selected with `--linear-backend xpu_woq`.
+    is only selected with `--linear-backend xpu_woq` or weight-only configs.
     """
+
+    @classmethod
+    def _supports_quant_scheme(
+        cls, weight_key: QuantKey | None, activation_key: QuantKey | None
+    ) -> bool:
+        # Retain the existing A16 fallback for W8A8 checkpoints.
+        return weight_key == kMxfp8Static and activation_key in (None, kMxfp8Dynamic)
+
+    @classmethod
+    def executed_activation_key(
+        cls, activation_quant_key: QuantKey | None
+    ) -> QuantKey | None:
+        return None
 
     @classmethod
     def is_supported(
