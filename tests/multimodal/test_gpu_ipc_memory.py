@@ -14,6 +14,7 @@ from vllm.multimodal.gpu_ipc_memory import (
     reserve_mm_ipc_gpu_memory,
     set_mm_gpu_ipc_pool,
 )
+from vllm.multimodal.image import NVJPEG_GPU_MEMORY_PER_API_SERVER_BYTES
 from vllm.multimodal.video_decoders import PYNVVIDEOCODEC_VIDEO_BACKEND
 from vllm.multimodal.video_decoders.pynvvideocodec import (
     PYNVVIDEOCODEC_CUDA_CONTEXT_BYTES,
@@ -281,3 +282,48 @@ def test_reserve_mm_ipc_gpu_memory_scales_for_configured_decoder_dimensions(
         get_pynvvideocodec_decoder_gpu_memory_bytes(max_width, max_height)
         > PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES
     )
+
+
+def test_reserve_mm_ipc_gpu_memory_includes_nvjpeg_memory_per_api_server(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    monkeypatch.setattr(
+        "vllm.multimodal.image.gpu_image_decoding_available", lambda: True
+    )
+    mm_config = MultiModalConfig(
+        mm_ipc_gpu_memory_gb=0.25,
+        media_io_kwargs={"image": {"image_backend": "torchcodec", "device": "cuda"}},
+    )
+    available_bytes = 8 * GiB_bytes
+
+    assert (
+        reserve_mm_ipc_gpu_memory(available_bytes, mm_config, api_process_count=2)
+        == available_bytes
+        - int(0.25 * GiB_bytes)
+        - 2 * NVJPEG_GPU_MEMORY_PER_API_SERVER_BYTES
+    )
+
+
+@pytest.mark.parametrize(
+    "image_kwargs",
+    [
+        {},
+        {"image_backend": "torchcodec"},
+        {"device": "cuda"},
+        {"image_backend": "torchcodec", "device": "cuda"},
+    ],
+)
+def test_reserve_mm_ipc_gpu_memory_ignores_host_image_decoding(
+    monkeypatch: pytest.MonkeyPatch,
+    image_kwargs: dict[str, str],
+):
+    """Nothing is reserved when images are decoded on the host, including when
+    GPU decoding is configured but cannot run on this platform."""
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    monkeypatch.setattr(
+        "vllm.multimodal.image.gpu_image_decoding_available", lambda: False
+    )
+    mm_config = MultiModalConfig(media_io_kwargs={"image": image_kwargs})
+
+    assert reserve_mm_ipc_gpu_memory(4 * GiB_bytes, mm_config) == 4 * GiB_bytes
