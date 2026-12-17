@@ -44,8 +44,8 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
-EPLBPolicyOption = Literal["default"]
-DCPCommBackend = Literal["ag_rs", "a2a"]
+EPLBPolicyOption = Literal["default", "lpt_2d"]
+DCPCommBackend = Literal["ag_rs", "a2a", "flashinfer_a2a_fused"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
     "torch_nccl", "torch_gloo", "torch_xccl", "nixl", "pynccl", "symm_mem"
@@ -222,7 +222,10 @@ class EPLBConfig:
 
     policy: EPLBPolicyOption | str | None = None
     """Built-in or platform-defined policy name. None selects the platform default
-    ("default" on built-in platforms). Validated by the platform.
+    ("default" on built-in platforms). Validated by the platform. "lpt_2d"
+    balances the expert load of decode steps and of prefill-carrying steps as
+    two objectives and, once a layer is close to balanced, moves only a few
+    replicas per rearrangement.
     """
 
     communicator: EPLBCommunicatorBackend | str | None = None
@@ -452,9 +455,9 @@ class ParallelConfig:
     dbo_schedule: DBOSchedule | None = None
     """What one microbatch overlaps with the other's compute:
     `dispatch-combine-overlap` its expert all-to-all, `all-reduce-overlap` its
-    TP all-reduces. `all-reduce-overlap` needs tensor parallelism on one DP rank
-    without expert parallelism and is the default there; everywhere else the
-    default is `dispatch-combine-overlap`."""
+    TP all-reduces. `all-reduce-overlap` needs tensor parallelism on one DP rank;
+    it is the default without expert parallelism and opt-in with expert
+    parallelism. Everywhere else the default is `dispatch-combine-overlap`."""
 
     disable_nccl_for_dp_synchronization: bool | None = None
     """Forces the dp synchronization logic in vllm/v1/worker/dp_utils.py 
@@ -611,6 +614,11 @@ class ParallelConfig:
     - "a2a": All-to-All exchange of partial outputs + LSE, then
       combine with Triton kernel. Reduces NCCL calls from 3 to 2
       per layer for MLA models.
+    - "flashinfer_a2a_fused": FlashInfer's fused A2A exchange + LSE reduce in one
+      kernel. Requires FlashInfer >= 0.7.6, an MLA model, DCP ranks in one
+      NVLink domain, and no PCP. Switches the worker's PyTorch symmetric-memory
+      backend to NCCL. Batches larger than the DCP workspace use the "a2a"
+      combine.
 
     `None` selects the model default, which is "ag_rs" unless the model
     overrides it via [`set_dcp_defaults`][vllm.config.ParallelConfig.set_dcp_defaults].
@@ -828,6 +836,16 @@ class ParallelConfig:
                 f"Got TP={tp}, PCP={pcp}, DCP={dcp}; valid DCP sizes are "
                 f"{sorted({1, pcp, tp * pcp})}."
             )
+
+        if self.dcp_comm_backend == "flashinfer_a2a_fused" and dcp > 1:
+            # Deferred so the FlashInfer import stays off other DCP paths.
+            from vllm.utils.flashinfer import has_flashinfer_dcp_a2a_lse_reduce
+
+            if not (current_platform.is_cuda() and has_flashinfer_dcp_a2a_lse_reduce()):
+                raise ValueError(
+                    "dcp_comm_backend='flashinfer_a2a_fused' requires CUDA and "
+                    "FlashInfer >= 0.7.6."
+                )
 
         return self
 
@@ -1294,7 +1312,9 @@ class ParallelConfig:
                     "Elastic EP supports a single API server/core client path "
                     "or data_parallel_external_lb, but not hybrid load balancing."
                 )
-            if self.eplb_config.use_async:
+            # NIXL is only required by the CUDA async-EPLB path; other
+            # platforms route elastic EP to their own communicators.
+            if self.eplb_config.use_async and not current_platform.is_out_of_tree():
                 from vllm.distributed.nixl_utils import is_nixl_available
 
                 if not is_nixl_available():
@@ -1478,19 +1498,26 @@ class ParallelConfig:
                 f"be at least the number of microbatches ({self.num_ubatches})."
             )
 
-        pure_tp = (
-            self.tensor_parallel_size > 1
-            and self.data_parallel_size == 1
-            and not self.enable_expert_parallel
+        # VllmConfig checks for model and MoE backend exceptions once the
+        # communication backend has been resolved.
+        single_dp_rank_tp = (
+            self.tensor_parallel_size > 1 and self.data_parallel_size == 1
         )
         if self.dbo_schedule is None:
+            # TODO: Tune dbo_prefill_token_threshold and
+            # dbo_decode_token_threshold before enabling all-reduce-overlap by
+            # default for TP+EP on one DP rank. Keep the existing default
+            # (dispatch-combine-overlap) for TP+EP until threshold tuning avoids
+            # decode and short-prompt prefill regressions.
             self.dbo_schedule = (
-                "all-reduce-overlap" if pure_tp else "dispatch-combine-overlap"
+                "all-reduce-overlap"
+                if single_dp_rank_tp and not self.enable_expert_parallel
+                else "dispatch-combine-overlap"
             )
-        elif self.dbo_schedule == "all-reduce-overlap" and not pure_tp:
+        elif self.dbo_schedule == "all-reduce-overlap" and not single_dp_rank_tp:
             raise ValueError(
                 "dbo_schedule=all-reduce-overlap needs tensor parallelism on one "
-                "DP rank without expert parallelism."
+                "DP rank."
             )
 
         return self

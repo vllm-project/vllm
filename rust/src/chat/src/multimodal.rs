@@ -1750,6 +1750,43 @@ mod tests {
         );
     }
 
+    /// Media preparation waits for a free media permit, so a burst of media
+    /// requests holds at most that many requests' media at once.
+    #[tokio::test]
+    async fn media_preparation_waits_for_a_media_permit() {
+        use super::cache::TEST_PNG_BASE64;
+
+        let processor = ChatRequestProcessor::new(
+            Arc::new(MmTestBackend {
+                info: qwen3_vl_info(),
+            }),
+            Some(ModelDtype::Float32),
+            Some(4096),
+        )
+        .with_media_concurrency(std::num::NonZeroUsize::MIN);
+        let request = ChatRequest {
+            messages: vec![ChatMessage::user(vec![ChatContentPart::ImageUrl {
+                image_url: format!("data:image/png;base64,{TEST_PNG_BASE64}"),
+                detail: None,
+                uuid: None,
+            }])],
+            ..ChatRequest::for_test()
+        };
+
+        let held = processor.media_permits.acquire().await.unwrap();
+        let mut prepare = std::pin::pin!(processor.prepare_for_tokenization(request));
+        // No completion signal exists while waiting, so a bounded wait stands
+        // in: preparing this 64x64 image takes milliseconds once it may start.
+        let wait = tokio::time::timeout(std::time::Duration::from_millis(200), &mut prepare);
+        assert!(wait.await.is_err(), "media prepared without a permit");
+        drop(held);
+        let text_request = prepare.await.expect("media preparation should succeed");
+        assert_eq!(
+            text_request.mm_features.map(|features| features.len()),
+            Some(1)
+        );
+    }
+
     pub(super) const GLM53_IMAGE_ID: u32 = 154854;
     pub(super) const GLM53_VIDEO_ID: u32 = 154855;
     pub(super) const GLM53_BEGIN_ID: u32 = 154830;
@@ -2876,6 +2913,38 @@ mod tests {
             Some("<|media_pad|>")
         );
         assert_eq!(info.placeholder_token(Modality::Video), None);
+    }
+
+    #[test]
+    fn qwen2_5_vl_resolves_qwen_vl_support_by_model_type() {
+        let mut config = qwen3_vl_config();
+        config["model_type"] = "qwen2_5_vl".into();
+        // A fine-tune whose ID does not contain `qwen` and `vl`, so only the
+        // model type can select the Qwen-VL spec.
+        let context = MultimodalModelContext {
+            model_id: "nanonets/Nanonets-OCR-s".to_string(),
+            model_type: Some("qwen2_5_vl".to_string()),
+            config,
+            tokenizer: TokenizerResolver(Arc::new(qwen3_vl_tokenizer())),
+        };
+        let info = from_context(
+            context,
+            PreProcessorConfig::default(),
+            PreProcessorConfig::default(),
+            PreProcessorConfig::default(),
+            HashMap::new(),
+        )
+        .unwrap()
+        .expect("qwen2_5_vl multimodal support should resolve");
+
+        assert_eq!(
+            info.placeholder_token(Modality::Image),
+            Some("<|image_pad|>")
+        );
+        assert_eq!(
+            info.placeholder_token(Modality::Video),
+            Some("<|video_pad|>")
+        );
     }
 
     #[test]

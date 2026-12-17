@@ -249,6 +249,10 @@ _EMBEDDING_MODELS = {
         "llava_next",
         "LlavaNextForConditionalGeneration",
     ),
+    "MistralContrastiveModel": (
+        "vllm.models.mistral.clipstral",
+        "MistralContrastiveEmbeddingModel",
+    ),
     "Phi3VForCausalLM": ("phi3v", "Phi3VForCausalLM"),
     "Qwen2VLForConditionalGeneration": ("qwen2_vl", "Qwen2VLForConditionalGeneration"),
     "SiglipModel": ("siglip", "SiglipEmbeddingModel"),
@@ -730,6 +734,7 @@ _SPECULATIVE_DECODING_MODELS = {
         "MiniMaxM3DSparkForCausalLM",
     ),
     "Qwen3DSparkModel": ("qwen3_dspark", "Qwen3DSparkForCausalLM"),
+    "CohereDSparkModel": ("cohere_dspark", "CohereDSparkModel"),
     "Qwen3OmniDSparkModel": ("qwen3_dspark", "Qwen3DSparkForCausalLM"),
     # Serving under method="dflash" means EAGLEConfig rewrites the draft
     # architecture to DFlash{arch}, so that is the name the registry is asked
@@ -1138,8 +1143,13 @@ class _LazyRegisteredModel(_BaseRegisteredModel):
         return Path(envs.VLLM_CACHE_ROOT) / "modelinfos"
 
     def _get_cache_filename(self) -> str:
-        cls_name = f"{self.module_name}-{self.class_name}".replace(".", "-")
-        return f"{cls_name}.json"
+        from vllm.platforms import current_platform
+
+        # A `vllm.models.<name>` package can export a different class per
+        # platform, and hosts on different platforms can share one cache dir.
+        platform = getattr(current_platform, "device_name", "") or "unspecified"
+        cls_name = f"{self.module_name}-{self.class_name}-{platform}"
+        return f"{cls_name.replace('.', '-')}.json"
 
     @staticmethod
     def _get_modelinfo_module_hash(model_path: Path) -> str:
@@ -1657,14 +1667,6 @@ class _ModelRegistry:
     ) -> bool:
         model_info, _ = self.inspect_model_cls(architectures, model_config)
         return model_info.supports_multimodal
-
-    def is_multimodal_raw_input_only_model(
-        self,
-        architectures: str | list[str],
-        model_config: ModelConfig,
-    ) -> bool:
-        model_info, _ = self.inspect_model_cls(architectures, model_config)
-        return model_info.supports_multimodal_raw_input_only
 
     def is_pp_supported_model(
         self,
