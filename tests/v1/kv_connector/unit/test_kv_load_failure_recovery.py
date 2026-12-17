@@ -766,6 +766,66 @@ def test_failed_sync_recving_ignores_requests_without_a_sync_load():
     assert other.status == RequestStatus.RUNNING
 
 
+def test_failed_sync_recving_ignores_a_load_whose_output_was_processed():
+    """A load's record is retired with the output of the step that loaded it,
+    so a later report cannot take the request's newer blocks for bad ones."""
+    failed, other = create_request(num_tokens=64), create_request(num_tokens=64)
+    scheduler = _multi_group_sync_load_scheduler("recompute", failed, other)
+
+    load_step = scheduler.schedule()
+    scheduler.update_from_output(load_step, create_model_runner_output([failed, other]))
+    next_step = scheduler.schedule()
+    scheduler.update_from_output(
+        next_step,
+        create_model_runner_output(
+            [failed, other], failed_sync_recving={failed.request_id}
+        ),
+    )
+
+    assert failed.status == RequestStatus.RUNNING
+
+
+@pytest.mark.parametrize("policy", ["recompute", "fail"])
+def test_sync_load_failure_recovers_a_sharer_waiting_for_remote_kv(policy: str):
+    """A request that took the failed load's blocks as its prefix while it waits
+    for its own async load holds bad KV too."""
+    vllm_config = create_vllm_config(kv_load_failure_policy=policy)
+    vllm_config.scheduler_config.async_scheduling = True
+    scheduler = create_scheduler(vllm_config)
+    block_size = scheduler.block_size
+    loader = create_request(num_tokens=4 * block_size, common_prefix_len=3 * block_size)
+    sharer = create_request(num_tokens=5 * block_size, common_prefix_len=3 * block_size)
+    matches = {
+        loader.request_id: (3 * block_size, False),
+        sharer.request_id: (block_size, True),
+    }
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.side_effect = lambda request, _: (
+        matches.pop(request.request_id, (0, False))
+    )
+    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = (0,)
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+
+    scheduler.add_request(loader)
+    load_step = scheduler.schedule()
+    scheduler.add_request(sharer)
+    scheduler.schedule()
+    assert sharer.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert sharer.num_computed_tokens == 4 * block_size
+
+    scheduler.update_from_output(
+        load_step,
+        create_model_runner_output([loader], failed_sync_recving={loader.request_id}),
+    )
+
+    if policy == "recompute":
+        assert sharer.request_id in scheduler.failed_recving_kv_req_ids
+        assert sharer.num_computed_tokens == 0
+    else:
+        assert sharer.status == RequestStatus.FINISHED_ERROR
+
+
 @pytest.mark.parametrize("policy", ["recompute", "fail"])
 def test_sync_load_failure_of_a_request_preempted_before_its_output(policy: str):
     """Under async scheduling the next schedule() can preempt a request before

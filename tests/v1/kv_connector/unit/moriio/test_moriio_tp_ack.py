@@ -14,6 +14,7 @@ import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio import (
     moriio_common,
+    moriio_connector,
     moriio_engine,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
@@ -492,11 +493,14 @@ def test_failed_read_reports_blocks_only_for_one_group(
     worker._failed_sync_recving = set()
     worker._unzeroed_read_block_ids = set()
     worker._failed_read_block_ids_to_zero = set()
+    worker.mode = MoRIIOMode.READ
+    worker.is_producer = False
+    worker.transfer_id_to_request_id = {}
 
     worker._record_failed_recv("req")
 
     assert worker.get_block_ids_with_load_errors() == expected_invalid
-    assert worker._failed_sync_recving == expected_failed
+    assert worker.get_transfer_results().failed_sync_recving == expected_failed
 
 
 _COMPLETION_ERROR = "transport retry counter exceeded"
@@ -506,25 +510,27 @@ _XGMI_LAUNCH_ERROR = "XGMI: memcpy failed: invalid argument"
 
 
 @pytest.mark.parametrize(
-    ("has_mamba", "single_group", "backend", "qps", "message", "fails_step"),
+    ("has_mamba", "single_group", "qps", "message", "fails_step"),
     [
-        (True, False, "rdma", 1, _COMPLETION_ERROR, False),
-        (True, True, "rdma", 1, _COMPLETION_ERROR, False),
-        (False, False, "rdma", 1, _COMPLETION_ERROR, False),
-        (True, False, "xgmi", 4, _XGMI_COMPLETION_ERROR, False),
-        (True, False, "xgmi", 1, _XGMI_LAUNCH_ERROR, True),
-        (True, False, "rdma", 4, _COMPLETION_ERROR, True),
-        (False, False, "rdma", 4, _COMPLETION_ERROR, True),
-        (False, True, "rdma", 4, _COMPLETION_ERROR, False),
-        (True, False, "rdma", 1, _POST_ERROR, True),
-        (True, False, "rdma", 1, "SQ full (read): ep=0", True),
-        (True, False, "rdma", 1, "EP is degraded, rejecting new submissions", True),
-        (True, False, "rdma", 1, "verbs async event IBV_EVENT_CQ_ERR: cq error", True),
-        (False, True, "rdma", 1, _POST_ERROR, False),
+        (True, False, 1, _COMPLETION_ERROR, False),
+        (True, True, 1, _COMPLETION_ERROR, False),
+        (False, False, 1, _COMPLETION_ERROR, False),
+        (True, False, 4, _XGMI_COMPLETION_ERROR, False),
+        # MoRI-IO may copy over xGMI whatever the configured backend.
+        (True, False, 1, _XGMI_LAUNCH_ERROR, True),
+        (True, False, 4, _COMPLETION_ERROR, True),
+        (False, False, 4, _COMPLETION_ERROR, True),
+        (False, True, 4, _COMPLETION_ERROR, False),
+        (True, False, 1, _POST_ERROR, True),
+        (True, False, 1, "SQ full (read): ep=0", True),
+        (True, False, 1, "EP is degraded, rejecting new submissions", True),
+        (True, False, 1, "verbs async event IBV_EVENT_CQ_ERR: cq error", True),
+        (False, True, 1, _POST_ERROR, False),
+        (False, True, 1, _XGMI_COMPLETION_ERROR, False),
     ],
 )
 def test_terminal_read_failure_fails_the_step_only_while_dma_may_continue(
-    has_mamba, single_group, backend, qps, message, fails_step
+    monkeypatch, has_mamba, single_group, qps, message, fails_step
 ):
     """Once every READ is terminal the failure is reported instead of killing
     the engine, unless request-level recovery would free blocks that the
@@ -539,10 +545,17 @@ def test_terminal_read_failure_fails_the_step_only_while_dma_may_continue(
         def shutdown(self):
             pass
 
+    cleared = []
+
+    class FakeCudaRT:
+        def cudaGetLastError(self):
+            cleared.append(True)
+
+    monkeypatch.setattr(moriio_connector, "CudaRTLibrary", FakeCudaRT)
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
     worker._has_mamba = has_mamba
     worker._single_kv_cache_group = single_group
-    worker.moriio_config = SimpleNamespace(backend=backend, qp_per_transfer=qps)
+    worker.moriio_config = SimpleNamespace(qp_per_transfer=qps)
     worker._reads_issued_this_step = [_ReadStatus("failed", message)]
     worker.moriio_wrapper = FailingWrapper()
 
@@ -552,6 +565,8 @@ def test_terminal_read_failure_fails_the_step_only_while_dma_may_continue(
     else:
         worker._await_reads_issued_this_step()
     assert worker._reads_issued_this_step == []
+    # A failed xGMI copy leaves its HIP error set for the next torch call.
+    assert cleared == ([True] if message.startswith("XGMI:") and not fails_step else [])
 
 
 @pytest.mark.parametrize(
@@ -562,6 +577,7 @@ def test_terminal_read_failure_fails_the_step_only_while_dma_may_continue(
         ("1", 4, False),
         ("4x", 1, False),  # invalid: MoRI-IO keeps the config value
         ("0", 1, False),
+        ("\u0664", 1, False),  # not a digit to MoRI-IO's strtol
     ],
 )
 def test_read_failure_gate_uses_the_qp_count_mori_runs(
@@ -581,7 +597,7 @@ def test_read_failure_gate_uses_the_qp_count_mori_runs(
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
     worker._has_mamba = True
     worker._single_kv_cache_group = False
-    worker.moriio_config = SimpleNamespace(backend="rdma", qp_per_transfer=config_qps)
+    worker.moriio_config = SimpleNamespace(qp_per_transfer=config_qps)
     worker._reads_issued_this_step = [_ReadStatus("failed", _COMPLETION_ERROR)]
     worker.moriio_wrapper = FailingWrapper()
 
@@ -728,6 +744,9 @@ def _worker_with_failed_and_pending_read(has_mamba, pending_b, monkeypatch):
     worker._failed_sync_recving = set()
     worker._unzeroed_read_block_ids = set()
     worker._failed_read_block_ids_to_zero = set()
+    worker.mode = MoRIIOMode.READ
+    worker.is_producer = False
+    worker.transfer_id_to_request_id = {}
     return worker
 
 
@@ -753,7 +772,8 @@ def test_hybrid_step_barrier_failure_awaits_other_requests(monkeypatch, fake_clo
     assert late_b.state == "success"
     assert worker._pop_done_transfers() == {"tx-b"}
     assert worker.get_block_ids_with_load_errors() == set()
-    assert worker._failed_sync_recving == {"a"}
+    assert worker.get_transfer_results().failed_sync_recving == {"a"}
+    assert worker.get_transfer_results().failed_sync_recving == set()
 
 
 @pytest.mark.parametrize("has_mamba", [False, True])

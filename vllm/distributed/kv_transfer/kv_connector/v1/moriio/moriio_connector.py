@@ -23,6 +23,7 @@ import zmq
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
+from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     clip_ssm_state_blocks,
@@ -614,6 +615,10 @@ _MORI_PRE_COMPLETION_FAILURES = (
     "submission rejected",
     "verbs async event",
 )
+
+
+def _failed_read_messages(statuses: list[Any]) -> list[str]:
+    return [status.Message() or "" for status in statuses if status.Failed()]
 
 
 def _split_kv_cache_group_kinds(
@@ -3600,6 +3605,10 @@ class MoRIIOConnectorWorker:
                     "blocks (qp_per_transfer > 1, or a failure while posting)."
                 )
                 raise
+            if any(m.startswith("XGMI:") for m in _failed_read_messages(statuses)):
+                # MoRI-IO leaves a failed copy's HIP error set; the next torch
+                # call that checks it would raise it.
+                CudaRTLibrary().cudaGetLastError()
             logger.exception(
                 "MoRIIO reads did not complete before the forward; proceeding "
                 "to transfer cleanup."
@@ -3614,29 +3623,29 @@ class MoRIIOConnectorWorker:
         per transfer, the others may still be writing. A failure reported before
         completion (while posting, or an endpoint or port failure) leaves work
         requests posted before it free to keep writing. On xGMI only a failure
-        reported at completion means every queued copy has finished.
+        reported at completion means every queued copy has finished. MoRI-IO
+        picks the transport per memory pair, so each failure is classified by
+        its message: xGMI ones start with "XGMI:".
         """
-        failed = [status.Message() or "" for status in statuses if status.Failed()]
-        if self.moriio_config.backend == "xgmi":
-            return all(
-                "hipEventSynchronize failed" in message
-                or "hipEventQuery failed" in message
-                for message in failed
-            )
-        if any(
-            marker in message
-            for message in failed
-            for marker in _MORI_PRE_COMPLETION_FAILURES
-        ):
-            return False
-        return self._qp_per_transfer == 1
+        for message in _failed_read_messages(statuses):
+            if message.startswith("XGMI:"):
+                if not (
+                    "hipEventSynchronize failed" in message
+                    or "hipEventQuery failed" in message
+                ):
+                    return False
+            elif self._qp_per_transfer != 1 or any(
+                marker in message for marker in _MORI_PRE_COMPLETION_FAILURES
+            ):
+                return False
+        return True
 
     @property
     def _qp_per_transfer(self) -> int:
         """QPs per transfer as MoRI-IO runs them: MORI_IO_QP_PER_TRANSFER, when
         it parses as a positive integer, overrides the configured value."""
         raw = os.environ.get("MORI_IO_QP_PER_TRANSFER", "")
-        if re.fullmatch(r"\s*[+-]?\d+", raw) and int(raw) > 0:
+        if re.fullmatch(r"\s*[+-]?\d+", raw, flags=re.ASCII) and int(raw) > 0:
             return int(raw)
         return self.moriio_config.qp_per_transfer
 

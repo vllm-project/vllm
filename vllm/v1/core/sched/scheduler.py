@@ -4335,7 +4335,7 @@ class Scheduler(SchedulerInterface):
         The step's forward already ran on incomplete KV, so every block the
         load wrote is bad, in every KV cache group. Those blocks are evicted
         from the prefix cache, whatever the request's state now, together with
-        everything a request computed over them, and requests that already
+        the blocks any request holds from them on, and requests that already
         share them are handled too. Under the recompute policy the requests
         are preempted and recomputed from scratch, as recurrent state cannot
         resume from a partial prefix; otherwise they fail.

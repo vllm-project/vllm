@@ -488,6 +488,21 @@ def test_sync_load_failures_stay_with_their_step(monkeypatch: pytest.MonkeyPatch
     assert output.kv_connector_output.finished_recving == {"async"}
 
 
+def test_sync_load_failure_alone_reaches_its_step(monkeypatch: pytest.MonkeyPatch):
+    """A failed sync load is reported even when it is the step's only result."""
+    connector = _polling_connector(
+        monkeypatch, KVConnectorTransferResults(failed_sync_recving={"sync"})
+    )
+    connector.pre_forward(_scheduler_output(True, has_pending_kv_transfers=True))
+    take = connector.transfer_results_taker()
+    assert take is not None
+    connector.post_forward(set())
+
+    output = _empty_output()
+    take(output)
+    assert output.kv_connector_output.failed_sync_recving == {"sync"}
+
+
 def test_poll_error_fails_next_step(monkeypatch: pytest.MonkeyPatch):
     connector = _polling_connector(monkeypatch)
     backend = connector.kv_connector
