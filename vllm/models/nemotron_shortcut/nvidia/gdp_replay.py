@@ -40,6 +40,7 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.mamba_utils import PrefixCachePublish, _memcpy_u64_tiled
@@ -1145,9 +1146,14 @@ class GdpReplayTrackers:
 
         if self._materialize_tables is None:
             conv, state, k_ring, u_ring, g_ring = zip(*self._layer_pools())
-            self._materialize_tables = tuple(
-                gdp_conv_replay_materialize_tables(state, k_ring, u_ring, g_ring, conv)
-            )
+            # Once per set of pools (the first publish after they move):
+            # FlashInfer builds the tables from host pointers.
+            with gpu_sync_allowed():
+                self._materialize_tables = tuple(
+                    gdp_conv_replay_materialize_tables(
+                        state, k_ring, u_ring, g_ring, conv
+                    )
+                )
         tables = self._materialize_tables
         buffers = self._publish_metadata()
         conv_state, state, k_ring = self.pools[0][:3]
