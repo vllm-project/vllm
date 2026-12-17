@@ -1252,6 +1252,46 @@ def test_parallelism_agnostic_excluded(kv_cache_groups: list[KVCacheGroup]):
             False,
             id="uniform-uncertifiable-inner",
         ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=128,
+                    dtype=torch.float32,
+                    num_head_slots=2,
+                    state_content_bytes=4 * 128 * 4,
+                )
+            ),
+            False,
+            id="split-kv-head-slots",
+        ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=128,
+                    dtype=torch.float32,
+                    num_head_slots=2,
+                )
+            ),
+            False,
+            id="custom-num-head-slots",
+        ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=128,
+                    dtype=torch.float32,
+                    state_content_bytes=2 * 128 * 4,
+                )
+            ),
+            False,
+            id="custom-state-content-bytes",
+        ),
     ],
 )
 def test_canonical_layout_gate(kv_cache_groups, certified):
