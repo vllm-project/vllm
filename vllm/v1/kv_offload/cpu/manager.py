@@ -113,8 +113,9 @@ class CPUOffloadingManager(OffloadingManager):
         self.stores_skipped_in_current_batch: int = 0
         self.allocation_sizes_in_current_batch: list[int] = []
         # Unfinished requests' cache accesses, by req_id. Dropped when the
-        # request finishes or the cache is reset, except counted_keys on reset.
-        # A req_id is assumed unique for the lifetime of its request.
+        # request finishes. A reset keeps only counted_keys and whether the
+        # request has a request-scoped invalidate. A req_id is assumed unique
+        # for the lifetime of its request.
         self._request_accesses: dict[str, _RequestCacheAccess] = {}
         # Recently finished req_ids, oldest first.
         self._finished_req_ids: OrderedDict[str, None] = OrderedDict()

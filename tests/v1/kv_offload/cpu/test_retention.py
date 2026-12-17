@@ -1018,6 +1018,7 @@ def test_request_invalidate_survives_reset_cache() -> None:
     mgr.complete_store(out.keys_to_store, stored_before, trigger=_TRIGGER)
 
     mgr.reset_cache()
+    # A second reset must keep the state the first one rebuilt.
     mgr.reset_cache()
 
     # k1 restored by another request must not be invalidated by stored_before.
