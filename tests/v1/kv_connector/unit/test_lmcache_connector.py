@@ -22,6 +22,7 @@ from vllm.v1.outputs import KVConnectorOutput
 @pytest.mark.parametrize(
     "params, token_ids, expected",
     [
+        pytest.param({"ret_first_tok": True}, [], None, id="aborted-before-output"),
         pytest.param({"ret_first_tok": True}, [42], {"first_tok": 42}, id="prefill"),
         pytest.param(
             {"ret_first_tok": True}, [0, 7], {"first_tok": 0}, id="zero-token"
