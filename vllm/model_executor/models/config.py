@@ -1864,27 +1864,17 @@ class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
                 "decision_config.json must list one token id per answer code"
             )
 
-        if attention_mode == "prefix_bidir":
-            # The full attention layers stay decoder layers that read each
-            # request's state and question blocks as PrefixLM ranges
-            # (`D3PrefixBidirModelState`). The prompt as a whole is still read
-            # bidirectionally, so chunked prefill and prefix caching stay off.
-            if model_config.hf_text_config is hf_config:
-                raise ValueError("prefix_bidir needs a separate text config")
-            hf_config.is_causal = False
-        else:
-            # The full attention layers read the whole prompt in both
-            # directions; the Gated DeltaNet layers stay causal.
-            is_causal = attention_mode == "causal"
-            for config in {
-                id(config): config
-                for config in (hf_config, model_config.hf_text_config)
-            }.values():
-                config.is_causal = is_causal
+        # The full attention layers read the whole prompt in both directions;
+        # the Gated DeltaNet layers stay causal. prefix_bidir reads its blocks
+        # through PrefixLM ranges instead.
+        is_causal = attention_mode != "noncausal_full_attention"
+        for config in {
+            id(config): config for config in (hf_config, model_config.hf_text_config)
+        }.values():
+            config.is_causal = is_causal
         # One readout row per answer code.
         hf_config.id2label = dict(enumerate(codes))
-        # The length the checkpoint was validated at is the default limit;
-        # --max-model-len still reaches the model's positions.
+        # Default to the length the checkpoint was validated at.
         validated = decision.get("validated_length")
         if validated and model_config.original_max_model_len is None:
             model_config.max_model_len = min(model_config.max_model_len, validated)
@@ -1899,6 +1889,15 @@ class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
         assert pooler_config is not None
         if pooler_config.use_activation is None:
             pooler_config.use_activation = False
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        decision = vllm_config.model_config.hf_config.decision_config
+        if decision.get("attention_mode") == "prefix_bidir":
+            # Served as the Qwen3.5 slot-decision models are.
+            Qwen3_5ForSlotDecisionConfig.verify_and_update_config(vllm_config)
+        else:
+            Qwen3_5ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
 
 
 def _verify_slot_overrides(
