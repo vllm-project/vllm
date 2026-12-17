@@ -14,13 +14,27 @@ import sysconfig
 from pathlib import Path
 from shutil import which
 
-import torch
 from packaging.version import Version, parse
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
-from setuptools_rust.build import build_rust
 from setuptools_scm import get_version
-from torch.utils.cpp_extension import CUDA_HOME, ROCM_HOME
+
+# Builds a wheel with only Python files and package metadata, without torch, a
+# compiler or Rust. docker/Dockerfile adds the native files as separate layers.
+SKIP_NATIVE_BUILD = os.getenv("VLLM_SKIP_NATIVE_BUILD", "0") == "1"
+
+if SKIP_NATIVE_BUILD:
+    if os.getenv("VLLM_TARGET_DEVICE") != "cuda" or not os.getenv("VLLM_CUDA_VERSION"):
+        sys.exit(
+            "VLLM_SKIP_NATIVE_BUILD=1 needs VLLM_TARGET_DEVICE=cuda and "
+            "VLLM_CUDA_VERSION, because it cannot read them from torch or nvcc."
+        )
+    build_rust = object
+    CUDA_HOME = ROCM_HOME = None
+else:
+    import torch
+    from setuptools_rust.build import build_rust
+    from torch.utils.cpp_extension import CUDA_HOME, ROCM_HOME
 
 # Select vLLM release tags, excluding crate tags such as "proto-v0.3.0".
 VLLM_GIT_DESCRIBE_COMMAND = [
@@ -54,9 +68,10 @@ PRECOMPILED_RUST_EXTENSION_MEMBER_REGEX = re.compile(r"vllm/_rust_[^/]*\.so$")
 # cannot import envs directly because it depends on vllm,
 #  which is not installed yet
 envs = load_module_from_path("envs", os.path.join(ROOT_DIR, "vllm", "envs.py"))
-rust_build = load_module_from_path(
-    "rust_build", os.path.join(ROOT_DIR, "tools", "build_rust.py")
-)
+if not SKIP_NATIVE_BUILD:
+    rust_build = load_module_from_path(
+        "rust_build", os.path.join(ROOT_DIR, "tools", "build_rust.py")
+    )
 
 VLLM_TARGET_DEVICE = envs.VLLM_TARGET_DEVICE
 USE_PRECOMPILED_EXTENSIONS = envs.VLLM_USE_PRECOMPILED
@@ -1274,12 +1289,21 @@ def _no_device() -> bool:
     return VLLM_TARGET_DEVICE == "empty"
 
 
+def _cuda_version() -> str | None:
+    """Returns torch's CUDA version as "major.minor", or None without CUDA."""
+    if SKIP_NATIVE_BUILD:
+        return ".".join(os.environ["VLLM_CUDA_VERSION"].split(".")[:2])
+    return torch.version.cuda
+
+
 def _is_cuda() -> bool:
-    has_cuda = torch.version.cuda is not None
+    has_cuda = _cuda_version() is not None
     return VLLM_TARGET_DEVICE == "cuda" and has_cuda and not _is_tpu()
 
 
 def _is_hip() -> bool:
+    if SKIP_NATIVE_BUILD:
+        return False
     return (
         VLLM_TARGET_DEVICE == "cuda" or VLLM_TARGET_DEVICE == "rocm"
     ) and torch.version.hip is not None
@@ -1378,7 +1402,11 @@ def get_vllm_version() -> str:
             ):
                 version += f"{sep}precompiled"
             else:
-                cuda_version = str(get_nvcc_cuda_version())
+                cuda_version = (
+                    _cuda_version()
+                    if SKIP_NATIVE_BUILD
+                    else str(get_nvcc_cuda_version())
+                )
                 if cuda_version != envs.VLLM_MAIN_CUDA_VERSION:
                     cuda_version_str = cuda_version.replace(".", "")[:3]
                     # skip this for source tarball, required for pypi
@@ -1497,7 +1525,7 @@ def get_requirements() -> list[str]:
         requirements = _read_requirements("common.txt")
     elif _is_cuda():
         requirements = _read_requirements("cuda.txt")
-        cuda_major, cuda_minor = torch.version.cuda.split(".")
+        cuda_major, cuda_minor = _cuda_version().split(".")
         modified_requirements = []
         for req in requirements:
             if "vllm-flash-attn" in req and cuda_major != "12":
@@ -1536,7 +1564,7 @@ def get_cvcuda_requirements() -> list[str]:
     """CV-CUDA for Nemotron VL `device_resize`, built for this wheel's CUDA."""
     if not _is_cuda():
         return []
-    if torch.version.cuda.startswith("12."):
+    if _cuda_version().startswith("12."):
         return ["cvcuda-cu12==0.19.0"]
     return ["cvcuda-cu13==0.19.0"]
 
@@ -1690,7 +1718,11 @@ def add_vllm_package_data(filename: str) -> None:
 
 
 # PEP 517 invokes setup.py for metadata before invoking the actual build.
-if USE_PRECOMPILED_RUST_FRONTEND and not is_metadata_only_build():
+if (
+    USE_PRECOMPILED_RUST_FRONTEND
+    and not SKIP_NATIVE_BUILD
+    and not is_metadata_only_build()
+):
     wheel_url, download_filename = precompiled_wheel_utils.determine_wheel_url()
     patch = precompiled_wheel_utils.extract_precompiled_and_patch_package(
         wheel_url,
@@ -1703,12 +1735,13 @@ if USE_PRECOMPILED_RUST_FRONTEND and not is_metadata_only_build():
 
 # If the rust frontend binary is already present in the source tree (e.g.,
 # pre-built in a separate Docker build stage), ship it as-is.
-if PRECOMPILED_RUST_FRONTEND_PATH.exists():
-    add_vllm_package_data("vllm-rs")
-for rust_extension_path in get_precompiled_rust_extension_paths():
-    add_vllm_package_data(rust_extension_path.name)
+if not SKIP_NATIVE_BUILD:
+    if PRECOMPILED_RUST_FRONTEND_PATH.exists():
+        add_vllm_package_data("vllm-rs")
+    for rust_extension_path in get_precompiled_rust_extension_paths():
+        add_vllm_package_data(rust_extension_path.name)
 
-if _no_device():
+if _no_device() or SKIP_NATIVE_BUILD:
     ext_modules = []
 
 if not ext_modules:
@@ -1719,7 +1752,7 @@ else:
         if USE_PRECOMPILED_EXTENSIONS
         else cmake_build_ext,
     }
-if (
+if not SKIP_NATIVE_BUILD and (
     USE_PRECOMPILED_RUST_FRONTEND
     or PRECOMPILED_RUST_FRONTEND_PATH.exists()
     or has_precompiled_rust_extensions()
@@ -1729,19 +1762,20 @@ if (
 # Resolve the Python version first because get_vllm_version() may set
 # SETUPTOOLS_SCM_PRETEND_VERSION, which the Rust version should inherit.
 vllm_version = get_vllm_version()
-rust_build.prepare_build_environment()
-
-# Rust artifacts, built via setuptools-rust and installed into the package
-# directory alongside the Python modules.
-rust_extensions = rust_build.rust_extensions(
-    optional=not should_require_rust_frontend()
-)
+rust_setup_args = {}
+if not SKIP_NATIVE_BUILD:
+    rust_build.prepare_build_environment()
+    # Rust artifacts, built via setuptools-rust and installed into the package
+    # directory alongside the Python modules.
+    rust_setup_args["rust_extensions"] = rust_build.rust_extensions(
+        optional=not should_require_rust_frontend()
+    )
 
 setup(
     # static metadata should rather go in pyproject.toml
     version=vllm_version,
     ext_modules=ext_modules,
-    rust_extensions=rust_extensions,
+    **rust_setup_args,
     install_requires=get_requirements(),
     extras_require={
         # AMD Zen CPU optimizations via zentorch
