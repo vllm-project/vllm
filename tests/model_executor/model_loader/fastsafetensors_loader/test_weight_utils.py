@@ -3,17 +3,75 @@
 
 import glob
 import tempfile
+from datetime import timedelta
 
 import huggingface_hub.constants
 import pytest
 import torch
 
+from vllm.model_executor.model_loader import weight_utils
 from vllm.model_executor.model_loader.weight_utils import (
     download_weights_from_hf,
     fastsafetensors_weights_iterator,
     safetensors_weights_iterator,
 )
 from vllm.platforms import current_platform
+
+
+@pytest.mark.parametrize("early_close", [False, True])
+def test_fastsafetensors_releases_distributed_group(monkeypatch, early_close):
+    events = []
+    loaders = []
+    loader_group = object()
+    configured_timeout = timedelta(seconds=17)
+
+    class FakeParallelLoader:
+        def __init__(self, pg, **kwargs):
+            self.pg = pg
+            loaders.append(self)
+
+        def iterate_weights(self):
+            yield "weight", torch.tensor(0)
+
+        def close(self):
+            events.append("close")
+
+    monkeypatch.setattr(
+        "fastsafetensors.parallel_loader.ParallelLoader", FakeParallelLoader
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(weight_utils, "in_single_pp_stage", lambda: False)
+    monkeypatch.setattr(current_platform, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        weight_utils, "get_distributed_timeout_or_none", lambda: configured_timeout
+    )
+
+    def new_group(ranks, timeout, group_desc):
+        assert ranks == [0, 1]
+        assert timeout is configured_timeout
+        assert group_desc == "fastsafetensors_load"
+        events.append("create")
+        return loader_group
+
+    def destroy_process_group(group):
+        assert group is loader_group
+        events.append("destroy")
+
+    monkeypatch.setattr(torch.distributed, "new_group", new_group)
+    monkeypatch.setattr(
+        torch.distributed, "destroy_process_group", destroy_process_group
+    )
+
+    weights = fastsafetensors_weights_iterator(["model.safetensors"], False)
+    if early_close:
+        next(weights)
+        weights.close()
+    else:
+        list(weights)
+
+    assert loaders[0].pg is loader_group
+    assert events == ["create", "close", "destroy"]
 
 
 @pytest.mark.skipif(

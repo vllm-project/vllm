@@ -614,12 +614,22 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         hf_inputs = super()._get_hf_mm_inputs(mm_items, hf_kwargs)
         hf_data = hf_inputs.hf_data
 
-        if "videos" not in hf_data or not self.info._video_needs_metadata:
+        if "videos" not in hf_data:
             return hf_inputs
 
         videos = hf_data["videos"]
         assert isinstance(videos, Sequence)
-        videos, metadata = zip(*videos)
+        if self.info._video_needs_metadata:
+            videos, metadata = zip(*videos)
+        else:
+            # The parser keeps the metadata on the side when the processor
+            # does not sample frames; the fps it carries is still needed.
+            metadata = getattr(mm_items.get("video"), "metadata", None)
+            if not isinstance(metadata, list) or any(item is None for item in metadata):
+                return hf_inputs
+            # Do not resample frames the loader already chose.
+            metadata = [{**item, "do_sample_frames": False} for item in metadata]
+
         hf_data["videos"] = list(videos)
         hf_data["video_metadata"] = [
             {k: v for k, v in item.items() if k != "do_sample_frames"}
@@ -858,9 +868,11 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         itself is to process it by itself.
         """
         audios = mm_data.get("audio")
-        if not isinstance(audios, Iterable) or not audios:
+        if not isinstance(audios, Iterable):
             return
         audios = list(audios)
+        if not audios:
+            return
         tensors = {
             key: value
             for key in self._get_modality_field_names("audio")
@@ -1044,7 +1056,10 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         self, mm_data: Mapping[str, object], mm_kwargs: Mapping[str, object]
     ) -> list[int] | None:
         """Ask the HF processor how many rows of image data each image produces."""
-        if not isinstance(images := mm_data.get("images"), Iterable) or not images:
+        if not isinstance(images := mm_data.get("images"), Iterable):
+            return None
+        images = list(images)
+        if not images:
             return None
         if mm_kwargs:
             Base.check_version("5.23.0", "per-request image processor kwargs")
@@ -1520,7 +1535,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
     def _get_modality_embeddings(self, modality: str) -> Callable[..., Any]:
         # The flat `get_*_embeddings` return all items' rows in one tensor. Models
-        # without them (Transformers < 5.26) only have the `get_*_features`
+        # without them (Transformers < 5.28) only have the `get_*_features`
         names = (f"get_{modality}_embeddings", f"get_{modality}_features")
         return getattr_iter(self.model, names)
 
