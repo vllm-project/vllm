@@ -7,6 +7,7 @@ import math
 import queue
 import threading
 import time
+import uuid
 from collections import OrderedDict, defaultdict
 from collections.abc import Collection
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -79,6 +80,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_layout import (
     LayerTransferGeometry,
     MambaOffsetTemplate,
     MambaStateLayout,
+    OwnedBlockLayout,
     apply_mamba_offset_template,
     build_mamba_offset_template,
     compute_block_transfer_offsets,
@@ -90,6 +92,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_layout import (
     get_layer_transfer_geometry,
     get_mamba_state_layout,
     get_nvfp4_page_split,
+    get_owned_block_layout,
     get_token_run_table,
     is_mla_cache_layer,
     iter_layer_registration_regions,
@@ -330,6 +333,13 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
             "one RDMA write per block per head slice)."
         )
         return "LBHNC"
+
+    @classmethod
+    def supports_block_owned_cache(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return (
+            kv_transfer_config.kv_role == "kv_consumer"
+            and get_moriio_mode(kv_transfer_config) == MoRIIOMode.WRITE
+        )
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
@@ -2563,6 +2573,17 @@ class MoRIIOConnectorWorker:
                     logger.error("Connection listener got unexpected message")
                     raise HandshakeError("handshake failed, unexpected msg type")
                 elif msg == MoRIIOConstants.GET_META_MSG:
+                    if metadata.owned_block_layouts and not identity.startswith(
+                        MoRIIOConstants.HANDSHAKE_VERSION
+                    ):
+                        logger.error(
+                            "MoRIIO handshake refused: the producer predates "
+                            "block-owned layers; run the same vLLM version on "
+                            "both sides"
+                        )
+                        # Undecodable, so the producer fails the handshake.
+                        sock.send_multipart((identity, b"", b""))
+                        continue
                     sock.send_multipart(
                         (identity, b"", encoded_data)
                     )  # send local mori io engine meta data
@@ -2610,7 +2631,8 @@ class MoRIIOConnectorWorker:
         logger.debug("handshake Querying metadata on path: %s", path)
 
         # Send query for the request.
-        with zmq_ctx(zmq.DEALER, path) as sock:
+        identity = MoRIIOConstants.HANDSHAKE_VERSION + uuid.uuid4().bytes
+        with zmq_ctx(zmq.DEALER, path, identity) as sock:
             logger.debug("prepare send msg INSTAZNCE: %s", path)
             sock.send(MoRIIOConstants.GET_META_MSG)
             received_frame = sock.recv_multipart()
@@ -2635,6 +2657,13 @@ class MoRIIOConnectorWorker:
                     tp_size=self.world_size,
                     peer_tp_size=metadata.tp_size,
                 )
+                for layer_name, (world, _) in metadata.owned_block_layouts.items():
+                    if world != self.world_size:
+                        raise ValueError(
+                            f"layer {layer_name} keeps one rank's blocks of {world} "
+                            f"on the peer, so the producer needs TP {world}, got "
+                            f"{self.world_size}"
+                        )
             except ValueError as e:
                 raise HandshakeRefusedError(
                     f"Cannot transfer KV with {expected_engine_id}: {e}"
@@ -3210,6 +3239,9 @@ class MoRIIOConnectorWorker:
             dcp_size=self.dcp_size,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
             tp_size=self.world_size,
+            owned_block_layouts={
+                name: list(owned) for name, owned in self.owned_block_layouts.items()
+            },
         )
         ready_event = threading.Event()
         self._moriio_handshake_listener_t = threading.Thread(
@@ -3239,7 +3271,23 @@ class MoRIIOConnectorWorker:
         self.kv_head_layouts: dict[str, HeadLayout] = {}
         self.mamba_state_layouts: dict[str, MambaStateLayout] = {}
         self.attention_block_sizes: dict[str, int] = {}
+        self.owned_block_layouts: dict[str, OwnedBlockLayout] = {}
         for layer_name, kv_cache in kv_caches.items():
+            owned = get_owned_block_layout(
+                self.layer_to_spec.get(layer_name), self.tp_rank
+            )
+            if owned is not None:
+                if (
+                    self.mode != MoRIIOMode.WRITE
+                    or owned.world != self.world_size
+                    or self.dcp_size > 1
+                ):
+                    raise MoRIIOError(
+                        f"Layer {layer_name} keeps one rank's blocks of "
+                        f"{owned.world}, which MoRIIO fills only in WRITE mode "
+                        f"at TP {owned.world} without DCP"
+                    )
+                self.owned_block_layouts[layer_name] = owned
             if not self._is_mamba_layer(layer_name):
                 self.attention_block_sizes[layer_name] = (
                     self._get_layer_transfer_geometry(layer_name).block_size
@@ -4187,6 +4235,7 @@ class MoRIIOConnectorWorker:
             total_num_kv_heads=self._layer_total_num_kv_heads(layer_name),
             is_mla=self._is_mla_cache_layer(layer_name),
         )
+        owned = remote_moriio_meta.owned_block_layouts.get(layer_name)
         local, remote, sizes = compute_block_transfer_offsets(
             layer_name=layer_name,
             kv_cache=self.kv_caches[layer_name],
@@ -4197,6 +4246,7 @@ class MoRIIOConnectorWorker:
             merge_fn=lambda local, remote, sizes: self.merge_contiguous_blocks(
                 local, remote, sizes, assume_sorted=False
             ),
+            remote_owned=OwnedBlockLayout(*owned) if owned else None,
         )
         return self._apply_layer_mr_offsets(
             layer_name, (local, remote, sizes), remote_moriio_meta, remote_engine_id
