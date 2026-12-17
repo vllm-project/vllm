@@ -370,3 +370,80 @@ def test_yarn_long_context_cache_precision(default_vllm_config):
 
     got = rope.cos_sin_cache[sample_pos].cpu()
     torch.testing.assert_close(got, ref.cpu(), atol=1e-6, rtol=0)
+
+
+@torch.inference_mode()
+def test_mistral_long_context_cache_precision(default_vllm_config):
+    """MistralRotaryEmbedding builds YaRN/LeRoPE caches without float32 phase drift."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.rotary_embedding.common import (
+        yarn_find_correction_range,
+        yarn_linear_ramp_mask,
+    )
+    from vllm.models.mistral.common.rope import MistralRotaryEmbedding
+
+    rotary_dim = 128
+    orig_max_pos = 262_144
+    scaling_factor = 4.0
+    base = 1_000_000.0
+    config = SimpleNamespace(
+        max_position_embeddings=int(orig_max_pos * scaling_factor),
+        rope_parameters={
+            "rope_type": "yarn",
+            "rope_theta": base,
+            "factor": scaling_factor,
+            "original_max_position_embeddings": orig_max_pos,
+            "beta_fast": 32,
+            "beta_slow": 1,
+            "mscale": 1,
+            "mscale_all_dim": 1,
+            "attention_factor": 1.0,
+        },
+    )
+    old_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float32)
+    try:
+        rope = MistralRotaryEmbedding(config=config, rotary_dim=rotary_dim)
+        sample_pos = torch.tensor(
+            [0, 262_144, 524_288, int(orig_max_pos * scaling_factor) - 1],
+            dtype=torch.int64,
+        )
+
+        pos_freqs = base ** (
+            torch.arange(0, rotary_dim, 2, dtype=torch.float64) / rotary_dim
+        )
+        low, high = yarn_find_correction_range(32, 1, rotary_dim, base, orig_max_pos)
+        mask = 1.0 - yarn_linear_ramp_mask(
+            low, high, rotary_dim // 2, dtype=torch.float64
+        )
+
+        def _ref_cache(lerope_alpha: torch.Tensor | None = None) -> torch.Tensor:
+            inv_extrap = 1.0 / pos_freqs
+            inv_interp = 1.0 / (scaling_factor * pos_freqs)
+            if lerope_alpha is not None:
+                scale = torch.exp(lerope_alpha.to(torch.float64))
+                inv_extrap = inv_extrap * scale
+                inv_interp = inv_interp * scale
+            inv_freq_ref = inv_interp * (1.0 - mask) + inv_extrap * mask
+            freqs_ref = torch.outer(sample_pos.to(torch.float64), inv_freq_ref)
+            return torch.cat((freqs_ref.cos(), freqs_ref.sin()), dim=-1).to(
+                torch.float32
+            )
+
+        torch.testing.assert_close(
+            rope.cos_sin_cache[sample_pos].cpu(), _ref_cache(), atol=1e-6, rtol=0
+        )
+
+        lerope_alpha = torch.linspace(
+            -0.25, 0.25, rotary_dim // 2, dtype=torch.float32
+        )
+        rope.set_lerope_alpha(lerope_alpha)
+        torch.testing.assert_close(
+            rope.cos_sin_cache[sample_pos].cpu(),
+            _ref_cache(lerope_alpha),
+            atol=1e-6,
+            rtol=0,
+        )
+    finally:
+        torch.set_default_dtype(old_dtype)

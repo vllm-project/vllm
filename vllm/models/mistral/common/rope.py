@@ -4,6 +4,7 @@ import torch
 from transformers import PreTrainedConfig
 
 from vllm.model_executor.layers.rotary_embedding.common import (
+    rope_phase_dtype,
     yarn_find_correction_range,
     yarn_linear_ramp_mask,
 )
@@ -48,8 +49,9 @@ class MistralRotaryEmbedding(DeepseekScalingRotaryEmbedding):
         assert not is_yarn or self.mscale == 1.0
 
     def _compute_inv_freq(self, scaling_factor: float) -> torch.Tensor:
+        phase_dtype = rope_phase_dtype()
         pos_freqs = self.base ** (
-            torch.arange(0, self.rotary_dim, 2, dtype=torch.float) / self.rotary_dim
+            torch.arange(0, self.rotary_dim, 2, dtype=phase_dtype) / self.rotary_dim
         )
         inv_freq_extrapolation = 1.0 / pos_freqs
         inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
@@ -66,7 +68,7 @@ class MistralRotaryEmbedding(DeepseekScalingRotaryEmbedding):
             self.max_position_embeddings,
         )
         extrapolation_mask = 1 - yarn_linear_ramp_mask(
-            low, high, self.rotary_dim // 2, dtype=torch.float
+            low, high, self.rotary_dim // 2, dtype=phase_dtype
         )
         return (
             inv_freq_interpolation * (1 - extrapolation_mask)
