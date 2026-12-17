@@ -6689,7 +6689,7 @@ def test_sparse_mla_common_impl_resolves_buffer_lazily():
 def test_topk_buffer_microbatch_rows_follow_opt_in(monkeypatch, ubatch_rows):
     """Under DBO only models that opt in, and so also write through this
     property, see their microbatch's rows; others keep the whole buffer."""
-    from vllm.v1.worker import ubatching
+    from vllm.model_executor.layers.attention import sparse_mla_attention
 
     buffer = torch.arange(8, dtype=torch.int32).view(8, 1)
     impl = object.__new__(FlashInferMLASparseImpl)
@@ -6698,7 +6698,7 @@ def test_topk_buffer_microbatch_rows_follow_opt_in(monkeypatch, ubatch_rows):
         buffer, ubatch_rows=ubatch_rows
     ).ubatch_rows
     monkeypatch.setattr(
-        ubatching,
+        sparse_mla_attention,
         "dbo_current_ubatch_context",
         lambda: SimpleNamespace(token_offset=3, request_offset=1),
     )

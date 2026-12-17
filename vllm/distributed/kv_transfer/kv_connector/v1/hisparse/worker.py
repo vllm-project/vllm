@@ -10,7 +10,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -30,6 +29,7 @@ from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.binding import get_kv_sharing_readers
 from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
 from vllm.v1.hisparse.runtime import (
+    HiSparseBatchShape,
     HiSparseCacheHandle,
     HiSparseHostPool,
     HiSparseSlotInvalidator,
@@ -159,10 +159,10 @@ def _select_written_row_mirrors(
 
 
 @functools.cache
-def _microbatched_step_metadata(
+def _uniform_decode_step_shape(
     num_tokens: int, num_reqs: int, device: torch.device
-) -> SimpleNamespace:
-    """The whole-step view of a DBO step, which has no step-wide metadata.
+) -> HiSparseBatchShape:
+    """The shape of a whole DBO step, which has no step-wide metadata.
 
     HiSparse microbatches only uniform decode steps, so every request holds the
     same number of rows. Cached: a server sees few distinct decode shapes.
@@ -170,7 +170,7 @@ def _microbatched_step_metadata(
     query_len, remainder = divmod(num_tokens, num_reqs)
     assert remainder == 0, "HiSparse microbatches only uniform decode steps."
     rows = torch.arange(num_tokens, dtype=torch.int32, device=device)
-    return SimpleNamespace(
+    return HiSparseBatchShape(
         num_actual_tokens=num_tokens,
         num_decode_tokens=num_tokens,
         max_query_len=query_len,
@@ -503,7 +503,7 @@ class HiSparseConnectorWorker:
             if num_tokens == 0:
                 return
             device = self._block_row_offsets.device
-            step = _microbatched_step_metadata(num_tokens, num_reqs, device)
+            step = _uniform_decode_step_shape(num_tokens, num_reqs, device)
             attn_metadata = {name: step for name, _ in self._group_leaders}
         for layer_name, handle in self._group_leaders:
             metadata = attn_metadata.get(layer_name)

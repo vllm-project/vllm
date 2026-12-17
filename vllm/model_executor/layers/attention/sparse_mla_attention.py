@@ -65,7 +65,7 @@ from vllm.v1.hisparse.runtime import (
     hisparse_staging_block_capacity,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
-from vllm.v1.worker.ubatching import dbo_ubatch_rows
+from vllm.v1.worker.ubatching import dbo_current_ubatch_context
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -920,9 +920,10 @@ class SharedTopkIndicesBuffer:
             buffer = self._indexer.topk_indices_buffer  # type: ignore[attr-defined]
         else:
             buffer = self._topk_indices_buffer
-        if buffer is not None and self._ubatch_topk_rows:
-            return dbo_ubatch_rows(buffer)
-        return buffer
+        ubatch = dbo_current_ubatch_context() if self._ubatch_topk_rows else None
+        if buffer is None or ubatch is None:
+            return buffer
+        return buffer[ubatch.token_offset :]
 
     @topk_indices_buffer.setter
     def topk_indices_buffer(self, buffer: torch.Tensor | None) -> None:

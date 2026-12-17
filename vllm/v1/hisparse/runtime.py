@@ -29,11 +29,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
 )
-from vllm.v1.worker.ubatching import (
-    dbo_current_ubatch_context,
-    dbo_current_ubatch_token_offset,
-    dbo_ubatch_rows,
-)
+from vllm.v1.worker.ubatching import dbo_current_ubatch_context
 
 logger = init_logger(__name__)
 
@@ -94,6 +90,34 @@ class HiSparseForwardState:
     num_actual_tokens: int = 0
     num_decode_tokens: int = 0
     req_id_per_token: torch.Tensor | None = None
+    # Where the forward's rows start in buffers indexed by the whole step's
+    # tokens or requests: nonzero only for a later DBO microbatch.
+    microbatch: bool = False
+    token_offset: int = 0
+    request_offset: int = 0
+
+    @classmethod
+    def for_caller(cls, **fields: Any) -> HiSparseForwardState:
+        ubatch = dbo_current_ubatch_context()
+        if ubatch is None:
+            return cls(**fields)
+        return cls(
+            **fields,
+            microbatch=True,
+            token_offset=ubatch.token_offset,
+            request_offset=ubatch.request_offset,
+        )
+
+
+@dataclass(frozen=True)
+class HiSparseBatchShape:
+    """The attention-metadata fields a HiSparse forward is prepared from."""
+
+    num_actual_tokens: int
+    num_decode_tokens: int
+    max_query_len: int
+    num_reqs: int
+    req_id_per_token: torch.Tensor
 
 
 def is_hisparse_decode_batch(attn_metadata: Any | None) -> bool:
@@ -930,9 +954,9 @@ class HiSparseRuntime:
     def max_swap_rows(self) -> int:
         return self.index_group.shared_topk.physical_topk_indices.shape[0]
 
-    def _step_rows(self, num_tokens: int) -> slice:
+    def _step_rows(self, num_tokens: int, token_offset: int) -> slice:
         swap = self._swap.get()
-        start = swap.step * num_tokens + dbo_current_ubatch_token_offset()
+        start = swap.step * num_tokens + token_offset
         stop = start + num_tokens
         if stop > self.max_swap_rows:
             raise ValueError(
@@ -953,10 +977,14 @@ class HiSparseRuntime:
         block_size: int,
         return_valid_counts: bool = False,
         shared_rows: slice,
+        first_request: int = 0,
         attention_indices_out: torch.Tensor | None = None,
         valid_counts_out: torch.Tensor | None = None,
     ) -> None:
-        """Resolve logical top-k positions and compact rows requiring swaps."""
+        """Resolve logical top-k positions and compact rows requiring swaps.
+
+        `req_id_per_token` counts from `first_request` of the step's requests.
+        """
         num_tokens = topk_indices.shape[0]
         hot = self.hot
         host_cache = self.host_cache
@@ -984,24 +1012,23 @@ class HiSparseRuntime:
         swap_counts = shared.swap_counts[shared_rows]
 
         # Rows past num_valid_rows and rows without request state come out as
-        # -1 so the attention kernel masks them. A microbatch numbers its
-        # requests from zero, so it reads the request tables from its first.
+        # -1 so the attention kernel masks them.
         self.cache_ops.hisparse_resolve_residency(
             host_cache,
             hot.cache,
-            dbo_ubatch_rows(self.hot_block_table, per_request=True),
+            self.hot_block_table[first_request:],
             topk_indices,
             device_topk_rows,
             group.device_global_indices,
             group.lru_slots,
-            dbo_ubatch_rows(request_state_indices, per_request=True),
+            request_state_indices[first_request:],
             self.hot_buffer_stride,
             self.max_union_rows,
             group.swap_stats,
             physical_topk_indices,
             hot.attention_block_stride,
             req_id_per_token[:num_tokens].contiguous(),
-            dbo_ubatch_rows(block_table, per_request=True),
+            block_table[first_request:],
             block_size,
             valid_topk_counts,
             swap_host_physical_rows,
@@ -1055,6 +1082,7 @@ class HiSparseRuntime:
                 block_size=block_size,
                 return_valid_counts=return_valid_counts,
                 shared_rows=shared_rows,
+                first_request=device_handle.forward.request_offset,
                 attention_indices_out=attention_indices_out,
                 valid_counts_out=valid_counts_out,
             )
@@ -1099,7 +1127,7 @@ class HiSparseRuntime:
     ) -> HiSparseTopKResult:
         """Resolve once per group and ensure this layer's rows are available."""
         num_tokens = logical_topk_indices.shape[0]
-        shared_rows = self._step_rows(num_tokens)
+        shared_rows = self._step_rows(num_tokens, device_handle.forward.token_offset)
         group = self.index_group
         hot = self.hot
         assert hot.block_size == block_size
@@ -1213,7 +1241,7 @@ class HiSparseCacheHandle:
         # Speculator layers write their rows after the target forward.
         self.draft_layer = False
         self.index_group_caches: list[HiSparseCacheHandle] = [self]
-        self._forward = _UBatchLocal(HiSparseForwardState)
+        self._forward = _UBatchLocal(HiSparseForwardState.for_caller)
         self._reset_binding_state()
 
     def _reset_binding_state(self) -> None:
@@ -1247,11 +1275,11 @@ class HiSparseCacheHandle:
     def _prepare_for_batch(self, attn_metadata: Any | None) -> None:
         self.runtime.begin_forward()
         if attn_metadata is None:
-            self._forward.set(HiSparseForwardState(dummy_batch=True))
+            self._forward.set(HiSparseForwardState.for_caller(dummy_batch=True))
             return
         decode_batch = is_hisparse_decode_batch(attn_metadata)
         self._forward.set(
-            HiSparseForwardState(
+            HiSparseForwardState.for_caller(
                 decode_batch=decode_batch,
                 # Verification can prefetch old host rows without publishing
                 # tentative writes. Device-page writes and host mirroring keep
@@ -1277,7 +1305,8 @@ class HiSparseCacheHandle:
         num_rows = min(num_input_rows, num_slot_rows, forward.num_actual_tokens)
         if forward.decode_batch:
             num_rows = min(num_rows, self.runtime.max_num_reqs)
-        return self.view.cache, dbo_ubatch_rows(self.slot_mapping)[:num_rows], num_rows
+        rows = slice(forward.token_offset, forward.token_offset + num_rows)
+        return self.view.cache, self.slot_mapping[rows], num_rows
 
     def finish_kv_update(self) -> None:
         forward = self.forward
@@ -1289,7 +1318,7 @@ class HiSparseCacheHandle:
             self.submit_layer_mirror is not None
             and not forward.decode_batch
             and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
-            and dbo_current_ubatch_context() is None
+            and not forward.microbatch
         ):
             self.submit_layer_mirror()
 

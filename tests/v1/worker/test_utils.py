@@ -274,7 +274,11 @@ def test_hisparse_appends_reference_slots_within_a_mirror_phase(monkeypatch):
     [
         (CUDAGraphMode.PIECEWISE, None, 1),
         (CUDAGraphMode.FULL, None, 0),
-        (CUDAGraphMode.NONE, SimpleNamespace(id=1), 0),
+        (
+            CUDAGraphMode.NONE,
+            SimpleNamespace(id=1, token_offset=2, request_offset=2),
+            0,
+        ),
     ],
 )
 def test_hisparse_submits_layer_mirror_at_replayed_attention_boundary(
@@ -289,7 +293,9 @@ def test_hisparse_submits_layer_mirror_at_replayed_attention_boundary(
         hisparse_runtime_module, "dbo_current_ubatch_context", lambda: ubatch
     )
     handle = object.__new__(hisparse_runtime_module.HiSparseCacheHandle)
-    handle._forward = hisparse_runtime_module._UBatchLocal(HiSparseForwardState)
+    handle._forward = hisparse_runtime_module._UBatchLocal(
+        HiSparseForwardState.for_caller
+    )
     handle.submit_layer_mirror = MagicMock()
     monkeypatch.setattr(
         hisparse_runtime_module,

@@ -181,16 +181,6 @@ def dbo_current_ubatch_context() -> UBatchContext | None:
     return None if ctx_idx is None else _CURRENT_CONTEXTS[ctx_idx]
 
 
-def dbo_ubatch_rows(buffer: torch.Tensor, per_request: bool = False) -> torch.Tensor:
-    """The calling microbatch's rows of a buffer indexed by parent-batch token,
-    or by parent-batch request."""
-    ctx = dbo_current_ubatch_context()
-    if ctx is None:
-        return buffer
-    offset = ctx.request_offset if per_request else ctx.token_offset
-    return buffer[offset:] if offset else buffer
-
-
 def _register_ubatch_function(func):
     def wrapper(*args, **kwargs):
         if len(_THREAD_ID_TO_CONTEXT) > 0:
