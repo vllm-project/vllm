@@ -57,6 +57,7 @@ steps:
   - vllm/v1/worker/gpu_worker.py
   - tests/distributed/test_eplb_execute.py
   - tests/distributed/eplb_utils.py
+  - vllm/v1/worker/sentinel
   commands:
   - pytest -v -s tests/distributed/test_eplb_execute.py
   - pytest -v -s tests/distributed/test_eplb_spec_decode.py
@@ -76,6 +77,7 @@ steps:
       - vllm/v1/worker/gpu_worker.py
       - tests/distributed/test_eplb_execute.py
       - tests/distributed/eplb_utils.py
+      - vllm/v1/worker/sentinel
       - tests/distributed/test_eplb_spec_decode.py
       - vllm/platforms/rocm.py
 
