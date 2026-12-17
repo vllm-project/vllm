@@ -329,7 +329,9 @@ class ErgoAttentionKernels:
             return False
         from amd_kernels.attention import verify_fp8kv
 
-        for n in (1, 5, 17):
+        # reaches every kernel / combine variant on any CU count (the tier
+        # bounds are CUs / 2^k and 16 requests)
+        for n in (1, 2, 4, 8, 16, 32, 64):
             qw = q.new_zeros((n * ql, *q.shape[1:]))
             seq_lens = torch.zeros(n, dtype=torch.int32, device=q.device)
             table = torch.zeros((n, 1), dtype=torch.int32, device=q.device)
