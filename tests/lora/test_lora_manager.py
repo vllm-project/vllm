@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import pytest
@@ -9,6 +10,7 @@ import torch
 from safetensors.torch import load_file
 from torch import nn
 
+from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.lora import LoRAConfig
 from vllm.lora.layers import (
@@ -27,11 +29,13 @@ from vllm.lora.model_manager import (
     LoRAMapping,
     LoRAModelManager,
     LRUCacheLoRAModelManager,
+    from_layer,
 )
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager, WorkerLoRAManager
 from vllm.model_executor.layers.fused_moe import GateLinear
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.platforms import current_platform
 
@@ -374,6 +378,62 @@ def test_dedup_shared_module_across_paths(
     # canonical entry already populated the weights.
     assert "moe.gate" in manager.modules
     assert f"moe.runner.{alias_name}" not in manager.modules
+
+
+def test_alias_held_by_a_wrapped_runner(
+    default_vllm_config, dist_init, dummy_model, monkeypatch
+):
+    """When LoRA wraps the MoE runner that holds an alias, the alias must be
+    rewired on the runner the wrapper forwards to, not on the wrapper: the
+    runner's forward reads its own attribute, so it would bypass LoRA."""
+
+    class _Runner(nn.Module):
+        def __init__(self, gate: nn.Module):
+            super().__init__()
+            self.moe_config = replace(make_dummy_moe_config(), is_lora_enabled=True)
+            self.gate = gate
+
+    class _RunnerWithLoRA(BaseLayerWithLoRA):
+        def __init__(self, base_layer: nn.Module):
+            super().__init__()
+            self.base_layer = base_layer
+
+        def set_mapping(self, punica_wrapper) -> None:
+            pass
+
+    class _Block(nn.Module):
+        def __init__(self, gate: nn.Module):
+            super().__init__()
+            self.gate = gate
+            self.runner = _Runner(gate)
+
+    def wrap_runner(layer, *args, **kwargs):
+        if isinstance(layer, _Runner):
+            return _RunnerWithLoRA(layer)
+        return from_layer(layer, *args, **kwargs)
+
+    monkeypatch.setattr("vllm.lora.model_manager.MoERunner", _Runner)
+    monkeypatch.setattr("vllm.lora.model_manager.from_layer", wrap_runner)
+    model = dummy_model
+    model.add_module("moe", _Block(ReplicatedLinear(10, 4, bias=False)))
+
+    manager = LoRAModelManager(
+        model,
+        1,
+        1,
+        1,
+        LoRAConfig(
+            max_lora_rank=8, max_cpu_loras=8, max_loras=8, lora_dtype=DEFAULT_DTYPE
+        ),
+        torch.device(DEVICES[0]),
+        default_vllm_config,
+    )
+
+    canonical = manager.model.get_submodule("moe.gate")
+    runner = manager.model.get_submodule("moe.runner")
+    assert isinstance(canonical, ReplicatedLinearWithLoRA)
+    assert isinstance(runner, _RunnerWithLoRA)
+    assert runner.base_layer.gate is canonical
 
 
 def test_lm_head_exempt_from_dedup(default_vllm_config, dist_init, dummy_model):

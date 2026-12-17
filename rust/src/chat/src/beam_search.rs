@@ -25,7 +25,7 @@ impl ChatLlm {
         vllm_text::validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
         let grammar_param = match request.tool_context.tool_choice {
             ChatToolChoice::Required | ChatToolChoice::Function { .. } => Some("tool_choice"),
-            _ if !request.tool_context.effective_tools.is_empty() => Some("tools"),
+            _ if !request.callable_tools().is_empty() => Some("tools"),
             _ => None,
         };
         // Like `chat_n`, record successful renders.
