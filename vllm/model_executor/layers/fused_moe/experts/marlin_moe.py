@@ -781,8 +781,55 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 "router weights on the input nor LoRA."
             )
         if ctx is None:
+            # The fused NVFP4 path lets GEMM2 apply global_scale2 in FP32
+            # before casting, then weights and reduces the unweighted rows in
+            # FP32, matching eager weighting of unweighted rows followed by
+            # ops.moe_sum. The goal is this FP32 rounding contract, not lower
+            # memory traffic versus kernel-side weighting. It intentionally
+            # differs from legacy kernel-side weighting, which combines
+            # topk_weights and global_scale2 in the output dtype. The remaining
+            # fallback paths keep their existing contracts: expert_map, bias,
+            # custom reductions, and builds without the op retain legacy GEMM2
+            # kernel-side weighting; hooks retain unweighted GEMM2 rows for the
+            # post-GEMM2 hook; input-side router weights are applied in GEMM1
+            # with GEMM2 weighting disabled.
+            use_fused_topk_sum = (
+                not hooked
+                and not apply_router_weight_on_input
+                and self.w2_bias is None
+                and self.quant_type_id == scalar_types.float4_e2m1f.id
+                and self.g2_alphas is not None
+                and expert_map is None
+                and hidden_states.dtype in (torch.float16, torch.bfloat16)
+                and topk_weights.dtype == torch.float32
+                and output.dtype == hidden_states.dtype
+                and hidden_states.is_contiguous()
+                and topk_weights.is_contiguous()
+                and topk_ids.is_contiguous()
+                and output.is_contiguous()
+                and workspace2.is_contiguous()
+                and hidden_states.dim() == 2
+                and topk_weights.dim() == 2
+                and output.dim() == 2
+                and topk_ids.dim() == 2
+                and hidden_states.shape[0] > 0
+                and hidden_states.shape[1] > 0
+                and hidden_states.shape[1] % 8 == 0
+                and topk_ids.shape[1] > 0
+                and output.shape == hidden_states.shape
+                and topk_weights.shape[0] == hidden_states.shape[0]
+                and topk_weights.shape[1] == topk_ids.shape[1]
+                and topk_ids.shape[0] == hidden_states.shape[0]
+                and output.data_ptr() % 16 == 0
+                and workspace2.data_ptr() % 16 == 0
+                and getattr(self.moe_sum, "__func__", None) is MarlinExperts.moe_sum
+                and ops.moe_topk_weighted_sum_supported(hidden_states.get_device())
+            )
 
             def finalize_expert_output(input, output, topk_ids, expert_map):
+                if use_fused_topk_sum:
+                    ops.moe_topk_weighted_sum(input, topk_weights, output)
+                    return
                 if hooked:
                     self._run_post_gemm2_hook(
                         route_major_moe_output(
@@ -820,7 +867,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 # output buffer allocation. Please refer to workspace_shapes().
                 intermediate_cache13=workspace2,
                 intermediate_cache2=workspace13,
-                mul_topk_weights_in_gemm2=not hooked,
+                mul_topk_weights_in_gemm2=not hooked and not use_fused_topk_sum,
             )
             return
 

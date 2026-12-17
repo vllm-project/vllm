@@ -100,6 +100,12 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
       "Tensor? topk_weights, Tensor sorted_token_ids, Tensor expert_ids, "
       "Tensor num_tokens_post_padded, int top_k) -> ()");
   #endif
+  #ifdef VLLM_ENABLE_MOE_TOPK_WEIGHTED_SUM
+  // Fused top-k weighted reduction of unweighted FP16/BF16 GEMM2 rows.
+  m.def(
+      "moe_topk_weighted_sum(Tensor x, Tensor topk_weights, Tensor! out)"
+      " -> ()");
+  #endif
 
   m.def(
       "moe_wna16_marlin_gemm(Tensor! a, Tensor? c_or_none,"
@@ -184,6 +190,9 @@ STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, m) {
   m.impl("moe_wna16_gemm", TORCH_BOX(&moe_wna16_gemm));
   #ifdef VLLM_ENABLE_LUT_B_MOE
   m.impl("lut_b_moe_gemm", TORCH_BOX(&lut_b_moe_gemm));
+  #endif
+  #ifdef VLLM_ENABLE_MOE_TOPK_WEIGHTED_SUM
+  m.impl("moe_topk_weighted_sum", TORCH_BOX(&moe_topk_weighted_sum));
   #endif
   m.impl("shuffle_rows", TORCH_BOX(&shuffle_rows));
   m.impl("grouped_topk", TORCH_BOX(&grouped_topk));

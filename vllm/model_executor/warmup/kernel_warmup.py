@@ -245,6 +245,50 @@ def _warmup_gemm_rs_ar() -> None:
         logger.info_once("Warmed up %d GEMM-RS/AR variants.", compiled)
 
 
+def _model_uses_fused_marlin_reduction(model: torch.nn.Module) -> bool:
+    marlin_module = sys.modules.get(
+        "vllm.model_executor.layers.fused_moe.experts.marlin_moe"
+    )
+    if marlin_module is None:
+        return False
+    from vllm.scalar_type import scalar_types
+
+    for module in model.modules():
+        moe_kernel = getattr(getattr(module, "quant_method", None), "moe_kernel", None)
+        experts = getattr(moe_kernel, "fused_experts", None)
+        if not isinstance(experts, marlin_module.MarlinExperts):
+            continue
+        if (
+            experts.quant_type_id == scalar_types.float4_e2m1f.id
+            and experts.g2_alphas is not None
+        ):
+            return True
+    return False
+
+
+def _warmup_moe_topk_weighted_sum(worker: "Worker") -> None:
+    if not current_platform.is_cuda():
+        return
+    models = [worker.get_model()]
+    get_draft_model = getattr(worker, "get_draft_model", None)
+    if get_draft_model is not None:
+        models.append(get_draft_model())
+    if not any(
+        model is not None and _model_uses_fused_marlin_reduction(model)
+        for model in models
+    ):
+        return
+    from vllm._custom_ops import warmup_moe_topk_weighted_sum
+
+    worker_device = getattr(worker, "device", None)
+    device_index = (
+        worker_device.index
+        if isinstance(worker_device, torch.device)
+        else worker_device
+    )
+    warmup_moe_topk_weighted_sum(device_index)
+
+
 def _autotune_kimi_k3_kda_qkvg(model: torch.nn.Module) -> None:
     module = sys.modules.get("vllm.models.kimi_k3.nvidia.low_latency_gemm")
     if module is not None:
@@ -355,6 +399,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         _warmup_ll_bf16_router_gemm(worker.get_model())
 
     _warmup_gemm_rs_ar()
+    _warmup_moe_topk_weighted_sum(worker)
 
     if worker.vllm_config.kernel_config.enable_cutedsl_warmup:
         # TODO(roberto): Remove after registered CuTeDSL warmups are migrated
