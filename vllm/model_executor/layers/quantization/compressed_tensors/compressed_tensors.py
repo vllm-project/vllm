@@ -284,7 +284,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                     return None
                 return "re:" + mapped
             if "." in target:
-                return hf_to_vllm_mapper._map_name(target)
+                return hf_to_vllm_mapper.map_module_name(target)
             return target
 
         def _apply_dict(d: dict) -> dict:

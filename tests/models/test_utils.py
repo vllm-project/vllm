@@ -4,6 +4,7 @@
 import pytest
 import regex as re
 import torch
+from transformers.conversion_mapping import WeightRenaming
 
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
@@ -190,8 +191,12 @@ def test_merge_multimodal_embeddings_no_sync():
 def test_get_rename_mapper_keeps_only_renames():
     """`None` means "do not load", which is meaningless to the consumers of
     this mapper (LoRA name parsing, quantization config layer lists), and
-    applying it would silently shrink their lists."""
+    applying it would silently shrink their lists. Transformers' renamings,
+    written for weight names, rename the modules in those lists too."""
     mapper = WeightsMapper(
+        orig_to_new_renaming=[
+            WeightRenaming(r"\.self_attn\.dense\.", ".self_attn.o_proj.")
+        ],
         orig_to_new_regex={re.compile(r"^drop_regex\."): None},
         orig_to_new_substr={"drop_substr": None, "keep_substr": "kept"},
         orig_to_new_stacked={".q_proj": (".qkv_proj", "q")},
@@ -210,6 +215,9 @@ def test_get_rename_mapper_keeps_only_renames():
     for name in ("drop_regex.w", "drop_substr.w", "drop_prefix.w", "w.drop_suffix"):
         assert mapper._map_name(name) is None
         assert renames._map_name(name) == name
+    assert renames.apply_list(["layers.0.self_attn.dense"]) == [
+        "layers.0.self_attn.o_proj"
+    ]
 
 
 def test_weights_mapper_stacks_one_weight_into_several_shards():

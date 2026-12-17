@@ -175,18 +175,30 @@ class WeightsMapper:
                 shard_data.shard_id = one_shard_id
                 yield out_name, shard_data
 
+    def map_module_name(self, name: str) -> str | None:
+        """Map a module's name, e.g. one in a quantization config's module list.
+
+        Transformers' renamings are written for weight names: a pattern can end with
+        the `.` before the parameter (Sarvam-MoE's `self_attn.dense.` -> `o_proj`) or
+        name the parameter, so a module is renamed as its weight."""
+        weight = f"{name}.weight"
+        for renaming in self.orig_to_new_renaming:
+            weight, _ = renaming.rename_source_key(weight)
+        renamed = weight.removesuffix(".weight")
+        return replace(self, orig_to_new_renaming=[]).map_name(renamed)
+
     def apply_list(self, values: list[str]) -> list[str]:
         return [
             out_name
             for name in values
-            if (out_name := self._map_name(name)) is not None
+            if (out_name := self.map_module_name(name)) is not None
         ]
 
     def apply_dict(self, values: dict[str, Any]) -> dict[str, Any]:
         return {
             out_name: value
             for name, value in values.items()
-            if (out_name := self._map_name(name)) is not None
+            if (out_name := self.map_module_name(name)) is not None
         }
 
     def get_rename_mapper(self) -> "WeightsMapper":

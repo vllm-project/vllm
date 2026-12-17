@@ -15,6 +15,7 @@ from compressed_tensors.quantization import (
     QuantizationStrategy,
     QuantizationType,
 )
+from transformers.conversion_mapping import WeightRenaming
 
 from tests.models.utils import check_logprobs_close
 from tests.quantization.utils import load_model_without_vllm_runner
@@ -848,7 +849,8 @@ def test_apply_vllm_mapper_rewrites_regex_literals_and_keeps_fusion():
     """Prefix, substring, and suffix rules apply to re: targets.
 
     Stacked q/k/v maps stay on concrete paths. Class names and kv-cache
-    field names are left alone.
+    field names are left alone. Transformers' renamings (the Transformers
+    modeling backend's), written for weight names, rename concrete paths.
     """
     gate = {"weights": "gate"}
     attn = {"weights": "attn"}
@@ -943,12 +945,18 @@ def test_apply_vllm_mapper_rewrites_regex_literals_and_keeps_fusion():
 
     anchored = CompressedTensorsConfig(
         target_scheme_map={r"re:^layers\.\d+\.mlp\.gate\Z": {"weights": "g"}},
-        ignore=["layers.1.mlp.gate"],
+        ignore=["layers.1.mlp.gate", "layers.1.self_attn.dense"],
         quant_format="pack-quantized",
     )
-    anchored.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix={"": "model."}))
+    dense = WeightRenaming(r"\.self_attn\.dense\.", ".self_attn.o_proj.")
+    anchored.apply_vllm_mapper(
+        WeightsMapper(orig_to_new_renaming=[dense], orig_to_new_prefix={"": "model."})
+    )
     assert r"re:^model\.layers\.\d+\.mlp\.gate\Z" in anchored.target_scheme_map
-    assert anchored.ignore == ["model.layers.1.mlp.gate"]
+    assert anchored.ignore == [
+        "model.layers.1.mlp.gate",
+        "model.layers.1.self_attn.o_proj",
+    ]
 
 
 def test_deepseek_v4_small_regex_matches_vllm_names():
