@@ -352,9 +352,7 @@ def test_processor_only_cache_pin_survives_concurrent_eviction():
                 cached[0]["pixel_values"].data, item_a["pixel_values"].data
             )
             merged, _ = cache.get_and_update_item(None, "k1")
-            assert torch.equal(
-                merged["pixel_values"].data, item_a["pixel_values"].data
-            )
+            assert torch.equal(merged["pixel_values"].data, item_a["pixel_values"].data)
         except BaseException as exc:
             errors.append(exc)
         finally:
@@ -424,9 +422,7 @@ def test_set_default_torch_num_threads_concurrent_and_nested():
         # Verify the process-wide default (observed by newly spawned threads),
         # not just the main thread's OpenMP ICV, was restored to baseline.
         observed: list[int] = []
-        t3 = threading.Thread(
-            target=lambda: observed.append(torch.get_num_threads())
-        )
+        t3 = threading.Thread(target=lambda: observed.append(torch.get_num_threads()))
         t3.start()
         t3.join(timeout=5)
         assert observed == [baseline]
