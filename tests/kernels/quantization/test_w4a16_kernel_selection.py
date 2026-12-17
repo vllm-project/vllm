@@ -6,8 +6,6 @@
 Run `pytest tests/kernels/quantization/test_w4a16_kernel_selection.py`.
 """
 
-from unittest.mock import patch
-
 import pytest
 import torch
 from compressed_tensors.quantization import QuantizationArgs
@@ -23,7 +21,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsWNA4Int,
     CompressedTensorsWNA8Int,
 )
-from vllm.platforms import PlatformEnum, current_platform
+from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 
 if current_platform.is_rocm():
@@ -159,19 +157,14 @@ def test_xpu_rejects_8bit_weights_with_activation_quant(
         )
 
 
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
 @pytest.mark.parametrize("act_type", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
     ("weight_type", "zero_points"),
     [(scalar_types.uint4b8, False), (scalar_types.uint4, True)],
 )
 @pytest.mark.parametrize("group_size", [128, -1])
-@patch("vllm.model_executor.kernels.linear.mixed_precision.xpu.current_platform")
-@patch("vllm.model_executor.kernels.linear.mixed_precision.pytorch.current_platform")
-@patch("vllm.model_executor.kernels.linear.current_platform")
 def test_xpu_int4_w4a16_torch_backend_selection(
-    linear_platform_mock,
-    pytorch_platform_mock,
-    xpu_platform_mock,
     act_type,
     weight_type,
     zero_points,
@@ -179,14 +172,6 @@ def test_xpu_int4_w4a16_torch_backend_selection(
 ):
     """XPU selects TorchInt4W4A16LinearKernel with --linear-backend=torch and
     keeps XPUwNa16LinearKernel as the default under --linear-backend=auto."""
-    for mock_p in (linear_platform_mock, pytorch_platform_mock, xpu_platform_mock):
-        mock_p._enum = PlatformEnum.XPU
-        mock_p.is_xpu.return_value = True
-        mock_p.is_cuda.return_value = False
-        mock_p.is_rocm.return_value = False
-        mock_p.is_cpu.return_value = False
-        mock_p.get_device_capability.return_value = None
-
     K, N = 512, 512
     mp_config = MPLinearLayerConfig(
         full_weight_shape=(K, N),
