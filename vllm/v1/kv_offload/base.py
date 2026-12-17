@@ -14,7 +14,6 @@ from typing import (
     NamedTuple,
     NewType,
     Protocol,
-    TypeVar,
     runtime_checkable,
 )
 
@@ -49,9 +48,6 @@ def get_offload_block_hash(key: OffloadKey) -> bytes:
 def get_offload_group_idx(key: OffloadKey) -> int:
     """Extract the group index from an `OffloadKey`."""
     return int.from_bytes(key[-4:], "big", signed=False)
-
-
-_T = TypeVar("_T")
 
 
 class Medium(Enum):
@@ -97,12 +93,9 @@ class TierFilter:
 TierFilter.ALL = TierFilter(matchers=(TierMatcher(),))
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class ReqContext:
-    """Per-request offloading state with optional token counts.
-
-    Counts are live until the scheduler finishes the request, then frozen.
-    """
+    """Call-scoped request metadata passed to the offloading manager."""
 
     req_id: str
     kv_transfer_params: dict[str, Any] | None = None
@@ -111,45 +104,20 @@ class ReqContext:
     # only: a positional field here would shift `load_tier_filter`.
     session_id: str | None = field(default=None, kw_only=True)
     load_tier_filter: TierFilter = TierFilter.ALL
-    # Per-request scratch space keyed by value type, used by the offloading
-    # connector. Managers and tiers keep their per-request state keyed by
-    # req_id instead.
-    _state: dict[type, Any] = field(default_factory=dict, repr=False, init=False)
-    # End-token position for each key in this request. The scheduler records
-    # these positions so managers can recover prefix order even when store
-    # calls arrive out of order (for example, SWA backfills).
+    # Scheduler's computed token count, including in-flight work.
+    num_computed_tokens: int | None = None
+    # Scheduled tokens whose output has not yet been processed.
+    num_in_flight_tokens: int | None = None
+    # Number of prompt tokens.
+    num_prompt_tokens: int | None = None
+    # Number of prompt and output tokens, excluding speculative tokens.
+    num_tokens: int | None = None
+    # End-token position for each key in this request, so managers can recover
+    # prefix order even when store calls arrive out of order (for example, SWA
+    # backfills).
     _offload_key_positions: dict[OffloadKey, int] = field(
-        default_factory=dict, repr=False, init=False
+        default_factory=dict, repr=False, compare=False, kw_only=True
     )
-
-    @property
-    def num_computed_tokens(self) -> int | None:
-        """Scheduler's computed token count, including in-flight work."""
-        return None
-
-    @property
-    def num_in_flight_tokens(self) -> int | None:
-        """Scheduled tokens whose output has not yet been processed."""
-        return None
-
-    @property
-    def num_prompt_tokens(self) -> int | None:
-        """Number of prompt tokens."""
-        return None
-
-    @property
-    def num_tokens(self) -> int | None:
-        """Number of prompt and output tokens, excluding speculative tokens."""
-        return None
-
-    def set_state(self, val: Any) -> None:
-        self._state[type(val)] = val
-
-    def get_state(self, cls: type[_T]) -> _T | None:
-        return self._state.get(cls)
-
-    def set_offload_key_position(self, key: OffloadKey, end_token: int) -> None:
-        self._offload_key_positions[key] = end_token
 
     def get_offload_key_position(self, key: OffloadKey) -> int | None:
         return self._offload_key_positions.get(key)
@@ -174,14 +142,35 @@ class LookupResult(Enum):
     RETRY = auto()
 
 
+class OffloadingParent(ABC):
+    """The connector-side layer above the offloading manager.
+
+    The manager calls it for operations it cannot perform itself. A call is a
+    request, not a completion barrier: the caller may not depend on the work
+    having finished when it returns.
+    """
+
+    @abstractmethod
+    def refresh_request(self, req_id: str) -> None:
+        """Ask for a deferred lookup on this request to be retried.
+
+        The implementation retries the deferred lookup and commits the
+        resulting load plan. It does not report completion; the caller may not
+        assume the work has run when it returns. Requests with no deferred
+        lookup are skipped.
+        """
+
+
 class StoreTrigger(Enum):
     """Why the connector asks the manager to store the keys."""
 
     # The chunks are complete. The eager store.
-    ON_COMPUTE = auto()
+    ON_COMPUTE = "on_compute"
     # The KV cache manager hands off a state block that is about to be reused.
     # The source is short-lived, so the store cannot be postponed.
-    ON_HANDOFF = auto()
+    ON_HANDOFF = "on_handoff"
+    # The request is preempted and its GPU blocks are about to be freed.
+    ON_PREEMPTION = "on_preemption"
 
 
 class OffloadPolicy(Enum):
@@ -257,6 +246,8 @@ class CompletedTransfer:
     trigger: StoreTrigger | None
     # False if a worker reported the job as failed.
     success: bool = True
+    # The failure was fatal: the job's memory must not be released or reused.
+    fatal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -399,12 +390,20 @@ class OffloadingManager(ABC):
         return nullcontext()
 
     @abstractmethod
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext,
+        *,
+        record_sync: bool = True,
+    ) -> LookupResult:
         """Checks whether a single block is offloaded and ready to be read.
 
         Args:
             key: the key identifying the block to lookup.
             req_context: per-request context (e.g. kv_transfer_params).
+            record_sync: record blocking lookup time and queried keys. False
+                for an off-step refresh, which does not block the scheduler.
 
         Returns:
             HIT if the block is offloaded and ready, MISS if not found,
@@ -422,16 +421,17 @@ class OffloadingManager(ABC):
 
         The caller looks keys up first, then commits to the set it will read.
         Keys may still be HIT_PENDING; the caller loads them only once all
-        are readable.
+        are readable. A manager that must bring a present key into readable
+        memory starts that here, all or nothing: if it cannot do so for every
+        such key, it commits none of the set.
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
-        allocated. A manager that pins (the tiering manager does; the CPU
-        manager does not yet) reserves the offloaded side only: an
+        allocated. A manager that pins reserves the offloaded side only: an
         unscheduled request's pins are released at the end of the step, and
-        its plan at finish or cache reset. An empty `keys` releases the plan, so it must
-        be handled as a release, not a no-op. A repeat call re-pins recorded
-        keys that are readable now.
+        its plan at finish or cache reset. An empty `keys` releases the plan,
+        so it must be handled as a release, not a no-op. A repeat call re-pins
+        recorded keys that are readable now.
 
         Args:
             keys: Every key the load will read.
@@ -790,6 +790,8 @@ class TransferResult:
     success: bool
     transfer_size: int | None = None
     transfer_time: float | None = None
+    # The mechanism gave up on this job; its memory may still be touched.
+    fatal: bool = False
 
 
 class OffloadingWorker(ABC):
@@ -823,6 +825,10 @@ class OffloadingWorker(ABC):
     @abstractmethod
     def wait(self, job_ids: set[int]) -> None: ...
 
+    @abstractmethod
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        """Order the compute work submitted next after these transfers end."""
+
     def start_deferred_setup(self) -> None:
         """Start setup deferred by async_init.
 
@@ -842,6 +848,22 @@ class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
     supports_canonical_layout: ClassVar[bool] = False
+    STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
+        StoreTrigger.ON_COMPUTE,
+    )
+    extra_config_keys: ClassVar[frozenset[str]] = frozenset(
+        {
+            "access_mode",
+            "offload_prompt_only",
+            "self_describing_kv_events",
+            "store_trigger",
+        }
+    )
+
+    @classmethod
+    def get_extra_config_keys(cls, extra_config: Mapping[str, Any]) -> frozenset[str]:
+        """Return the keys accepted by this spec and its selected backend."""
+        return cls.extra_config_keys
 
     @classmethod
     def build_metric_definitions(
@@ -882,12 +904,38 @@ class OffloadingSpec(ABC):
             ),
         )
 
+        # When to initiate KV offload stores (e.g. "on_compute", "on_preemption").
+        raw_trigger = self.extra_config.get(
+            "store_trigger", StoreTrigger.ON_COMPUTE.value
+        )
+        try:
+            store_trigger = StoreTrigger(raw_trigger)
+        except ValueError:
+            store_trigger = None
+        if store_trigger is None or store_trigger not in self.STORE_TRIGGERS_ALLOWED:
+            valid = ", ".join(repr(t.value) for t in self.STORE_TRIGGERS_ALLOWED)
+            raise ValueError(
+                f"Invalid store_trigger {raw_trigger!r} for {type(self).__name__}; "
+                f"expected one of {valid}"
+            )
+        self.store_triggers: tuple[StoreTrigger, ...] = (store_trigger,)
+        if (
+            StoreTrigger.ON_PREEMPTION in self.store_triggers
+            and "offload_prompt_only" in self.extra_config
+        ):
+            raise ValueError(
+                "offload_prompt_only cannot be set when store_trigger='on_preemption'"
+            )
+
         # When True, only prompt (prefill) blocks are offloaded; decode-phase
         # blocks (KV generated after the prompt) are skipped. Useful when prior
         # turns' generated tokens are dropped before the next turn (e.g.
-        # reasoning models that strip thinking).
-        self.offload_prompt_only: bool = bool(
-            self.extra_config.get("offload_prompt_only", True)
+        # reasoning models that strip thinking). Does not apply to
+        # on_preemption, which always spills both prompt and decode KV.
+        self.offload_prompt_only: bool = (
+            False
+            if StoreTrigger.ON_PREEMPTION in self.store_triggers
+            else bool(self.extra_config.get("offload_prompt_only", True))
         )
 
         # Direction(s) in which this connector's managers may transfer data.
@@ -902,10 +950,19 @@ class OffloadingSpec(ABC):
         self.blocks_per_chunk = config.cache.blocks_per_chunk
 
     @abstractmethod
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(
+        self, offloading_parent: OffloadingParent | None
+    ) -> OffloadingManager:
         """Get an OffloadingManager that will be used
         by the scheduler-side offloading connector to track
         offloaded blocks and manage evictions.
+
+        Args:
+            offloading_parent: The object the manager calls for operations it
+                cannot perform itself. A manager that needs asynchronous
+                lookups stores it and calls `refresh_request()` at a safe
+                point.
+
         """
         pass
 

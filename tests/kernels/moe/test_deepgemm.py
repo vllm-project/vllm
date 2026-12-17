@@ -817,6 +817,7 @@ def test_compressed_tensors_mxfp4_uses_deepgemm_weight_format(
 
         expected = convert_weight_to_mxfp4_moe_kernel_format(
             mxfp4_backend=Mxfp4MoeBackend.DEEPGEMM_MXFP4,
+            experts_cls=DeepGemmFP4Experts,
             layer=layer,
             w13_weight=layer.w13_weight_packed,
             w2_weight=layer.w2_weight_packed,
