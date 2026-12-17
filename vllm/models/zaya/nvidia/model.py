@@ -322,12 +322,12 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
         # The verify logits come from lm_head, so FP8 draft heads can change
         # only the acceptance length
         quantization = spec_config.draft_lm_head_quantization
-        if quantization not in (None, "fp8"):
+        self.fp8_draft_heads = quantization is not None
+        if self.fp8_draft_heads and str(quantization) != "fp8_per_channel_static":
             raise ValueError(
-                f"{spec_config.method} supports draft_lm_head_quantization='fp8', "
-                f"not {quantization!r}"
+                f"{spec_config.method} supports draft_lm_head_quantization='fp8' "
+                f"(fp8_per_channel) only, not {quantization}"
             )
-        self.fp8_draft_heads = quantization == "fp8"
         self.double_forward = spec_config.method == "double_forward"
         self.vllm_config = vllm_config
         single_forward = self.config.single_forward
