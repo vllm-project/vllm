@@ -337,7 +337,19 @@ def test_control_client_wakes_warm_connection_and_closes_promptly(
 
     monkeypatch.setattr(control.zmq, "Poller", TrackingPoller)
     client = control.ControlClient(timeout_ms=5000)
-    closed = False
+
+    def close_bounded(timeout: float = 1.0) -> bool:
+        closer = threading.Thread(target=client.close, daemon=True)
+        closer.start()
+        closer.join(timeout=timeout)
+        if not closer.is_alive():
+            return True
+        with contextlib.suppress(OSError):
+            client._wake_w.send(b"\x01")
+        closer.join(timeout=timeout)
+        return False
+
+    close_checked = False
     try:
         assert client.request(addresses[0], {"op": "ping"}) == {"ports": [19020, 19021]}
         wait_for_idle_poll(1)
@@ -347,19 +359,11 @@ def test_control_client_wakes_warm_connection_and_closes_promptly(
         assert time.monotonic() - t0 < 1.0
         wait_for_idle_poll(2)
 
-        closer = threading.Thread(target=client.close, daemon=True)
-        closer.start()
-        closer.join(timeout=1.0)
-        closed_promptly = not closer.is_alive()
-        if not closed_promptly:
-            with contextlib.suppress(OSError):
-                client._wake_w.send(b"\x01")
-            closer.join(timeout=1.0)
-        closed = not closer.is_alive()
-        assert closed_promptly
+        close_checked = True
+        assert close_bounded()
     finally:
-        if not closed:
-            client.close()
+        if not close_checked:
+            close_bounded()
     assert client._wake_r.fileno() == -1
     assert client._wake_w.fileno() == -1
 
