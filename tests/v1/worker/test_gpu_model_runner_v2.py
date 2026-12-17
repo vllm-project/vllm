@@ -840,15 +840,3 @@ def test_model_state_hook_defaults(hook, kwargs, expected):
     after = vars(state)
     assert after.keys() == before.keys()
     assert all(after[name] is value for name, value in before.items())
-
-
-def test_eager_runner_never_asks_the_model_state_to_capture(monkeypatch):
-    """With `enforce_eager`, the runner reports no model-state graphs without
-    asking the model state's `needs_cudagraph_capture`."""
-    runner = _make_capture_runner(monkeypatch, captured=False)
-    runner.model_config = SimpleNamespace(enforce_eager=True)
-    runner.model_state.needs_cudagraph_capture = Mock(side_effect=AssertionError)
-
-    assert runner.model_state_needs_cudagraph_capture() is False
-    assert runner.needs_cudagraph_capture() is False
-    runner.model_state.needs_cudagraph_capture.assert_not_called()

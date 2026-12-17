@@ -510,6 +510,11 @@ class Worker(WorkerBase):
         if self.vllm_config.attention_config.hisparse_config is not None:
             raise ValueError("kv_cache_host_pinned is not supported with HiSparse.")
 
+    def _prepare_execution_memory(self) -> None:
+        # In the runtime pool, so that sleep mode releases it.
+        with self._maybe_get_memory_pool_context(tag="runtime"):
+            self.model_runner.prepare_execution_memory()
+
     @contextmanager
     def _scoped_allocator_max_split(self, max_split_size_mb: int):
         """Limit CUDA/ROCm allocator splitting, restoring settings on exit."""
@@ -847,6 +852,7 @@ class Worker(WorkerBase):
             # still need a profile run which compiles the model for
             # max_num_batched_tokens
             with set_current_vllm_config(self.vllm_config):
+                self._prepare_execution_memory()
                 self.model_runner.profile_run(
                     randomize_inputs=self.randomize_dummy_inputs
                 )
@@ -884,7 +890,7 @@ class Worker(WorkerBase):
             # the split limit: under the limit a cached block at or above it
             # is not reused for a smaller request, so each mid-size buffer
             # would keep a segment of its own.
-            self.model_runner.prepare_execution_memory()
+            self._prepare_execution_memory()
             # Workspaces (e.g. the MoE workspace) grow in steps during this pass,
             # freeing each smaller buffer. Without a split limit, a later small
             # allocation can be carved out of a freed multi-GiB block and pin the

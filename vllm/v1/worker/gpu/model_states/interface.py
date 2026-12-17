@@ -150,7 +150,8 @@ class ModelState(ABC):
 
         Called once, before the profiling forward pass and before any KV
         cache exists, so that memory profiling counts what it leaves
-        allocated. Do not capture CUDA graphs here.
+        allocated. Allocate only what is kept; do not capture CUDA graphs or
+        enter memory pools here.
         """
         return None
 
@@ -174,10 +175,11 @@ class ModelState(ABC):
         forward, into `graph_pool` and on `stream`.
 
         Called by `GPUModelRunner.capture_model` when
-        `needs_cudagraph_capture()` returns `True`. With `profile_only`, the
-        capture is measured for the graph-memory estimate and then released
-        through `clear_cudagraphs`. Finish every warm-up and replay this call
-        started before returning or raising.
+        `needs_cudagraph_capture()` returns `True`. `graph_pool` is valid only
+        during the call. With `profile_only`, the capture is measured for the
+        graph-memory estimate and then released through `clear_cudagraphs`.
+        Finish every warm-up and replay this call started before returning or
+        raising.
         """
         return None
 

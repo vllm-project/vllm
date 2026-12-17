@@ -23,6 +23,8 @@ import torch
 from tests.utils import create_new_process_for_each_test
 from vllm.compilation.counter import compilation_counter
 from vllm.config.compilation import CUDAGraphMode
+from vllm.device_allocator import MemAllocator, get_mem_allocator_instance
+from vllm.distributed.device_communicators import pynccl_allocator
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu import cudagraph_utils as cgu
 from vllm.v1.worker.gpu import model_runner as mrv2
@@ -536,6 +538,9 @@ class _RecordingModelState(DefaultModelState):
     captures = False
     # Device memory `prepare_execution_memory` allocates and keeps.
     execution_bytes = 0
+    # Whether `capture_cudagraphs` also captures a graph, replayed after the
+    # engine sleeps.
+    captures_graph = False
     fails: frozenset[str] = frozenset()
 
     def _maybe_fail(self, hook: str) -> None:
@@ -548,6 +553,12 @@ class _RecordingModelState(DefaultModelState):
         super().initialize_kv_cache(kv_cache_config, block_tables)
         _record("initialize_kv_cache")
 
+    def _sleep_pool(self) -> MemAllocator | None:
+        """The sleep-mode allocator, or `None` without sleep mode."""
+        if not self.model_config.enable_sleep_mode:
+            return None
+        return get_mem_allocator_instance()
+
     def prepare_execution_memory(self) -> None:
         from vllm.config import get_current_vllm_config_or_none
 
@@ -557,6 +568,8 @@ class _RecordingModelState(DefaultModelState):
             allocator_settings=_allocator_settings(),
             kv_cache_exists=hasattr(_runner(), "kv_cache_config"),
         )
+        sleep_pool = self._sleep_pool()
+        in_sleep_pool = sleep_pool.get_current_usage() if sleep_pool is not None else 0
         torch.accelerator.synchronize(self.device)
         free = torch.accelerator.get_memory_info(self.device)[0]
         self._execution_memory = torch.empty(
@@ -566,6 +579,10 @@ class _RecordingModelState(DefaultModelState):
         info["device_bytes_taken"] = (
             free - torch.accelerator.get_memory_info(self.device)[0]
         )
+        if sleep_pool is not None:
+            info["sleep_pool_bytes_taken"] = (
+                sleep_pool.get_current_usage() - in_sleep_pool
+            )
         self._maybe_fail("prepare_execution_memory")
 
     def capture_inner_cudagraphs(self, *args, **kwargs) -> None:
@@ -583,6 +600,9 @@ class _RecordingModelState(DefaultModelState):
             profile_only=profile_only,
             graphs_captured=compilation_counter.num_cudagraph_captured,
             stream_is_current=torch.cuda.current_stream(self.device) == stream,
+            # The pool that NCCL symmetric memory returns to during capture.
+            graph_pool_is_nccl_pool=graph_pool is not None
+            and graph_pool == pynccl_allocator._graph_pool_id,
         )
         # A fresh allocation: with the caching allocator emptied, the 64 MiB
         # cannot come out of memory that an earlier capture left reserved.
@@ -598,13 +618,38 @@ class _RecordingModelState(DefaultModelState):
         info["reserved_bytes_taken"] = (
             torch.accelerator.memory_reserved(self.device) - reserved
         )
+        if self.captures_graph:
+            # The same graph in both calls. Its 64 MiB output needs new memory
+            # in the graph pool.
+            sleep_pool = self._sleep_pool()
+            in_sleep_pool = (
+                sleep_pool.get_current_usage() if sleep_pool is not None else 0
+            )
+            self._graph_input = torch.zeros(1, device=self.device)
+            self._graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self._graph, pool=graph_pool, stream=stream):
+                self._graph_output = self._graph_input.expand(16 * MiB) * 2 + 1
+            if sleep_pool is not None:
+                info["sleep_pool_bytes_taken"] = (
+                    sleep_pool.get_current_usage() - in_sleep_pool
+                )
 
     def clear_cudagraphs(self) -> None:
         _record(
             "clear_cudagraphs", kv_cache_exists=hasattr(_runner(), "kv_cache_config")
         )
         self._scratch = None
+        self._graph = self._graph_output = None
         self._maybe_fail("clear_cudagraphs")
+
+    @torch.inference_mode()
+    def replay_graph(self, value: float) -> tuple[float, float]:
+        """Replay the serving call's graph on `value`; return the minimum
+        and the maximum of its output."""
+        assert self._graph is not None and self._graph_output is not None
+        self._graph_input.fill_(value)
+        self._graph.replay()
+        return self._graph_output.min().item(), self._graph_output.max().item()
 
     def dummy_sampler_run(self, sampler, hidden_states) -> bool:
         _record("dummy_sampler_run")
@@ -625,6 +670,7 @@ class _RecordingModelState(DefaultModelState):
             kv_caches=len(getattr(runner, "kv_caches", [])),
         )
         self._execution_memory = None
+        self._graph = self._graph_output = None
 
 
 class _CapturingModelState(_RecordingModelState):
@@ -641,6 +687,12 @@ class _ExecutionMemoryModelState(_CapturingModelState):
     """It keeps 1 GiB of execution memory."""
 
     execution_bytes = 1024 * MiB
+
+
+class _SleepModelState(_ExecutionMemoryModelState):
+    """It also captures a graph that is replayed after the engine sleeps."""
+
+    captures_graph = True
 
 
 class _RecordingRunner(mrv2.GPUModelRunner):
@@ -689,9 +741,24 @@ _OPT_SCENARIOS = {
     "capturing": _opt(_CapturingModelState),
     "inner-capture-and-release-fail": _opt(_InnerCaptureAndReleaseFailModelState),
     "capturing-start": _opt(_CapturingModelState, start="engine"),
+    "capturing-none": _opt(
+        _CapturingModelState, compilation_config={"cudagraph_mode": "NONE"}
+    ),
+    "eager-start": _opt(_CapturingModelState, start="engine", enforce_eager=True),
+    "capturing-sleep-start": _opt(
+        _SleepModelState,
+        start="engine",
+        enable_sleep_mode=True,
+        sleep_mode_offload_cudagraph=True,
+    ),
     "execution": _opt(_ExecutionMemoryModelState),
     "execution-fixed": _opt(
         _ExecutionMemoryModelState, kv_cache_memory_bytes=256 * MiB
+    ),
+    "execution-fixed-sleep": _opt(
+        _ExecutionMemoryModelState,
+        enable_sleep_mode=True,
+        kv_cache_memory_bytes=256 * MiB,
     ),
 }
 
@@ -770,7 +837,15 @@ def _observe_opt(name: str) -> dict:
             initial_seed=torch.initial_seed(),
             runner_needs_capture=runner.needs_cudagraph_capture(),
         )
-        core.shutdown()
+        try:
+            if config.model_config.sleep_mode_offload_cudagraph:
+                core.sleep(level=1)
+                core.wake_up()
+                state = runner.model_state
+                assert isinstance(state, _RecordingModelState)
+                seen["after_wake"] = dict(graph_output=state.replay_graph(3.0))
+        finally:
+            core.shutdown()
         seen["after_shutdown"] = dict(
             kv_cache_exists=hasattr(runner, "kv_cache_config"),
             model_state_dropped=not hasattr(runner, "model_state"),
@@ -923,6 +998,48 @@ def test_capture_result_includes_what_the_model_state_call_added(opt_started):
 
 
 @_NEEDS_DEVICE
+def test_model_state_alone_captures_into_the_nccl_graph_pool(opt_started):
+    """With `cudagraph_mode` NONE only the model state captures. Its
+    `graph_pool` is the pool that NCCL symmetric memory returns to during
+    capture, which the runner sets for the call although no decoder capture
+    set it before."""
+    seen = opt_started("capturing-none")
+    assert seen["error"] is None and seen["cudagraph_mode"] == "NONE"
+    (capture,) = _infos(seen, "capture_cudagraphs")
+    assert capture["graphs_captured"] == 0
+    assert capture["graph_pool_is_nccl_pool"] is True
+
+
+@_NEEDS_DEVICE
+def test_sleep_offloads_model_state_graphs_and_restores_them(opt_started):
+    """With sleep mode offloading CUDA graphs, the serving call's
+    `graph_pool` is the sleep-mode allocator's graph pool: the graph the
+    model state captures into it is held by that allocator, and replays
+    correctly after the engine sleeps and wakes up."""
+    seen = opt_started("capturing-sleep-start")
+    assert seen["error"] is None
+    (serving,) = [
+        info for info in _infos(seen, "capture_cudagraphs") if not info["profile_only"]
+    ]
+    assert serving["sleep_pool_bytes_taken"] > 0
+    assert seen["after_wake"] == dict(graph_output=(7.0, 7.0))
+
+
+@_NEEDS_DEVICE
+def test_eager_start_never_asks_the_model_state_to_capture(opt_started):
+    """With `enforce_eager`, startup never asks a capturing model state's
+    `needs_cudagraph_capture`, calls neither graph hook, and still calls
+    `post_warmup` once."""
+    seen = opt_started("eager-start")
+    assert seen["error"] is None
+    hooks = _hooks(seen)
+    assert "needs_cudagraph_capture" not in hooks
+    assert not _GRAPH_HOOKS & set(hooks)
+    assert seen["after_startup"]["runner_needs_capture"] is False
+    assert hooks.count("post_warmup") == 1
+
+
+@_NEEDS_DEVICE
 def test_runner_capture_failure_outranks_a_failed_release(opt_started):
     """When the runner's own capture raised and `clear_cudagraphs` then
     raises too, the capture's exception is the one that propagates, and the
@@ -1015,6 +1132,18 @@ def test_execution_memory_is_counted_once_in_the_profiled_budget(opt_started):
         - after["peak_activation_memory"]
     )
     assert abs(after["available_kv_cache_memory_bytes"] - budget) < 1
+
+
+@_NEEDS_DEVICE
+@pytest.mark.parametrize("scenario", ["capturing-sleep-start", "execution-fixed-sleep"])
+def test_execution_memory_is_in_the_sleep_mode_pool(opt_started, scenario):
+    """With sleep mode, the worker calls `prepare_execution_memory` in its
+    runtime memory pool, with a profiled and with a fixed KV cache budget, so
+    the sleep-mode allocator holds the 1 GiB the hook keeps."""
+    seen = opt_started(scenario)
+    assert seen["error"] is None
+    (prepared,) = _infos(seen, "prepare_execution_memory")
+    assert prepared["sleep_pool_bytes_taken"] >= 1024 * MiB
 
 
 # `shutdown`: before the runner releases the KV cache.

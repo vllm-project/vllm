@@ -35,6 +35,7 @@ from vllm.compilation.breakable_cudagraph import (
 )
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
+from vllm.compilation.cudagraph_pool import capture_pool
 from vllm.compilation.wrapper import (
     compile_model_with_stock_torch,
     remove_bytecode_hooks,
@@ -1277,11 +1278,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
     def _capture_model_state_cudagraphs(self, profile_only: bool) -> None:
-        with graph_capture(self.device) as context:
+        with (
+            graph_capture(self.device) as context,
+            capture_pool(
+                current_platform.get_global_graph_pool(), self.vllm_config
+            ) as pool,
+        ):
             self.model_state.capture_cudagraphs(
-                graph_pool=current_platform.get_global_graph_pool(),
-                stream=context.stream,
-                profile_only=profile_only,
+                graph_pool=pool, stream=context.stream, profile_only=profile_only
             )
 
     @torch.inference_mode()
