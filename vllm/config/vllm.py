@@ -36,6 +36,7 @@ from .compilation import (
     CUDAGraphMode,
     decode_cudagraph_capture_shapes,
     validate_cudagraph_capture_grid,
+    zentorch_gated_act_available,
 )
 from .device import DeviceConfig
 from .diffusion import DiffusionConfig
@@ -320,6 +321,11 @@ def enable_qk_norm_rope_kvcache(cfg: "VllmConfig") -> bool:
     return cc.uses_rope_kernel() and "-rotary_embedding" not in cc.custom_ops
 
 
+def enable_zentorch_gated_act_fusion(cfg: "VllmConfig") -> bool:
+    """Enable on AMD Zen CPUs whose zentorch provides zentorch_linear_gated_act."""
+    return zentorch_gated_act_available()
+
+
 OPTIMIZATION_LEVEL_00 = {
     "compilation_config": {
         "pass_config": {
@@ -333,6 +339,7 @@ OPTIMIZATION_LEVEL_00 = {
             "fuse_qk_norm_rope_kvcache": False,
             "enable_qk_norm_rope_fusion": False,
             "fuse_rope_kvcache_cat_mla": False,
+            "fuse_zentorch_gated_act": False,
         },
         "cudagraph_mode": CUDAGraphMode.NONE,
         "use_inductor_graph_partition": False,
@@ -354,6 +361,7 @@ OPTIMIZATION_LEVEL_01 = {
             "fuse_qk_norm_rope_kvcache": False,
             "enable_qk_norm_rope_fusion": False,
             "fuse_rope_kvcache_cat_mla": False,
+            "fuse_zentorch_gated_act": enable_zentorch_gated_act_fusion,
         },
         "cudagraph_mode": CUDAGraphMode.PIECEWISE,
         "use_inductor_graph_partition": False,
@@ -375,6 +383,7 @@ OPTIMIZATION_LEVEL_02 = {
             "fuse_qk_norm_rope_kvcache": enable_qk_norm_rope_kvcache,
             "enable_qk_norm_rope_fusion": False,
             "fuse_rope_kvcache_cat_mla": enable_rope_kvcache_mla_fusion,
+            "fuse_zentorch_gated_act": enable_zentorch_gated_act_fusion,
         },
         "cudagraph_mode": CUDAGraphMode.FULL_AND_PIECEWISE,
         "use_inductor_graph_partition": False,
@@ -396,6 +405,7 @@ OPTIMIZATION_LEVEL_03 = {
             "fuse_qk_norm_rope_kvcache": enable_qk_norm_rope_kvcache,
             "enable_qk_norm_rope_fusion": False,
             "fuse_rope_kvcache_cat_mla": enable_rope_kvcache_mla_fusion,
+            "fuse_zentorch_gated_act": enable_zentorch_gated_act_fusion,
         },
         "cudagraph_mode": CUDAGraphMode.FULL_AND_PIECEWISE,
         "use_inductor_graph_partition": False,

@@ -253,6 +253,16 @@ FI_ALLREDUCE_FUSION_MAX_SIZE_MB: dict[int, dict[int, float]] = {
 }
 
 
+def zentorch_gated_act_available() -> bool:
+    """Whether this is an AMD Zen CPU whose zentorch provides
+    zentorch_linear_gated_act."""
+    if not current_platform.is_zen_cpu():
+        return False
+    from vllm.model_executor.kernels.linear.zentorch_utils import has_zentorch_op
+
+    return has_zentorch_op(["zentorch_linear_gated_act"])
+
+
 @config
 class PassConfig:
     """Configuration for custom Inductor passes.
@@ -295,6 +305,12 @@ class PassConfig:
     kernel. Supersedes both enable_qk_norm_rope_fusion and fuse_rope_kvcache
     for layers that support it. Auto-enabled at O2+ on ROCm for models
     with QK-norm (e.g. Qwen3-MoE and Qwen3-VL-class architectures)."""
+
+    # AMD Zen CPU (zentorch) specific fusions
+    fuse_zentorch_gated_act: bool = RuntimeDefault()
+    """Fuse a zentorch gate/up linear with SiluAndMul or GeluAndMul into
+    zentorch_linear_gated_act. Auto-enabled at O1+ on Zen CPUs whose zentorch
+    provides the op."""
 
     rope_kvcache_fusion_max_token_num: int = 256
     """The threshold for ROCm AITER RoPE+KVCache fusion e.g. for small batch decode.
@@ -407,6 +423,13 @@ class PassConfig:
                 "current platform is not CUDA or ROCm. The fusion will be disabled."
             )
             self.fuse_rope_kvcache_cat_mla = False
+        if self.fuse_zentorch_gated_act and not zentorch_gated_act_available():
+            logger.warning_once(
+                "zentorch gated-activation fusion requires an AMD Zen CPU whose "
+                "zentorch provides zentorch_linear_gated_act. The fusion will be "
+                "disabled."
+            )
+            self.fuse_zentorch_gated_act = False
 
     def log_enabled_passes(self) -> None:
         """Log the enabled custom fusion passes.

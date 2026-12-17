@@ -42,12 +42,17 @@ steps:
   - vllm/v1/attention/backends/mla/prefill/zen_cpu_sdpa.py
   - vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py
   - tests/kernels/quantization/test_zen_da8w4.py
+  - vllm/compilation/passes/fusion/zentorch_gated_act_fusion.py
+  - vllm/config/compilation.py
+  - vllm/config/vllm.py
+  - tests/compile/passes/test_zentorch_gated_act_fusion.py
   commands:
     - |
       # The pipeline generator substitutes the registry and repo below; the zen5
       # agent environment has neither.
       REGISTRY=$REGISTRY REPO=$REPO bash .buildkite/scripts/hardware_ci/run-zen-cpu-test.sh 20m "
-      pytest -x -v -s tests/model_executor/test_cpu_unquantized_gemm_dispatch.py"
+      pytest -x -v -s tests/model_executor/test_cpu_unquantized_gemm_dispatch.py \
+        tests/compile/passes/test_zentorch_gated_act_fusion.py"
 
 - label: Zen-CPU-Platform-Detection Tests
   key: zen-cpu-platform-detection-tests
