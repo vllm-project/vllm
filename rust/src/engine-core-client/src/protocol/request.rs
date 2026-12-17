@@ -7,8 +7,9 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_default::DefaultFromSerde;
 use serde_tuple::{Deserialize_tuple, Serialize_tuple};
-use serde_with::serde_as;
 
+pub use crate::prompt_block_hasher::BlockHash;
+use crate::prompt_block_hasher::{HashRequest, LoraKey};
 use crate::protocol::kv_hints::KvHintsEnvelope;
 use crate::protocol::multimodal::MmFeatures;
 use crate::protocol::sampling::EngineCoreSamplingParams;
@@ -143,13 +144,34 @@ pub struct EngineCoreRequest {
     pub block_hashes: Option<Vec<BlockHash>>,
 }
 
-/// A prefix-cache block hash, carried as msgpack bin like Python `bytes`.
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct BlockHash(#[serde_as(as = "serde_with::Bytes")] pub Vec<u8>);
+impl<'a> From<&'a lora::LoraRequest> for LoraKey<'a> {
+    fn from(lora: &'a lora::LoraRequest) -> Self {
+        Self {
+            name: &lora.lora_name,
+            path: &lora.lora_path,
+        }
+    }
+}
 
 impl EngineCoreRequest {
+    /// Return the hash inputs unless the prompt requires unsupported extra keys.
+    pub(crate) fn to_hash_request(&self) -> Option<HashRequest<'_>> {
+        // TODO: encode multimodal extra keys, `("mm", identifier, offset)` per
+        // item overlapping the block, and the prompt-embeds keys of mixed-mode
+        // requests once this frontend supports prompt embeds.
+        if self.mm_features.as_ref().is_some_and(|features| !features.is_empty())
+            || self.prompt_embeds.is_some()
+            || self.prompt_is_token_ids.is_some()
+        {
+            return None;
+        }
+        Some(HashRequest {
+            token_ids: self.prompt_token_ids.as_ref()?.to_u32_vec()?.into(),
+            cache_salt: self.cache_salt.as_deref(),
+            lora: self.lora_request.as_ref().map(Into::into),
+        })
+    }
+
     /// Validate fields intentionally not supported in the first-stage client.
     pub fn validate(&self) -> Result<()> {
         if self.prompt_embeds.is_some() {
