@@ -1349,7 +1349,10 @@ class SamplingParams(
         from vllm.v1.structured_output.backend_outlines import (
             validate_structured_output_request_outlines,
         )
-        from vllm.v1.structured_output.backend_xgrammar import validate_xgrammar_grammar
+        from vllm.v1.structured_output.backend_xgrammar import (
+            LarkGrammarLimitError,
+            validate_xgrammar_grammar,
+        )
         from vllm.v1.structured_output.utils import grammar_is_likely_lark
 
         if backend.startswith("xgrammar"):
@@ -1407,6 +1410,9 @@ class SamplingParams(
             try:
                 validate_xgrammar_grammar(self)
                 self.structured_outputs._backend = "xgrammar"
+            except LarkGrammarLimitError:
+                # A configured limit is independent of backend support.
+                raise
             except VLLMValidationError:
                 # The request either failed validation
                 # or includes some jsonschema feature(s) that
