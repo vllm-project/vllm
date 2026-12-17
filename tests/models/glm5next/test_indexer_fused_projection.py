@@ -31,7 +31,7 @@ def test_fused_projection_matches_separate_gemms(
         )  # fmt: skip
         proj.weight.copy_(torch.randn_like(proj.weight) * 0.02)
         kpool_gate = (torch.randn(DIM, HIDDEN) * 0.02).bfloat16()
-        proj.process_weights_after_loading(kpool_gate)
+        proj.fuse_kpool_gate(kpool_gate)
         norm = LayerNorm(DIM, eps=1e-6, dtype=torch.float32)
         norm.weight.data.copy_(1 + 0.1 * torch.randn(DIM))
         norm.bias.data.copy_(0.1 * torch.randn(DIM))
@@ -56,3 +56,16 @@ def test_fused_projection_matches_separate_gemms(
     # BF16 outputs only differ where summation order flips a rounding.
     torch.testing.assert_close(gate_score, gate_ref, atol=2**-8, rtol=2**-7)
     torch.testing.assert_close(k, k_ref.bfloat16(), atol=2**-6, rtol=2**-7)
+
+
+def test_loader_post_load_pass_accepts_projection(default_vllm_config, dist_init):
+    """The loader's per-module post-load pass runs on the projection without error."""
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+    from vllm.models.glm5next.common.attention import Glm5NextIndexerWkWeightsLinear
+
+    with torch.device("cuda"):
+        proj = Glm5NextIndexerWkWeightsLinear(
+            HIDDEN, [DIM, HEADS], bias=False, disable_tp=True,
+            params_dtype=torch.bfloat16,
+        )  # fmt: skip
+    finalize_model_weights(torch.nn.Sequential(proj))

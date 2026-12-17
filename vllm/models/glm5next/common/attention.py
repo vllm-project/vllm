@@ -201,7 +201,8 @@ class Glm5NextIndexerWkWeightsLinear(MergedColumnParallelLinear):
 
     _fused_weight: torch.Tensor
 
-    def process_weights_after_loading(self, kpool_gate: torch.Tensor) -> None:
+    # Not process_weights_after_loading: the loader calls that with no arguments.
+    def fuse_kpool_gate(self, kpool_gate: torch.Tensor) -> None:
         """Build the GEMM weight from the loaded weights; reloads refill it in
         place."""
         fused = torch.cat([self.weight.data, kpool_gate.data])
@@ -326,9 +327,7 @@ class Indexer(nn.Module):
     def process_weights_after_loading(self) -> None:
         """Refresh the fused projection after loading."""
         fuse_indexer_wk_weights_proj(self)
-        self.wk_weights_proj.process_weights_after_loading(
-            self.index_kpool_compress_gate
-        )
+        self.wk_weights_proj.fuse_kpool_gate(self.index_kpool_compress_gate)
 
     def forward(
         self, hidden_states: torch.Tensor, qr: torch.Tensor, positions, rotary_emb
