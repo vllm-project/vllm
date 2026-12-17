@@ -610,6 +610,7 @@ class DeepseekV32Attention(MLAAttention):
             layer_name
         )
         if attn_metadata is None:
+            self.reserve_profile_memory(output)
             output.zero_()
             return
         attn_metadata = cast("MLACommonMetadata", attn_metadata)
