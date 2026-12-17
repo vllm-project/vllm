@@ -672,35 +672,48 @@ def test_rust_frontend_receives_decisions_read_strategy(
 
 
 @pytest.mark.parametrize(
-    ("model_type", "extra_args", "expected_tool", "expected_reasoning"),
+    ("model_type", "architecture", "extra_args", "expected_tool", "expected_reasoning"),
     [
         # Harmony under the two names Rust resolves to its one unified parser.
-        ("gpt_oss", [], "openai", "openai_gptoss"),
+        ("gpt_oss", "GptOssForCausalLM", [], "openai", "openai_gptoss"),
         # The fields are sent with `setdefault`, so an explicit flag wins.
-        ("gpt_oss", ["--reasoning-parser", "deepseek_r1"], "openai", "deepseek_r1"),
+        (
+            "gpt_oss",
+            "GptOssForCausalLM",
+            ["--reasoning-parser", "deepseek_r1"],
+            "openai",
+            "deepseek_r1",
+        ),
         # Every other model leaves both fields to the Rust frontend.
-        ("qwen3", [], None, None),
+        ("qwen3", "Qwen3ForCausalLM", [], None, None),
     ],
 )
 def test_rust_frontend_receives_gpt_oss_harmony_parsers(
-    model_type, extra_args, expected_tool, expected_reasoning
+    tmp_path, model_type, architecture, extra_args, expected_tool, expected_reasoning
 ):
     """The launcher names Harmony for GPT-OSS. Rust reads its parsers from the
     top-level fields and defaults them to `none` on the JSON bootstrap path, so
     the parsers Python derives from the model have to be sent by name."""
+    import json
+
+    from vllm.config import ModelConfig
     from vllm.entrypoints.common.cli_args import make_arg_parser
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
-    args = make_arg_parser(FlexibleArgumentParser()).parse_args(
-        ["--model", "m", *extra_args]
+    # A real ModelConfig, because the branch under test reads `model_type`
+    # straight off `hf_config` and a stub would assert nothing about where
+    # that attribute comes from. Transformers fills the rest of the config
+    # from the architecture's own defaults, so nothing here is invented, and
+    # no weights or tokenizer are loaded.
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": model_type, "architectures": [architecture]})
     )
-    model_config = SimpleNamespace(
-        model="m",
-        model_weights=None,
-        runner_type="generate",
-        architecture="LlamaForCausalLM",
-        logprobs_mode="raw_logprobs",
-        hf_config=SimpleNamespace(model_type=model_type),
+    model_config = ModelConfig(
+        model=str(tmp_path), skip_tokenizer_init=True, enforce_eager=True
+    )
+
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["--model", str(tmp_path), *extra_args]
     )
 
     args_dict = rust_frontend_args(args, model_config)
