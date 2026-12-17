@@ -258,12 +258,22 @@ def test_harmony_add_generation_prompt_false(
     [
         (ChatParams(chat_template="{{ messages }}"), "chat_template"),
         (
+            ChatParams(chat_template_kwargs={"chat_template": "{{ messages }}"}),
+            "chat_template",
+        ),
+        (
             ChatParams(chat_template_kwargs={"continue_final_message": True}),
             "continue_final_message",
         ),
         (
             ChatParams(chat_template_kwargs={"reasoning_effort": "none"}),
             "reasoning_effort",
+        ),
+        (
+            ChatParams(
+                chat_template_kwargs={"tools": [{"type": "function", "function": {}}]}
+            ),
+            "tools",
         ),
     ],
 )
@@ -278,6 +288,46 @@ def test_harmony_rejects_unsupported_options(
         with pytest.raises(VLLMValidationError) as exc_info:
             renderer.render_chat([[{"role": "user", "content": "hi"}]], chat_params)
         assert exc_info.value.parameter == expected_param
+    finally:
+        renderer.shutdown()
+
+
+def test_harmony_rejects_multimodal_without_fetching(gpt_oss_model_dir: str):
+    cfg = _make_vllm_config(gpt_oss_model_dir)
+    renderer = renderer_from_config(cfg)
+    try:
+        msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "http://127.0.0.1:1/nonexistent.png"},
+                    },
+                ],
+            }
+        ]
+        with pytest.raises(VLLMValidationError, match="multimodal") as exc_info:
+            renderer.render_chat([msgs], ChatParams())
+        assert exc_info.value.parameter == "messages"
+    finally:
+        renderer.shutdown()
+
+
+def test_harmony_add_generation_prompt_none_defaults_true(
+    gpt_oss_model_dir: str, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("VLLM_SYSTEM_START_DATE", "2025-01-01")
+    cfg = _make_vllm_config(gpt_oss_model_dir)
+    renderer = renderer_from_config(cfg)
+    try:
+        msgs = [{"role": "user", "content": "hello"}]
+        _, default_out = renderer.render_chat([msgs], ChatParams())
+        _, none_out = renderer.render_chat(
+            [msgs], ChatParams(chat_template_kwargs={"add_generation_prompt": None})
+        )
+        assert default_out[0]["prompt_token_ids"] == none_out[0]["prompt_token_ids"]
     finally:
         renderer.shutdown()
 
@@ -304,7 +354,8 @@ def test_harmony_renderer_respects_max_model_len_and_truncation(
         renderer.shutdown()
 
 
-def test_harmony_empty_dict_tool_call_arguments_matches_json_string(
+@pytest.mark.asyncio
+async def test_harmony_tool_call_arguments_and_input_immutability(
     gpt_oss_model_dir: str, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setenv("VLLM_SYSTEM_START_DATE", "2025-01-01")
@@ -343,14 +394,70 @@ def test_harmony_empty_dict_tool_call_arguments_matches_json_string(
             _, rendered = renderer.render_chat([msgs], chat_params)
             return rendered[0]["prompt_token_ids"]
 
+        # Empty dict `{}` renders identically to JSON string `"{}"`, while
+        # `""`, `None`, and omitted arguments preserve the empty payload
+        # through `render_chat` without `parse_chat_messages` coercing them.
         dict_ids = _render_with_args({"name": "get_time", "arguments": {}})
         str_ids = _render_with_args({"name": "get_time", "arguments": "{}"})
         assert dict_ids == str_ids
         assert "<|message|>{}<|call|>" in get_encoding().decode(dict_ids)
 
+        empty_str_ids = _render_with_args({"name": "get_time", "arguments": ""})
+        none_ids = _render_with_args({"name": "get_time", "arguments": None})
+        omitted_ids = _render_with_args({"name": "get_time"})
+        assert empty_str_ids == none_ids == omitted_ids
+        assert "<|message|><|call|>" in get_encoding().decode(empty_str_ids)
+        assert empty_str_ids != dict_ids
+
+        # Compact JSON string arguments must not be mutated in place or
+        # reformatted, preserving exact token parity with OnlineRenderer.
+        compact_args = '{"tz":"UTC","fmt":"iso"}'
+        compact_msgs = [
+            {"role": "user", "content": "Time in UTC?"},
+            {
+                "role": "assistant",
+                "reasoning_content": "Call get_time with compact args.",
+                "tool_calls": [
+                    {
+                        "id": "call_time",
+                        "type": "function",
+                        "function": {"name": "get_time", "arguments": compact_args},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_time", "content": "12:00Z"},
+            {"role": "assistant", "content": "It is 12:00Z.", "tool_calls": None},
+            {"role": "user", "content": "Thanks!"},
+        ]
+        _, offline_compact = renderer.render_chat([compact_msgs], chat_params)
+        assert compact_msgs[1]["tool_calls"][0]["function"]["arguments"] == compact_args
+        assert isinstance(
+            compact_msgs[1]["tool_calls"][0]["function"]["arguments"], str
+        )
+
+        online = OnlineRenderer(cfg.model_config, renderer, request_logger=None)
+        request = ChatCompletionRequest(
+            model=gpt_oss_model_dir,
+            messages=[
+                *compact_msgs[:3],
+                {"role": "assistant", "content": "It is 12:00Z."},
+                compact_msgs[4],
+            ],
+            tools=[ChatCompletionToolsParam.model_validate(tool_dict)],
+        )
+        rendered_online = await online.render_chat(request)
+        assert isinstance(rendered_online, tuple)
+        _, online_compact = rendered_online
+        assert (
+            offline_compact[0]["prompt_token_ids"]
+            == online_compact[0]["prompt_token_ids"]
+        )
+
+        # Direct unit checks on parse_chat_input_to_harmony_message.
         for func_payload, expected_text in [
             ({"name": "get_time", "arguments": {}}, "{}"),
             ({"name": "get_time", "arguments": "{}"}, "{}"),
+            ({"name": "get_time", "arguments": ""}, ""),
             ({"name": "get_time", "arguments": None}, ""),
             ({"name": "get_time"}, ""),
         ]:
@@ -368,5 +475,22 @@ def test_harmony_empty_dict_tool_call_arguments_matches_json_string(
             )
             assert len(parsed) == 1
             assert parsed[0].content[0].text == expected_text
+    finally:
+        renderer.shutdown()
+
+
+def test_harmony_empty_tools_list_matches_no_tools(
+    gpt_oss_model_dir: str, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("VLLM_SYSTEM_START_DATE", "2025-01-01")
+    cfg = _make_vllm_config(gpt_oss_model_dir)
+    renderer = renderer_from_config(cfg)
+    try:
+        msgs = [{"role": "user", "content": "hello"}]
+        _, no_tools = renderer.render_chat([msgs], ChatParams())
+        _, empty_tools = renderer.render_chat(
+            [msgs], ChatParams(chat_template_kwargs={"tools": []})
+        )
+        assert no_tools[0]["prompt_token_ids"] == empty_tools[0]["prompt_token_ids"]
     finally:
         renderer.shutdown()

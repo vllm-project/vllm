@@ -16,6 +16,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
+    has_non_text_content,
     parse_chat_messages,
     parse_chat_messages_async,
 )
@@ -56,7 +57,7 @@ class HarmonyRenderer(BaseHfRenderer[HfTokenizer]):
     ) -> list[int]:
         kwargs = params.chat_template_kwargs or {}
 
-        if params.chat_template is not None:
+        if params.chat_template is not None or kwargs.get("chat_template") is not None:
             raise VLLMValidationError(
                 "Harmony native chat encoding does not accept a Jinja chat "
                 "template. Use tokenizer_mode='hf' to apply a custom Jinja "
@@ -69,12 +70,13 @@ class HarmonyRenderer(BaseHfRenderer[HfTokenizer]):
                 parameter="continue_final_message",
             )
 
-        raw_effort = params.reasoning_effort
-        if raw_effort is None:
-            raw_effort = kwargs.get("reasoning_effort")
         reasoning_effort = self.chat_template_config.resolve_reasoning_effort(
-            raw_effort
+            kwargs.get("reasoning_effort")
         )
+
+        add_generation_prompt = kwargs.get("add_generation_prompt")
+        if add_generation_prompt is None:
+            add_generation_prompt = True
 
         harmony_messages = build_harmony_chat_messages(
             messages,
@@ -83,7 +85,7 @@ class HarmonyRenderer(BaseHfRenderer[HfTokenizer]):
         )
         return render_for_completion(
             harmony_messages,
-            add_generation_prompt=kwargs.get("add_generation_prompt", True),
+            add_generation_prompt=add_generation_prompt,
         )
 
     def render_messages(
@@ -91,6 +93,11 @@ class HarmonyRenderer(BaseHfRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
+        if has_non_text_content(messages):
+            raise VLLMValidationError(
+                "Harmony renderer does not support multimodal inputs.",
+                parameter="messages",
+            )
         conversation, mm_data, _ = parse_chat_messages(
             messages,
             self.model_config,
@@ -112,6 +119,11 @@ class HarmonyRenderer(BaseHfRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
+        if has_non_text_content(messages):
+            raise VLLMValidationError(
+                "Harmony renderer does not support multimodal inputs.",
+                parameter="messages",
+            )
         conversation, mm_data, _ = await parse_chat_messages_async(
             messages,
             self.model_config,

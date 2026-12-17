@@ -150,17 +150,19 @@ def create_tool_definition(
     tool: ChatCompletionToolsParam | Tool | dict[str, Any],
 ):
     if isinstance(tool, dict):
-        function = tool.get("function")
-        if isinstance(function, dict):
-            return ToolDescription.new(
-                name=function["name"],
-                description=function.get("description") or "",
-                parameters=function.get("parameters"),
+        spec = tool.get("function")
+        if not isinstance(spec, dict):
+            spec = tool
+        name = spec.get("name")
+        if not isinstance(name, str) or not name:
+            raise VLLMValidationError(
+                "Function tool definition must include a non-empty string 'name'.",
+                parameter="tools",
             )
         return ToolDescription.new(
-            name=tool["name"],
-            description=tool.get("description") or "",
-            parameters=tool.get("parameters"),
+            name=name,
+            description=spec.get("description") or "",
+            parameters=spec.get("parameters"),
         )
     if isinstance(tool, ChatCompletionToolsParam):
         return ToolDescription.new(
@@ -230,10 +232,14 @@ def parse_chat_inputs_to_harmony_messages(chat_msgs: list) -> list[Message]:
 
     # Collect tool id to name mappings for tool response recipient values
     for chat_msg in chat_msgs:
-        for tool_call in chat_msg.get("tool_calls", []):
-            tool_id_names[tool_call.get("id")] = tool_call.get("function", {}).get(
-                "name"
-            )
+        if not isinstance(chat_msg, dict):
+            chat_msg = chat_msg.model_dump(exclude_none=True)
+        for tool_call in chat_msg.get("tool_calls") or ():
+            tool_call_id = tool_call.get("id")
+            if tool_call_id is not None:
+                tool_id_names[tool_call_id] = (tool_call.get("function") or {}).get(
+                    "name"
+                ) or ""
 
     for chat_msg in chat_msgs:
         msgs.extend(parse_chat_input_to_harmony_message(chat_msg, tool_id_names))
@@ -377,9 +383,7 @@ def build_harmony_chat_messages(
             parameter="reasoning_effort",
         )
     instructions, remaining_messages = extract_instructions_from_messages(chat_messages)
-    include_tools = (
-        tools is not None if with_custom_tools is None else with_custom_tools
-    )
+    include_tools = bool(tools) if with_custom_tools is None else with_custom_tools
     messages = build_harmony_preamble(
         instructions=instructions,
         tools=tools if include_tools else None,
@@ -416,14 +420,16 @@ def parse_chat_input_to_harmony_message(
             msgs.append(commentary_msg)
 
         reasoning = chat_msg.get("reasoning")
+        if reasoning is None:
+            reasoning = chat_msg.get("reasoning_content")
         if reasoning:
             analysis_msg = Message.from_role_and_content(Role.ASSISTANT, reasoning)
             analysis_msg = analysis_msg.with_channel("analysis")
             msgs.append(analysis_msg)
 
         for call in tool_calls:
-            func = call.get("function", {})
-            name = func.get("name", "")
+            func = call.get("function") or {}
+            name = func.get("name") or ""
             arguments = func.get("arguments")
             if arguments is None:
                 arguments = ""
@@ -456,6 +462,8 @@ def parse_chat_input_to_harmony_message(
 
     # Non-tool reasoning content
     reasoning = chat_msg.get("reasoning")
+    if reasoning is None:
+        reasoning = chat_msg.get("reasoning_content")
     if role == "assistant" and reasoning:
         analysis_msg = Message.from_role_and_content(Role.ASSISTANT, reasoning)
         analysis_msg = analysis_msg.with_channel("analysis")
