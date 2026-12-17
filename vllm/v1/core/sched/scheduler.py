@@ -425,7 +425,7 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
-            if (store := self.connector.store_connector) is not None:
+            if (store := self.connector.store_load_backend) is not None:
                 self.store_loads = StoreLoadPlanner(
                     store, self.kv_cache_config, self.vllm_config
                 )

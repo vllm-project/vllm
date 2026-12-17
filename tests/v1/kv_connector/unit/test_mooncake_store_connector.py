@@ -288,7 +288,7 @@ def test_capacity_only_scheduler_allows_mamba_without_prefix_caching(
             kv_cache_config,
         )
         assert isinstance(connector, mooncake_store_connector.MooncakeStoreConnector)
-        assert connector.store_connector is None
+        assert connector.store_load_backend is None
         meta = connector.build_connector_meta(SchedulerOutput.make_empty())
 
     mock_client.return_value.lookup.assert_not_called()
@@ -934,7 +934,9 @@ def test_admission_lookup_retains_completed_result_until_scheduled():
         connector = mooncake_store_connector.MooncakeStoreConnector(
             vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
         )
-    planner = StoreLoadPlanner(connector.store_connector, kv_cache_config, vllm_config)
+    planner = StoreLoadPlanner(
+        connector.store_load_backend, kv_cache_config, vllm_config
+    )
     init_none_hash(sha256)
     # 48 tokens: the hit may end at 32, so two keys are looked up.
     request = Request(
@@ -985,7 +987,7 @@ def test_discarded_lookup_queued_behind_a_slow_one_never_runs():
     gate, started = threading.Event(), threading.Event()
     sock.send_multipart.side_effect = lambda *args, **kwargs: started.set()
     sock.recv.side_effect = _gated_recv(gate)
-    store = connector.store_connector
+    store = connector.store_load_backend
     assert store is not None
     try:
         assert _lookup_non_block(client, "busy") is None
@@ -1020,7 +1022,9 @@ def test_deferred_load_reaches_the_workers(event):
         connector = mooncake_store_connector.MooncakeStoreConnector(
             vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
         )
-    planner = StoreLoadPlanner(connector.store_connector, kv_cache_config, vllm_config)
+    planner = StoreLoadPlanner(
+        connector.store_load_backend, kv_cache_config, vllm_config
+    )
     _answer_every_key(make_socket.return_value)
     init_none_hash(sha256)
     request = Request(

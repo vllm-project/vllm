@@ -29,8 +29,8 @@ from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
-    KVStoreConnector,
     LookupResult,
+    StoreLoadBackend,
     StoreLoadJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
@@ -777,7 +777,7 @@ class MockStoreKVConnector(MockKVConnector):
         self._store = HeldKeysStore()
 
     @property
-    def store_connector(self) -> "HeldKeysStore":
+    def store_load_backend(self) -> "HeldKeysStore":
         return self._store
 
 
@@ -786,7 +786,7 @@ KVConnectorFactory.register_connector(
 )
 
 
-class HeldKeysStore(KVStoreConnector):
+class HeldKeysStore(StoreLoadBackend):
     """A KV store holding the keys of `held`, as (KV cache group id, end)."""
 
     def __init__(self, held: Iterable[tuple[int, int]] = ()):
@@ -837,7 +837,7 @@ class HeldKeysStore(KVStoreConnector):
 
 
 def make_store_load_planner(
-    store: KVStoreConnector,
+    store: StoreLoadBackend,
     kv_cache_config: KVCacheConfig,
     vllm_config: VllmConfig | None = None,
 ) -> StoreLoadPlanner:

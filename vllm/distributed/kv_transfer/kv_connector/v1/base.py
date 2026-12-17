@@ -60,7 +60,7 @@ if TYPE_CHECKING:
     from vllm.config.kv_transfer import KVTransferConfig
     from vllm.distributed.kv_events import KVCacheEvent, KVConnectorKVEvents
     from vllm.distributed.kv_transfer.kv_connector.store.interface import (
-        KVStoreConnector,
+        StoreLoadBackend,
     )
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
         KVConnectorPromMetrics,
@@ -264,7 +264,7 @@ class KVConnectorBase_V1(ABC):
         return self._kv_transfer_config.is_kv_producer
 
     @property
-    def store_connector(self) -> "KVStoreConnector | None":
+    def store_load_backend(self) -> "StoreLoadBackend | None":
         """The KV store side of this connector's scheduler role, if any.
         Core plans its loads (`StoreLoadPlanner`) for the requests this
         connector loads nothing for."""
@@ -273,7 +273,7 @@ class KVConnectorBase_V1(ABC):
     @property
     def loads_planned_by_core(self) -> bool:
         """Whether core plans every load this connector runs, through its
-        `store_connector`, rather than the connector's own lookup."""
+        `store_load_backend`, rather than the connector's own lookup."""
         return False
 
     @property

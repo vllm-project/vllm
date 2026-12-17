@@ -8,8 +8,8 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKeys,
-    KVStoreConnector,
     LookupResult,
+    StoreLoadBackend,
     StoreLoadJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
@@ -21,7 +21,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
 )
 
 
-class MooncakeKVStore(KVStoreConnector):
+class MooncakeKVStore(StoreLoadBackend):
     """Answers which keys Mooncake Store holds, through worker rank 0, which
     owns the store client.
 

@@ -103,8 +103,10 @@ class LookupResult(enum.Enum):
     """Not known yet."""
 
 
-class KVStoreConnector(ABC):
-    """Scheduler side of a KV store.
+class StoreLoadBackend(ABC):
+    """Scheduler side of a KV store that `StoreLoadPlanner` loads from.
+
+    An internal interface, not a stable API for out-of-tree stores.
 
     Core calls these methods on the engine thread, so scheduling waits while
     one runs. Keys come with the request's chained hashes

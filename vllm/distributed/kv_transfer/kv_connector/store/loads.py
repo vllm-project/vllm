@@ -4,7 +4,7 @@
 
 Core decides what a request can load with its own prefix-cache rules, run over
 the scheduler's local hit and the store's keys after it; the store only answers
-which keys it holds (`KVStoreConnector`).
+which keys it holds (`StoreLoadBackend`).
 """
 
 from bisect import bisect_left, bisect_right
@@ -15,8 +15,8 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKeys,
-    KVStoreConnector,
     LookupResult,
+    StoreLoadBackend,
     StoreLoadJob,
 )
 from vllm.utils.math_utils import cdiv, round_down, round_up
@@ -227,12 +227,12 @@ class StoreLoadPlanner:
     """Plans a request's loads from one store with core's prefix-cache rules.
 
     Held by the scheduler for the connector's store side
-    (`KVConnectorBase_V1.store_connector`).
+    (`KVConnectorBase_V1.store_load_backend`).
     """
 
     def __init__(
         self,
-        store: KVStoreConnector,
+        store: StoreLoadBackend,
         kv_cache_config: KVCacheConfig,
         vllm_config: "VllmConfig",
     ):

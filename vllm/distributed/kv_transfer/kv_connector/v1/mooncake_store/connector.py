@@ -256,7 +256,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     # ============================================================
 
     @property
-    def store_connector(self) -> MooncakeKVStore | None:
+    def store_load_backend(self) -> MooncakeKVStore | None:
         return self._kv_store
 
     @property
