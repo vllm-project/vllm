@@ -2258,6 +2258,59 @@ def test_hisparse_reset_prefix_cache_drops_copies():
     assert not coordinator.gpu_copies
 
 
+@pytest.mark.parametrize("busy_pool", ["host", "device"])
+def test_hisparse_reset_prefix_cache_is_atomic_across_pools(busy_pool: str):
+    """A busy pool must prevent sibling pools from being partially cleared, and
+    a successful multi-pool reset sharing one event queue must emit a single
+    AllBlocksCleared event."""
+    manager = make_kv_cache_manager(
+        make_hisparse_kv_cache_config(32, 16),
+        max_model_len=128,
+        enable_caching=True,
+        hash_block_size=HISPARSE_BLOCK_SIZE,
+        enable_kv_cache_events=True,
+    )
+    tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
+    request = make_request("request", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, request, num_new_tokens=len(tokens)) is not None
+    _publish_hisparse_pages(manager)
+    manager.free(request)
+    manager.take_events()
+
+    coordinator = get_hisparse_coordinator(manager)
+    host_pool = coordinator.get_host_block_pool()
+    assert host_pool is not None
+    gpu_pool = coordinator.gpu_pool
+    copies_before = dict(coordinator.gpu_copies)
+    assert len(copies_before) == 4
+    assert len(host_pool.cached_block_hash_to_block) == 4
+    assert len(gpu_pool.cached_block_hash_to_block) == 4
+
+    pool_to_pin = host_pool if busy_pool == "host" else gpu_pool
+    pinned = pool_to_pin.get_new_blocks(1)
+    try:
+        assert not manager.reset_prefix_cache()
+        assert len(host_pool.cached_block_hash_to_block) == 4
+        assert len(gpu_pool.cached_block_hash_to_block) == 4
+        assert coordinator.gpu_copies == copies_before
+        assert manager.take_events() == []
+
+        probe = make_request("probe", tokens + [999], HISPARSE_BLOCK_SIZE, sha256)
+        assert manager.get_computed_blocks(probe)[1] == 4 * HISPARSE_BLOCK_SIZE
+    finally:
+        pool_to_pin.free_blocks(pinned)
+
+    assert manager.reset_prefix_cache()
+    assert not host_pool.cached_block_hash_to_block
+    assert not gpu_pool.cached_block_hash_to_block
+    assert not coordinator.gpu_copies
+    assert manager.take_events() == [AllBlocksCleared()]
+    probe_after = make_request(
+        "probe_after", tokens + [999], HISPARSE_BLOCK_SIZE, sha256
+    )
+    assert manager.get_computed_blocks(probe_after)[1] == 0
+
+
 def test_hisparse_evicted_copy_is_not_revived():
     """A host prefix hit must not revive a GPU copy the pool has handed out."""
     manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
