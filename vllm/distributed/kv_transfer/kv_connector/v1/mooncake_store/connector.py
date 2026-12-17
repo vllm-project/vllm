@@ -259,6 +259,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def store_connector(self) -> MooncakeKVStore | None:
         return self._kv_store
 
+    @property
+    def loads_planned_by_core(self) -> bool:
+        return True
+
     def get_num_new_matched_tokens(
         self,
         request: Request,

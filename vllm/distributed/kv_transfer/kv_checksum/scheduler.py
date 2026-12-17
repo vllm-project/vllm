@@ -13,7 +13,7 @@ send them in their own messages. A consumer uses the checksums in its
 request's kv_transfer_params, or those its connector received with the load.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -35,7 +35,6 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     clip_ssm_state_blocks,
     sliding_window_transfer_blocks,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
@@ -217,12 +216,12 @@ class KVChecksumScheduler:
         self,
         vllm_config: "VllmConfig",
         kv_cache_manager: "KVCacheManager",
-        connector: KVConnectorBase_V1,
+        hit_sources: Callable[["Request", int], dict[CacheHitSource, int]],
     ):
         kv_transfer_config = vllm_config.kv_transfer_config
         assert kv_transfer_config is not None
         parallel_config = vllm_config.parallel_config
-        self._connector = connector
+        self._hit_sources = hit_sources
         self._kv_cache_manager = kv_cache_manager
         kv_cache_config = kv_cache_manager.kv_cache_config
         self._tp_size = parallel_config.tensor_parallel_size
@@ -248,11 +247,11 @@ class KVChecksumScheduler:
         cls,
         vllm_config: "VllmConfig",
         kv_cache_manager: "KVCacheManager",
-        connector: KVConnectorBase_V1 | None,
+        hit_sources: Callable[["Request", int], dict[CacheHitSource, int]],
     ) -> "KVChecksumScheduler | None":
-        if connector is None or not kv_checksum_enabled(vllm_config):
+        if not kv_checksum_enabled(vllm_config):
             return None
-        return cls(vllm_config, kv_cache_manager, connector)
+        return cls(vllm_config, kv_cache_manager, hit_sources)
 
     def add_recv(
         self, request: "Request", num_tokens: int, num_external_tokens: int
@@ -280,9 +279,7 @@ class KVChecksumScheduler:
             not params
             or not params.get("do_remote_prefill")
             or params.get("do_remote_decode")
-            or self._connector.get_external_cache_hit_sources(
-                request, num_external_tokens
-            ).keys()
+            or self._hit_sources(request, num_external_tokens).keys()
             != {CacheHitSource.P2P}
         ):
             return

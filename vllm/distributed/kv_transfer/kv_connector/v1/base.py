@@ -271,6 +271,12 @@ class KVConnectorBase_V1(ABC):
         return None
 
     @property
+    def loads_planned_by_core(self) -> bool:
+        """Whether core plans every load this connector runs, through its
+        `store_connector`, rather than the connector's own lookup."""
+        return False
+
+    @property
     def has_unordered_loads(self) -> bool:
         """Whether this connector may load KV into blocks without ordering the
         writes after GPU work already enqueued on the compute stream.

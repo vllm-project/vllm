@@ -430,7 +430,7 @@ class Scheduler(SchedulerInterface):
                     store, self.kv_cache_config, self.vllm_config
                 )
         self.kv_checksum = KVChecksumScheduler.create(
-            self.vllm_config, self.kv_cache_manager, self.connector
+            self.vllm_config, self.kv_cache_manager, self._external_cache_hit_sources
         )
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1

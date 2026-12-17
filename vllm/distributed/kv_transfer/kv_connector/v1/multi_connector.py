@@ -247,6 +247,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
         self._range_load = load_policy == "range_aware"
+        # Core plans these children's loads; their results pass through as is.
+        self._core_planned_loads = {
+            i for i, c in enumerate(self._connectors) if c.loads_planned_by_core
+        }
         self._scheduler_block_size = None
         if self._range_load:
             self._scheduler_block_size, _ = resolve_kv_cache_block_sizes(
@@ -542,7 +546,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for i, c in enumerate(self._connectors):
             child_results = c.get_transfer_results(finished_req_ids)
             results.kv_checksums.update(child_results.kv_checksums)
-            if not self._range_load:
+            if not self._range_load or i in self._core_planned_loads:
                 results.finished_recving.update(child_results.finished_recving)
                 results.failed_recving.update(child_results.failed_recving)
             else:

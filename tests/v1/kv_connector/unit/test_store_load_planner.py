@@ -445,10 +445,11 @@ def test_store_discards_a_lookup_once_its_load_is_planned():
     assert store.discarded == [request.request_id]
 
 
-def _scheduler_over_a_store(connector_tokens: int = 0):
+def _scheduler_over_a_store(connector_tokens: int = 0, checksum: bool = False):
     """A scheduler over a MultiConnector whose connector loads
     `connector_tokens` of every request, as a P/D connector does, and whose
-    store side holds the first two blocks of every prompt."""
+    store side holds the first two blocks of every prompt. `checksum` turns on
+    KV checksums and MultiConnector's range-aware loads."""
     child = {
         "kv_connector": "MockStoreKVConnector",
         "kv_role": "kv_both",
@@ -457,24 +458,28 @@ def _scheduler_over_a_store(connector_tokens: int = 0):
             "is_async": True,
         },
     }
-    scheduler = create_scheduler(
-        create_vllm_config(
-            kv_connector="MultiConnector",
-            kv_role="kv_both",
-            kv_connector_extra_config={"connectors": [child]},
-        )
+    vllm_config = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [child],
+            "load_policy": "range_aware" if checksum else None,
+        },
     )
+    vllm_config.kv_transfer_config.enable_kv_checksum = checksum
+    scheduler = create_scheduler(vllm_config)
     store = scheduler.connector.store_connector
     assert isinstance(store, HeldKeysStore)
     store.held = {(0, 16), (0, 32)}
     return scheduler, store
 
 
+@pytest.mark.parametrize("checksum", [False, True])
 @pytest.mark.parametrize("connector_tokens", [0, 32])
-def test_the_store_loads_only_what_the_connector_does_not(connector_tokens):
+def test_the_store_loads_only_what_the_connector_does_not(connector_tokens, checksum):
     """A request the connector loads never waits on a store lookup."""
-    scheduler, store = _scheduler_over_a_store(connector_tokens)
-    request = create_request(num_tokens=48, block_size=16)
+    scheduler, store = _scheduler_over_a_store(connector_tokens, checksum)
+    request = create_request(num_tokens=48, block_size=16, do_remote_prefill=checksum)
     scheduler.add_request(request)
     scheduler.schedule()
 
