@@ -202,6 +202,7 @@ def test_routed_experts_follow_the_moe_activation(
     from vllm.forward_context import set_forward_context
     from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.models.ergo.amd.model import ErgoShardingPlan
     from vllm.models.ergo.amd.moe import ErgoMoE
     from vllm.utils.torch_utils import set_default_torch_dtype
     from vllm.v1.worker.workspace import init_workspace_manager
@@ -225,7 +226,9 @@ def test_routed_experts_follow_the_moe_activation(
     vc.kernel_config.moe_backend = "aiter"
     config = vc.model_config.hf_config
     with set_default_torch_dtype(torch.bfloat16), device:
-        moe = ErgoMoE(vc, config, prefix="model.layers.1.feed_forward")
+        moe = ErgoMoE(
+            vc, config, prefix="model.layers.1.feed_forward", plan=ErgoShardingPlan(vc)
+        )
     for name, p in moe.named_parameters():
         M._fill(name, p.data, 0)
     routed_experts = moe.experts.routed_experts

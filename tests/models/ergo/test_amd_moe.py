@@ -21,7 +21,6 @@ from tests.models.ergo.test_mega_moe import (
     _write_checkpoint,
 )
 from tests.utils import multi_gpu_marks
-from vllm.config.kernel import AmdKernelsConfig
 from vllm.inputs import TokensPrompt
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
@@ -112,65 +111,6 @@ def test_aiter_mxfp4_matches_triton_experts(
                 llm.llm.generate(prompts, SAMPLING_PARAMS)
             )
     _assert_close(outputs["TritonExperts"], outputs["ErgoAiterMxfp4Experts"])
-
-
-def _dummy_vllm_config(
-    *,
-    enable_eplb: bool = False,
-    ergo_fused_ep_prefill: bool = False,
-    ergo_fused_ep_shared_mxfp8: bool = False,
-    amd_kernels_enabled: bool = True,
-) -> SimpleNamespace:
-    parallel_config = SimpleNamespace(
-        enable_expert_parallel=True,
-        tensor_parallel_size=8,
-        data_parallel_size=1,
-        pipeline_parallel_size=1,
-        prefill_context_parallel_size=1,
-        decode_context_parallel_size=1,
-        use_sequence_parallel_moe=False,
-        enable_eplb=enable_eplb,
-    )
-    akr = AmdKernelsConfig(
-        enabled=amd_kernels_enabled,
-        ergo_fused_ep_prefill=ergo_fused_ep_prefill,
-        ergo_fused_ep_shared_mxfp8=ergo_fused_ep_shared_mxfp8,
-    )
-    return SimpleNamespace(
-        parallel_config=parallel_config,
-        kernel_config=SimpleNamespace(amd_kernels=akr),
-        additional_config={},
-    )
-
-
-def test_fused_ep_prefill_config_gating(monkeypatch):
-    from vllm.models.ergo.amd.moe import (
-        fused_ep_prefill_enabled,
-        fused_ep_shared_mxfp8_enabled,
-    )
-
-    cfg = AmdKernelsConfig()
-    assert cfg.ergo_fused_ep_prefill is False
-    assert cfg.ergo_fused_ep_shared_mxfp8 is False
-    assert cfg.ergo_prefill_fp8kv_max_query_len == 4096
-
-    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "NONE")
-    monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "2048")
-    assert not fused_ep_prefill_enabled(_dummy_vllm_config(ergo_fused_ep_prefill=False))
-    assert fused_ep_prefill_enabled(_dummy_vllm_config(ergo_fused_ep_prefill=True))
-    assert not fused_ep_prefill_enabled(
-        _dummy_vllm_config(ergo_fused_ep_prefill=True, amd_kernels_enabled=False)
-    )
-    assert not fused_ep_prefill_enabled(
-        _dummy_vllm_config(ergo_fused_ep_prefill=True, enable_eplb=True)
-    )
-    assert fused_ep_shared_mxfp8_enabled(
-        _dummy_vllm_config(ergo_fused_ep_shared_mxfp8=True)
-    )
-    assert not fused_ep_shared_mxfp8_enabled(_dummy_vllm_config())
-
-    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "INT4")
-    assert not fused_ep_prefill_enabled(_dummy_vllm_config(ergo_fused_ep_prefill=True))
 
 
 _reduce_scatters = [0]

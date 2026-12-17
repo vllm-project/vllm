@@ -5,6 +5,7 @@ output RMSNorm before the top-k sum, plus a shared expert."""
 
 from collections.abc import Iterable
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -71,27 +72,10 @@ from .ops.moe import (
     rocm_aiter_relu2_mxfp4_routes,
 )
 
+if TYPE_CHECKING:
+    from .model import ErgoShardingPlan
+
 logger = init_logger(__name__)
-
-
-def fused_ep_prefill_enabled(vllm_config: VllmConfig) -> bool:
-    """Whether sequence-parallel MoE steps use `amd_kernels` fused EP."""
-    akr = vllm_config.kernel_config.amd_kernels
-    if not (akr.enabled and akr.ergo_fused_ep_prefill):
-        return False
-    from .model import sequence_parallel_supported
-
-    if not sequence_parallel_supported(vllm_config):
-        logger.warning(
-            "Ergo ergo_fused_ep_prefill is ignored: it needs the token-sharded "
-            "stream (TP > 1 with expert parallelism, VLLM_RESIDUAL_SP_MIN_TOKENS "
-            "> 0, no QuickReduce quantization, DP / PP / context parallel 1)."
-        )
-        return False
-    if vllm_config.parallel_config.enable_eplb:
-        logger.warning("Ergo ergo_fused_ep_prefill is ignored: unsupported with EPLB.")
-        return False
-    return True
 
 
 def fused_ep_shared_mxfp8_enabled(vllm_config: VllmConfig) -> bool:
@@ -292,6 +276,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         vllm_config: VllmConfig,
         config: ErgoConfig,
         prefix: str,
+        plan: "ErgoShardingPlan",
     ) -> None:
         super().__init__()
         hidden_size = config.hidden_size
@@ -447,9 +432,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self.akr_fused_ep: AkrFusedEp | None = None
         self.replicated_shared: ReplicatedSharedExpert | None = None
         self.akr_shared_weights = ffn_packed_weights() and ROUTES.on("shared_ffn")
-        self.use_fused_ep_prefill = fused_ep_prefill_enabled(vllm_config) and ROUTES.on(
-            "moe_fused_ep"
-        )
+        self.plan = plan
         self.use_fused_ep_shared_mxfp8 = fused_ep_shared_mxfp8_enabled(vllm_config)
         self.overlap_shared = False
 
@@ -509,7 +492,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 "shared_ffn", self.shared_up_proj, self.shared_down_proj
             )
         run_experts = ROUTES.on("moe_experts")
-        run_fused_ep = self.use_fused_ep_prefill and ROUTES.on("moe_fused_ep")
+        run_fused_ep = self.plan.fused_ep_min is not None
         if not (run_experts or run_fused_ep):
             return
         moe_parallel = self.experts.routed_experts.moe_config.moe_parallel_config
@@ -531,19 +514,22 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             self.overlap_shared = self.akr_experts is not None and ROUTES.on(
                 "shared_overlap"
             )
-        if (
-            run_fused_ep
-            and reason is None
-            and isinstance(experts, ErgoAiterMxfp4Experts)
-        ):
+        if not run_fused_ep:
+            return
+        if reason is None and isinstance(experts, ErgoAiterMxfp4Experts):
             self.akr_fused_ep = AkrFusedEp.prepare(self, experts)
-            if self.akr_fused_ep is not None:
-                self.replicated_shared = ReplicatedSharedExpert.prepare(
-                    self.shared_up_proj,
-                    self.shared_down_proj,
-                    self.shared_act_fn,
-                    prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
-                )
+        if self.akr_fused_ep is None:
+            self.plan.decline_fused_ep(reason or "the fused-EP kernel did not prepare")
+            return
+        self.replicated_shared = ReplicatedSharedExpert.prepare(
+            self.shared_up_proj,
+            self.shared_down_proj,
+            self.shared_act_fn,
+            prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
+        )
+
+    def release_fused_ep(self) -> None:
+        self.akr_fused_ep = self.replicated_shared = None
 
     @property
     def _expert_slot_map(self) -> torch.Tensor | None:
@@ -676,13 +662,18 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         return routed, shared
 
     def forward(
-        self, x: torch.Tensor, sequence_parallel: bool = False
+        self,
+        x: torch.Tensor,
+        sequence_parallel: bool = False,
+        *,
+        fused_ep: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The routed output and the shared expert's output before its norm,
         which the block boundary applies. With `sequence_parallel`, `x` and both
-        outputs hold the current rank's `sp_shard` rows."""
+        outputs hold the current rank's `sp_shard` rows; `fused_ep` runs them on
+        fused-EP MoE."""
         if sequence_parallel:
-            if self.akr_fused_ep is not None and self.akr_fused_ep.serves(x.shape[0]):
+            if fused_ep:
                 return self._forward_fused_ep(x)
             router_logits, _ = self.gate(x)
             router_logits = sp_all_gather(router_logits)
