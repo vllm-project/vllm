@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
-import os
 from typing import TYPE_CHECKING, Literal, TypeVar
 
 from pydantic import Field
@@ -501,7 +500,7 @@ class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
         # VllmConfig resolves the flag after this hook; mirror its precedence.
         breakable = (
             envs.VLLM_USE_BREAKABLE_CUDAGRAPH
-            if "VLLM_USE_BREAKABLE_CUDAGRAPH" in os.environ
+            if envs.is_set("VLLM_USE_BREAKABLE_CUDAGRAPH")
             else bool(compilation.use_breakable_cudagraph)
         )
         if not vllm_config.model_config.enforce_eager:
