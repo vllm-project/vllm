@@ -387,10 +387,12 @@ def test_drain_store_does_not_evict_the_requests_own_prefix():
     assert manager.lookup(to_key(1), ctx) is LookupResult.MISS
 
 
-def test_drain_store_does_not_evict_the_requests_reused_prefix():
-    """A drained request's prefix may be chunks it loaded from the cache as
-    well as chunks it stored. The drain keeps both, but not another request's
-    reused chunk, and retries what does not fit."""
+@pytest.mark.parametrize("reused_by", ["prepare_load", "prepare_store"])
+def test_drain_store_does_not_evict_the_requests_reused_prefix(reused_by: str):
+    """A drained request's prefix may be chunks it reused from the cache, by
+    loading them or by offering chunks another request stored, as well as
+    chunks it stored. The drain keeps both, but not another request's reused
+    chunk, and retries what does not fit."""
     manager = make_cpu_manager(num_chunks=5, cache_policy="lru")
     for req_id, stored in (("writer", [1, 2]), ("other", [9])):
         writer = make_req_context(req_id)
@@ -404,8 +406,15 @@ def test_drain_store_does_not_evict_the_requests_reused_prefix():
 
     # The request reuses chunks 1 and 2, then stores chunk 3 itself.
     ctx = make_req_context("drain")
-    manager.prepare_load(to_keys([1, 2]), ctx)
-    manager.complete_load(to_keys([1, 2]), ctx)
+    if reused_by == "prepare_load":
+        manager.prepare_load(to_keys([1, 2]), ctx)
+        manager.complete_load(to_keys([1, 2]), ctx)
+    else:
+        output = manager.prepare_store(
+            to_keys([1, 2]), ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert output is not None
+        assert output.keys_to_store == []
     manager.prepare_store(to_keys([3]), ctx, trigger=StoreTrigger.ON_COMPUTE)
     manager.complete_store(to_keys([3]), ctx, trigger=StoreTrigger.ON_COMPUTE)
 
