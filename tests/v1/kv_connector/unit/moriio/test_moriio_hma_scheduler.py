@@ -302,6 +302,8 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
             parallel_config=ParallelConfig(
                 tensor_parallel_size=dcp_size,
                 decode_context_parallel_size=dcp_size,
+                # Skip the GPU-count check: scheduler side only.
+                distributed_executor_backend="mp",
             ),
             kv_transfer_config=KVTransferConfig(
                 kv_connector="MoRIIOConnector",
