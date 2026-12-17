@@ -420,9 +420,8 @@ class SharedOffloadRegion:
                 if fd != self.fd:
                     os.close(fd)
 
-    def _unlink(self) -> bool:
+    def _unlink(self) -> None:
         """Unlink only segment paths that still name this generation."""
-        unlinked = False
         for path, _, _ in self._segments:
             identity = self._mmap_identities.get(path)
             if identity is None:
@@ -432,12 +431,10 @@ class SharedOffloadRegion:
                 if (stat.st_dev, stat.st_ino) == identity:
                     os.unlink(path)
                     logger.info("Unlinked mmap file %s", path)
-                    unlinked = True
                 else:
                     logger.warning(
                         "Kept mmap file %s: it no longer names our region", path
                     )
-        return unlinked
 
     def prefault_ranges(
         self, shard: tuple[int, int] | None = None
