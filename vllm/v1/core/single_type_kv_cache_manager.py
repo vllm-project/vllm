@@ -2891,17 +2891,18 @@ class MambaManager(SingleTypeKVCacheManager):
         own keeps a single pinned copy, and the others stay evictable. Only
         states at a block end are shared."""
         key = block.block_hash
-        if key is None:
+        num_tokens = block.block_hash_num_tokens
+        if key is None or num_tokens is None:
             return block
         shared = self.block_pool.cached_block_hash_to_block.get_one_block(key)
         if (
             shared is None
             or shared is block
-            or shared.block_hash_num_tokens != block.block_hash_num_tokens
+            or shared.block_hash_num_tokens != num_tokens
             # A state inside a block may be a running table block's partial
             # tail, which its next step overwrites after a CoW moves the hash
             # to a copy; only a state at a block end is never rewritten.
-            or block.block_hash_num_tokens % self.block_size != 0
+            or num_tokens % self.block_size != 0
             or self.block_pool.is_block_unmaterialized(shared)
         ):
             return block
