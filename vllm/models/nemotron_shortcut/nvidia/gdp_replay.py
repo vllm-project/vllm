@@ -947,7 +947,7 @@ class GdpReplayTrackers:
                 dtype=torch.int32,
                 device=self.base.device,
             )
-            moves[-1] = 0
+            moves[-1:].zero_()  # on the device: `moves[-1] = 0` syncs
         fixed = (len(self.layers), self.base.numel())
         _launch(
             _migrate_select_kernel,
