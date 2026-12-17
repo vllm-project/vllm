@@ -2520,7 +2520,10 @@ class MooncakeStoreWorker:
         )
 
     def unregister_kv_caches(self) -> None:
-        """Unregister device KV buffers after the engine has drained transfers."""
+        """Unregister device KV buffers after in-flight transfers drain."""
+        for thread in (self.kv_send_thread, *self.kv_recv_threads):
+            if thread is not None:
+                thread.request_queue.join()
         for addr in self._device_regions.keys() - self._released_regions:
             if self.store.unregister_buffer(addr) != 0:
                 raise RuntimeError(f"Mooncake unregister_buffer failed for {addr:#x}")

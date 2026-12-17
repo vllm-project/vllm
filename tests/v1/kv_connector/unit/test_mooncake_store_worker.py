@@ -6261,6 +6261,100 @@ def test_sleep_cycle_releases_and_restores_device_regions(kind: str):
 
 
 @pytest.mark.cpu_test
+def test_unregister_kv_caches_waits_for_inflight_send():
+    """Sleeping must not release a region while a store put still reads it."""
+    worker, _, _ = _registered_worker()
+    entered, release = threading.Event(), threading.Event()
+    store = MagicMock()
+    store.batch_is_exist.return_value = [0, 0]
+
+    def blocked_put(keys, *args):
+        entered.set()
+        assert release.wait(5)
+        return [256] * len(keys)
+
+    store.batch_put_from_multi_buffers.side_effect = blocked_put
+    send_thread = _make_store_sending_thread(store)
+    req = _make_store_req("inflight-send", [b"a0", b"a1"])
+    req.store_job_id = next(_TEST_SAVE_SEQ)
+    send_thread.add_request(req)
+    send_thread.start()
+    worker.kv_send_thread = send_thread
+    worker.kv_recv_threads = []
+
+    unregistered = threading.Event()
+    unregister = worker.store.unregister_buffer
+
+    def record_unregister(addr):
+        unregistered.set()
+        return unregister(addr)
+
+    worker.store.unregister_buffer = record_unregister
+    assert entered.wait(5)
+
+    started = threading.Event()
+
+    def unregister_kv_caches():
+        started.set()
+        worker.unregister_kv_caches()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(unregister_kv_caches)
+        assert started.wait(5)
+        assert not unregistered.wait(0.5)
+        release.set()
+        future.result(timeout=5)
+    assert unregistered.is_set()
+
+
+@pytest.mark.cpu_test
+def test_unregister_kv_caches_waits_for_inflight_load():
+    """Sleeping must not release a region while a store get still writes it."""
+    worker, _, _ = _registered_worker()
+    entered, release = threading.Event(), threading.Event()
+    store = MagicMock()
+
+    def blocked_get(keys, *args):
+        entered.set()
+        assert release.wait(5)
+        return [256] * len(keys)
+
+    store.batch_get_into_multi_buffers.side_effect = blocked_get
+    recv_thread = _make_store_recving_thread(store)
+    recv_thread.request_queue = queue.Queue()
+    recv_thread.request_queue.put(
+        _make_load_req("inflight-load", [b"a0", b"a1", b"a2"], token_len=48)
+    )
+    recv_thread.start()
+    worker.kv_send_thread = None
+    worker.kv_recv_threads = [recv_thread]
+
+    unregistered = threading.Event()
+    unregister = worker.store.unregister_buffer
+
+    def record_unregister(addr):
+        unregistered.set()
+        return unregister(addr)
+
+    worker.store.unregister_buffer = record_unregister
+    assert entered.wait(5)
+
+    started = threading.Event()
+
+    def unregister_kv_caches():
+        started.set()
+        worker.unregister_kv_caches()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(unregister_kv_caches)
+        assert started.wait(5)
+        assert not unregistered.wait(0.5)
+        release.set()
+        future.result(timeout=5)
+    assert unregistered.is_set()
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("op", ["unregister", "register"])
 def test_failed_store_call_raises_and_retry_converges(op: str):
     """A failed region keeps its state and is the only one a retry touches."""
