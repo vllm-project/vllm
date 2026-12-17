@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 
 @triton.jit
@@ -40,7 +40,7 @@ def greedy_argmax(logits: torch.Tensor) -> torch.Tensor:
     Ties resolve to the first index.
     """
     if (
-        not (logits.is_cuda or logits.is_xpu)
+        not (logits.is_cuda or logits.is_xpu or (logits.is_cpu and HAS_TRITON))
         or logits.dtype not in (torch.bfloat16, torch.float32)
         or logits.ndim != 2
         or logits.stride(1) != 1

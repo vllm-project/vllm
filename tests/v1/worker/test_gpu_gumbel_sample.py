@@ -20,8 +20,14 @@ import torch
 from vllm.platforms import current_platform
 
 pytest.importorskip("triton")
-if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
-    pytest.skip("CUDA required for Gumbel sampler tests", allow_module_level=True)
+if not (
+    current_platform.is_cuda_alike()
+    or current_platform.is_xpu()
+    or current_platform.is_cpu()
+):
+    pytest.skip(
+        "Triton device required for Gumbel sampler tests", allow_module_level=True
+    )
 
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
