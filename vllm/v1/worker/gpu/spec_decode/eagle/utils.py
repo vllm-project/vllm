@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig, replace
+from vllm.config.quantization import QuantSpec
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
@@ -43,7 +43,7 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
 def share_target_lm_head(
     draft_model: nn.Module,
     target_lm_head: nn.Module | None,
-    quantization: str | None,
+    quantization: QuantSpec | None,
     can_share: bool = True,
 ) -> nn.Module | None:
     """Install the target lm_head, or its quantized copy, on a drafter that

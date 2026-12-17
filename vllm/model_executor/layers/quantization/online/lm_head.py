@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Online lm_head quantization: weight-only methods for the model's own
-lm_head, selected by a `quantization_config.targets` pattern naming it, and
-private quantized copies of an already-loaded lm_head for speculative-decoding
-drafters (`draft_lm_head_quantization`)."""
+"""Online lm_head quantization: the lm_head-only methods on the mixed-precision
+linear kernel, and quantized copies of a loaded lm_head for speculative-decoding
+drafters."""
 
 from abc import abstractmethod
 from itertools import chain
 from math import lcm
-from typing import TYPE_CHECKING, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, ClassVar
 from weakref import WeakKeyDictionary
 
 import torch
 from torch.nn import Module, Parameter
 
+from vllm.config.quantization import QuantSpec
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MPLinearKernel,
@@ -22,7 +22,6 @@ from vllm.model_executor.kernels.linear import (
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import get_quantization_config
-from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -35,6 +34,7 @@ from vllm.model_executor.parameter import (
     BasevLLMParameter,
     ChannelQuantScaleParameter,
     GroupQuantScaleParameter,
+    ModelWeightParameter,
     PackedvLLMParameter,
 )
 from vllm.model_executor.utils import (
@@ -60,8 +60,9 @@ def _quantized_at_load(param: Parameter, loaded_weight: torch.Tensor) -> None:
 
 
 class OnlineLMHeadMethodBase(OnlineLinearBase):
-    """Weight-only lm_head quantized at load time and run on the platform's
-    mixed-precision linear kernel (`choose_mp_linear_kernel`).
+    """Base of the lm_head-only online methods. They run on the platform's
+    mixed-precision linear kernel (`choose_mp_linear_kernel`), so they quantize
+    weights only.
 
     A subclass sets the weight format and implements `quantize`. An untied
     head loads its fp16/bf16 weight like any online linear layer and replaces
@@ -257,15 +258,18 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
         return self.kernel.apply_weights(layer, x, bias)
 
 
-def lm_head_quant_method(quantization: Literal["fp8", "nvfp4"]) -> QuantizeMethodBase:
-    """The online method of a `quantization` lm_head, for a drafter that builds
-    its own head quantized (`ParallelLMHead(..., quant_method=...)`) instead of
-    sharing the target's."""
+def lm_head_quant_config(quantization: QuantSpec) -> "OnlineQuantizationConfig":
+    """The quantization config of a drafter lm_head built outside the model's
+    own config: a copy of the target lm_head, or a head the drafter builds."""
+    # Local import: `online.base` imports this module.
     from vllm.model_executor.layers.quantization.online.base import (
         OnlineQuantizationConfig,
     )
 
-    return OnlineQuantizationConfig.get_draft_lm_head_quantization_method(quantization)
+    config_cls = get_quantization_config("online")
+    if issubclass(config_cls, OnlineQuantizationConfig):
+        return config_cls.for_draft_lm_head(quantization)
+    return OnlineQuantizationConfig.for_draft_lm_head(quantization)
 
 
 def lm_head_padding_size(tp_size: int) -> int:
@@ -274,11 +278,7 @@ def lm_head_padding_size(tp_size: int) -> int:
     return lcm(DEFAULT_VOCAB_PADDING_SIZE, 16 * tp_size)
 
 
-def _quantize_copy(
-    lm_head: ParallelLMHead,
-    quantization: str,
-    quant_config: type["OnlineQuantizationConfig"],
-) -> ParallelLMHead:
+def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> ParallelLMHead:
     if (
         not isinstance(
             lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
@@ -302,12 +302,15 @@ def _quantize_copy(
             padding_size=lm_head.padding_size,
             prefix=lm_head.prefix,
             disable_tp=lm_head.disable_tp,
-            quant_method=quant_config.get_draft_lm_head_quantization_method(
-                quantization
-            ),
+            quant_config=lm_head_quant_config(quantization),
         )
-    # Never loaded: a new param sharing the source storage, never a copy of it.
-    head.weight = torch.nn.Parameter(lm_head.weight.data, requires_grad=False)
+    # Never loaded: the weight reads the source storage, never a copy of it.
+    head.weight = ModelWeightParameter(
+        data=lm_head.weight.data,
+        input_dim=1,
+        output_dim=0,
+        weight_loader=_quantized_at_load,
+    )
     head.quant_method.process_weights_after_loading(head)
     # The copy is never loaded. The online loader wrapper captures the layer,
     # so keeping it would leave each copy to the cycle collector.
@@ -317,39 +320,33 @@ def _quantize_copy(
     return head
 
 
-# Keep the method selection with the source so refresh uses the same config.
-# Weak keys avoid making the copy own the source as a submodule.
-_SOURCES: WeakKeyDictionary[
-    Module, tuple[ParallelLMHead, str, type["OnlineQuantizationConfig"]]
-] = WeakKeyDictionary()
+# Each quantized copy maps to the head it is derived from. Weak keys, and no
+# module attribute, so the copy never owns the source as a submodule.
+_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, QuantSpec]] = (
+    WeakKeyDictionary()
+)
 
 
 def quantized_lm_head_copy(
-    lm_head: ParallelLMHead, quantization: str
+    lm_head: ParallelLMHead, quantization: QuantSpec
 ) -> ParallelLMHead:
     """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
 
-    "fp8" uses per-row weight and per-token activation scales on the platform's
-    FP8 linear kernel. On CUDA devices without FP8 GEMMs, it keeps FP8 weights
-    and uses unquantized activations (W8A16). "nvfp4" is weight-only on the
-    platform's W4A16 kernel. The registered online quantization config
-    supplies the formats. `lm_head` is left
-    unchanged and no bf16 copy of its weight is made. The copy is derived state:
-    `refresh_quantized_lm_heads` re-derives it after `lm_head` changes.
+    `lm_head` is left unchanged and no bf16 copy of its weight is made. The copy
+    is derived state: `refresh_quantized_lm_heads` re-derives it after `lm_head`
+    changes.
     """
-    quant_config = cast(
-        "type[OnlineQuantizationConfig]", get_quantization_config("online")
-    )
-    head = _quantize_copy(lm_head, quantization, quant_config)
+    head = _quantize_copy(lm_head, quantization)
     # Keep it out of layerwise reload, which would re-run
     # process_weights_after_loading on the already-quantized weight.
     get_layerwise_info(head).reset()
-    _SOURCES[head] = (lm_head, quantization, quant_config)
+    _SOURCES[head] = (lm_head, quantization)
     logger.info(
-        "Quantized a %s copy of the lm_head (%d x %d per rank).",
-        quantization,
+        "Quantized a copy of the lm_head (%d x %d per rank) to %s with %s.",
         head.output_size_per_partition,
         head.input_size_per_partition,
+        quantization,
+        type(head.quant_method).__name__,
     )
     return head
 

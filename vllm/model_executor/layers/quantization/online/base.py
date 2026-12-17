@@ -4,7 +4,7 @@
 from collections.abc import Callable, Mapping
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, ClassVar
+from typing import Any
 
 import torch
 
@@ -106,6 +106,7 @@ class OnlineQuantizationSource(StrEnum):
 
     linear = "linear"  # LinearBase
     moe = "moe"  # RoutedExperts
+    lm_head = "lm_head"  # ParallelLMHead
     targets = "targets"
 
 
@@ -224,60 +225,17 @@ class OnlineQuantizationConfig(QuantizationConfig):
     """Model-level config for online quantization (quantize fp16/bf16 weights
     during model loading, without requiring a pre-quantized checkpoint)."""
 
-    _LM_HEAD_METHODS: ClassVar[dict[str, str | None]] = {
-        "fp8": (
-            "vllm.model_executor.layers.quantization.online.fp8"
-            ".Fp8PtpcOnlineLinearMethod"
-        ),
-        "nvfp4": (
-            "vllm.model_executor.layers.quantization.online.nvfp4"
-            ".Nvfp4WeightOnlyOnlineLinearMethod"
-        ),
-    }
-
-    @classmethod
-    def get_draft_lm_head_quantization_method(
-        cls, quantization: str
-    ) -> QuantizeMethodBase:
-        """Create the online method for a drafter's copy of a shared LM head.
-
-        A subclass may replace the format table. None disables a format, and
-        an empty table inherits the defaults.
-        """
-        from vllm.platforms import current_platform
-        from vllm.utils.import_utils import resolve_obj_by_qualname
-
-        methods = cls._LM_HEAD_METHODS or OnlineQuantizationConfig._LM_HEAD_METHODS
-        method_qualname = methods.get(quantization)
-        if method_qualname is None:
-            available = sorted(
-                name for name, method in methods.items() if method is not None
-            )
-            formats = f"{available}" if available else "none"
-            raise ValueError(
-                f"Unsupported draft_lm_head_quantization {quantization!r}; "
-                f"supported formats on this platform: {formats}"
-            )
-        method = resolve_obj_by_qualname(method_qualname)
-        if (
-            quantization == "fp8"
-            and method is Fp8PtpcOnlineLinearMethod
-            and current_platform.is_cuda()
-            and not current_platform.supports_fp8()
-        ):
-            return Fp8PtpcOnlineLinearMethod(activation_quant_key=None)
-        return method()
-
     def __init__(
         self,
         args: QuantizationConfigArgs,
     ) -> None:
         super().__init__()
-        if args.linear is None and args.moe is None and args.targets is None:
+        if args.targets is None and all(
+            spec is None for spec in (args.linear, args.moe, args.lm_head)
+        ):
             raise ValueError(
                 "OnlineQuantizationConfig requires at least one of "
-                "quantization_config.linear, quantization_config.moe, or "
-                "quantization_config.targets to be set."
+                "quantization_config.linear, moe, lm_head or targets to be set."
             )
         self.args = args
         self.ignored_layers: list[str] = args.ignore
@@ -287,6 +245,22 @@ class OnlineQuantizationConfig(QuantizationConfig):
         # weights, e.g. under an activation-only target.
         self.matched_target_patterns: set[str] = set()
         self.online_quantization_time = 0.0
+
+    @classmethod
+    def for_draft_lm_head(cls, spec: QuantSpec) -> "OnlineQuantizationConfig":
+        """Build a fresh config for a draft head, independent of the verifier."""
+        from vllm.platforms import current_platform
+
+        if (
+            spec.weight == kFp8StaticChannelSym
+            and "activation" not in spec.fields_set
+            and current_platform.is_cuda()
+            and not current_platform.supports_fp8()
+        ):
+            spec = QuantSpec(
+                weight=spec.weight, activation=None, hadamard_size=spec.hadamard_size
+            )
+        return cls(QuantizationConfigArgs(lm_head=spec))
 
     @property
     def unmatched_target_patterns(self) -> list[str]:
@@ -386,8 +360,8 @@ class OnlineQuantizationConfig(QuantizationConfig):
             layer_cls, ParallelLMHead
         ):
             raise ValueError(
-                f"weight={spec.weight} quantizes only the lm_head: select it "
-                "with a quantization_config.targets pattern naming the "
+                f"weight={spec.weight} quantizes only the lm_head: set it in "
+                "quantization_config.lm_head or a targets pattern naming the "
                 f"lm_head, not for {layer_cls.__name__} layers."
             )
         # TODO: InputHadamardLinearMethod is format-agnostic; allow the
@@ -428,7 +402,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 return None
             source, quant_key_str, target_pattern, quant_spec, table = resolved_pattern
         else:
-            if issubclass(layer_cls, LinearBase):
+            if issubclass(layer_cls, ParallelLMHead):
+                source = OnlineQuantizationSource.lm_head
+                quant_spec = self.args.lm_head
+                table = _ONLINE_LINEAR_METHODS
+            elif issubclass(layer_cls, LinearBase):
                 source = OnlineQuantizationSource.linear
                 quant_spec = self.args.linear
                 table = _ONLINE_LINEAR_METHODS
@@ -461,9 +439,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
             # 128-aligned shards, neither validated on a padded, sharded vocab.
             raise NotImplementedError(
                 f"{prefix}: {quant_method_cls.__name__} does not support the "
-                "lm_head, use `fp8_per_channel` (or `fp8_per_channel_static` "
-                "with `activation: null`), `int4_per_group_32_asym`, "
-                "`int8_per_channel_static` or `int8_per_group_32`."
+                "lm_head (not validated on its padded, sharded vocab), use "
+                "`fp8_per_channel` (or `fp8_per_channel_static` "
+                "with `activation: null`), `nvfp4_weight_only`, "
+                "`int4_per_group_32_asym`, `int8_per_channel_static` or "
+                "`int8_per_group_32`."
             )
         explicit = "activation" in quant_spec.fields_set
         quant_spec = QuantSpec(
@@ -574,7 +554,9 @@ class OnlineQuantizationConfig(QuantizationConfig):
             spec = matched[3] if matched is not None else None
         elif issubclass(layer_cls, RoutedExperts):
             spec = self.args.moe
-        elif issubclass(layer_cls, (LinearBase, ParallelLMHead)):
+        elif issubclass(layer_cls, ParallelLMHead):
+            spec = self.args.lm_head
+        elif issubclass(layer_cls, LinearBase):
             spec = self.args.linear
         else:
             return None
@@ -583,7 +565,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> "QuantizeMethodBase | None":
-        # `targets` takes precedence over `moe` and `linear` and is exclusive.
+        # `targets` is exclusive with `linear`, `moe` and `lm_head`.
         resolved = self.resolve_quant_method_cls(type(layer), prefix)
         if resolved is not None:
             source, quant_key_str, target_pattern, quant_spec, quant_method_cls = (
