@@ -31,10 +31,14 @@ pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda_alike(),
     reason="Kimi-K3 fused MLA ops require CUDA or ROCm",
 )
-# The fused fp8_ds_mla insert does not match concat_and_cache_mla on ROCm, where
+# The ROCm fp8 quant_utils.cuh has no scaled_vec_conversion<uint8_t, ...> for
+# c10::BFloat16 or c10::Half, so the fused fp8_ds_mla insert's scaled_convert
+# falls back to a plain integer cast there. ROCm serving never takes this path:
 # MLA drafts get a plain fp8 cache (`configure_dense_draft`).
 _DS_MLA_CUDA_ONLY = pytest.mark.skipif(
-    current_platform.is_rocm(), reason="fused fp8_ds_mla insert is CUDA-only"
+    current_platform.is_rocm(),
+    reason="fused fp8_ds_mla insert needs fp8 scaled_convert for c10::BFloat16 "
+    "and c10::Half, which ROCm quant_utils.cuh lacks",
 )
 _DS_MLA = pytest.param("fp8_ds_mla", marks=_DS_MLA_CUDA_ONLY)
 
@@ -166,7 +170,9 @@ def test_prefill_concat_ignores_negative_slots_for_cache(cache_format: str) -> N
     _assert_cache_matches_reference(mixed_cache, reference_cache, initial_cache)
 
 
-def test_fp8_prefill_outputs_ignore_negative_slots_for_cache() -> None:
+# Serving allocates a plain fp8 cache as uint8 and the wrappers view it as fp8.
+@pytest.mark.parametrize("uint8_view", [False, True])
+def test_fp8_prefill_outputs_ignore_negative_slots_for_cache(uint8_view: bool) -> None:
     inputs = _inputs()
     slots = _slot_mapping()
     initial_cache = _make_cache("fp8")
@@ -180,7 +186,7 @@ def test_fp8_prefill_outputs_ignore_negative_slots_for_cache() -> None:
         inputs["k_pe"],
         inputs["kv_c"],
         inputs["v"],
-        mixed_cache,
+        mixed_cache.view(torch.uint8) if uint8_view else mixed_cache,
         slots,
         scale_inv,
         scale_inv,
@@ -198,8 +204,18 @@ def test_fp8_prefill_outputs_ignore_negative_slots_for_cache() -> None:
     _assert_cache_matches_reference(mixed_cache, reference_cache, initial_cache)
 
 
-@pytest.mark.parametrize("cache_format", ["bf16", "fp8", _DS_MLA])
-def test_decode_concat_ignores_negative_slots_for_cache(cache_format: str) -> None:
+@pytest.mark.parametrize(
+    ("cache_format", "uint8_view"),
+    [
+        ("bf16", False),
+        ("fp8", False),
+        ("fp8", True),
+        pytest.param("fp8_ds_mla", False, marks=_DS_MLA_CUDA_ONLY),
+    ],
+)
+def test_decode_concat_ignores_negative_slots_for_cache(
+    cache_format: str, uint8_view: bool
+) -> None:
     inputs = _inputs()
     slots = _slot_mapping()
     initial_cache = _make_cache(cache_format)
@@ -212,7 +228,7 @@ def test_decode_concat_ignores_negative_slots_for_cache(cache_format: str) -> No
         inputs["q_pe"],
         inputs["kv_c"],
         inputs["k_pe"],
-        mixed_cache,
+        mixed_cache.view(torch.uint8) if uint8_view else mixed_cache,
         slots,
         ds_mla=cache_format == "fp8_ds_mla",
         q_scale_inv=scale_inv if cache_format == "fp8" else None,
