@@ -101,14 +101,12 @@ void all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
                           out.numel());
       break;
     }
-#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
     case torch::headeronly::ScalarType::BFloat16: {
       fa->allreduce<nv_bfloat16>(
           stream, reinterpret_cast<nv_bfloat16*>(reg_buffer),
           reinterpret_cast<nv_bfloat16*>(out.mutable_data_ptr()), out.numel());
       break;
     }
-#endif
     default:
       throw std::runtime_error(
           "custom allreduce only supports float32, float16 and bfloat16");
