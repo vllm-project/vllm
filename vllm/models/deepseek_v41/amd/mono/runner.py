@@ -28,18 +28,21 @@ from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 from .attention.front import FRONT_POINTS
 from .attention.plan import HEAD_DIM, HIDDEN, KEYS, PLAIN_ROW, Q_RANK, WINDOW, Dims
 from .common.arch import GFX942
+from .common.numa import numa_k
 from .common.plan import BLOCKS
 from .layer import (
+    DUAL_EXTRA,
     EPOCH_WORDS,
     K2_POINTS,
     MAX_TOKENS,
+    ZONE_ALIGN,
     MonoBuild,
     _layout,
     build_mono_ffn,
     build_mono_k1,
     build_mono_k2,
     build_mono_k2k1,
-    peer_half_bytes,
+    peer_alloc_bytes,
     scratch_bytes,
 )
 from .stages.dims import Dims as MoeDims
@@ -88,6 +91,19 @@ def _check_tensors(owner, tag: str, want: dict) -> None:
         assert tuple(t.shape) == shape and t.dtype == dtype and t.is_contiguous(), (
             f"{tag} {name}: {tuple(t.shape)} {t.dtype}, want {shape} {dtype}"
         )
+
+
+def _calibrate_numa(buf: torch.Tensor, n: int) -> None:
+    """Writes into the word past the scratch layout (byte `n`) which copy parity
+    of the dual zone (the 2 MiB page past it) is homed on I/O die 0: 0 = even
+    8 KiB runs, 1 = odd (`layer.DUAL`, `common.ext_1`). Speed only: a wrong or
+    failed probe (-> 0) leaves every value unchanged."""
+    try:
+        zone = (buf.data_ptr() + n + 64 + ZONE_ALIGN - 1) & ~(ZONE_ALIGN - 1)
+        k = numa_k(buf, zone - buf.data_ptr())
+    except Exception:  # noqa: BLE001
+        k = 0
+    buf[n : n + 4].view(torch.int32).fill_(k)
 
 
 @dataclass(slots=True)
@@ -299,7 +315,7 @@ class DSV41MonoLayer:
         if self.merge_widths:
             self._k1_sets.append(self._k1_set(dev))
             self._out_sets = [self._new_outs(MAX_TOKENS, dev) for _ in range(2)]
-        self.peer = PeerBuffer(2 * peer_half_bytes(tp), group, rank, tp, dev)
+        self.peer = PeerBuffer(peer_alloc_bytes(tp), group, rank, tp, dev)
         self.peer.bytes.zero_()
         self._qk_scale = (
             torch.tensor([HEAD_DIM**-0.5 * _LOG2E], dtype=torch.float32)
@@ -388,13 +404,11 @@ class DSV41MonoLayer:
                     f"DSv4.1 mono decode: step width {tokens} first reached inside "
                     "a CUDA graph capture"
                 )
-            buf = torch.zeros(
-                scratch_bytes(
-                    tokens, self.tp, self.experts, self.topk, ug, tuned, front
-                ),
-                dtype=torch.uint8,
-                device=self.device,
+            n = scratch_bytes(
+                tokens, self.tp, self.experts, self.topk, ug, tuned, front
             )
+            buf = torch.zeros(n + DUAL_EXTRA, dtype=torch.uint8, device=self.device)
+            _calibrate_numa(buf, n)
             self._scratch[key] = buf
         return buf
 
