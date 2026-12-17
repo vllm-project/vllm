@@ -76,9 +76,10 @@ pub async fn generate(
     }
     media.raw = body.content_parts.take().unwrap_or_default();
     let has_content_parts = !media.raw.is_empty();
+    let mm_cache = state.chat.mm_cache_pins();
     let mm_features = state
         .chat
-        .prepare_media(media, &mut body.token_ids)
+        .prepare_media(media, &mut body.token_ids, mm_cache.as_ref())
         .instrument(vllm_chat::mm_request_span(&request_context.request_id))
         .await
         .map_err(|e| {
@@ -132,6 +133,7 @@ pub async fn generate(
     .instrument(request_span.clone())
     .await
     .map_err(|error| text_request_error("failed to submit raw generate request", error))?;
+    drop(mm_cache);
 
     if stream {
         let chunk_streams = text_streams
@@ -713,11 +715,8 @@ mod tests {
         DecodedPositionLogprobs {
             entries: entries
                 .iter()
-                .map(|&(token_id, logprob, rank)| DecodedTokenLogprob {
-                    token_id,
-                    token: String::new(),
-                    logprob,
-                    rank,
+                .map(|&(token_id, logprob, rank)| {
+                    DecodedTokenLogprob::from_text(token_id, "", logprob, rank)
                 })
                 .collect(),
         }
@@ -794,11 +793,8 @@ mod tests {
     /// `bytes`.
     #[test]
     fn text_logprobs_keep_candidates_and_drop_bytes_for_placeholders() {
-        let entry = |token_id: u32, token: &str, logprob: f32| DecodedTokenLogprob {
-            token_id,
-            token: token.to_string(),
-            logprob,
-            rank: 1,
+        let entry = |token_id: u32, token: &str, logprob: f32| {
+            DecodedTokenLogprob::from_text(token_id, token, logprob, 1)
         };
         let logprobs = DecodedLogprobs {
             positions: vec![DecodedPositionLogprobs {
