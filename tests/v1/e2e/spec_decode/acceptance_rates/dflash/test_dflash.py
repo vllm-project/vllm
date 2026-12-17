@@ -186,8 +186,5 @@ def test_dflash_correctness(
         metrics=metrics,
         expected_acceptance_rate=None,
         expected_acceptance_len=config.expected_acceptance_len,
-        context=(
-            f"DFlash target={config.model}, "
-            f"draft={config.draft_model}"
-        ),
+        context=f"DFlash target={config.model}, draft={config.draft_model}",
     )

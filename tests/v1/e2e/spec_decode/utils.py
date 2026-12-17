@@ -103,7 +103,7 @@ def evaluate_llm_for_gsm8k(
     on GSM8K with greedy decoding, so we check that it's above a sanity threshold of 70%
     to verify that the model is correct.
 
-    Extra keyword arguments are forwarded to ``evaluate_gsm8k_offline`` for
+    Extra keyword arguments are forwarded to `evaluate_gsm8k_offline` for
     suites that need non-default sampling or prompting.
     """
     if expected_accuracy_threshold <= 0.0:
