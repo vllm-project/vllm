@@ -402,8 +402,8 @@ __global__ void Marlin(
       reinterpret_cast<int*>(sh_block_sorted_ids_int4);
   int32_t* sh_rd_block_sorted_ids =
       reinterpret_cast<int*>(sh_rd_block_sorted_ids_int4);
-  c_scalar_t2* sh_block_topk_weights =
-      reinterpret_cast<c_scalar_t2*>(sh_block_topk_weights_int4);
+  float* sh_block_topk_weights =
+      reinterpret_cast<float*>(sh_block_topk_weights_int4);
 
   int32_t block_num_valid_tokens = 0;
   int32_t locks_off = 0;
@@ -475,13 +475,7 @@ __global__ void Marlin(
 
       if (mul_topk_weights) {
         idx = idx < prob_m_top_k ? idx : 0;
-        float topk_weight_tmp = topk_weights_ptr[idx];
-        if constexpr (b_type == vllm::kFE2M1f && s_type == vllm::kFE4M3fn) {
-          topk_weight_tmp *= global_scale_f32;
-        }
-        c_scalar_t2 topk_weight_val =
-            Cdtype::num2num2(Cdtype::float2num(topk_weight_tmp));
-        sh_block_topk_weights[threadIdx.x] = topk_weight_val;
+        sh_block_topk_weights[threadIdx.x] = topk_weights_ptr[idx];
       }
     }
 
@@ -1390,38 +1384,53 @@ __global__ void Marlin(
                   (threadIdx.x % (2 * thread_n_blocks));
 
     // We first reorder in shared memory to guarantee the most efficient final
-    // global write patterns
-    auto write = [&](int idx, float c0, float c1, FragS& s, FragS& b_bias) {
+    // global write patterns. Scaling, router weighting and bias are applied
+    // in FP32 before the output cast so large intermediates that become
+    // finite after scaling cannot overflow the output dtype.
+    auto write = [&](int idx, float c0, float c1, FragS& s, FragS& b_bias,
+                     int row0, int row1) {
       if constexpr (b_type == vllm::kFE2M1f && s_type == vllm::kFE4M3fn) {
-        if (!mul_topk_weights) {
-          c0 *= global_scale_f32;
-          c1 *= global_scale_f32;
-        }
+        c0 *= global_scale_f32;
+        c1 *= global_scale_f32;
       }
-
-      c_scalar_t2 res =
-          Cdtype::nums2num2(Cdtype::float2num(c0), Cdtype::float2num(c1));
-
       // For per-column quantization we finally apply the scale here (only for
       // 4-bit)
       if constexpr (group_blocks == -1 && b_type.size_bits() == 4 &&
                     (has_zp && dequant_skip_flop || !has_zp)) {
-        c_scalar_t2 tmp_scale = s[0];
         if constexpr (m_block_size_8) {
-          tmp_scale = Cdtype::num2num2(
-              reinterpret_cast<scalar_t*>(&s[0])[(threadIdx.x % 8) / 4]);
+          float scale = Cdtype::num2float(
+              reinterpret_cast<c_scalar_t*>(&s[0])[(threadIdx.x % 8) / 4]);
+          c0 *= scale;
+          c1 *= scale;
+        } else {
+          float2 scale = Cdtype::num22float2(s[0]);
+          c0 *= scale.x;
+          c1 *= scale.y;
         }
-        res = __hmul2(res, tmp_scale);
       }
 
       if (has_bias && last) {
-        c_scalar_t2 tmp_bias = b_bias[0];
         if constexpr (m_block_size_8) {
-          tmp_bias = Cdtype::num2num2(
-              reinterpret_cast<scalar_t*>(&b_bias[0])[(threadIdx.x % 8) / 4]);
+          float bias = Cdtype::num2float(
+              reinterpret_cast<c_scalar_t*>(&b_bias[0])[(threadIdx.x % 8) / 4]);
+          c0 += bias;
+          c1 += bias;
+        } else {
+          float2 bias = Cdtype::num22float2(b_bias[0]);
+          c0 += bias.x;
+          c1 += bias.y;
         }
-        res = __hadd2(res, tmp_bias);
       }
+
+      // Router weights are applied in FP32; on the second GEMM this matches
+      // the post-GEMM2 top-k reduction order.
+      if (mul_topk_weights) {
+        c0 *= sh_block_topk_weights[row0];
+        c1 *= sh_block_topk_weights[row1];
+      }
+
+      c_scalar_t2 res =
+          Cdtype::nums2num2(Cdtype::float2num(c0), Cdtype::float2num(c1));
 
       if constexpr (m_block_size_8) {
         ((c_scalar_t*)sh_red)[idx] = res.x;
@@ -1438,26 +1447,28 @@ __global__ void Marlin(
         for (int j = 0; j < 4; j++) {
           if constexpr (m_block_size_8) {
             int wr = c_sh_wr + 16 * j;
+            int row = ((threadIdx.x % 32) % 4) * 2;
             write(wr, frag_c[i][j][0][0], frag_c[i][j][0][1],
                   frag_s[j / 2][2 * (j % 2) + 0],
-                  frag_bias[j / 2][2 * (j % 2) + 0]);
+                  frag_bias[j / 2][2 * (j % 2) + 0], row, row + 1);
             write(wr + 8, frag_c[i][j][0][2], frag_c[i][j][0][3],
                   frag_s[j / 2][2 * (j % 2) + 1],
-                  frag_bias[j / 2][2 * (j % 2) + 1]);
+                  frag_bias[j / 2][2 * (j % 2) + 1], row, row + 1);
           } else {
             int wr = c_sh_wr + 8 * j;
+            int row = i * 16 + (threadIdx.x % 32) / 4;
             write(wr + (4 * c_sh_stride) * 0 + 0, frag_c[i][j][0][0],
                   frag_c[i][j][0][1], frag_s[j / 2][2 * (j % 2) + 0],
-                  frag_bias[j / 2][2 * (j % 2) + 0]);
+                  frag_bias[j / 2][2 * (j % 2) + 0], row, row);
             write(wr + (4 * c_sh_stride) * 8 + 0, frag_c[i][j][0][2],
                   frag_c[i][j][0][3], frag_s[j / 2][2 * (j % 2) + 0],
-                  frag_bias[j / 2][2 * (j % 2) + 0]);
+                  frag_bias[j / 2][2 * (j % 2) + 0], row + 8, row + 8);
             write(wr + (4 * c_sh_stride) * 0 + 4, frag_c[i][j][1][0],
                   frag_c[i][j][1][1], frag_s[j / 2][2 * (j % 2) + 1],
-                  frag_bias[j / 2][2 * (j % 2) + 1]);
+                  frag_bias[j / 2][2 * (j % 2) + 1], row, row);
             write(wr + (4 * c_sh_stride) * 8 + 4, frag_c[i][j][1][2],
                   frag_c[i][j][1][3], frag_s[j / 2][2 * (j % 2) + 1],
-                  frag_bias[j / 2][2 * (j % 2) + 1]);
+                  frag_bias[j / 2][2 * (j % 2) + 1], row + 8, row + 8);
           }
         }
         c_sh_wr += 16 * (4 * c_sh_stride);
@@ -1473,26 +1484,13 @@ __global__ void Marlin(
       if (row < block_num_valid_tokens) {
         int64_t sorted_row = sh_block_sorted_ids[row];
         int64_t true_idx = sorted_row * c_gl_stride + c_gl_wr % c_gl_stride;
-        c_scalar_t2 topk_weight_score;
-        if (mul_topk_weights) topk_weight_score = sh_block_topk_weights[row];
-        if (use_atomic_add && slice_count > 1 || mul_topk_weights) {
+        if (use_atomic_add && slice_count > 1) {
           c_scalar_t2* C_half2 = reinterpret_cast<c_scalar_t2*>(&C[true_idx]);
           c_scalar_t2* sh_red_half2 =
               reinterpret_cast<c_scalar_t2*>(&sh_red[c_sh_rd]);
-          if (mul_topk_weights) {
   #pragma unroll
-            for (int a = 0; a < 4; a++) {
-              sh_red_half2[a] = __hmul2(sh_red_half2[a], topk_weight_score);
-            }
-          }
-
-          if (use_atomic_add && slice_count > 1) {
-  #pragma unroll
-            for (int a = 0; a < 4; a++) {
-              atomicAdd(&C_half2[a], sh_red_half2[a]);
-            }
-          } else {
-            C[true_idx] = *reinterpret_cast<int4*>(sh_red_half2);
+          for (int a = 0; a < 4; a++) {
+            atomicAdd(&C_half2[a], sh_red_half2[a]);
           }
         } else {
           C[true_idx] = sh_red[c_sh_rd];
