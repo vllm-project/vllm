@@ -10,6 +10,7 @@ steps:
   - zen-cpu-image-build
   allow_dependency_failure: true
   soft_fail: true
+  optional: true
   device: zen5
   no_plugin: true
   source_file_dependencies:
@@ -24,6 +25,7 @@ steps:
   - requirements/build/cpu.txt
   - requirements/test/cpu.txt
   - cmake/cpu_extension.cmake
+  - vllm/_cpu_ops.py
   - vllm/model_executor/layers/utils.py
   - vllm/model_executor/kernels/linear/zentorch_utils.py
   - vllm/model_executor/kernels/linear/scaled_mm/zentorch.py
@@ -40,19 +42,17 @@ steps:
   - vllm/v1/attention/backends/mla/prefill/zen_cpu_sdpa.py
   - vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py
   - tests/kernels/quantization/test_zen_da8w4.py
+  - vllm/model_executor/kernels/linear/mxfp4/zentorch.py
+  - tests/kernels/quantization/test_zen_mxfp4.py
   commands:
     - |
-      # The zen5 agent env does not provide REGISTRY/REPO, so pass the public-ECR
-      # coordinates the zen-cpu-image-build step pushed to (anonymous pull). Keep
-      # the repo mapping in sync with ci_config.yaml (main vs premerge).
-      export REGISTRY="public.ecr.aws/q9t5s3a7"
-      if [[ "$$BUILDKITE_BRANCH" == "main" ]]; then
-        export REPO="vllm-ci-postmerge-repo"
-      else
-        export REPO="vllm-ci-test-repo"
-      fi
-      bash .buildkite/scripts/hardware_ci/run-zen-cpu-test.sh 20m "
-      pytest -x -v -s tests/model_executor/test_cpu_unquantized_gemm_dispatch.py"
+      # The pipeline generator substitutes the registry and repo below; the zen5
+      # agent environment has neither. Only this step has a real zentorch, so
+      # the MXFP4 tests run against the E2M1 kernel here and a mock elsewhere.
+      REGISTRY=$REGISTRY REPO=$REPO bash .buildkite/scripts/hardware_ci/run-zen-cpu-test.sh 20m "
+      pytest -x -v -s tests/model_executor/test_cpu_unquantized_gemm_dispatch.py
+      pytest -x -v -s tests/kernels/quantization/test_zen_mxfp4.py
+      pytest -x -v -s tests/kernels/moe/test_zen_cpu_fused_moe.py -k mxfp4"
 
 - label: Zen-CPU-Platform-Detection Tests
   key: zen-cpu-platform-detection-tests
@@ -62,6 +62,7 @@ steps:
   - zen-cpu-image-build
   allow_dependency_failure: true
   soft_fail: true
+  optional: true
   device: zen5
   no_plugin: true
   source_file_dependencies:
@@ -76,6 +77,7 @@ steps:
   - requirements/build/cpu.txt
   - requirements/test/cpu.txt
   - cmake/cpu_extension.cmake
+  - vllm/_cpu_ops.py
   - vllm/model_executor/layers/utils.py
   - vllm/model_executor/kernels/linear/zentorch_utils.py
   - vllm/model_executor/kernels/linear/scaled_mm/zentorch.py
@@ -94,14 +96,7 @@ steps:
   - tests/kernels/quantization/test_zen_da8w4.py
   commands:
     - |
-      # The zen5 agent env does not provide REGISTRY/REPO, so pass the public-ECR
-      # coordinates the zen-cpu-image-build step pushed to (anonymous pull). Keep
-      # the repo mapping in sync with ci_config.yaml (main vs premerge).
-      export REGISTRY="public.ecr.aws/q9t5s3a7"
-      if [[ "$$BUILDKITE_BRANCH" == "main" ]]; then
-        export REPO="vllm-ci-postmerge-repo"
-      else
-        export REPO="vllm-ci-test-repo"
-      fi
-      bash .buildkite/scripts/hardware_ci/run-zen-cpu-test.sh 20m "
+      # The pipeline generator substitutes the registry and repo below; the zen5
+      # agent environment has neither.
+      REGISTRY=$REGISTRY REPO=$REPO bash .buildkite/scripts/hardware_ci/run-zen-cpu-test.sh 20m "
       pytest -x -v -s tests/test_zen_cpu_platform_detection.py"

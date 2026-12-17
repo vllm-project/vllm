@@ -26,7 +26,7 @@ from transformers.models.llava_next.modeling_llava_next import (
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed.parallel_state import get_pp_group
-from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -58,9 +58,6 @@ from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.sequence import IntermediateTensors
 
 from .blip2 import Blip2QFormerModel
-
-logger = init_logger(__name__)
-
 
 # ---------------------------------------------------------------------------
 # Downsampler modules (translated from HF downsampling.py)
@@ -283,10 +280,12 @@ class Granite4VisionLLMModel(GraniteModel):
 
         if not get_pp_group().is_last_rank:
             # Forward hidden_states and any deepstack features for later ranks.
+            # Copy the features: on the first rank they are views of buffers the
+            # outer model zeroes right after this forward, before the PP send.
             it = {"hidden_states": hidden_states}
             if deepstack_input_embeds is not None:
                 remaining = {
-                    k: v
+                    k: v.clone()
                     for k, v in deepstack_input_embeds.tensors.items()
                     if int(k.split("_")[1]) >= self.end_layer
                 }
@@ -331,9 +330,12 @@ class Granite4VisionLLMForCausalLM(GraniteForCausalLM):
         self, batch_size: int, dtype: torch.dtype, device: torch.device
     ) -> IntermediateTensors:
         tensors = super().make_empty_intermediate_tensors(batch_size, dtype, device)
-        # Include deepstack buffers so non-first PP ranks receive them.
+        # Include the deepstack buffers this PP rank receives: the previous rank
+        # forwards only the features of layers from this rank's first layer on.
         # _ds_layer_indices is set directly on this instance by the outer model.
         for llm_layer in getattr(self, "_ds_layer_indices", []):
+            if llm_layer < self.model.start_layer:
+                continue
             tensors.tensors[f"ds_{llm_layer}"] = torch.zeros(
                 (batch_size, self.config.hidden_size), dtype=dtype, device=device
             )
@@ -437,6 +439,8 @@ class Granite4VisionForConditionalGeneration(
     Both modes expect a LM-only adapter (no modules_to_save).
     """
 
+    supports_mm_device_do_normalize = True
+
     # LoRA class attributes (matches GraniteForCausalLM)
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -482,6 +486,9 @@ class Granite4VisionForConditionalGeneration(
 
         # ----- Vision tower + projectors (marked as tower) -----
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             # Do NOT use init_vision_tower_for_llava here — it truncates the
             # encoder to vision_feature_layer depth. Deepstack needs ALL hidden
             # states (deepstack_layer_map uses negative indices into the full
@@ -585,7 +592,7 @@ class Granite4VisionForConditionalGeneration(
         vt = self.vision_tower
         vm = vt.vision_model if hasattr(vt, "vision_model") else vt
 
-        hidden_states = vm.embeddings(pixel_values)
+        hidden_states = vm.embeddings(self.input_norm(pixel_values, vt.dtype))
         all_hidden_states = vm.encoder(
             inputs_embeds=hidden_states,
             return_all_hidden_states=True,

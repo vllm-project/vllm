@@ -22,12 +22,14 @@ from vllm.models.deepseek_v4.nvidia.ops.o_proj import (
     rope_quant_unsupported_reason,
 )
 from vllm.models.deepseek_v4.sparse_mla import (
+    _C128A_TOPK_ALIGNMENT,
     DeepseekV4FlashMLAMetadata,
     DeepseekV4SparseMLABackend,
     DeepseekV4SparseMLAMetadataBuilder,
 )
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_sparse_mla_dsv4
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backend import AttentionCGSupport, MultipleOf
 from vllm.v1.attention.backends.mla.compressor_utils import (
     get_dspark_swa_index_width,
@@ -43,14 +45,24 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _FLASHINFER_DSV4_WORKSPACE_BUFFER_SIZE = 128 * 1024 * 1024
+_flashinfer_dsv4_workspace_bytes = _FLASHINFER_DSV4_WORKSPACE_BUFFER_SIZE
 _flashinfer_dsv4_workspace_by_device: dict[torch.device, torch.Tensor] = {}
+
+
+def _require_flashinfer_dsv4_workspace_bytes(num_bytes: int) -> None:
+    """Raise the shared workspace size. Call before the first get."""
+    global _flashinfer_dsv4_workspace_bytes
+    if num_bytes > _flashinfer_dsv4_workspace_bytes:
+        # Never reallocate: captured CUDA graphs hold the buffer's address.
+        assert not _flashinfer_dsv4_workspace_by_device
+        _flashinfer_dsv4_workspace_bytes = num_bytes
 
 
 def get_flashinfer_dsv4_workspace(device: torch.device) -> torch.Tensor:
     workspace = _flashinfer_dsv4_workspace_by_device.get(device)
     if workspace is None:
         workspace = torch.zeros(
-            _FLASHINFER_DSV4_WORKSPACE_BUFFER_SIZE,
+            _flashinfer_dsv4_workspace_bytes,
             dtype=torch.uint8,
             device=device,
         )
@@ -59,7 +71,7 @@ def get_flashinfer_dsv4_workspace(device: torch.device) -> torch.Tensor:
 
 
 def packed_block_span(pool: torch.Tensor) -> int:
-    """Per-block stride of ``pool`` in tokens (``stride(0)//stride(-2)``): ==
+    """Per-block stride of `pool` in tokens (`stride(0)//stride(-2)`): ==
     block_size for unpacked KV, larger when packed (#44577). Raises if not
     token-aligned."""
     block_stride = pool.stride(0)
@@ -103,7 +115,7 @@ def required_sm120_sparse_topk(vllm_config: VllmConfig, window_size: int) -> int
 class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
     """FlashInfer backend using the DSv4 sparse metadata/cache layout.
 
-    Inherits the base and backend reuses its``DeepseekV4SparseMLAMetadataBuilder``
+    Inherits the base and backend reuses its`DeepseekV4SparseMLAMetadataBuilder`
     """
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
@@ -351,8 +363,8 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Build the combined sparse-index tensors for the mixed batch.
 
-        Returns ``(compressed_kv_cache, seq_lens, sparse_indices,
-        sparse_topk_lens)``, sized ``num_rows`` (default: the real tokens).
+        Returns `(compressed_kv_cache, seq_lens, sparse_indices,
+        sparse_topk_lens)`, sized `num_rows` (default: the real tokens).
         """
         num_decodes = swa_metadata.num_decodes
         num_prefills = swa_metadata.num_prefills
@@ -665,6 +677,18 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 "Install a FlashInfer build containing "
                 "flashinfer-ai/flashinfer#4380."
             )
+        extra_topk = {
+            4: vllm_config.model_config.hf_config.index_topk,
+            128: round_up(
+                cdiv(vllm_config.model_config.max_model_len, 128),
+                _C128A_TOPK_ALIGNMENT,
+            ),
+        }.get(self.compress_ratio, 0)
+        # Split-K decode needs bf16 partials and fp32 LSEs for up to 64 tokens.
+        splits = cdiv(required_topk, 64) + cdiv(extra_topk, 64)
+        _require_flashinfer_dsv4_workspace_bytes(
+            64 * self.padded_heads * (splits * (512 * 2 + 4) + 4)
+        )
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe()
         # Per-tensor FP8 cache path scales.
         if self.kv_cache_torch_dtype != torch.float8_e4m3fn:

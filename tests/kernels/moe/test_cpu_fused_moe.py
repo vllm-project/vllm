@@ -7,7 +7,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.allclose_default import get_default_atol, get_default_rtol
-from vllm._custom_ops import (
+from vllm._cpu_ops import (
     cpu_fused_moe,
     cpu_fused_moe_int8,
     cpu_prepack_moe_weight,
@@ -24,10 +24,12 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
     ArmCPUUnquantizedExperts,
+    CPUExpertsInt4,
     CPUExpertsInt8,
     CPUUnquantizedExperts,
     PowerCPUUnquantizedExperts,
     X86CPUUnquantizedExperts,
+    ZenCPUExpertsInt8,
 )
 from vllm.model_executor.layers.fused_moe.router.cpu_router import (
     _softmax_topk,
@@ -54,7 +56,9 @@ ACT = [
     MoEActivation.SWIGLUOAI,
     MoEActivation.GELU,
     MoEActivation.GELU_TANH,
+    MoEActivation.RELU2_NO_MUL,
 ]
+GATED_ACT = [act for act in ACT if act.is_gated]
 USE_BIAS = [False, True]
 ISA = ["vec"]
 if current_platform.get_cpu_architecture() == CpuArchEnum.ARM:
@@ -76,6 +80,8 @@ def _ref_moe_activation(
         up = input[..., 1::2].clamp(min=-7.0, max=7.0)
         glu = gate * torch.sigmoid(gate * 1.702)
         return (up + 1) * glu
+    if activation == MoEActivation.RELU2_NO_MUL:
+        return torch.relu(input).square()
 
     d = input.shape[-1] // 2
     gate, up = input[..., :d], input[..., d:]
@@ -257,7 +263,7 @@ def test_cpu_fused_moe(
     set_random_seed(0)
 
     topk_num = max(expert_num // 2, 1)
-    up_dim = 2 * intermediate_size
+    up_dim = 2 * intermediate_size if act.is_gated else intermediate_size
 
     input = torch.randn((batch_size, hidden_size), dtype=dtype) / (
         0.5 * hidden_size**0.5
@@ -332,7 +338,7 @@ def test_cpu_fused_moe(
         else [torch.float32, torch.bfloat16]
     ),
 )
-@pytest.mark.parametrize("act", ACT)
+@pytest.mark.parametrize("act", GATED_ACT)
 @pytest.mark.parametrize(
     "isa",
     ["neon"] if current_platform.get_cpu_architecture() == CpuArchEnum.ARM else ["vsx"],
@@ -476,6 +482,7 @@ def _make_moe_config(
         (128, 176, MoEActivation.SILU, True),
         # SwiGLUOAI's interleaved gate/up layout cannot be padded.
         (128, 176, MoEActivation.SWIGLUOAI, False),
+        (128, 176, MoEActivation.RELU2_NO_MUL, True),
     ],
 )
 def test_cpu_vec_fused_moe_shape_support(
@@ -509,7 +516,12 @@ def test_cpu_vec_fused_moe_shape_support(
 @pytest.mark.parametrize("isa", ISA)
 @pytest.mark.parametrize(
     "act",
-    [MoEActivation.SILU, MoEActivation.GELU, MoEActivation.GELU_TANH],
+    [
+        MoEActivation.SILU,
+        MoEActivation.GELU,
+        MoEActivation.GELU_TANH,
+        MoEActivation.RELU2_NO_MUL,
+    ],
 )
 def test_cpu_fused_moe_unaligned_intermediate_size(
     default_vllm_config,
@@ -526,7 +538,7 @@ def test_cpu_fused_moe_unaligned_intermediate_size(
     batch_size = 64
     intermediate_size = UNALIGNED_INTERMEDIATE_DIM
     topk_num = max(expert_num // 2, 1)
-    up_dim = 2 * intermediate_size
+    up_dim = 2 * intermediate_size if act.is_gated else intermediate_size
 
     input = torch.randn((batch_size, hidden_size), dtype=dtype) / (
         0.5 * hidden_size**0.5
@@ -683,6 +695,7 @@ def test_cpu_experts_int8_unaligned_intermediate_size(
         a1_scale=None,
         a2_scale=None,
         per_act_token_quant=True,
+        per_out_ch_quant=True,
     )
     experts = CPUExpertsInt8(moe_config, quant_config)
     experts.process_weights_after_loading(layer)
@@ -743,4 +756,15 @@ def test_select_experts_sigmoid_scoring(with_bias):
     )
     torch.testing.assert_close(
         topk_weights.gather(1, order), expected_weights.gather(1, expected_order)
+    )
+
+
+@pytest.mark.parametrize(
+    "experts_cls", [CPUExpertsInt4, CPUExpertsInt8, ZenCPUExpertsInt8]
+)
+def test_cpu_quantized_experts_accept_deepseekv3_routing(experts_cls):
+    """Sigmoid + bias + grouped top-k routing (e.g. LFM2.5) is handled by the
+    router, so these experts should accept it."""
+    assert experts_cls._supports_routing_method(
+        RoutingMethodType.DeepSeekV3, None, None
     )
