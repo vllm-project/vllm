@@ -108,11 +108,11 @@ docker run -d --name vllm \
     --model-loader-extra-config '{"socket_dir": "/run/vllm-weight-cache/sockets", "fallback": false}'
 ```
 
-Both containers must share the IPC and PID namespaces, the volume holding the
-sockets and the autotune cache, the GPUs, the user, the image tag and the
-engine arguments. See [Preload: Docker](../features/preload.md#docker) for the
-reason behind each requirement, how to share the namespaces between the two
-containers only, a Docker Compose version and the Kubernetes pattern.
+Both containers need the same GPUs, user, image tag and engine arguments,
+shared IPC and PID namespaces, and the volume that holds the sockets and the
+autotune cache. See [Preload: Docker](../features/preload.md#docker) for why
+each is needed, how to share the namespaces between the two containers only,
+a Docker Compose version and the Kubernetes pattern.
 
 ## Run as a non-root user
 
