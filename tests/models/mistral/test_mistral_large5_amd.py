@@ -22,11 +22,16 @@ def test_rocm_entry_points_do_not_import_nvidia():
 import sys
 from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.models.mistral import mistral_large5 as ml5
+from vllm.platforms import current_platform
 
 for name in ml5.__all__:
     assert ".amd." in getattr(ml5, name).__module__, name
-config = get_quantization_config("mistral_bf16_mxfp4_mxfp8_routed_experts")
-assert ".amd." in config.__module__
+for method in (
+    "mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts",
+    "mistral_bf16_mxfp4_mxfp8_routed_experts",
+):
+    current_platform.verify_quantization(method)
+    assert ".amd." in get_quantization_config(method).__module__
 assert not any("mistral_large5.nvidia" in name for name in sys.modules)
 """,
         ],
