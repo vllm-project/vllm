@@ -295,7 +295,7 @@ async fn generate_outputs_from_proto(
         if let Some(info) = terminal {
             match frames.try_next().await {
                 Ok(None) => {}
-                // The worker ends an `ERROR` finish with the error's status.
+                // The worker ends an engine error's finish with the error's status.
                 Err(_) if matches!(finish_reason, Some(FinishReason::Error(_))) => {}
                 Err(error) => return Err(error),
                 Ok(Some(_)) => return Err(remote_error("output after finish")),
@@ -360,18 +360,23 @@ fn finish_reason_from_proto(info: &pb::FinishInfo) -> Result<FinishReason> {
         Some(PbStopReason::StopString(s)) => Some(StopReason::Text(s.clone())),
         Some(PbStopReason::EosTokenId(_)) | None => None,
     };
-    match PbFinishReason::try_from(info.finish_reason) {
-        Ok(PbFinishReason::Length) => Ok(FinishReason::Length),
-        Ok(PbFinishReason::Repetition) => Ok(FinishReason::Repetition(stop_reason())),
-        Ok(PbFinishReason::Aborted) => Ok(FinishReason::Abort),
-        Ok(PbFinishReason::Stop) => Ok(FinishReason::Stop(stop_reason())),
-        Ok(PbFinishReason::Error) => Ok(FinishReason::Error(info.error.as_ref().map(|error| {
+    // Older frontends read the engine's error from the status after the finish.
+    if let Some(error) = &info.error {
+        // Empty fields mean the engine gave no detail.
+        let detail = (*error != pb::EngineError::default()).then(|| {
             Box::new(RequestError {
                 code: error.code.clone(),
                 message: error.message.clone(),
                 retryable: error.retryable,
             })
-        }))),
+        });
+        return Ok(FinishReason::Error(detail));
+    }
+    match PbFinishReason::try_from(info.finish_reason) {
+        Ok(PbFinishReason::Length) => Ok(FinishReason::Length),
+        Ok(PbFinishReason::Repetition) => Ok(FinishReason::Repetition(stop_reason())),
+        Ok(PbFinishReason::Aborted) => Ok(FinishReason::Abort),
+        Ok(PbFinishReason::Stop) => Ok(FinishReason::Stop(stop_reason())),
         _ => Err(remote_error("invalid worker finish reason")),
     }
 }
@@ -655,25 +660,26 @@ mod tests {
         );
     }
 
-    /// An `ERROR` finish yields the engine's error with the usage, and the
-    /// status the worker ends it with is expected.
+    /// An engine error's finish yields the engine's error with the usage, and
+    /// the status the worker ends it with is expected. A frontend that does not
+    /// read `error` sees an abort and fails with that status instead.
     #[tokio::test]
     async fn error_finish_yields_the_engine_error_with_usage() {
         let [prompt, terminal] = terminal_frames(1);
-        let mut terminal = terminal.unwrap();
+        let (prompt, mut terminal) = (prompt.unwrap(), terminal.unwrap());
         let finish = terminal.outputs.as_mut().and_then(|out| out.finish_info.as_mut()).unwrap();
-        finish.finish_reason = pb::finish_info::FinishReason::Error as i32;
+        finish.finish_reason = pb::finish_info::FinishReason::Aborted as i32;
         finish.error = Some(pb::EngineError {
             code: "engine_paused".to_string(),
             message: "Generation is paused.".to_string(),
             retryable: true,
         });
-        let status = Err(status_to_llm_error(Status::unavailable(
-            "Generation is paused.",
-        )));
-        let frames = futures::stream::iter([prompt, Ok(terminal), status]);
-        let output = generate_outputs_from_proto("test".into(), frames).collect_output().await;
-        let output = output.expect("the status after an ERROR finish is expected");
+        let decode = |terminal: pb::GenerateResponse| {
+            let status = status_to_llm_error(Status::unavailable("Generation is paused."));
+            let frames = futures::stream::iter([Ok(prompt.clone()), Ok(terminal), Err(status)]);
+            generate_outputs_from_proto("test".into(), frames).collect_output()
+        };
+        let output = decode(terminal.clone()).await.expect("the status after the finish");
         expect_test::expect![[r#"
             (
                 TokenUsage {
@@ -696,6 +702,11 @@ mod tests {
             )
         "#]]
         .assert_debug_eq(&(output.usage, output.finish_reason));
+
+        let finish = terminal.outputs.as_mut().and_then(|out| out.finish_info.as_mut()).unwrap();
+        finish.error = None;
+        let error = decode(terminal).await.expect_err("the status wins");
+        assert!(matches!(error, Error::Unavailable { message } if message.contains("paused")));
     }
 
     #[tokio::test]

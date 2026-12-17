@@ -379,8 +379,8 @@ async fn generate_stream_responses(
             }
         };
         y.yield_ok(response).await;
-        // The terminal `ERROR` output carries the usage; the status still fails
-        // the RPC.
+        // The terminal output carries the usage and the engine's error; the
+        // status still fails the RPC.
         if let Some(status) = finish_error {
             return Err(status);
         }

@@ -306,12 +306,8 @@ message FinishInfo {
     NOT_FINISHED = 0;  // Possibly more tokens to be streamed
     LENGTH = 1;  // Finished due to length constraint
     STOP = 2;  // Stop string/token or EOS encountered
-    ABORTED = 3;  // Request aborted/cancelled
+    ABORTED = 3;  // Request aborted/cancelled, or the engine failed if `error` is set
     REPETITION = 4;  // Repeated token pattern detected
-    // The engine failed after generating at least one token. The RPC then ends
-    // with the error's status, as it does for clients that do not know this
-    // value. A failure before any token ends the RPC with the status alone.
-    ERROR = 5;
   }
 
   FinishReason finish_reason = 2;
@@ -336,7 +332,10 @@ message FinishInfo {
   optional string kv_transfer_params_json = 11;
   // Encoder cache connector transfer parameters, as a JSON object.
   optional string ec_transfer_params_json = 12;
-  // The engine's error, if it reported one. Set only with ERROR.
+  // Set with ABORTED when the engine failed after generating at least one
+  // token; its fields are empty when the engine gave no detail. The RPC then
+  // ends with the error's status, as for clients that do not read this field.
+  // A failure before any token ends the RPC with the status alone.
   EngineError error = 13;
 }
 
