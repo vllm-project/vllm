@@ -114,6 +114,16 @@ _ENTRIES: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
     ),
     "moe_router": (("moe", ("prepare_expert_routing",)),),
     "moe_fused_ep": (("moe", ("prepare_relu2_norm_expert_parallel",)),),
+    "tp_fused": (
+        (
+            "moe",
+            (
+                "relu2_norm_tensor_parallel",
+                "relu2_norm_tensor_parallel_blocker",
+                "prepare_relu2_norm_tensor_parallel",
+            ),
+        ),
+    ),
     "shared_ffn": (
         (_MLP, ("Relu2MlpWorkspace", "pack_mxfp8_weight", "pack_weight")),
         (_MLP, ("relu2_mlp",)),

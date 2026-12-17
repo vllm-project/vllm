@@ -674,10 +674,19 @@ class TpFusedExperts:
     def prepare(cls, moe, experts) -> "TpFusedExperts | None":
         if not ROUTES.on("tp_fused"):
             return None
-        from amd_kernels.moe import prepare_expert_routing
-        from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.tp import (
-            TensorParallelExperts,
-        )
+        import inspect
+
+        try:
+            from amd_kernels.moe import prepare_expert_routing
+            from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.tp import (
+                TensorParallelExperts,
+            )
+        except ImportError as err:
+            ROUTES.fail("tp_fused", f"amd_kernels has no TP fused launch ({err})")
+            return None
+        if "sort" not in inspect.signature(prepare_expert_routing).parameters:
+            ROUTES.fail("tp_fused", "amd_kernels' expert routing cannot skip the sort")
+            return None
 
         tp = get_tp_group()
         routing = prepare_expert_routing(
