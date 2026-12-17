@@ -24,7 +24,10 @@ use vllm_chat::{
 use vllm_text::output::TextDecodeOptions;
 use vllm_text::{EffectiveSampling, SamplingParams};
 
-use super::tools::{ResponsesToolNames, TOOL_SEARCH_NAME, ToolIdentity, hoist_additional_tools};
+use super::tools::{
+    ResponsesToolNames, TOOL_SEARCH_NAME, ToolIdentity, hoist_additional_tools,
+    place_additional_tools,
+};
 use super::types::{
     AgentMessageContentPart, InputTokensDetails, OutputTokensDetails, ResponseEchoFields,
     ResponseInclude, ResponseInputAgentMessage, ResponseInputContentPart, ResponseInputItem,
@@ -153,9 +156,10 @@ pub(crate) fn prepare_responses_request(
     hoist_additional_tools(&mut input, &mut tools);
     let (converted_tools, mut tool_names) = ResponsesToolNames::convert(&tools);
     let ConvertedInput {
-        messages,
+        mut messages,
         continue_final,
         loaded_tools,
+        additional_tools,
     } = convert_input(&instructions, input, &mut tool_names, &converted_tools)?;
     let generation_prompt_mode = if continue_final {
         GenerationPromptMode::ContinueFinalAssistant
@@ -169,6 +173,7 @@ pub(crate) fn prepare_responses_request(
         &tool_names,
         converted_tools.is_empty() && loaded_tools.is_empty(),
     )?;
+    let converted_tools = place_additional_tools(&mut messages, converted_tools, additional_tools);
     let tool_context = ResolvedToolContext::new(
         &messages,
         converted_tools,
@@ -431,6 +436,9 @@ struct ConvertedInput {
     continue_final: bool,
     /// The tools `tool_search_output` items loaded, in input order.
     loaded_tools: Vec<ResponsesTool>,
+    /// The tools of each `additional_tools` item, with the index of the empty
+    /// developer message that stands at its position.
+    additional_tools: Vec<(usize, Vec<ResponsesTool>)>,
 }
 
 /// Convert the request input into chat messages.
@@ -460,6 +468,7 @@ fn convert_input(
                 messages,
                 continue_final: false,
                 loaded_tools: Vec::new(),
+                additional_tools: Vec::new(),
             });
         }
         ResponsesInput::Items(items) => items,
@@ -470,6 +479,7 @@ fn convert_input(
     let mut assistant = AssistantTurn::default();
     let mut tool_search_call_ids = ToolSearchCallIds::new(&items);
     let mut loaded_tools = Vec::new();
+    let mut additional_tools = Vec::new();
     for item in items {
         match item {
             ResponseInputItem::Message(message) => match message.role {
@@ -558,8 +568,10 @@ fn convert_input(
                 let content = agent_message_content(message)?;
                 messages.push(ChatMessage::user(convert_content_parts(content)?));
             }
-            ResponseInputItem::AdditionalTools(_) => {
-                unreachable!("additional_tools items are hoisted into the tools before conversion")
+            ResponseInputItem::AdditionalTools(item) => {
+                assistant.flush(&mut messages);
+                additional_tools.push((messages.len(), item.tools));
+                messages.push(ChatMessage::developer(""));
             }
             ResponseInputItem::ItemReference {} => {
                 bail_invalid_request!(
@@ -585,6 +597,7 @@ fn convert_input(
         messages,
         continue_final,
         loaded_tools,
+        additional_tools,
     })
 }
 
@@ -1175,6 +1188,68 @@ mod tests {
                 name: "clock__sleep".to_string()
             }
         );
+    }
+
+    /// An `additional_tools` item after the conversation started loads its
+    /// functions where it stands, and the response still echoes every
+    /// declared tool.
+    #[test]
+    fn additional_tools_items_in_the_conversation_declare_tools_in_place() {
+        let item =
+            |tools: Value| json!({"type": "additional_tools", "role": "developer", "tools": tools});
+        let weather = |description: &str| json!({"type": "function", "name": "get_weather", "description": description});
+        let prepared = prepare_json(json!({
+            "input": [
+                {"role": "developer", "content": "rules"},
+                item(json!([github(&["open_pr"])])),
+                {"role": "user", "content": "one"},
+                // Declared again by the last item, so nothing is left here.
+                item(json!([github(&["close_pr"])])),
+                {"role": "user", "content": "two"},
+                item(json!([weather("v2"), jira_search(), tool_search_tool()])),
+                {"role": "user", "content": "three"},
+                item(json!([github(&["close_pr"])])),
+            ],
+            "tools": [weather("v1")],
+            "tool_choice": {"type": "function", "name": "close_pr"},
+        }))
+        .unwrap();
+
+        let names = |tools: &[ChatTool]| {
+            tools
+                .iter()
+                .map(|tool| match (&tool.description, tool.defer_loading) {
+                    (_, Some(true)) => format!("{} (deferred)", tool.name),
+                    (Some(description), _) => format!("{} ({description})", tool.name),
+                    (None, _) => tool.name.clone(),
+                })
+                .join(", ")
+        };
+        let request = &prepared.chat_request;
+        let messages = request
+            .messages
+            .iter()
+            .map(|message| match message.declared_tools() {
+                Some(tools) => format!("{} [{}]", message.role().as_str(), names(tools)),
+                None => message.role().as_str().to_string(),
+            })
+            .join(", ");
+        let echoed = serde_json::to_value(&prepared.meta.tools).unwrap();
+        let lines = [
+            format!("messages: {messages}"),
+            format!(
+                "request tools: {}",
+                names(request.tool_context.initial_tools())
+            ),
+            format!("tool choice: {:?}", request.tool_context.tool_choice),
+            format!("echoed: {echoed}"),
+        ]
+        .join("\n");
+        expect![[r#"
+            messages: developer, user, user, developer [get_weather (v2)], user, developer [github__close_pr]
+            request tools: github__open_pr, jira_search (deferred), tool_search (Search for tools that are not loaded yet and load the matching ones.)
+            tool choice: Function { name: "github__close_pr" }
+            echoed: [{"type":"function","name":"get_weather","description":"v2","parameters":null},{"type":"namespace","name":"github","description":"GitHub","tools":[{"type":"function","name":"open_pr","parameters":{"type":"object"}},{"type":"function","name":"close_pr","parameters":{"type":"object"}}]},{"type":"function","name":"jira_search","description":"Search Jira","parameters":{"type":"object","properties":{}},"defer_loading":true},{"type":"tool_search","execution":"client"}]"#]].assert_eq(&lines);
     }
 
     #[test]

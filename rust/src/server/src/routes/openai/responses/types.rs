@@ -458,8 +458,8 @@ pub enum ResponseInputItem {
     Reasoning(ResponseInputReasoning),
     AgentMessage(ResponseInputAgentMessage),
     /// Tools declared in the input instead of in `tools`, as Codex does.
-    /// They are moved into the request tools before the input is converted;
-    /// see `tools.rs`.
+    /// They join the request tools before the input is converted; see
+    /// `tools.rs`.
     AdditionalTools(ResponseInputAdditionalTools),
     ItemReference {},
 }
