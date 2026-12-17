@@ -192,6 +192,8 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES | _QWEN3_5_ARCHITECTURES
     if current_platform.is_xpu():
         return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES | _QWEN3_5_ARCHITECTURES
+    if current_platform.is_cpu():
+        return frozenset()
     return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
 
 
@@ -339,6 +341,7 @@ OPTIMIZATION_LEVEL_00 = {
     },
     "kernel_config": {
         "enable_flashinfer_autotune": False,
+        "enable_triton_autotune": False,
     },
 }
 OPTIMIZATION_LEVEL_01 = {
@@ -360,6 +363,7 @@ OPTIMIZATION_LEVEL_01 = {
     },
     "kernel_config": {
         "enable_flashinfer_autotune": True,
+        "enable_triton_autotune": False,
     },
 }
 OPTIMIZATION_LEVEL_02 = {
@@ -381,6 +385,7 @@ OPTIMIZATION_LEVEL_02 = {
     },
     "kernel_config": {
         "enable_flashinfer_autotune": True,
+        "enable_triton_autotune": False,
     },
 }
 OPTIMIZATION_LEVEL_03 = {
@@ -402,6 +407,7 @@ OPTIMIZATION_LEVEL_03 = {
     },
     "kernel_config": {
         "enable_flashinfer_autotune": True,
+        "enable_triton_autotune": False,
     },
 }
 
@@ -576,7 +582,9 @@ class VllmConfig:
     shutdown_timeout: int = Field(default=0, ge=0)
     """Shutdown grace period for in-flight requests. Shutdown will be delayed for
     up to this amount of time to allow already-running requests to complete. Any
-    remaining requests are aborted once the timeout is reached.
+    remaining requests are aborted once the timeout is reached. The process can
+    take several more seconds to exit, so set any external kill timeout (such as
+    Kubernetes `terminationGracePeriodSeconds`) at least 10 seconds higher.
     """
 
     def compile_factors(self, include_version: bool = True) -> CompileFactors:

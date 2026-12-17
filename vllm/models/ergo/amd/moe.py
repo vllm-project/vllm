@@ -55,6 +55,7 @@ from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
@@ -116,7 +117,11 @@ class ErgoMLP(nn.Module):
         if self.akr_weights:
             self.akr = AkrRelu2Mlp.prepare("dense_ffn", self.up, self.down)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, sequence_parallel: bool = False) -> torch.Tensor:
+        """With `sequence_parallel`, `x` and the output hold the current rank's
+        `sp_shard` rows."""
+        if sequence_parallel:
+            return sp_reduce_scatter(self.forward(sp_all_gather(x)))
         if self.akr is not None and self.akr.serves(x):
             # amd_kernels route `dense_ffn` (decoder relu2_mlp). The partial is
             # left unreduced when the `ergo_boundary_ffn` route reduces it.
@@ -539,17 +544,18 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         return down.quant_method.apply(down, self.shared_act_fn(up))
 
     def _routing(
-        self, x: torch.Tensor
+        self, x: torch.Tensor, router_logits: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
         """(rows, MXFP8 scales or None for bf16 rows, top-k weights, top-k
         global expert ids) for the `moe_experts` route."""
         akr = self.akr_experts
         assert akr is not None
-        r = akr.route(x)
-        if r is not None:
-            # amd_kernels route `moe_router` (moe.expert_routing)
-            return r.codes, r.scales, r.topk_weights, r.topk_ids
-        router_logits, _ = self.gate(x)
+        if router_logits is None:
+            r = akr.route(x)
+            if r is not None:
+                # amd_kernels route `moe_router` (moe.expert_routing)
+                return r.codes, r.scales, r.topk_weights, r.topk_ids
+            router_logits, _ = self.gate(x)
         router = self.experts.router
         topk_weights, topk_ids = router.select_experts(
             hidden_states=x,
@@ -562,7 +568,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         return x, None, topk_weights, topk_ids
 
     def _forward_amd_kernels(
-        self, x: torch.Tensor
+        self, x: torch.Tensor, router_logits: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """`forward` with the routed experts on amd_kernels (MXFP8 rows, each
         expert's output norm and the weighted top-k sum in the kernel)."""
@@ -580,7 +586,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             stream.wait_stream(torch.cuda.current_stream())
         else:
             shared = self._shared_partial(x)
-        rows, scales, topk_weights, topk_ids = self._routing(x)
+        rows, scales, topk_weights, topk_ids = self._routing(x, router_logits)
         routed = akr(rows, scales, topk_weights, topk_ids, self.eps)
         if stream is not None:
             with torch.cuda.stream(stream):
@@ -594,9 +600,22 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             shared = tensor_model_parallel_all_reduce(shared)
         return routed, shared
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self, x: torch.Tensor, sequence_parallel: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """The routed output and the shared expert's output before its norm,
-        which the block boundary applies."""
+        which the block boundary applies. With `sequence_parallel`, `x` and both
+        outputs hold the current rank's `sp_shard` rows."""
+        if sequence_parallel:
+            router_logits, _ = self.gate(x)
+            router_logits = sp_all_gather(router_logits)
+            x = sp_all_gather(x)
+            if self.akr_experts is not None and self.akr_experts.serves(x):
+                routed, shared = self._forward_amd_kernels(x, router_logits)
+            else:
+                shared = self._shared_expert(x)
+                routed = self.experts(hidden_states=x, router_logits=router_logits)
+            return sp_reduce_scatter(routed), sp_reduce_scatter(shared)
         if self.akr_experts is not None and self.akr_experts.serves(x):
             return self._forward_amd_kernels(x)
         shared = self._shared_expert(x)
