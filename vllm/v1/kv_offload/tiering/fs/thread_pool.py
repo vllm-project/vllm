@@ -38,7 +38,8 @@ class JobState:
         "_n_tasks",
         "_completed",
         "_success",
-        "_task_times",
+        "_start_time",
+        "_finish_time",
         "_lock",
     )
 
@@ -47,7 +48,8 @@ class JobState:
         self._n_tasks = n_tasks
         self._completed = 0
         self._success = True
-        self._task_times: list[tuple[float, float]] = []
+        self._start_time: float | None = None
+        self._finish_time: float | None = None
         self._lock = threading.Lock()
 
     @property
@@ -62,29 +64,19 @@ class JobState:
         with self._lock:
             self._completed += 1
             self._success = self._success and success
-            self._task_times.append((start_time, finish_time))
+            # Update job start / finish times.
+            if self._start_time is None or start_time < self._start_time:
+                self._start_time = start_time
+            if self._finish_time is None or finish_time > self._finish_time:
+                self._finish_time = finish_time
             return self.is_job_completed()
-
-    def _transfer_time(self) -> tuple[float, float]:
-        if not self._task_times:
-            return 0, time.monotonic()
-
-        transfer_time: float = 0.0
-        intervals = iter(sorted(self._task_times, key=lambda se: se[0]))
-        start, end = next(intervals)
-        for next_start, next_end in intervals:
-            if next_start > end:
-                transfer_time += end - start
-                start, end = next_start, next_end
-            else:
-                end = max(end, next_end)
-        transfer_time += end - start
-        return transfer_time, end
 
     def as_finished_job(self) -> FinishedJob:
         assert self.is_job_completed()
-        transfer_time, finished_at = self._transfer_time()
-        return FinishedJob(self.job_id, self._success, transfer_time, finished_at)
+        assert self._start_time is not None
+        assert self._finish_time is not None
+        transfer_time = self._finish_time - self._start_time
+        return FinishedJob(self.job_id, self._success, transfer_time, self._finish_time)
 
 
 class DualQueueThreadPool:
