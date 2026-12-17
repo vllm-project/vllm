@@ -3,6 +3,7 @@
 """Tests for resource management in hf3fs_client.py: constructor failure cleanup
 and idempotent close().  Tests use mock to replace real I/O operations
 (hf3fs_fuse.io, SharedMemory, os, CUDA).
+Requires hf3fs_fuse.io to be installed; skipped otherwise.
 """
 
 from contextlib import closing
@@ -18,8 +19,25 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_client import (
 )
 from vllm.utils import host_memory
 
+HF3FS_AVAILABLE = True
+try:
+    from hf3fs_fuse.io import (  # noqa: F401
+        deregister_fd,
+        extract_mount_point,
+        make_ioring,
+        make_iovec,
+        register_fd,
+    )
+except Exception:
+    HF3FS_AVAILABLE = False
 
-@pytest.fixture(autouse=True)
+requires_hf3fs = pytest.mark.skipif(
+    not HF3FS_AVAILABLE,
+    reason="hf3fs_fuse.io is not available on this machine",
+)
+
+
+@pytest.fixture
 def mock_hf3fs(monkeypatch):
     monkeypatch.setattr(hf3fs_client, "HF3FS_AVAILABLE", True)
     for name in (
@@ -33,7 +51,7 @@ def mock_hf3fs(monkeypatch):
 
 
 @pytest.fixture
-def cuda_runtime():
+def cuda_runtime(mock_hf3fs):
     with (
         patch.object(hf3fs_client.current_platform, "is_cuda", return_value=True),
         patch.object(hf3fs_client, "_load_cuda_shm_ops"),
@@ -87,7 +105,7 @@ def test_constructor_failure_unpins_registered_shm(tmp_path, cuda_runtime):
     not hf3fs_client.current_platform.is_cuda(), reason="CUDA extension"
 )
 @pytest.mark.parametrize("direct", [True, False])
-def test_cuda_partial_batch_round_trip(tmp_path, direct, monkeypatch):
+def test_cuda_partial_batch_round_trip(tmp_path, direct, monkeypatch, mock_hf3fs):
     if not direct:
         monkeypatch.setattr(host_memory._cudart(), "cudaHostRegister", lambda *_: 2)
     with closing(Hf3fsClient(str(tmp_path / "data"), 4096, 1024, 4)) as client:
@@ -141,6 +159,7 @@ class _FakeShm:
 # ===========================================================================
 
 
+@requires_hf3fs
 class TestHf3fsClientResourceManagement:
     """Tests for constructor failure cleanup and idempotent close()."""
 
@@ -171,8 +190,7 @@ class TestHf3fsClientResourceManagement:
             patch("os.ftruncate"),
             patch("os.close"),
             patch("os.fsync"),
-            patch.object(hf3fs_client.current_platform, "is_cuda", return_value=False),
-            patch("torch.Stream"),
+            patch("torch.cuda.Stream", return_value=MagicMock()),
             patch("torch.frombuffer", return_value=MagicMock()),
             patch("torch.empty", return_value=MagicMock()),
         ]
