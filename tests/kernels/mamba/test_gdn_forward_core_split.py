@@ -118,7 +118,8 @@ def _run_forward_core(layer, cfg, meta, mixed_qkv, b, a):
 requires_flashinfer_gdn = pytest.mark.skipif(
     not current_platform.is_cuda()
     or not (
-        current_platform.is_device_capability(90)
+        current_platform.is_device_capability_family(80)
+        or current_platform.is_device_capability(90)
         or (
             current_platform.get_cuda_runtime_major() >= 13
             and (
@@ -127,7 +128,7 @@ requires_flashinfer_gdn = pytest.mark.skipif(
             )
         )
     ),
-    reason="FlashInfer GDN needs SM90, or SM100/SM120 with CUDA 13.",
+    reason="FlashInfer GDN needs SM8.x, SM90, or SM100/SM120 with CUDA 13.",
 )
 
 
