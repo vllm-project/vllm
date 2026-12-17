@@ -89,23 +89,14 @@ MQA route reports an error instead of silently omitting output quantization.
 
 ## MoE Kernel Benchmark
 
-`benchmarks/kernels/benchmark_moe.py` builds synthetic experts from the model
-dimensions. It does not resolve layer targets or per-layer overrides.
-For a model with multiple grouped INT4 sizes, select the size to benchmark:
+For mixed INT4 group sizes, run `benchmarks/kernels/benchmark_moe.py` with
+`--dtype int4_w4a16 --int4-group-size 64` to select a configured size.
+The benchmark uses synthetic experts and does not resolve layer targets.
+The size must divide both the hidden and local intermediate dimensions.
 
-```bash
-python benchmarks/kernels/benchmark_moe.py --model /path/to/model \
-  --dtype int4_w4a16 --int4-group-size 64 --tp-size 1 --batch-size 256
-```
-
-The group size must divide the hidden size and the local intermediate size.
-With `--tune`, this example saves to `int4_g64/` by default. Without
-`--int4-group-size`, the default remains the current directory.
-An explicit `--save-dir` is used as given. Choose a different directory per
-group size because INT4 filenames omit the group size.
-
-To reuse a result, set `VLLM_TUNED_CONFIG_FOLDER` to its directory before
-starting the benchmark. The loader reads one directory at a time.
+With `--tune`, an explicit size defaults to `int4_g64/` in this example.
+Otherwise the default is `./`. Use a distinct `--save-dir` per size when
+overriding it, and set `VLLM_TUNED_CONFIG_FOLDER` to the directory to reuse.
 
 ## Dataset Overview
 

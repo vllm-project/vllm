@@ -993,47 +993,43 @@ def get_quantization_group_size(config, requested: int | None = None) -> int | N
     if not isinstance(quant, dict):
         return None
 
+    # AWQ, GPTQ and AutoRound use a top-level size. ModelOpt also uses
+    # group_size for FP4, FP8 and INT8 blocks.
     sizes: set[int] = set()
-    # AWQ, GPTQ and AutoRound store the group size at the top level.
     size = quant.get("group_size")
-    if size is not None:
+    if type(size) is int and size > 0:
         bits = quant.get("bits")
         if bits is None:
             bits = quant.get("w_bit", 4)
-        weight_type = quant.get("data_type") or quant.get("type") or "int"
-        # ModelOpt also stores block sizes for floating point and INT8 weights.
+        dtype = quant.get("data_type") or quant.get("type") or "int"
         algo = str(quant.get("moe_quant_algo") or quant.get("quant_algo")).upper()
         if (
             bits == 4
-            and weight_type in ("int", "int_sym", "int_asym")
+            and dtype in ("int", "int_sym", "int_asym")
             and "FP4" not in algo
             and "FP8" not in algo
             and not algo.startswith(("INT8", "W4A8"))
-            and type(size) is int
-            and size > 0
         ):
             sizes.add(size)
-    if not sizes:
-        groups = quant.get("config_groups")
-        if not isinstance(groups, dict):
-            return None
+
+    groups = quant.get("config_groups")
+    if not sizes and isinstance(groups, dict):
         for group in groups.values():
-            if (
-                not isinstance(group, dict)
-                or group.get("input_activations") is not None
-            ):
+            if not isinstance(group, dict):
+                continue
+            if group.get("input_activations") is not None:
                 continue
             weights = group.get("weights")
             if not isinstance(weights, dict):
                 continue
-            if (
-                weights.get("num_bits") not in (None, 4)
-                or weights.get("type") not in (None, "int")
-                or weights.get("strategy") not in (None, "group")
-            ):
-                continue
             size = weights.get("group_size")
-            if type(size) is int and size > 0:
+            if (
+                weights.get("num_bits") in (None, 4)
+                and weights.get("type") in (None, "int")
+                and weights.get("strategy") in (None, "group")
+                and type(size) is int
+                and size > 0
+            ):
                 sizes.add(size)
 
     if not sizes:
@@ -1074,6 +1070,12 @@ def main(args: argparse.Namespace):
     requested = getattr(args, "int4_group_size", None)
     if requested is not None and not use_int4_w4a16:
         raise ValueError("--int4-group-size requires --dtype int4_w4a16")
+    block_quant_shape = None if use_int4_w4a16 else get_weight_block_size_safety(config)
+    per_act_token_quant = (
+        use_fp8_w8a8 and block_quant_shape is None and uses_per_token_act_quant(config)
+    )
+    if per_act_token_quant:
+        print("Benchmarking per-token activation and per-channel weight FP8.")
     if use_int4_w4a16:
         if args.use_deep_gemm:
             raise ValueError("--use-deep-gemm is incompatible with int4_w4a16.")
@@ -1082,7 +1084,6 @@ def main(args: argparse.Namespace):
         group_size = get_quantization_group_size(config, requested)
         if group_size is None:
             raise ValueError("No positive group size found for INT4 weights.")
-        # W2 reduces over the local intermediate dimension after SiLU and mul.
         local_size = shard_intermediate_size // 2
         if hidden_size % group_size or local_size % group_size:
             raise ValueError(
@@ -1091,13 +1092,6 @@ def main(args: argparse.Namespace):
             )
         print(f"Benchmarking INT4 with group size {group_size}.")
         block_quant_shape = [0, group_size]
-    else:
-        block_quant_shape = get_weight_block_size_safety(config)
-    per_act_token_quant = (
-        use_fp8_w8a8 and block_quant_shape is None and uses_per_token_act_quant(config)
-    )
-    if per_act_token_quant:
-        print("Benchmarking per-token activation and per-channel weight FP8.")
 
     if args.batch_size is None:
         batch_sizes = [
@@ -1258,15 +1252,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--int4-group-size",
         type=int,
-        help="Select a configured group size for --dtype int4_w4a16. "
-        "With --tune, default to saving under int4_g<size>/.",
+        help="Select a configured group size for --dtype int4_w4a16.",
     )
     parser.add_argument("--use-deep-gemm", action="store_true")
     parser.add_argument(
         "--save-dir",
-        type=str,
-        help="Output directory for tuning (default: ./, or int4_g<size>/ "
-        "with --int4-group-size).",
+        help="Tuning directory (default: ./ or int4_g<size>/ for --int4-group-size).",
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--batch-size", type=int, nargs="+", required=False)
