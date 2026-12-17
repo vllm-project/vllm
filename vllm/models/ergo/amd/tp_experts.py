@@ -42,7 +42,9 @@ from .ops.moe import (
     relu2_route_sort,
     relu2_topk_sort,
     relu2_tp_stage1_mxfp8,
+    relu2_tp_stage2_mxfp8,
     tp_stage1_blocker,
+    tp_stage2_blocker,
 )
 
 if TYPE_CHECKING:
@@ -354,10 +356,9 @@ class HsplitExperts:
         self._w1_like = like.expand(num_experts, 1, hidden_slice // 2)
         # unit route weights for the sorts, made before any graph capture
         self._ones = _ones(moe.max_tokens, moe.top_k, routed.w2_weight.device)
-        # amd_kernels route `tp_stage1`: the MXFP8 chain's stage 1 reads the
-        # hidden rows in MXFP8 and writes the intermediate's codes directly,
-        # on the calls its entry serves (`_stage1_mxfp8`)
-        self.mxfp8_stage1 = mxfp8 and ROUTES.on("tp_stage1")
+        # amd_kernels routes, on the calls their entries serve
+        self.mxfp8_stage1 = mxfp8 and ROUTES.on("tp_stage1")  # `_stage1_mxfp8`
+        self.landed_stage2 = mxfp8 and ROUTES.on("tp_stage2")  # landed intermediate
 
     def take_shared(self, act: torch.Tensor) -> None:
         """This step's shared intermediate `act` (`[tokens, I_shared / tp]`):
@@ -540,12 +541,14 @@ class HsplitExperts:
         chunk's intermediate pushed as it lands, so its copies run under the
         next chunk's stage 1 and the previous chunk's stage 2; then per chunk
         the sort (routing only, while the copies are in flight), the gather,
-        stage 2, and the finalize of this rank's columns with the shared rows,
-        pushed in turn; last every chunk's rows gathered into `output`. The
-        shared down projection runs after stage 1, while the first chunk's
-        copies land, on the shared intermediate `take_shared` pushed. Each push
-        follows an all-reduce of the sums that every rank enters after its
-        previous gathers from the same buffer."""
+        stage 2 (with route `tp_stage2`: a wait for the chunk's arrival and
+        stage 2 on every rank's intermediate where it landed), and the
+        finalize of this rank's columns with the shared rows, pushed in turn;
+        last every chunk's rows gathered into `output`. The shared down
+        projection runs after stage 1, while the first chunk's copies land, on
+        the shared intermediate `take_shared` pushed. Each push follows an
+        all-reduce of the sums that every rank enters after its previous
+        gathers from, or reads of, the same buffer."""
         num_tokens, top_k = topk_ids.shape
         bounds = [num_tokens * c // CE_CHUNKS for c in range(CE_CHUNKS + 1)]
         chunks = list(itertools.pairwise(bounds))
@@ -558,13 +561,27 @@ class HsplitExperts:
                 self._stage1_mxfp8(x[t0:t1], topk_ids[t0:t1], ones[t0:t1]),
             )
         shared = self._shared_rows(*shared_gather.gather(0, 0, num_tokens))
-        w2 = self.routed.w2_weight
+        w2, w2_scale = self.routed.w2_weight, self.experts.quant_config.w2_scale
         for c, (t0, t1) in enumerate(chunks):
-            srt = relu2_route_sort(
-                topk_ids[t0:t1], ones[t0:t1], w2, x.dtype, None, MXFP8_BLOCK_M
-            )
-            codes, scales = inter_gather.gather(c, t0 * top_k, (t1 - t0) * top_k)
-            routes = self._stage2(codes, scales, srt, MXFP8_BLOCK_M)
+            ids = topk_ids[t0:t1]
+            landed = None
+            if self.landed_stage2:
+                landed = [
+                    slot[:, t0 * top_k : t1 * top_k] for slot in inter_gather.slots
+                ]
+                if not covered(
+                    "tp_stage2", tp_stage2_blocker(*landed, w2, w2_scale, ids)
+                ):
+                    landed = None
+            if landed is not None:
+                inter_gather.wait(c)
+                routes = relu2_tp_stage2_mxfp8(*landed, w2, w2_scale, ids)
+            else:
+                srt = relu2_route_sort(
+                    ids, ones[t0:t1], w2, x.dtype, None, MXFP8_BLOCK_M
+                )
+                codes, scales = inter_gather.gather(c, t0 * top_k, (t1 - t0) * top_k)
+                routes = self._stage2(codes, scales, srt, MXFP8_BLOCK_M)
             mine = self._finalize(
                 routes, topk_weights[t0:t1], topk_ids[t0:t1], shared[t0:t1]
             )

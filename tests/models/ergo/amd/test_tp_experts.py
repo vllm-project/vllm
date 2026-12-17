@@ -15,7 +15,9 @@ them.
   routed intermediate is, its down projection whole along K rounded once,
   normed with its scale and added as the FFN boundary would; also with the
   `tp_stage1` route on, whose MXFP8 intermediate comes from the MXFP8 hidden
-  rows, straight from fp32. At row counts on
+  rows, straight from fp32, and with the `tp_stage2` route on, whose stage 2
+  reads the copy engines' intermediate where it landed, on every copy-engine
+  chunk. At row counts on
   and around each branch's threshold: a bf16 or an MXFP8 intermediate,
   gathered by RCCL or on the copy engines in even and uneven token chunks (one
   exchange after another), and a last-dim or a dim-0 gather of the routed
@@ -36,7 +38,6 @@ from tests.models.common.specialized_decode.reference import bf16_rne, dequant_m
 from tests.models.ergo.amd import mono_reference as M
 from tests.utils import multi_process_parallel
 from vllm.models.ergo.amd.mono import layout as L
-from vllm.models.ergo.amd.ops.moe import tp_stage1_blocker
 from vllm.models.ergo.amd.tp_experts import (
     CE_CHUNKS,
     CE_MIN_TOKENS,
@@ -160,14 +161,15 @@ def _check_loader(tp: int, rank: int, device) -> None:
     assert torch.equal(down.data, full[rank * h // tp : (rank + 1) * h // tp])
 
 
-def _check_layer(tp: int, rank: int, device, tp_stage1: bool = False) -> None:
+def _check_layer(tp: int, rank: int, device, routes: tuple[str, ...] = ()) -> None:
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
+    from vllm.models.ergo.amd import tp_experts
     from vllm.models.ergo.amd.tp_experts import HsplitExperts
 
     # batched tokens up to the largest step, so every step from CE_MIN_TOKENS
     # rows takes the copy engines
-    routes = ("tp_stage1",) if tp_stage1 else ()
+    tp_stage1, tp_stage2 = "tp_stage1" in routes, "tp_stage2" in routes
     vc, model, experts = M.build_model(
         tp, rank, device, ep=False, max_tokens=ROWS[-1], routes=routes
     )
@@ -175,44 +177,52 @@ def _check_layer(tp: int, rank: int, device, tp_stage1: bool = False) -> None:
     moe = model.layers[i].feed_forward
     fused = moe.experts.routed_experts.quant_method.moe_kernel.fused_experts
     assert isinstance(fused.hsplit_experts, HsplitExperts)
-    assert fused.hsplit_experts.mxfp8_stage1 == tp_stage1
-    w1 = moe.experts.routed_experts.w13_weight
-    w1_scale = fused.quant_config.w1_scale
     # the copy engines serve the CE_MIN_TOKENS rows (MXFP8 activations)
     assert moe.mxfp8_activations and moe.ce_gathers is not None
     exchanges = moe.ce_gathers[0].exchanges
-    # with the route on, the rows of an MXFP8 intermediate only (the others
-    # never reach it); and at least one step it serves
+    # with a route on, the rows that reach it only: stage 1 those of an MXFP8
+    # intermediate, stage 2 the copy-engine steps. Each route's calls are
+    # counted: stage 1 decides the reference per step and must serve at least
+    # one, stage 2 must serve every copy-engine chunk.
     rows = [s for s in ROWS if not tp_stage1 or s * L.TOPK >= MXFP8_MIN_ROUTES]
+    rows = [s for s in rows if not tp_stage2 or s >= CE_MIN_TOKENS]
+    entries = (tp_experts.relu2_tp_stage1_mxfp8, tp_experts.relu2_tp_stage2_mxfp8)
+    calls: tuple[list, list] = ([], [])
+    tp_experts.relu2_tp_stage1_mxfp8 = lambda *a: calls[0].append(1) or entries[0](*a)
+    tp_experts.relu2_tp_stage2_mxfp8 = lambda *a: calls[1].append(1) or entries[1](*a)
     failures, served_steps = [], 0
-    for s in rows:
-        g = torch.Generator(device=device).manual_seed(s)  # alike on every rank
-        x = torch.randn(s, L.HIDDEN, generator=g, device=device).to(M.BF16)
-        with set_current_vllm_config(vc), set_forward_context(None, vc):
-            out, shared = moe(x)
-        assert shared is None
-        mxfp8 = moe.mxfp8_activations and s * L.TOPK >= MXFP8_MIN_ROUTES
-        # the route serves a call (the step, or each copy-engine chunk) whose
-        # rows its entry accepts
-        calls = [s] if s < CE_MIN_TOKENS else [s // CE_CHUNKS, s - s // CE_CHUNKS]
-        served = {
-            tp_stage1_blocker(w1, w1_scale, rows, L.TOPK) is None for rows in calls
-        }
-        assert len(served) == 1, (s, calls)
-        a8 = mxfp8 and tp_stage1 and served.pop()
-        served_steps += a8
-        want, clear = _reference(x, moe, experts[i], tp, rank, mxfp8, a8)
-        want = _folded_reference(want, x, moe, mxfp8)
-        assert M.same_on_every_rank(out), s
-        c, r = M.cos(out[clear], want[clear]), M.rel(out[clear], want[clear])
-        if int((~clear).sum()) > max(1, s // 4) or not (c >= BOUND[0] and r < BOUND[1]):
-            failures.append((s, int((~clear).sum()), c, r))
+    try:
+        for s in rows:
+            g = torch.Generator(device=device).manual_seed(s)  # alike on every rank
+            x = torch.randn(s, L.HIDDEN, generator=g, device=device).to(M.BF16)
+            before = len(calls[0])
+            with set_current_vllm_config(vc), set_forward_context(None, vc):
+                out, shared = moe(x)
+            assert shared is None
+            mxfp8 = moe.mxfp8_activations and s * L.TOPK >= MXFP8_MIN_ROUTES
+            # stage 1 serves every call of the step (the step, or each
+            # copy-engine chunk) or none of them
+            served = len(calls[0]) - before
+            assert served in (0, 1 if s < CE_MIN_TOKENS else CE_CHUNKS), (s, served)
+            a8 = mxfp8 and served > 0
+            served_steps += a8
+            want, clear = _reference(x, moe, experts[i], tp, rank, mxfp8, a8)
+            want = _folded_reference(want, x, moe, mxfp8)
+            assert M.same_on_every_rank(out), s
+            c, r = M.cos(out[clear], want[clear]), M.rel(out[clear], want[clear])
+            if int((~clear).sum()) > max(1, s // 4) or not (
+                c >= BOUND[0] and r < BOUND[1]
+            ):
+                failures.append((s, int((~clear).sum()), c, r))
+    finally:
+        tp_experts.relu2_tp_stage1_mxfp8, tp_experts.relu2_tp_stage2_mxfp8 = entries
     assert not failures, failures
-    assert served_steps > 0 or not tp_stage1
+    assert (served_steps > 0) == tp_stage1
     assert moe.ce_gathers[0].exchanges - exchanges == sum(
         s >= CE_MIN_TOKENS for s in rows
     )
-    if not tp_stage1:
+    assert len(calls[1]) == (CE_CHUNKS * len(rows) if tp_stage2 else 0)
+    if not routes:
         _check_graph(vc, moe, experts[i], tp, rank, device)
 
 
@@ -259,15 +269,17 @@ def _remote(tp: int, *checks):
 
 
 @pytest.mark.skipif(not M.on_gfx950(), reason="AITER's MXFP4 experts on gfx950")
-@pytest.mark.parametrize("tp_stage1", [False, True])
+@pytest.mark.parametrize(
+    "routes", [(), ("tp_stage1",), ("tp_stage2",), ("tp_stage1", "tp_stage2")]
+)
 @pytest.mark.parametrize("tp", L.SUPPORTED_TPS)
 def test_tp_experts_match_the_reference(
-    monkeypatch: pytest.MonkeyPatch, tp: int, tp_stage1: bool
+    monkeypatch: pytest.MonkeyPatch, tp: int, routes: tuple[str, ...]
 ):
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
-    if tp_stage1:
+    if routes:
         pytest.importorskip("amd_kernels")
-    layer = functools.partial(_check_layer, tp_stage1=tp_stage1)
-    checks = (layer,) if tp_stage1 else (_check_loader, layer)
+    layer = functools.partial(_check_layer, routes=routes)
+    checks = (layer,) if routes else (_check_loader, layer)
     multi_process_parallel(monkeypatch, tp, 1, _remote(tp, *checks))

@@ -3,8 +3,8 @@
 """`SdmaAllGather` (ROCm gfx950): over many exchanges of random row blocks,
 split into random chunks and pushed with the ranks out of step, every rank's
 gathered rows equal RCCL's all-gather of the same rows, bit for bit, in new
-tensors or in given row-strided ones, with the signal ring reused many times
-over.
+tensors or in given row-strided ones, or read in place in the slots after
+`wait`, with the signal ring reused many times over.
 Every exchange's RCCL all-gather also orders the next exchange's pushes after
 this one's gathers, as `SdmaAllGather` requires."""
 
@@ -71,21 +71,29 @@ def _check(rank: int, device) -> None:
                 if rank == late_rank and c == late_chunk:
                     torch.cuda._sleep(20_000_000)
                 ag.push(c, r0, [t[r0:r1] for t in x])
-            # odd exchanges gather into the leading columns of wider rows
-            wide = [x[0].new_empty(rows, ag.world * w + 64) for w in WIDTHS]
-            got = [
-                ag.gather(
-                    c,
-                    r0,
-                    r1 - r0,
-                    [t[r0:r1, : ag.world * w] for t, w in zip(wide, WIDTHS)]
-                    if ex % 2
-                    else None,
-                )
-                for c, (r0, r1) in enumerate(itertools.pairwise(bounds))
-            ]
+            chunks = list(itertools.pairwise(bounds))
+            if ex % 3 == 2:
+                # every third exchange reads the rows where they landed
+                for c in range(len(chunks)):
+                    ag.wait(c)
+                outs = [s[:, :rows].transpose(0, 1).reshape(rows, -1) for s in ag.slots]
+            else:
+                # odd exchanges gather into the leading columns of wider rows
+                wide = [x[0].new_empty(rows, ag.world * w + 64) for w in WIDTHS]
+                got = [
+                    ag.gather(
+                        c,
+                        r0,
+                        r1 - r0,
+                        [t[r0:r1, : ag.world * w] for t, w in zip(wide, WIDTHS)]
+                        if ex % 2
+                        else None,
+                    )
+                    for c, (r0, r1) in enumerate(chunks)
+                ]
+                outs = [torch.cat([g[i] for g in got]) for i in range(len(WIDTHS))]
             for i, t in enumerate(x):
-                out = torch.cat([g[i] for g in got])
+                out = outs[i]
                 if not torch.equal(out, _rccl_gather(t)):
                     failures.append((ex, rows, bounds, WIDTHS[i]))
         torch.accelerator.synchronize()

@@ -28,6 +28,10 @@ so one all-reduce yields whole rows for the per-expert norm; and the
   MXFP8 rows, with the GEMM1 epilogue writing the MXFP8 intermediate
   (`moe.relu2_gemm1_mxfp8`), in place of AITER's BF16-activation stage 1 and
   the separate quant.
+- `tp_stage2`: under TP-sharded experts with the intermediate gathered on the
+  copy engines, stage 2 reads every rank's MXFP8 intermediate where it landed
+  (`moe.relu2_gemm2_mxfp8`), in place of the gather into rows, the sorts and
+  AITER's stage 2.
 
 Every route serves the rows its entry accepts; anything else runs the stock
 path. `amd_kernels` imports are lazy.
@@ -60,6 +64,7 @@ ROUTES = AmdKernelsRoutes(
         "dense_ffn",
         "shared_overlap",
         "tp_stage1",
+        "tp_stage2",
     ),
     needs={"moe_router": ("moe_experts",), "shared_overlap": ("moe_experts",)},
 )
@@ -292,6 +297,39 @@ def relu2_route_sort(
         block_size=block_m or _relu2_routes_block_m(topk_ids.numel()),
         expert_mask=expert_mask,
     )
+
+
+def tp_stage2_blocker(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> str | None:
+    """Why route `tp_stage2` can't serve stage 2 of `topk_ids`' routes on the
+    intermediate `codes` / `scales`, or None: `amd_kernels`'
+    `relu2_gemm2_mxfp8_blocker`, from metadata."""
+    try:
+        from amd_kernels.moe import relu2_gemm2_mxfp8_blocker
+    except ImportError:
+        return "amd_kernels has no relu2_gemm2_mxfp8"
+    return relu2_gemm2_mxfp8_blocker(codes, scales, w2, w2_scale, topk_ids)
+
+
+def relu2_tp_stage2_mxfp8(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Route `tp_stage2`: `[routes, w2 rows]` stage-2 rows of every route of
+    `topk_ids` from the whole MXFP8 intermediate, as `[routes, I]` rows or as
+    the `[tp, routes, I / tp]` K blocks of every rank's slot
+    (`amd_kernels`' `relu2_gemm2_mxfp8`)."""
+    from amd_kernels.moe import relu2_gemm2_mxfp8
+
+    return relu2_gemm2_mxfp8(codes, scales, w2, w2_scale, topk_ids)
 
 
 def relu2_mxfp4_stage2(

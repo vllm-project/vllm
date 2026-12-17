@@ -27,6 +27,17 @@ _GATHER_EPOCHS = 1 << 31
 
 
 @triton.jit
+def _await_arrivals(words_ptr, epoch, word0, rank, WORLD: tl.constexpr):
+    """Returns once every other rank's arrival word `word0 + s` holds `epoch`:
+    uniform polls past the caches."""
+    for s in tl.static_range(WORLD):
+        if s != rank:
+            w = tl.load(words_ptr + word0 + s, volatile=True, cache_modifier=".cv")
+            while w != epoch:
+                w = tl.load(words_ptr + word0 + s, volatile=True, cache_modifier=".cv")
+
+
+@triton.jit
 def _gather_chunk_kernel(
     slots_ptr,
     words_ptr,
@@ -44,13 +55,9 @@ def _gather_chunk_kernel(
     BLOCK_W: tl.constexpr,
 ):
     """dst[r, s * width ..] = slots[s, row0 + r, ..] (8-byte words) once rank
-    s's arrival word `word0 + s` holds `epoch`. Uniform polls past the caches;
-    the loads below follow them by control dependency."""
-    for s in tl.static_range(WORLD):
-        if s != rank:
-            w = tl.load(words_ptr + word0 + s, volatile=True, cache_modifier=".cv")
-            while w != epoch:
-                w = tl.load(words_ptr + word0 + s, volatile=True, cache_modifier=".cv")
+    s's arrival word `word0 + s` holds `epoch`; the loads below follow the
+    polls by control dependency."""
+    _await_arrivals(words_ptr, epoch, word0, rank, WORLD)
     r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
     cols = tl.arange(0, BLOCK_W)
     m = (r[:, None] < rows) & (cols[None, :] < width)
@@ -59,6 +66,11 @@ def _gather_chunk_kernel(
         x = tl.load(slots_ptr + src, mask=m, cache_modifier=".cv")
         dst = r[:, None].to(tl.int64) * dst_stride + s * width + cols[None, :]
         tl.store(dst_ptr + dst, x, mask=m)
+
+
+@triton.jit
+def _arrival_wait_kernel(words_ptr, epoch, word0, rank, WORLD: tl.constexpr):
+    _await_arrivals(words_ptr, epoch, word0, rank, WORLD)
 
 
 class _GatherSignals(NamedTuple):
@@ -86,11 +98,12 @@ class SdmaAllGather:
     `[rows, world * width]`.
 
     The buffer has no handshake between exchanges: every rank's next `push`
-    must follow every rank's `gather` of the previous exchange (e.g. through a
-    collective in between). `begin` re-arms the signals of the exchange
-    `ring` before it, waiting on the host until that exchange's copies are
-    done. Raises `CopyEngineUnavailable` on every rank alike when any rank
-    cannot set it up."""
+    must follow every rank's `gather` of the previous exchange, or its last
+    read of the slots after `wait` (e.g. through a collective in between).
+    `begin` re-arms the signals of the exchange `ring` before it, waiting on
+    the host until that exchange's copies are done. Raises
+    `CopyEngineUnavailable` on every rank alike when any rank cannot set it
+    up."""
 
     def __init__(
         self,
@@ -237,6 +250,14 @@ class SdmaAllGather:
             )  # fmt: skip
         SdmaCopyEngines.write_flag(stream, self.source, self.epoch)
         SdmaCopyEngines.write_flag(stream, hsa.value_pointer(start), 0)
+
+    def wait(self, chunk: int) -> None:
+        """Hold the current stream until every rank's rows of chunk `chunk`
+        are in `slots` (`[world, max_rows, width]` per width), for a consumer
+        that reads them there in place of `gather`, past the caches."""
+        _arrival_wait_kernel[(1,)](
+            self.words, self.epoch, chunk * self.world, self.rank, WORLD=self.world
+        )
 
     def gather(
         self,
