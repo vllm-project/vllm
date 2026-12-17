@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.states import RequestState
 
 
-@triton.jit(do_not_specialize=["L"])
+@triton.jit
 def _ngram_scan_kernel(
     token_ids_ptr,  # *int32  [max_num_reqs, token_ids_stride]
     token_ids_stride,
@@ -71,7 +71,7 @@ def _ngram_scan_kernel(
     while (k < MAX_N) and (tl.max(match.to(tl.int32), axis=0) != 0):
         tail_pos = seq_len - 1 - k
         src_pos = end_pos - k
-        can_check = match & (src_pos >= 0) & (tail_pos >= 0)
+        can_check = match & (src_pos >= 0)
         suf_val = tl.load(
             token_ids_ptr + row_off + tail_pos,
             mask=tail_pos >= 0,
@@ -93,7 +93,7 @@ def _ngram_scan_kernel(
     tl.store(scratch_ptr + scratch_off, block_best)
 
 
-@triton.jit(do_not_specialize=["L", "N_BLOCKS"])
+@triton.jit(do_not_specialize=["N_BLOCKS"])
 def _ngram_finalize_kernel(
     token_ids_ptr,  # *int32  [max_num_reqs, token_ids_stride]
     token_ids_stride,
@@ -240,28 +240,20 @@ class NgramGPUSpeculator(BaseSpeculator):
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
         num_reqs = input_batch.num_reqs
-        if dummy_run or num_reqs == 0:
+        if dummy_run:
             return self.drafts[:num_reqs]
 
         req_states = self.req_states
         token_ids = req_states.all_token_ids.gpu
         idx_mapping = input_batch.idx_mapping
 
-        # Bound the scan grid to the batch's CPU sequence-length upper bound so
-        # short/medium sequences do not launch full max_model_len grids.
-        # After post_update, total_len <= seq_lens_cpu_upper_bound + 1, so the
-        # rightmost candidate end_pos (total_len - 2) is < seq_lens_cpu_upper_bound.
-        seq_lens_ub = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
-        if seq_lens_ub is not None:
-            max_cand_len = int(seq_lens_ub[:num_reqs].max())
-            prefill_len_np = getattr(input_batch, "prefill_len_np", None)
-            if prefill_len_np is not None:
-                max_cand_len = max(max_cand_len, int(prefill_len_np[:num_reqs].max()))
-            active_blocks = min(
-                self.n_blocks, max(1, triton.cdiv(max_cand_len, self.block_l))
-            )
-        else:
-            active_blocks = self.n_blocks
+        # total_len <= seq_lens_cpu_upper_bound + 1 after post_update, so every
+        # candidate match end position (<= total_len - 2) lies in active_blocks.
+        seq_lens_ub = input_batch.seq_lens_cpu_upper_bound.numpy()[:num_reqs]
+        max_seq_len = int(seq_lens_ub.max())
+        active_blocks = min(
+            self.n_blocks, max(1, triton.cdiv(max_seq_len, self.block_l))
+        )
 
         _ngram_scan_kernel[(num_reqs, active_blocks)](
             token_ids,

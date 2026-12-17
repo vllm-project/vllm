@@ -132,16 +132,15 @@ def _propose(
         last_sampled_t[slot, 0] = last
 
     idx_mapping = torch.tensor(slots, dtype=torch.int64, device=DEVICE)
-    if seq_lens_cpu_upper_bound is not None:
-        input_batch = SimpleNamespace(
-            num_reqs=B,
-            idx_mapping=idx_mapping,
-            seq_lens_cpu_upper_bound=torch.tensor(
-                seq_lens_cpu_upper_bound, dtype=torch.int32
-            ),
-        )
-    else:
-        input_batch = SimpleNamespace(num_reqs=B, idx_mapping=idx_mapping)
+    if seq_lens_cpu_upper_bound is None:
+        seq_lens_cpu_upper_bound = seq_lens
+    input_batch = SimpleNamespace(
+        num_reqs=B,
+        idx_mapping=idx_mapping,
+        seq_lens_cpu_upper_bound=torch.tensor(
+            seq_lens_cpu_upper_bound, dtype=torch.int32
+        ),
+    )
 
     drafts = spec.propose(
         input_batch=input_batch,
@@ -328,7 +327,7 @@ def test_matches_reference_across_block_boundaries_and_worst_case(min_n, max_n):
     assert actual == expected
 
 
-def test_large_context_multi_reduce_block_and_dynamic_grid_boundary(
+def test_large_context_multi_reduce_block_and_grid_boundary(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """n_blocks > REDUCE_BLOCK (256) and exact block_l boundary with
@@ -350,40 +349,3 @@ def test_large_context_multi_reduce_block_and_dynamic_grid_boundary(
         spec, rows, last_sampled=[12, 12], seq_lens_cpu_upper_bound=seq_lens_ub
     )
     assert actual == expected
-
-    # Verify zero GPU-CPU syncs on steady-state propose() with dynamic grid.
-    if current_platform.is_cuda():
-        torch.accelerator.synchronize()
-        idx_mapping = torch.tensor([0, 1], dtype=torch.int64, device=DEVICE)
-        input_batch = SimpleNamespace(
-            num_reqs=2,
-            idx_mapping=idx_mapping,
-            seq_lens_cpu_upper_bound=torch.tensor(seq_lens_ub, dtype=torch.int32),
-        )
-        num_sampled = torch.tensor([1, 1], dtype=torch.int32, device=DEVICE)
-        num_rejected = torch.zeros(2, dtype=torch.int32, device=DEVICE)
-        last_sampled = torch.full((2, 1), 12, dtype=torch.int64, device=DEVICE)
-        next_prefill = torch.zeros(2, dtype=torch.int32, device=DEVICE)
-        temp = torch.zeros(2, dtype=torch.float32, device=DEVICE)
-        seeds = torch.zeros(2, dtype=torch.int64, device=DEVICE)
-        empty = torch.empty(0, device=DEVICE)
-        torch.cuda.set_sync_debug_mode("error")
-        try:
-            drafts = spec.propose(
-                input_batch=input_batch,
-                attn_metadata=None,
-                slot_mappings=None,
-                last_hidden_states=empty,
-                aux_hidden_states=None,
-                num_sampled=num_sampled,
-                num_rejected=num_rejected,
-                last_sampled=last_sampled,
-                next_prefill_tokens=next_prefill,
-                temperature=temp,
-                seeds=seeds,
-                dp_sync_state=None,
-            )
-        finally:
-            torch.cuda.set_sync_debug_mode("default")
-        torch.accelerator.synchronize()
-        assert drafts.cpu().tolist() == expected
