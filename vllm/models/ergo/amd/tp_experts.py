@@ -230,6 +230,18 @@ class ErgoRoutedExperts(RoutedExperts):
 
 
 CeGathers = tuple["SdmaAllGather", "SdmaAllGather", "SdmaAllGather"]
+_ONES: dict[torch.device, torch.Tensor] = {}
+
+
+def _ones(rows: int, cols: int, device: torch.device) -> torch.Tensor:
+    """A shared fp32 ones buffer of at least `rows x cols` on `device` (the
+    unit route weights the sorts read)."""
+    buf = _ONES.get(device)
+    if buf is None or buf.numel() < rows * cols:
+        buf = _ONES[device] = torch.ones(
+            rows * cols, dtype=torch.float32, device=device
+        )
+    return buf
 
 
 def copy_engine_gathers(
@@ -295,6 +307,8 @@ class HsplitExperts:
         inter_slice = routed.w13_weight.shape[1]
         self._w2_like = like.expand(num_experts, self.hidden, inter_slice // 2)
         self._w1_like = like.expand(num_experts, 1, hidden_slice // 2)
+        # unit route weights for the sorts, made before any graph capture
+        self._ones = _ones(moe.max_tokens, moe.top_k, routed.w2_weight.device)
 
     def take_shared(self, act: torch.Tensor) -> None:
         """This step's shared intermediate `act` (`[tokens, I_shared / tp]`):
@@ -320,7 +334,7 @@ class HsplitExperts:
         num_tokens, top_k = topk_ids.shape
         num_routes = num_tokens * top_k
         topk_ids = topk_ids.to(torch.int32)
-        ones = torch.ones(num_tokens, top_k, dtype=torch.float32, device=x.device)
+        ones = self._ones[:num_routes].view(num_tokens, top_k)
         mxfp8 = self.mxfp8 and num_routes >= MXFP8_MIN_ROUTES
         act, self.shared_act = self.shared_act, None
         pushed, self._shared_pushed = self._shared_pushed, False
