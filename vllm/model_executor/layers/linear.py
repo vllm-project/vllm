@@ -35,6 +35,7 @@ from vllm.model_executor.layers.utils import (
     dispatch_unquantized_gemm,
     maybe_pad_weight_avoid_cache_aliasing,
     maybe_use_skinny_gemm,
+    uses_flashinfer_bf16_dispatch,
 )
 from vllm.model_executor.parameter import (
     BasevLLMParameter,
@@ -177,6 +178,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             config.kernel_config.linear_backend if config is not None else "auto"
         )
         self._gemm_impl = dispatch_unquantized_gemm(linear_backend)
+        # The JSON-tuned FlashInfer backend owns every BF16 GEMM of the layer:
+        # no skinny GEMM plans, torch where its tuning file has no tactic.
+        self.uses_flashinfer_bf16_dispatch = uses_flashinfer_bf16_dispatch(
+            linear_backend
+        )
 
     def create_weights(
         self,
@@ -220,7 +226,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
             dispatch_cpu_unquantized_gemm(layer, remove_weight=True)
         elif current_platform.is_rocm():
             layer.weight.data = maybe_pad_weight_avoid_cache_aliasing(layer.weight.data)
-        elif self._gemm_impl is cuda_unquantized_gemm:
+        elif (
+            self._gemm_impl is cuda_unquantized_gemm
+            and not self.uses_flashinfer_bf16_dispatch
+        ):
             maybe_use_skinny_gemm(layer)
 
     def apply(

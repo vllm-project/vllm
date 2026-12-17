@@ -16,6 +16,8 @@ import torch
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
+    _LINEAR_BACKEND_KERNEL_MAP,
+    _POSSIBLE_FP8_KERNELS,
     _POSSIBLE_KERNELS,
     _POSSIBLE_NVFP4_KERNELS,
     AiterInt8LinearKernel,
@@ -37,6 +39,7 @@ from vllm.model_executor.kernels.linear import (
     XPUW8A16Fp8LinearKernel,
     _get_linear_backend,
     _resolve_backend_kernels,
+    choose_scaled_mm_linear_kernel,
     init_fp8_linear_kernel,
     init_int8_linear_kernel,
     register_linear_kernel,
@@ -124,6 +127,134 @@ def test_fp8_linear_backend_override(platform_mock, _, monkeypatch, strict):
                 init_kernel()
         else:
             assert type(init_kernel()) is HummingFp8LinearKernel
+
+
+@pytest.mark.parametrize(
+    "activation_key,weight_key",
+    [
+        (kFp8StaticTensorSym, kFp8StaticTensorSym),
+        (kFp8DynamicTokenSym, kFp8StaticChannelSym),
+    ],
+    ids=["per_tensor", "per_token_per_channel"],
+)
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_fp8_kernel_with_flashinfer_linear_backend_matches_auto(
+    platform_mock, monkeypatch, activation_key, weight_key
+):
+    """--linear-backend=flashinfer is about BF16 GEMMs: an FP8 layer gets the
+    kernel it gets with auto, including when FlashInfer's FP8 kernel cannot take
+    its scales. Only the hardware checks are replaced."""
+    platform_mock._enum = PlatformEnum.CUDA
+    for kernel in _POSSIBLE_FP8_KERNELS[PlatformEnum.CUDA]:
+        supported = MagicMock(return_value=(True, None))
+        monkeypatch.setattr(kernel, "is_supported", supported)
+    config = Fp8LinearLayerConfig(
+        weight_quant_key=weight_key,
+        activation_quant_key=activation_key,
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+        weight_shape=(128, 128),
+    )
+
+    def chosen(linear_backend: str) -> type:
+        kernel_config = KernelConfig(linear_backend=linear_backend)
+        with set_current_vllm_config(VllmConfig(kernel_config=kernel_config)):
+            return choose_scaled_mm_linear_kernel(
+                config=config,
+                possible_kernels=_POSSIBLE_FP8_KERNELS,
+                compute_capability=100,
+                quantization="fp8_w8a8",
+                activation_quant_key=activation_key,
+            )
+
+    assert chosen("flashinfer") is chosen("auto")
+
+
+def _fake_cuda_with_flashinfer_bf16(monkeypatch, supported: bool, tuned: bool):
+    """A CUDA platform where FlashInfer's BF16 auto backend is (un)supported
+    and a tuning file for the model does (not) load; no GPU is touched."""
+    import dataclasses
+
+    from vllm.model_executor.layers import utils as layer_utils
+
+    for name, value in (("is_rocm", False), ("is_cpu", False), ("is_cuda", True)):
+        monkeypatch.setattr(layer_utils.current_platform, name, lambda v=value: v)
+    monkeypatch.setattr(
+        layer_utils, "is_flashinfer_auto_bf16_gemm_supported", lambda: supported
+    )
+    monkeypatch.setattr(
+        layer_utils, "load_flashinfer_bf16_tuning_for_current_model", lambda: tuned
+    )
+    monkeypatch.setattr(
+        layer_utils, "flashinfer_bf16_unusable_tuning_file", lambda: None
+    )
+    spec = layer_utils._FLASHINFER_BF16_BACKENDS["flashinfer"]
+    monkeypatch.setitem(
+        layer_utils._FLASHINFER_BF16_BACKENDS,
+        "flashinfer",
+        dataclasses.replace(spec, is_supported=lambda: supported),
+    )
+    return layer_utils
+
+
+@pytest.mark.parametrize(
+    "supported,tuned",
+    [(False, False), (True, False)],
+    ids=["flashinfer_unsupported", "no_tuning_file"],
+)
+def test_default_flashinfer_falls_back_to_auto_unquantized_gemm(
+    monkeypatch, supported, tuned
+):
+    """Without FlashInfer's BF16 backend on the GPU, or without a tuning file
+    for the model, the default --linear-backend=flashinfer keeps the automatic
+    unquantized GEMM and its skinny GEMM plans and model-specific GEMMs."""
+    layer_utils = _fake_cuda_with_flashinfer_bf16(monkeypatch, supported, tuned)
+
+    assert KernelConfig().linear_backend == "flashinfer"
+    for backend in ("flashinfer", "auto"):
+        assert (
+            layer_utils.dispatch_unquantized_gemm(backend)
+            is layer_utils.cuda_unquantized_gemm
+        )
+        assert not layer_utils.uses_flashinfer_bf16_dispatch(backend)
+
+
+def test_flashinfer_bf16_dispatch_only_with_support_and_tuning_file(monkeypatch):
+    """FlashInfer takes the BF16 GEMMs over from the skinny GEMM plans only on
+    supported GPUs with a loaded tuning file, and never with an explicit auto."""
+    layer_utils = _fake_cuda_with_flashinfer_bf16(monkeypatch, True, True)
+
+    assert layer_utils.uses_flashinfer_bf16_dispatch("flashinfer")
+    assert not layer_utils.uses_flashinfer_bf16_dispatch("auto")
+    assert (
+        layer_utils.dispatch_unquantized_gemm("auto")
+        is layer_utils.cuda_unquantized_gemm
+    )
+
+
+def test_default_flashinfer_keeps_auto_kernel_candidates():
+    """The default backend puts FlashInfer kernels first and keeps every
+    automatic candidate after them; layer types without a FlashInfer kernel get
+    the automatic list unchanged."""
+    (fi_kernel,) = _LINEAR_BACKEND_KERNEL_MAP["flashinfer"]
+    kernels: list[type] = [int, fi_kernel, float]
+    other: list[type] = [int, float]
+    with set_current_vllm_config(VllmConfig(kernel_config=KernelConfig())):
+        assert _get_linear_backend(quantization="nvfp4_w4a4") == "flashinfer"
+        assert _resolve_backend_kernels(kernels, "test", quantization="nvfp4_w4a4") == [
+            fi_kernel,
+            int,
+            float,
+        ]
+        assert (
+            _resolve_backend_kernels(other, "test", quantization="int8_w8a8") is other
+        )
+    auto = VllmConfig(kernel_config=KernelConfig(linear_backend="auto"))
+    with set_current_vllm_config(auto):
+        assert (
+            _resolve_backend_kernels(kernels, "test", quantization="nvfp4_w4a4")
+            is kernels
+        )
 
 
 def test_is_supported_is_abstract():

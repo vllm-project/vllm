@@ -50,7 +50,10 @@ class AiterMxfp4LinearKernel(MxFp4LinearKernel):
             return False, "current platform does not support native MXFP4 computation"
 
         from vllm._aiter_ops import is_aiter_found_and_supported
-        from vllm.model_executor.kernels.linear import _get_linear_backend
+        from vllm.model_executor.kernels.linear import (
+            _AUTO_LINEAR_BACKENDS,
+            _get_linear_backend,
+        )
 
         linear_backend = _get_linear_backend(quantization="mxfp4")
 
@@ -58,7 +61,7 @@ class AiterMxfp4LinearKernel(MxFp4LinearKernel):
             current_platform.is_rocm()
             and current_platform.supports_mx()
             and "AiterMxfp4LinearKernel" not in envs.VLLM_DISABLED_KERNELS
-            and linear_backend == "auto"
+            and linear_backend in _AUTO_LINEAR_BACKENDS
             and not is_aiter_found_and_supported()
         ):
             logger.warning_once(

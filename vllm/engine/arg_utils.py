@@ -553,7 +553,9 @@ class EngineArgs:
     )
     enable_ep_weight_filter: bool = ParallelConfig.enable_ep_weight_filter
     moe_backend: MoEBackend = KernelConfig.moe_backend
-    linear_backend: LinearBackend = KernelConfig.linear_backend
+    # None: not given, keep `kernel_config.linear_backend`. An explicit "auto"
+    # overrides the "flashinfer" default.
+    linear_backend: LinearBackend | None = None
     sparse_indexer_topk_backend: SparseIndexerTopkBackend = (
         KernelConfig.sparse_indexer_topk_backend
     )
@@ -1945,6 +1947,7 @@ class EngineArgs:
         kernel_group.add_argument("--moe-backend", **moe_backend_kwargs)
         linear_backend_kwargs = kernel_kwargs["linear_backend"]
         linear_backend_kwargs["type"] = lambda s: s.lower().replace("-", "_")
+        linear_backend_kwargs["default"] = None
         kernel_group.add_argument("--linear-backend", **linear_backend_kwargs)
         sparse_indexer_topk_kwargs = kernel_kwargs["sparse_indexer_topk_backend"]
         sparse_indexer_topk_kwargs["type"] = lambda s: s.lower().replace("-", "_")
@@ -2958,7 +2961,7 @@ class EngineArgs:
             kernel_config.monokernel = True
         if self.moe_backend != "auto":
             kernel_config.moe_backend = self.moe_backend
-        if self.linear_backend != "auto":
+        if self.linear_backend is not None:
             kernel_config.linear_backend = self.linear_backend
         if self.sparse_indexer_topk_backend != "auto":
             kernel_config.sparse_indexer_topk_backend = self.sparse_indexer_topk_backend

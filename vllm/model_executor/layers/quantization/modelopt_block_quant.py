@@ -265,10 +265,16 @@ class ModelOptBlockQuantLinearMethod(LinearMethodBase):
         self.codec = codec.lower()
         self.block_size, self.block_bytes = B12X_BLOCK_CODECS[self.codec]
         self.is_embedding = False
-        from vllm.model_executor.kernels.linear import _get_linear_backend
+        from vllm.model_executor.kernels.linear import (
+            _AUTO_LINEAR_BACKENDS,
+            _get_linear_backend,
+        )
         from vllm.utils.b12x import get_b12x_blockscaled
 
-        if _get_linear_backend(quantization=self.codec) not in ("auto", "b12x"):
+        if _get_linear_backend(quantization=self.codec) not in (
+            *_AUTO_LINEAR_BACKENDS,
+            "b12x",
+        ):
             raise ValueError(
                 "Block-quantized dense weights require the b12x linear backend"
             )

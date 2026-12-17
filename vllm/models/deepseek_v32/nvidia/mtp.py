@@ -19,6 +19,7 @@ from vllm.model_executor.layers.fused_moe import (
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.utils import get_flashinfer_bf16_dispatch
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -68,11 +69,15 @@ class DeepseekV32MultiTokenPredictorLayer(nn.Module):
         self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.eh_proj = nn.Linear(config.hidden_size * 2, config.hidden_size, bias=False)
         # The draft hf_config reports deepseek_mtp; the target keeps glm_moe_dsa.
+        is_glm52 = vllm_config.model_config.hf_config.model_type == "glm_moe_dsa"
         self._eh_plan = (
             build_glm52_plan(self.eh_proj.weight, vllm_config.model_config.dtype)
-            if vllm_config.model_config.hf_config.model_type == "glm_moe_dsa"
+            if is_glm52
             else None
         )
+        # --linear-backend=flashinfer: eh_proj (a plain nn.Linear) uses the
+        # unified BF16 dispatch instead of the GLM-5.2 plan.
+        self._eh_gemm = get_flashinfer_bf16_dispatch() if is_glm52 else None
 
         topk_indices_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
@@ -136,7 +141,10 @@ class DeepseekV32MultiTokenPredictorLayer(nn.Module):
                     forward_context.is_padding, eh_input
                 )
             eh_input = sp_shard(eh_input)
-        hidden_states = run_glm52_plan(self._eh_plan, eh_input, self.eh_proj.weight)
+        if self._eh_gemm is not None:
+            hidden_states = self._eh_gemm(self.eh_proj, eh_input, self.eh_proj.weight)
+        else:
+            hidden_states = run_glm52_plan(self._eh_plan, eh_input, self.eh_proj.weight)
         if hidden_states is None:
             hidden_states = self.eh_proj(eh_input)
         hidden_states, residual = self.mtp_block(

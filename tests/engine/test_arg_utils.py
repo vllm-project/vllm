@@ -944,6 +944,54 @@ def test_ir_op_priority():
         ).create_engine_config()
 
 
+@pytest.mark.parametrize(
+    ("cli_args", "expected"),
+    [
+        ([], "flashinfer"),
+        (["--linear-backend", "auto"], "auto"),
+        (["--linear-backend", "flashinfer-cutlass"], "flashinfer_cutlass"),
+        (["--kernel-config", '{"linear_backend": "auto"}'], "auto"),
+        (["--kernel-config", '{"linear_backend": "cutlass"}'], "cutlass"),
+        (
+            [
+                "--kernel-config",
+                '{"linear_backend": "cutlass"}',
+                "--linear-backend",
+                "auto",
+            ],
+            "auto",
+        ),
+    ],
+)
+def test_linear_backend(cli_args, expected):
+    """FlashInfer is the default; an explicit --linear-backend, auto included,
+    overrides kernel_config, which is kept when the flag is absent."""
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    engine_args = EngineArgs.from_cli_args(parser.parse_args(cli_args))
+    assert engine_args.linear_backend == (
+        None if "--linear-backend" not in cli_args else expected
+    )
+    kernel_config = engine_args.create_engine_config().kernel_config
+    assert kernel_config.linear_backend == expected
+
+
+def test_linear_backend_keeps_kernel_config_per_quant_overrides():
+    from vllm.config.kernel import KernelConfig
+
+    overrides = {"nvfp4_w4a16": "humming"}
+    kernel_config = (
+        EngineArgs(
+            kernel_config=KernelConfig(
+                linear_backend="auto", linear_backend_per_quant=overrides
+            )
+        )
+        .create_engine_config()
+        .kernel_config
+    )
+    assert kernel_config.linear_backend == "auto"
+    assert kernel_config.linear_backend_per_quant == overrides
+
+
 def test_ir_op_priority_deprecation_warning(caplog_vllm, disable_log_dedup):
     """Setting ir_op_priority warns users because vLLM IR is being removed."""
     from vllm.config.kernel import IrOpPriorityConfig, KernelConfig

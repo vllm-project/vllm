@@ -121,7 +121,10 @@ def validate_deployment(config: VllmConfig) -> None:
             "weight offloading is unqualified",
         ),
         (parallel.enable_dbo or parallel.ubatch_size > 1, "DBO is unqualified"),
-        (config.kernel_config.linear_backend != "auto", "requires linear_backend=auto"),
+        (
+            config.kernel_config.linear_backend not in ("auto", "flashinfer"),
+            "requires linear_backend=auto",
+        ),
         (config.compilation_config.mode != 0, "requires eager compilation mode=0"),
         (
             config.compilation_config.cudagraph_mode

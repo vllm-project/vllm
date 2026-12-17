@@ -4,6 +4,7 @@
 import torch
 
 from vllm.model_executor.kernels.linear import (
+    _AUTO_LINEAR_BACKENDS,
     HummingHadamardNvFp4LinearKernel,
     _get_linear_backend,
 )
@@ -45,7 +46,8 @@ def is_humming_hadamard_fp4_scheme(
             scheme.type == "hadamard" and scheme.head_dim in HADAMARD_BLOCK_SIZES
             for scheme in schemes
         )
-        and _get_linear_backend(quantization="nvfp4_w4a4") in ("auto", "humming")
+        and _get_linear_backend(quantization="nvfp4_w4a4")
+        in (*_AUTO_LINEAR_BACKENDS, "humming")
         and HummingHadamardNvFp4LinearKernel.is_supported()[0]
     )
 
