@@ -192,6 +192,7 @@ class MyConfig(PreTrainedConfig):
 
 - `base_model_tp_plan` is a `dict` that maps fully qualified layer name patterns to tensor parallel styles (currently only `"colwise"` and `"rowwise"` are supported).
     - vLLM infers the tensor parallel style of standard attention (`q`/`k`/`v`/`o_proj`) and gated-MLP/experts (`gate`/`up`/`down_proj`) projections if it can fuse them, so these may not need to be listed. `base_model_tp_plan` is only _required_ for layers that do not follow these patterns; any linear that is neither fused nor named in the plan is replicated.
+    - If vLLM fuses projections but cannot find the output projection that consumes them, or q/k/v are viewed with a fixed head count instead of `-1`, it only shards them if the plan makes all of them `"colwise"`, and replicates them otherwise.
 - `base_model_pp_plan` is a `dict` that maps direct child layer names to `tuple`s of `list`s of `str`s:
     - You only need to do this for layers which are not present on all pipeline stages
     - vLLM assumes that there will be only one `nn.ModuleList`, which is distributed across the pipeline stages
@@ -858,8 +859,10 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     (FP8 `o_proj` is not validated, and the Ulysses prefill requires BF16). The DSpark
     draft (it does not take `--quantization-config`), the router and `lm_head`
     stay BF16. It lowers decode step time and frees BF16 weight memory for the KV
-    cache. It cannot be combined with LoRA,
-    `--monokernel` or `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`/`INT3`.
+    cache. With `--monokernel`, the launches for 1-4 requests read the FP8
+    weights and their row scales in place (W8A16); 5+ requests run the FP8
+    layers. It cannot be combined with LoRA or
+    `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`/`INT3`.
 
 !!! note
     Both Nemotron Nano architecture names and `NemotronH_Omni_Reasoning_V3` map to
