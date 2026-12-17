@@ -271,17 +271,30 @@ def test_init_mxfp8_linear_kernel_rocm_monokernel():
 
 
 @pytest.mark.parametrize(
-    ("linear_backend", "expected_kernel_cls"),
-    [("auto", RocmDotScaledMxfp8LinearKernel), ("aiter", AiterTritonMxfp8LinearKernel)],
+    ("linear_backend", "flydsl_tuned", "expected_kernel_cls"),
+    [
+        ("auto", True, RocmDotScaledMxfp8LinearKernel),
+        ("auto", False, AiterTritonMxfp8LinearKernel),
+        ("aiter", True, AiterTritonMxfp8LinearKernel),
+    ],
 )
-def test_modelopt_mxfp8_32x32_blocks_rocm(linear_backend, expected_kernel_cls):
+def test_modelopt_mxfp8_32x32_blocks_rocm(
+    linear_backend, flydsl_tuned, expected_kernel_cls
+):
     """A ModelOpt checkpoint with 32x32 scale blocks (DeepSeek V4.1) stays on the
-    native kernel, which keeps the blocks, even for a shape AITER has tuned,
-    unless --linear-backend=aiter forces AITER."""
+    native kernel, which keeps the blocks, when AITER has tuned FlyDSL block-scaled
+    rows for the shape, unless --linear-backend=aiter forces AITER."""
     spec = QuantSpec(weight=kMxfp8Static, activation=kMxfp8Dynamic)
     rt = RuntimeDtypes(torch.bfloat16, torch.bfloat16)
     ctx = CkptCtx(scale_block_size=(32, 32))
-    with _patch_rocm_platform(linear_backend):
+    with (
+        _patch_rocm_platform(linear_backend),
+        patch(
+            "vllm.model_executor.kernels.linear.mxfp8.aiter.rocm_aiter_ops."
+            "is_mxfp8_block32_bpreshuffle_gemm_tuned",
+            return_value=flydsl_tuned,
+        ),
+    ):
         kernel = select_linear_kernel(
             spec, torch.nn.Module(), rt, _AITER_TUNED_SHAPE, ctx
         )
