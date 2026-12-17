@@ -341,7 +341,8 @@ class ModelRunnerOutput:
     # req_id -> num_nans_in_logits
     num_nans_in_logits: dict[str, int] | None = None
 
-    # information related to cudagraph execution
+    # The step's CUDA graph mode and padding. Always set for real steps: it is
+    # a few ints, and feeds the always-on Prometheus metrics.
     cudagraph_stats: CUDAGraphStat | None = None
 
     # Draft tokens per request that came out of the drafter, in req_ids order.

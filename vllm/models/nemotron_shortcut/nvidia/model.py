@@ -57,6 +57,8 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
+from . import resid_fast as _resid_fast
+from . import resid_quant as _resid_quant
 from .gdp import NemotronShortcutGDPMixer, gdp_state_dtype, gdp_state_shape
 from .mlp import NemotronShortcutMLP
 from .moe import NemotronShortcutMoE
@@ -196,7 +198,11 @@ class NemotronShortcutSparseAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
         )
-        self.attn.indexer_projections = (self.indexer["q_proj"], self.indexer["k_proj"])
+        # Looked up per call: LoRA replaces the indexer's modules after init.
+        self.attn.indexer_projections = lambda: (
+            self.indexer["q_proj"],
+            self.indexer["k_proj"],
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.forward_projected(*self.project(hidden_states))
@@ -235,11 +241,20 @@ class NemotronShortcutWideResidualRead(nn.Module):
         super().__init__()
         self.num_streams = config.wide_residual_num_streams
         self.logit = nn.Parameter(torch.empty(self.num_streams))
+        # sigmoid(logit), set once the weights are loaded.
+        self.register_buffer(
+            "factors",
+            torch.empty(self.num_streams, dtype=torch.float32),
+            persistent=False,
+        )
+
+    def process_weights_after_loading(self) -> None:
+        with torch.no_grad():
+            self.factors.copy_(torch.sigmoid(self.logit.float()))
 
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
         streams = streams.unflatten(-1, (self.num_streams, -1))
-        factors = torch.sigmoid(self.logit.float()).to(streams.dtype)
-        return torch.matmul(factors, streams)
+        return torch.matmul(self.factors.to(streams.dtype), streams)
 
 
 class NemotronShortcutWideResidualConnection(nn.Module):
@@ -255,23 +270,41 @@ class NemotronShortcutWideResidualConnection(nn.Module):
             self.retention_logit = nn.Parameter(torch.empty(self.num_streams))
         else:
             self.register_parameter("retention_logit", None)
+        # The ports' factors, set once the weights are loaded: sigmoid(r_k),
+        # 2 sigmoid(w_k) and gamma_k = 1 - max_forget * sigmoid(-g_k).
+        factors = torch.empty(self.num_streams, dtype=torch.float32)
+        self.register_buffer("read_factors", factors.clone(), persistent=False)
+        self.register_buffer("write_factors", factors.clone(), persistent=False)
+        self.register_buffer(
+            "retention_factors",
+            None if self.retention_logit is None else factors,
+            persistent=False,
+        )
+
+    def process_weights_after_loading(self) -> None:
+        with torch.no_grad():
+            self.read_factors.copy_(torch.sigmoid(self.read_logit.float()))
+            self.write_factors.copy_(2.0 * torch.sigmoid(self.write_logit.float()))
+            if self.retention_logit is not None:
+                self.retention_factors.copy_(
+                    1.0
+                    - self.retention_max_forget
+                    * torch.sigmoid(-self.retention_logit.float())
+                )
 
     def read(self, streams: torch.Tensor, norm: RMSNorm) -> torch.Tensor:
         streams = streams.unflatten(-1, (self.num_streams, -1))
-        factors = torch.sigmoid(self.read_logit.float()).to(streams.dtype)
+        factors = self.read_factors.to(streams.dtype)
         return norm(torch.matmul(factors, streams).to(norm.weight.dtype))
 
     def write(self, streams: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
         """`Y_k = gamma_k X_k + 2 sigmoid(w_k) U` for every stream `k`."""
         streams = streams.unflatten(-1, (self.num_streams, -1))
         update = update.to(streams.dtype).unsqueeze(-2)
-        write = 2.0 * torch.sigmoid(self.write_logit.float())
-        write = write.to(streams.dtype).unsqueeze(-1)
-        if self.retention_logit is not None:
-            retention = 1.0 - self.retention_max_forget * torch.sigmoid(
-                -self.retention_logit.float()
-            )
-            streams = streams * retention.to(streams.dtype).unsqueeze(-1)
+        write = self.write_factors.to(streams.dtype).unsqueeze(-1)
+        if self.retention_factors is not None:
+            retention = self.retention_factors.to(streams.dtype).unsqueeze(-1)
+            streams = streams * retention
         return torch.addcmul(streams, update, write).flatten(-2)
 
 
@@ -467,12 +500,16 @@ class ShortcutMoELayer(nn.Module):
         # The attention or GDP op ends a piecewise CUDA graph piece, which must
         # not end with the dispatch still in flight.
         dispatch = self.moe.receive_staged(dispatch, projections)
-        streams = self.mixer_residual_connection.write(streams, self.mix(*projections))
+        mixer_output = self.mix(*projections)
+        streams = self.mixer_residual_connection.write(streams, mixer_output)
 
         shared_input = self.moe_residual_connection.read(
             streams, self.pre_moe_layernorm
         )
-        combine = self.moe.run_staged_experts(dispatch, streams)
+        # The routed experts only need ordering after the mixer. The mixer output
+        # gives it, while the written streams (fp32, num_streams * hidden wide)
+        # would make inductor materialize a copy of them for the opaque op.
+        combine = self.moe.run_staged_experts(dispatch, mixer_output)
         moe_output = self.moe.finish_staged(combine, shared_input)
         if self.shortcut_post_norm is not None:
             moe_output = self.shortcut_post_norm(moe_output)
@@ -716,6 +753,39 @@ class NemotronShortcutTextModel(nn.Module):
         self._make_empty_streams = make_empty_intermediate_tensors_factory(
             ["hidden_states"], config.hidden_size * config.wide_residual_num_streams
         )
+        # Fused wide-residual boundary kernels (resid_fast.py) where the model
+        # and the config allow them, and on top of them the residual / norm /
+        # quant folds (resid_quant.py); both bit-identical to the compiled
+        # blocks. The choice depends on the config alone, so it is part of the
+        # compile-cache key.
+        self.resid_fast = False
+        self.resid_quant = False
+        why_not = _resid_fast.model_supported(self, vllm_config)
+        if why_not is not None:
+            logger.info_once("fused residual off: %s", why_not, scope="global")
+            return
+        _resid_fast.register_ops()
+        self.resid_fast = True
+        logger.info_once(
+            "fused residual: fused wide-residual kernels enabled (small-T kernel "
+            "for T <= %d, with PDL for T <= %d)",
+            _resid_fast.SMALLT_MAX,
+            min(_resid_fast.SMALLT_PDL_MAX, _resid_fast.SMALLT_MAX),
+            scope="global",
+        )
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        if max_tokens > _resid_fast.SMALLT_MAX:
+            # The fold kernels are small-T kernels.
+            logger.info_once(
+                "residual / quant folds off: max_num_batched_tokens %d > %d",
+                max_tokens,
+                _resid_fast.SMALLT_MAX,
+                scope="global",
+            )
+            return
+        _resid_quant.prepare(self, vllm_config)
+        self.resid_quant = True
+        logger.info_once("residual / quant folds enabled", scope="global")
 
     def make_empty_intermediate_tensors(
         self, batch_size: int, dtype: torch.dtype, device: torch.device
@@ -742,6 +812,11 @@ class NemotronShortcutTextModel(nn.Module):
             streams = inputs_embeds.repeat(1, self.config.wide_residual_num_streams)
             if self.config.residual_in_fp32:
                 streams = streams.float()
+            # Single-stage only: all blocks plus the final readout norm.
+            if self.resid_quant:
+                return _resid_quant.forward_backbone(self, streams)
+            if self.resid_fast:
+                return _resid_fast.forward_backbone(self, streams)
         else:
             assert intermediate_tensors is not None
             streams = intermediate_tensors["hidden_states"]
