@@ -11,7 +11,7 @@ with zero extra GPU-to-host copy.
 
 import secrets
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
@@ -36,7 +36,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SinkFullAttentionManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     CompletedTransfer,
@@ -57,8 +57,6 @@ from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 if TYPE_CHECKING:
-    import torch
-
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
 
@@ -275,7 +273,7 @@ class MooncakeRD2HScheduler:
         make_pull: Callable[["Request", int, list[list[int]], list[list[int]]], Any],
     ):
         self.spec = spec
-        manager = spec.get_manager()
+        manager = spec.get_manager(None)
         assert isinstance(manager, CPUOffloadingManager)
         self.manager = manager
         self.world_size = vllm_config.parallel_config.world_size
@@ -800,15 +798,20 @@ class MooncakeRD2HWorker:
 
     def register_kv_caches(
         self,
-        kv_caches: dict[str, "torch.Tensor"],
+        kv_caches: KVCacheViews,
         *,
-        physical_blocks_per_logical_kv_block: int,
+        physical_blocks_per_logical_kv_block: Sequence[int] | int,
     ) -> None:
-        if physical_blocks_per_logical_kv_block != 1:
+        ratios = (
+            (physical_blocks_per_logical_kv_block,)
+            if isinstance(physical_blocks_per_logical_kv_block, int)
+            else tuple(physical_blocks_per_logical_kv_block)
+        )
+        if any(ratio != 1 for ratio in ratios):
             raise ValueError(
                 "Mooncake RD2H does not support logical blocks split into "
                 "multiple kernel blocks "
-                f"(ratio={physical_blocks_per_logical_kv_block})."
+                f"(ratios={list(ratios)})."
             )
         canonical_kv_caches, ref_infos = build_canonical_kv_caches(
             self._vllm_config, self._kv_cache_config, kv_caches

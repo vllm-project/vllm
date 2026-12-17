@@ -50,7 +50,10 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheBlockSpan,
     KVCacheConfig,
+    KVCacheMemory,
+    KVCacheViews,
     MambaSpec,
     MLAAttentionSpec,
 )
@@ -123,7 +126,8 @@ class _CPUSharedRegionRuntime(DeviceRuntime):
 @pytest.fixture(autouse=True)
 def _patch_cpu_offload_runtime(monkeypatch):
     monkeypatch.setattr(
-        "vllm.v1.kv_offload.cpu.spec._all_workers_barrier", lambda: None
+        "vllm.v1.kv_offload.cpu.spec.CPUOffloadingSpec._shared_region_barrier",
+        staticmethod(lambda: None),
     )
     monkeypatch.setattr(
         "vllm.v1.kv_offload.cpu.spec.get_device_runtime",
@@ -232,13 +236,43 @@ def _make_remote_request(
 def _make_kv_caches(
     num_blocks: int = 8, *, random: bool = False
 ) -> dict[str, torch.Tensor]:
-    shape = (num_blocks, 2, 16, 2, 64)
-    gen = (
-        (lambda: torch.randint(1, 100, shape, dtype=torch.float16).contiguous())
+    shape = (len(_LAYER_NAMES), num_blocks, 2, 16, 2, 64)
+    raw = (
+        torch.randint(1, 100, shape, dtype=torch.float16).contiguous()
         if random
-        else (lambda: torch.zeros(shape, dtype=torch.float16).contiguous())
+        else torch.zeros(shape, dtype=torch.float16).contiguous()
     )
-    return {name: gen() for name in _LAYER_NAMES}
+    return {name: raw[i] for i, name in enumerate(_LAYER_NAMES)}
+
+
+def _make_kv_cache_views(
+    kv_cfg: KVCacheConfig,
+    caches: dict[str, torch.Tensor],
+) -> KVCacheViews:
+    first = next(iter(caches.values()))
+    storage = first.untyped_storage()
+    base = torch.empty(0, dtype=torch.uint8, device=first.device).set_(
+        storage, 0, (storage.nbytes(),), (1,)
+    )
+    layer_spans: dict[str, tuple[KVCacheBlockSpan, ...]] = {}
+    segments: list[KVCacheBlockSpan] = []
+    for name, tensor in caches.items():
+        page_bytes = tensor[0].numel() * tensor.element_size()
+        block_stride = tensor.stride(0) * tensor.element_size()
+        offset = tensor.storage_offset() * tensor.element_size()
+        span = KVCacheBlockSpan(
+            pool=0, offset=offset, length=page_bytes, block_stride=block_stride
+        )
+        layer_spans[name] = (span,)
+        segments.append(span)
+    memory = KVCacheMemory(
+        base_tensors=(base,),
+        registration_tensors=((base,),),
+        segments=tuple(segments),
+        layer_spans=layer_spans,
+    )
+    kernel_block_sizes = tuple(g.block_size for g in kv_cfg.kv_cache_groups)
+    return KVCacheViews(caches, memory, kernel_block_sizes)
 
 
 class _FakeBlocks:
@@ -442,8 +476,8 @@ def test_rd2h_end_to_end_data_plane_roundtrip_and_row_aligned_host_mrs():
             _,
         ),
     ):
-        p_worker.register_kv_caches(p_caches)
-        d_worker.register_kv_caches(d_caches)
+        p_worker.register_kv_caches(_make_kv_cache_views(kv_cfg, p_caches))
+        d_worker.register_kv_caches(_make_kv_cache_views(kv_cfg, d_caches))
         assert d_worker._rd2h is not None and d_worker._rd2h.host_layout is not None
         assert d_worker._rd2h.host_layout.registered_row_offsets == [-1, -1]
 
@@ -572,13 +606,14 @@ def test_rd2h_protocol_version_and_layout_guards():
             _,
         ),
     ):
-        p_worker.register_kv_caches(_make_kv_caches(8))
-        d_worker.register_kv_caches(_make_kv_caches(8))
+        p_worker.register_kv_caches(_make_kv_cache_views(kv_cfg, _make_kv_caches(8)))
+        d_worker.register_kv_caches(_make_kv_cache_views(kv_cfg, _make_kv_caches(8)))
 
         assert d_worker._rd2h is not None
         with pytest.raises(ValueError, match="kernel blocks"):
             d_worker._rd2h.register_kv_caches(
-                _make_kv_caches(8), physical_blocks_per_logical_kv_block=2
+                _make_kv_cache_views(kv_cfg, _make_kv_caches(8)),
+                physical_blocks_per_logical_kv_block=[2],
             )
 
         pull = PullReqMeta(
@@ -636,7 +671,7 @@ def test_rd2h_dual_layout_id_ack_isolation():
     with mooncake_register_worker(
         kv_cfg, kv_role="kv_consumer", vllm_config=vllm_d
     ) as (worker, _):
-        worker.register_kv_caches(_make_kv_caches(8))
+        worker.register_kv_caches(_make_kv_cache_views(kv_cfg, _make_kv_caches(8)))
         assert worker._rd2h is not None and worker._rd2h.host_layout is not None
         host_id = worker._rd2h.host_layout.layout_id
 
