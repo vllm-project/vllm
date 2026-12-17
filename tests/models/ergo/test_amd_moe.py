@@ -12,6 +12,7 @@ from safetensors.torch import load_file, save_file
 
 from tests.models.ergo.test_mega_moe import (
     ENGINE_ARGS,
+    MEAN_GAP,
     SAMPLING_PARAMS,
     _assert_close,
     _prompt_logprobs,
@@ -23,15 +24,21 @@ from vllm.inputs import TokensPrompt
 from vllm.platforms import current_platform
 
 
-def _aiter_experts() -> tuple[str, str | None] | None:
-    """This GPU's AITER MXFP4 experts for Ergo and their activation format."""
+def _aiter_experts() -> tuple[str, str | None, dict] | None:
+    """This GPU's AITER MXFP4 experts for Ergo, their activation format and the
+    engine args both arms need."""
     if current_platform.is_rocm():
         from vllm.platforms.rocm import on_gfx950, on_gfx1250
 
         if on_gfx950():
-            return "ErgoAiterMxfp4Experts", None
+            return "ErgoAiterMxfp4Experts", None, {}
         if on_gfx1250():
-            return "AiterTritonMxfp4Mxfp8Experts", "mxfp8"
+            # The default, ROCM_ATTN, raises a hardware exception on gfx1250.
+            return (
+                "AiterTritonMxfp4Mxfp8Experts",
+                "mxfp8",
+                {"attention_backend": "TRITON_ATTN"},
+            )
     return None
 
 
@@ -93,7 +100,7 @@ def test_aiter_mxfp4_matches_triton_experts(
         TokensPrompt(prompt_token_ids=p) for p in _write_mxfp4_grid_checkpoint(tmp_path)
     ]
     assert AITER_EXPERTS is not None
-    aiter_experts, activation = AITER_EXPERTS
+    aiter_experts, activation, device_args = AITER_EXPERTS
     arms = {
         "TritonExperts": dict(moe_backend="triton"),
         aiter_experts: dict(
@@ -103,6 +110,7 @@ def test_aiter_mxfp4_matches_triton_experts(
         ),
     }
     bf16_args = {k: v for k, v in ENGINE_ARGS.items() if "quantization" not in k}
+    bf16_args |= device_args
     outputs = {}
     for experts, args in arms.items():
         with vllm_runner(
@@ -116,4 +124,6 @@ def test_aiter_mxfp4_matches_triton_experts(
             outputs[experts] = _prompt_logprobs(
                 llm.llm.generate(prompts, SAMPLING_PARAMS)
             )
-    _assert_close(outputs["TritonExperts"], outputs[aiter_experts])
+    # MXFP8 activations alone move the BF16 Triton arm by a mean of 0.08-0.09.
+    mean_gap = MEAN_GAP if activation is None else 0.15
+    _assert_close(outputs["TritonExperts"], outputs[aiter_experts], mean_gap=mean_gap)
