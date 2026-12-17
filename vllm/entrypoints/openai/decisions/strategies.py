@@ -2065,7 +2065,7 @@ class NemotronDecisionStrategy(ReadStrategy):
             row_masks.append(masks)
         label_reads = await next_token_label_reads(
             self.context.engine_client,
-            [tokens_input(ids) for ids in inputs],
+            [tokens_input(ids, cache_salt=cache_salt) for ids in inputs],
             params,
             request_id,
             lora_request=lora_request,
@@ -2103,6 +2103,12 @@ class NemotronDecisionStrategy(ReadStrategy):
                         # Usage sits on the first question of a read.
                         input_tokens=len(ids) if k == 0 else 0,
                         output_tokens=output_tokens if k == 0 else 0,
+                        cached_tokens=(read.result.num_cached_tokens or 0)
+                        if k == 0
+                        else 0,
+                        cache_write_tokens=(read.result.num_cache_creation_tokens or 0)
+                        if k == 0
+                        else 0,
                     )
                 )
         return reads

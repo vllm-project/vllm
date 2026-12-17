@@ -667,8 +667,11 @@ The state, the prompt through its `state_end_token_id`, is cut into closed
 blocks: a block ends after a token whose text holds a newline or ends in `,`
 `}` `]` `.` or `;` once it has `min_block_len` tokens, or at `max_block_len`
 tokens, and the last block ends at the state-end token, for at most
-`max_blocks` blocks. A closed block attends to itself and to the blocks before
-it; the question and its mask token attend to the whole prompt.
+`max_blocks` blocks. Once `max_blocks - 1` blocks are closed, the last block
+runs to the state-end token, so it can hold more than `max_block_len` tokens;
+it is still computed in one step and has to fit the scheduling budget. A
+closed block attends to itself and to the blocks before it; the question and
+its mask token attend to the whole prompt.
 `delimiter_token_ids` (a list of token ids) replaces the delimiters taken from
 the tokenizer. A server refuses `decision_block_causal` with another layout,
 and a request that names another layout returns 400.
@@ -676,6 +679,11 @@ and a request that names another layout returns 400.
 - A block-causal read is not equivalent to the default bidirectional read of
   the same checkpoint: a closed block does not attend to the tokens after it,
   so answers can differ.
+- `"max_blocks": 1` makes the whole state one block, so the state attends
+  bidirectionally and the read is the `state_sees_no_questions` read, one
+  question a request, with the state's KV shared across its questions through
+  the prefix cache. The state is computed in one step, so it has to fit
+  `--max-num-batched-tokens`.
 - Reads run over the KV cache, so prefix caching and chunked prefill stay on.
   The state does not depend on the question, so the questions of a state, and
   prompts that start with the same closed blocks, share its KV, and a cache

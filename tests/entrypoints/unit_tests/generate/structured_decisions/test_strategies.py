@@ -3564,6 +3564,57 @@ async def test_nemotron_block_causal_reads_a_question_a_request(nemotron, endpoi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("nemotron", [NEMOTRON_BLOCK_CAUSAL], indirect=True)
+async def test_nemotron_block_causal_cache_salt_and_usage(nemotron):
+    """Each per-question request carries the request's `cache_salt`, and the
+    usage reports the engine's cache counts. A fake prefix cache keyed by salt
+    and full pages: a state primed with salt A misses with salt B, and a new
+    question with salt B then hits the state that B cached."""
+    page = 16
+    cached: set[tuple[str | None, tuple[int, ...]]] = set()
+    generate = nemotron.engine.generate.side_effect
+
+    async def generate_with_cache(prompt, params, *args, **kwargs):
+        ids, salt = prompt["prompt_token_ids"], prompt.get("cache_salt")
+        full = len(ids) // page * page
+        hits = 0
+        while hits < full and (salt, tuple(ids[: hits + page])) in cached:
+            hits += page
+        cached.update((salt, tuple(ids[:end])) for end in range(page, full + 1, page))
+        async for out in generate(prompt, params, *args, **kwargs):
+            out.num_cached_tokens = hits
+            out.num_cache_creation_tokens = full - hits
+            yield out
+
+    nemotron.engine.generate.side_effect = generate_with_cache
+    state = "Charged twice for the same order. " * 20
+
+    async def decide(salt, questions):
+        response = await nemotron.decisions.create_decisions(
+            DecisionRequest(
+                model="Qwen/Qwen3-0.6B",
+                input=state,
+                questions=questions,
+                cache_salt=salt,
+            )
+        )
+        assert not isinstance(response, ErrorResponse), response
+        calls = nemotron.engine.generate.call_args_list
+        nemotron.engine.generate.reset_mock()
+        assert [call.args[0].get("cache_salt") for call in calls] == [salt] * len(
+            questions
+        )
+        return response.usage.input_tokens_details
+
+    primed = await decide("A", NEMOTRON_DECISIONS[:1])
+    assert primed.cached_tokens == 0 and primed.cache_write_tokens > 0
+    other_salt = await decide("B", NEMOTRON_DECISIONS[:1])
+    assert other_salt.cached_tokens == 0
+    new_question = await decide("B", NEMOTRON_DECISIONS[1:2])
+    assert new_question.cached_tokens > 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("endpoint", ["systemone", "decisions"])
 @pytest.mark.parametrize(
     ("nemotron", "dtype", "reason"),

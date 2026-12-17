@@ -58,9 +58,9 @@ def block_causal_model(monkeypatch):
     )
 
 
-def make_scheduler(async_scheduling: bool = False) -> Scheduler:
+def make_scheduler(async_scheduling: bool = False, budget: int = 16) -> Scheduler:
     return create_scheduler(
-        max_num_batched_tokens=16,
+        max_num_batched_tokens=budget,
         max_model_len=64,
         enable_prefix_caching=True,
         block_size=4,
@@ -137,6 +137,26 @@ def test_questions_of_a_state_share_its_blocks():
     blocks, [0, 28): the page [28, 32) also holds question tokens."""
     scheduler = make_scheduler()
     run(scheduler, make_request("a", PROMPT))
+    other = [*PROMPT[:30], *range(50, 60), READ]
+    assert run(scheduler, make_request("b", other)) == [(28, 13)]
+
+
+def test_one_block_reads_the_whole_state_bidirectionally(monkeypatch):
+    """`max_blocks=1`: the whole state, [0, 30), is one closed block that is
+    computed in one step, and another question of the state shares its pages
+    [0, 28)."""
+    spec = BlockCausalSpec.from_config(
+        SimpleNamespace(
+            **{BLOCK_CAUSAL: {**SPEC, "max_blocks": 1}, STATE_END_TOKEN_ID: STATE_END}
+        )
+    )
+    monkeypatch.setattr(
+        block_causal_scheduler.BlockCausalSpec,
+        "from_config",
+        classmethod(lambda cls, hf_config: spec),
+    )
+    scheduler = make_scheduler(budget=32)
+    assert run(scheduler, make_request("a", PROMPT)) == [(0, 30), (30, 11)]
     other = [*PROMPT[:30], *range(50, 60), READ]
     assert run(scheduler, make_request("b", other)) == [(28, 13)]
 

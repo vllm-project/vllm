@@ -139,7 +139,10 @@ def state_end(ids: Sequence[int], token_id: int) -> int:
 
 def block_ends(ids: Sequence[int], limit: int, spec: BlockCausalSpec) -> list[int]:
     """The (exclusive) ends of the closed blocks of `ids[:limit]`, the state:
-    the last one ends at `limit`, for at most `max_blocks` blocks."""
+    the last one ends at `limit`, for at most `max_blocks` blocks. Once
+    `max_blocks - 1` blocks are closed the last one runs to `limit`, so it can
+    exceed `max_block_len` (it still has to fit one step); `max_blocks=1` makes
+    the whole state one bidirectional block."""
     if limit <= 0:
         return []
     ends: list[int] = []

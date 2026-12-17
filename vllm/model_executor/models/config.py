@@ -1573,13 +1573,18 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
 
         attention_config = vllm_config.attention_config
         backends = (AttentionBackendEnum.FLASH_ATTN, AttentionBackendEnum.TRITON_ATTN)
-        if attention_config.backend is None:
+        # Check the backend the selector picks for full attention: a per-kind
+        # override takes precedence over the global backend.
+        backend = attention_config.backend_per_kind.get(
+            "full_attention", attention_config.backend
+        )
+        if backend is None:
             half = model_config.dtype in (torch.float16, torch.bfloat16)
             attention_config.backend = backends[0] if half else backends[1]
-        elif attention_config.backend not in backends:
+        elif backend not in backends:
             raise ValueError(
                 "NemotronForDecision block-causal reads need the FLASH_ATTN or "
-                f"TRITON_ATTN attention backend, not {attention_config.backend.name}"
+                f"TRITON_ATTN attention backend, not {backend.name}"
             )
         logger.info(
             "NemotronForDecision reads block-causally: blocks of %d to %d tokens, "

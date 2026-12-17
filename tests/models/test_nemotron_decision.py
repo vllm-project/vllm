@@ -878,6 +878,62 @@ def test_block_causal_spec_is_checked_at_startup(tmp_path, spec, server, refusal
         )
 
 
+@pytest.mark.parametrize(
+    ("attention", "refusal"),
+    [
+        (
+            {
+                "backend": "FLASHINFER",
+                "backend_per_kind": {"full_attention": "FLASH_ATTN"},
+            },
+            None,
+        ),
+        ({"backend_per_kind": {"full_attention": "TRITON_ATTN"}}, None),
+        (
+            {
+                "backend": "FLASH_ATTN",
+                "backend_per_kind": {"full_attention": "FLASHINFER"},
+            },
+            "not FLASHINFER",
+        ),
+        ({"backend": "FLASHINFER"}, "not FLASHINFER"),
+    ],
+    ids=["kind-flash-over-flashinfer", "kind-triton", "kind-flashinfer", "flashinfer"],
+)
+def test_block_causal_checks_the_full_attention_backend(tmp_path, attention, refusal):
+    """The check reads the backend the selector picks for full attention: a
+    per-kind override takes precedence over the global backend."""
+    from vllm.config.attention import AttentionConfig
+
+    save_checkpoint(
+        tmp_path,
+        **{
+            BLOCK_CAUSAL: BLOCK_CAUSAL_SPEC,
+            ATTENTION_LAYOUT: NO_QUESTIONS,
+            **STATE_END,
+        },
+    )
+
+    def start():
+        return VllmConfig(
+            model_config=ModelConfig(model=str(tmp_path), skip_tokenizer_init=True),
+            attention_config=AttentionConfig(**attention),
+            scheduler_config=SchedulerConfig(
+                max_model_len=128,
+                max_num_seqs=2,
+                max_num_batched_tokens=128,
+                is_encoder_decoder=False,
+                enable_chunked_prefill=True,
+            ),
+        )
+
+    if refusal is None:
+        start()
+    else:
+        with pytest.raises(ValueError, match=re.escape(refusal)):
+            start()
+
+
 def test_block_causal_state_does_not_depend_on_the_question():
     """The closed blocks of a state are the same for every question: the
     last one ends at the state-end token."""
