@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
     get_pcp_group,
@@ -584,10 +584,17 @@ class DeepseekV4DecoderLayer(nn.Module):
         ops/mhc_boundary.py), in place so captured graphs see reloads."""
         if self.hc_attn_boundary_weight is None:
             return
-        from .ops.mhc_boundary import prepare_boundary_weight
+        from .ops.mhc_boundary import prepare_boundary_weight, warmup_mhc_boundary
 
         self.hc_attn_boundary_weight.copy_(prepare_boundary_weight(self.hc_attn_fn))
         self.hc_ffn_boundary_weight.copy_(prepare_boundary_weight(self.hc_ffn_fn))
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is not None and vllm_config.kernel_config.enable_jit_warmup:
+            warmup_mhc_boundary(
+                self.hidden_size,
+                self.hc_sinkhorn_iters,
+                vllm_config.compilation_config.cudagraph_capture_sizes or [],
+            )
 
     def forward(
         self,
@@ -1175,15 +1182,19 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # token embedding to hc_mult streams before the first decoder
         # layer and keeps that shape until the final hc collapse — plus the
         # (num_tokens, hc_mult) pre-mix the next rank's first layer needs
-        # for its attention collapse.
+        # for its attention collapse. With sequence parallelism, each TP rank
+        # receives its own rows of both.
+        rows = batch_size
+        if self.use_sequence_parallel:
+            rows = cdiv(batch_size, get_tensor_model_parallel_world_size())
         tensors = {
             "hidden_states": torch.zeros(
-                (batch_size, self.hc_mult, self.config.hidden_size),
+                (rows, self.hc_mult, self.config.hidden_size),
                 dtype=dtype,
                 device=device,
             ),
             "pre_mix": torch.zeros(
-                (batch_size, self.hc_mult),
+                (rows, self.hc_mult),
                 dtype=torch.float32,
                 device=device,
             ),
@@ -1296,9 +1307,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(
-                    forward_context.is_padding, hidden_states
+                    forward_context.is_padding, positions
                 )
-            hidden_states = sp_shard(hidden_states)
+            if get_pp_group().is_first_rank:
+                hidden_states = sp_shard(hidden_states)
             input_ids = sp_shard(input_ids)
 
         local_input_ids = input_ids
@@ -1324,8 +1336,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if not get_pp_group().is_first_rank:
             assert intermediate_tensors is not None
             pre_mix = intermediate_tensors["pre_mix"]
-            if self.use_sequence_parallel:
-                pre_mix = sp_shard(pre_mix)
         aux_hidden_by_layer: dict[int, torch.Tensor] = {}
         hidden_states, residual, post_mix, res_mix, pre_mix = self._run_layers(
             range(self.start_layer, self.decoder_replay_start),
@@ -1370,10 +1380,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         ] + late_aux
 
         if not get_pp_group().is_last_rank:
-            # PP transport expects tensors replicated across TP ranks.
-            if self.use_sequence_parallel:
-                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-                pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
             return IntermediateTensors(
                 {
                     "hidden_states": hidden_states,

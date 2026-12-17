@@ -43,11 +43,12 @@ _MODEL_TYPE_TO_CHAT_TEMPLATE_FALLBACK: dict[str, ChatTemplatePath] = {
 }
 
 # Model types whose fallback also replaces a chat template shipped with the
-# tokenizer. SigLIP2 checkpoints (model_type "siglip") reuse the Gemma tokenizer,
-# whose chat template wraps embedding text in chat turns and drops EOS.
+# tokenizer. SigLIP2 checkpoints (model_type "siglip", or "siglip2" for NaFlex)
+# reuse the Gemma tokenizer, whose chat template wraps embedding text in chat
+# turns and drops EOS.
 # ShieldGemma 2 ships a template with one <bos>; the reference processor feeds
 # the model two.
-_MODEL_TYPES_OVERRIDING_TOKENIZER_CHAT_TEMPLATE = {"siglip", "shieldgemma2"}
+_MODEL_TYPES_OVERRIDING_TOKENIZER_CHAT_TEMPLATE = {"siglip", "siglip2", "shieldgemma2"}
 
 
 def register_chat_template_fallback_path(
@@ -87,8 +88,8 @@ def get_chat_template_override_path(
 
     Only for model types whose Hub tokenizers ship a wrong chat template. Also
     for "shieldgemma2": its Hub template is right for Transformers, which adds
-    <bos> when tokenizing, but vLLM's chat path does not. Remove
-    "siglip" from `_MODEL_TYPES_OVERRIDING_TOKENIZER_CHAT_TEMPLATE` once the
+    <bos> when tokenizing, but vLLM's chat path does not. Remove "siglip" and
+    "siglip2" from `_MODEL_TYPES_OVERRIDING_TOKENIZER_CHAT_TEMPLATE` once the
     SigLIP2 checkpoints drop the Gemma template upstream:
     https://huggingface.co/google/siglip2-base-patch16-224/discussions/23
     """

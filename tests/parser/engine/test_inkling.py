@@ -15,6 +15,7 @@ import json
 import pytest
 import xgrammar
 
+import vllm.parser.inkling as inkling_module
 from tests.parser.engine.conftest import make_mock_tokenizer
 from tests.parser.engine.streaming_helpers import (
     collect_content,
@@ -28,6 +29,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 )
 from vllm.parser.abstract_parser import DelegatingParser
 from vllm.parser.engine.events import EventType
+from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.parser_engine_config import ParserState
 from vllm.parser.engine.registered_adapters import (
     InklingParserReasoningAdapter,
@@ -41,6 +43,7 @@ from vllm.parser.inkling import (
     inkling_config,
 )
 from vllm.parser.parser_manager import ParserManager
+from vllm.parser.utils import JsonMemberScan, extract_json_member_object
 from vllm.sampling_params import SamplingParams
 from vllm.v1.structured_output.backend_xgrammar import validate_xgrammar_grammar
 
@@ -351,6 +354,111 @@ class TestArgValueExtender:
     )
     def test_no_extender_unless_value_is_open(self, raw_args):
         assert _inkling_arg_value_extender(raw_args) is None
+
+
+_SCAN_CASES = {
+    "escapes": '{"name":"f","args":{"s":"a\\"b\\\\c\\n\\u00e9","t":"x"}}',
+    "braces_in_strings": '{"name":"f","args":{"c":"if (a) { b[0] = \\"}\\"; }","n":1}}',
+    "nested": '{"name":"f","args":{"o":{"a":[1,{"b":[2,3]},"]"],"c":{}},"z":[[],{}]}}',
+    "repeated_keys": '{"name":"f","args":{"a":"one","a":"two","b":{"a":1},"b":2}}',
+    "args_absent": '{"name":"f","arguments":{"a":"x"}}',
+    "member_before_args": '{"name":"f","note":"{\\"args\\":{}}","args":{"a":1}}',
+    "args_not_object": '{"name":"f","args":[1,2]}',
+    "whitespace": '{ "name" : "f" , "args" :  { "a" : "x y" ,\n "b" : [ 1 , 2 ] } }',
+}
+
+
+def _growth_block(shape: str, n: int) -> str:
+    filler = ("x = f(a, b)  # step\n" * (n // 20 + 1))[:n]
+    body: dict = {
+        "args_absent": {"name": "w", "arguments": {"path": "/a", "content": filler}},
+        "member_before_args": {"name": "w", "note": filler, "args": {"path": "/a"}},
+        "many_members": {"name": "w", "args": {f"k{i}": i for i in range(n // 10)}},
+        "long_string": {"name": "w", "args": {"path": "/a", "content": filler}},
+    }[shape]
+    return f"{TOOL_JSON}{json.dumps(body)}{END_MESSAGE}"
+
+
+class TestIncrementalArgScan:
+    """Streaming tool arguments scan each character a bounded number of times."""
+
+    @pytest.mark.parametrize("args_text", _SCAN_CASES.values(), ids=_SCAN_CASES.keys())
+    def test_scan_matches_full_rescan(self, args_text):
+        scan, fed = JsonMemberScan("args"), ""
+        for i in range(0, len(args_text), 3):
+            scan.feed(args_text[i : i + 3])
+            fed += args_text[i : i + 3]
+            try:
+                expected = extract_json_member_object(fed, "args")
+            except ValueError:
+                with pytest.raises(ValueError):
+                    scan.span(fed)
+                continue
+            span = scan.span(fed)
+            assert span == expected
+            if span:
+                assert ParserEngine._safe_arg_prefix_tail(
+                    span, scan.last_colon, scan.last_key, None
+                ) == ParserEngine._safe_arg_prefix(span)
+
+    @pytest.mark.parametrize("args_text", _SCAN_CASES.values(), ids=_SCAN_CASES.keys())
+    def test_chunking_does_not_change_arguments(
+        self, mock_tokenizer, mock_request, args_text
+    ):
+        text = f"{TOOL_JSON}{args_text}{END_MESSAGE}"
+
+        def arguments(chunk_size: int) -> str:
+            parser = InklingParser(mock_tokenizer)
+            return collect_tool_arguments(
+                _stream(parser, mock_request, text, chunk_size)
+            )
+
+        whole = arguments(len(text))
+        assert [arguments(size) for size in (1, 3, 8)] == [whole] * 3
+
+    @pytest.mark.parametrize(
+        "shape", ["args_absent", "member_before_args", "many_members", "long_string"]
+    )
+    def test_scan_work_grows_linearly(
+        self, monkeypatch, mock_tokenizer, mock_request, shape
+    ):
+        work = 0
+        extract = inkling_module.extract_json_member_object
+        safe_prefix = ParserEngine._safe_arg_prefix
+        feed = JsonMemberScan.feed
+
+        def counting_extract(raw, key):
+            nonlocal work
+            work += len(raw)
+            return extract(raw, key)
+
+        def counting_safe_prefix(json_str, string_keys=None):
+            nonlocal work
+            work += len(json_str)
+            return safe_prefix(json_str, string_keys)
+
+        def counting_feed(scan, text):
+            nonlocal work
+            work += len(text)
+            return feed(scan, text)
+
+        monkeypatch.setattr(
+            inkling_module, "extract_json_member_object", counting_extract
+        )
+        monkeypatch.setattr(
+            ParserEngine, "_safe_arg_prefix", staticmethod(counting_safe_prefix)
+        )
+        monkeypatch.setattr(JsonMemberScan, "feed", counting_feed)
+
+        def scan_work(n: int) -> int:
+            nonlocal work
+            work = 0
+            parser = InklingParser(mock_tokenizer)
+            _stream(parser, mock_request, _growth_block(shape, n), 8)
+            return work
+
+        # 4x the length: about 4x the work when linear, 16x when quadratic.
+        assert scan_work(8000) < 6 * scan_work(2000)
 
 
 class TestNonStreaming:

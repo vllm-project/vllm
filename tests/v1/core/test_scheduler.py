@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
 import random
+import time
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -72,7 +73,9 @@ from vllm.v1.core.sched.diffusion_scheduler import (
     diffusion_canvas_width,
 )
 from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.core.sched.ordering import Ordering, OrderingFactory
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.core.sched.request_queue import KeyedRequestQueue
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
@@ -408,7 +411,7 @@ def test_iteration_workload_of_decodes_and_waiting_requests():
     )
 
 
-@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+@pytest.mark.parametrize("policy", ["fcfs", "priority", "shortest_prefill_first"])
 def test_queued_workload_covers_every_waiting_queue(policy):
     scheduler = create_scheduler(
         scheduling_policy=policy, enable_logging_iteration_details=True
@@ -801,6 +804,38 @@ def test_max_num_active_seqs_caps_admission():
     assert scheduler.max_num_running_reqs == 16
 
 
+def test_new_request_sends_only_uncached_prompt_embeds():
+    """A request sends workers only the prompt_embeds rows past its prefix-cache
+    hit: B shares two cached 16-row blocks with A."""
+    scheduler = create_scheduler(enable_prefix_caching=True)
+    init_none_hash(sha256)
+    block_hasher = get_request_block_hasher(16, sha256)
+    shared = torch.randn(40, 8)
+
+    def request(request_id: str) -> Request:
+        sampling_params = SamplingParams(max_tokens=4)
+        sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
+        return Request(
+            request_id=request_id,
+            prompt_token_ids=None,
+            sampling_params=sampling_params,
+            pooling_params=None,
+            prompt_embeds=torch.cat([shared, torch.randn(8, 8)]),
+            block_hasher=block_hasher,
+        )
+
+    scheduler.add_request(request("a"))
+    (new_a,) = scheduler.schedule().scheduled_new_reqs
+    assert new_a.prompt_embeds_offset == 0
+    scheduler.add_request(b := request("b"))
+    (new_b,) = scheduler.schedule().scheduled_new_reqs
+
+    assert new_b.prompt_embeds_offset == 32
+    assert b.prompt_embeds is not None and new_b.prompt_embeds is not None
+    torch.testing.assert_close(new_b.prompt_embeds, b.prompt_embeds[32:])
+    assert new_b.prompt_len == 48
+
+
 def _bind_hisparse_connector(scheduler):
     connector = object.__new__(HiSparseConnector)
     connector.connector_scheduler = HiSparseConnectorScheduler(async_speculative=False)
@@ -814,11 +849,11 @@ def _bind_hisparse_connector(scheduler):
     return coordinator
 
 
-def test_pending_hisparse_spill_keeps_scheduler_alive():
-    """A final host spill must complete after the last request finishes."""
+def test_pending_hisparse_write_back_keeps_scheduler_alive():
+    """A final host write-back must complete after the last request finishes."""
     scheduler = create_scheduler()
     coordinator = _bind_hisparse_connector(scheduler)
-    pending = coordinator.pending_spills
+    pending = coordinator.pending_transfers
     pending[0] = Mock()
     assert scheduler.has_requests()
     pending.clear()
@@ -1660,7 +1695,9 @@ def test_cache_aware_admission_keeps_blocked_and_started_requests_in_place():
     before = [r.request_id for r in scheduler.waiting]
     assert before == ["cold", "blocked", "started", "warm", "tail"]
 
-    scheduler._reorder_waiting_by_cached_prefix()
+    scheduler.ordering.refresh_queues(
+        scheduler.waiting, scheduler.async_kv_waiting, scheduler.kv_holding_waiting
+    )
     after = [r.request_id for r in scheduler.waiting]
 
     # Only `cold` and `warm` are plain waiting peers inside the 4-slot window,
@@ -1714,7 +1751,7 @@ def test_cache_aware_admission_is_safe_on_a_mamba_spec():
             enable_prefix_caching=True,
         ),
     )
-    assert scheduler.cache_aware_window == 4
+    assert scheduler.ordering.refreshes_queues
 
     requests = create_requests(num_requests=3, num_tokens=48, req_ids=["a", "b", "c"])
     for request in requests:
@@ -1724,7 +1761,9 @@ def test_cache_aware_admission_is_safe_on_a_mamba_spec():
     assert all(
         scheduler.kv_cache_manager.get_num_cached_tokens(r) == 0 for r in requests
     )
-    scheduler._reorder_waiting_by_cached_prefix()
+    scheduler.ordering.refresh_queues(
+        scheduler.waiting, scheduler.async_kv_waiting, scheduler.kv_holding_waiting
+    )
     assert [r.request_id for r in scheduler.waiting] == ["a", "b", "c"]
 
 
@@ -1739,7 +1778,123 @@ def test_cache_aware_admission_is_safe_on_a_mamba_spec():
 )
 def test_cache_aware_admission_requires_fcfs_and_prefix_caching(kwargs: dict):
     scheduler = create_scheduler(cache_aware_admission_window=4, **kwargs)
-    assert scheduler.cache_aware_window == 0
+    assert not scheduler.ordering.refreshes_queues
+
+
+def test_cache_aware_admission_refreshes_only_on_steps_that_can_admit(monkeypatch):
+    """The waiting queue is not reordered on a step with no free slot."""
+    scheduler = create_scheduler(
+        enable_prefix_caching=True, cache_aware_admission_window=4, max_num_seqs=1
+    )
+    refreshes = []
+    monkeypatch.setattr(
+        scheduler.ordering, "refresh_queues", lambda *_: refreshes.append(1)
+    )
+    for request in create_requests(num_requests=2):
+        scheduler.add_request(request)
+
+    _step(scheduler)
+    assert len(refreshes) == 1
+    _step(scheduler)
+    assert len(refreshes) == 1
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_short_conv_same_step_hit_waits_a_step(async_scheduling: bool):
+    """A group that writes and reads its state in one launch (Inkling's short
+    conv, `same_step_hits=False`) cannot read blocks another request fills in
+    the same step. A copy of a prompt scheduled with it waits one step, then
+    takes the full hit, even once it is the only request left: the deferral
+    skips it for this step and never rejects it."""
+    block_size = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=block_size,
+        async_scheduling=async_scheduling,
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=4,
+            same_step_hits=False,
+        ),
+    )
+    num_tokens = 3 * block_size + 5
+    (a,) = create_requests(
+        num_requests=1, num_tokens=num_tokens, max_tokens=1, req_ids=["a"]
+    )
+    (a_copy,) = create_requests(
+        num_requests=1, num_tokens=num_tokens, max_tokens=1, req_ids=["a_copy"]
+    )
+    scheduler.add_request(a)
+    scheduler.add_request(a_copy)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a"]
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[0]])
+    )
+    assert a.is_finished()
+    assert scheduler.get_request_counts() == (0, 1)
+    assert a_copy.status == RequestStatus.WAITING
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a_copy"]
+    assert output.num_scheduled_tokens["a_copy"] == num_tokens - 3 * block_size
+    engine_outputs = scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a_copy"], sampled_token_ids=[[0]])
+    )
+    assert [o.finish_reason for o in engine_outputs[0].outputs] == [FinishReason.LENGTH]
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_short_conv_same_step_hit_admits_independent_request(async_scheduling: bool):
+    """A deferred same-step hit on a `same_step_hits=False` group skips only
+    the copy: an independent request queued behind it joins the first step
+    when KV space allows, while the copy waits one step and takes the hit."""
+    block_size = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=block_size,
+        async_scheduling=async_scheduling,
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=4,
+            same_step_hits=False,
+        ),
+    )
+    num_tokens = 3 * block_size + 5
+    a, c = create_requests(
+        num_requests=2, num_tokens=num_tokens, max_tokens=1, req_ids=["a", "c"]
+    )
+    (a_copy,) = create_requests(
+        num_requests=1, num_tokens=num_tokens, max_tokens=1, req_ids=["a_copy"]
+    )
+    scheduler.add_request(a)
+    scheduler.add_request(a_copy)
+    scheduler.add_request(c)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a", "c"]
+    assert [r.request_id for r in scheduler.waiting] == ["a_copy"]
+    assert a_copy.status == RequestStatus.WAITING
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a", "c"], sampled_token_ids=[[0], [0]])
+    )
+    assert a.is_finished() and c.is_finished()
+    assert scheduler.get_request_counts() == (0, 1)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a_copy"]
+    assert output.scheduled_new_reqs[0].num_computed_tokens == 3 * block_size
+    assert output.num_scheduled_tokens["a_copy"] == num_tokens - 3 * block_size
+    engine_outputs = scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a_copy"], sampled_token_ids=[[0]])
+    )
+    assert [o.finish_reason for o in engine_outputs[0].outputs] == [FinishReason.LENGTH]
+    assert scheduler.get_request_counts() == (0, 0)
 
 
 def _long_and_short(**kwargs) -> tuple[Scheduler, Request, Request]:
@@ -1750,6 +1905,17 @@ def _long_and_short(**kwargs) -> tuple[Scheduler, Request, Request]:
     short = create_requests(num_requests=1, num_tokens=40, req_ids=["short"])[0]
     short.arrival_time = long.arrival_time + 1
     return scheduler, long, short
+
+
+def _prefill_step(scheduler: Scheduler) -> dict[str, int]:
+    """Run a step in which no request samples a token."""
+    output = scheduler.schedule()
+    req_ids = list(output.num_scheduled_tokens)
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=[[] for _ in req_ids]),
+    )
+    return output.num_scheduled_tokens
 
 
 @pytest.mark.parametrize(
@@ -1765,41 +1931,108 @@ def test_shortest_prefill_first_admits_shorter_prompt_first(policy, expected):
     assert [r.req_id for r in output.scheduled_new_reqs] == expected
 
 
+def test_shortest_prefill_first_counts_the_prefix_cache_hit():
+    """Prompts of equal length are ordered by what the prefix cache leaves to
+    compute, not by arrival."""
+    scheduler, warm, cold = _setup_cache_aware(
+        scheduling_policy="shortest_prefill_first"
+    )
+    scheduler.add_request(cold)
+    scheduler.add_request(warm)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["warm", "cold"]
+
+
 @pytest.mark.parametrize("policy", ["fcfs", "shortest_prefill_first"])
 def test_shortest_prefill_first_orders_running_prefill_chunks(policy):
-    """Of two running prefills whose chunks do not both fit in the token
-    budget, the one with fewer tokens left gets the budget first."""
+    """Of two prefills whose chunks do not both fit in the token budget, the
+    one with fewer tokens left gets the budget first, running or waiting."""
     scheduler, long, short = _long_and_short(
         scheduling_policy=policy,
         max_num_batched_tokens=64,
         long_prefill_token_threshold=48,
     )
-
-    def step() -> dict[str, int]:
-        output = scheduler.schedule()
-        req_ids = list(output.num_scheduled_tokens)
-        scheduler.update_from_output(
-            output,
-            ModelRunnerOutput(
-                req_ids=req_ids,
-                sampled_token_ids=[[] for _ in req_ids],
-                logprobs=None,
-                prompt_logprobs_dict={},
-                pooler_output=[],
-            ),
-        )
-        return output.num_scheduled_tokens
-
     scheduler.add_request(long)
-    assert step() == {"long": 64}
+    assert _prefill_step(scheduler) == {"long": 64}
     scheduler.add_request(short)
-    # `long` is running ahead of `short` and takes its capped chunk first.
-    assert step() == {"long": 48, "short": 16}
-    # `short` now has 24 tokens left and `long` 88.
-    expected = {"short": 24, "long": 40}
-    if policy == "fcfs":
-        expected = {"long": 48, "short": 16}
-    assert step() == expected
+    # FCFS: `long` is running ahead of `short` and takes its capped chunk first.
+    expected = {"long": 48, "short": 16}
+    if policy == "shortest_prefill_first":
+        # `short` has 40 tokens to prefill and `long` 136.
+        expected = {"short": 40, "long": 24}
+    assert _prefill_step(scheduler) == expected
+
+
+def test_shortest_prefill_first_merges_running_chunks_and_waiting_requests():
+    """Running prefill chunks with 8 and 52 tokens left, the longer of which
+    started first, and waiting requests of 4 and 12 tokens take the token
+    budget in the order of those numbers."""
+    scheduler = create_scheduler(
+        scheduling_policy="shortest_prefill_first",
+        max_num_batched_tokens=200,
+        long_prefill_token_threshold=16,
+    )
+    now = time.time()
+    arrivals = {"R52": 268, "R8": 24, "W12": 12, "W4": 4}
+    requests = {}
+    for i, (req_id, num_tokens) in enumerate(arrivals.items()):
+        request = create_requests(1, num_tokens, req_ids=[req_id])[0]
+        request.arrival_time = now + i
+        requests[req_id] = request
+    scheduler.add_request(requests["R52"])
+    assert _prefill_step(scheduler) == {"R52": 200}
+    scheduler.add_request(requests["R8"])
+    assert _prefill_step(scheduler) == {"R8": 16, "R52": 16}
+
+    scheduler.max_num_scheduled_tokens = 28
+    scheduler.add_request(requests["W12"])
+    scheduler.add_request(requests["W4"])
+    scheduled = _prefill_step(scheduler)
+    assert list(scheduled.items()) == [("W4", 4), ("R8", 8), ("W12", 12), ("R52", 4)]
+
+
+def _spf_long_prefilling_on_tight_kv() -> tuple[Scheduler, Request]:
+    """A 400-token request that has prefilled 128 tokens and left 2 of 10 KV
+    blocks free, enough for its next chunk once another request is queued."""
+    scheduler, long, _ = _long_and_short(
+        scheduling_policy="shortest_prefill_first",
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=32,
+        num_blocks=11,
+        block_size=16,
+    )
+    scheduler.scheduler_reserve_full_isl = False
+    scheduler.add_request(long)
+    for _ in range(2):
+        assert _prefill_step(scheduler) == {"long": 64}
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 2
+    return scheduler, long
+
+
+def test_shortest_prefill_first_leaves_budget_of_unadmitted_request_to_chunk():
+    """A waiting request ordered ahead of a running prefill chunk but short of
+    KV blocks does not hold the token budget back from the chunk."""
+    scheduler, long = _spf_long_prefilling_on_tight_kv()
+    scheduler.scheduler_reserve_full_isl = True
+    short = create_requests(1, 60, req_ids=["short"])[0]
+    scheduler.add_request(short)
+
+    assert _prefill_step(scheduler) == {"long": 32}
+    assert scheduler.running == [long]
+
+
+def test_shortest_prefill_first_chunk_does_not_preempt_request_of_same_step():
+    """A running prefill chunk left without KV blocks by a request admitted
+    ahead of it in the same step waits, rather than preempt that request."""
+    scheduler, long = _spf_long_prefilling_on_tight_kv()
+    short = create_requests(1, 30, req_ids=["short"])[0]
+    scheduler.add_request(short)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"short": 30}
+    assert not output.preempted_req_ids
+    assert scheduler.running == [long, short]
 
 
 @pytest.mark.parametrize(
@@ -1817,6 +2050,26 @@ def test_shortest_prefill_first_bounds_wait(max_wait, expected):
 
     output = scheduler.schedule()
     assert [r.req_id for r in output.scheduled_new_reqs] == expected
+
+
+def test_shortest_prefill_first_bounds_wait_of_queued_request(monkeypatch):
+    """A request that passes the bound while queued is no longer passed over,
+    however many shorter requests are queued with it."""
+    scheduler, long, short = _long_and_short(
+        scheduling_policy="shortest_prefill_first",
+        shortest_prefill_first_max_wait=5,
+        max_num_seqs=1,
+    )
+    shorts = create_requests(num_requests=80, num_tokens=40)
+    scheduler.add_request(long)
+    for request in shorts:
+        request.arrival_time = short.arrival_time
+        scheduler.add_request(request)
+
+    now = long.arrival_time + 5.5
+    monkeypatch.setattr(time, "time", lambda: now)
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["long"]
 
 
 @pytest.mark.parametrize(
@@ -1840,27 +2093,81 @@ def test_shortest_prefill_first_uses_known_connector_hits(hits, expected):
     scheduler.add_request(short)
     for request in (long, short):
         if hits is not None:
-            scheduler.shortest_prefill_first.record_hit(
-                request, hits[request.request_id]
-            )
+            scheduler.prefill_estimator.record_lookup(request, hits[request.request_id])
 
     output = scheduler.schedule()
     assert [r.req_id for r in output.scheduled_new_reqs] == expected
 
 
-def test_shortest_prefill_first_keeps_preempted_request_in_place():
-    """A preempted request keeps its position; others are sorted around it."""
-    scheduler, long, short = _long_and_short(scheduling_policy="shortest_prefill_first")
-    scheduler.add_request(short)
-    scheduler.add_request(long)
-    other = create_requests(num_requests=1, num_tokens=20, req_ids=["other"])[0]
-    scheduler.add_request(other)
-    long.status = RequestStatus.PREEMPTED
-
-    scheduler.shortest_prefill_first.reorder(
-        scheduler.running, scheduler.kv_holding_waiting, (scheduler.waiting,)
+def test_shortest_prefill_first_follows_a_hit_that_grows_while_queued():
+    """`b` shares the prompt of `a`, which is still prefilling when `b` and the
+    shorter `c` are queued behind it for the only slot. Once `a` frees it, `b`
+    has fewer tokens left to prefill than `c`."""
+    scheduler = create_scheduler(
+        scheduling_policy="shortest_prefill_first",
+        enable_prefix_caching=True,
+        max_num_batched_tokens=64,
+        max_num_seqs=1,
     )
-    assert [r.request_id for r in scheduler.waiting] == ["other", "long", "short"]
+    a, b = create_requests(
+        num_requests=2,
+        num_tokens=400,
+        max_tokens=1,
+        same_prompt=True,
+        req_ids=["a", "b"],
+    )
+    c = create_requests(num_requests=2, num_tokens=200, req_ids=["unused", "c"])[1]
+    b.arrival_time, c.arrival_time = a.arrival_time + 1, a.arrival_time + 2
+
+    scheduler.add_request(a)
+    admitted = []
+    for step in range(8):
+        output = scheduler.schedule()
+        admitted += [r.req_id for r in output.scheduled_new_reqs]
+        req_ids = list(output.num_scheduled_tokens)
+        sampled = [
+            [] if scheduler.requests[req_id].is_prefill_chunk else [0]
+            for req_id in req_ids
+        ]
+        scheduler.update_from_output(
+            output, ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=sampled)
+        )
+        if step == 0:
+            scheduler.add_request(b)
+            scheduler.add_request(c)
+    assert admitted == ["a", "b"]
+
+
+def test_shortest_prefill_first_orders_preempted_request_by_tokens_left():
+    """A preempted request does not go ahead of a running prefill chunk that
+    has fewer tokens left."""
+    scheduler, long, short = _long_and_short(
+        scheduling_policy="shortest_prefill_first", max_num_batched_tokens=16
+    )
+    scheduler.add_request(long)
+    assert _prefill_step(scheduler) == {"long": 16}
+    scheduler.add_request(short)
+    assert _prefill_step(scheduler) == {"short": 16}
+    scheduler.running.remove(long)
+    scheduler._preempt_request(long, 0.0)
+
+    assert _prefill_step(scheduler) == {"short": 16}
+
+
+def test_shortest_prefill_first_max_wait_does_not_pass_running_chunk():
+    """A request waiting longer than the bound does not go ahead of a running
+    prefill chunk that has fewer tokens left."""
+    scheduler, long, short = _long_and_short(
+        scheduling_policy="shortest_prefill_first",
+        shortest_prefill_first_max_wait=5,
+        max_num_batched_tokens=16,
+    )
+    scheduler.add_request(short)
+    assert _prefill_step(scheduler) == {"short": 16}
+    long.arrival_time -= 10
+    scheduler.add_request(long)
+
+    assert _prefill_step(scheduler) == {"short": 16}
 
 
 def _setup_remote_kv_resume(num_prompt_tokens: int, matched_tokens: int):
@@ -2216,6 +2523,57 @@ def test_no_mm_input_chunking_after_prefix_cache_hit_inside_item():
     assert step() == {"primer": 1, "text": 1, "hit": 78}
 
 
+def _step(scheduler: Scheduler) -> dict[str, int]:
+    """Run one step; requests still prefilling sample nothing."""
+    output = scheduler.schedule()
+    sampled = [
+        [] if scheduler.requests[req_id].is_prefill_chunk else [0]
+        for req_id in output.num_scheduled_tokens
+    ]
+    _model_output(scheduler, output, sampled)
+    return output.num_scheduled_tokens
+
+
+def test_no_mm_input_chunking_item_not_starved_by_decodes():
+    """A multimodal item that cannot be split must not wait for as long as the
+    decodes leave less budget than its length: the step after it got nothing,
+    it is scheduled before them, and only the item."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=600,
+        max_num_seqs=64,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+    )
+    scheduler.max_num_encoder_input_tokens = 2048
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=2048)
+
+    image = create_requests(
+        num_requests=1,
+        num_tokens=16 + 576 + 8,
+        mm_positions=[[PlaceholderRange(offset=16, length=576)]],
+        req_ids=["image"],
+    )[0]
+
+    for request in create_requests(num_requests=40, num_tokens=4, max_tokens=100):
+        scheduler.add_request(request)
+    _step(scheduler)
+
+    scheduler.add_request(image)
+    # The text before the image; the 40 decodes leave too little for the image.
+    assert _step(scheduler)["image"] == 16
+    assert "image" not in _step(scheduler)
+
+    scheduled = _step(scheduler)
+    assert scheduled["image"] == 576
+    # 24 decodes share the budget left.
+    assert len(scheduled) == 25
+
+    # The text after the image waits behind the decodes again.
+    scheduled = _step(scheduler)
+    assert scheduled["image"] == 8
+    assert len(scheduled) == 41
+
+
 @pytest.mark.parametrize("enable_prefix_caching", [True, False])
 def test_schedule_concurrent_partial_requests(enable_prefix_caching: bool):
     """Test scheduling behavior with concurrent partial requests.
@@ -2337,6 +2695,60 @@ def test_long_prefill_threshold_floored_by_fair_share():
     # 100 is below the fair share (1024 // 2 = 512), so the floor binds.
     assert output.num_scheduled_tokens[long_req.request_id] == 512
     assert output.num_scheduled_tokens[short_req.request_id] == 10
+
+
+def _prefilling_long_and_short(scheduler, short_tokens: int, num_steps: int):
+    """Run a 128-token request, admitted first and prefilling in 32-token
+    chunks, and a shorter one for `num_steps` steps."""
+    long_req, short_req = (
+        create_requests(1, num_tokens, max_tokens=64, req_ids=[req_id])[0]
+        for req_id, num_tokens in (("long", 128), ("short", short_tokens))
+    )
+    scheduler.add_request(long_req)
+    scheduler.add_request(short_req)
+    for _ in range(num_steps):
+        _step(scheduler)
+    assert scheduler.running == [long_req, short_req]
+    assert long_req.is_prefill_chunk and not short_req.is_prefill_chunk
+    return long_req, short_req
+
+
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+def test_running_decodes_are_scheduled_before_prefill_chunks(policy):
+    """A running prefill chunk takes the token budget the decodes leave, even
+    when it was admitted before them, so a tight step still runs every decode."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=32,
+        scheduling_policy=policy,
+    )
+    _prefilling_long_and_short(scheduler, short_tokens=8, num_steps=1)
+
+    # A step capped below the chunk's share plus the decode, as by the PP
+    # microbatch cap.
+    scheduler.max_num_scheduled_tokens = 16
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"short": 1, "long": 15}
+
+
+def test_prefill_chunk_rolls_back_later_admitted_decode_for_blocks():
+    """Out of KV blocks, a prefill chunk still takes the blocks of a decode
+    admitted after it that was already scheduled in the step: the decode is
+    rolled back and preempted."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=48,
+        long_prefill_token_threshold=32,
+        num_blocks=9,
+        block_size=16,
+        scheduler_reserve_full_isl=False,
+    )
+    long_req, _ = _prefilling_long_and_short(scheduler, short_tokens=18, num_steps=3)
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"long": 32}
+    assert output.preempted_req_ids == {"short"}
+    assert scheduler.running == [long_req]
 
 
 def test_update_from_output_routes_sampling_masks_by_request():
@@ -2887,8 +3299,8 @@ def test_preempt_during_execution():
     assert requests[1].output_token_ids[0] == 42
 
 
-def test_pending_hisparse_reclamation_defers_preemption(monkeypatch):
-    """Pending reclamation must stall rather than preempt its owning request."""
+def test_pending_hisparse_block_frees_defer_preemption(monkeypatch):
+    """Pending block frees must stall rather than preempt its owning request."""
     scheduler = create_scheduler(enable_prefix_caching=False)
     request = create_requests(num_requests=1, num_tokens=16, block_size=16)[0]
     scheduler.add_request(request)
@@ -2913,7 +3325,7 @@ def test_pending_hisparse_reclamation_defers_preemption(monkeypatch):
     )
     monkeypatch.setattr(
         coordinator,
-        "has_pending_reclamation",
+        "has_pending_block_frees",
         Mock(return_value=True),
     )
 
@@ -5486,6 +5898,44 @@ def test_priority_scheduling_waiting_queue_order():
     assert waiting_priorities == [1, 2, 3]
 
 
+def test_keyed_request_queue_follows_rekeyed_and_removed_requests():
+    """Requests leave in key order, ties in queueing order; a request whose
+    key changed moves once re-keyed, and a removed one does not come back."""
+    requests = create_requests_with_priority(
+        num_requests=5, priorities=[1, 0, 1, 2, 0], arrival_times=[0.0] * 5
+    )
+    queue = KeyedRequestQueue(lambda r: r.priority)
+    for request in requests:
+        queue.add_request(request)
+    assert [r.request_id for r in queue] == ["1", "4", "0", "2", "3"]
+
+    requests[3].priority = -1
+    queue.rekey(requests[3])
+    queue.remove_request(requests[1])
+    assert queue.peek_request() is requests[3]
+    popped = [queue.pop_request().request_id for _ in range(len(queue))]
+    assert popped == ["3", "4", "0", "2"]
+    assert not queue
+
+
+def test_scheduling_policy_is_the_registered_ordering(monkeypatch):
+    """The ordering registered for the policy decides the admission order;
+    the scheduler needs no change for it."""
+
+    class NewestFirst(Ordering):
+        def key(self, request):
+            return (-request.arrival_time,)
+
+    monkeypatch.setitem(OrderingFactory._registry, "fcfs", lambda: NewestFirst)
+    scheduler = create_scheduler(max_num_seqs=1)
+    for request in create_requests_with_priority(
+        num_requests=3, priorities=[0] * 3, arrival_times=[0.0, 1.0, 2.0]
+    ):
+        scheduler.add_request(request)
+
+    assert list(scheduler.schedule().num_scheduled_tokens) == ["2"]
+
+
 def test_priority_scheduling_fcfs_fallback():
     """Test that FCFS behavior is maintained when all
     requests have same priority."""
@@ -7810,6 +8260,8 @@ def _create_encoder_decoder_scheduler(
     from vllm.v1.core.encoder_cache_manager import EncoderDecoderCacheManager
 
     model_config = ModelConfig(model="facebook/opt-125m", dtype="float16", seed=42)
+    # Without chunked prefill the config rejects a context longer than the step.
+    model_config.max_model_len = min(model_config.max_model_len, max_num_batched_tokens)
     scheduler_config = SchedulerConfig(
         max_num_seqs=max_num_seqs,
         max_num_batched_tokens=max_num_batched_tokens,
@@ -8621,6 +9073,240 @@ def test_waiting_encoder_stall_kv_holder_keeps_drain_priority():
     assert stalled in scheduler.kv_holding_waiting
 
 
+def test_waiting_skip_releases_encoder_cache_hits_on_lookahead_zero():
+    """Skipping a waiting request after an encoder hit must release its pin.
+
+    When `_try_schedule_encoder_inputs` pulls a cached item out of `freeable`
+    and `_reserve_prefill_lookahead` then shrinks `num_new_tokens` to 0, the
+    requeued waiting request must not hold the encoder cache entry pinned and
+    starve later requests from evicting it.
+    """
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_seqs=4,
+        max_num_batched_tokens=600,
+        max_model_len=2048,
+        encoder_cache_size=576,
+    )
+    scheduler.num_prefill_lookahead = 3
+    manager = scheduler.encoder_cache_manager
+
+    seed = create_requests(
+        num_requests=1,
+        num_tokens=576,
+        mm_hashes_list=[["img_cached"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=576)]],
+        req_ids=["seed"],
+    )[0]
+    manager.allocate(seed, 0)
+    manager.free(seed)
+    assert "img_cached" in manager.freeable
+    assert manager.num_freeable_slots == 576
+
+    # Advance `filler` into RUNNING so step 2 consumes 599 of 600 batched tokens,
+    # leaving token_budget=1 before the WAITING queue runs.
+    filler = create_requests(
+        num_requests=1, num_tokens=1199, max_tokens=1, req_ids=["filler"]
+    )[0]
+    scheduler.add_request(filler)
+    step1 = scheduler.schedule()
+    assert step1.num_scheduled_tokens == {"filler": 600}
+
+    # `blocked` has 3 remaining prompt tokens (`num_computed_tokens=575` of 578)
+    # and `num_prefill_lookahead=3`: _try_schedule_encoder_inputs hits `img_cached`
+    # first and _reserve_prefill_lookahead then shrinks num_new_tokens to 0.
+    blocked = create_requests(
+        num_requests=1,
+        num_tokens=578,
+        mm_hashes_list=[["img_cached"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=576)]],
+        max_tokens=1,
+        req_ids=["blocked"],
+    )[0]
+    blocked.num_computed_tokens = 575
+    successor = create_requests(
+        num_requests=1,
+        num_tokens=10,
+        mm_hashes_list=[["img_new"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=1)]],
+        max_tokens=1,
+        req_ids=["successor"],
+    )[0]
+
+    scheduler.add_request(blocked)
+    scheduler.add_request(successor)
+
+    output = scheduler.schedule()
+
+    assert "blocked" not in output.num_scheduled_tokens
+    assert "blocked" not in manager.request_cached_ids
+    assert "successor" in output.num_scheduled_tokens
+    assert output.scheduled_encoder_inputs["successor"] == [0]
+    assert "img_cached" not in manager.cached
+
+
+def test_waiting_skip_releases_encoder_cache_hit_on_unchunked_mm_zero():
+    """Multi-item unchunked rollback to 0 must release earlier cache hits."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_seqs=4,
+        max_num_batched_tokens=600,
+        max_model_len=2048,
+        disable_chunked_mm_input=True,
+        encoder_cache_size=576,
+    )
+    scheduler.num_prefill_lookahead = 1
+    manager = scheduler.encoder_cache_manager
+
+    seed = create_requests(
+        num_requests=1,
+        num_tokens=561,
+        mm_hashes_list=[["img_0"]],
+        mm_positions=[[PlaceholderRange(offset=1, length=560)]],
+        req_ids=["seed"],
+    )[0]
+    manager.allocate(seed, 0)
+    manager.free(seed)
+    assert "img_0" in manager.freeable
+    assert manager.num_freeable_slots == 576
+
+    # Advance `filler` into RUNNING so step 2 consumes 595 of 600 batched tokens,
+    # leaving token_budget=5 before the WAITING queue runs.
+    filler = create_requests(
+        num_requests=1, num_tokens=1195, max_tokens=1, req_ids=["filler"]
+    )[0]
+    scheduler.add_request(filler)
+    step1 = scheduler.schedule()
+    assert step1.num_scheduled_tokens == {"filler": 600}
+
+    # Prompt has img_0 [1, 561) (cached) followed by img_1 [561, 1121) (uncached).
+    # Resuming from num_computed_tokens=560 with budget=5 reaches img_0, hits
+    # check_and_update_cache, and then rolls num_new_tokens back to
+    # max(0, 561 - (560 + 1)) = 0 on img_1.
+    req = create_requests(
+        num_requests=1,
+        num_tokens=1150,
+        mm_hashes_list=[["img_0", "img_1"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=1, length=560),
+                PlaceholderRange(offset=561, length=560),
+            ]
+        ],
+        max_tokens=1,
+        req_ids=["req"],
+    )[0]
+    req.num_computed_tokens = 560
+
+    scheduler.add_request(req)
+
+    output = scheduler.schedule()
+
+    assert "req" not in output.num_scheduled_tokens
+    assert "req" not in manager.request_cached_ids
+    assert "img_0" in manager.freeable
+    assert manager.num_freeable_slots == 576
+
+
+@pytest.mark.parametrize("zero_token_path", ["lookahead", "unchunked_mm"])
+def test_waiting_skip_preserves_shared_encoder_cache_owner(zero_token_path: str):
+    """Zero-token skip releases only the skipped request's ref, not another owner's."""
+    is_lookahead = zero_token_path == "lookahead"
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_seqs=4,
+        max_num_batched_tokens=600,
+        max_model_len=2048,
+        disable_chunked_mm_input=not is_lookahead,
+        encoder_cache_size=576,
+    )
+    scheduler.num_prefill_lookahead = 3 if is_lookahead else 1
+    manager = scheduler.encoder_cache_manager
+
+    mm_hash = "img_cached" if is_lookahead else "img_0"
+    owner = create_requests(
+        num_requests=1,
+        num_tokens=576 if is_lookahead else 577,
+        mm_hashes_list=[[mm_hash]],
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=576)]
+            if is_lookahead
+            else [PlaceholderRange(offset=1, length=576)]
+        ],
+        req_ids=["owner"],
+    )[0]
+    manager.allocate(owner, 0)
+    assert manager.cached[mm_hash] == {"owner"}
+    assert mm_hash not in manager.freeable
+    assert manager.num_freeable_slots == 0
+
+    # Consume 599 (lookahead) or 595 (unchunked_mm) of 600 batched tokens in
+    # step 2 so the waiting queue sees token_budget=1 or 5.
+    filler = create_requests(
+        num_requests=1,
+        num_tokens=1199 if is_lookahead else 1195,
+        max_tokens=1,
+        req_ids=["filler"],
+    )[0]
+    scheduler.add_request(filler)
+    step1 = scheduler.schedule()
+    assert step1.num_scheduled_tokens == {"filler": 600}
+
+    if is_lookahead:
+        blocked = create_requests(
+            num_requests=1,
+            num_tokens=578,
+            mm_hashes_list=[[mm_hash]],
+            mm_positions=[[PlaceholderRange(offset=0, length=576)]],
+            max_tokens=1,
+            req_ids=["blocked"],
+        )[0]
+        blocked.num_computed_tokens = 575
+    else:
+        blocked = create_requests(
+            num_requests=1,
+            num_tokens=1160,
+            mm_hashes_list=[[mm_hash, "img_1"]],
+            mm_positions=[
+                [
+                    PlaceholderRange(offset=1, length=576),
+                    PlaceholderRange(offset=577, length=560),
+                ]
+            ],
+            max_tokens=1,
+            req_ids=["blocked"],
+        )[0]
+        blocked.num_computed_tokens = 576
+
+    successor = create_requests(
+        num_requests=1,
+        num_tokens=10,
+        mm_hashes_list=[["img_new"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=1)]],
+        max_tokens=1,
+        req_ids=["successor"],
+    )[0]
+    scheduler.add_request(blocked)
+    scheduler.add_request(successor)
+
+    output = scheduler.schedule()
+
+    # The skipped request drops its pin, while `owner` keeps the entry live and
+    # blocks eviction by `successor`.
+    assert "blocked" not in output.num_scheduled_tokens
+    assert "blocked" not in manager.request_cached_ids
+    assert manager.cached[mm_hash] == {"owner"}
+    assert mm_hash not in manager.freeable
+    assert manager.num_freeable_slots == 0
+    assert "successor" not in output.num_scheduled_tokens
+
+    # Once `owner` releases, all 576 slots become reclaimable immediately.
+    manager.free(owner)
+    assert manager.cached[mm_hash] == set()
+    assert mm_hash in manager.freeable
+    assert manager.num_freeable_slots == 576
+
+
 def test_encoder_cache_retained_across_preemption_and_resume():
     """Regression guard for issue #38551 (preemption path).
 
@@ -9178,20 +9864,23 @@ def test_failed_load_reservation_keeps_new_async_loads_out():
         output, create_model_runner_output([], finished_recving=ids, failed_recving=ids)
     )
 
-    # The retry waits on a deferred lookup, so the promoted load holds no blocks.
-    lookups = {"failed": (None, False), "new": (96, True)}
+    # Failed loads ignore external hits. Keep the promoted request waiting
+    # for in-flight output while the scheduler considers the new async load.
     assert scheduler.connector is not None
-    scheduler.connector.get_num_new_matched_tokens = (  # type: ignore[method-assign]
-        lambda r, _: lookups[r.request_id]
-    )
+    failed.num_stale_output_tokens = 1
     scheduler.schedule()
     assert failed.status == RequestStatus.WAITING
+    assert failed.skip_reading_external_kv
+    assert (
+        scheduler._parked_reserved_blocks == failed.num_tokens // scheduler.block_size
+    )
     scheduler.add_request(new)
     scheduler.schedule()
     assert new.status == RequestStatus.WAITING
 
-    lookups["failed"] = (0, False)
-    scheduler.schedule()
+    failed.num_stale_output_tokens = 0
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[failed.request_id] == failed.num_tokens
     assert failed.status == RequestStatus.RUNNING
 
 
@@ -9210,8 +9899,7 @@ def _run_async_load_events(spec, num_spec_tokens, seed, on_demand):
     )
     s.recompute_kv_load_failures = True
     if on_demand:
-        s._reserve_parked = s._inflight_prefills.add  # type: ignore[method-assign]
-        s._unreserve_parked = lambda _: None  # type: ignore[method-assign]
+        s._reserve_parked = s._hisparse_parked_loads.add  # type: ignore[method-assign]
 
     def match(request, computed):
         if rng.random() < 0.1:
@@ -9225,6 +9913,10 @@ def _run_async_load_events(spec, num_spec_tokens, seed, on_demand):
         assert s._parked_reserved_blocks == sum(parked.values())
         if any(r.status != RequestStatus.WAITING_FOR_REMOTE_KVS for r in parked):
             events.add("promoted_load_held")
+        # Only the running requests still prefilling are indexed as in-flight.
+        assert set(s._inflight_prefills) == {r for r in s.running if r.is_prefill_chunk}
+        assert parked.keys().isdisjoint(s._inflight_prefills)
+        assert s._hisparse_parked_loads.isdisjoint(s._inflight_prefills)
         # The queues' tally follows every transition too.
         assert dataclasses.astuple(_queued_workload(s)) == pytest.approx(
             dataclasses.astuple(_scan_queued_workload(s))
@@ -9653,6 +10345,623 @@ def test_ec_producer_republishes_runner_hit_after_cpu_eviction(ec_role):
         metadata = output.ec_connector_metadata
         assert metadata.saves == {}
         assert metadata.loads == {}
+    finally:
+        connector.shutdown()
+
+
+def _make_ec_publication_scheduler(monkeypatch, cpu_blocks):
+    from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+
+    monkeypatch.setenv("VLLM_EC_SIDE_CHANNEL_HOST", "127.0.0.1")
+    monkeypatch.setenv("VLLM_EC_SIDE_CHANNEL_PORT", "0")
+    data = Mock()
+    data.get_new_notifs.return_value = {}
+    data.region_in_use.return_value = False
+    monkeypatch.setattr(ECCPUScheduler, "_create_data_transport", lambda *_: data)
+    config = ECTransferConfig(
+        ec_connector="ECCPUConnector",
+        ec_role="ec_producer",
+        ec_connector_extra_config={
+            "ec_cpu_bytes": cpu_blocks * 8192,
+            "ec_enable_p2p": True,
+        },
+    )
+    config.mm_encoder_output_widths = {"image": 4096}
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        use_ec_connector=config,
+        mm_encoder_only=True,
+    )
+    connector = scheduler.ec_connector
+    assert isinstance(connector, ECCPUConnector)
+    return scheduler, connector
+
+
+def _complete_ec_saves(connector, *hashes):
+    connector.update_connector_output(
+        ECConnectorOutput(
+            ec_connector_worker_meta=ECCPUWorkerMetadata(completed_saves=list(hashes))
+        )
+    )
+
+
+def _seed_ec_publication_entry(connector, request):
+    connector.update_state_after_alloc(request, 0)
+    metadata = connector.build_connector_meta(SchedulerOutput.make_empty())
+    mm_hash = request.mm_features[0].identifier
+    assert metadata.saves.keys() == {mm_hash}
+    _complete_ec_saves(connector, mm_hash)
+
+
+def test_ec_encoder_producer_rejects_cpu_embed_count_mismatch(monkeypatch):
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
+    matching = _create_mm_request_with_embedding_positions(
+        "matching", "reused-uuid", [True, False]
+    )
+    mismatched = _create_mm_request_with_embedding_positions(
+        "mismatched", "reused-uuid", [True, True]
+    )
+    try:
+        _seed_ec_publication_entry(connector, matching)
+        scheduler.add_request(matching)
+        scheduler.add_request(mismatched)
+        output = scheduler.schedule()
+        assert set(output.num_scheduled_tokens) == {matching.request_id}
+        assert not output.scheduled_encoder_inputs
+        assert not output.ec_connector_metadata.saves
+        assert mismatched.request_id in scheduler.encoder_cache_mismatch_reqs
+
+        outputs = scheduler.update_from_output(
+            output, make_empty_encoder_model_runner_output(output)
+        )
+        assert mismatched.status == RequestStatus.FINISHED_ERROR
+        results = {
+            result.request_id: result
+            for result in outputs[matching.client_index].outputs
+        }
+        assert results[mismatched.request_id].finish_reason == FinishReason.ERROR
+        assert not results[mismatched.request_id].ec_transfer_params
+        assert results[matching.request_id].ec_transfer_params["reused-uuid"][
+            "shape"
+        ] == [1, 4096]
+    finally:
+        connector.shutdown()
+
+
+def test_ec_encoder_producer_omits_descriptor_for_incompatible_cpu_entry(monkeypatch):
+    _, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
+    matching = _create_mm_request_with_embedding_positions(
+        "matching", "reused-uuid", [True, False]
+    )
+    mismatched = _create_mm_request_with_embedding_positions(
+        "mismatched", "reused-uuid", [True, True]
+    )
+    try:
+        _seed_ec_publication_entry(connector, matching)
+        _, params = connector.request_finished(mismatched)
+        descriptor = params["reused-uuid"]
+        assert descriptor["metadata"] == {}
+        assert not {"peer_host", "peer_port", "size_bytes", "shape"} & descriptor.keys()
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize("split_request", [False, True])
+def test_ec_encoder_producer_keeps_row_identity_after_pin_reclamation(
+    monkeypatch, split_request
+):
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
+    uuid = "reused"
+    if split_request:
+        scheduler.scheduler_config.long_prefill_token_threshold = 2
+        (old,) = create_requests(
+            num_requests=1,
+            num_tokens=4,
+            req_ids=["old"],
+            mm_hashes_list=[[uuid, uuid]],
+            mm_positions=[
+                [
+                    PlaceholderRange(
+                        offset=0, length=2, is_embed=torch.tensor([True, False])
+                    ),
+                    PlaceholderRange(offset=2, length=2),
+                ]
+            ],
+        )
+        incompatible = old
+    else:
+        old = _create_mm_request_with_embedding_positions("old", uuid, [True])
+        incompatible = _create_mm_request_with_embedding_positions(
+            "incompatible", uuid, [True, True]
+        )
+    cold = _create_mm_request_with_embedding_positions("cold", "cold", [True, True])
+    try:
+        _seed_ec_publication_entry(connector, old)
+        scheduler.add_request(old)
+        scheduler.add_request(cold)
+        first = scheduler.schedule()
+        assert first.scheduled_encoder_inputs == {"cold": [0]}
+        assert first.ec_connector_metadata.saves.keys() == {"cold"}
+        state = connector.connector_scheduler
+        assert state._cache.get(uuid) is None
+        assert not state._publication_pins
+        _complete_ec_saves(connector, "cold")
+
+        if not split_request:
+            scheduler.add_request(incompatible)
+        second = scheduler.schedule()
+        assert incompatible.request_id in scheduler.encoder_cache_mismatch_reqs
+        assert not second.scheduled_encoder_inputs
+        assert not second.ec_connector_metadata.saves
+        first_results = scheduler.update_from_output(
+            first, make_empty_encoder_model_runner_output(first)
+        )
+        second_results = scheduler.update_from_output(
+            second, make_empty_encoder_model_runner_output(second)
+        )
+        results = {
+            result.request_id: result
+            for outputs in (first_results, second_results)
+            for client in outputs.values()
+            for result in client.outputs
+        }
+        error = results[incompatible.request_id]
+        assert error.finish_reason == FinishReason.ERROR
+        assert not error.ec_transfer_params
+        if not split_request:
+            result = results[old.request_id]
+            assert "peer_host" not in result.ec_transfer_params[uuid]
+        assert not state._publication_rows
+    finally:
+        connector.shutdown()
+
+
+def test_ec_encoder_producer_rejected_lookup_does_not_change_eviction(monkeypatch):
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
+    seed, valid, gpu_only, cold = create_requests(
+        num_requests=4,
+        num_tokens=8,
+        mm_hashes_list=[["a"], ["b"], ["d"], ["c"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=1)]] * 4,
+    )
+    (invalid,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        req_ids=["invalid"],
+        mm_hashes_list=[["a", "d"]],
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=1), PlaceholderRange(offset=1, length=2)]
+        ],
+    )
+    try:
+        _seed_ec_publication_entry(connector, seed)
+        _seed_ec_publication_entry(connector, valid)
+        scheduler.encoder_cache_manager.allocate(gpu_only, 0)
+        for request in (valid, invalid, cold):
+            scheduler.add_request(request)
+        output = scheduler.schedule()
+        assert invalid.request_id in scheduler.encoder_cache_mismatch_reqs
+        assert invalid.request_id not in output.num_scheduled_tokens
+        assert output.ec_connector_metadata.saves.keys() == {"c"}
+        state = connector.connector_scheduler
+        assert invalid.request_id not in state._publication_pins
+        assert state._cache.get("a") is None
+        outputs = scheduler.update_from_output(
+            output, make_empty_encoder_model_runner_output(output)
+        )
+        results = {
+            result.request_id: result for result in outputs[valid.client_index].outputs
+        }
+        assert results[invalid.request_id].finish_reason == FinishReason.ERROR
+        assert results[valid.request_id].ec_transfer_params["b"]["peer_port"] > 0
+        assert not state._publication_pins
+        assert not state._publication_rows
+    finally:
+        connector.shutdown()
+
+
+def test_ec_encoder_producer_reclaims_one_sufficient_publication_pin(monkeypatch):
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=3)
+    small = _create_mm_request_with_embedding_positions("small", "small", [True])
+    large = _create_mm_request_with_embedding_positions("large", "large", [True, True])
+    cold = _create_mm_request_with_embedding_positions("cold", "cold", [True, True])
+    try:
+        _seed_ec_publication_entry(connector, small)
+        _seed_ec_publication_entry(connector, large)
+        for request in (small, large, cold):
+            scheduler.add_request(request)
+        output = scheduler.schedule()
+        assert output.ec_connector_metadata.saves.keys() == {"cold"}
+        state = connector.connector_scheduler
+        assert state._publication_pins == {"small": {"small"}}
+        outputs = scheduler.update_from_output(
+            output, make_empty_encoder_model_runner_output(output)
+        )
+        results = {
+            result.request_id: result for result in outputs[small.client_index].outputs
+        }
+        assert results["small"].ec_transfer_params["small"]["peer_port"] > 0
+        assert "peer_port" not in results["large"].ec_transfer_params["large"]
+        assert not state._publication_pins
+    finally:
+        connector.shutdown()
+
+
+def test_ec_encoder_producer_waiting_retry_does_not_pin_until_admitted(monkeypatch):
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=1)
+    request = _create_mm_request_with_embedding_positions("waiting", "cached", [True])
+    try:
+        _seed_ec_publication_entry(connector, request)
+        scheduler.add_request(request)
+        state = connector.connector_scheduler
+        with monkeypatch.context() as admission:
+            admission.setattr(
+                scheduler.kv_cache_manager, "allocate_slots", lambda *a, **kw: None
+            )
+            for _ in range(2):
+                assert not scheduler.schedule().num_scheduled_tokens
+                assert not state._publication_pins
+                assert not state._publication_rows
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens.keys() == {"waiting"}
+        assert state._publication_pins == {"waiting": {"cached"}}
+        scheduler.finish_requests("waiting", RequestStatus.FINISHED_ABORTED)
+        assert not state._publication_pins
+        assert not state._publication_rows
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize(
+    "outcome", ["publish", "abort", "reset", "reset-with-pin", "reset-with-pin-publish"]
+)
+def test_ec_encoder_producer_reuses_ready_cpu_entry(monkeypatch, outcome):
+    """A ready producer CPU hit needs no runner-cache entry or transfer to HBM."""
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=1)
+    cached, repeat, cold, fresh = create_requests(
+        num_requests=4,
+        num_tokens=8,
+        mm_hashes_list=[["cached"], ["cached"], ["cold"], ["cached"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=1)]] * 4,
+    )
+    try:
+        _seed_ec_publication_entry(connector, cached)
+        if outcome == "reset":
+            scheduler.reset_encoder_cache()
+        scheduler.add_request(repeat)
+        output = scheduler.schedule()
+        metadata = output.ec_connector_metadata
+        assert isinstance(metadata, ECCPUConnectorMetadata)
+        assert metadata.loads == {}
+        if outcome == "reset":
+            assert output.scheduled_encoder_inputs == {repeat.request_id: [0]}
+            assert metadata.saves.keys() == {"cached"}
+            _complete_ec_saves(connector, "cached")
+            scheduler.update_from_output(
+                output, make_empty_encoder_model_runner_output(output)
+            )
+            assert repeat.is_finished()
+            # Simulate GPU eviction while retaining the newly saved CPU entry.
+            scheduler.encoder_cache_manager.reset()
+            scheduler.add_request(fresh)
+            output = scheduler.schedule()
+            assert output.scheduled_encoder_inputs == {}
+            metadata = output.ec_connector_metadata
+            assert isinstance(metadata, ECCPUConnectorMetadata)
+            assert not metadata.saves and not metadata.loads
+            return
+
+        assert metadata.saves == {}
+
+        assert output.scheduled_encoder_inputs == {}
+        assert (
+            scheduler.encoder_cache_manager.get_cached_num_encoder_embeds(repeat, 0)
+            is None
+        )
+        # The ordinary cache allocator cannot evict a live publication pin.
+        cache = connector.connector_scheduler._cache
+        assert cache.alloc("cold", 1) is None
+        if outcome.startswith("reset-with-pin"):
+            scheduler.reset_encoder_cache()
+            assert cache.get("cached") is None
+            assert connector.get_cache_publication_rows(cached, 0) is None
+        if outcome in ("abort", "reset-with-pin"):
+            scheduler.finish_requests(repeat.request_id, RequestStatus.FINISHED_ABORTED)
+        else:
+            outputs = scheduler.update_from_output(
+                output, make_empty_encoder_model_runner_output(output)
+            )
+            assert repeat.is_finished()
+            [result] = outputs[repeat.client_index].outputs
+            assert result.ec_transfer_params is not None
+            descriptor = result.ec_transfer_params["cached"]
+            if outcome == "reset-with-pin-publish":
+                assert not {"peer_host", "peer_port", "size_bytes"} & descriptor.keys()
+                assert descriptor["metadata"] == {}
+                assert cache.get("cached") is None
+            else:
+                assert descriptor["size_bytes"] == 8192
+                assert descriptor["peer_port"] > 0
+
+        connector.update_state_after_alloc(cold, 0)
+        assert (
+            "cold" in connector.build_connector_meta(SchedulerOutput.make_empty()).saves
+        )
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize(
+    "read_held", [False, True], ids=["publication-only", "read-held"]
+)
+def test_ec_encoder_producer_saves_same_uuid_before_reset_request_finishes(
+    monkeypatch, read_held
+):
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
+    old, fresh = create_requests(
+        num_requests=2,
+        num_tokens=8,
+        mm_hashes_list=[["cached"], ["cached"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=1)]] * 2,
+    )
+    try:
+        _seed_ec_publication_entry(connector, old)
+        cache = connector.connector_scheduler._cache
+        if read_held:
+            entry = cache.pin_if_ready("cached")
+            assert entry is not None and entry.ready
+        scheduler.add_request(old)
+        old_output = scheduler.schedule()
+        assert not old_output.scheduled_encoder_inputs
+        assert not old.is_finished()
+
+        scheduler.reset_encoder_cache()
+        assert not connector.connector_scheduler._publication_rows
+        scheduler.add_request(fresh)
+        fresh_output = scheduler.schedule()
+        assert fresh_output.scheduled_encoder_inputs == {fresh.request_id: [0]}
+        assert fresh_output.ec_connector_metadata.saves.keys() == (
+            set() if read_held else {"cached"}
+        )
+        assert not old.is_finished()
+
+        if read_held:
+            assert cache.get("cached") is entry and entry.stale
+            cache.unpin("cached")
+            assert cache.get("cached") is None
+        else:
+            _complete_ec_saves(connector, "cached")
+        scheduler.update_from_output(
+            old_output, make_empty_encoder_model_runner_output(old_output)
+        )
+        assert old.is_finished()
+        if not read_held:
+            entry = cache.get("cached")
+            assert entry is not None and entry.evictable
+        scheduler.update_from_output(
+            fresh_output, make_empty_encoder_model_runner_output(fresh_output)
+        )
+        assert fresh.is_finished()
+    finally:
+        connector.shutdown()
+
+
+def test_ec_encoder_producer_shared_cpu_entry_survives_peer_abort(monkeypatch):
+    """One pin per request protects a shared entry until the last descriptor."""
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=1)
+    aborted, survivor = create_requests(
+        num_requests=2,
+        num_tokens=8,
+        mm_hashes_list=[["cached"], ["cached", "cached"]],
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=1)],
+            [PlaceholderRange(offset=i, length=1) for i in range(2)],
+        ],
+    )
+    try:
+        _seed_ec_publication_entry(connector, aborted)
+        scheduler.add_request(aborted)
+        scheduler.add_request(survivor)
+        output = scheduler.schedule()
+        assert output.scheduled_encoder_inputs == {}
+        assert set(output.num_scheduled_tokens) == {
+            aborted.request_id,
+            survivor.request_id,
+        }
+        scheduler.finish_requests(aborted.request_id, RequestStatus.FINISHED_ABORTED)
+
+        cache = connector.connector_scheduler._cache
+        assert cache.alloc("cold", 1) is None
+        outputs = scheduler.update_from_output(
+            output, make_empty_encoder_model_runner_output(output)
+        )
+        [result] = outputs[survivor.client_index].outputs
+        assert survivor.is_finished()
+        assert result.ec_transfer_params is not None
+        assert result.ec_transfer_params["cached"]["peer_port"] > 0
+
+        # A redundant pin for the duplicate hash would prevent reclaiming it.
+        assert cache.alloc("cold", 1) is not None
+    finally:
+        connector.shutdown()
+
+
+def test_ec_encoder_producer_mixed_cpu_hits_under_pressure(monkeypatch):
+    """One cold item fits per step while the ready CPU hit stays publishable."""
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
+    scheduler.max_num_encoder_input_tokens = 1
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["cached", "first", "second"]],
+        mm_positions=[[PlaceholderRange(offset=i, length=1) for i in range(3)]],
+    )
+    try:
+        _seed_ec_publication_entry(connector, request)
+        scheduler.add_request(request)
+        for idx, cold in enumerate(("first", "second"), start=1):
+            output = scheduler.schedule()
+            assert output.scheduled_encoder_inputs == {request.request_id: [idx]}
+            metadata = output.ec_connector_metadata
+            assert isinstance(metadata, ECCPUConnectorMetadata)
+            assert not metadata.loads
+            assert metadata.saves.keys() == {cold}
+            assert (
+                scheduler.encoder_cache_manager.get_cached_num_encoder_embeds(
+                    request, 0
+                )
+                is None
+            )
+            _complete_ec_saves(connector, cold)
+            outputs = scheduler.update_from_output(
+                output, make_empty_encoder_model_runner_output(output)
+            )
+            assert request.is_finished() == (idx == 2)
+
+        [result] = outputs[request.client_index].outputs
+        assert result.ec_transfer_params is not None
+        assert result.ec_transfer_params["cached"]["peer_port"] > 0
+        assert result.ec_transfer_params["second"]["peer_port"] > 0
+        assert "peer_port" not in result.ec_transfer_params["first"]
+
+        # A two-block allocation can reclaim the full CPU cache after completion.
+        (replacement,) = create_requests(
+            num_requests=1,
+            num_tokens=8,
+            mm_hashes_list=[["replacement"]],
+            mm_positions=[[PlaceholderRange(offset=0, length=2)]],
+        )
+        connector.update_state_after_alloc(replacement, 0)
+        assert (
+            len(
+                connector.build_connector_meta(SchedulerOutput.make_empty()).saves[
+                    "replacement"
+                ]
+            )
+            == 2
+        )
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("same_request", "num_hits", "read_held"),
+    [
+        (True, 1, False),
+        (False, 1, False),
+        (False, 1, True),
+        (False, 2, False),
+        (False, 2, True),
+    ],
+    ids=[
+        "same-request",
+        "separate-requests",
+        "read-held",
+        "shared",
+        "shared-read-held",
+    ],
+)
+def test_ec_encoder_producer_cold_save_can_displace_publication_pin(
+    monkeypatch, same_request, num_hits, read_held
+):
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
+    hit = PlaceholderRange(offset=0, length=1)
+    cold = PlaceholderRange(offset=1 if same_request else 0, length=2)
+    requests = create_requests(
+        num_requests=1 if same_request else num_hits + 1,
+        num_tokens=8,
+        mm_hashes_list=(
+            [["cached", "cold"]]
+            if same_request
+            else [["cached"]] * num_hits + [["cold"]]
+        ),
+        mm_positions=[[hit, cold]] if same_request else [[hit]] * num_hits + [[cold]],
+    )
+    try:
+        _seed_ec_publication_entry(connector, requests[0])
+        connector_scheduler = connector.connector_scheduler
+        cache = connector_scheduler._cache
+        if read_held:
+            cache.pin("cached")  # Model the independent NIXL READ grant.
+        for request in requests:
+            scheduler.add_request(request)
+        output = scheduler.schedule()
+        cold_index = 1 if same_request else 0
+        assert output.scheduled_encoder_inputs == {
+            requests[-1].request_id: [cold_index]
+        }
+        metadata = output.ec_connector_metadata
+        assert isinstance(metadata, ECCPUConnectorMetadata)
+        assert not metadata.loads
+        assert metadata.saves.keys() == (set() if read_held else {"cold"})
+        expected_pins = (
+            {request.request_id: {"cached"} for request in requests[:-1]}
+            if read_held
+            else {}
+        )
+        assert connector_scheduler._publication_pins == expected_pins
+        if not read_held:
+            _complete_ec_saves(connector, "cold")
+        outputs = scheduler.update_from_output(
+            output, make_empty_encoder_model_runner_output(output)
+        )
+        results = {
+            result.request_id: result.ec_transfer_params
+            for result in outputs[requests[0].client_index].outputs
+        }
+        cold_params = results[requests[-1].request_id]
+        assert cold_params is not None
+        for request in requests[:num_hits]:
+            hit_params = results[request.request_id]
+            assert hit_params is not None
+            assert ("peer_port" in hit_params["cached"]) == read_held
+        assert not connector_scheduler._publication_pins
+        if read_held:
+            assert "peer_port" not in cold_params["cold"]
+            assert cache.alloc("probe", 2) is None
+            cache.unpin("cached")
+            assert cache.alloc("probe", 2) is not None
+        else:
+            assert cold_params["cold"]["size_bytes"] == 2 * 8192
+            assert cold_params["cold"]["peer_port"] > 0
+    finally:
+        connector.shutdown()
+
+
+def test_ec_encoder_producer_republish_can_displace_publication_pin(monkeypatch):
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["cpu-only", "hbm-only"]],
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=1), PlaceholderRange(offset=1, length=2)]
+        ],
+    )
+    try:
+        _seed_ec_publication_entry(connector, request)
+        manager = scheduler.encoder_cache_manager
+        manager.allocate(request, 1)
+        manager.free(request)
+        scheduler.add_request(request)
+
+        output = scheduler.schedule()
+        metadata = output.ec_connector_metadata
+        assert isinstance(metadata, ECCPUConnectorMetadata)
+        assert not metadata.loads
+        assert metadata.saves.keys() == {"hbm-only"}
+        assert len(metadata.saves["hbm-only"]) == 2
+
+        _complete_ec_saves(connector, "hbm-only")
+        outputs = scheduler.update_from_output(
+            output, make_empty_encoder_model_runner_output(output)
+        )
+        [result] = outputs[request.client_index].outputs
+        assert result.ec_transfer_params is not None
+        assert "peer_port" not in result.ec_transfer_params["cpu-only"]
+        assert result.ec_transfer_params["cpu-only"]["metadata"] == {}
+        assert result.ec_transfer_params["hbm-only"]["peer_port"] > 0
+        assert output.scheduled_encoder_inputs == {}
     finally:
         connector.shutdown()
 
@@ -10212,8 +11521,8 @@ def test_cpu_encoder_input_updates_resume_and_abort(async_scheduling):
 
 
 @pytest.mark.parametrize("prefix_hit", [False, True])
-def test_cpu_encoder_input_updates_restore_after_kv_load_failure(prefix_hit):
-    """A connector failure rewinds a running request and requires its pixels again."""
+def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
+    """A sync KV load failure preempts the request and resends its pixels."""
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
         enable_prefix_caching=prefix_hit,
@@ -10266,16 +11575,17 @@ def test_cpu_encoder_input_updates_restore_after_kv_load_failure(prefix_hit):
     )
     assert request.num_computed_tokens == 0
     replay = scheduler.schedule()
-    assert replay.scheduled_new_reqs == []
+    # The preempted request is reinstalled, pixels included.
+    [resent] = replay.scheduled_new_reqs
+    assert resent.mm_features[0].data is not None
     assert replay.scheduled_encoder_inputs == {request.request_id: [0]}
-    assert replay.encoder_input_updates == {
-        request.request_id: {0: request.mm_features[0].data},
-    }
+    assert replay.encoder_input_updates == {}
     scheduler.update_from_output(replay, model_output)
     assert scheduler.schedule().encoder_input_updates == {request.request_id: {0: None}}
 
 
-def test_cpu_encoder_input_updates_preserve_shm_handles():
+@pytest.mark.parametrize("reuse_shm", [False, True])
+def test_cpu_encoder_input_updates_preserve_shm_handles(reuse_shm):
     """Only tensor payloads participate; SHM ACK descriptors are untouched."""
     scheduler = create_scheduler(model="llava-hf/llava-1.5-7b-hf")
     (request,) = create_requests(
@@ -10299,6 +11609,8 @@ def test_cpu_encoder_input_updates_preserve_shm_handles():
         }
     )
     request.mm_features[0].data = handle
+    if reuse_shm:
+        request.mm_features[1].shm_encoder_input_source = 0
     scheduler.add_request(request)
     first = scheduler.schedule()
     scheduler.update_from_output(
@@ -10311,7 +11623,8 @@ def test_cpu_encoder_input_updates_preserve_shm_handles():
             pooler_output=[],
         ),
     )
-    assert scheduler.schedule().encoder_input_updates == {request.request_id: {1: None}}
+    expected = {} if reuse_shm else {request.request_id: {1: None}}
+    assert scheduler.schedule().encoder_input_updates == expected
     assert request.mm_features[0].data is handle
 
 
@@ -10412,3 +11725,54 @@ def test_ec_eviction_discarded_when_encoder_input_is_missing():
 
     scheduler.update_from_output(output, make_empty_encoder_model_runner_output(output))
     publisher.publish.assert_not_called()
+
+
+def test_waiting_skip_does_not_inflate_encoder_decoder_free_slots():
+    """Skipping an encoder-decoder request on num_new_tokens == 0 must not
+    call EncoderDecoderCacheManager.free() and inflate num_free_slots."""
+    scheduler = _create_encoder_decoder_scheduler(max_num_batched_tokens=1000)
+    manager = scheduler.encoder_cache_manager
+    cache_size = manager.cache_size
+
+    r1, r2 = create_requests(
+        2,
+        num_tokens=10,
+        mm_hashes_list=[["enc_1"], ["enc_2"]],
+        mm_positions=[[PlaceholderRange(0, 600)]] * 2,
+    )
+    scheduler.add_request(r1)
+    scheduler.add_request(r2)
+
+    output = scheduler.schedule()
+    assert list(output.num_scheduled_tokens.keys()) == [r1.request_id]
+    assert r2 in scheduler.waiting
+    assert manager.num_free_slots == cache_size
+
+
+@pytest.mark.parametrize(
+    ("num_blocks", "expect_scheduled"), [(10, False), (30, False), (10000, True)]
+)
+def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
+    num_blocks: int, expect_scheduled: bool
+):
+    """A waiting encoder-decoder request that fails KV allocation must not
+    call EncoderDecoderCacheManager.free() and inflate num_free_slots."""
+    scheduler = _create_encoder_decoder_scheduler(
+        num_blocks=num_blocks, max_num_batched_tokens=1000
+    )
+    manager = scheduler.encoder_cache_manager
+    cache_size = manager.cache_size
+
+    # 600 encoder tokens need 38 cross-attention blocks of size 16.
+    request = create_requests(
+        1,
+        num_tokens=10,
+        mm_hashes_list=[["enc"]],
+        mm_positions=[[PlaceholderRange(0, 600)]],
+    )[0]
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
+    assert (request in scheduler.waiting) != expect_scheduled
+    assert manager.num_free_slots == cache_size

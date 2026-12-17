@@ -254,10 +254,11 @@ class Base(
         # Before the pipeline parallel split, which may remove their parent modules
         self._input_embeddings = set(self.model.get_input_embeddings().modules())
         # LoRA matches embeddings by the last part of their name, which varies by model
+        vocab_embeddings = self._vocab_embeddings()
         embedding_modules = {
             name.rpartition(".")[2]: "input_embeddings"
             for name, module in self.model.named_modules()
-            if module in self._input_embeddings and isinstance(module, nn.Embedding)
+            if module in vocab_embeddings
         }
         self.embedding_modules = self.embedding_modules | embedding_modules
 
@@ -469,7 +470,7 @@ class Base(
         unexpected_bmp_pattern = re.compile(rf"^(model\.)((?!{model_children}).+)")
         orig_to_new_regex[unexpected_bmp_pattern] = r"\2"
         # Handle lm_head which was saved inside the base model
-        nested_lm_head_pattern = re.compile(r"^model\.(.+\.)*(lm_head.+)")
+        nested_lm_head_pattern = re.compile(r"^model\.(.+\.)?(lm_head.+)")
         orig_to_new_regex[nested_lm_head_pattern] = r"\2"
 
         # Before the other transforms, which expect Transformers' names
@@ -1238,7 +1239,8 @@ class Base(
 
     def _record_layer_output(self, module, args, output) -> None:
         hidden_states = output[0] if isinstance(output, tuple) else output
-        self._aux_hidden_states.append(hidden_states)
+        # Later fused layers can update the same storage in place.
+        self._aux_hidden_states.append(hidden_states.clone())
 
     def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
         num_layers = self.text_config.num_hidden_layers
