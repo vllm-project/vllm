@@ -94,9 +94,6 @@ def _mock_responses_renderer(
 ) -> MagicMock:
     renderer = MagicMock(chat_template_config=chat_template_config, **kwargs)
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
-    renderer.resolve_responses_chat_params = (
-        BaseRenderer.resolve_responses_chat_params.__get__(renderer)
-    )
     return renderer
 
 
@@ -1429,7 +1426,9 @@ def _make_qwen3_serving() -> tuple[OpenAIServingResponses, _Qwen3FakeTokenizer]:
     serving = OpenAIServingResponses(
         engine_client=engine_client,
         models=MagicMock(),
-        online_renderer=MagicMock(),
+        online_renderer=OnlineRenderer(
+            model_config, engine_client.renderer, request_logger=None
+        ),
         request_logger=None,
         reasoning_parser="qwen3",
     )
@@ -1485,7 +1484,7 @@ async def test_reasoning_tokens_counted_for_text_reasoning_model(monkeypatch):
     response_parser = serving._make_response_parser(
         request,
         tokenizer,
-        serving._effective_chat_template_kwargs(request),
+        serving.online_renderer.effective_chat_template_kwargs(request),
     )
 
     # Build a SimpleContext with thinking tokens in the output.

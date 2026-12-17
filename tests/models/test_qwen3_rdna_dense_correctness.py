@@ -84,7 +84,7 @@ def _install_flash_attn_rotary_stub() -> None:
 
 def _subprocess_command(repo: str) -> list[str]:
     code = f"""
-import importlib.machinery, importlib.util, sys, types, torch
+import sys, types, torch
 from importlib.machinery import ModuleSpec
 def _mkmod(name):
     m = types.ModuleType(name)
@@ -117,12 +117,7 @@ sys.modules['flash_attn'] = fa
 sys.modules['flash_attn.ops'] = fa.ops
 sys.modules['flash_attn.ops.triton'] = fa.ops.triton
 sys.modules['flash_attn.ops.triton.rotary'] = rm
-path = {repo!r} + '/vllm/_rocm_C.abi3.so'
-loader = importlib.machinery.ExtensionFileLoader('vllm._rocm_C', path)
-spec = importlib.util.spec_from_file_location('vllm._rocm_C', path, loader=loader)
-mod = importlib.util.module_from_spec(spec)
-loader.exec_module(mod)
-sys.modules['vllm._rocm_C'] = mod
+import vllm._C_stable_libtorch
 import vllm.platforms as platforms
 from vllm.platforms.rocm import RocmPlatform
 platforms.current_platform = RocmPlatform()
@@ -528,15 +523,9 @@ def test_qwen3_teacher_forced_decode_probe():
         repo_path = str(Path(__file__).resolve().parents[2])
         argv = [script_path, "--run-probe", "--output-json", str(output_path)]
         code = (
-            "import importlib.machinery, importlib.util, runpy, sys, torch; "
-            f"path={repo_path!r} + '/vllm/_rocm_C.abi3.so'; "
-            "loader=importlib.machinery.ExtensionFileLoader('vllm._rocm_C', path); "
-            "spec=importlib.util.spec_from_file_location("
-            "'vllm._rocm_C', path, loader=loader"
-            "); "
-            "mod=importlib.util.module_from_spec(spec); "
-            "loader.exec_module(mod); "
-            "sys.modules['vllm._rocm_C']=mod; "
+            "import runpy, sys, torch; "
+            f"sys.path.insert(0, {repo_path!r}); "
+            "import vllm._C_stable_libtorch; "
             f"sys.argv={argv!r}; "
             f"runpy.run_path({script_path!r}, run_name='__main__')"
         )
