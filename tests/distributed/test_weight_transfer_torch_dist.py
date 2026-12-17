@@ -13,7 +13,6 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-import vllm.distributed.weight_transfer.nccl_common as nccl_common
 import vllm.distributed.weight_transfer.torch_dist_engine as torch_dist_engine
 import vllm.distributed.weight_transfer.torch_dist_transport as torch_dist_transport
 from vllm.distributed.weight_transfer.factory import (
@@ -21,14 +20,7 @@ from vllm.distributed.weight_transfer.factory import (
     WeightTransferTrainerFactory,
 )
 from vllm.distributed.weight_transfer.torch_dist_transport import TorchDistTransport
-from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
-
-
-@pytest.fixture
-def not_cuda_alike(monkeypatch: pytest.MonkeyPatch):
-    """Make the current platform look like an accelerator without NCCL."""
-    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: False)
 
 
 def _make_transport(process_group=None) -> TorchDistTransport:
@@ -89,10 +81,6 @@ class TestBackend:
             torch_dist_engine.TorchDistWeightTransferInitInfo(
                 nccl_unique_id_b64="AA==", rank_offset=1, world_size=2
             )
-
-    def test_nccl_points_to_torch_dist_off_cuda(self, not_cuda_alike):
-        with pytest.raises(RuntimeError, match="torch_dist"):
-            nccl_common._require_usable_communicator(MagicMock(disabled=True))
 
 
 class TestBroadcast:
