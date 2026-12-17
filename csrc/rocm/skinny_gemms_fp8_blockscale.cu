@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAException.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/all.h>
-
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -16,8 +11,11 @@
 
 #include "core/cuda_compat.h"
 #include "quantization/w8a8/fp8/amd/quant_utils.cuh"
+#include "torch_utils.h"
 
 namespace {
+
+using torch::headeronly::ScalarType;
 
 constexpr int kWaveSize = 32;
 [[maybe_unused]] constexpr int kAChunk = 16;
@@ -56,7 +54,7 @@ struct bf16_16_t {
 };
 
 bool on_gfx1151() {
-  const auto* props = at::cuda::getCurrentDeviceProperties();
+  const auto* props = get_device_prop();
   return std::string(props->gcnArchName).find("gfx1151") == 0;
 }
 
@@ -101,40 +99,43 @@ ActivationStaging staging_from_code(int staging_code) {
     case 2:
       return ActivationStaging::PreconvertedBF16;
     default:
-      TORCH_CHECK(false, "invalid skinny launch staging code=", staging_code);
+      STD_TORCH_CHECK(false,
+                      "invalid skinny launch staging code=", staging_code);
   }
 }
 
 void validate_launch_config(const SkinnyLaunchConfig& config, int m, int n,
                             int k, int launch_budget, size_t lds_capacity) {
-  TORCH_CHECK(config.waves == 4 || config.waves == 8 || config.waves == 16,
-              "waves must be 4, 8 or 16, got ", config.waves);
-  TORCH_CHECK(config.y_tile == 2 || config.y_tile == 4 || config.y_tile == 8,
-              "y_tile must be 2, 4 or 8, got ", config.y_tile);
-  TORCH_CHECK(config.k_waves == 1 || config.k_waves == 2 || config.k_waves == 4,
-              "k_waves must be 1, 2 or 4, got ", config.k_waves);
-  TORCH_CHECK(config.grid_size > 0 && config.grid_size <= launch_budget,
-              "grid_size must be in [1, launch_budget], got grid_size=",
-              config.grid_size, " launch_budget=", launch_budget);
-  TORCH_CHECK(config.waves % config.k_waves == 0,
-              "k_waves must divide waves; got waves=", config.waves,
-              " k_waves=", config.k_waves);
-  TORCH_CHECK(
+  STD_TORCH_CHECK(config.waves == 4 || config.waves == 8 || config.waves == 16,
+                  "waves must be 4, 8 or 16, got ", config.waves);
+  STD_TORCH_CHECK(
+      config.y_tile == 2 || config.y_tile == 4 || config.y_tile == 8,
+      "y_tile must be 2, 4 or 8, got ", config.y_tile);
+  STD_TORCH_CHECK(
+      config.k_waves == 1 || config.k_waves == 2 || config.k_waves == 4,
+      "k_waves must be 1, 2 or 4, got ", config.k_waves);
+  STD_TORCH_CHECK(config.grid_size > 0 && config.grid_size <= launch_budget,
+                  "grid_size must be in [1, launch_budget], got grid_size=",
+                  config.grid_size, " launch_budget=", launch_budget);
+  STD_TORCH_CHECK(config.waves % config.k_waves == 0,
+                  "k_waves must divide waves; got waves=", config.waves,
+                  " k_waves=", config.k_waves);
+  STD_TORCH_CHECK(
       n % config.y_tile == 0,
       "N must be divisible by y_tile for the uniform persistent tile loop; "
       "got N=",
       n, " y_tile=", config.y_tile);
-  TORCH_CHECK(k / kGroupK >= config.k_waves,
-              "k_waves exceeds available 128-wide K groups; got k=", k,
-              " k_waves=", config.k_waves);
-  TORCH_CHECK(total_lds_bytes(config.staging, config.waves, config.k_waves, m,
-                              k, config.y_tile) <= lds_capacity,
-              "requested skinny launch staging exceeds LDS capacity: m=", m,
-              " k=", k, " waves=", config.waves, " y_tile=", config.y_tile,
-              " k_waves=", config.k_waves, " requested_bytes=",
-              total_lds_bytes(config.staging, config.waves, config.k_waves, m,
-                              k, config.y_tile),
-              " lds_capacity=", lds_capacity);
+  STD_TORCH_CHECK(k / kGroupK >= config.k_waves,
+                  "k_waves exceeds available 128-wide K groups; got k=", k,
+                  " k_waves=", config.k_waves);
+  STD_TORCH_CHECK(total_lds_bytes(config.staging, config.waves, config.k_waves,
+                                  m, k, config.y_tile) <= lds_capacity,
+                  "requested skinny launch staging exceeds LDS capacity: m=", m,
+                  " k=", k, " waves=", config.waves, " y_tile=", config.y_tile,
+                  " k_waves=", config.k_waves, " requested_bytes=",
+                  total_lds_bytes(config.staging, config.waves, config.k_waves,
+                                  m, k, config.y_tile),
+                  " lds_capacity=", lds_capacity);
 }
 
 SkinnyLaunchConfig select_launch_config(int m, int n, int k, int launch_budget,
@@ -599,18 +600,21 @@ __global__ void wvSplitKQBlockScaleGfx1151Kernel(const uint8_t*, const uint8_t*,
 
 template <int TOKENS, int WAVES, int Y_TILE, int K_WAVES,
           ActivationStaging STORAGE, bool PIPELINED, typename fp8_t>
-void launch_skinny(const at::Tensor& weight, const at::Tensor& activation,
-                   const at::Tensor& activation_scale,
-                   const at::Tensor& weight_scale, at::Tensor& out,
-                   int grid_size) {
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(activation));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+void launch_skinny(const torch::stable::Tensor& weight,
+                   const torch::stable::Tensor& activation,
+                   const torch::stable::Tensor& activation_scale,
+                   const torch::stable::Tensor& weight_scale,
+                   torch::stable::Tensor& out, int grid_size) {
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      activation.get_device_index());
+  const cudaStream_t stream =
+      get_current_cuda_stream(activation.get_device_index());
 
-  auto* weight_ptr = reinterpret_cast<const uint8_t*>(weight.data_ptr<fp8_t>());
+  auto* weight_ptr =
+      reinterpret_cast<const uint8_t*>(weight.const_data_ptr<fp8_t>());
   auto* act_ptr =
-      reinterpret_cast<const uint8_t*>(activation.data_ptr<fp8_t>());
-  auto* out_ptr =
-      reinterpret_cast<__hip_bfloat16*>(out.data_ptr<c10::BFloat16>());
+      reinterpret_cast<const uint8_t*>(activation.const_data_ptr<fp8_t>());
+  auto* out_ptr = reinterpret_cast<__hip_bfloat16*>(out.mutable_data_ptr());
 
   const auto lds_bytes = total_lds_bytes(
       STORAGE, WAVES, K_WAVES, static_cast<int>(activation.size(0)),
@@ -620,18 +624,20 @@ void launch_skinny(const at::Tensor& weight, const at::Tensor& activation,
   wvSplitKQBlockScaleGfx1151Kernel<TOKENS, WAVES, Y_TILE, K_WAVES, STORAGE,
                                    PIPELINED>
       <<<grid, block, lds_bytes, stream>>>(
-          weight_ptr, act_ptr, activation_scale.data_ptr<float>(),
-          weight_scale.data_ptr<float>(), out_ptr,
+          weight_ptr, act_ptr, activation_scale.const_data_ptr<float>(),
+          weight_scale.const_data_ptr<float>(), out_ptr,
           static_cast<int>(weight.size(0)), static_cast<int>(weight.size(1)),
           weight.stride(0));
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 template <int TOKENS, ActivationStaging STORAGE, bool PIPELINED, typename fp8_t>
 bool try_launch_skinny(const SkinnyLaunchConfig& config,
-                       const at::Tensor& weight, const at::Tensor& activation,
-                       const at::Tensor& activation_scale,
-                       const at::Tensor& weight_scale, at::Tensor& out) {
+                       const torch::stable::Tensor& weight,
+                       const torch::stable::Tensor& activation,
+                       const torch::stable::Tensor& activation_scale,
+                       const torch::stable::Tensor& weight_scale,
+                       torch::stable::Tensor& out) {
 #define VLLM_TRY_SKINNY_CASE(_WAVES, _Y_TILE, _K_WAVES)                      \
   if (config.waves == _WAVES && config.y_tile == _Y_TILE &&                  \
       config.k_waves == _K_WAVES) {                                          \
@@ -671,12 +677,11 @@ bool try_launch_skinny(const SkinnyLaunchConfig& config,
 }
 
 template <int TOKENS, typename fp8_t>
-void launch_wvsplitk_blockscale_gfx1151(const SkinnyLaunchConfig& config,
-                                        const at::Tensor& weight,
-                                        const at::Tensor& activation,
-                                        const at::Tensor& activation_scale,
-                                        const at::Tensor& weight_scale,
-                                        at::Tensor& out) {
+void launch_wvsplitk_blockscale_gfx1151(
+    const SkinnyLaunchConfig& config, const torch::stable::Tensor& weight,
+    const torch::stable::Tensor& activation,
+    const torch::stable::Tensor& activation_scale,
+    const torch::stable::Tensor& weight_scale, torch::stable::Tensor& out) {
   if (config.staging == ActivationStaging::PreconvertedBF16) {
     if (config.pipeline) {
       if (try_launch_skinny<TOKENS, ActivationStaging::PreconvertedBF16, true,
@@ -720,16 +725,15 @@ void launch_wvsplitk_blockscale_gfx1151(const SkinnyLaunchConfig& config,
       }
     }
   }
-  TORCH_CHECK(false, "unsupported skinny launch config");
+  STD_TORCH_CHECK(false, "unsupported skinny launch config");
 }
 
 template <typename fp8_t>
-void dispatch_wvsplitk_blockscale_gfx1151(const SkinnyLaunchConfig& config,
-                                          const at::Tensor& weight,
-                                          const at::Tensor& activation,
-                                          const at::Tensor& activation_scale,
-                                          const at::Tensor& weight_scale,
-                                          at::Tensor& out) {
+void dispatch_wvsplitk_blockscale_gfx1151(
+    const SkinnyLaunchConfig& config, const torch::stable::Tensor& weight,
+    const torch::stable::Tensor& activation,
+    const torch::stable::Tensor& activation_scale,
+    const torch::stable::Tensor& weight_scale, torch::stable::Tensor& out) {
   switch (activation.size(0)) {
     case 1:
       launch_wvsplitk_blockscale_gfx1151<1, fp8_t>(
@@ -764,33 +768,33 @@ void dispatch_wvsplitk_blockscale_gfx1151(const SkinnyLaunchConfig& config,
           config, weight, activation, activation_scale, weight_scale, out);
       break;
     default:
-      TORCH_CHECK(false, "unsupported M=", activation.size(0));
+      STD_TORCH_CHECK(false, "unsupported M=", activation.size(0));
   }
 }
 
 void validate_index_domain(int64_t m, int64_t n, int64_t k,
                            int64_t launch_budget) {
   constexpr int64_t limit = std::numeric_limits<int>::max();
-  TORCH_CHECK(m >= 1 && m <= kMaxTokens, "M must be in [1,8]");
-  TORCH_CHECK(n > 0 && k > 0 && n % kGroupK == 0 && k % kGroupK == 0,
-              "N and K must be positive multiples of 128");
-  TORCH_CHECK(n <= limit / m, "M*N exceeds the skinny int index domain");
-  TORCH_CHECK(k <= limit / m, "M*K exceeds the skinny int index domain");
-  TORCH_CHECK(n / kGroupK <= limit / (k / kGroupK),
-              "block scale count exceeds the skinny int index domain");
-  TORCH_CHECK(k <= limit - kWaveSize * kAChunk,
-              "K loop exceeds the skinny int index domain");
-  TORCH_CHECK(launch_budget > 0 && launch_budget <= limit,
-              "invalid skinny launch budget");
-  TORCH_CHECK(n + 128LL * launch_budget <= limit,
-              "persistent grid stride exceeds the skinny int index domain");
+  STD_TORCH_CHECK(m >= 1 && m <= kMaxTokens, "M must be in [1,8]");
+  STD_TORCH_CHECK(n > 0 && k > 0 && n % kGroupK == 0 && k % kGroupK == 0,
+                  "N and K must be positive multiples of 128");
+  STD_TORCH_CHECK(n <= limit / m, "M*N exceeds the skinny int index domain");
+  STD_TORCH_CHECK(k <= limit / m, "M*K exceeds the skinny int index domain");
+  STD_TORCH_CHECK(n / kGroupK <= limit / (k / kGroupK),
+                  "block scale count exceeds the skinny int index domain");
+  STD_TORCH_CHECK(k <= limit - kWaveSize * kAChunk,
+                  "K loop exceeds the skinny int index domain");
+  STD_TORCH_CHECK(launch_budget > 0 && launch_budget <= limit,
+                  "invalid skinny launch budget");
+  STD_TORCH_CHECK(n + 128LL * launch_budget <= limit,
+                  "persistent grid stride exceeds the skinny int index domain");
 }
 
-SkinnyLaunchConfig prepare_default_launch_config(const at::Tensor& weight,
-                                                 const at::Tensor& activation,
-                                                 int64_t cu_count) {
-  const auto lds_capacity = static_cast<size_t>(
-      at::cuda::getCurrentDeviceProperties()->sharedMemPerBlock);
+SkinnyLaunchConfig prepare_default_launch_config(
+    const torch::stable::Tensor& weight,
+    const torch::stable::Tensor& activation, int64_t cu_count) {
+  const auto lds_capacity =
+      static_cast<size_t>(get_device_prop()->sharedMemPerBlock);
   return select_launch_config(static_cast<int>(activation.size(0)),
                               static_cast<int>(weight.size(0)),
                               static_cast<int>(activation.size(1)),
@@ -798,22 +802,23 @@ SkinnyLaunchConfig prepare_default_launch_config(const at::Tensor& weight,
 }
 
 SkinnyLaunchConfig prepare_configured_launch_config(
-    const at::Tensor& weight, const at::Tensor& activation, int64_t cu_count,
-    int64_t waves, int64_t y_tile, int64_t k_waves, int64_t grid_size,
-    int64_t staging_code, bool pipeline) {
-  TORCH_CHECK(waves == 4 || waves == 8 || waves == 16,
-              "waves must be 4, 8 or 16, got ", waves);
-  TORCH_CHECK(y_tile == 2 || y_tile == 4 || y_tile == 8,
-              "y_tile must be 2, 4 or 8, got ", y_tile);
-  TORCH_CHECK(k_waves == 1 || k_waves == 2 || k_waves == 4,
-              "k_waves must be 1, 2 or 4, got ", k_waves);
-  TORCH_CHECK(grid_size > 0 && grid_size <= cu_count,
-              "grid_size must be in [1, launch_budget], got grid_size=",
-              grid_size, " launch_budget=", cu_count);
-  TORCH_CHECK(staging_code >= 0 && staging_code <= 2,
-              "invalid skinny launch staging code=", staging_code);
-  const auto lds_capacity = static_cast<size_t>(
-      at::cuda::getCurrentDeviceProperties()->sharedMemPerBlock);
+    const torch::stable::Tensor& weight,
+    const torch::stable::Tensor& activation, int64_t cu_count, int64_t waves,
+    int64_t y_tile, int64_t k_waves, int64_t grid_size, int64_t staging_code,
+    bool pipeline) {
+  STD_TORCH_CHECK(waves == 4 || waves == 8 || waves == 16,
+                  "waves must be 4, 8 or 16, got ", waves);
+  STD_TORCH_CHECK(y_tile == 2 || y_tile == 4 || y_tile == 8,
+                  "y_tile must be 2, 4 or 8, got ", y_tile);
+  STD_TORCH_CHECK(k_waves == 1 || k_waves == 2 || k_waves == 4,
+                  "k_waves must be 1, 2 or 4, got ", k_waves);
+  STD_TORCH_CHECK(grid_size > 0 && grid_size <= cu_count,
+                  "grid_size must be in [1, launch_budget], got grid_size=",
+                  grid_size, " launch_budget=", cu_count);
+  STD_TORCH_CHECK(staging_code >= 0 && staging_code <= 2,
+                  "invalid skinny launch staging code=", staging_code);
+  const auto lds_capacity =
+      static_cast<size_t>(get_device_prop()->sharedMemPerBlock);
   return configured_launch_config(
       static_cast<int>(activation.size(0)), static_cast<int>(weight.size(0)),
       static_cast<int>(activation.size(1)), static_cast<int>(cu_count),
@@ -828,7 +833,7 @@ std::vector<int64_t> wvSplitKQBlockScaleConfig(int64_t m, int64_t n, int64_t k,
                                                int64_t launch_budget,
                                                int64_t lds_capacity) {
   validate_index_domain(m, n, k, launch_budget);
-  TORCH_CHECK(lds_capacity > 0, "invalid skinny LDS capacity");
+  STD_TORCH_CHECK(lds_capacity > 0, "invalid skinny LDS capacity");
   const auto config = select_launch_config(
       static_cast<int>(m), static_cast<int>(n), static_cast<int>(k),
       static_cast<int>(launch_budget), static_cast<size_t>(lds_capacity));
@@ -840,35 +845,38 @@ std::vector<int64_t> wvSplitKQBlockScaleConfig(int64_t m, int64_t n, int64_t k,
           config.pipeline};
 }
 
-void wvSplitKQBlockScale(const at::Tensor& weight, const at::Tensor& activation,
-                         const at::Tensor& activation_scale,
-                         const at::Tensor& weight_scale, at::Tensor& out,
-                         const int64_t CuCount) {
-  TORCH_CHECK(weight.is_cuda() && activation.is_cuda() &&
-                  activation_scale.is_cuda() && weight_scale.is_cuda() &&
-                  out.is_cuda(),
-              "wvSplitKQBlockScale expects HIP tensors");
-  TORCH_CHECK(weight.device() == activation.device() &&
-                  weight.device() == activation_scale.device() &&
-                  weight.device() == weight_scale.device() &&
-                  weight.device() == out.device(),
-              "wvSplitKQBlockScale tensors must share a device");
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(activation));
-  TORCH_CHECK(on_gfx1151(), "wvSplitKQBlockScale is supported on gfx1151 only");
-  const c10::ScalarType fp8_type = c10::ScalarType::Float8_e4m3fn;
-  TORCH_CHECK(
+void wvSplitKQBlockScale(const torch::stable::Tensor& weight,
+                         const torch::stable::Tensor& activation,
+                         const torch::stable::Tensor& activation_scale,
+                         const torch::stable::Tensor& weight_scale,
+                         torch::stable::Tensor& out, const int64_t CuCount) {
+  STD_TORCH_CHECK(weight.is_cuda() && activation.is_cuda() &&
+                      activation_scale.is_cuda() && weight_scale.is_cuda() &&
+                      out.is_cuda(),
+                  "wvSplitKQBlockScale expects HIP tensors");
+  STD_TORCH_CHECK(weight.device() == activation.device() &&
+                      weight.device() == activation_scale.device() &&
+                      weight.device() == weight_scale.device() &&
+                      weight.device() == out.device(),
+                  "wvSplitKQBlockScale tensors must share a device");
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      activation.get_device_index());
+  STD_TORCH_CHECK(on_gfx1151(),
+                  "wvSplitKQBlockScale is supported on gfx1151 only");
+  const ScalarType fp8_type = ScalarType::Float8_e4m3fn;
+  STD_TORCH_CHECK(
       weight.scalar_type() == fp8_type && activation.scalar_type() == fp8_type,
       "weight and activation must use the native ROCm fp8 dtype");
-  TORCH_CHECK(activation_scale.scalar_type() == at::kFloat &&
-                  weight_scale.scalar_type() == at::kFloat,
-              "block scales must be float32");
-  TORCH_CHECK(out.scalar_type() == at::kBFloat16,
-              "wvSplitKQBlockScale output must be bfloat16");
+  STD_TORCH_CHECK(activation_scale.scalar_type() == ScalarType::Float &&
+                      weight_scale.scalar_type() == ScalarType::Float,
+                  "block scales must be float32");
+  STD_TORCH_CHECK(out.scalar_type() == ScalarType::BFloat16,
+                  "wvSplitKQBlockScale output must be bfloat16");
 
-  TORCH_CHECK(weight.dim() == 2 && activation.dim() == 2 &&
-                  activation_scale.dim() == 2 && weight_scale.dim() == 2 &&
-                  out.dim() == 2,
-              "wvSplitKQBlockScale expects rank-2 tensors");
+  STD_TORCH_CHECK(weight.dim() == 2 && activation.dim() == 2 &&
+                      activation_scale.dim() == 2 && weight_scale.dim() == 2 &&
+                      out.dim() == 2,
+                  "wvSplitKQBlockScale expects rank-2 tensors");
   // ROCm's default FP8 padding keeps [N,K] logically row-major, but may
   // give each physical row a physical tail (e.g. stride [4352,1] for K=4096).
   // Do not materialize a contiguous copy: AITER consumes the same view.
@@ -876,122 +884,127 @@ void wvSplitKQBlockScale(const at::Tensor& weight, const at::Tensor& activation,
   const int64_t K = activation.size(1);
   const int64_t N = weight.size(0);
   validate_index_domain(M, N, K, CuCount);
-  TORCH_CHECK(weight.size(1) == K,
-              "activation K must match weight.size(1); got activation K ", K,
-              " and weight sizes ", weight.sizes());
+  STD_TORCH_CHECK(weight.size(1) == K,
+                  "activation K must match weight.size(1); got activation K ",
+                  K, " and weight sizes ", dims_str(weight.sizes()));
   const int64_t KGroups = K / kGroupK;
   const int64_t NGroups = N / kGroupK;
 
-  TORCH_CHECK(weight.stride(1) == 1 && weight.stride(0) >= K &&
-                  weight.stride(0) % kVecLoadBytes == 0,
-              "weight must have unit K stride and aligned row stride >= K; "
-              "got strides ",
-              weight.strides());
-  TORCH_CHECK(activation.is_contiguous(),
-              "activation must be contiguous [M,K]");
-  TORCH_CHECK(activation_scale.is_contiguous(),
-              "activation_scale must be contiguous [M,K/128]");
-  TORCH_CHECK(weight_scale.is_contiguous(),
-              "weight_scale must be contiguous [N/128,K/128]");
-  TORCH_CHECK(out.is_contiguous(), "out must be contiguous [M,N]");
+  STD_TORCH_CHECK(weight.stride(1) == 1 && weight.stride(0) >= K &&
+                      weight.stride(0) % kVecLoadBytes == 0,
+                  "weight must have unit K stride and aligned row stride >= K; "
+                  "got strides ",
+                  dims_str(weight.strides()));
+  STD_TORCH_CHECK(activation.is_contiguous(),
+                  "activation must be contiguous [M,K]");
+  STD_TORCH_CHECK(activation_scale.is_contiguous(),
+                  "activation_scale must be contiguous [M,K/128]");
+  STD_TORCH_CHECK(weight_scale.is_contiguous(),
+                  "weight_scale must be contiguous [N/128,K/128]");
+  STD_TORCH_CHECK(out.is_contiguous(), "out must be contiguous [M,N]");
 
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       activation_scale.size(0) == M && activation_scale.size(1) == KGroups,
-      "activation_scale must be [M,K/128], got ", activation_scale.sizes());
-  TORCH_CHECK(
+      "activation_scale must be [M,K/128], got ",
+      dims_str(activation_scale.sizes()));
+  STD_TORCH_CHECK(
       weight_scale.size(0) == NGroups && weight_scale.size(1) == KGroups,
-      "weight_scale must be [N/128,K/128], got ", weight_scale.sizes());
-  TORCH_CHECK(out.size(0) == M && out.size(1) == N, "out must be [M,N], got ",
-              out.sizes());
-  TORCH_CHECK(
-      CuCount > 0 &&
-          CuCount <=
-              at::cuda::getCurrentDeviceProperties()->multiProcessorCount,
+      "weight_scale must be [N/128,K/128], got ",
+      dims_str(weight_scale.sizes()));
+  STD_TORCH_CHECK(out.size(0) == M && out.size(1) == N,
+                  "out must be [M,N], got ", dims_str(out.sizes()));
+  STD_TORCH_CHECK(
+      CuCount > 0 && CuCount <= get_device_prop()->multiProcessorCount,
       "CuCount must be in [1, device CU count]");
 
-  TORCH_CHECK(
-      reinterpret_cast<std::uintptr_t>(weight.data_ptr()) % kVecLoadBytes ==
+  STD_TORCH_CHECK(
+      reinterpret_cast<std::uintptr_t>(weight.const_data_ptr()) %
+                  kVecLoadBytes ==
               0 &&
-          reinterpret_cast<std::uintptr_t>(activation.data_ptr()) %
+          reinterpret_cast<std::uintptr_t>(activation.const_data_ptr()) %
                   kVecLoadBytes ==
               0,
       "fp8 inputs must be 16-byte aligned");
 
   const auto config =
       prepare_default_launch_config(weight, activation, CuCount);
-  dispatch_wvsplitk_blockscale_gfx1151<c10::Float8_e4m3fn>(
+  dispatch_wvsplitk_blockscale_gfx1151<torch::headeronly::Float8_e4m3fn>(
       config, weight, activation, activation_scale, weight_scale, out);
 }
 
 void wvSplitKQBlockScaleConfigured(
-    const at::Tensor& weight, const at::Tensor& activation,
-    const at::Tensor& activation_scale, const at::Tensor& weight_scale,
-    at::Tensor& out, const int64_t CuCount, const int64_t waves,
-    const int64_t y_tile, const int64_t k_waves, const int64_t grid_size,
-    const int64_t staging_code, const bool pipeline) {
-  TORCH_CHECK(weight.is_cuda() && activation.is_cuda() &&
-                  activation_scale.is_cuda() && weight_scale.is_cuda() &&
-                  out.is_cuda(),
-              "wvSplitKQBlockScaleConfigured expects HIP tensors");
-  TORCH_CHECK(weight.device() == activation.device() &&
-                  weight.device() == activation_scale.device() &&
-                  weight.device() == weight_scale.device() &&
-                  weight.device() == out.device(),
-              "wvSplitKQBlockScaleConfigured tensors must share a device");
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(activation));
-  TORCH_CHECK(on_gfx1151(),
-              "wvSplitKQBlockScaleConfigured is supported on gfx1151 only");
-  const c10::ScalarType fp8_type = c10::ScalarType::Float8_e4m3fn;
-  TORCH_CHECK(
+    const torch::stable::Tensor& weight,
+    const torch::stable::Tensor& activation,
+    const torch::stable::Tensor& activation_scale,
+    const torch::stable::Tensor& weight_scale, torch::stable::Tensor& out,
+    const int64_t CuCount, const int64_t waves, const int64_t y_tile,
+    const int64_t k_waves, const int64_t grid_size, const int64_t staging_code,
+    const bool pipeline) {
+  STD_TORCH_CHECK(weight.is_cuda() && activation.is_cuda() &&
+                      activation_scale.is_cuda() && weight_scale.is_cuda() &&
+                      out.is_cuda(),
+                  "wvSplitKQBlockScaleConfigured expects HIP tensors");
+  STD_TORCH_CHECK(weight.device() == activation.device() &&
+                      weight.device() == activation_scale.device() &&
+                      weight.device() == weight_scale.device() &&
+                      weight.device() == out.device(),
+                  "wvSplitKQBlockScaleConfigured tensors must share a device");
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      activation.get_device_index());
+  STD_TORCH_CHECK(on_gfx1151(),
+                  "wvSplitKQBlockScaleConfigured is supported on gfx1151 only");
+  const ScalarType fp8_type = ScalarType::Float8_e4m3fn;
+  STD_TORCH_CHECK(
       weight.scalar_type() == fp8_type && activation.scalar_type() == fp8_type,
       "weight and activation must use the native ROCm fp8 dtype");
-  TORCH_CHECK(activation_scale.scalar_type() == at::kFloat &&
-                  weight_scale.scalar_type() == at::kFloat,
-              "block scales must be float32");
-  TORCH_CHECK(out.scalar_type() == at::kBFloat16,
-              "wvSplitKQBlockScaleConfigured output must be bfloat16");
-  TORCH_CHECK(weight.dim() == 2 && activation.dim() == 2 &&
-                  activation_scale.dim() == 2 && weight_scale.dim() == 2 &&
-                  out.dim() == 2,
-              "wvSplitKQBlockScaleConfigured expects rank-2 tensors");
-  TORCH_CHECK(
-      CuCount > 0 &&
-          CuCount <=
-              at::cuda::getCurrentDeviceProperties()->multiProcessorCount,
+  STD_TORCH_CHECK(activation_scale.scalar_type() == ScalarType::Float &&
+                      weight_scale.scalar_type() == ScalarType::Float,
+                  "block scales must be float32");
+  STD_TORCH_CHECK(out.scalar_type() == ScalarType::BFloat16,
+                  "wvSplitKQBlockScaleConfigured output must be bfloat16");
+  STD_TORCH_CHECK(weight.dim() == 2 && activation.dim() == 2 &&
+                      activation_scale.dim() == 2 && weight_scale.dim() == 2 &&
+                      out.dim() == 2,
+                  "wvSplitKQBlockScaleConfigured expects rank-2 tensors");
+  STD_TORCH_CHECK(
+      CuCount > 0 && CuCount <= get_device_prop()->multiProcessorCount,
       "CuCount must be in [1, device CU count]");
   const int64_t M = activation.size(0);
   const int64_t K = activation.size(1);
   const int64_t N = weight.size(0);
   validate_index_domain(M, N, K, CuCount);
-  TORCH_CHECK(weight.size(1) == K,
-              "activation K must match weight.size(1); got activation K ", K,
-              " and weight sizes ", weight.sizes());
+  STD_TORCH_CHECK(weight.size(1) == K,
+                  "activation K must match weight.size(1); got activation K ",
+                  K, " and weight sizes ", dims_str(weight.sizes()));
   const int64_t KGroups = K / kGroupK;
   const int64_t NGroups = N / kGroupK;
-  TORCH_CHECK(weight.stride(1) == 1 && weight.stride(0) >= K &&
-                  weight.stride(0) % kVecLoadBytes == 0,
-              "weight must have unit K stride and aligned row stride >= K; "
-              "got strides ",
-              weight.strides());
-  TORCH_CHECK(activation.is_contiguous(),
-              "activation must be contiguous [M,K]");
-  TORCH_CHECK(activation_scale.is_contiguous(),
-              "activation_scale must be contiguous [M,K/128]");
-  TORCH_CHECK(weight_scale.is_contiguous(),
-              "weight_scale must be contiguous [N/128,K/128]");
-  TORCH_CHECK(out.is_contiguous(), "out must be contiguous [M,N]");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(weight.stride(1) == 1 && weight.stride(0) >= K &&
+                      weight.stride(0) % kVecLoadBytes == 0,
+                  "weight must have unit K stride and aligned row stride >= K; "
+                  "got strides ",
+                  dims_str(weight.strides()));
+  STD_TORCH_CHECK(activation.is_contiguous(),
+                  "activation must be contiguous [M,K]");
+  STD_TORCH_CHECK(activation_scale.is_contiguous(),
+                  "activation_scale must be contiguous [M,K/128]");
+  STD_TORCH_CHECK(weight_scale.is_contiguous(),
+                  "weight_scale must be contiguous [N/128,K/128]");
+  STD_TORCH_CHECK(out.is_contiguous(), "out must be contiguous [M,N]");
+  STD_TORCH_CHECK(
       activation_scale.size(0) == M && activation_scale.size(1) == KGroups,
-      "activation_scale must be [M,K/128], got ", activation_scale.sizes());
-  TORCH_CHECK(
+      "activation_scale must be [M,K/128], got ",
+      dims_str(activation_scale.sizes()));
+  STD_TORCH_CHECK(
       weight_scale.size(0) == NGroups && weight_scale.size(1) == KGroups,
-      "weight_scale must be [N/128,K/128], got ", weight_scale.sizes());
-  TORCH_CHECK(out.size(0) == M && out.size(1) == N, "out must be [M,N], got ",
-              out.sizes());
-  TORCH_CHECK(
-      reinterpret_cast<std::uintptr_t>(weight.data_ptr()) % kVecLoadBytes ==
+      "weight_scale must be [N/128,K/128], got ",
+      dims_str(weight_scale.sizes()));
+  STD_TORCH_CHECK(out.size(0) == M && out.size(1) == N,
+                  "out must be [M,N], got ", dims_str(out.sizes()));
+  STD_TORCH_CHECK(
+      reinterpret_cast<std::uintptr_t>(weight.const_data_ptr()) %
+                  kVecLoadBytes ==
               0 &&
-          reinterpret_cast<std::uintptr_t>(activation.data_ptr()) %
+          reinterpret_cast<std::uintptr_t>(activation.const_data_ptr()) %
                   kVecLoadBytes ==
               0,
       "fp8 inputs must be 16-byte aligned");
@@ -999,6 +1012,6 @@ void wvSplitKQBlockScaleConfigured(
   const auto config = prepare_configured_launch_config(
       weight, activation, CuCount, waves, y_tile, k_waves, grid_size,
       staging_code, pipeline);
-  dispatch_wvsplitk_blockscale_gfx1151<c10::Float8_e4m3fn>(
+  dispatch_wvsplitk_blockscale_gfx1151<torch::headeronly::Float8_e4m3fn>(
       config, weight, activation, activation_scale, weight_scale, out);
 }

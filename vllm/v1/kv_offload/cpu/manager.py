@@ -327,7 +327,13 @@ class CPUOffloadingManager(OffloadingManager):
         return RequestOffloadingContext()
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext,
+        *,
+        record_sync: bool = True,
+    ) -> LookupResult:
         chunk = self._policy.get(key)
         if chunk is None or chunk.invalidated:
             return LookupResult.MISS
@@ -482,9 +488,9 @@ class CPUOffloadingManager(OffloadingManager):
         # a chunk that was already stored must remain in the cache after this call.
         protected = set(keys)
         if drain:
-            # A drain extends the request's stored prefix; evicting that
-            # prefix would make the stored suffix unreachable.
-            protected |= state.inserted_keys
+            # A drain extends the request's prefix, inserted or reused; evicting
+            # that prefix would make the stored suffix unreachable.
+            protected |= state.seen_keys
 
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:

@@ -93,6 +93,7 @@ class EmbeddingCache:
         # backed by an entry or charged against reclaimable blocks.
         self._reservations: dict[str, tuple[int, int]] = {}
         self._reserved_missing_blocks = 0
+        self._num_unready = 0
 
     def reserve(self, required: dict[str, int]) -> bool:
         """Reserve a set of keys as a unit, sharing existing reservations."""
@@ -153,6 +154,10 @@ class EmbeddingCache:
         with self._lock:
             return len(self._entries) != len(self._entries_free_list)
 
+    def has_unready_entries(self) -> bool:
+        with self._lock:
+            return self._num_unready > 0
+
     def alloc(
         self, key: str, n_blocks: int, shape: tuple[int, int] | None = None
     ) -> CacheEntry | None:
@@ -185,6 +190,7 @@ class EmbeddingCache:
             entry = CacheEntry(block_ids, shape)
             self._entries[key] = entry
             self._reserved_missing_blocks -= reserved
+            self._num_unready += 1
             return entry
 
     def mark_ready(self, key: str) -> None:
@@ -195,11 +201,13 @@ class EmbeddingCache:
                 # Not-ready when reset ran: drop it now that its write landed.
                 # A ready one is still pinned and dropped by its last unpin.
                 if entry._pin_count == -1:
+                    self._num_unready -= 1
                     self._drop(key)
                 return
             assert entry._pin_count == -1, (
                 f"EmbeddingCache: mark_ready on already-ready entry {key!r}"
             )
+            self._num_unready -= 1
             entry.mark_ready()
             if key in self._reservations:
                 entry.pin()
@@ -300,6 +308,7 @@ class EmbeddingCache:
                 f"EmbeddingCache: discard of ready/pinned entry {key!r}"
             )
             del self._entries[key]
+            self._num_unready -= 1
             self._free_blocks.extend(entry.block_ids)
             reserved, _ = self._reservations.get(key, (0, 0))
             self._reserved_missing_blocks += reserved

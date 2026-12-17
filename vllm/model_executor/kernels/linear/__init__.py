@@ -109,6 +109,9 @@ from vllm.model_executor.kernels.linear.mixed_precision import (
     MPLinearKernel,
     MPLinearLayerConfig,
 )
+from vllm.model_executor.kernels.linear.mixed_precision.aiter_hipb_w4a16 import (
+    AiterHipbW4A16LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.conch import (
     ConchLinearKernel,
 )
@@ -182,6 +185,9 @@ from vllm.model_executor.kernels.linear.mxfp4.rdna3_hip import (
 )
 from vllm.model_executor.kernels.linear.mxfp4.xpu import (
     XPUMxFp4LinearKernel,
+)
+from vllm.model_executor.kernels.linear.mxfp4.zentorch import (
+    ZentorchMxFp4LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp6 import (
     MxFp6LinearKernel,
@@ -528,6 +534,7 @@ _POSSIBLE_FP8_KERNELS: dict[PlatformEnum, list[type[Fp8LinearKernel]]] = {
         XPUW8A16Fp8LinearKernel,
         XPUW8A8Fp8LinearKernel,
         PerTensorTorchFp8LinearKernel,
+        RowWiseTorchFp8LinearKernel,
         ChannelWiseTorchFp8LinearKernel,
     ],
 }
@@ -594,6 +601,7 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
         TritonW4A16LinearKernel,
     ],
     PlatformEnum.ROCM: [
+        AiterHipbW4A16LinearKernel,
         RDNA3W4A16LinearKernel,
         RDNAHybridW4A16LinearKernel,
         RDNAW8A16LinearKernel,
@@ -687,6 +695,7 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
         EmulationMxfp4LinearKernel,
     ],
     PlatformEnum.CPU: [
+        ZentorchMxFp4LinearKernel,
         CPUMxFp4LinearKernel,
     ],
     PlatformEnum.XPU: [
@@ -1577,6 +1586,7 @@ __all__ = [
     "ZentorchWNA16LinearKernel",
     "MPLinearKernel",
     "MPLinearLayerConfig",
+    "AiterHipbW4A16LinearKernel",
     "ConchLinearKernel",
     "CPUWNA16LinearKernel",
     "CutlassW4A8LinearKernel",
