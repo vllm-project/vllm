@@ -1048,8 +1048,9 @@ class TieringOffloadingManager(OffloadingManager):
         wanted = set(keys)
         for key in [k for k in state.plan_sources if k not in wanted]:
             del state.plan_sources[key]
-        # A key the re-commit dropped needs no protection.
+        # A key the re-commit dropped needs no protection or promotion.
         self._unpin(state, [k for k in state.commit_pins if k not in wanted])
+        self._drop_queued_promotions(req_id, keep=wanted)
 
         # A recorded key can be evicted while the plan waits; check every key.
         to_promote: list[tuple[int, OffloadKey]] = []
@@ -1125,6 +1126,7 @@ class TieringOffloadingManager(OffloadingManager):
         if state is not None:
             self._unpin(state, list(state.commit_pins))
             state.plan_sources.clear()
+        self._drop_queued_promotions(req_id)
 
     def _promotion_allocation(
         self,
@@ -1230,6 +1232,21 @@ class TieringOffloadingManager(OffloadingManager):
         tier_pending[ctx_id].keys.append(key)
         self._inflight_promotion_keys.add(key)
         self._unallocated_promotion_keys.add(key)
+
+    def _drop_queued_promotions(
+        self, req_id: str, keep: Collection[OffloadKey] = ()
+    ) -> None:
+        """Drop the request's promotions not submitted yet, except of `keep`."""
+        for tier_idx, pending_by_ctx in list(self._pending_load_submissions.items()):
+            entry = pending_by_ctx.get(req_id)
+            if entry is None:
+                continue
+            self._forget_promotions([key for key in entry.keys if key not in keep])
+            entry.keys = [key for key in entry.keys if key in keep]
+            if not entry.keys:
+                del pending_by_ctx[req_id]
+            if not pending_by_ctx:
+                del self._pending_load_submissions[tier_idx]
 
     def _forget_promotions(self, keys: Collection[OffloadKey]) -> None:
         """Stop tracking promotions of `keys` that finished or never ran."""
@@ -1829,15 +1846,7 @@ class TieringOffloadingManager(OffloadingManager):
         Drops queued (not yet submitted) promotions and cancels
         unmaterialized in-flight promotion jobs.
         """
-        cancelled_keys: set[OffloadKey] = set()
-        # Drop pending submissions for the request.
-        for tier_idx, pending_by_ctx in list(self._pending_load_submissions.items()):
-            entry = pending_by_ctx.pop(req_id, None)
-            if entry is not None:
-                cancelled_keys.update(entry.keys)
-            if not pending_by_ctx:
-                del self._pending_load_submissions[tier_idx]
-        self._forget_promotions(cancelled_keys)
+        self._drop_queued_promotions(req_id)
 
         # Cancel submitted promotions, that are still unmaterialized
         # for the request.
