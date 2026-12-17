@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 import json
 from types import SimpleNamespace as NS
 
@@ -36,13 +37,15 @@ class _DummyPPEagle3Model(_DummyEagle3Model):
     supports_aux_hidden_states_over_pp = True
 
 
-def _write_probe(tmp_path, tap_ids, tensors=None) -> ActivationMonitorConfig:
+def _write_probe(
+    tmp_path, tap_ids, tensors=None, score_type="logit"
+) -> ActivationMonitorConfig:
     if tensors is not None:
         save_file(tensors, str(tmp_path / "probe.safetensors"))
     spec = {
         "weights": "probe.safetensors",
         "tap_ids": tap_ids,
-        "outputs": [{"name": "a", "score_type": "logit"}],
+        "outputs": [{"name": "a", "score_type": score_type}],
     }
     (tmp_path / "config.json").write_text(json.dumps(spec))
     return ActivationMonitorConfig(model=str(tmp_path))
@@ -58,12 +61,19 @@ def test_linear_probe_and_validation(tmp_path):
     x1, x4 = torch.randn(3, 8), torch.randn(3, 8)
     actual = torch.addmm(bias, torch.cat([x1, x4], dim=-1), weight)
     torch.testing.assert_close(actual, x1 @ w1.T + x4 @ w4.T + b)
+    reordered = _write_probe(tmp_path, ["layer.1.input", "model.final_residual"])
+    assert cfg.compile_factors() == reordered.compile_factors()
     other_cfg = _write_probe(tmp_path, ["layer.2.input"])
     assert cfg.compile_factors() != other_cfg.compile_factors()
+    (tmp_path / "config.json").unlink()
+    assert copy.deepcopy(cfg).spec == cfg.spec
+    with pytest.raises(ValueError):
+        _write_probe(tmp_path, ["layer.1.input"], score_type="prob")
     with pytest.raises(ValueError):
         load_linear_probe(cfg, 16, 4, cpu)
-    with pytest.raises(ValueError):
-        load_linear_probe(_write_probe(tmp_path, ["layer.4.input"]), 8, 4, cpu)
+    for bad_tap in ("layer.4.input", "layer..input", "layer.bad.input"):
+        with pytest.raises(ValueError):
+            load_linear_probe(_write_probe(tmp_path, [bad_tap]), 8, 4, cpu)
     path = str(tmp_path / "probe.safetensors")
     for bad in (torch.full((1, 8), float("nan")), torch.ones(1, 8, dtype=torch.int32)):
         save_file({**tensors, "layers.1.weight": bad}, path)

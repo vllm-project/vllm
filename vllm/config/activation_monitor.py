@@ -1,26 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-import msgspec
-import pydantic
-import regex as re
+from pydantic import Field, TypeAdapter
 
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 
 if TYPE_CHECKING:
     from vllm.config.vllm import VllmConfig
 
-_LAYER_TAP = re.compile(r"layer\.(\d+)\.input")
 
-
-class ProbeOutput(msgspec.Struct, frozen=True):
+@dataclass(frozen=True)
+class ProbeOutput:
     name: str
-    score_type: str
+    score_type: Literal["logit"]
 
 
-class ProbeSpec(msgspec.Struct, frozen=True, kw_only=True):
+@dataclass(frozen=True)
+class ProbeSpec:
     weights: str
     tap_ids: tuple[str, ...]
     outputs: tuple[ProbeOutput, ...]
@@ -31,8 +30,14 @@ class ProbeSpec(msgspec.Struct, frozen=True, kw_only=True):
         for tap in self.tap_ids:
             if tap == "model.final_residual":
                 layers.append(num_hidden_layers)
-            elif (m := _LAYER_TAP.fullmatch(tap)) and int(m[1]) < num_hidden_layers:
-                layers.append(int(m[1]))
+            elif (
+                tap.startswith("layer.")
+                and tap.endswith(".input")
+                and (idx := tap[6:-6]).isascii()
+                and idx.isdigit()
+                and int(idx) < num_hidden_layers
+            ):
+                layers.append(int(idx))
             else:
                 raise ValueError(f"Invalid activation monitor tap: {tap!r}")
         if not layers or len(set(layers)) != len(layers):
@@ -42,18 +47,16 @@ class ProbeSpec(msgspec.Struct, frozen=True, kw_only=True):
 
 @config
 class ActivationMonitorConfig:
-    model: str = pydantic.Field(min_length=1)
+    model: str = Field(min_length=1)
     """Local probe directory containing `config.json` and safetensors weights."""
+    spec: ProbeSpec = Field(init=False, exclude=True)
+    """Parsed probe specification loaded from `model/config.json`."""
 
     def __post_init__(self) -> None:
         raw = (Path(self.model).expanduser() / "config.json").read_bytes()
-        self._spec = msgspec.json.decode(raw, type=ProbeSpec)
-        if not self._spec.outputs:
+        self.spec = TypeAdapter(ProbeSpec).validate_json(raw)
+        if not self.spec.outputs:
             raise ValueError("Activation monitor needs at least one output")
-
-    @property
-    def spec(self) -> ProbeSpec:
-        return self._spec
 
     def verify_with_vllm_config(self, vllm_config: "VllmConfig") -> None:
         from vllm.platforms import current_platform
@@ -71,9 +74,9 @@ class ActivationMonitorConfig:
             )
         if mc is not None:
             t = sc.target_model_config if sc and mc is sc.draft_model_config else mc
-            self._spec.tap_layers(t.hf_text_config.num_hidden_layers)
+            self.spec.tap_layers(t.hf_text_config.num_hidden_layers)
 
     def compile_factors(self) -> CompileFactors:
-        factors = get_compile_factors(self, {"model"})
-        factors["tap_ids"] = list(self._spec.tap_ids)
+        factors = get_compile_factors(self, {"model", "spec"})
+        factors["tap_ids"] = sorted(self.spec.tap_ids)
         return factors

@@ -53,6 +53,7 @@ def load_linear_probe(
     )
     n_out = len(spec.outputs)
     bias = tensors.get("bias", torch.zeros(n_out, dtype=torch.float32))
+    # "model.final_residual" maps to layer index num_hidden_layers.
     raw_weights = [tensors.get(f"layers.{layer}.weight") for layer in aux_layers]
     if tuple(bias.shape) != (n_out,) or any(
         w is None or tuple(w.shape) != (n_out, hidden_size) for w in raw_weights
