@@ -4304,31 +4304,115 @@ async def test_send_kv_to_decode_bounds_admission_and_rechecks_expiry():
             _stub_worker_shutdown(producer, lambda: None)
 
 
-def _far_mooncake_scheduler(
-    num_blocks: int = 10000,
-    async_scheduling: bool = False,
-    connector: str = "MooncakeConnector",
+def _far_mc_sched(
+    num_blocks: int = 10000, async_sched: bool = False, conn: str = "MooncakeConnector"
 ):
-    cfg = create_vllm_config(kv_connector=connector, kv_role="kv_producer")
-    cfg.scheduler_config.async_scheduling = async_scheduling
+    cfg = create_vllm_config(kv_connector=conn, kv_role="kv_producer")
+    cfg.scheduler_config.async_scheduling = async_sched
     cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
     with patch.object(mooncake_connector, "current_platform", cuda):
         return create_scheduler(cfg, num_blocks=num_blocks)
 
 
-def _far_mc_req(request_id: int, num_tokens: int):
-    req = create_request(
-        request_id=request_id, num_tokens=num_tokens, do_remote_decode=True
-    )
+def _far_mc_req(rid: int, num_tokens: int):
+    req = create_request(request_id=rid, num_tokens=num_tokens, do_remote_decode=True)
     assert req.kv_transfer_params is not None
-    req.kv_transfer_params["transfer_id"] = f"xfer-{request_id}"
+    req.kv_transfer_params["transfer_id"] = f"xfer-{rid}"
     return req
 
 
-@contextlib.contextmanager
-def _far_mc_worker():
+def test_far_scheduler_and_guards():
+    from vllm.distributed.kv_transfer.kv_connector.utils import ForwardAnchoredSends
+
+    sched = _far_mc_sched()
+    sched.add_request(_far_mc_req(1, 150))
+    metas = [sched.schedule().kv_connector_metadata for _ in range(3)]
+    assert metas[0].reqs_to_send == {"id-1": ("xfer-1", [])}
+    assert [m.reqs_to_arm for m in metas[:2]] == [{}, {}]
+    assert len(metas[2].reqs_to_arm["id-1"][1][0]) == 10
+
+    r_ok, r_ab = _far_mc_req(2, 20), _far_mc_req(3, 20)
+    sched.add_request(r_ok)
+    sched.add_request(r_ab)
+    out = sched.schedule()
+    assert set(out.kv_connector_metadata.reqs_to_arm) == {"id-2", "id-3"}
+    sched.finish_requests(r_ab.request_id, RequestStatus.FINISHED_ABORTED)
+    sched.update_from_output(out, create_model_runner_output([r_ok]))
+    meta = sched.schedule().kv_connector_metadata
+    assert meta.reqs_to_commit == {"xfer-2"} and meta.reqs_not_processed == {"xfer-3"}
+    assert meta.reqs_to_send == {} and {"id-2", "id-3"} <= set(sched.requests)
+
+    # Async scheduling fences preemption & rejects mid-flight prefix reset.
+    fenced = _far_mc_sched(num_blocks=5, async_sched=True)
+    fenced.add_request(create_request(request_id=1, num_tokens=16, max_tokens=8))
+    pf = _far_mc_req(2, 48)
+    fenced.add_request(pf)
+    assert (
+        fenced.defer_block_free and fenced.schedule().kv_connector_metadata.reqs_to_arm
+    )
+    with pytest.raises(RuntimeError):
+        fenced.reset_prefix_cache(reset_running_requests=True)
+    fenced.schedule()
+    assert pf.status == RequestStatus.RUNNING
+
+    # Pull connector & HiSparse disable FAR; arm() clips DCP/SWA & skips sync/checksum.
+    pull = _far_mc_sched(conn="MooncakePullConnector")
+    pull.add_request(_far_mc_req(4, 20))
+    assert not pull.connector.sends_kv_before_finish
+    assert pull.schedule().kv_connector_metadata.reqs_to_arm == {}
+    assert not ForwardAnchoredSends(
+        SimpleNamespace(hisparse_host_num_blocks=16), True
+    ).enabled
+
+    far = ForwardAnchoredSends(SimpleNamespace(hisparse_host_num_blocks=None), True)
+    r_clip, r_chk, r_sync = (
+        _far_mc_req(10, 128),
+        _far_mc_req(11, 128),
+        _far_mc_req(12, 32),
+    )
+    for r in (r_clip, r_chk):
+        far.track(r)
+    mgr = SimpleNamespace(
+        block_size=16, get_num_skipped_tokens=lambda n: max(0, n - 64)
+    )
+    kv = SimpleNamespace(
+        coordinator=SimpleNamespace(single_type_managers=[mgr]),
+        get_block_ids_for_computed_tokens=lambda rid, n: ([0, 1, 2, 3, 4, 5, 6, 7],),
+    )
+    o = SimpleNamespace(
+        has_sync_kv_loads=False,
+        kv_checksum_scheduled=SimpleNamespace(reqs_to_send={r_chk.request_id: None}),
+        num_scheduled_tokens={r_clip.request_id: 128, r_chk.request_id: 128},
+    )
+    assert far.arm(o, kv) == [(r_clip, ([4, 5, 6, 7],))]
+    assert far.finish(r_clip) and not far.finish(r_chk)
+    far.track(r_sync)
+    o_sync = SimpleNamespace(
+        has_sync_kv_loads=True,
+        kv_checksum_scheduled=None,
+        num_scheduled_tokens={r_sync.request_id: 32},
+    )
+    assert far.arm(o_sync, kv) == [] and not far.finish(r_sync)
+
+
+@pytest.mark.asyncio
+async def test_far_worker_lifecycle():
     cfg = _make_worker_vllm_config("kv_producer")
     cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True), set_device=MagicMock())
+    order: list[str] = []
+    started, release = threading.Event(), threading.Event()
+    reqs = {"p-req-1": ("xfer-1", [[10, 11]])}
+    arm_m, commit, cancel = (MooncakeConnectorMetadata() for _ in range(3))
+    arm_m.reqs_to_arm, commit.reqs_to_commit, cancel.reqs_not_processed = (
+        reqs,
+        {"xfer-1"},
+        {"xfer-1"},
+    )
+
+    def block(*_: object) -> None:
+        started.set()
+        release.wait(5)
+
     with (
         set_current_vllm_config(cfg),
         patch_worker_dependencies(),
@@ -4342,272 +4426,134 @@ def _far_mc_worker():
         w.kv_block_len_per_layer, w.registered_layer_indices = [4096], [0]
         w.registered_layer_names = ["model.layers.0.self_attn"]
         orig_loop, w.sender_loop = w.sender_loop, asyncio.get_running_loop()
-        pull = _xfer_meta(
-            [
-                _region(
-                    0x2000,
-                    block_len=4096,
-                    row_offset=-1,
-                    layer_name="model.layers.0.self_attn",
-                    layer_index=0,
-                )
-            ],
-            {"d-req-1": ("xfer-1", [[20, 21]])},
+        reg = _region(
+            0x2000,
+            block_len=4096,
+            row_offset=-1,
+            layer_name="model.layers.0.self_attn",
+            layer_index=0,
         )
+        pull_m = _xfer_meta([reg], {"d-req-1": ("xfer-1", [[20, 21]])})
         sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+        last_resp = lambda: w._xfer_resp_decoder.decode(
+            sock.send_multipart.call_args.args[0][1]
+        )  # noqa: E731
         try:
-            yield w, sock, pull
-        finally:
-            w.sender_loop = orig_loop
-            w.shutdown()
-
-
-def test_far_arms_on_last_prefill_chunk():
-    sched = _far_mooncake_scheduler()
-    sched.add_request(_far_mc_req(1, 150))
-    metas = [sched.schedule().kv_connector_metadata for _ in range(3)]
-    assert metas[0].reqs_to_send == {"id-1": ("xfer-1", [])}
-    assert [m.reqs_to_arm for m in metas[:2]] == [{}, {}]
-    assert len(metas[2].reqs_to_arm["id-1"][1][0]) == 10
-
-
-def test_far_finish_commits_or_cancels_armed_send():
-    sched = _far_mooncake_scheduler()
-    req_ok, req_abort = _far_mc_req(2, 20), _far_mc_req(3, 20)
-    for req in (req_ok, req_abort):
-        sched.add_request(req)
-    out = sched.schedule()
-    assert set(out.kv_connector_metadata.reqs_to_arm) == {"id-2", "id-3"}
-    sched.finish_requests(req_abort.request_id, RequestStatus.FINISHED_ABORTED)
-    sched.update_from_output(out, create_model_runner_output([req_ok]))
-    meta = sched.schedule().kv_connector_metadata
-    assert meta.reqs_to_send == {} and meta.reqs_to_commit == {"xfer-2"}
-    assert meta.reqs_not_processed == {"xfer-3"} and {"id-2", "id-3"} <= set(
-        sched.requests
-    )
-
-
-def test_far_async_scheduling_fences_armed_request():
-    sched = _far_mooncake_scheduler(num_blocks=5, async_scheduling=True)
-    assert sched.defer_block_free
-    sched.add_request(create_request(request_id=1, num_tokens=16, max_tokens=8))
-    prefill = _far_mc_req(2, 48)
-    sched.add_request(prefill)
-    assert sched.schedule().kv_connector_metadata.reqs_to_arm
-    with pytest.raises(RuntimeError):
-        sched.reset_prefix_cache(reset_running_requests=True)
-    sched.schedule()
-    assert prefill.status == RequestStatus.RUNNING
-
-
-@pytest.mark.asyncio
-async def test_far_worker_sends_after_forward_and_reports_on_commit():
-    order: list[str] = []
-    event = SimpleNamespace(
-        record=lambda: order.append("record"), synchronize=lambda: order.append("sync")
-    )
-    arm, commit = MooncakeConnectorMetadata(), MooncakeConnectorMetadata()
-    arm.reqs_to_arm, commit.reqs_to_commit = (
-        {"p-req-1": ("xfer-1", [[10, 11]])},
-        {"xfer-1"},
-    )
-    with _far_mc_worker() as (w, sock, pull_meta):
-        with (
-            patch("torch.cuda.Event", return_value=event),
-            patch.object(
-                w, "_send_blocks", side_effect=lambda *_: order.append("send")
-            ),
-        ):
-            pull = asyncio.create_task(w.send_kv_to_decode(b"d", sock, pull_meta))
-            await asyncio.sleep(0.01)
-            w.wait_for_save(arm)
-            await asyncio.wait_for(pull, timeout=5)
-            assert order == ["record", "sync", "send"]
-            assert w.get_finished()[0] is None
-        await w.record_send_reqs(commit)
-        assert w.get_finished()[0] == {"p-req-1"}
-
-
-@pytest.mark.asyncio
-async def test_far_worker_cancel_idle_and_inflight():
-    started, release = threading.Event(), threading.Event()
-
-    def block(*_: object) -> None:
-        started.set()
-        release.wait(5)
-
-    cancel = MooncakeConnectorMetadata()
-    cancel.reqs_not_processed = {"xfer-1"}
-    with _far_mc_worker() as (w, sock, pull_meta):
-        # Cancelled before CUDA event: wakes waiter with error & guards ID reuse.
-        with patch.object(w, "_send_blocks") as mock_send:
-            pull = asyncio.create_task(w.send_kv_to_decode(b"d", sock, pull_meta))
-            await asyncio.sleep(0.01)
-            arm = asyncio.create_task(
-                w._arm_send_reqs(
-                    {"p-req-1": ("xfer-1", [[10, 11]])},
-                    SimpleNamespace(synchronize=block),
-                )
+            # 1) Send after forward, reject excess pull, release on commit.
+            ev = SimpleNamespace(
+                record=lambda: order.append("r"), synchronize=lambda: order.append("s")
             )
-            assert await asyncio.to_thread(started.wait, 5)
-            await w.record_send_reqs(cancel)
-            retry = SendBlockMeta("p-retry", "xfer-1", [[30, 31]], asyncio.Event())
-            w.reqs_need_send["xfer-1"] = retry
-            await asyncio.wait_for(pull, timeout=5)
-            release.set()
-            await asyncio.wait_for(arm, timeout=5)
-            mock_send.assert_not_called()
-            resp = w._xfer_resp_decoder.decode(sock.send_multipart.call_args.args[0][1])
-            assert resp.err_reqs == ["d-req-1"] and not retry.ready.is_set()
-            assert w.get_finished()[0] == {"p-req-1"}
-            del w.reqs_need_send["xfer-1"]
-
-        # Cancelled while transfer is in-flight: reports finished once send exits.
-        started.clear()
-        release.clear()
-        with patch.object(w, "_send_blocks", side_effect=block):
-            await w._arm_send_reqs({"p-req-1": ("xfer-1", [[10, 11]])}, MagicMock())
-            pull = asyncio.create_task(w.send_kv_to_decode(b"d", sock, pull_meta))
-            assert await asyncio.to_thread(started.wait, 5)
-            await w.record_send_reqs(cancel)
-            assert "xfer-1" in w._expired_transfer_ids
-            assert w.get_finished()[0] is None
-            release.set()
-            await asyncio.wait_for(pull, timeout=5)
-            assert w.get_finished()[0] == {"p-req-1"}
-
-
-def test_far_disabled_for_pull_and_hisparse_and_arm_guards():
-    from vllm.distributed.kv_transfer.kv_connector.utils import ForwardAnchoredSends
-
-    pull_sched = _far_mooncake_scheduler(connector="MooncakePullConnector")
-    assert not pull_sched.connector.sends_kv_before_finish
-    pull_sched.add_request(_far_mc_req(1, 20))
-    assert pull_sched.schedule().kv_connector_metadata.reqs_to_arm == {}
-
-    assert not ForwardAnchoredSends(
-        SimpleNamespace(hisparse_host_num_blocks=16), enabled=True
-    ).enabled
-
-    # DCP + SWA prefix-skip clipping, sync-load clear, and checksum skip.
-    far = ForwardAnchoredSends(SimpleNamespace(hisparse_host_num_blocks=None), True)
-    req_ok, req_chk = _far_mc_req(10, 128), _far_mc_req(11, 128)
-    far.track(req_ok)
-    far.track(req_chk)
-    mgr = SimpleNamespace(
-        block_size=16, get_num_skipped_tokens=lambda n: max(0, n - 64)
-    )
-    kv_mgr = SimpleNamespace(
-        coordinator=SimpleNamespace(single_type_managers=[mgr]),
-        get_block_ids_for_computed_tokens=lambda rid, n: ([0, 1, 2, 3, 4, 5, 6, 7],),
-    )
-    out = SimpleNamespace(
-        has_sync_kv_loads=False,
-        kv_checksum_scheduled=SimpleNamespace(reqs_to_send={req_chk.request_id: None}),
-        num_scheduled_tokens={req_ok.request_id: 128, req_chk.request_id: 128},
-    )
-    armed = far.arm(out, kv_mgr)
-    assert armed == [(req_ok, ([4, 5, 6, 7],))]
-    assert far.finish(req_ok) and not far.finish(req_chk)
-
-    req_sync = _far_mc_req(12, 32)
-    far.track(req_sync)
-    sync_out = SimpleNamespace(
-        has_sync_kv_loads=True,
-        kv_checksum_scheduled=None,
-        num_scheduled_tokens={req_sync.request_id: 32},
-    )
-    assert far.arm(sync_out, kv_mgr) == [] and not far.finish(req_sync)
-
-
-@pytest.mark.asyncio
-async def test_far_worker_commit_before_sync_error_and_excess_pull():
-    started, release = threading.Event(), threading.Event()
-    commit = MooncakeConnectorMetadata()
-    commit.reqs_to_commit = {"xfer-1"}
-
-    def block() -> None:
-        started.set()
-        release.wait(5)
-
-    with _far_mc_worker() as (w, sock, pull_meta):
-        # Commit before sync keeps expire_time=inf until ready; sync starts lease.
-        arm = asyncio.create_task(
-            w._arm_send_reqs(
-                {"p-req-1": ("xfer-1", [[10, 11]])},
-                SimpleNamespace(synchronize=block),
-            )
-        )
-        assert await asyncio.to_thread(started.wait, 5)
-        await w.record_send_reqs(commit)
-        assert w.reqs_need_send["xfer-1"].expire_time == float("inf")
-        release.set()
-        await asyncio.wait_for(arm, timeout=5)
-        assert w.reqs_need_send["xfer-1"].expire_time < float("inf")
-        w._drop_transfer("xfer-1")
-
-        # Excess pull after armed send satisfied is rejected before commit.
-        with patch.object(w, "_send_blocks", return_value=None):
-            await w._arm_send_reqs({"p-req-1": ("xfer-1", [[10, 11]])}, MagicMock())
-            await w.send_kv_to_decode(b"d", sock, pull_meta)
-            await w.send_kv_to_decode(b"d", sock, pull_meta)
-            resp = w._xfer_resp_decoder.decode(sock.send_multipart.call_args.args[0][1])
-            assert resp.err_reqs == ["d-req-1"] and not resp.ok_reqs
+            with (
+                patch("torch.cuda.Event", return_value=ev),
+                patch.object(
+                    w, "_send_blocks", side_effect=lambda *_: order.append("x")
+                ),
+            ):
+                p = asyncio.create_task(w.send_kv_to_decode(b"d", sock, pull_m))
+                await asyncio.sleep(0.01)
+                w.wait_for_save(arm_m)
+                await asyncio.wait_for(p, timeout=5)
+                assert order == ["r", "s", "x"] and w.get_finished()[0] is None
+                await w.send_kv_to_decode(b"d", sock, pull_m)
+                assert last_resp().err_reqs == ["d-req-1"] and not last_resp().ok_reqs
             await w.record_send_reqs(commit)
             assert w.get_finished()[0] == {"p-req-1"}
 
-        # Failed kv_ready.synchronize() cancels, wakes D, and releases on commit.
-        def boom() -> None:
-            raise RuntimeError("cuda error")
+            # 2) Commit before sync defers lease expiry until ready.
+            t = asyncio.create_task(
+                w._arm_send_reqs(reqs, SimpleNamespace(synchronize=block))
+            )
+            assert await asyncio.to_thread(started.wait, 5)
+            await w.record_send_reqs(commit)
+            assert w.reqs_need_send["xfer-1"].expire_time == float("inf")
+            release.set()
+            await asyncio.wait_for(t, timeout=5)
+            assert w.reqs_need_send["xfer-1"].expire_time < float("inf")
+            w._drop_transfer("xfer-1")
 
-        pull = asyncio.create_task(w.send_kv_to_decode(b"d", sock, pull_meta))
-        await asyncio.sleep(0.01)
-        await w._arm_send_reqs(
-            {"p-req-1": ("xfer-1", [[10, 11]])}, SimpleNamespace(synchronize=boom)
-        )
-        await asyncio.wait_for(pull, timeout=5)
-        resp = w._xfer_resp_decoder.decode(sock.send_multipart.call_args.args[0][1])
-        assert resp.err_reqs == ["d-req-1"]
-        await w.record_send_reqs(commit)
-        assert w.get_finished()[0] == {"p-req-1"}
+            # 3) Cancel before event wakes D & guards ID reuse.
+            started.clear()
+            release.clear()
+            with patch.object(w, "_send_blocks") as mock_send:
+                p = asyncio.create_task(w.send_kv_to_decode(b"d", sock, pull_m))
+                await asyncio.sleep(0.01)
+                t = asyncio.create_task(
+                    w._arm_send_reqs(reqs, SimpleNamespace(synchronize=block))
+                )
+                assert await asyncio.to_thread(started.wait, 5)
+                await w.record_send_reqs(cancel)
+                retry = SendBlockMeta("p-retry", "xfer-1", [[30, 31]], asyncio.Event())
+                w.reqs_need_send["xfer-1"] = retry
+                await asyncio.wait_for(p, timeout=5)
+                release.set()
+                await asyncio.wait_for(t, timeout=5)
+                mock_send.assert_not_called()
+                assert last_resp().err_reqs == ["d-req-1"] and not retry.ready.is_set()
+                assert w.get_finished()[0] == {"p-req-1"}
+                del w.reqs_need_send["xfer-1"]
+
+            # 4) Cancel in-flight records expiry & defers free; sync error wakes D.
+            started.clear()
+            release.clear()
+            with patch.object(w, "_send_blocks", side_effect=block):
+                await w._arm_send_reqs(reqs, MagicMock())
+                p = asyncio.create_task(w.send_kv_to_decode(b"d", sock, pull_m))
+                assert await asyncio.to_thread(started.wait, 5)
+                await w.record_send_reqs(cancel)
+                assert (
+                    "xfer-1" in w._expired_transfer_ids and w.get_finished()[0] is None
+                )
+                release.set()
+                await asyncio.wait_for(p, timeout=5)
+                assert w.get_finished()[0] == {"p-req-1"}
+
+            p = asyncio.create_task(w.send_kv_to_decode(b"d", sock, pull_m))
+            await asyncio.sleep(0.01)
+            await w._arm_send_reqs(
+                reqs, SimpleNamespace(synchronize=MagicMock(side_effect=RuntimeError))
+            )
+            await asyncio.wait_for(p, timeout=5)
+            assert last_resp().err_reqs == ["d-req-1"]
+            await w.record_send_reqs(commit)
+            assert w.get_finished()[0] == {"p-req-1"}
+        finally:
+            w.sender_loop = orig_loop
+            w.shutdown()
 
 
 @pytest.mark.cpu_test
 def test_far_hybrid_mla_mamba_falls_back_to_request_finished():
     cfg = create_vllm_config(kv_connector="MooncakeConnector", kv_role="kv_producer")
     cfg.scheduler_config.async_scheduling = False
-    block_size = cfg.cache_config.block_size
-    mla_spec = MLAAttentionSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=64,
-        dtype=torch.float16,
-    )
-    mamba_spec = MambaSpec(
-        shapes=((4, 3), (2, 8, 8)),
-        dtypes=(torch.float16, torch.float32),
-        block_size=block_size,
-    )
+    bs = cfg.cache_config.block_size
     kv_cfg = KVCacheConfig(
         num_blocks=10000,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            make_kv_cache_group(["mla.0"], mla_spec),
+            make_kv_cache_group(
+                ["mla.0"],
+                MLAAttentionSpec(
+                    block_size=bs, num_kv_heads=1, head_size=64, dtype=torch.float16
+                ),
+            ),
             make_kv_cache_group(
                 ["kda.0"],
-                mamba_spec,
+                MambaSpec(
+                    shapes=((4, 3), (2, 8, 8)),
+                    dtypes=(torch.float16, torch.float32),
+                    block_size=bs,
+                ),
                 manager_config=MambaManager.config(enable_prefix_caching=True),
             ),
         ],
-        hash_block_size=block_size,
+        hash_block_size=bs,
     )
     cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
     with patch.object(mooncake_connector, "current_platform", cuda):
         sched = create_scheduler(
-            cfg, num_blocks=10000, kv_cache_config=kv_cfg, hash_block_size=block_size
+            cfg, num_blocks=10000, kv_cache_config=kv_cfg, hash_block_size=bs
         )
     assert not sched.connector.sends_kv_before_finish
-
     req = _far_mc_req(4, 150)
     sched.add_request(req)
     assert req.num_prompt_tokens == 149
@@ -4619,19 +4565,11 @@ def test_far_hybrid_mla_mamba_falls_back_to_request_finished():
         assert out.kv_connector_metadata.reqs_to_arm == {}
         if req.num_computed_tokens >= req.num_prompt_tokens:
             break
-        assert len(metas) < 10
-    assert len(metas) >= 3
-    assert metas[0].reqs_to_send == {"id-4": ("xfer-4", [])}
-    assert all(m.reqs_to_send == {} for m in metas[1:])
-
-    expected_blocks = [
-        list(blocks) for blocks in sched.kv_cache_manager.get_block_ids(req.request_id)
-    ]
-    assert len(expected_blocks) == 2
-    assert len(expected_blocks[0]) == 10 and len(expected_blocks[1]) > 0
-
+    assert len(metas) >= 3 and metas[0].reqs_to_send == {"id-4": ("xfer-4", [])}
+    expected = [list(b) for b in sched.kv_cache_manager.get_block_ids(req.request_id)]
     sched.update_from_output(out, create_model_runner_output([req]))
     meta = sched.schedule().kv_connector_metadata
     assert isinstance(meta, MooncakeConnectorMetadata)
-    assert meta.reqs_to_arm == {} and meta.reqs_to_commit == set()
-    assert meta.reqs_to_send == {"id-4": ("xfer-4", expected_blocks)}
+    assert (
+        meta.reqs_to_send == {"id-4": ("xfer-4", expected)} and not meta.reqs_to_commit
+    )

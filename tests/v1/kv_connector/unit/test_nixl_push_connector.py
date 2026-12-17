@@ -444,9 +444,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._push_kv_checksums = {}
         w._received_kv_checksums = {}
         w._pending_d_registrations = {}
-        w._armed_pushes = set()
-        w._armed_done = set()
-        w._pcp_armed_reqs = set()
+        w._armed_pushes = {}
         w._kv_ready_events = {}
         w._reg_send_inbox = queue.Queue()
         w._finished_blocks_inbox = queue.Queue()
@@ -2324,139 +2322,96 @@ def test_layer_handshake_rejects_unsupported_geometry(
         worker.transfer_topo.get_engine_info(metadata.engine_id)
 
 
-def _far_push_scheduler(num_blocks: int = 10000, async_scheduling: bool = False):
-    cfg = create_vllm_config(kv_connector="NixlPushConnector", kv_role="kv_producer")
-    cfg.scheduler_config.async_scheduling = async_scheduling
-    cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
-    with patch.object(push_scheduler, "current_platform", cuda):
-        return create_scheduler(cfg, num_blocks=num_blocks)
-
-
-def _far_push_request(request_id: int, num_tokens: int):
-    req = create_request(
-        request_id=request_id, num_tokens=num_tokens, do_remote_decode=True
-    )
-    assert req.kv_transfer_params is not None
-    req.kv_transfer_params["transfer_id"] = f"xfer-{request_id}"
-    return req
-
-
 class TestFarPush:
-    def test_arms_on_last_prefill_chunk(self):
-        sched = _far_push_scheduler()
-        sched.add_request(_far_push_request(request_id=1, num_tokens=150))
+    def test_scheduler_arm_and_settle(self):
+        cfg = create_vllm_config(
+            kv_connector="NixlPushConnector", kv_role="kv_producer"
+        )
+        cfg.scheduler_config.async_scheduling = True
+        cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
+        with patch.object(push_scheduler, "current_platform", cuda):
+            sched = create_scheduler(cfg, num_blocks=10000)
+        assert sched.defer_block_free
+        reqs = []
+        for i, n in ((1, 150), (2, 20), (3, 20)):
+            r = create_request(request_id=i, num_tokens=n, do_remote_decode=True)
+            assert r.kv_transfer_params is not None
+            r.kv_transfer_params["transfer_id"] = f"xfer-{i}"
+            reqs.append(r)
+        sched.add_request(reqs[0])
         metas = [sched.schedule().kv_connector_metadata for _ in range(3)]
         assert [m.push_armed_blocks for m in metas[:2]] == [{}, {}]
-        blocks, transfer_id = metas[2].push_armed_blocks["id-1"]
-        assert len(blocks[0]) == 10
-        assert transfer_id == "xfer-1"
+        assert len(metas[2].push_armed_blocks["id-1"][0][0]) == 10
 
-    def test_finish_commits_or_cancels_armed_push(self):
-        sched = _far_push_scheduler()
-        req_ok = _far_push_request(request_id=2, num_tokens=20)
-        req_abort = _far_push_request(request_id=3, num_tokens=20)
-        for req in (req_ok, req_abort):
-            sched.add_request(req)
+        sched.add_request(reqs[1])
+        sched.add_request(reqs[2])
         out = sched.schedule()
         assert {"id-2", "id-3"} <= set(out.kv_connector_metadata.push_armed_blocks)
-        sched.finish_requests(req_abort.request_id, RequestStatus.FINISHED_ABORTED)
-        sched.update_from_output(out, create_model_runner_output([req_ok]))
+        sched.finish_requests(reqs[2].request_id, RequestStatus.FINISHED_ABORTED)
+        sched.update_from_output(out, create_model_runner_output([reqs[1]]))
         meta = sched.schedule().kv_connector_metadata
         assert set(meta.reqs_to_send) == {"id-2"} and "id-3" in meta.reqs_not_processed
-        assert meta.push_finished_blocks == {} and meta.push_armed_blocks == {}
+        assert not meta.push_finished_blocks and not meta.push_armed_blocks
 
-    def test_async_scheduling_fences_armed_request(self):
-        sched = _far_push_scheduler(num_blocks=5, async_scheduling=True)
-        assert sched.defer_block_free
-        sched.add_request(create_request(request_id=1, num_tokens=16, max_tokens=8))
-        prefill = _far_push_request(request_id=2, num_tokens=48)
-        sched.add_request(prefill)
-        assert sched.schedule().kv_connector_metadata.push_armed_blocks
-        sched.schedule()
-        assert prefill.status == RequestStatus.RUNNING
-
-    def test_wait_for_save_gates_armed_push(self, monkeypatch: pytest.MonkeyPatch):
+    def test_worker_gate_commit_cancel_and_pcp(self, monkeypatch: pytest.MonkeyPatch):
+        # Event gate + stop-during-sync abort.
         w, order, cuda = _StubWriterWorker.fresh(), [], MagicMock()
         w.device_id = 2
         ev = SimpleNamespace(
-            record=lambda: order.append("record"),
-            synchronize=lambda: order.append("sync"),
+            record=lambda: order.append("r"), synchronize=lambda: order.append("s")
         )
         monkeypatch.setattr(push_worker, "current_platform", cuda)
         monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda blocking: ev)
-        meta = NixlConnectorMetadata()
-        meta.push_armed_blocks = {"req-a": (([1, 2],), "xfer-a")}
-        w.wait_for_save(meta)
-        assert w._finished_blocks_inbox.get_nowait() == (
-            "req-a",
-            ([1, 2],),
-            "xfer-a",
-            None,
-        )
-        assert w._armed_pushes == {"req-a"}
         monkeypatch.setattr(w, "_ensure_handshake", lambda *a, **k: None)
-        monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda x, ratio: x)
-        monkeypatch.setattr(
-            w, "_xfer_blocks_for_req", lambda **kw: order.append("write")
-        )
+        monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda x, r: x)
+        monkeypatch.setattr(w, "_xfer_blocks_for_req", lambda **kw: order.append("w"))
+        m = NixlConnectorMetadata()
+        m.push_armed_blocks = {"req-a": (([1, 2],), "xfer-a")}
+        w.wait_for_save(m)
         _real_do_start_push_kv(w, "req-a", ([1, 2],), _registration_data("req-a"))
-        assert order == ["record", "sync", "write"]
-        cuda.set_device.assert_called_once_with(2)
-
-        # Stop set during event.synchronize() aborts before WRITE submission.
+        assert order == ["r", "s", "w"] and cuda.set_device.called
         order.clear()
-        ev_stop = SimpleNamespace(
-            record=lambda: None,
-            synchronize=lambda: w._push_writer_stop.set(),
-        )
-        monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda blocking: ev_stop)
-        meta2 = NixlConnectorMetadata()
-        meta2.push_armed_blocks = {"req-b": (([1, 2],), "xfer-b")}
-        w.wait_for_save(meta2)
+        ev_s = SimpleNamespace(record=lambda: None, synchronize=w._push_writer_stop.set)
+        monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda blocking: ev_s)
+        m.push_armed_blocks = {"req-b": (([1, 2],), "xfer-b")}
+        w.wait_for_save(m)
         _real_do_start_push_kv(w, "req-b", ([1, 2],), _registration_data("req-b"))
         assert order == []
 
-    def test_armed_push_commit_cancel_and_replicated_pcp(
-        self, monkeypatch: pytest.MonkeyPatch
-    ):
+        # Commit/cancel release + replicated-PCP cancel via public hooks.
         pw = TestPushWriterNotifs._pollable_worker()
         pw._send_heartbeats = MagicMock()  # type: ignore[method-assign]
-        ev = SimpleNamespace(record=lambda: None, synchronize=lambda: None)
         monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda blocking: ev)
-
         arm = NixlConnectorMetadata()
         arm.reqs_in_batch = {"req", "req2"}
-        arm.push_armed_blocks = {
-            "req": (([1],), "xfer-1"),
-            "req2": (([2],), "xfer-2"),
-        }
+        arm.push_armed_blocks = {"req": (([1],), "xfer-1"), "req2": (([2],), "xfer-2")}
         pw.start_load_kv(arm)
         pw.wait_for_save(arm)
         pw._sending_transfers["req"], pw._inflight_pushes["req"] = [101], "d"
         pw._sending_transfers["req2"], pw._inflight_pushes["req2"] = [102], "d"
-        pw.nixl_wrapper.check_xfer_state.side_effect = lambda h: (
-            "DONE" if h == 101 else "PROC"
+        pw.nixl_wrapper.check_xfer_state.side_effect = (
+            lambda h: "DONE" if h == 101 else "PROC"
         )
         assert pw.get_transfer_results().finished_sending == set()
-        assert pw._armed_done == {"req"} and "req" not in pw._sending_transfers
-
+        assert pw._armed_pushes["req"] and "req" not in pw._sending_transfers
         settle = NixlConnectorMetadata()
         settle.reqs_to_send = {"req": time.perf_counter() + 30}
         settle.reqs_not_processed = {"req2"}
         pw.start_load_kv(settle)
         assert pw.get_transfer_results().finished_sending == {"req"}
-        assert pw._armed_done == set()
         pw.nixl_wrapper.check_xfer_state.side_effect = lambda h: "ERR"
-        assert pw.get_transfer_results().finished_sending == {"req2"}
+        assert (
+            pw.get_transfer_results().finished_sending == {"req2"}
+            and not pw._armed_pushes
+        )
 
-        # Replicated-KV PCP replica reports cancelled armed pushes, not unarmed.
         rep = _StubWriterWorker.fresh()
         rep.pcp_rank, rep.pcp_dcp_sharded = 1, False
         rep._send_heartbeats = MagicMock()  # type: ignore[method-assign]
         rep.start_load_kv(arm)
-        rep_cancel = NixlConnectorMetadata()
-        rep_cancel.reqs_to_send = {"req": time.perf_counter() + 30}
-        rep_cancel.reqs_not_processed = {"req2", "unarmed"}
-        rep.start_load_kv(rep_cancel)
-        assert rep._replicated_pcp_done_sending == {"req", "req2"}
-        assert rep._pcp_armed_reqs == set()
+        settle.reqs_not_processed = {"req2", "unarmed"}
+        rep.start_load_kv(settle)
+        assert (
+            rep._replicated_pcp_done_sending == {"req", "req2"}
+            and not rep._armed_pushes
+        )

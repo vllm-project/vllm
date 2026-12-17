@@ -133,14 +133,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # engine. Guarded by ``_sending_transfers_lock``.
         self._inflight_pushes: dict[ReqId, EngineId] = {}
         self._next_held_lease_check = 0.0
-        # Forward-anchored pushes. Armed but uncommitted (main thread only):
-        self._armed_pushes: set[ReqId] = set()
-        # Armed pushes whose WRITE finished before request_finished() committed:
-        self._armed_done: set[ReqId] = set()
-        # Non-sending PCP replicas track armed sends to report cancel completion:
-        self._pcp_armed_reqs: set[ReqId] = set()
-        # Their KV-ready events: set before the blocks are queued, popped by
-        # the writer before the WRITE.
+        # Forward-anchored pushes: req_id -> write completed before commit.
+        self._armed_pushes: dict[ReqId, bool] = {}
         self._kv_ready_events: dict[ReqId, torch.cuda.Event] = {}
 
         # Cross-thread channels.
@@ -200,9 +194,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             self._send_failures.clear()
             self._inflight_pushes.clear()
             self._armed_pushes.clear()
-            self._armed_done.clear()
             self._kv_ready_events.clear()
-            self._pcp_armed_reqs.clear()
         super().shutdown()
 
     # --- Engine-main-thread entry point -------------------------------- #
@@ -212,9 +204,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
             # Replicated-KV PCP: rank 0 pushes. Report this rank's sends (and
             # cancelled armed sends) as done so aggregation completes.
-            cancelled = self._pcp_armed_reqs & metadata.reqs_not_processed
-            self._pcp_armed_reqs -= cancelled | metadata.reqs_to_send.keys()
-            self._pcp_armed_reqs.update(metadata.push_armed_blocks)
+            cancelled = self._armed_pushes.keys() & metadata.reqs_not_processed
+            for req_id in cancelled | metadata.reqs_to_send.keys():
+                self._armed_pushes.pop(req_id, None)
+            for req_id in metadata.push_armed_blocks:
+                self._armed_pushes[req_id] = False
             self._replicated_pcp_done_sending.update(metadata.reqs_to_send, cancelled)
             self._step_housekeeping()
             return
@@ -259,7 +253,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             # Rebase scheduler-clock deadlines onto this worker's clock — see the
             # equivalent block in pull_worker.start_load_kv for the rationale.
             for req_id, expiration_time in metadata.reqs_to_send.items():
-                self._armed_pushes.discard(req_id)  # committed
+                if not self._armed_pushes.get(req_id):
+                    self._armed_pushes.pop(req_id, None)  # committed in-flight
                 if req_id in self._reqs_to_process:
                     if metadata.scheduler_clock:
                         expiration_time = now_local + (
@@ -291,7 +286,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         event = torch.cuda.Event(blocking=True)
         event.record()
         for req_id, (block_ids, transfer_id) in metadata.push_armed_blocks.items():
-            self._armed_pushes.add(req_id)
+            self._armed_pushes[req_id] = False
             self._kv_ready_events[req_id] = event
             self._finished_blocks_inbox.put((req_id, block_ids, transfer_id, None))
         self._push_writer_wake.set()
@@ -862,6 +857,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._push_writer_wake.set()
 
         results = super().get_transfer_results()
+        if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
+            return results
         done_sending = results.finished_sending
 
         # ``_pop_done_transfers`` mutates ``_sending_transfers``; the
@@ -874,10 +871,16 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 self._inflight_pushes.pop(req_id, None)
             # Remember failures until the final sibling WRITE completes.
             self._send_failures.update(failed_pushing)
-            armed_done = (done_pushing - self._send_failures) & self._armed_pushes
-            self._armed_done.update(armed_done & self._reqs_to_process)
-            committed_armed = self._armed_done & self._reqs_to_send.keys()
-            self._armed_done -= committed_armed
+            armed_done = (
+                done_pushing - self._send_failures
+            ) & self._armed_pushes.keys()
+            for req_id in armed_done & self._reqs_to_process:
+                self._armed_pushes[req_id] = True
+            committed_armed = {
+                req_id
+                for req_id, done in self._armed_pushes.items()
+                if done and req_id in self._reqs_to_send
+            }
             successful = {
                 req_id
                 for req_id in done_pushing - self._send_failures - armed_done
@@ -890,9 +893,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 if req_id not in self._reqs_to_process
                 and req_id not in self._inflight_pushes
             }
-            self._armed_pushes -= released
             done_sending |= released
-            self._armed_done -= done_sending
+            for req_id in committed_armed | done_sending:
+                self._armed_pushes.pop(req_id, None)
             self._send_failures.difference_update(done_pushing | done_sending)
             # Expired requests were already reported, even if their WRITEs finish later.
             for req_id in successful:
