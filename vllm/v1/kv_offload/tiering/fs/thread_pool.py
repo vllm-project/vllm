@@ -11,6 +11,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
+from math import inf
 from typing import NamedTuple
 
 from vllm.logger import init_logger
@@ -30,7 +31,7 @@ class FinishedJob(NamedTuple):
 class JobState:
     """Thread-safe completion tracker for a set of per-block I/O tasks.
 
-    Each task calls task_done(success) when it finishes.
+    Each task calls task_done(success, start_time, finish_time) when it finishes.
     """
 
     __slots__ = (
@@ -38,7 +39,8 @@ class JobState:
         "_n_tasks",
         "_completed",
         "_success",
-        "_job_span",
+        "_start_time",
+        "_finish_time",
         "_lock",
     )
 
@@ -47,14 +49,15 @@ class JobState:
         self._n_tasks = n_tasks
         self._completed = 0
         self._success = True
-        self._job_span: tuple[float, float] | None = None
+        self._start_time = inf
+        self._finish_time = -inf
         self._lock = threading.Lock()
 
     @property
     def job_id(self) -> JobId:
         return self._job_id
 
-    def is_job_completed(self) -> bool:
+    def _is_job_completed(self) -> bool:
         return self._completed == self._n_tasks
 
     def task_done(self, success: bool, start_time: float, finish_time: float) -> bool:
@@ -63,17 +66,15 @@ class JobState:
         with self._lock:
             self._completed += 1
             self._success = self._success and success
-            # Update job span
-            job_s, job_f = self._job_span or (float("inf"), float("-inf"))
-            self._job_span = (min(job_s, start_time), max(job_f, finish_time))
-            return self.is_job_completed()
+            self._start_time = min(self._start_time, start_time)
+            self._finish_time = max(self._finish_time, finish_time)
+            return self._is_job_completed()
 
     def as_finished_job(self) -> FinishedJob:
-        assert self.is_job_completed()
-        assert self._job_span is not None
-        start, finish = self._job_span
-        transfer_time = finish - start
-        return FinishedJob(self.job_id, self._success, transfer_time, finish)
+        assert self._is_job_completed()
+        assert self._start_time <= self._finish_time
+        transfer_time = self._finish_time - self._start_time
+        return FinishedJob(self.job_id, self._success, transfer_time, self._finish_time)
 
 
 class DualQueueThreadPool:
