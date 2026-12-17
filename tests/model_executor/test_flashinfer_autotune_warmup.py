@@ -97,12 +97,9 @@ def encoder_autotune_config(tmp_path):
 
 
 @pytest.mark.parametrize("excluded_by", [None, "disabled", "skip_profiling"])
-def test_encoder_autotune_eligibility(
-    encoder_autotune_config, monkeypatch, excluded_by
-):
+def test_encoder_autotune_eligibility(encoder_autotune_config, excluded_by):
     config = encoder_autotune_config
     mm_config = config.model_config.get_multimodal_config()
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     if excluded_by == "disabled":
         config.kernel_config.enable_flashinfer_mm_encoder_autotune = False
     elif excluded_by == "skip_profiling":

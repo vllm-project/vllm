@@ -94,6 +94,9 @@ def _consumer_scheduler() -> ECMooncakeScheduler:
     conn._is_consumer = True
     conn._local_cache = set()
     conn._failed_saves = set()
+    conn._needed_by = {}
+    conn._needs = {}
+    conn._dropped = []
     conn._store_candidates = []
     conn._cross_encoder_cache = False
     conn._pushes_to_prepare = {}
@@ -776,7 +779,7 @@ def test_reset_expires_consumed_ready_and_does_not_plan_load():
     record = conn._transfers.begin_load(_MM_HASH, _TRANSFER_ID, "r1", deadline=1e18)
     assert record is not None
     conn._transfers.take_loads_to_dispatch()
-    assert conn._transfers.complete_load(_MM_HASH)
+    assert conn._transfers.complete_load(_TRANSFER_ID)
     assert conn._transfers.has_state(_MM_HASH, (SchedulerTransferState.READY,))
 
     ecm = EncoderCacheManager(cache_size=16)
@@ -821,7 +824,7 @@ def test_reset_expires_resident_and_does_not_plan_load():
     record = conn._transfers.begin_load(_MM_HASH, _TRANSFER_ID, "r1", deadline=1e18)
     assert record is not None
     conn._transfers.take_loads_to_dispatch()
-    assert conn._transfers.complete_load(_MM_HASH)
+    assert conn._transfers.complete_load(_TRANSFER_ID)
     conn._transfers.release_ready(_MM_HASH, now=0.0)
     assert conn._transfers.has_state(_MM_HASH, (SchedulerTransferState.RESIDENT,))
 
@@ -906,7 +909,7 @@ def test_reset_does_not_reschedule_consumed_reservation():
     record = conn._transfers.begin_load(_MM_HASH, _TRANSFER_ID, "r1", deadline=1e18)
     assert record is not None
     conn._transfers.take_loads_to_dispatch()
-    assert conn._transfers.complete_load(_MM_HASH)
+    assert conn._transfers.complete_load(_TRANSFER_ID)
 
     conn.reset()
 
