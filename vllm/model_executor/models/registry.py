@@ -741,15 +741,15 @@ _SPECULATIVE_DECODING_MODELS = {
     # for. The bare name is kept as a defensive alias, as for MuseGlimmer.
     "Qwen3XPressModel": ("qwen3_xpress", "Qwen3XPressForCausalLM"),
     "DFlashQwen3XPressModel": ("qwen3_xpress", "Qwen3XPressForCausalLM"),
+    "K3DFlash2MLAModel": (
+        "vllm.models.kimi_k3.nvidia.dflash2_mla",
+        "K3DFlash2MLAForCausalLM",
+    ),
     "K3DSparkModel": (
         "vllm.models.kimi_k3.nvidia.dspark_mla",
         "K3DSparkForCausalLM",
     ),
     "Inkling2DSparkModel": ("vllm.models.inkling2", "Inkling2DSparkModel"),
-    "DFlash2KimiK3DraftModel": (
-        "vllm.models.kimi_k3.nvidia.dflash2_mla",
-        "K3DFlash2ForCausalLM",
-    ),
     "MuseSparkDSparkModel": (
         "vllm.models.muse_spark",
         "MuseSparkDSparkForCausalLM",

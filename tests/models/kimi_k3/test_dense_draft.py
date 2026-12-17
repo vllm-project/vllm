@@ -230,6 +230,7 @@ def test_packed_dsa_block_fits_kda_states_tightly_and_pairs_across_tp(
     assert all(block_sizes[tp] == block_sizes[16] * 16 // tp for tp in block_sizes)
 
 
+@pytest.mark.parametrize("method", ["dspark", "dflash"])
 @pytest.mark.parametrize(
     ("mla_cache", "draft_cache"),
     [
@@ -240,19 +241,22 @@ def test_packed_dsa_block_fits_kda_states_tightly_and_pairs_across_tp(
     ],
 )
 def test_packed_dsa_block_counts_a_dense_mla_draft_in_the_row(
-    monkeypatch, mla_cache, draft_cache
+    monkeypatch, mla_cache, draft_cache, method
 ):
-    """A dense MLA draft (the K3.1 DSpark) groups with the target's DSA caches,
+    """A dense MLA draft groups with the target's DSA caches,
     widening every block row. The block must be sized for that row, or the KDA
     groups fill under 80% of it."""
     num_spec, tp = 5, 8
     draft_layers = 5
     speculative_config = SimpleNamespace(
-        method="dspark",
+        method=method,
         kv_cache_dtype=draft_cache[0],
         draft_model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(
-                kv_lora_rank=512, qk_rope_head_dim=64, num_hidden_layers=draft_layers
+                model_type="k3_dflash2" if method == "dflash" else "k3_dspark",
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                num_hidden_layers=draft_layers,
             )
         ),
     )

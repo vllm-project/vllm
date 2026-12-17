@@ -73,6 +73,35 @@ def _get_workspace(
     return current_workspace_manager().get_simultaneous(((needed,), torch.int8))[0]
 
 
+def draft_window_tables(
+    window: int,
+    query_len: int,
+    block_size: int,
+    cp: int,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    total_lens: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Block-aligned left truncation of each request's KV to ``window`` tokens (plus
+    the query rows): the leading blocks wholly outside it are dropped from the block
+    table and the local (``seq_lens``) and global (``total_lens``) lengths."""
+    total = total_lens if cp > 1 else seq_lens  # global lengths, block included
+    assert total is not None
+    start = (total - (query_len - 1) - window).clamp_min(0)
+    skip_blocks = (start // cp) // block_size
+    skip = skip_blocks * block_size  # local tokens dropped per request
+    width = block_tables.shape[1]
+    cols = torch.arange(width, device=block_tables.device)[None, :]
+    cols = (cols + skip_blocks[:, None].to(torch.int64)).clamp_max(width - 1)
+    if cp > 1:
+        total_lens = total - (skip * cp).to(total.dtype)
+    return (
+        block_tables.gather(1, cols),
+        seq_lens - skip.to(seq_lens.dtype),
+        total_lens,
+    )
+
+
 class TokenspeedMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.UNIFORM
@@ -308,6 +337,25 @@ class TokenspeedMLAImpl(MLACommonImpl[MLACommonMetadata]):
         else:
             q = q.view(num_decodes, -1, q.shape[-2], q.shape[-1])
 
+        max_seq_len = attn_metadata.max_seq_len
+        window = getattr(layer, "draft_window", 0)
+        if window:
+            block_size = kv_c_and_k_pe_cache.shape[1]
+            block_tables, seq_lens, causal_seqs = draft_window_tables(
+                window,
+                q.shape[1],
+                block_size,
+                self.dcp_world_size,
+                block_tables,
+                seq_lens,
+                causal_seqs,
+            )
+            # Truncation removes complete stripes of one page per DCP rank.
+            interleave = self._parallel_config.cp_kv_cache_interleave_size
+            stripe = self.dcp_world_size * interleave
+            local = (window + q.shape[1] + stripe - 1) // stripe * interleave
+            max_seq_len = min(max_seq_len, local + block_size)
+
         if self.softmax_scale is None:
             # FP8 KV cache is mandatory for this backend, so q_scale/k_scale
             # always apply. softmax_scale is bmm1; output_scale is bmm2 — both
@@ -337,7 +385,7 @@ class TokenspeedMLAImpl(MLACommonImpl[MLACommonMetadata]):
             qk_rope_head_dim=self.qk_rope_head_dim,
             block_tables=block_tables,
             seq_lens=seq_lens,
-            max_seq_len=attn_metadata.max_seq_len,
+            max_seq_len=max_seq_len,
             softmax_scale=self.softmax_scale,
             output_scale=self.output_scale,
             enable_pdl=False,

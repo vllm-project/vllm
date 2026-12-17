@@ -182,6 +182,8 @@ def dense_mla_draft_bytes_per_token(vllm_config: VllmConfig) -> int:
         return 0
     draft_model_config = spec_config.draft_model_config
     draft_config = draft_model_config.hf_text_config
+    if spec_config.method == "dflash" and draft_config.model_type != "k3_dflash2":
+        return 0
     kv_lora_rank = getattr(draft_config, "kv_lora_rank", None)
     if kv_lora_rank is None:
         return 0
