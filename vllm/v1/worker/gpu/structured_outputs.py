@@ -76,24 +76,30 @@ def _apply_grammar_bitmask_kernel(
     position_idx = mapping_idx % MASK_STRIDE
     logits_idx = tl.load(cu_num_logits_ptr + req_idx)
     num_req_logits = tl.load(cu_num_logits_ptr + req_idx + 1) - logits_idx
-    logits_idx += position_idx
-    position_is_active = position_idx < num_req_logits
+    if position_idx >= num_req_logits:
+        return
 
-    # Load the bitmask.
     block_id = tl.program_id(1)
+    vocab_words = tl.cdiv(vocab_size, 32)
     bitmask_offset = (block_id * BLOCK_SIZE) // 32 + tl.arange(0, BLOCK_SIZE // 32)
     packed_bitmask = tl.load(
-        bitmask_ptr + bitmask_idx * bitmask_stride + bitmask_offset,
-        mask=bitmask_offset < bitmask_stride,
+        bitmask_ptr + bitmask_idx.to(tl.int64) * bitmask_stride + bitmask_offset,
+        mask=bitmask_offset < tl.minimum(bitmask_stride, vocab_words),
+        other=-1,
     )
-    # Unpack the bitmask.
+    if tl.max(packed_bitmask != -1, axis=0) == 0:
+        return
+
+    logits_idx += position_idx
+    row_ptr = logits_ptr + logits_idx.to(tl.int64) * logits_stride
+    block_offset = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    in_bounds = block_offset < vocab_size
+    if tl.max((packed_bitmask != 0) & (bitmask_offset < vocab_words), axis=0) == 0:
+        # Bounds-only mask allows vectorized stores on aligned rows.
+        neg_inf = tl.full((BLOCK_SIZE,), -float("inf"), logits_ptr.dtype.element_ty)
+        tl.store(row_ptr + block_offset, neg_inf, mask=in_bounds)
+        return
+
     bitmask = ((packed_bitmask[:, None] >> (tl.arange(0, 32)[None, :])) & 1) == 0
     bitmask = bitmask.reshape(BLOCK_SIZE)
-
-    # Apply the bitmask to the logits.
-    block_offset = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    tl.store(
-        logits_ptr + logits_idx * logits_stride + block_offset,
-        -float("inf"),
-        mask=position_is_active & bitmask & (block_offset < vocab_size),
-    )
+    tl.store(row_ptr + block_offset, -float("inf"), mask=bitmask & in_bounds)
