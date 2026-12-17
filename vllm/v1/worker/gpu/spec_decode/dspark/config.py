@@ -226,12 +226,13 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
             or str(spec.draft_lm_head_quantization) != "fp8_per_channel_static"
             or spec.target_model_config.head_dtype != spec.target_model_config.dtype
             or spec.target_parallel_config.tensor_parallel_size != 2
+            or spec.target_parallel_config.enable_elastic_ep
         ):
             raise ValueError(
                 "target_lm_head_quantization needs the DeepSeek-V4.1 DSpark "
                 "drafter on ROCm gfx950, draft_lm_head_quantization 'fp8' (the "
                 "target shares that lm_head copy), an lm_head that runs in the "
-                "model dtype and a target tensor_parallel_size of 2"
+                "model dtype, a target tensor_parallel_size of 2 and no Elastic EP"
             )
         _validate_qwen3_omni_dspark(
             spec.target_model_config, draft, spec.num_speculative_tokens

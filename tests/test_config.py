@@ -175,11 +175,17 @@ def test_dspark_refuses_unsupported_draft_quantization(architecture, field, valu
 
 
 @pytest.mark.parametrize(
-    ("tp_size", "gfx950", "accepted"),
-    [(2, True, True), (1, True, False), (4, True, False), (2, False, False)],
+    ("tp_size", "gfx950", "elastic_ep", "accepted"),
+    [
+        (2, True, False, True),
+        (1, True, False, False),
+        (4, True, False, False),
+        (2, False, False, False),
+        (2, True, True, False),
+    ],
 )
 def test_dspark_target_lm_head_quantization_needs_tp2_on_gfx950(
-    monkeypatch, tp_size, gfx950, accepted
+    monkeypatch, tp_size, gfx950, elastic_ep, accepted
 ):
     monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
     monkeypatch.setitem(
@@ -194,7 +200,9 @@ def test_dspark_target_lm_head_quantization_needs_tp2_on_gfx950(
     spec = SimpleNamespace(
         draft_model_config=model_config,
         target_model_config=model_config,
-        target_parallel_config=SimpleNamespace(tensor_parallel_size=tp_size),
+        target_parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp_size, enable_elastic_ep=elastic_ep
+        ),
         dspark_draft_topk=None,
         use_confidence_head=None,
         quantization=None,

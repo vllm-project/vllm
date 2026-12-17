@@ -550,8 +550,8 @@ class SpeculativeConfig:
     `draft_lm_head_quantization`, which must be "fp8", gives the drafter,
     instead of on its fp16/bf16 lm_head. Only for DeepSeek-V4.1
     with its DSpark drafter at a target tensor_parallel_size of 2 on ROCm
-    gfx950. No weight is added. Unlike the draft option, it changes the logits
-    every token is verified and sampled with."""
+    gfx950, without Elastic EP. No weight is added. Unlike the draft option, it
+    changes the logits every token is verified and sampled with."""
     use_local_argmax_reduction: bool | None = None
     """Use vocab-parallel local argmax instead of all-gathering full logits
     for draft token generation. Reduces communication from O(vocab_size) to
