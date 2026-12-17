@@ -15,7 +15,6 @@ from transformers import AutoModelForCausalLM, DeepseekV32Config
 from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
 from vllm.config import ParallelConfig, VllmConfig
-from vllm.outputs import CompletionOutput
 from vllm.platforms import current_platform
 
 
@@ -122,18 +121,76 @@ def shardq_mtp_checkpoint(shardq_checkpoint, tmp_path_factory):
     return str(path)
 
 
-def _layout(worker):
+@pytest.fixture
+def shardq_runner(vllm_runner, monkeypatch):
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    return partial(
+        vllm_runner,
+        tensor_parallel_size=2,
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        max_model_len=2048,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+        block_size=64,
+        gpu_memory_utilization=0.1,
+    )
+
+
+def _ep_options(mode, max_tokens):
+    return dict(
+        max_num_batched_tokens=max_tokens,
+        enable_expert_parallel=True,
+        all2all_backend="allgather_reducescatter",
+        enforce_eager=mode is None,
+        disable_log_stats=False,
+        cudagraph_metrics=mode is not None,
+        compilation_config=None
+        if mode is None
+        else {
+            "cudagraph_mode": mode,
+            "prefill_cudagraph_capture_token_sizes": [64, 128, max_tokens],
+            "decode_cudagraph_capture_request_sizes": [1, 2, 4],
+        },
+    )
+
+
+def _generate(llm, lengths, max_tokens=4):
+    prompts = [{"prompt_token_ids": [2 + i % 997 for i in range(n)]} for n in lengths]
+    sampling = SamplingParams(
+        temperature=0, max_tokens=max_tokens, ignore_eos=True, logprobs=16
+    )
+    outputs = [r.outputs[0] for r in llm.generate(prompts, sampling, use_tqdm=False)]
+    assert all(len(r.token_ids) == max_tokens for r in outputs)
+    return [(list(r.token_ids), "", r.logprobs) for r in outputs]
+
+
+def _uses_shardq(worker):
+    return (
+        worker.model_runner.model.model.layers[0].self_attn.parallel_group is not None
+    )
+
+
+def _query_tp_size(worker):
+    return worker.model_runner.model.model.layers[0].self_attn.q_b_proj.tp_size
+
+
+def _check_layout(worker, *, sequence_parallel, use_shardq, cudagraph_mode):
     model = worker.model_runner.model.model
     layer = model.layers[0]
-    return (
-        model.embed_tokens.tp_size,
-        layer.self_attn.num_local_heads,
-        layer.self_attn.q_b_proj.tp_size,
-        layer.mlp.gate_up_proj.tp_size,
-        model.layers[1].mlp.is_sequence_parallel,
-        model.layers[1].mlp.shared_experts.gate_up_proj.tp_size,
-        {name: (tuple(p.shape), p.dtype) for name, p in model.named_parameters()},
-    )
+    assert model.embed_tokens.tp_size == layer.mlp.gate_up_proj.tp_size == 2
+    assert layer.self_attn.num_local_heads == 8
+    assert _query_tp_size(worker) == 2
+    assert model.layers[1].mlp.is_sequence_parallel is False
+    assert model.layers[1].mlp.shared_experts.gate_up_proj.tp_size == 2
+    assert model.use_residual_sequence_parallel == sequence_parallel
+    assert _uses_shardq(worker) == use_shardq
+    if cudagraph_mode == "FULL":
+        assert (
+            worker.model_runner.compilation_config.cudagraph_mode.name
+            == "FULL_DECODE_ONLY"
+        )
+    return {name: (tuple(p.shape), p.dtype) for name, p in model.named_parameters()}
 
 
 def _check_local_execution(worker, *, local_projections, min_tokens=1024):
@@ -216,7 +273,7 @@ def _observed_rows(worker):
     ],
 )
 def test_shardq_keeps_tp_weights_and_projects_local_rows(
-    vllm_runner,
+    shardq_runner,
     shardq_checkpoint,
     shardq_mtp_checkpoint,
     monkeypatch,
@@ -230,7 +287,6 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
     residual_sp_min_tokens,
 ):
     """Preserve TP generation across the SP threshold, with or without ShardQ."""
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", str(residual_sp_min_tokens))
     caplog_vllm.set_level(logging.INFO, logger="vllm.v1.metrics.loggers")
     enforce_eager = cudagraph_mode is None
@@ -243,13 +299,7 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
             speculative_config.update(prompt_lookup_min=1, prompt_lookup_max=3)
     shardq_min_tokens = 4 if spec_method else 64
     max_tokens = 16 if spec_method else 4
-    prompts = [
-        {"prompt_token_ids": [2 + i % 997 for i in range(n)]} for n in (1537, 17, 3)
-    ]
-    sampling = SamplingParams(
-        temperature=0, max_tokens=max_tokens, ignore_eos=True, logprobs=16
-    )
-    outputs: list[list[CompletionOutput]] = []
+    outputs = []
     layouts = []
     sequence_parallel = not use_lora and residual_sp_min_tokens > 0
     pcp_sizes = {"attention": 2} if use_shardq else {}
@@ -258,38 +308,15 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
         pcp_sizes["q_proj"] = 2
     threshold = residual_sp_min_tokens or 1024
     for max_num_batched_tokens in (threshold - 1, threshold + 1):
-        with vllm_runner(
+        with shardq_runner(
             shardq_mtp_checkpoint if spec_method == "mtp" else shardq_checkpoint,
-            tensor_parallel_size=2,
-            enable_expert_parallel=True,
-            all2all_backend="allgather_reducescatter",
-            skip_tokenizer_init=True,
-            dtype="bfloat16",
             quantization=quantization,
             enable_lora=use_lora,
             max_loras=2,
             max_lora_rank=8,
-            enforce_eager=enforce_eager,
             speculative_config=speculative_config,
-            disable_log_stats=False,
-            cudagraph_metrics=not enforce_eager,
-            compilation_config={
-                "cudagraph_mode": cudagraph_mode,
-                "prefill_cudagraph_capture_token_sizes": [
-                    64,
-                    128,
-                    max_num_batched_tokens,
-                ],
-                "decode_cudagraph_capture_request_sizes": [1, 2, 4],
-            }
-            if not enforce_eager
-            else None,
-            max_model_len=2048,
-            max_num_batched_tokens=max_num_batched_tokens,
-            max_num_seqs=4,
-            enable_chunked_prefill=True,
+            **_ep_options(cudagraph_mode, max_num_batched_tokens),
             enable_prefix_caching=True,
-            block_size=64,
             kv_cache_dtype=kv_cache_dtype,
             attention_config={
                 "backend": "FLASHMLA_SPARSE",
@@ -299,29 +326,16 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
             },
             prefill_context_parallel_group_sizes=pcp_sizes,
             gpu_memory_utilization=0.1,
-            # A fixed KV cache keeps the test's memory the same on any GPU size.
             kv_cache_memory_bytes=1 << 30,
         ) as runner:
             caplog_vllm.clear()
-            layouts.append(runner.llm.collective_rpc(_layout))
-            assert all(layout[:6] == (2, 8, 2, 2, False, 2) for layout in layouts[-1])
-            enabled = runner.llm.collective_rpc(
-                lambda worker: (
-                    worker.model_runner.model.model.use_residual_sequence_parallel,
-                    worker.model_runner.model.model.layers[0].self_attn.parallel_group
-                    is not None,
-                )
+            check = partial(
+                _check_layout,
+                sequence_parallel=sequence_parallel,
+                use_shardq=use_shardq,
+                cudagraph_mode=cudagraph_mode,
             )
-            assert enabled == [(sequence_parallel, use_shardq)] * 2
-            if cudagraph_mode == "FULL":
-                assert (
-                    runner.llm.collective_rpc(
-                        lambda worker: (
-                            worker.model_runner.compilation_config.cudagraph_mode.name
-                        )
-                    )
-                    == ["FULL_DECODE_ONLY"] * 2
-                )
+            layouts.append(runner.llm.collective_rpc(check))
             if enforce_eager:
                 runner.llm.collective_rpc(
                     partial(
@@ -330,14 +344,8 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
                         min_tokens=residual_sp_min_tokens,
                     )
                 )
-            runs: list[CompletionOutput] = []
-            for batch in (prompts, prompts[:1]):
-                result = runner.llm.generate(
-                    batch,
-                    sampling,
-                    use_tqdm=False,
-                )
-                runs.extend(r.outputs[0] for r in result)
+            runs = _generate(runner.llm, [1537, 17, 3], max_tokens)
+            runs.extend(_generate(runner.llm, [1537], max_tokens))
             if spec_method:
                 metrics = {m.name: m for m in runner.llm.get_metrics()}
                 assert metrics["vllm:spec_decode_num_accepted_tokens"].value > 0
@@ -348,11 +356,8 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
                     assert re.search(rf"\|\s+{mode}\s+\|", caplog_vllm.text)
             if enforce_eager:
                 for rows in runner.llm.collective_rpc(_observed_rows):
-                    if spec_method:
-                        # Four rows are one target token plus three draft tokens.
-                        assert ("A", 4, 4) in rows
-                    else:
-                        assert ("A", 1, 1) in rows
+                    decode = 4 if spec_method else 1
+                    assert ("A", decode, decode) in rows
                     if max_num_batched_tokens >= threshold and sequence_parallel:
                         assert any(
                             p == "A" and full > local > 1 for p, full, local in rows
@@ -361,22 +366,20 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
                         assert all(full == local for _, full, local in rows)
             outputs.append(runs)
     assert layouts[0] == layouts[1]
-    assert all(len(run.token_ids) == max_tokens for runs in outputs for run in runs)
     check_logprobs_close(
-        outputs_0_lst=[(list(r.token_ids), "", r.logprobs) for r in outputs[0]],
-        outputs_1_lst=[(list(r.token_ids), "", r.logprobs) for r in outputs[1]],
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
         name_0="Below SP threshold",
         name_1="Above SP threshold",
     )
 
 
-def test_parallel_groups_match_tp(vllm_runner, shardq_checkpoint, monkeypatch):
+def test_parallel_groups_match_tp(shardq_runner, shardq_checkpoint, monkeypatch):
     """Compare uneven and mixed steps with different query and KV owners."""
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "0")
 
     def run(*, pcp=1, q_pcp=1, dcp=1, indexer_dcp=1):
-        with vllm_runner(
+        with shardq_runner(
             shardq_checkpoint,
             tensor_parallel_size=2 // pcp,
             prefill_context_parallel_size=pcp,
@@ -385,46 +388,26 @@ def test_parallel_groups_match_tp(vllm_runner, shardq_checkpoint, monkeypatch):
             decode_context_parallel_group_sizes={"indexer": indexer_dcp},
             dcp_comm_backend="ag_rs",
             cp_kv_cache_interleave_size=4 if pcp > 1 else 1,
-            enable_chunked_prefill=True,
             enable_prefix_caching=False,
-            skip_tokenizer_init=True,
-            dtype="bfloat16",
             enforce_eager=True,
-            max_model_len=2048,
             max_num_batched_tokens=1537,
-            max_num_seqs=4,
-            block_size=64,
             kv_cache_dtype="fp8_ds_mla",
             attention_config={"backend": "FLASHMLA_SPARSE"},
-            gpu_memory_utilization=0.1,
         ) as runner:
             llm = runner.llm
             if pcp == 1:
-                for layout in llm.collective_rpc(_layout):
-                    assert layout[2] == 2 // q_pcp
+                assert llm.collective_rpc(_query_tp_size) == [2 // q_pcp] * 2
                 local = ("A", "B") if q_pcp == 2 else ()
                 llm.collective_rpc(
                     partial(_check_local_execution, local_projections=local)
                 )
             # The second prompt shares a step with the first prompt's decode.
-            results = llm.generate(
-                [
-                    {"prompt_token_ids": [2 + i % 997 for i in range(n)]}
-                    for n in (1537, 1536)
-                ],
-                SamplingParams(
-                    temperature=0, max_tokens=4, ignore_eos=True, logprobs=16
-                ),
-                use_tqdm=False,
-            )
+            results = _generate(llm, [1537, 1536])
             if pcp == 1:
                 for rows in llm.collective_rpc(_observed_rows):
                     assert ("B", 1537, 1537 if q_pcp == 1 else 769) in rows
                     assert ("B", 1, 1) in rows
-            return [
-                (list(r.outputs[0].token_ids), "", r.outputs[0].logprobs)
-                for r in results
-            ]
+            return results
 
     reference = run()
     for name, sizes in (
@@ -449,7 +432,7 @@ def test_parallel_groups_match_tp(vllm_runner, shardq_checkpoint, monkeypatch):
     ids=["bf16", "fp8", "bf16-cudagraph"],
 )
 def test_rocm_shardq_matches_head_sharded_prefill(
-    vllm_runner,
+    shardq_runner,
     shardq_checkpoint,
     monkeypatch,
     caplog_vllm,
@@ -461,39 +444,15 @@ def test_rocm_shardq_matches_head_sharded_prefill(
 
     if get_cdna_version() != 4 or torch.accelerator.device_count() < 2:
         pytest.skip("needs two gfx950 GPUs for the AITER Triton sparse MLA kernel")
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1")
     caplog_vllm.set_level(logging.INFO, logger="vllm.v1.metrics.loggers")
     enforce_eager = cudagraph_mode is None
-    prompts = [
-        {"prompt_token_ids": [2 + i % 997 for i in range(n)]} for n in (3, 17, 1537)
-    ]
-    sampling = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=16)
     outputs = []
     for use_shardq in (False, True):
-        with vllm_runner(
+        with shardq_runner(
             shardq_checkpoint,
-            tensor_parallel_size=2,
-            enable_expert_parallel=True,
-            all2all_backend="allgather_reducescatter",
-            skip_tokenizer_init=True,
-            dtype="bfloat16",
-            enforce_eager=enforce_eager,
-            disable_log_stats=False,
-            cudagraph_metrics=not enforce_eager,
-            compilation_config={
-                "cudagraph_mode": cudagraph_mode,
-                "prefill_cudagraph_capture_token_sizes": [64, 128, 1024],
-                "decode_cudagraph_capture_request_sizes": [1, 2, 4],
-            }
-            if not enforce_eager
-            else None,
-            max_model_len=2048,
-            max_num_batched_tokens=1024,
-            enable_chunked_prefill=True,
-            max_num_seqs=4,
-            block_size=64,
+            **_ep_options(cudagraph_mode, 1024),
             kv_cache_dtype=kv_cache_dtype,
             attention_config={
                 "backend": "ROCM_AITER_MLA_SPARSE",
@@ -501,29 +460,16 @@ def test_rocm_shardq_matches_head_sharded_prefill(
                 "sparse_mla_attention_pcp_min_avg_context": 1,
             },
             prefill_context_parallel_group_sizes={"attention": 2 if use_shardq else 1},
-            gpu_memory_utilization=0.1,
         ) as runner:
-            enabled = runner.llm.collective_rpc(
-                lambda worker: (
-                    worker.model_runner.model.model.layers[0].self_attn.parallel_group
-                    is not None
-                )
-            )
-            assert enabled == [use_shardq] * 2
+            assert runner.llm.collective_rpc(_uses_shardq) == [use_shardq] * 2
             caplog_vllm.clear()
-            result = runner.llm.generate(prompts, sampling, use_tqdm=False)
+            outputs.append(_generate(runner.llm, [3, 17, 1537]))
             if not enforce_eager:
                 runner.llm.llm_engine.do_log_stats()
                 # Unlike CUDA, ROCm does not default DeepSeek-V3.2 to breakable
                 # graphs and the model has no torch.compile, so prefill is eager.
                 for mode in ("FULL", "NONE"):
                     assert re.search(rf"\|\s+{mode}\s+\|", caplog_vllm.text)
-            outputs.append(
-                [
-                    (list(r.outputs[0].token_ids), "", r.outputs[0].logprobs)
-                    for r in result
-                ]
-            )
     check_logprobs_close(
         outputs_0_lst=outputs[0],
         outputs_1_lst=outputs[1],
