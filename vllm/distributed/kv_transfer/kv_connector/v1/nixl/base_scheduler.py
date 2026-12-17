@@ -322,9 +322,8 @@ class NixlBaseConnectorScheduler:
                     del self._heartbeat_by_engine[engine_id]
 
     def get_load_block_ids(self, request_id: str) -> set[int]:
-        if (pending := self._reqs_need_recv.get(request_id)) is None:
-            return set()
-        return {block_id for group in pending[1] for block_id in group}
+        pending = self._reqs_need_recv.get(request_id)
+        return set().union(*pending[1]) if pending else set()
 
     def get_exchange_clipped_blocks(
         self, block_ids: BlockIds, clip_ssm: bool = True

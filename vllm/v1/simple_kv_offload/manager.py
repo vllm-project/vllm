@@ -530,9 +530,8 @@ class SimpleCPUOffloadScheduler:
         )
 
     def get_load_block_ids(self, request_id: str) -> set[int]:
-        if (load := self._reqs_to_load.get(request_id)) is None:
-            return set()
-        return set(load.transfer_meta.gpu_block_ids)
+        load = self._reqs_to_load.get(request_id)
+        return set(load.transfer_meta.gpu_block_ids) if load else set()
 
     def build_connector_meta(
         self,

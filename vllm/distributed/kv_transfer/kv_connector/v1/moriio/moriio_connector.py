@@ -973,9 +973,9 @@ class MoRIIOConnectorScheduler:
         )
 
     def get_load_block_ids(self, request_id: str) -> set[int] | None:
-        if (pending := self._reqs_need_recv.get(request_id)) is None:
-            return None  # In WRITE mode, the prefiller picks the blocks.
-        return {block_id for group in pending[1] for block_id in group}
+        # In WRITE mode, none are pending: the prefiller picks the blocks.
+        pending = self._reqs_need_recv.get(request_id)
+        return set().union(*pending[1]) if pending else None
 
     def get_exchange_clipped_blocks(
         self,
