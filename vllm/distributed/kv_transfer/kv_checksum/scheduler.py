@@ -25,6 +25,7 @@ import pybase64 as base64
 from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     KVChecksumBlocks,
     KVChecksumGroup,
+    KVChecksumMismatchCallback,
     KVChecksumRecord,
     KVChecksumScheduled,
     ReplicaKey,
@@ -38,8 +39,9 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     sliding_window_transfer_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-    KVChecksumMismatchCallback,
     KVConnectorBase_V1,
+    SupportsKVHandoffChecksum,
+    SupportsKVStoreChecksum,
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
@@ -152,7 +154,7 @@ class _Pending:
 
     blocks: KVChecksumBlocks
     # Store loads keep the selected connector's callback until completion.
-    offload: tuple["Request", KVChecksumMismatchCallback] | None = None
+    offload: tuple["Request", KVChecksumMismatchCallback | None] | None = None
     # The producer's checksums; only for a P/D load.
     expected: KVChecksumPayload | None = None
     # Why ``expected`` is None.
@@ -268,9 +270,7 @@ class KVChecksumScheduler:
         finishes, for P/D transfers and stores that return block checksums.
 
         Call this before the connector's `update_state_after_alloc`, which
-        clears `do_remote_prefill`. A cache tier's load (e.g. by an offloading
-        connector in a `MultiConnector`) is not planned yet then, so it does
-        not count as `CacheHitSource.P2P` even if it comes from a peer.
+        clears `do_remote_prefill`.
 
         A request that also has `do_remote_decode` is a producer reloading
         its consumer's KV of an earlier turn (NIXL's bidirectional transfer):
@@ -282,35 +282,41 @@ class KVChecksumScheduler:
             num_external_tokens: How many of them, the last ones, are loaded.
 
         """
-        enabled, on_mismatch = self._connector.get_kv_checksum_policy(request)
-        if not enabled:
-            return
-        params = request.kv_transfer_params
-        if on_mismatch is None and (
-            not params
-            or not params.get("do_remote_prefill")
-            or params.get("do_remote_decode")
-            or self._connector.get_external_cache_hit_sources(
-                request, num_external_tokens
-            ).keys()
-            != {CacheHitSource.P2P}
-        ):
-            return
-        blocks = self._blocks(
-            self._kv_cache_manager.get_blocks(request.request_id),
-            num_tokens - num_external_tokens,
-            num_tokens,
-            offloaded=on_mismatch is not None,
+        source = self._connector.get_kv_checksum_source(request, num_tokens)
+        load = (
+            source.get_kv_checksum_load(request, num_tokens, num_external_tokens)
+            if isinstance(source, SupportsKVStoreChecksum)
+            else None
         )
-        pending = _Pending(blocks)
-        if on_mismatch is not None:
-            pending.offload = request, on_mismatch
-        elif params and (encoded := params.get(KV_TRANSFER_PARAMS_KEY)) is not None:
-            try:
-                data = base64.b64decode(encoded)
-            except (ValueError, TypeError):
-                data = b""  # Not a payload either.
-            pending.set_expected(request.request_id, data)
+        if load is not None:
+            blocks = KVChecksumBlocks(num_tokens, load.groups, offloaded=True)
+            pending = _Pending(blocks, offload=(request, load.on_mismatch))
+        elif isinstance(source, SupportsKVHandoffChecksum):
+            params = request.kv_transfer_params
+            if (
+                not params
+                or not params.get("do_remote_prefill")
+                or params.get("do_remote_decode")
+                or source.get_external_cache_hit_sources(
+                    request, num_external_tokens
+                ).keys()
+                != {CacheHitSource.P2P}
+            ):
+                return
+            blocks = self._blocks(
+                self._kv_cache_manager.get_blocks(request.request_id),
+                num_tokens - num_external_tokens,
+                num_tokens,
+            )
+            pending = _Pending(blocks)
+            if (encoded := params.get(KV_TRANSFER_PARAMS_KEY)) is not None:
+                try:
+                    data = base64.b64decode(encoded)
+                except (ValueError, TypeError):
+                    data = b""  # Not a payload either.
+                pending.set_expected(request.request_id, data)
+        else:
+            return
         self._recvs[request.request_id] = pending
         self._reqs_to_recv[request.request_id] = blocks
 
@@ -412,8 +418,6 @@ class KVChecksumScheduler:
         blocks: "KVCacheBlocks",
         start_token: int,
         end_token: int,
-        *,
-        offloaded: bool = False,
     ) -> KVChecksumBlocks:
         """The blocks of each transfer group holding tokens in
         `[start_token, end_token)`.
@@ -428,8 +432,6 @@ class KVChecksumScheduler:
         """
         groups: dict[int, tuple[int, list[int]]] = {}
         for group_id, (group, block_size) in self._groups.items():
-            if offloaded and not group.prefix_cacheable:
-                continue
             params = group.manager_config.params
             if isinstance(params, MambaManager.Params):
                 block_ids = [
@@ -451,9 +453,7 @@ class KVChecksumScheduler:
                 start += max(0, len(block_ids) - keep)
                 block_ids = block_ids[-keep:]
             groups[group_id] = (start, block_ids)
-        return KVChecksumBlocks(
-            num_tokens=end_token, groups=groups, offloaded=offloaded
-        )
+        return KVChecksumBlocks(num_tokens=end_token, groups=groups)
 
     def _payload(self, req_id: str, pending: _Pending) -> KVChecksumPayload | None:
         """The sum of every worker's checksums, or None if some are missing."""
@@ -498,7 +498,8 @@ class KVChecksumScheduler:
             )
             if pending.offload is not None:
                 request, on_mismatch = pending.offload
-                on_mismatch(request, mismatches)
+                if on_mismatch is not None:
+                    on_mismatch(request, mismatches)
         elif unverified:
             for e in unverified:
                 logger.warning_once("KV checksums not verified: %s.", e.reason)

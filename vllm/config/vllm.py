@@ -3786,13 +3786,29 @@ class VllmConfig:
             kv_checksum_configs,
             kv_checksum_platform_supported,
         )
-        from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 
         configs = kv_checksum_configs(self)
+        if not configs:
+            return
+
+        from inspect import isabstract
+
+        from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+        from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+            SupportsKVHandoffChecksum,
+            SupportsKVStoreChecksum,
+        )
+
         for transfer in configs:
             connector_cls = KVConnectorFactory.get_connector_class(transfer)
-            connector_cls.validate_kv_checksum(transfer)
-        if configs and not kv_checksum_platform_supported():
+            if not issubclass(
+                connector_cls, (SupportsKVHandoffChecksum, SupportsKVStoreChecksum)
+            ) or isabstract(connector_cls):
+                raise NotImplementedError(
+                    f"{connector_cls.__name__} does not support enable_kv_checksum"
+                )
+            connector_cls.validate_checksum_config(transfer)
+        if not kv_checksum_platform_supported():
             raise ValueError(
                 "KV checksums (enable_kv_checksum) need Triton on CUDA, ROCm or XPU."
             )

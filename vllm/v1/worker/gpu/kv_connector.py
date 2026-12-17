@@ -143,10 +143,8 @@ class ActiveKVConnector(KVConnector):
         self.vllm_config = vllm_config
         self.kv_connector = get_kv_transfer_group()
         self.kv_checksum_worker = create_kv_checksum_worker(
-            vllm_config, kv_cache_config, kv_caches_dict
+            vllm_config, kv_cache_config, kv_caches_dict, self.kv_connector
         )
-        if self.kv_checksum_worker is not None:
-            self.kv_connector.set_kv_checksum_worker(self.kv_checksum_worker)
         # Register kv caches with KV Connector if applicable.
         self.kv_connector.register_kv_caches(kv_caches_dict)
         self.kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)

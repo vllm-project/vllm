@@ -29,6 +29,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorTransferResults,
     SupportsHMA,
+    SupportsKVHandoffChecksum,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
@@ -76,15 +77,10 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
+class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA, SupportsKVHandoffChecksum):
     """Base connector with common logic shared by pull and push modes."""
 
     _cache_hit_source = CacheHitSource.P2P
-
-    @classmethod
-    def validate_kv_checksum(cls, kv_transfer_config: KVTransferConfig) -> None:
-        """Both NIXL pull and push support request checksums."""
-        return
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
