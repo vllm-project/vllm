@@ -26,6 +26,7 @@ mod qwen4;
 mod selection;
 #[cfg(test)]
 mod test_utils;
+mod tool_reference;
 
 pub use deepseek_v4::DeepSeekV4ChatRenderer;
 pub use deepseek_v32::DeepSeekV32ChatRenderer;

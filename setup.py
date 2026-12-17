@@ -1133,8 +1133,6 @@ class precompiled_wheel_utils:
                             "vllm/cumem_allocator.abi3.so",
                             "vllm/spinloop.abi3.so",
                             "vllm/fs_io_C.abi3.so",
-                            # ROCm-specific libraries
-                            "vllm/_rocm_C.abi3.so",
                         }
                     )
                 if extract_rust_frontend:
@@ -1571,9 +1569,6 @@ if not _is_xpu():
     ext_modules.append(CMakeExtension(name="vllm.spinloop"))
     ext_modules.append(CMakeExtension(name="vllm.fs_io_C"))
 
-if _is_hip():
-    ext_modules.append(CMakeExtension(name="vllm._rocm_C"))
-
 if _is_cuda():
     ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
     if USE_PRECOMPILED_EXTENSIONS or (
@@ -1632,13 +1627,9 @@ if _is_cpu():
         ext_modules.append(CMakeExtension(name="vllm._C_SVE256"))
         ext_modules.append(CMakeExtension(name="vllm._C_SVE128"))
 
-if _build_custom_ops():
-    if _is_hip():
-        # Only built when an Octave KV cache arch is targeted.
-        ext_modules.append(CMakeExtension(name="vllm._C", optional=True))
-    if _is_cuda() or _is_hip():
-        ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
-        ext_modules.append(CMakeExtension(name="vllm._moe_C_stable_libtorch"))
+if _build_custom_ops() and (_is_cuda() or _is_hip()):
+    ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
+    ext_modules.append(CMakeExtension(name="vllm._moe_C_stable_libtorch"))
 
 package_data = {
     "vllm": [
@@ -1650,6 +1641,8 @@ package_data = {
         # (e.g. tarball/sdist builds), which silently drops them from
         # the wheel and forces fallback to default launch configs.
         "model_executor/layers/mamba/ops/configs/selective_state_update/*.json",
+        # The ROCm Mamba stochastic-rounding kernels link this LLVM IR.
+        "model_executor/layers/mamba/ops/*.ll",
         "kernels/helion/configs/*/*.json",
         # Expert placement plans (EPLB initial_placement)
         "distributed/eplb/plans/*.npz",
@@ -1657,8 +1650,11 @@ package_data = {
         "entrypoints/serve/instrumentator/static/*.js",
         "entrypoints/serve/instrumentator/static/*.css",
         "distributed/kv_transfer/kv_connector/v1/hf3fs/utils/*.cpp",
+        "models/deepseek_v41/nvidia/specialized_decode/attention/*.cu",
         # Inkling2 TRT-LLM-gen expert GEMM binding (FlashInfer JIT)
         "models/inkling2/nvidia/ops/*.cu",
+        # ZAYA1 gfx950 kernels, compiled at first use
+        "models/zaya/amd/*.hip",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
         # numa_utils.py execs NUMA-bound workers through this wrapper (default
@@ -1745,7 +1741,7 @@ setup(
     install_requires=get_requirements(),
     extras_require={
         # AMD Zen CPU optimizations via zentorch
-        "zen": ["zentorch==2.14.0.3"],
+        "zen": ["zentorch==2.14.0.4"],
         "bench": ["pandas", "matplotlib", "seaborn", "datasets", "scipy", "plotly"],
         "tensorizer": ["tensorizer==2.12.1"],
         "fastsafetensors": ["fastsafetensors >= 0.3.3"],

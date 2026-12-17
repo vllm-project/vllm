@@ -37,6 +37,7 @@ from vllm.exceptions import (
     QueueOverflowError,
     VLLMError,
 )
+from vllm.lora.dp_manager import DPLoRAManager
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.utils.argparse_utils import human_readable_int
@@ -148,6 +149,7 @@ def _make_request_test_llm(
         abort_requests_async=AsyncMock(),
         shutdown=MagicMock(),
     )
+    llm._dp_lora_manager = DPLoRAManager(llm.engine_core)
     llm.output_handler = None
     llm.log_requests = False
     llm._run_output_handler = MagicMock()  # type: ignore[method-assign]
