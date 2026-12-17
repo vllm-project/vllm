@@ -40,7 +40,7 @@
 # PHASE 4, CI test image (`--target test`):
 #   test-deps  [vllm-runtime-base]  + every test requirement, DeepEP  (changes with requirements/)
 #   test-check [layer-tools]       checks test-deps against vLLM's requirements
-#   test-src   [layer-tools]       lays out the source tree
+#   test-src   [layer-tools]       records the merge base for the Python-only install test
 #   test       [test-deps]         links in vLLM's three file layers and the source tree
 #
 # PHASE 5, release image (`--target vllm-openai`):
@@ -1245,16 +1245,15 @@ RUN python3 tools/ci/image_layers.py check /METADATA /packages \
     && mkdir /ok
 
 #################### STAGE: test-src ####################
-# Prepare the source tree independently of test dependencies.
+# The merge base, which the Python-only install test reads because the image has
+# no Git history. A shallow checkout may lack origin/main or a common ancestor
+# (exit 1).
 FROM layer-tools AS test-src
-COPY --exclude=.git --exclude=.ci-merge-base . /src
-# Keep the editable install source off the import path.
-RUN cd /src && mkdir src && mv vllm src/vllm
-# A shallow checkout may lack origin/main or a common ancestor (exit 1).
+WORKDIR /src
 RUN --mount=type=bind,source=.git,target=/git \
-    git -c safe.directory='*' --git-dir=/git show-ref --verify --quiet refs/remotes/origin/main \
-    && git -c safe.directory='*' --git-dir=/git merge-base HEAD origin/main > /src/.ci-merge-base \
-    || { test "$?" = 1 && rm -f /src/.ci-merge-base; }
+    git --git-dir=/git show-ref --verify --quiet refs/remotes/origin/main \
+    && git --git-dir=/git merge-base HEAD origin/main > .ci-merge-base \
+    || { test "$?" = 1 && rm -f .ci-merge-base; }
 
 #################### STAGE: test ####################
 # Link each tree separately so Python edits can reuse compiled layers.
@@ -1265,6 +1264,10 @@ COPY --link --from=test-check /ok/ /
 COPY --link --from=native-files /out/ /
 COPY --link --from=rust-files /out/ /
 COPY --link --from=python-files /out/ /
+# Keep the vllm package off the import path, and in its own layer so a Python
+# edit reuses the rest of the checkout.
+COPY --link --exclude=.git --exclude=.ci-merge-base --exclude=vllm . /vllm-workspace/
+COPY --link vllm /vllm-workspace/src/vllm/
 COPY --link --from=test-src /src/ /vllm-workspace/
 
 # enable fast downloads from hf (for testing)

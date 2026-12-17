@@ -57,8 +57,9 @@ The layers are copied in without resolving dependencies. `test-check` and
 `release-check` fail the build if the image lacks one of vLLM's requirements.
 The `build` stage still packages the full wheel for PyPI.
 
-The `test` image also adds the source tree from `test-src`. A host that has the
-previous commit's image pulls only the layers whose files changed.
+The `test` image also adds the source tree, with the `vllm` package in a layer of
+its own, so a Python edit reuses the layer with the tests and docs. A host that
+has the previous commit's image pulls only the layers whose files changed.
 
 The CUDA wheel and test stages exclude Git history from their source copies.
 The Python-only installation test uses `CI_STANDALONE_MERGE_BASE` when set,
