@@ -225,11 +225,13 @@ def _check_local_experts(model, *, use_mxfp8: bool):
     moe = model.model.layers[0].feed_forward
     layer = moe.experts.routed_experts
     experts = layer.quant_method.moe_kernel.fused_experts
-    # Exercise the library's prefill path beyond its 1024-row decode kernel.
+    # Cross the rank-local launch limit with an odd number of gathered rows.
+    n = 32769 if use_mxfp8 else 1025
     g = torch.Generator(device="cuda").manual_seed(0)
-    x = torch.randn(1025, 8192, dtype=torch.bfloat16, device="cuda", generator=g)
+    x = torch.randn(n, 8192, dtype=torch.bfloat16, device="cuda", generator=g)
     ids = torch.arange(8, device="cuda", dtype=torch.int32).repeat(len(x), 1)
     weights = (ids.float() + 1) / 32
+    ids[-1] = ids[-1].roll(1)
 
     def run(scores):
         out = torch.empty_like(x)
@@ -264,16 +266,17 @@ def _check_local_experts(model, *, use_mxfp8: bool):
 
     rank = get_ep_group().rank_in_group
     local = [w.chunk(2)[rank].cuda() for w in _packed_experts().values()]
+    rows = [0, n // 2, n // 2 + 1, n - 1]
     expected = reference.experts_reference(
-        *reference.quantize_mxfp8(x[:4]),
+        *reference.quantize_mxfp8(x[rows]),
         *local,
-        weights[:4],
-        ids[:4] - 4 * rank,
+        weights[rows],
+        ids[rows] - 4 * rank,
         layer.expert_output_norm_scale,
         moe.eps,
     )
     similarity = torch.nn.functional.cosine_similarity(
-        actual[:4].float(), expected.float()
+        actual[rows].float(), expected.float()
     )
     assert similarity.min() >= 0.9999, similarity
     with pytest.raises(ValueError, match="topk_weights"):

@@ -58,6 +58,7 @@ from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
@@ -140,6 +141,8 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
     """AITER MXFP4 experts handing one unweighted GEMM2 row per route to the
     post-GEMM2 hook."""
 
+    # Maximum rows per amd-kernels relu2_norm_experts launch.
+    _MAX_RANK_LOCAL_ROWS = 32768
     rank_local: AkrExperts | None = None
     eps: float
 
@@ -168,7 +171,20 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
                 hidden_states, a1q_scale, expert_tokens_meta
             ):
                 raise ValueError("Ergo MXFP8 requires unpadded BF16 expert inputs.")
-            akr(hidden_states, None, topk_weights, topk_ids, self.eps, out=output)
+            if num_tokens <= self._MAX_RANK_LOCAL_ROWS:
+                akr(hidden_states, None, topk_weights, topk_ids, self.eps, out=output)
+                return
+            # DP gathers can exceed one launch. Balance chunks so a short
+            # tail never switches to the decode reduction tree.
+            parts = cdiv(num_tokens, self._MAX_RANK_LOCAL_ROWS)
+            for x, weights, ids, out in zip(
+                hidden_states.chunk(parts),
+                topk_weights.chunk(parts),
+                topk_ids.chunk(parts),
+                output.chunk(parts),
+                strict=True,
+            ):
+                akr(x, None, weights, ids, self.eps, out=out)
             return
         if not self._uses_post_gemm2_hook(num_tokens):
             return super().apply(
