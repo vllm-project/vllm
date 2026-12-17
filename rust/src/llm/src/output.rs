@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use vllm_engine_core_client::protocol::logprobs::Logprobs;
 use vllm_engine_core_client::protocol::output::{
     AuxObject, EngineCoreFinishReason, RequestError, RequestSpecDecodeMetrics,
-    SpecDecodeOutputStats, StopReason,
+    SpecDecodeOutputStats, SpecDecodeStep, StopReason,
 };
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
@@ -230,7 +230,12 @@ impl SpecDecodeChunks {
                     request_id: request_id.to_owned(),
                 });
             }
-            for (drafted, accepted, verified) in stats.steps {
+            for SpecDecodeStep {
+                drafted,
+                accepted,
+                verified,
+            } in stats.steps
+            {
                 let bin = metrics.histogram.get_mut(accepted as usize).ok_or_else(|| {
                     crate::Error::InvalidSpecDecodeCount {
                         request_id: request_id.to_owned(),

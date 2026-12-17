@@ -4237,11 +4237,11 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                                 num_spec_tokens: 3,
                                 detailed: true,
                                 steps: [
-                                    (
-                                        3,
-                                        1,
-                                        2,
-                                    ),
+                                    SpecDecodeStep {
+                                        drafted: 3,
+                                        accepted: 1,
+                                        verified: 2,
+                                    },
                                 ],
                             },
                         ),

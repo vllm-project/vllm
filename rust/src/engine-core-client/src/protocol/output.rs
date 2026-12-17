@@ -200,12 +200,20 @@ impl RequestError {
     }
 }
 
-/// Compact engine wire format. Each step contains (drafted, accepted, verified).
+/// One verification step, serialized in the engine's (drafted, accepted, verified) order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize_tuple, Deserialize_tuple)]
+pub struct SpecDecodeStep {
+    pub drafted: u64,
+    pub accepted: u32,
+    pub verified: u64,
+}
+
+/// Compact engine wire format for speculative decoding statistics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize_tuple, Deserialize_tuple)]
 pub struct SpecDecodeOutputStats {
     pub num_spec_tokens: u32,
     pub detailed: bool,
-    pub steps: Vec<(u64, u32, u64)>,
+    pub steps: Vec<SpecDecodeStep>,
 }
 
 /// Raw per-sequence speculative-decoding accumulator.
@@ -574,7 +582,11 @@ mod tests {
                     spec_decode_stats: Some(Box::new(SpecDecodeOutputStats {
                         num_spec_tokens: 1,
                         detailed: false,
-                        steps: vec![(2, 2, 2)],
+                        steps: vec![SpecDecodeStep {
+                            drafted: 2,
+                            accepted: 2,
+                            verified: 2,
+                        }],
                     })),
                     ..Default::default()
                 },

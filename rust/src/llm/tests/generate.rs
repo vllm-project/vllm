@@ -21,7 +21,7 @@ use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
 use vllm_engine_core_client::protocol::output::{
     EngineCoreEvent, EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput,
-    EngineCoreOutputs, RequestBatchOutputs, SpecDecodeOutputStats,
+    EngineCoreOutputs, RequestBatchOutputs, SpecDecodeOutputStats, SpecDecodeStep,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
@@ -376,7 +376,11 @@ async fn check_merged_stream_outputs(server_interval: u32, request_interval: Opt
                     output.spec_decode_stats = Some(Box::new(SpecDecodeOutputStats {
                         num_spec_tokens: 3,
                         detailed: true,
-                        steps: vec![(3, step as u32 % 3, 2)],
+                        steps: vec![SpecDecodeStep {
+                            drafted: 3,
+                            accepted: step as u32 % 3,
+                            verified: 2,
+                        }],
                     }));
                     // One [layer, top_k] = [1, 2] routing row per token.
                     let rows: Vec<u8> = token_ids.iter().flat_map(|&id| [id as u8, 0]).collect();

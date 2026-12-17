@@ -510,7 +510,7 @@ mod tests {
     use futures::{Stream, StreamExt as _, stream};
     use vllm_engine_core_client::AbortCause;
     use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
-    use vllm_engine_core_client::protocol::output::SpecDecodeOutputStats;
+    use vllm_engine_core_client::protocol::output::{SpecDecodeOutputStats, SpecDecodeStep};
     use vllm_llm::{GenerateOutput, SpecDecodeChunks};
     use vllm_tokenizer::test_utils::{PanickingTokenizer, TestTokenizer};
     use vllm_tokenizer::{TokenAnchor, TokenAttribution};
@@ -524,7 +524,11 @@ mod tests {
             Some(Box::new(SpecDecodeOutputStats {
                 num_spec_tokens: 2,
                 detailed: false,
-                steps: vec![(2, accepted, 0)],
+                steps: vec![SpecDecodeStep {
+                    drafted: 2,
+                    accepted,
+                    verified: 0,
+                }],
             })),
         )
     }
