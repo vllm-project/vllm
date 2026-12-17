@@ -81,6 +81,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | name                       | Architecture                                  | Example HF Models                                     |
 | -------------------------- | --------------------------------------------- | ----------------------------------------------------- |
 | `clip`                     | `CLIPModel`                                   | `openai/clip-vit-base-patch32`, etc.                  |
+| `cohere-compass`           | `CohereCompassForConditionalGeneration`       | `CohereLabs/North-Micro-Vision-Instruct`              |
 | `colqwen3`                 | `ColQwen3`                                    | `TomoroAI/tomoro-colqwen3-embed-4b`, etc.             |
 | `cosmos3-edge`             | `Cosmos3EdgeForConditionalGeneration`         | `nvidia/Cosmos3-Edge`                                 |
 | `deepseek-ocr`             | `DeepseekOCRForCausalLM`                      | `deepseek-ai/DeepSeek-OCR`                            |
