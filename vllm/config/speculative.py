@@ -1494,22 +1494,6 @@ class SpeculativeConfig:
         return None
 
     def __post_init__(self):
-        if self.draft_temperature_scale == 0.0:
-            if self.draft_sample_method == "probabilistic":
-                logger.info(
-                    "draft_temperature_scale=0 selects greedy drafting; "
-                    "overriding draft_sample_method='probabilistic'."
-                )
-            self.draft_sample_method = "greedy"
-        elif (
-            self.draft_temperature_scale is not None
-            and self.draft_sample_method != "probabilistic"
-        ):
-            raise ValueError(
-                "A positive draft_temperature_scale requires "
-                "draft_sample_method='probabilistic'."
-            )
-
         # Note: "method" is a new parameter that helps to extend the
         # configuration of non-model-based proposers, and the "model" parameter
         # will be used to set the draft model, eagle head, or additional weight
@@ -1614,6 +1598,22 @@ class SpeculativeConfig:
             self.rejection_sample_method = "block"
         if self.draft_sample_method is None:
             self.draft_sample_method = "probabilistic"
+
+        if self.draft_temperature_scale == 0.0:
+            if self.draft_sample_method == "probabilistic":
+                logger.info(
+                    "draft_temperature_scale=0 selects greedy drafting; "
+                    "overriding draft_sample_method='probabilistic'."
+                )
+            self.draft_sample_method = "greedy"
+        elif (
+            self.draft_temperature_scale is not None
+            and self.draft_sample_method != "probabilistic"
+        ):
+            raise ValueError(
+                "A positive draft_temperature_scale requires "
+                "draft_sample_method='probabilistic'."
+            )
 
         if (
             config_cls.adaptive_verification_uses_draft_logits
