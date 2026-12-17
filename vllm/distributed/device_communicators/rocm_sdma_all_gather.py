@@ -37,7 +37,9 @@ def _await_arrivals(words_ptr, epoch, word0, rank, WORLD: tl.constexpr):
                 w = tl.load(words_ptr + word0 + s, volatile=True, cache_modifier=".cv")
 
 
-@triton.jit
+# The row window, epoch and arrival word change from step to step; specializing
+# on their values would compile new variants while serving.
+@triton.jit(do_not_specialize=["row0", "rows", "epoch", "word0"])
 def _gather_chunk_kernel(
     slots_ptr,
     words_ptr,
@@ -68,7 +70,7 @@ def _gather_chunk_kernel(
         tl.store(dst_ptr + dst, x, mask=m)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["epoch", "word0"])
 def _arrival_wait_kernel(words_ptr, epoch, word0, rank, WORLD: tl.constexpr):
     _await_arrivals(words_ptr, epoch, word0, rank, WORLD)
 
