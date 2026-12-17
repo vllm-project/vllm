@@ -267,18 +267,11 @@ class KVConnectorBlockState:
     resolve_block_ids: Callable[[str], tuple[list[int], ...]]
     # Exact Mamba boundary-state hand-offs.
     boundary_state_offloads: dict[str, list[tuple[int, int, int]]]
-    resolve_packed_block_ids: "Callable[[str], tuple[array[int], ...]] | None" = None
 
     def get_block_ids(self, req_id: str) -> tuple[list[int], ...] | None:
         if req_id not in self.req_ids:
             return None
         return self.resolve_block_ids(req_id)
-
-    def get_packed_block_ids(self, req_id: str) -> "tuple[array[int], ...] | None":
-        if req_id not in self.req_ids:
-            return None
-        assert self.resolve_packed_block_ids is not None
-        return self.resolve_packed_block_ids(req_id)
 
 
 @dataclass

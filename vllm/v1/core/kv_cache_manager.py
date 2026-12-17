@@ -76,6 +76,7 @@ class KVCacheBlocks:
         allow_none: Literal[False] = False,
         *,
         group_ids: Sequence[int] | None = None,
+        packed: Literal[False] = False,
     ) -> tuple[list[int], ...]: ...
 
     @overload
@@ -84,22 +85,34 @@ class KVCacheBlocks:
         allow_none: Literal[True] = True,
         *,
         group_ids: Sequence[int] | None = None,
+        packed: Literal[False] = False,
     ) -> tuple[list[int], ...] | None: ...
+
+    @overload
+    def get_block_ids(
+        self,
+        allow_none: Literal[False] = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+        packed: Literal[True],
+    ) -> "tuple[array[int], ...]": ...
 
     def get_block_ids(
         self,
         allow_none: bool = False,
         *,
         group_ids: Sequence[int] | None = None,
-    ) -> tuple[list[int], ...] | None:
+        packed: bool = False,
+    ) -> "tuple[list[int], ...] | tuple[array[int], ...] | None":
         """Converts the KVCacheBlocks instance to block_ids.
 
         Args:
             allow_none: Return None when every selected group is empty.
             group_ids: KV cache groups to include. Includes all groups by default.
+            packed: Return int32 arrays instead of lists.
 
         Returns:
-            tuple[list[int], ...]: A tuple of lists where:
+            A tuple of lists (or arrays) where:
                 - the outer tuple corresponds to KV cache groups
                 - each inner list contains the block_ids of the blocks in that
                   group
@@ -112,13 +125,8 @@ class KVCacheBlocks:
         )
         if allow_none and all(len(group) == 0 for group in groups):
             return None
-        return tuple([blk.block_id for blk in group] for group in groups)
-
-    def get_packed_block_ids(self) -> "tuple[array[int], ...]":
-        """Like `get_block_ids`, with an int32 array per KV cache group."""
-        return tuple(
-            array("i", [blk.block_id for blk in group]) for group in self.blocks
-        )
+        block_ids = tuple([blk.block_id for blk in group] for group in groups)
+        return tuple(array("i", ids) for ids in block_ids) if packed else block_ids
 
     def get_unhashed_block_ids(self) -> list[int]:
         """Get block_ids of unhashed blocks from KVCacheBlocks instance."""
@@ -923,10 +931,6 @@ class KVCacheManager:
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""
         return self.get_blocks(request_id).get_block_ids()
-
-    def get_packed_block_ids(self, request_id: str) -> "tuple[array[int], ...]":
-        """Get the block ids of a request as int32 arrays."""
-        return self.get_blocks(request_id).get_packed_block_ids()
 
     def get_block_ids_for_computed_tokens(
         self,
