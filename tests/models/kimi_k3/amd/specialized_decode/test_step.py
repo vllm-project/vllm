@@ -37,11 +37,11 @@ from tests.models.kimi_k3.amd.specialized_decode.test_numerics import needs_gfx9
 from tests.utils import multi_gpu_test
 from vllm.utils.network_utils import get_open_port
 
-MODEL = os.environ.get("KIMI_K3_STEP_MODEL", "vllm-project/Kimi-K3-8L-dummy")
-DRAFT = os.environ.get("KIMI_K3_STEP_DRAFT", "vllm-project/Kimi-K3-DSpark-for-8L-dummy")
+MODEL = os.environ.get("KIMI_K3_STEP_MODEL", "vllm/Kimi-K3-8L-dummy")
+DRAFT = os.environ.get("KIMI_K3_STEP_DRAFT", "vllm/Kimi-K3-DSpark-for-8L-dummy")
 WORLD = 8
-# (DCP, speculative tokens) -> the steps: `NAME=N*Q@KV[:D]`, every served width
-# of max_num_seqs 8 (regular decode) or 2 (verify: 8 or 16 rows)
+# (DCP, speculative tokens) -> `NAME=N*Q@KV[:D]`: representative regular
+# decode widths and both verify widths (8 or 16 rows).
 CONFIGS = {
     (1, 0): ("d1=1*1@1900", "d3=3*1@1500", "d8=8*1@1100"),
     (8, 0): ("d1=1*1@1900", "d3=3*1@1500", "d8=8*1@1100"),
@@ -102,12 +102,17 @@ def _capture_and_check(self):
             restore()
             output = self._run_model()
     hidden = _first_tensor(output)
+    # Only the first specialized layer bumps the epoch, once per replay.
+    epoch = self.runner.model_state.language_model.specialized_decode.runner.epoch
+    before = epoch.item()
     graph.replay()
     torch.accelerator.synchronize()
+    after_first = epoch.item()
     first = hidden.clone()
     graph.replay()
     torch.accelerator.synchronize()
     self.result.update(
+        epoch_deltas=[after_first - before, epoch.item() - after_first],
         eager_repeat=_compare(reference, eager),
         graph_vs_eager=_compare(first, reference),
         graph_deterministic=bool(torch.equal(first, hidden)),
@@ -264,7 +269,10 @@ def _check(out: Path, cases, q: int, m1c: bool) -> None:
     # pitch gave 3.7e-3 (5.1e-3) and up
     bound = 4e-3 if m1c else 2.5e-3
     for result in results:
+        assert len(result["ranks"]) == WORLD, result["case"]
         for rank, r in enumerate(result["ranks"]):
+            deltas = r["epoch_deltas"]
+            assert deltas == [1, 1], (result["case"], rank, deltas)
             err = r["graph_vs_eager"]["relative_rms"]
             noise = r["eager_repeat"]["relative_rms"]
             print(

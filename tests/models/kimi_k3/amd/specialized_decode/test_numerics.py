@@ -556,13 +556,12 @@ def _page_view(pages: torch.Tensor) -> torch.Tensor:
 
 
 def _fp8_codes_adjacent(ours: torch.Tensor, theirs: torch.Tensor) -> bool:
-    """Whether two E4M3 byte tensors differ by at most one code step (a rounding
-    boundary: the same sign, adjacent magnitudes)."""
-    ours, theirs = ours.int(), theirs.int()
-    step = ((ours & 0x7F) - (theirs & 0x7F)).abs()
+    """Finite E4M3 values at most one code step apart, counting ±0 as one value."""
+    a, b = (ours & 0x7F).int(), (theirs & 0x7F).int()
+    finite = (a != 0x7F) & (b != 0x7F)
     same_sign = (ours & 0x80) == (theirs & 0x80)
-    zero = ((ours | theirs) & 0x7F) <= 1  # +-0 and the smallest subnormal
-    return bool(((same_sign & (step <= 1)) | zero).all())
+    steps = torch.where(same_sign, (a - b).abs(), a + b)
+    return bool((finite & (steps <= 1)).all())
 
 
 def _check_rows_only(pages, before, slots) -> None:
