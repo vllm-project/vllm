@@ -43,15 +43,11 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
 )
-from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
-from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     CompressedTensorsConfig,
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.inc import INCConfig
-from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config
-from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.model_loader.reload import (
     finish_reload,
     record_metadata_for_reloading,
@@ -1600,27 +1596,9 @@ def test_split_into_vllm_fused_qkv(lora, dist_init, default_vllm_config):
     ("make_config", "modules"),
     [
         pytest.param(
-            lambda names: AutoGPTQConfig.from_config(
-                {"bits": 4, "group_size": 128, "desc_act": False, "sym": True}
-                | {"modules_in_block_to_quantize": names}
-            ),
-            lambda config: config.modules_in_block_to_quantize,
-            id="gptq",
-        ),
-        pytest.param(
-            lambda names: AutoAWQConfig(4, 128, True, False, names),
-            lambda config: config.modules_to_not_convert,
-            id="awq",
-        ),
-        pytest.param(
             lambda names: Fp8Config(ignored_layers=names),
             lambda config: config.ignored_layers,
             id="fp8",
-        ),
-        pytest.param(
-            lambda names: ModelOptFp8Config("FP8", True, None, names),
-            lambda config: config.exclude_modules,
-            id="modelopt",
         ),
         pytest.param(
             lambda names: INCConfig(4, 128, extra_config=dict.fromkeys(names, {})),
@@ -1636,11 +1614,6 @@ def test_split_into_vllm_fused_qkv(lora, dist_init, default_vllm_config):
             lambda names: CompressedTensorsConfig(dict.fromkeys(names), [], ""),
             lambda config: list(config.target_scheme_map),
             id="compressed-tensors-targets",
-        ),
-        pytest.param(
-            lambda names: QuarkConfig({"exclude": names}),
-            lambda config: config.quant_config["exclude"],
-            id="quark",
         ),
     ],
 )

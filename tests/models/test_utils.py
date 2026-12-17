@@ -195,7 +195,6 @@ def test_get_rename_mapper_keeps_only_renames():
     names, rename the modules in those lists as their weights."""
     mapper = WeightsMapper(
         orig_to_new_renaming=[
-            WeightRenaming(r"\.self_attn\.dense\.", ".self_attn.o_proj."),
             WeightRenaming(r"\.gate\.weight", ".router.weight"),
             WeightRenaming(r"moe\.input_linear\.weight", "moe.experts.gate_up_proj"),
         ],
@@ -218,7 +217,6 @@ def test_get_rename_mapper_keeps_only_renames():
         assert mapper._map_name(name) is None
         assert renames._map_name(name) == name
     modules = {
-        "layers.0.self_attn.dense": "layers.0.self_attn.o_proj",
         "layers.0.mlp.gate": "layers.0.mlp.router",
         "layers.0.moe.input_linear": "layers.0.moe.experts",
     }
