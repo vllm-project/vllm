@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Wide residual streams for ML5: fused write + read + RMSNorm (+ MXFP8 quant)."""
 
-from typing import NamedTuple, Protocol
+from typing import NamedTuple
 
 import torch
 from torch import nn
@@ -16,43 +16,8 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
-from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.torch_utils import direct_register_custom_op
-
-
-class IntermediateTensorsFactory(Protocol):
-    def __call__(
-        self,
-        batch_size: int,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> IntermediateTensors: ...
-
-
-def make_empty_wide_residual_intermediate_tensors_factory(
-    hidden_size: int,
-    num_residuals: int,
-    residual_in_fp32: bool,
-) -> IntermediateTensorsFactory:
-    """Allocate the wide residual streams passed between pipeline stages."""
-
-    def make_empty_intermediate_tensors(
-        batch_size: int,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> IntermediateTensors:
-        return IntermediateTensors(
-            {
-                "hidden_states": torch.zeros(
-                    (batch_size, hidden_size * num_residuals),
-                    dtype=torch.float32 if residual_in_fp32 else dtype,
-                    device=device,
-                )
-            }
-        )
-
-    return make_empty_intermediate_tensors
 
 
 @triton.jit

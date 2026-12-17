@@ -696,7 +696,7 @@ def test_ml5_indexer_prefill_buffer_size(size: str, fp8_indexer: bool):
             attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=5),
         )
 
-    # ML5 has no MLA latent: DeepSeek-V3.2's sizing, as upstream does.
+    # ML5 has no MLA latent: it uses DeepSeek-V3.2's sizing.
     assert _max_prefill_buffer_size(vllm_config(text), head_dim, dtype) == (
         65536 * (576 * 2 // 132) * 5
     )

@@ -368,9 +368,6 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                 )
                 cast("Any", layer)._already_called_process_weights_after_loading = True
                 return
-            assert info.src_format == "model", (
-                "Packed ML5 updates require exact-name layerwise model-format loading"
-            )
             parameters, _ = info.kernel_tensors
             for name in (
                 "w13_weight",
@@ -452,7 +449,7 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
     packed_routed_experts = False
 
     @classmethod
-    def get_name(cls) -> str:  # type: ignore[override]
+    def get_name(cls) -> str:  # ty: ignore[incompatible-method-override]
         return ML5_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION
 
     @classmethod
@@ -473,7 +470,7 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
         return quant_config
 
     @classmethod
-    def override_quantization_method(  # type: ignore[override]
+    def override_quantization_method(  # ty: ignore[incompatible-method-override]
         cls,
         hf_quant_cfg: dict[str, Any],
         user_quant: str | None,
@@ -533,7 +530,7 @@ class MistralBf16Mxfp4Mxfp8RoutedExpertsConfig(
         )
 
     @classmethod
-    def get_name(cls) -> str:  # type: ignore[override]
+    def get_name(cls) -> str:
         return ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION
 
     @staticmethod
@@ -541,7 +538,7 @@ class MistralBf16Mxfp4Mxfp8RoutedExpertsConfig(
         return []
 
     @classmethod
-    def override_quantization_method(  # type: ignore[override]
+    def override_quantization_method(
         cls,
         hf_quant_cfg: dict[str, Any],
         user_quant: str | None,

@@ -466,8 +466,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
                     matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
 
-            # FP32 products avoid BF16 rounding before the FP32 accumulation
-            # (vllm-project/vllm#52905).
+            # FP32 products avoid BF16 rounding before the FP32 accumulation.
             acc += matrix_x.to(tl.float32) * matrix_w.to(tl.float32)  # [BLOCK_N]
 
         if KERNEL_WIDTH == 2:
@@ -1072,8 +1071,7 @@ def _causal_conv1d_update_kernel(
                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
                     matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
 
-            # FP32 products avoid BF16 rounding before the FP32 accumulation
-            # (vllm-project/vllm#52905).
+            # FP32 products avoid BF16 rounding before the FP32 accumulation.
             acc += matrix_x.to(tl.float32) * matrix_w.to(tl.float32)  # [BLOCK_N]
 
         if KERNEL_WIDTH == 2:

@@ -21,7 +21,7 @@ replicated wide-residual path unchanged.
 
 import contextlib
 import os
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -332,7 +332,6 @@ class SPResidual:
         self.scattered_modules: frozenset[nn.Module] = frozenset(
             module for module, _ in fused_linears
         )
-        self.unfused_linears = tuple(unfused_linears)
         # Only toggle reduce_results for projections that normally all-reduce;
         # layers with fuse_wide_ar already defer their all-reduce.
         self._toggle_linears = tuple(
@@ -382,7 +381,7 @@ class SPResidual:
         return True
 
     @contextlib.contextmanager
-    def active(self) -> Iterator[None]:
+    def active(self) -> Generator[None]:
         """Switch sublayers to fused GEMM+RS / partial-sum mode for one step."""
         token = _active_sp.set(self)
         for linear in self._toggle_linears:

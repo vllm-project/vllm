@@ -813,7 +813,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         _LAYER_NORM_FWD_KERNEL.register_warmup(
             max_num_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
             # o_norm runs over [tokens, local_v_heads * head_v_dim] rows: one
-            # group of head_v_dim per local value head (vllm#67733 tiles them).
+            # group of head_v_dim per local value head.
             rows_per_token=1,
             groups_per_row=self.local_v_heads,
             group_size=self.head_v_dim,

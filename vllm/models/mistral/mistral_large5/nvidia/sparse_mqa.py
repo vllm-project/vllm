@@ -150,7 +150,7 @@ def _sm100_sparse_mqa_kernels() -> tuple[Any, Any, Any] | None:
     without them (e.g. precompiled wheels) fall back to Triton.
     """
     try:
-        from vllm.third_party.flashmla import flash_mla_interface as flashmla
+        import vllm.third_party.flashmla.flash_mla_interface as flashmla
 
         if hasattr(torch.ops._flashmla_C, "sparse_mqa_prefill_fwd") and all(
             hasattr(flashmla, name) for name in _SPARSE_MQA_KERNEL_NAMES
@@ -690,7 +690,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         # from the kernel; every DCP combine reads +inf as -inf (weight 0).
         # No empty-shard mask (seq_lens/query_start_loc): the +inf LSE already
         # gives those rows weight 0, and the combines default both to None.
-        return self.dcp_manager.combine(out, lse)  # type: ignore[call-arg]
+        return self.dcp_manager.combine(out, lse)  # ty: ignore[missing-argument]
 
 
 def _workspace_rows(

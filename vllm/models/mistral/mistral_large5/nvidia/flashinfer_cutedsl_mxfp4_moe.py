@@ -44,8 +44,8 @@ logger = init_logger(__name__)
 
 def swap_ab_pdl_is_safe(flashinfer_version: str) -> bool:
     """Whether the swap-AB CuTe-DSL MoE may launch with PDL. FlashInfer < 0.7.7
-    lacks the memory clobber on its PDL waits (flashinfer#10049), so a load can
-    be hoisted above the wait and read the previous kernel's output early."""
+    lacks the memory clobber on its PDL waits, so a load can be hoisted above
+    the wait and read the previous kernel's output early."""
     return Version(flashinfer_version) >= Version("0.7.7")
 
 

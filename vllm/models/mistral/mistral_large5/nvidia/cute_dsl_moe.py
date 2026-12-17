@@ -23,7 +23,7 @@ import functools
 import json
 import os
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -47,9 +47,6 @@ DEFAULT_TACTIC = -1
 # Warmed-up problems: CuTe-DSL kernels are cached per process.
 _WARMED: set[tuple] = set()
 
-_FORCE_CLC: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "cute_dsl_moe_force_clc", default=False
-)
 _CLC_OVERRIDE: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
     "cute_dsl_moe_clc_override", default=None
 )
@@ -107,23 +104,14 @@ def select_tactics(
 
 
 @contextlib.contextmanager
-def override_clc(mode: bool | None) -> Iterator[None]:
+def override_clc(mode: bool | None) -> Generator[None]:
     """Override the table's CLC scheduler flag: `True` forces CLC on, `False`
     forces CLC off, and `None` keeps the table's own pick."""
-    tok_override = _CLC_OVERRIDE.set(mode)
-    tok_force = _FORCE_CLC.set(mode is True)
+    token = _CLC_OVERRIDE.set(mode)
     try:
         yield
     finally:
-        _CLC_OVERRIDE.reset(tok_override)
-        _FORCE_CLC.reset(tok_force)
-
-
-@contextlib.contextmanager
-def force_clc(on: bool) -> Iterator[None]:
-    """Run the table's tactics with the CLC scheduler on, if `on`."""
-    with override_clc(True if on else None):
-        yield
+        _CLC_OVERRIDE.reset(token)
 
 
 def pick_tactic(tactics: dict[int, tuple] | None, num_tokens: int) -> Any:

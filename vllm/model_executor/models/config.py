@@ -2106,21 +2106,6 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
                 "MistralLarge5: FlashInfer autotuning disabled (pinned MoE tactics)."
             )
 
-        # Piecewise CUDA graphs must split on the GDP linear-attention op
-        # (which reads attention metadata and mutates recurrent state).
-        compilation_config = vllm_config.compilation_config
-        gdp_attn_op = "vllm::mistral_large5_gdp_attention"
-        if gdp_attn_op not in compilation_config._attention_ops:
-            compilation_config._attention_ops = [  # type: ignore[misc]
-                *compilation_config._attention_ops,
-                gdp_attn_op,
-            ]
-        if (
-            compilation_config.splitting_ops is not None
-            and gdp_attn_op not in compilation_config.splitting_ops
-        ):
-            compilation_config.splitting_ops.append(gdp_attn_op)
-
         model_config = vllm_config.model_config
         if model_config is None:
             return

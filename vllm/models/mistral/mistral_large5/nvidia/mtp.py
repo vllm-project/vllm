@@ -104,7 +104,7 @@ def _shard_eagle_inputs(
 class MistralLarge5MTPInputProjection(RowParallelLinear):
     """Project `[inputs_embeds, hidden_states]` -> `hidden_size`."""
 
-    def forward(  # type: ignore[override]
+    def forward(  # ty: ignore[incompatible-method-override]
         self, inputs_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         if self.input_is_parallel:
@@ -417,12 +417,9 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         return WeightsMapper(orig_to_new_stacked=stacked)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        if hasattr(weights, "filtered"):
-            mtp_weights = weights.filtered(self.is_checkpoint_tensor_used)
-        else:
-            mtp_weights = (
-                (name, w) for name, w in weights if self.is_checkpoint_tensor_used(name)
-            )
+        mtp_weights = (
+            (name, w) for name, w in weights if self.is_checkpoint_tensor_used(name)
+        )
         latent_shortcut = bool(getattr(self.config, "latent_moe_shortcut", False))
         prepared = prepare_ml5_weights(
             self,

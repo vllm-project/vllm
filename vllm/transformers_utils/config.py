@@ -631,7 +631,7 @@ class MistralConfigParser(ConfigParserBase):
                         f"{config_dict['dtype']} dtype."
                     )
 
-        # MISTRAL: trust the stored tensors over a params.json `quantization`
+        # Trust the stored tensors over a params.json `quantization`
         # block that a BF16-trunk, packed-MXFP4 checkpoint may carry.
         if (config_dict.get("converted") or {}).get("PackMxfp4RoutedExperts"):
             if param_mt is None:

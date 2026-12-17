@@ -357,7 +357,7 @@ class LLBf16SplitK:
             consumer_group=consumer_group,
         )
 
-        # Per-CTA split-K epilogue partial buffer (vllm-project/vllm#56165).
+        # Per-CTA split-K epilogue partial buffer.
         num_elems: cutlass.Constexpr = self.num_epilogue_elems
         elems_per_thread: cutlass.Constexpr = self.epilogue_elems_per_thread
         partials = cute.make_tensor(
@@ -533,7 +533,7 @@ class LLBf16SplitK:
             )
             tCsC_partial = thr_mma.partition_C(smem_warp)
             cute.autovec_copy(tCrC, tCsC_partial)
-            # Named barriers for the 128 MMA threads only (vllm#56165):
+            # Named barriers for the 128 MMA threads only:
             # DMA warps drain the copy pipeline independently of MMA reduction.
             cute.arch.barrier(barrier_id=1, number_of_threads=self.num_mma_threads)
 
@@ -565,7 +565,7 @@ class LLBf16SplitK:
                     remote = set_block_rank(my_slot, cutlass.Int32(peer))
                     st_shared_remote_f32(remote, my_val)
 
-        # Cluster barrier for all threads before rank-0 stores (vllm#56165):
+        # Cluster barrier for all threads before rank-0 stores:
         # all producer and consumer warps participate so no CTA exits while a
         # peer still writes its partials into that CTA's distributed shared memory.
         cute.arch.cluster_arrive()

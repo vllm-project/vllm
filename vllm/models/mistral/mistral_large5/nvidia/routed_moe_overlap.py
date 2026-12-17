@@ -194,7 +194,7 @@ def _graph_capture_stream(device: int, highest_priority: bool) -> torch.cuda.Str
     """The main stream that CUDA graphs are captured on, at the highest or the
     lowest priority."""
     # A staticmethod, stubbed as a method.
-    lowest, highest = torch.cuda.Stream.priority_range()  # type: ignore[call-arg]  # ty: ignore[missing-argument]
+    lowest, highest = torch.cuda.Stream.priority_range()  # type: ignore[call-arg]
     return torch.cuda.Stream(device, priority=highest if highest_priority else lowest)
 
 
@@ -224,7 +224,7 @@ def _green_side_stream(device: int, sm_count: int) -> torch.cuda.ExternalStream:
         desc, cu_device, cuda_driver.CUgreenCtxCreate_flags.CU_GREEN_CTX_DEFAULT_STREAM
     )
     _check_cuda(error)
-    highest = torch.cuda.Stream.priority_range()[1]  # type: ignore[call-arg]  # ty: ignore[missing-argument]
+    highest = torch.cuda.Stream.priority_range()[1]  # type: ignore[call-arg]
     # The context and the stream live as long as the process: cuda.bindings
     # handles have no destructor.
     error, stream = cuda_driver.cuGreenCtxStreamCreate(
