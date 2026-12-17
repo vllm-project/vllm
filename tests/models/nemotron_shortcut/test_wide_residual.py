@@ -40,6 +40,7 @@ def test_write_uses_the_per_forward_factors(learned_retention):
     assert torch.equal(conn.write(streams, update), expected.flatten(-2))
 
 
+@torch.inference_mode()
 def test_read_uses_the_per_forward_factors():
     read = _loaded(NemotronShortcutWideResidualRead(make_config()))
     streams = torch.randn(5, read.num_streams * 16)
