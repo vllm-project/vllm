@@ -65,7 +65,9 @@ ACT = [
     MoEActivation.SWIGLUOAI,
     MoEActivation.GELU,
     MoEActivation.GELU_TANH,
+    MoEActivation.RELU2_NO_MUL,
 ]
+GATED_ACT = [act for act in ACT if act.is_gated]
 USE_BIAS = [False, True]
 ISA = ["vec"]
 if current_platform.get_cpu_architecture() == CpuArchEnum.ARM:
@@ -87,6 +89,8 @@ def _ref_moe_activation(
         up = input[..., 1::2].clamp(min=-7.0, max=7.0)
         glu = gate * torch.sigmoid(gate * 1.702)
         return (up + 1) * glu
+    if activation == MoEActivation.RELU2_NO_MUL:
+        return torch.relu(input).square()
 
     d = input.shape[-1] // 2
     gate, up = input[..., :d], input[..., d:]
@@ -268,7 +272,7 @@ def test_cpu_fused_moe(
     set_random_seed(0)
 
     topk_num = max(expert_num // 2, 1)
-    up_dim = 2 * intermediate_size
+    up_dim = 2 * intermediate_size if act.is_gated else intermediate_size
 
     input = torch.randn((batch_size, hidden_size), dtype=dtype) / (
         0.5 * hidden_size**0.5
@@ -343,7 +347,7 @@ def test_cpu_fused_moe(
         else [torch.float32, torch.bfloat16]
     ),
 )
-@pytest.mark.parametrize("act", ACT)
+@pytest.mark.parametrize("act", GATED_ACT)
 @pytest.mark.parametrize(
     "isa",
     ["neon"] if current_platform.get_cpu_architecture() == CpuArchEnum.ARM else ["vsx"],
@@ -487,6 +491,7 @@ def _make_moe_config(
         (128, 176, MoEActivation.SILU, True),
         # SwiGLUOAI's interleaved gate/up layout cannot be padded.
         (128, 176, MoEActivation.SWIGLUOAI, False),
+        (128, 176, MoEActivation.RELU2_NO_MUL, True),
     ],
 )
 def test_cpu_vec_fused_moe_shape_support(
@@ -652,7 +657,12 @@ def test_cpu_mxfp4_decode(scale_dtype, exponent):
 @pytest.mark.parametrize("isa", ISA)
 @pytest.mark.parametrize(
     "act",
-    [MoEActivation.SILU, MoEActivation.GELU, MoEActivation.GELU_TANH],
+    [
+        MoEActivation.SILU,
+        MoEActivation.GELU,
+        MoEActivation.GELU_TANH,
+        MoEActivation.RELU2_NO_MUL,
+    ],
 )
 def test_cpu_fused_moe_unaligned_intermediate_size(
     default_vllm_config,
@@ -669,7 +679,7 @@ def test_cpu_fused_moe_unaligned_intermediate_size(
     batch_size = 64
     intermediate_size = UNALIGNED_INTERMEDIATE_DIM
     topk_num = max(expert_num // 2, 1)
-    up_dim = 2 * intermediate_size
+    up_dim = 2 * intermediate_size if act.is_gated else intermediate_size
 
     input = torch.randn((batch_size, hidden_size), dtype=dtype) / (
         0.5 * hidden_size**0.5
