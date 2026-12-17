@@ -1078,7 +1078,7 @@ class Base(
         pattern_to_converter = {p: c for c in converters for p in c.source_patterns}
         if converters and self.quant_config is not None:
             # Before splitting, so that GPTQ's `g_idx` is dropped and CSF scales are
-            # decoded. The loader applies it again, which leaves them as they are.
+            # decoded
             weights = self.quant_config.get_checkpoint_weight_mapper().apply(weights)
 
         def loaded_by(name: str) -> tuple[nn.Module, ShardIds | None] | None:

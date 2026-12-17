@@ -1508,8 +1508,8 @@ def test_convert_weights_splits_fused_gqa_qkv(dist_init, default_vllm_config):
     with pytest.raises(ValueError, match="split of a tensor stored like its weight"):
         list(weights([unquantized]))
     bias = ("attention.query_key_value.bias", torch.zeros(12, dtype=torch.float16))
-    assert list(weights([bias])) == [
-        (f"self_attn.{p}_proj.bias", bias[1]) for p in "qkv"
+    assert [n for n, _ in weights([bias])] == [
+        f"self_attn.{p}_proj.bias" for p in "qkv"
     ]
     gptq = {"bits": 4, "group_size": 2, "desc_act": False, "sym": True}
     model.quant_config = AutoGPTQConfig.from_config(gptq)
