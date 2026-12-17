@@ -157,14 +157,6 @@
         "lineCount": 1
       }
     ],
-    "tests/distributed/sharded_rdt_utils.py": [
-      {
-        "rule": "incompatible-method-override",
-        "startColumn": 8,
-        "endColumn": 37,
-        "lineCount": 1
-      }
-    ],
     "tests/distributed/test_eplb_algo.py": [
       {
         "rule": "missing-attribute",
@@ -2338,12 +2330,6 @@
       }
     ],
     "tests/v1/kv_connector/unit/test_mooncake_store_scheduler.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 19,
-        "lineCount": 1
-      },
       {
         "rule": "incompatible-mutable-override",
         "startColumn": 4,
@@ -13142,26 +13128,6 @@
         "rule": "invalid-assignment",
         "startColumn": 23,
         "endColumn": 27,
-        "lineCount": 1
-      }
-    ],
-    "vllm/v1/kv_offload/cpu/shared_offload_region.py": [
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 15,
-        "endColumn": 34,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 20,
-        "endColumn": 35,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 37,
-        "endColumn": 56,
         "lineCount": 1
       }
     ],
