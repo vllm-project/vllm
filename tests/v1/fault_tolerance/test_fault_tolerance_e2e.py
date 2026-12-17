@@ -42,8 +42,10 @@ NUM_REDUNDANT_EXPERTS = 64
 SCALE_DOWN_DEADLINE_S = 20
 
 
-# Patches ``gpu.dp_utils.sync_cudagraph_and_dp_padding`` to raise on ``rank``
-# once armed (via /collective_rpc). Gated on VLLM_FT_TEST_INJECT_FAULT.
+# Patches ``gpu.dp_utils.sync_cudagraph_and_dp_padding`` (or, with
+# ``target=async_eplb``, the async EPLB worker between two layer transfers) to
+# raise on ``rank`` once armed (via /collective_rpc). Gated on
+# VLLM_FT_TEST_INJECT_FAULT.
 _FAULT_INJECT_SITECUSTOMIZE = """\
 import builtins
 import os
@@ -53,11 +55,13 @@ _SPEC = os.environ.get("VLLM_FT_TEST_INJECT_FAULT")
 _MODULE = "vllm.v1.worker.gpu.dp_utils"
 _ATTR = "sync_cudagraph_and_dp_padding"
 _WORKER_MODULE = "vllm.v1.worker.gpu_worker"
+_EPLB_MODULE = "vllm.distributed.eplb.async_worker"
 
 if _SPEC:
     _f = dict(kv.split("=", 1) for kv in _SPEC.split(","))
     _RANK = int(_f["rank"])
     _ARMED = [False]
+    _TARGET = _f.get("target", "dp_sync")
 
     def _arm():
         _ARMED[0] = True
@@ -71,7 +75,7 @@ if _SPEC:
             bound = _sig.bind(*args, **kwargs)
             bound.apply_defaults()
             dp_rank = bound.arguments.get("dp_rank")
-            if dp_rank == _RANK:
+            if _TARGET == "dp_sync" and dp_rank == _RANK:
                 # One-shot: disarm before raising so post-retry steps pass.
                 if not _ARMED[0]:
                     return result
@@ -80,6 +84,26 @@ if _SPEC:
             return result
 
         setattr(m, _ATTR, _wrapped)
+
+    def _patch_eplb(m):
+        # The worker waits on this event until the main thread has applied a
+        # layer. Raising here fails the worker within one layer of arming; a
+        # cycle start can be a whole rebalance away.
+        class _FaultingEvent(m.CpuGpuEvent):
+            def wait(self, *args, **kwargs):
+                applied = super().wait(*args, **kwargs)
+                rank = m.get_eplb_group().device_group.rank()
+                if (
+                    applied
+                    and _TARGET == "async_eplb"
+                    and rank == _RANK
+                    and _ARMED[0]
+                ):
+                    _ARMED[0] = False
+                    raise RuntimeError("FT test fault injection (rank=%d)" % _RANK)
+                return applied
+
+        m.CpuGpuEvent = _FaultingEvent
 
     _real_import = builtins.__import__
 
@@ -95,6 +119,14 @@ if _SPEC:
         ):
             m._ft_patched = True
             _patch(m)
+        e = sys.modules.get(_EPLB_MODULE)
+        if (
+            e is not None
+            and hasattr(e, "CpuGpuEvent")
+            and not getattr(e, "_ft_patched", False)
+        ):
+            e._ft_patched = True
+            _patch_eplb(e)
         # Expose arming to /collective_rpc via a Worker method.
         w = sys.modules.get(_WORKER_MODULE)
         if (
@@ -110,7 +142,9 @@ if _SPEC:
 """
 
 
-def _install_fault_injection(monkeypatch, tmp_path, rank: int) -> None:
+def _install_fault_injection(
+    monkeypatch, tmp_path, rank: int, target: str = "dp_sync"
+) -> None:
     """Install a sitecustomize that raises on `rank` once armed.
 
     Disarmed until the test calls /collective_rpc (needs VLLM_SERVER_DEV_MODE,
@@ -124,7 +158,7 @@ def _install_fault_injection(monkeypatch, tmp_path, rank: int) -> None:
         "PYTHONPATH",
         str(site_dir) + (os.pathsep + existing if existing else ""),
     )
-    monkeypatch.setenv("VLLM_FT_TEST_INJECT_FAULT", f"rank={rank}")
+    monkeypatch.setenv("VLLM_FT_TEST_INJECT_FAULT", f"rank={rank},target={target}")
     monkeypatch.setenv("VLLM_SERVER_DEV_MODE", "1")
 
 
@@ -450,7 +484,8 @@ def test_pause_retry_recovers_healthy_engines(policy):
 
 @pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
 @multi_gpu_test(num_gpus=2)
-def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path):
+@pytest.mark.parametrize("target", ["dp_sync", "async_eplb"])
+def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
     """Resume a faulted stream and preserve accuracy after retry recovery.
 
     The fault is patched into `sync_cudagraph_and_dp_padding` on rank 1 via
@@ -462,16 +497,33 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path):
     accuracy eval; accuracy is compared before and after recovery, mirroring
     test_elastic_ep.py.
     EOS is ignored so the stream must reach its fixed token count.
+
+    With `target="async_eplb"` the fault is raised in rank 1's async EPLB
+    worker between two layer transfers instead, so rank 0's worker blocks in
+    the next layer's collective until it times out. Whether that error lands
+    before or after retry, it must not fault the recovered engine.
     """
-    _install_fault_injection(monkeypatch, tmp_path, rank=1)
+    _install_fault_injection(monkeypatch, tmp_path, rank=1, target=target)
     dp_size = 2
     faulted_rank = 1
-    max_tokens = 100
-    recompute_args = [
+    # The async EPLB fault lands up to a few layer transfers after arming, so
+    # that stream must run for longer.
+    max_tokens = 300 if target == "async_eplb" else 100
+    server_args = [
         "--fault-tolerance-config",
         '{"request_failure_policy": "recompute"}',
     ]
-    with _ft_manager(recompute_args, dp_size=dp_size) as servers:
+    if target == "async_eplb":
+        server_args += [
+            "--enable-eplb",
+            "--eplb-config.use_async",
+            "true",
+            "--eplb-config.step_interval",
+            "16",
+            "--eplb-config.window_size",
+            "16",
+        ]
+    with _ft_manager(server_args, dp_size=dp_size) as servers:
         assert len(servers) == dp_size
         servers_by_rank = _servers_by_rank(servers, dp_size)
 
@@ -528,7 +580,12 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path):
         _assert_serving_and_healthy(list(servers_by_rank.values()))
 
         # The stalled stream must complete without lost or duplicated tokens.
-        consumer.join(timeout=120)
+        # Async EPLB can commit a layer on every step, which slows the stream,
+        # so wait for as long as tokens keep arriving.
+        received = -1
+        while consumer.is_alive() and len(chunks) > received:
+            received = len(chunks)
+            consumer.join(timeout=120)
         assert not consumer.is_alive(), "stream did not complete after recovery"
         assert stream_error is None, stream_error
         content = [c for c in chunks if c.choices and c.choices[0].text]
