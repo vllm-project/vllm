@@ -38,6 +38,46 @@ def opcheck_int8_quant_dynamic(output, input, symmetric=True):
         opcheck(torch.ops._C.dynamic_scaled_int8_quant, (output, input, scale, azp))
 
 
+@pytest.mark.parametrize("shape", [(0, 16), (2, 0)])
+def test_static_scaled_int8_quant_empty_input(shape: tuple[int, int]) -> None:
+    x = torch.empty(shape, device="cuda", dtype=torch.float16)
+    rows, cols = shape
+    out_storage = torch.ones(
+        (max(rows, 1), max(cols, 1)), device=x.device, dtype=torch.int8
+    )
+    out = out_storage[:rows, :cols]
+    scale = torch.ones(1, device=x.device, dtype=torch.float32)
+    torch.ops._C.static_scaled_int8_quant(out, x, scale, None)
+    assert torch.all(out_storage == 1)
+    assert scale.item() == 1.0
+
+
+@pytest.mark.parametrize("symmetric", [False, True])
+def test_dynamic_scaled_int8_quant_zero_tokens(symmetric: bool) -> None:
+    x = torch.empty((0, 16), device="cuda", dtype=torch.float16)
+    out, scales, azp = scaled_int8_quant(x, symmetric=symmetric)
+    assert out.shape == x.shape
+    assert out.dtype == torch.int8
+    assert scales.shape == (0, 1)
+    if symmetric:
+        assert azp is None
+    else:
+        assert azp is not None
+        assert azp.shape == scales.shape
+        assert azp.dtype == torch.int32
+
+
+def test_dynamic_scaled_int8_quant_rejects_zero_width() -> None:
+    x = torch.empty((2, 0), device="cuda", dtype=torch.float16)
+    out = torch.empty_like(x, dtype=torch.int8)
+    scales = torch.empty((2, 1), device=x.device, dtype=torch.float32)
+
+    with pytest.raises(RuntimeError, match="last dimension of input must be positive"):
+        torch.ops._C.dynamic_scaled_int8_quant(out, x, scales, None)
+    with pytest.raises(RuntimeError, match="last dimension of input must be positive"):
+        scaled_int8_quant(x)
+
+
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("dtype", DTYPES)

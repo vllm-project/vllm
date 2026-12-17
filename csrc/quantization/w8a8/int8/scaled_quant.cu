@@ -272,6 +272,9 @@ void static_scaled_int8_quant(
   STD_TORCH_CHECK(scale.numel() == 1);
   STD_TORCH_CHECK(!azp || azp->numel() == 1);
 
+  if (input.numel() == 0) {
+    return;
+  }
   int const hidden_size = input.size(-1);
   int const num_tokens = input.numel() / hidden_size;
   dim3 const grid(num_tokens);
@@ -308,7 +311,12 @@ void dynamic_scaled_int8_quant(
   STD_TORCH_CHECK(!azp || azp->is_contiguous());
 
   int const hidden_size = input.size(-1);
-  int const num_tokens = input.numel() / hidden_size;
+  STD_TORCH_CHECK(hidden_size > 0, "last dimension of input must be positive");
+  const int64_t numel = input.numel();
+  if (numel == 0) {
+    return;
+  }
+  int const num_tokens = numel / hidden_size;
   dim3 const grid(num_tokens);
   dim3 const block(std::min(hidden_size, 256));
   const torch::stable::accelerator::DeviceGuard device_guard(

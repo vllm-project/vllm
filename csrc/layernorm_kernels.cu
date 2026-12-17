@@ -242,6 +242,9 @@ void rms_norm(torch::stable::Tensor& out,    // [..., hidden_size]
   }
 
   int hidden_size = input.size(-1);
+  if (hidden_size == 0) {
+    return;
+  }
 
   int num_tokens = input.numel() / hidden_size;
   int num_dims = input.dim();
@@ -323,6 +326,9 @@ void fused_add_rms_norm(torch::stable::Tensor& input,     // [..., hidden_size]
     STD_TORCH_CHECK(weight->is_contiguous());
   }
   int hidden_size = input.size(-1);
+  if (hidden_size == 0) {
+    return;
+  }
   int64_t input_stride = input.stride(-2);
   int64_t residual_stride = residual.stride(-2);
   int num_tokens = input.numel() / hidden_size;
