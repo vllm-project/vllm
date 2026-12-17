@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from functools import partial
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -12,14 +14,22 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
-from vllm.model_executor.layers.activation import ReLUSquaredActivation, SiluAndMul
+from vllm.model_executor.layers.activation import (
+    GELU,
+    GeluAndMul,
+    ReLUSquaredActivation,
+    SiluAndMul,
+)
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    GroupShape,
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
@@ -88,6 +98,40 @@ def test_silu_and_mul(
     opcheck(torch.ops._C.silu_and_mul_quant, (ops_out, x, scale))
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
+@pytest.mark.parametrize("num_tokens", [1, 7, 256, 1000])
+@pytest.mark.parametrize("d", [1023, 1024, 10240])
+@torch.inference_mode()
+def test_gelu_tanh_mul_fp8_per_token_quant(
+    default_vllm_config, num_tokens: int, d: int
+):
+    set_random_seed(0)
+    x = (torch.randn(num_tokens, 2 * d, device="cuda") * 3).to(torch.bfloat16)
+    ref = GeluAndMul(approximate="tanh").forward_cuda(x)
+    q_ref, scale_ref = QuantFP8(
+        static=False, group_shape=GroupShape.PER_TOKEN
+    ).forward_cuda(ref)
+
+    q, scale = torch.ops.vllm.gelu_tanh_mul_fp8_per_token_quant(x)
+
+    assert q.dtype == current_platform.fp8_dtype()
+    assert q.shape == (num_tokens, d) and scale.shape == (num_tokens, 1)
+    torch.testing.assert_close(scale, scale_ref, rtol=2e-7, atol=0)
+
+    q_bits = q.view(torch.uint8)
+    ref_bits = q_ref.view(torch.uint8)
+    byte_agreement = (q_bits == ref_bits).float().mean()
+    assert byte_agreement >= 0.995
+
+    # Reciprocal rounding can change one FP8 code; compare in signed code order.
+    q_codes = q_bits.to(torch.int16)
+    ref_codes = ref_bits.to(torch.int16)
+    q_ordered = torch.where(q_codes >= 128, -(q_codes & 127), q_codes)
+    ref_ordered = torch.where(ref_codes >= 128, -(ref_codes & 127), ref_codes)
+    torch.testing.assert_close(q_ordered, ref_ordered, rtol=0, atol=1)
+    opcheck(torch.ops.vllm.gelu_tanh_mul_fp8_per_token_quant, (x,), cond=d == 1024)
+
+
 # ---------------------------------------------------------------------------
 # Tests for maybe_fused_act_quant interface
 # ---------------------------------------------------------------------------
@@ -108,6 +152,12 @@ class MockLinearFp8Dynamic128(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self._input_quant_key = kFp8Dynamic128Sym
+
+
+class MockLinearFp8DynamicToken(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self._input_quant_key = kFp8DynamicTokenSym
 
 
 class MockLinearNoQuant(torch.nn.Module):
@@ -134,25 +184,64 @@ def native_vllm_config():
         yield config
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
+@pytest.mark.parametrize(
+    "custom_ops, fused", [(["all"], True), (["none"], False)], ids=["cuda", "native"]
+)
+def test_gelu_tanh_fp8_respects_selected_activation(custom_ops, fused):
+    config = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE, custom_ops=custom_ops
+        )
+    )
+    with set_current_vllm_config(config):
+        act = GeluAndMul(approximate="tanh")
+        x = torch.randn((7, 64), dtype=torch.bfloat16, device="cuda")
+        expected = act(x)
+        actual = maybe_fused_act_quant(act, x, MockLinearFp8DynamicToken())
+
+    if fused:
+        assert isinstance(actual, QuantizedActivation)
+        assert actual.data.dtype == current_platform.fp8_dtype()
+        assert actual.quant_key == kFp8DynamicTokenSym
+    else:
+        assert isinstance(actual, torch.Tensor)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(
-    not (
-        current_platform.is_cuda() and current_platform.is_device_capability_family(100)
-    ),
-    reason="ReLU2 NVFP4 fusion is validated on SM10x",
+    not (current_platform.is_cuda() and current_platform.has_device_capability(100)),
+    reason="Act + NVFP4 fusion requires SM100+",
+)
+@pytest.mark.parametrize(
+    "make_act, dtype",
+    [
+        pytest.param(
+            partial(ReLUSquaredActivation, compile_native=False),
+            torch.bfloat16,
+            id="relu2-bf16",
+        ),
+        pytest.param(GELU, torch.float16, id="gelu-fp16"),
+        pytest.param(GELU, torch.bfloat16, id="gelu-bf16"),
+    ],
 )
 @pytest.mark.parametrize("shape", [(1, 16), (17, 80), (129, 1344), (256, 5376)])
 @pytest.mark.parametrize("scale_value", [0.0009765625, 17.125])
 @torch.inference_mode()
-def test_relu2_nvfp4_matches_unfused(native_vllm_config, shape, scale_value):
-    """Match unfused ReLU2 + NVFP4 bitwise and zero every padded scale."""
+def test_act_nvfp4_matches_unfused(
+    native_vllm_config, make_act, dtype, shape, scale_value
+):
+    """Match unfused act + NVFP4 bitwise and zero every padded scale."""
     from tests.kernels.quantization.test_nvfp4_quant import recover_swizzled_scales
 
-    x = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    x = torch.randn(shape, dtype=dtype, device="cuda")
+    # All-negative rows: GELU is negative there, so block scales must use |x|.
+    x[::2] = -x[::2].abs()
     scale = torch.tensor(scale_value, dtype=torch.float32, device=x.device)
     linear = MockLinearNvfp4(scale)
-    act = ReLUSquaredActivation(compile_native=False)
-    compiled_relu = torch.compile(act.forward_native, fullgraph=True)
-    expected = ops.scaled_fp4_quant(compiled_relu(x), scale)
+    act = make_act()
+    compiled_act = torch.compile(act.forward_native, fullgraph=True)
+    expected = ops.scaled_fp4_quant(compiled_act(x), scale)
     before = x.clone()
     actual = maybe_fused_act_quant(act, x, linear)
     assert isinstance(actual, QuantizedActivation)
@@ -169,10 +258,8 @@ def test_relu2_nvfp4_matches_unfused(native_vllm_config, shape, scale_value):
 
 
 @pytest.mark.skipif(
-    not (
-        current_platform.is_cuda() and current_platform.is_device_capability_family(100)
-    ),
-    reason="ReLU2 NVFP4 fusion is validated on SM10x",
+    not (current_platform.is_cuda() and current_platform.has_device_capability(100)),
+    reason="Act + NVFP4 fusion requires SM100+",
 )
 @pytest.mark.parametrize("width", [0, 15, 17, 33])
 @torch.inference_mode()
@@ -192,10 +279,8 @@ class MockLinearRequiresUnquantized(MockLinearFp8Static):
 
 
 @pytest.mark.skipif(
-    not (
-        current_platform.is_cuda() and current_platform.is_device_capability_family(100)
-    ),
-    reason="ReLU2 NVFP4 fusion is validated on SM10x",
+    not (current_platform.is_cuda() and current_platform.has_device_capability(100)),
+    reason="Act + NVFP4 fusion requires SM100+",
 )
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), 3.0e20, 100.0])
 @pytest.mark.parametrize("scale_value", [2.0**-30, 1.0, 64.0, 1.0e20])
@@ -215,10 +300,8 @@ def test_relu2_nvfp4_nonfinite_and_saturation(native_vllm_config, value, scale_v
 
 
 @pytest.mark.skipif(
-    not (
-        current_platform.is_cuda() and current_platform.is_device_capability_family(100)
-    ),
-    reason="ReLU2 NVFP4 fusion is validated on SM10x",
+    not (current_platform.is_cuda() and current_platform.has_device_capability(100)),
+    reason="Act + NVFP4 fusion requires SM100+",
 )
 @pytest.mark.parametrize("mode", ["native", "compiled_native", "cuda"])
 @torch.inference_mode()
@@ -386,10 +469,8 @@ def test_maybe_fused_act_quant_preserves_required_unquantized_input(
 
 
 @pytest.mark.skipif(
-    not (
-        current_platform.is_cuda() and current_platform.is_device_capability_family(100)
-    ),
-    reason="ReLU2 NVFP4 fusion is validated on SM10x",
+    not (current_platform.is_cuda() and current_platform.has_device_capability(100)),
+    reason="Act + NVFP4 fusion requires SM100+",
 )
 @pytest.mark.parametrize("width", [16, 5376])
 def test_relu2_nvfp4_oversized_dispatch_falls_back(
@@ -398,12 +479,10 @@ def test_relu2_nvfp4_oversized_dispatch_falls_back(
     """Reject unsafe index products with fake inputs, without huge allocations."""
     from torch._subclasses.fake_tensor import FakeTensorMode
 
+    from vllm.model_executor.layers.fusion.act_nvfp4_quant import _act_nvfp4_max_rows
     from vllm.model_executor.layers.fusion.fused_act_quant import (
         _FUSED_ACT_QUANT,
         _relu_squared_nvfp4_quant_supported,
-    )
-    from vllm.model_executor.layers.fusion.relu2_nvfp4_quant import (
-        _relu_squared_nvfp4_max_rows,
     )
 
     def fail_fused(*args, **kwargs):
@@ -415,7 +494,7 @@ def test_relu2_nvfp4_oversized_dispatch_falls_back(
     act = ReLUSquaredActivation(compile_native=False)
     with FakeTensorMode():
         x = torch.empty(
-            (_relu_squared_nvfp4_max_rows(width) + 1, width),
+            (_act_nvfp4_max_rows(width) + 1, width),
             dtype=torch.bfloat16,
             device="cuda",
         )
@@ -429,10 +508,8 @@ def test_relu2_nvfp4_oversized_dispatch_falls_back(
 
 
 @pytest.mark.skipif(
-    not (
-        current_platform.is_cuda() and current_platform.is_device_capability_family(100)
-    ),
-    reason="ReLU2 NVFP4 fusion is validated on SM10x",
+    not (current_platform.is_cuda() and current_platform.has_device_capability(100)),
+    reason="Act + NVFP4 fusion requires SM100+",
 )
 @pytest.mark.parametrize("width", [16, 48, 80, 1344, 5376])
 @torch.inference_mode()
@@ -462,4 +539,4 @@ def test_relu2_nvfp4_single_specialization_per_width(
         assert torch.equal(
             actual.scale.view(torch.uint8), expected[1].view(torch.uint8)
         )
-    opcheck(torch.ops.vllm.relu_squared_nvfp4_quant, (x, linear.input_global_scale_inv))
+    opcheck(torch.ops.vllm.act_nvfp4_quant, (x, linear.input_global_scale_inv, "relu2"))

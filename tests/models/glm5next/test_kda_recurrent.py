@@ -489,6 +489,9 @@ def test_aiter_decode_route_follows_replayed_step(
         ("flashkda", 16),
         ("flashkda", 144),
         ("flashkda", 256),
+        # FlashInfer CuTe DSL KDA checkpoints on 32-token boundaries.
+        ("flashinfer", 32),
+        ("flashinfer", 256),
         # The Triton path checkpoints on its 64-token chunk boundaries.
         ("triton", 64),
         ("triton", 256),
@@ -503,6 +506,7 @@ def test_prefill_checkpoint_resumes_suffix(
     """Restoring both cached states must reproduce an uninterrupted prefill."""
     from types import SimpleNamespace
 
+    from vllm.model_executor.layers.mamba import kda_checkpoint
     from vllm.model_executor.layers.mamba.checkpoint import (
         MambaPrefillCheckpointMetadata,
     )
@@ -510,7 +514,10 @@ def test_prefill_checkpoint_resumes_suffix(
         FlashKDAPrefillCheckpointExporter,
     )
     from vllm.models.glm5next.common import kda
-    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+    from vllm.v1.attention.backends.gdn_attn import (
+        GDNAttentionMetadata,
+        build_flashinfer_kda_checkpoint_plan,
+    )
     from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
     from vllm.v1.worker.workspace import WorkspaceManager
 
@@ -518,6 +525,10 @@ def test_prefill_checkpoint_resumes_suffix(
         if kda._resolve_kda_prefill_backend("auto", D, torch.bfloat16, -5) != backend:
             pytest.skip("requires FlashKDA")
         import vllm._flashkda_C  # noqa: F401
+    elif backend == "flashinfer" and not kda._is_flashinfer_kda_prefill_supported(
+        D, torch.bfloat16, torch.float32, -5.0
+    ):
+        pytest.skip("requires FlashInfer KDA prefill")
 
     torch.manual_seed(42)
     device = torch.device("cuda")
@@ -533,6 +544,8 @@ def test_prefill_checkpoint_resumes_suffix(
     layer.kda_safe_gate = True
     layer.kda_lower_bound = -5.0
     layer.kda_prefill_backend = backend
+    layer.kda_decode_backend = "triton"
+    layer.kda_prefill_conv = "causal_conv1d"
     layer._conv_state_dim_first = dim_first
     layer.conv1d = SimpleNamespace(
         weight=torch.randn(width, 1, 4, device=device) * 0.1, bias=None
@@ -550,11 +563,14 @@ def test_prefill_checkpoint_resumes_suffix(
             ),
             ((1, 2 * length, heads, D), torch.bfloat16),
         )
+    elif backend == "flashinfer":
+        layer._flashinfer_checkpoint_spec = (state_shape, torch.float32)
     else:
         layer._triton_checkpoint_spec = (state_shape, torch.float32)
     layer._checkpoint_exporter = FlashKDAPrefillCheckpointExporter(state_len=3)
     workspace = WorkspaceManager(device)
     monkeypatch.setattr(kda, "current_workspace_manager", lambda: workspace)
+    monkeypatch.setattr(kda_checkpoint, "current_workspace_manager", lambda: workspace)
     conv_shape = (width, state_len) if dim_first else (state_len, width)
     num_slots = 5 + (num_spec + 1 if num_spec else 0)
     conv_storage = torch.zeros(
@@ -593,6 +609,11 @@ def test_prefill_checkpoint_resumes_suffix(
                 slots, dtype=torch.int32, device=device
             ),
             checkpoint=checkpoint,
+            flashinfer_checkpoint_plan=(
+                build_flashinfer_kda_checkpoint_plan(checkpoint, device)
+                if backend == "flashinfer" and checkpoint is not None
+                else None
+            ),
             nums_dict=nums,
             batch_ptr=batch_ptr,
             token_chunk_offset_ptr=chunk_offsets,
@@ -629,12 +650,14 @@ def test_prefill_checkpoint_resumes_suffix(
         out = torch.empty(
             1, qkv.shape[0], heads, D, device=device, dtype=torch.bfloat16
         )
-        layer._forward(qkv, g, b, out)
+        layer._forward(qkv, g, b, out, g[0])
         return out[:, spec_tokens:]
 
     checkpoint = MambaPrefillCheckpointMetadata(
         torch.tensor([offset, 0], dtype=torch.int32, device=device),
         torch.tensor([3, 0], dtype=torch.int32, device=device),
+        offsets=[offset, 0],
+        query_lens=[length, length],
     )
     expected = run(raw_qkv, gate, beta, [1, 2], [False, False], checkpoint)
     expected_state = recurrent[1].clone()
