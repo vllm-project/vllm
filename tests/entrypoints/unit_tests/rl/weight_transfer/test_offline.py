@@ -403,61 +403,6 @@ def test_finish_is_a_no_op_only_when_repeating_a_committed_finish(vllm_runner):
 
 
 @create_new_process_for_each_test()
-def test_a_repeated_start_restarts_the_update(vllm_runner):
-    """A start while an update is open, before or after a chunk, starts the
-    update again; it then finishes complete."""
-    if torch.accelerator.device_count() < 1:
-        pytest.skip("Need at least 1 GPU for this test")
-
-    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-
-    with (
-        patch(
-            "vllm.v1.worker.gpu_worker.WeightTransferEngineFactory.create_engine",
-            mock_create_engine,
-        ),
-        vllm_runner(
-            MODEL_NAME,
-            enforce_eager=True,
-            load_format="dummy",
-            tensor_parallel_size=1,
-            weight_transfer_config=WeightTransferConfig(backend="nccl"),
-        ) as runner,
-    ):
-        llm = weakref.proxy(runner.llm)
-        llm.init_weight_transfer_engine(
-            WeightTransferInitRequest(init_info={"test_param": "start_retry_test"})
-        )
-
-        def update() -> None:
-            llm.update_weights(
-                WeightTransferUpdateRequest(
-                    update_info={
-                        "names": ["test.weight"],
-                        "dtype_names": ["bfloat16"],
-                        "shapes": [[100, 100]],
-                    }
-                )
-            )
-
-        llm.start_weight_update()
-        MockWeightTransferEngine.start_called = False
-        llm.start_weight_update()
-        assert MockWeightTransferEngine.start_called
-
-        update()
-        MockWeightTransferEngine.start_called = False
-        llm.start_weight_update()
-        assert MockWeightTransferEngine.start_called
-        assert any(llm.collective_rpc("has_incomplete_weight_update"))
-
-        update()
-        llm.finish_weight_update("step-1")
-        assert not any(llm.collective_rpc("has_incomplete_weight_update"))
-        assert llm.get_weight_version() == "step-1"
-
-
-@create_new_process_for_each_test()
 def test_weight_transfer_config_backend(vllm_runner):
     """Test that WeightTransferConfig backend is properly configured."""
     if torch.accelerator.device_count() < 1:

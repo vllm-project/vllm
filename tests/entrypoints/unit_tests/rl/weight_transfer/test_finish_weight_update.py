@@ -21,14 +21,17 @@ def test_engine_core_commits_the_version_only_when_asked(monkeypatch):
     monkeypatch.setattr(engine, "collective_rpc", collective_rpc)
 
     engine.finish_weight_update("step-1")
+
+    # a retry before the commit (lost reply, or a commit that failed on
+    # another engine) reaches no worker and publishes nothing
+    worker_calls.clear()
+    engine.finish_weight_update("step-1")
+    assert worker_calls == ["has_incomplete_weight_update"]
     assert engine.get_weight_version() == "default"
     engine.commit_weight_version("step-1")
     assert engine.get_weight_version() == "step-1"
 
-    # a retry reaches no worker; after a manual version change it does
-    worker_calls.clear()
-    engine.finish_weight_update("step-1")
-    assert worker_calls == ["has_incomplete_weight_update"]
+    # a manual version change does not enable the no-op
     engine.set_weight_version("step-1")
     engine.finish_weight_update("step-1")
     assert worker_calls[-1] == "finish_weight_update"
