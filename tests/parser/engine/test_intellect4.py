@@ -424,6 +424,33 @@ class TestStream:
         result, _ = stream(make_parser(tokenizer), ids(*COMPLETION), request)
         assert result == expected
 
+    def test_tool_call_with_text_held_back(self, tokenizer):
+        # With stop strings the text lags the token IDs; here by 2
+        # characters, 3 tokens per delta. One delta holds `</｜content｜>`,
+        # `</｜arg｜>`, `</｜content｜>` and only part of the last tag's text.
+        token_ids = ids(*tool_call("get_weather", city="Lisbon, Portugal"), RETURN)
+        request = make_request(stop=["END"])
+        parser = make_parser(tokenizer)
+        calls: dict[int, tuple[str, str]] = {}
+        emitted = 0
+        for start in range(0, len(token_ids), 3):
+            chunk = token_ids[start : start + 3]
+            finished = start + 3 >= len(token_ids)
+            text = text_of(parser, token_ids[: start + 3], stop_text=False)
+            end = len(text) if finished else max(emitted, len(text) - 2)
+            delta = parser.parse_delta(
+                text[emitted:end], chunk, request, finished=finished
+            )
+            emitted = end
+            for call in delta.tool_calls if delta else []:
+                name, arguments = calls.get(call.index, ("", ""))
+                calls[call.index] = (
+                    name + (call.function.name or ""),
+                    arguments + (call.function.arguments or ""),
+                )
+        parsed = [(name, json.loads(arguments)) for name, arguments in calls.values()]
+        assert parsed == [("get_weather", {"city": "Lisbon, Portugal"})]
+
 
 class TestLiteralTags:
     """A tag spelled out as text is text: only the tag's token is the tag.
