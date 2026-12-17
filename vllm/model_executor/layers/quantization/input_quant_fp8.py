@@ -141,8 +141,11 @@ class QuantFP8(CustomOp):
         use_triton: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         use_aiter_quant = self.use_aiter and scale_ub is None and x.is_contiguous()
+        # AITER's dynamic per-tensor scale uses 240 for FNUZ, not vLLM's 224.
         use_aiter_per_tensor_quant = (
-            use_aiter_quant and self.group_shape.is_per_tensor()
+            use_aiter_quant
+            and self.group_shape.is_per_tensor()
+            and (self.static or not current_platform.is_fp8_fnuz())
         )
         use_aiter_per_token_quant = use_aiter_quant and self.group_shape.is_per_token()
 
